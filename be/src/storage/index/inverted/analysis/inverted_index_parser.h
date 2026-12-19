@@ -155,10 +155,16 @@ std::string get_parser_phrase_support_string_from_properties(
 
 // Whether an analyzed index writes BM25 norms: the one policy shared by every index storage format
 // and by index compaction. Norms cost one byte per row of the segment, including rows that have no
-// value for the field. An index writes them unless its "norms" property is "false", or unless it
-// is on a variant path while inverted_index_skip_norms_for_variant is on, which wins over the
-// property.
-bool should_write_index_norms(const TabletIndex& index_meta);
+// value for the field. An explicit "norms" property takes precedence. Without it, an index writes
+// norms unless it is on a variant path while inverted_index_skip_norms_for_variant is on.
+// CLucene writers supply the skip setting captured at initialization.
+bool should_write_index_norms(const TabletIndex& index_meta,
+                              std::optional<bool> skip_norms_for_variant = std::nullopt);
+
+// Whether an index that writes norms keeps them only for the rows that hold a value (the CLucene
+// sparse norms file), rather than one byte for every row. Only for an index on a variant path, and
+// only while inverted_index_sparse_norms_for_variant is on.
+bool should_write_sparse_index_norms(const TabletIndex& index_meta, bool sparse_norms_for_variant);
 
 CharFilterMap get_parser_char_filter_map_from_properties(
         const std::map<std::string, std::string>& properties);

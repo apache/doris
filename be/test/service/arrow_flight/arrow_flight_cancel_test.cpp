@@ -37,7 +37,9 @@
 #include "service/backend_options.h"
 #include "service/internal_service.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_fragment_manager.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
 #include "util/debug/leakcheck_disabler.h"
@@ -169,9 +171,7 @@ TEST_F(ArrowFlightCancelTest, RepeatedCancellationPreservesFirstErrorUntilCleanu
 }
 
 TEST_F(ArrowFlightCancelTest, CancelledStatusExpiresWithoutSinkClose) {
-    const int32_t previous_interval = config::result_buffer_cancelled_interval_time;
-    config::result_buffer_cancelled_interval_time = 0;
-    Defer restore {[&] { config::result_buffer_cancelled_interval_time = previous_interval; }};
+    test::set_config(config::result_buffer_cancelled_interval_time, 0);
     const auto failure = Status::InvalidArgument("unclaimed query failure");
     _mgr.cancel_arrow_flight_buffers(_state.query_id(), failure);
     ASSERT_TRUE(_mgr.init().ok());
@@ -401,15 +401,13 @@ protected:
         static DNSCache dns_cache;
         _previous_dns_cache = std::exchange(ExecEnv::GetInstance()->_dns_cache, &dns_cache);
         _previous_cache = std::exchange(ExecEnv::GetInstance()->_internal_client_cache, &_cache);
-        auto heavy = std::exchange(config::brpc_heavy_work_pool_threads, 1);
-        auto light = std::exchange(config::brpc_light_work_pool_threads, 1);
-        auto flight = std::exchange(config::brpc_arrow_flight_work_pool_threads, 2);
+        // The service sizes its thread pools from these when it is built; small ones are enough.
+        test::set_config(config::brpc_heavy_work_pool_threads, 1);
+        test::set_config(config::brpc_light_work_pool_threads, 1);
+        test::set_config(config::brpc_arrow_flight_work_pool_threads, 2);
         _previous_load_mgr = std::move(ExecEnv::GetInstance()->_load_stream_mgr);
         ExecEnv::GetInstance()->_load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
         _service = std::make_unique<FlightCancelResultService>(ExecEnv::GetInstance());
-        config::brpc_heavy_work_pool_threads = heavy;
-        config::brpc_light_work_pool_threads = light;
-        config::brpc_arrow_flight_work_pool_threads = flight;
         ASSERT_EQ(_server.AddService(_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE), 0);
         {
             // brpc registers process-lifetime built-in services on first startup.

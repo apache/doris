@@ -26,14 +26,24 @@ import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.QuantileStateType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.UuidType;
+import org.apache.doris.nereids.types.VarBinaryType;
+import org.apache.doris.nereids.types.VariantField;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.thrift.TColumn;
 
@@ -46,6 +56,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 
 public class ColumnDefinitionTest {
@@ -200,6 +211,52 @@ public class ColumnDefinitionTest {
     }
 
     @Test
+    public void testRejectsSpatialTypesInInternalTables() {
+        for (DataType type : ImmutableList.of(new GeometryType("EPSG:3857"),
+                new GeographyType("OGC:CRS84", "spherical"),
+                ArrayType.of(new GeometryType("EPSG:3857")))) {
+            ColumnDefinition column = new ColumnDefinition("shape", type, false, null, false,
+                    Optional.empty(), "");
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> validateColumn(column, KeysType.DUP_KEYS));
+            Assertions.assertEquals("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables",
+                    error.getMessage());
+        }
+    }
+
+    @Test
+    public void testNestedSpatialTypesRequireConnectorDdlAdmission() {
+        for (DataType spatial : ImmutableList.of(new GeometryType("EPSG:3857"),
+                new GeographyType("OGC:CRS84", "spherical"))) {
+            StructType structure = new StructType(ImmutableList.of(new StructField("shape", spatial, true, "")));
+            for (DataType type : ImmutableList.of(ArrayType.of(spatial), MapType.of(StringType.INSTANCE, spatial),
+                    structure, MapType.of(StringType.INSTANCE, ArrayType.of(structure)))) {
+                ColumnDefinition column = new ColumnDefinition("shape", type, false, null, true,
+                        Optional.empty(), "");
+                Assertions.assertDoesNotThrow(() -> column.validate(false, ImmutableSet.of(), ImmutableSet.of(),
+                        false, KeysType.DUP_KEYS, false, true));
+                Assertions.assertDoesNotThrow(() -> column.validateNestedColumn(false, ImmutableSet.of(),
+                        ImmutableSet.of(), false, KeysType.DUP_KEYS, true));
+                Assertions.assertThrows(AnalysisException.class, type::validateDataType);
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> column.validate(false, ImmutableSet.of(), ImmutableSet.of(), false, KeysType.DUP_KEYS));
+                AnalysisException internal = Assertions.assertThrows(AnalysisException.class,
+                        () -> column.validate(true, ImmutableSet.of(), ImmutableSet.of(), false,
+                                KeysType.DUP_KEYS, false, true));
+                Assertions.assertTrue(internal.getMessage().contains("not supported for Doris internal tables"));
+            }
+            // Do not admit spatial keys or unrelated unsupported ordinary fields with the new flag.
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MapType.of(spatial, IntegerType.INSTANCE).validateDataTypeWithSpatialLeaves());
+            StructType unsupportedSibling = new StructType(ImmutableList.of(
+                    new StructField("shape", spatial, true, ""),
+                    new StructField("payload", JsonType.INSTANCE, true, "")));
+            Assertions.assertThrows(AnalysisException.class, unsupportedSibling::validateDataTypeWithSpatialLeaves);
+        }
+        Assertions.assertDoesNotThrow(() -> ArrayType.of(IntegerType.INSTANCE).validateDataType());
+    }
+
+    @Test
     public void testAddColumnRejectsUuidDynamicDefaults() {
         for (String function : new String[] {"uuid_v4", "uuid_v7", "generateUUIDv4", "generate_uuid_v7"}) {
             ColumnDefinition column = new ColumnDefinition("u", UuidType.INSTANCE, false, null, false,
@@ -212,5 +269,48 @@ public class ColumnDefinitionTest {
         ColumnDefinition literal = new ColumnDefinition("u", UuidType.INSTANCE, false, null, false,
                 Optional.of(new DefaultValue("00112233-4455-6677-8899-aabbccddeeff")), "");
         Assertions.assertFalse(literal.hasUuidDefaultValue());
+    }
+
+    @Test
+    public void testNestedVarbinaryNeedsAllowNestedVarbinary() {
+        DataType vb = VarBinaryType.INSTANCE;
+        List<DataType> nested = ImmutableList.of(ArrayType.of(vb), MapType.of(StringType.INSTANCE, vb),
+                MapType.of(vb, IntegerType.INSTANCE),
+                new StructType(ImmutableList.of(new StructField("x", vb, true, ""))));
+        for (DataType type : nested) {
+            ColumnDefinition rejected = new ColumnDefinition("b", type, true);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> validateExternal(rejected));
+            Assertions.assertTrue(error.getMessage().contains("unsupported sub-type"), error.getMessage());
+
+            ColumnDefinition allowed = new ColumnDefinition("b", type, true);
+            allowed.setAllowNestedVarbinary(true);
+            Assertions.assertDoesNotThrow(() -> validateExternal(allowed));
+            Assertions.assertEquals(type, allowed.getType(), "validation must not rewrite the declared type");
+        }
+        // the flag must not skip the other type checks, and their errors name the declared type
+        ColumnDefinition badKey = new ColumnDefinition("b", MapType.of(ArrayType.of(vb), vb), true);
+        badKey.setAllowNestedVarbinary(true);
+        AnalysisException keyError = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternal(badKey));
+        Assertions.assertTrue(keyError.getMessage().contains("array<varbinary"), keyError.getMessage());
+        // Variant predefined fields keep their own sub-type rules
+        ColumnDefinition variant = new ColumnDefinition("v",
+                new VariantType(ImmutableList.of(new VariantField("x", vb, ""))), true);
+        variant.setAllowNestedVarbinary(true);
+        AnalysisException variantError = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternal(variant));
+        Assertions.assertTrue(variantError.getMessage().contains("VARIANT unsupported sub-type"),
+                variantError.getMessage());
+        // one column can carry both opted-in nested spatial and nested VARBINARY leaves
+        ColumnDefinition mixed = new ColumnDefinition("g", ArrayType.of(new StructType(ImmutableList.of(
+                new StructField("p", new GeometryType("EPSG:3857"), true, ""), new StructField("b", vb, true, "")))),
+                true);
+        mixed.setAllowNestedVarbinary(true);
+        Assertions.assertDoesNotThrow(() -> mixed.validate(false, ImmutableSet.of(), ImmutableSet.of(), false,
+                KeysType.DUP_KEYS, false, true));
+    }
+
+    private static void validateExternal(ColumnDefinition column) {
+        column.validate(false, ImmutableSet.of(), ImmutableSet.of(), false, KeysType.DUP_KEYS);
     }
 }

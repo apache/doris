@@ -129,13 +129,17 @@ public final class FileScanEncryptionGuard {
 
         private void checkDescriptor(TFileFormatType format, TTableFormatFileDesc table, boolean markerUsed) {
             boolean encrypted = table != null && FileScanEncryption.validate(table);
-            boolean nativeMarker = markerUsed && format == TFileFormatType.FORMAT_PARQUET_PME;
+            boolean nativeMarker = markerUsed && FileScanEncryption.isProtectedFormat(format);
             // Remote clusters do not share the local authenticated key-transport contract.
             if ((encrypted || nativeMarker) && !internalRpc) {
                 throw new IllegalStateException("File encryption [KEY_TRANSPORT_UNAVAILABLE]");
             }
-            if (encrypted && format != TFileFormatType.FORMAT_PARQUET_PME) {
+            if (encrypted && !FileScanEncryption.isProtectedFormat(format)) {
                 throw new IllegalStateException("File encryption [READ_UNAVAILABLE]");
+            }
+            if (format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES && table != null
+                    && table.isSetIcebergParams() && table.getIcebergParams().isSetEncryptionInfo()) {
+                throw new IllegalStateException("File encryption [UNSUPPORTED_FILE_FORMAT]");
             }
             if ((encrypted || nativeMarker) && !needsCapability) {
                 // A marker-only first batch still requires a verified reader and protected key transport.
@@ -174,9 +178,9 @@ public final class FileScanEncryptionGuard {
                     }
                     TFileFormatType format = file.isSetFormatType() ? file.getFormatType()
                             : (params == null ? null : params.getFormatType());
-                    if (initialDispatch && format == TFileFormatType.FORMAT_PARQUET_PME
-                            && (params == null || params.getFormatType() != TFileFormatType.FORMAT_PARQUET_PME)) {
-                        // Shared params select the reader and COUNT handling for every range in a mixed scan.
+                    if (initialDispatch && FileScanEncryption.isProtectedFormat(format)
+                            && (params == null || !FileScanEncryption.isProtectedFormat(params.getFormatType()))) {
+                        // Shared params fence COUNT/capability for mixed scans; ranges keep their physical readers.
                         throw new IllegalStateException("File encryption [READ_UNAVAILABLE]");
                     }
                     checkDescriptor(format, table, true);

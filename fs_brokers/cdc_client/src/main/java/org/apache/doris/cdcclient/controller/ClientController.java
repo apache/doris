@@ -31,8 +31,7 @@ import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
-import java.util.List;
-
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -66,8 +65,7 @@ public class ClientController {
     public Object fetchSplits(@RequestBody FetchTableSplitsRequest ftsReq) {
         try {
             SourceReader reader = Env.getCurrentEnv().getReader(ftsReq);
-            List splits = reader.getSourceSplits(ftsReq);
-            return RestResponse.success(splits);
+            return RestResponse.success(reader.getSourceSplits(ftsReq));
         } catch (Exception ex) {
             LOG.error("Failed to fetch splits, jobId={}", ftsReq.getJobId(), ex);
             return RestResponse.internalError(ExceptionUtils.getRootCauseMessage(ex));
@@ -86,9 +84,13 @@ public class ClientController {
     }
 
     @RequestMapping(path = "/api/fetchRecordStream", method = RequestMethod.POST)
-    public StreamingResponseBody fetchRecordStream(@RequestBody FetchRecordRequest recordReq)
+    public StreamingResponseBody fetchRecordStream(
+            @RequestBody FetchRecordRequest recordReq, HttpServletResponse response)
             throws Exception {
-        return pipelineCoordinator.fetchRecordStream(recordReq);
+        // Spring MVC 7.0.11 suppresses flush on the callback stream. Flush before reader cleanup.
+        var servletOutput = response.getOutputStream();
+        StreamingResponseBody body = pipelineCoordinator.fetchRecordStream(recordReq);
+        return ignored -> body.writeTo(servletOutput);
     }
 
     /** Fetch records from source reader and Write records to backend */

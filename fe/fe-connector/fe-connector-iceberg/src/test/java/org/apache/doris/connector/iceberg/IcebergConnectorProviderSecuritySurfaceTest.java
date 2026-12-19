@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Pins the Iceberg connector's driver_url declaration: the engine's operator gate checks this key, but
@@ -37,7 +39,10 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
         Assertions.assertEquals(Collections.singletonList("iceberg.jdbc.driver_url"),
                 surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("iceberg.catalog.type", surface.jdbcDriverUrlFlavorKey());
-        Assertions.assertEquals(Collections.singletonList("kms.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertEquals(List.of("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris",
+                "dlf.endpoint", "dlf.catalog.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
+                surface.ssrfEndpointDefaultPorts());
     }
 
     @Test

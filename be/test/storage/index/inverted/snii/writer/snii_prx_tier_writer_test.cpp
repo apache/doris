@@ -36,6 +36,7 @@
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -86,7 +87,7 @@ void write_segment(const std::string& path, const TabletIndex& meta,
         writer.set_direct_load(false);
     }
     if (flip_after_hint != nullptr) {
-        config::snii_prx_zstd_level_direct_load = *flip_after_hint;
+        test::set_config(config::snii_prx_zstd_level_direct_load, *flip_after_hint);
     }
 
     std::vector<Slice> slices;
@@ -153,14 +154,10 @@ protected:
     void SetUp() override {
         assert_ok(io::global_local_filesystem()->delete_directory(kTestDir));
         assert_ok(io::global_local_filesystem()->create_directory(kTestDir));
-        _saved_prx_level = config::snii_prx_zstd_level;
-        _saved_load_level = config::snii_prx_zstd_level_direct_load;
         init_phrase_index_meta(&_meta);
     }
 
     void TearDown() override {
-        config::snii_prx_zstd_level = _saved_prx_level;
-        config::snii_prx_zstd_level_direct_load = _saved_load_level;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -171,16 +168,14 @@ protected:
     TabletIndex _meta;
 
 private:
-    int32_t _saved_prx_level = 9;
-    int32_t _saved_load_level = 3;
 };
 
 // Contract 1: the tier changes prx bytes, never query semantics. Widest level
 // split (base 19 vs load 3) so the size delta cannot vanish into zstd noise.
 TEST_F(SniiPrxTierWriterTest, DirectLoadUsesLoadTierPrxLevelWithIdenticalAnswers) {
     const std::vector<std::string> rows = positional_rows();
-    config::snii_prx_zstd_level = 19;
-    config::snii_prx_zstd_level_direct_load = 3;
+    test::set_config(config::snii_prx_zstd_level, 19);
+    test::set_config(config::snii_prx_zstd_level_direct_load, 3);
 
     const std::string full_path = test_path("full_level");
     const std::string direct_path = test_path("direct_level");
@@ -215,15 +210,15 @@ TEST_F(SniiPrxTierWriterTest, DirectLoadUsesLoadTierPrxLevelWithIdenticalAnswers
 // Contract 2: non-direct paths ignore the load-tier config completely.
 TEST_F(SniiPrxTierWriterTest, NonDirectPathsIgnoreLoadTierLevel) {
     const std::vector<std::string> rows = positional_rows();
-    config::snii_prx_zstd_level = 9;
+    test::set_config(config::snii_prx_zstd_level, 9);
 
-    config::snii_prx_zstd_level_direct_load = 3;
+    test::set_config(config::snii_prx_zstd_level_direct_load, 3);
     const std::string none_lo = test_path("none_lo");
     const std::string notdirect_lo = test_path("notdirect_lo");
     write_segment(none_lo, _meta, rows, DirectLoadHint::kNone);
     write_segment(notdirect_lo, _meta, rows, DirectLoadHint::kNotDirect);
 
-    config::snii_prx_zstd_level_direct_load = 19;
+    test::set_config(config::snii_prx_zstd_level_direct_load, 19);
     const std::string none_hi = test_path("none_hi");
     write_segment(none_hi, _meta, rows, DirectLoadHint::kNone);
 
@@ -238,14 +233,14 @@ TEST_F(SniiPrxTierWriterTest, NonDirectPathsIgnoreLoadTierLevel) {
 // finish() takes effect -- equal to the constant-config twin of the NEW value.
 TEST_F(SniiPrxTierWriterTest, MidLoadLevelChangeLandsAtFlush) {
     const std::vector<std::string> rows = positional_rows();
-    config::snii_prx_zstd_level = 9;
+    test::set_config(config::snii_prx_zstd_level, 9);
 
-    config::snii_prx_zstd_level_direct_load = 9;
+    test::set_config(config::snii_prx_zstd_level_direct_load, 9);
     const std::string ref9 = test_path("flip_ref9");
     write_segment(ref9, _meta, rows, DirectLoadHint::kDirect);
 
-    config::snii_prx_zstd_level_direct_load = 3; // captured hint under level 3 ...
-    const int32_t flip_to = 9;                   // ... flipped to 9 before any row
+    test::set_config(config::snii_prx_zstd_level_direct_load, 3); // captured hint under level 3 ...
+    const int32_t flip_to = 9;                                    // ... flipped to 9 before any row
     const std::string flipped = test_path("flip_to9");
     write_segment(flipped, _meta, rows, DirectLoadHint::kDirect, &flip_to);
 
@@ -255,20 +250,20 @@ TEST_F(SniiPrxTierWriterTest, MidLoadLevelChangeLandsAtFlush) {
 // Contract 4: the load-tier level is clamped to [3, 19].
 TEST_F(SniiPrxTierWriterTest, LoadTierLevelClamped) {
     const std::vector<std::string> rows = positional_rows();
-    config::snii_prx_zstd_level = 9;
+    test::set_config(config::snii_prx_zstd_level, 9);
 
-    config::snii_prx_zstd_level_direct_load = 1; // below floor -> 3
+    test::set_config(config::snii_prx_zstd_level_direct_load, 1); // below floor -> 3
     const std::string lvl_under = test_path("clamp_under");
     write_segment(lvl_under, _meta, rows, DirectLoadHint::kDirect);
-    config::snii_prx_zstd_level_direct_load = 3;
+    test::set_config(config::snii_prx_zstd_level_direct_load, 3);
     const std::string lvl_floor = test_path("clamp_floor");
     write_segment(lvl_floor, _meta, rows, DirectLoadHint::kDirect);
     EXPECT_EQ(read_file_bytes(lvl_under), read_file_bytes(lvl_floor));
 
-    config::snii_prx_zstd_level_direct_load = 25; // above ceiling -> 19
+    test::set_config(config::snii_prx_zstd_level_direct_load, 25); // above ceiling -> 19
     const std::string lvl_over = test_path("clamp_over");
     write_segment(lvl_over, _meta, rows, DirectLoadHint::kDirect);
-    config::snii_prx_zstd_level_direct_load = 19;
+    test::set_config(config::snii_prx_zstd_level_direct_load, 19);
     const std::string lvl_ceil = test_path("clamp_ceil");
     write_segment(lvl_ceil, _meta, rows, DirectLoadHint::kDirect);
     EXPECT_EQ(read_file_bytes(lvl_over), read_file_bytes(lvl_ceil));

@@ -34,6 +34,7 @@
 #include "runtime/workload_management/resource_context.h"
 #include "service/backend_options.h"
 #include "util/bvar_helper.h"
+#include "util/defer_op.h"
 
 namespace doris::io {
 
@@ -56,6 +57,11 @@ Result<FileHandleCache::Accessor> get_file(const hdfsFS& fs, const Path& file, i
     return accessor;
 }
 
+Status unusable_reader_error(const Path& path) {
+    return Status::InternalError("hdfs file reader is unusable after a failed read: {}",
+                                 path.native());
+}
+
 } // namespace
 
 Result<FileReaderSPtr> HdfsFileReader::create(Path full_path, const hdfsFS& fs, std::string fs_name,
@@ -74,6 +80,8 @@ HdfsFileReader::HdfsFileReader(Path path, std::string fs_name, FileHandleCache::
           _accessor(std::move(accessor)),
           _mtime(mtime) {
     _handle = _accessor.get();
+    DORIS_CHECK(_handle != nullptr);
+    _file_size = static_cast<size_t>(_handle->file_size());
 }
 
 HdfsFileReader::~HdfsFileReader() {
@@ -90,29 +98,45 @@ Status HdfsFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_r
     if (closed()) [[unlikely]] {
         return Status::InternalError("read closed file: {}", _path.native());
     }
-    if (_handle == nullptr) [[unlikely]] {
-        return Status::InternalError("cached hdfs file handle has been destroyed: {}",
-                                     _path.native());
+    // After a failed read the handle may be broken, so later reads fail without using it.
+    if (_read_state.load() & kReadFailed) [[unlikely]] {
+        return unusable_reader_error(_path);
+    }
+    TEST_SYNC_POINT("HdfsFileReader::read_at_impl::before_count_read");
+    // Count this read and check for a failure in the same atomic step. The handle is destroyed
+    // only when no counted read remains, so a counted read that sees no failure can use it.
+    const uint32_t state = _read_state.fetch_add(kOneRead);
+    Defer end_read {[this]() { _end_read(); }};
+    if (state & kReadFailed) [[unlikely]] {
+        return unusable_reader_error(_path);
     }
     RETURN_IF_ERROR(_handle->ensure_open());
     auto st = do_read_at_impl(offset, result, bytes_read, io_ctx);
     if (!st.ok()) {
-        _handle = nullptr;
-        _accessor.destroy();
+        _read_state.fetch_or(kReadFailed);
     }
     return st;
 }
 
+void HdfsFileReader::_end_read() {
+    // After a failure, the read that ends last removes the broken handle from the cache and closes
+    // it, so a long-lived reader does not keep it open. Reads counted later only fail.
+    if (_read_state.fetch_sub(kOneRead) == (kReadFailed | kOneRead) &&
+        !_handle_destroyed.exchange(true)) {
+        _accessor.destroy();
+    }
+}
+
 Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                                        const IOContext* /*io_ctx*/) {
-    if (offset > _handle->file_size()) {
+    if (offset > _file_size) {
         return Status::IOError("offset exceeds file size(offset: {}, file size: {}, path: {})",
-                               offset, _handle->file_size(), _path.native());
+                               offset, _file_size, _path.native());
     }
 
     size_t bytes_req = result.size;
     char* to = result.data;
-    bytes_req = std::min(bytes_req, (size_t)(_handle->file_size() - offset));
+    bytes_req = std::min(bytes_req, _file_size - offset);
     *bytes_read = 0;
     if (UNLIKELY(bytes_req == 0)) {
         return Status::OK();
@@ -128,8 +152,10 @@ Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* byte
         tSize loop_read;
         {
             SCOPED_BVAR_LATENCY(hdfs_bvar::hdfs_read_latency);
-            loop_read = hdfsPread(_handle->fs(), _handle->file(), offset + has_read, to + has_read,
-                                  to_read);
+            loop_read = SYNC_POINT_HOOK_RETURN_VALUE(
+                    hdfsPread(_handle->fs(), _handle->file(), offset + has_read, to + has_read,
+                              to_read),
+                    "HdfsFileReader::do_read_at_impl::hdfsPread");
         }
         {
             [[maybe_unused]] Status error_ret;
@@ -138,7 +164,8 @@ Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* byte
         if (loop_read < 0) {
             // invoker maybe just skip Status.NotFound and continue
             // so we need distinguish between it and other kinds of errors
-            std::string _err_msg = hdfs_error();
+            std::string _err_msg = SYNC_POINT_HOOK_RETURN_VALUE(
+                    hdfs_error(), "HdfsFileReader::do_read_at_impl::hdfs_error");
             if (_err_msg.find("No such file or directory") != std::string::npos) {
                 return Status::NotFound(_err_msg);
             }

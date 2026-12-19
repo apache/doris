@@ -28,7 +28,11 @@ namespace doris {
 
 std::unique_ptr<TaskController> QueryTaskController::create(
         std::shared_ptr<QueryContext> query_ctx) {
-    return QueryTaskController::create_unique(query_ctx);
+    auto controller = QueryTaskController::create_unique(query_ctx);
+    controller->set_task_id(query_ctx->query_id());
+    controller->set_fe_addr(query_ctx->current_connect_fe);
+    controller->set_query_type(query_ctx->query_options().query_type);
+    return controller;
 }
 
 bool QueryTaskController::is_cancelled() const {

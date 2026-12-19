@@ -209,5 +209,93 @@ class ResolveCodeReviewStatusTest(unittest.TestCase):
             resolve_status([pull(123, base="short")], [], head_sha=HEAD_SHA)
 
 
+    @patch.dict("os.environ", DORIS_REVIEW_APP_BOT="cloud[bot]")
+    def test_outstanding_review_and_terminal_worker_failure(self):
+        repo = "https://github.com/apache/doris"
+        run1, run2 = (repo + "/actions/runs/" + n for n in ("10", "11"))
+        def pending(n, url):
+            return dict(status(n, source="automated", state="pending"),
+                        creator={"login": "github-actions[bot]"}, target_url=url,
+                        description="Waiting for the cloud review receipt.")
+        def receipt(n, run, state, description, url):
+            return dict(id=n, context=f"code-review/cloud/{run}/pr-123/base-{BASE_SHA}", state=state,
+                        description=description, target_url=url, creator={"login": "cloud[bot]"})
+        def resolve(*rows):
+            return resolve_status([pull(123)], list(rows), head_sha=HEAD_SHA, repo_url=repo)
+        req1, req2 = pending(1, run1), pending(2, run2)
+        ok = receipt(3, 10, "success", "Review completed for PR #123: P0=0, P1=0.",
+                     repo + "/pull/123#pullrequestreview-81")
+        failure = receipt(4, 11, "error", "Cloud review failed before a verdict for PR #123.", run2)
+        self.assertEqual("pending", resolve(req1, req2, ok).state)
+        self.assertEqual("error", resolve(req1, req2, ok, failure).state)
+        self.assertEqual(run2, resolve(req2, failure).target_url)
+        for bad in (dict(failure, creator={"login": "other"}), dict(failure, target_url=run1)):
+            self.assertEqual("pending", resolve(req2, bad).state)
+        newer = dict(ok, id=5, context=failure["context"])
+        for receipts in ((newer, failure), (failure, newer)):
+            self.assertEqual("success", resolve(req1, req2, *receipts).state)
+
+        # Replaying an older run must not reset the later distinct request,
+        # whether its predecessor passed, failed, or still lacks a verdict.
+        first_pass = dict(ok, id=2)
+        second_pending = dict(req2, id=3)
+        replay = dict(req1, id=4)
+        first_blocker = dict(first_pass, state="failure", description="Review completed for PR #123: P0=0, P1=1.")
+        for first in ([first_pass], [first_blocker], []):
+            rows = [req1, *first, second_pending, replay, newer]
+            for history in (rows, list(reversed(rows))):
+                self.assertEqual("success", resolve(*history).state)
+            self.assertEqual("pending", resolve(req1, *first, second_pending, replay).state)
+            self.assertEqual("success", resolve(*rows, dict(replay, id=6)).state)
+        self.assertEqual("failure", resolve(req1, second_pending, newer, dict(first_blocker, id=7)).state)
+        self.assertEqual("error", resolve(req1, second_pending, failure, replay).state)
+        self.assertEqual("pending", resolve(req1, req2, failure, pending(6, repo + "/actions/runs/12")).state)
+
+
+    @patch.dict("os.environ", DORIS_REVIEW_APP_BOT="cloud[bot]")
+    def test_pre_registration_history_and_new_async_request_on_same_snapshot(self):
+        repo = "https://github.com/apache/doris"
+        run_url = repo + "/actions/runs/"
+        cloud_context = f"code-review/cloud/{{}}/pr-123/base-{BASE_SHA}"
+        legacy = dict(status(1, source="automated", state="pending"), target_url=run_url + "10",
+                      creator={"login": "github-actions[bot]"}, description="Automated review is running for PR #123.")
+        blocker = dict(id=2, state="failure", context=cloud_context.format(10), creator={"login": "cloud[bot]"},
+                       target_url=repo + "/pull/123#pullrequestreview-81",
+                       description="Review completed for PR #123: P0=0, P1=1.")
+        clean = dict(blocker, id=3, context=cloud_context.format(11), state="success",
+                     description="Review completed for PR #123: P0=0, P1=0.",
+                     target_url=repo + "/pull/123#pullrequestreview-82")
+        error = dict(blocker, state="error", target_url=legacy["target_url"],
+                     description="Cloud review failed before a verdict for PR #123.")
+
+        def state(*rows):
+            return resolve_status([pull(123)], list(rows), head_sha=HEAD_SHA, repo_url=repo).state
+
+        # The old dispatcher submitted before polling. Run 11 can have a
+        # verified verdict even when it never wrote a pending status.
+        for previous in ([legacy], [legacy, blocker], [legacy, error]):
+            self.assertEqual("success", state(*previous, clean))
+            self.assertEqual("success", state(clean, *reversed(previous)))
+        self.assertEqual("error", state(legacy, error))
+
+        # Once a new request is explicitly registered, an old PASS cannot
+        # satisfy it, while a late verified blocker still takes effect.
+        current = dict(legacy, id=4, target_url=run_url + "12",
+                       description="Waiting for the cloud review receipt.")
+        self.assertEqual("pending", state(legacy, current, dict(clean, id=5)))
+        self.assertEqual("failure", state(legacy, current, dict(blocker, id=5)))
+
+        legacy_pass = dict(legacy, id=7, state="success")
+        replayed_poll = dict(legacy, id=6)
+        self.assertEqual("success", state(legacy, legacy_pass))
+        self.assertEqual("pending", state(legacy, current, replayed_poll, legacy_pass))
+        self.assertEqual("pending", state(legacy_pass, replayed_poll, current, legacy))
+        verified = dict(clean, id=8, context=cloud_context.format(12))
+        self.assertEqual("success", state(legacy, current, legacy_pass, verified))
+        self.assertEqual("failure", state(legacy, current, dict(blocker, id=5), legacy_pass))
+        for source in ("local", "skip"):
+            self.assertEqual("success", state(current, legacy_pass, status(8, source=source)))
+
+
 if __name__ == "__main__":
     unittest.main()

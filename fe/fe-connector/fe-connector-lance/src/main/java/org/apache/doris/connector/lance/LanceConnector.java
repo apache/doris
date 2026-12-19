@@ -48,10 +48,13 @@ public final class LanceConnector implements Connector {
 
     /**
      * Statement-level snapshots are what pins every step of a scan to one dataset version. Declared on every
-     * Lance catalog, which also keeps the table class the same as the one a 4.x image replays into.
+     * Lance catalog, which also keeps the table class the same as the one a 4.x image replays into. A branch is a
+     * chain of versions of its own, so {@code FOR VERSION AS OF} / {@code FOR TIME AS OF} inside an
+     * {@code @branch} selects on that chain.
      */
     private static final Set<ConnectorCapability> CAPABILITIES =
-            Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT));
+            Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
+                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
 
     private final LanceCatalogProperties props;
     private final ConnectorContext context;

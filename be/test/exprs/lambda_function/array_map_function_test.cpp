@@ -49,6 +49,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "testutil/function_utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -56,7 +57,7 @@ namespace doris {
 class MockColumnExpr final : public VExpr {
 public:
     MockColumnExpr(ColumnPtr column, DataTypePtr type, std::string name)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _column(std::move(column)),
               _type(std::move(type)),
               _name(std::move(name)) {}
@@ -81,7 +82,7 @@ private:
 class MockConstColumnExpr final : public VExpr {
 public:
     MockConstColumnExpr(ColumnPtr column, DataTypePtr type, std::string name)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _column(std::move(column)),
               _type(std::move(type)),
               _name(std::move(name)) {}
@@ -106,7 +107,9 @@ private:
 class MockBodyExpr final : public VExpr {
 public:
     MockBodyExpr(DataTypePtr type, std::string name)
-            : VExpr(type, false), _type(std::move(type)), _name(std::move(name)) {}
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
+              _type(std::move(type)),
+              _name(std::move(name)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -127,7 +130,7 @@ class MockCapturedInputExpr final : public VExpr {
 public:
     MockCapturedInputExpr(DataTypePtr type, const IColumn* expected_input, bool* used_direct_input,
                           bool* kept_capture_const)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _expected_input(expected_input),
               _used_direct_input(used_direct_input),
@@ -178,7 +181,8 @@ private:
 
 class MockIncrementExpr final : public VExpr {
 public:
-    explicit MockIncrementExpr(DataTypePtr type) : VExpr(type, false), _type(std::move(type)) {}
+    explicit MockIncrementExpr(DataTypePtr type)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL), _type(std::move(type)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -209,7 +213,8 @@ private:
 
 class MockPositiveExpr final : public VExpr {
 public:
-    MockPositiveExpr(DataTypePtr type) : VExpr(type, false), _type(std::move(type)) {}
+    MockPositiveExpr(DataTypePtr type)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL), _type(std::move(type)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -241,7 +246,7 @@ private:
 class MockBatchSizeExpr final : public VExpr {
 public:
     MockBatchSizeExpr(DataTypePtr type, std::vector<size_t>* observed_batch_sizes)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _observed_batch_sizes(observed_batch_sizes) {}
 
@@ -266,7 +271,7 @@ private:
 class MockGreatestExpr final : public VExpr {
 public:
     MockGreatestExpr(DataTypePtr type, std::vector<size_t>* observed_batch_sizes)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _observed_batch_sizes(observed_batch_sizes) {}
 
@@ -313,7 +318,8 @@ private:
 
 class MockSubtractExpr final : public VExpr {
 public:
-    explicit MockSubtractExpr(DataTypePtr type) : VExpr(type, false), _type(std::move(type)) {}
+    explicit MockSubtractExpr(DataTypePtr type)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL), _type(std::move(type)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -353,7 +359,7 @@ private:
 class MockAddExpr final : public VExpr {
 public:
     explicit MockAddExpr(DataTypePtr type, std::vector<size_t>* observed_batch_sizes = nullptr)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _observed_batch_sizes(observed_batch_sizes) {}
 
@@ -400,7 +406,7 @@ class MockSparseCapturedInputExpr final : public VExpr {
 public:
     MockSparseCapturedInputExpr(DataTypePtr type, size_t captured_column_position,
                                 bool* sparse_slots_use_column_nothing)
-            : VExpr(type, false),
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _captured_column_position(captured_column_position),
               _sparse_slots_use_column_nothing(sparse_slots_use_column_nothing) {}
@@ -451,7 +457,8 @@ private:
 
 class MockMultiplyExpr final : public VExpr {
 public:
-    explicit MockMultiplyExpr(DataTypePtr type) : VExpr(type, false), _type(std::move(type)) {}
+    explicit MockMultiplyExpr(DataTypePtr type)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL), _type(std::move(type)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -490,7 +497,8 @@ private:
 
 class MockCompareExpr final : public VExpr {
 public:
-    explicit MockCompareExpr(DataTypePtr type) : VExpr(type, false), _type(std::move(type)) {}
+    explicit MockCompareExpr(DataTypePtr type)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL), _type(std::move(type)) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -1293,11 +1301,7 @@ TEST(ArrayMapFunctionTest, FixedLengthInputsUsePreferredBlockSizeBudget) {
     auto array_int_type = std::make_shared<DataTypeArray>(int_type);
     std::vector<size_t> observed_batch_sizes;
 
-    const bool old_enable_adaptive_batch_size = config::enable_adaptive_batch_size;
-    config::enable_adaptive_batch_size = true;
-    Defer restore_adaptive_batch_size {[old_enable_adaptive_batch_size] {
-        config::enable_adaptive_batch_size = old_enable_adaptive_batch_size;
-    }};
+    test::set_config(config::enable_adaptive_batch_size, true);
 
     auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_int_type, 2));
     auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(int_type, {"x"}));

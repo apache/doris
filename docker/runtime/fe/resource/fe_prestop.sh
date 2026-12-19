@@ -54,4 +54,8 @@ kill_time=$(date  "+%Y-%m-%d %H:%M:%S")
 eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service." >> "$log_replace_var_dir/fe.log"
 #eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service." 2>&1
 eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service ." >> "/proc/1/fd/1"
+# fe_entrypoint.sh waits for this hook before the container exits; otherwise kubelet kills the
+# hook when the FE stops and reports FailedPreStopHook (exit code 137).
+{ echo $$ > "$DORIS_HOME/bin/prestop.pid"; } 2>/dev/null
+trap 'rm -f "$DORIS_HOME/bin/prestop.pid"' EXIT
 $DORIS_HOME/bin/stop_fe.sh --grace

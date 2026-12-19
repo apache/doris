@@ -30,6 +30,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.Closeable;
+import java.util.AbstractList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -79,10 +80,45 @@ public class SplitAssignment {
     private final ConcurrentHashMap<Long, Set<Runnable>> queueSpaceListeners = new ConcurrentHashMap<>();
     private volatile Runnable moreSplitsRequestedCallback = () -> {};
 
-    /** Per-backend scan ranges; bulk operations amortize synchronization without reserving an entire batch. */
+    /** One measurement per converted range, including while a producer is suspended on backpressure. */
+    private static final class SizedRanges extends AbstractList<TScanRangeLocations> {
+        private final List<TScanRangeLocations> ranges;
+        private final long[] bytes;
+
+        private SizedRanges(List<TScanRangeLocations> ranges) {
+            this.ranges = ranges;
+            this.bytes = new long[ranges.size()];
+            for (int index = 0; index < bytes.length; index++) {
+                bytes[index] = FileScanRangeSize.bytes(ranges.get(index));
+            }
+        }
+
+        @Override
+        public TScanRangeLocations get(int index) {
+            return ranges.get(index);
+        }
+
+        @Override
+        public int size() {
+            return ranges.size();
+        }
+    }
+
+    static final class QueuedSplit {
+        final TScanRangeLocations range;
+        final long bytes;
+
+        private QueuedSplit(TScanRangeLocations range, long bytes) {
+            this.range = range;
+            this.bytes = bytes;
+        }
+    }
+
+    /** Count and byte limits both apply; a legal large metadata batch must not exhaust the FE queue. */
     static final class AssignmentQueue {
-        private final Deque<TScanRangeLocations> splits = new ArrayDeque<>();
+        private final Deque<QueuedSplit> splits = new ArrayDeque<>();
         private final int capacity;
+        private long queuedBytes;
         private int waitingReaders;
         private int waitingProducers;
         private boolean stopped;
@@ -91,12 +127,24 @@ public class SplitAssignment {
             this.capacity = capacity;
         }
 
+        private long bytes(List<TScanRangeLocations> batch, int index) {
+            return batch instanceof SizedRanges ? ((SizedRanges) batch).bytes[index]
+                    : FileScanRangeSize.bytes(batch.get(index));
+        }
+
         synchronized int offer(List<TScanRangeLocations> batch, int offset) {
             Preconditions.checkArgument(!batch.isEmpty() && offset >= 0 && offset < batch.size(),
                     "Invalid split batch offset: %s", offset);
-            int accepted = stopped ? 0 : Math.min(batch.size() - offset, capacity - splits.size());
-            for (int i = offset; i < offset + accepted; i++) {
-                splits.addLast(batch.get(i));
+            int accepted = 0;
+            while (!stopped && accepted < batch.size() - offset && splits.size() < capacity) {
+                int index = offset + accepted;
+                long weight = bytes(batch, index);
+                if (!splits.isEmpty() && weight > FileScanRangeSize.MAX_QUEUE_BYTES - queuedBytes) {
+                    break;
+                }
+                splits.addLast(new QueuedSplit(batch.get(index), weight));
+                queuedBytes += weight;
+                accepted++;
             }
             if (accepted > 0 && waitingReaders > 0) {
                 notifyAll();
@@ -108,9 +156,14 @@ public class SplitAssignment {
                 throws InterruptedException {
             Preconditions.checkArgument(!batch.isEmpty() && offset >= 0 && offset < batch.size(),
                     "Invalid split batch offset: %s", offset);
+            if (stopped) {
+                return 0;
+            }
+            long weight = bytes(batch, offset);
             long remaining = unit.toNanos(timeout);
             long deadline = System.nanoTime() + remaining;
-            while (!stopped && splits.size() == capacity) {
+            while (!stopped && (splits.size() == capacity
+                    || (!splits.isEmpty() && weight > FileScanRangeSize.MAX_QUEUE_BYTES - queuedBytes))) {
                 if (remaining <= 0) {
                     return 0;
                 }
@@ -125,34 +178,46 @@ public class SplitAssignment {
             return offer(batch, offset);
         }
 
-        synchronized TScanRangeLocations poll() {
-            TScanRangeLocations split = splits.pollFirst();
-            if (split != null && waitingProducers > 0) {
-                notifyAll();
+        private QueuedSplit pollEntry() {
+            QueuedSplit split = splits.pollFirst();
+            if (split != null) {
+                queuedBytes -= split.bytes;
+                if (waitingProducers > 0) {
+                    notifyAll();
+                }
             }
             return split;
         }
 
-        synchronized int drainTo(Collection<TScanRangeLocations> target, int maxSplits) {
-            int count = 0;
-            while (count < maxSplits && !splits.isEmpty()) {
-                target.add(splits.removeFirst());
-                count++;
-            }
-            if (count > 0 && waitingProducers > 0) {
-                notifyAll();
-            }
-            return count;
+        synchronized TScanRangeLocations poll() {
+            QueuedSplit split = pollEntry();
+            return split == null ? null : split.range;
         }
 
-        synchronized TScanRangeLocations awaitSplit(long waitNanos, SplitAssignment assignment)
+        synchronized long drainTo(Collection<TScanRangeLocations> target, int maxSplits, long maxBytes) {
+            long bytes = 0;
+            int count = 0;
+            while (count < maxSplits && !splits.isEmpty()) {
+                // Existing connectors can emit a single large JNI split. Send it alone instead of stalling.
+                if (!target.isEmpty() && splits.peekFirst().bytes > maxBytes - bytes) {
+                    break;
+                }
+                QueuedSplit split = pollEntry();
+                target.add(split.range);
+                bytes += split.bytes;
+                count++;
+            }
+            return bytes;
+        }
+
+        synchronized QueuedSplit awaitSplit(long waitNanos, SplitAssignment assignment)
                 throws InterruptedException {
             waitingReaders++;
             try {
                 if (splits.isEmpty() && assignment.needMoreSplit()) {
                     TimeUnit.NANOSECONDS.timedWait(this, waitNanos);
                 }
-                return poll();
+                return pollEntry();
             } finally {
                 waitingReaders--;
             }
@@ -171,12 +236,13 @@ public class SplitAssignment {
         }
 
         synchronized TScanRangeLocations peek() {
-            return splits.peekFirst();
+            return splits.isEmpty() ? null : splits.peekFirst().range;
         }
 
         synchronized void stop() {
             stopped = true;
             splits.clear();
+            queuedBytes = 0;
             notifyAll();
         }
 
@@ -348,7 +414,13 @@ public class SplitAssignment {
             locations.add(splitToScanRange.getScanRange(backend, locationProperties, split, pathPartitionKeys,
                     fileCacheAdmission));
         }
-        // Publish readiness after range conversion initializes the scan-level parameters.
+        try {
+            locations = new SizedRanges(locations);
+        } catch (IllegalArgumentException failure) {
+            // Legacy producers propagate checked planning failures; do not turn an invalid range into EOF.
+            throw new UserException(failure.getMessage(), failure);
+        }
+        // Publish readiness after conversion and byte validation initialize the scan-level parameters.
         synchronized (readinessLock) {
             if (sampleSplit == null && needMoreSplit()) {
                 sampleSplit = splits.iterator().next();
@@ -474,7 +546,7 @@ public class SplitAssignment {
         }
     }
 
-    TScanRangeLocations awaitSplit(Backend backend, long waitNanos) throws InterruptedException {
+    QueuedSplit awaitSplit(Backend backend, long waitNanos) throws InterruptedException {
         AssignmentQueue queue = getOrCreateAssignmentQueue(backend);
         return queue == null ? null : queue.awaitSplit(waitNanos, this);
     }

@@ -22,6 +22,7 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.job.base.JobProperties;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.VarAttrDef;
 import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.base.Strings;
@@ -29,6 +30,7 @@ import lombok.Data;
 import org.apache.commons.lang3.StringUtils;
 import org.json.simple.JSONObject;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -165,6 +167,14 @@ public class StreamingJobProperties implements JobProperties {
         try {
             Map<String, String> sessionVarMap = parseSessionVarMap();
             if (!sessionVarMap.isEmpty()) {
+                // New CREATE/ALTER inputs need bounds checks. Historical readers remain lenient.
+                for (Field field : SessionVariable.class.getDeclaredFields()) {
+                    VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+                    if (attr != null && sessionVarMap.containsKey(attr.name())
+                            && (!attr.minValue().isEmpty() || !attr.maxValue().isEmpty())) {
+                        VariableMgr.parseAndCheckValue(field, sessionVarMap.get(attr.name()));
+                    }
+                }
                 SessionVariable sessionVar = new SessionVariable();
                 sessionVar.readFromMap(sessionVarMap);
                 JSONObject sessionVarJson = sessionVar.toJson();

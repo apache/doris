@@ -19,7 +19,7 @@
 name: FE Web UI
 
 on:
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 concurrency:
   group: ${{ github.ref }} (FE Web UI)
@@ -28,12 +28,13 @@ concurrency:
 jobs:
   changes:
     name: Detect Changes
-    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
     outputs:
       ui_changes: ${{ steps.filter.outputs.ui_changes }}
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
           persist-credentials: false
           submodules: recursive
@@ -50,18 +51,19 @@ jobs:
   build-ui:
     name: Lint, Typecheck, Test and Build
     needs: changes
-    if: ${{ needs.changes.outputs.ui_changes == 'true' }}
-    runs-on: ubuntu-latest
+    # The PR caller has already checked UI paths. Manual runs use the local comparison.
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.changes.outputs.ui_changes == 'true') }}
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
           persist-credentials: false
 
       # Keep this in step with the "engines" floor in ui/package.json and with the Node version
       # the compilation images install, so a green build here means ./build.sh --fe also builds.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.12.0'
 

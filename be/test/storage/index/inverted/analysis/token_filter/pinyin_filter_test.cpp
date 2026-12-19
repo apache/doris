@@ -43,6 +43,7 @@
 #include "storage/index/inverted/analysis/tokenizer/ngram/ngram_tokenizer_factory.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_tokenizer_factory.h"
 #include "storage/index/inverted/analysis/tokenizer/standard/standard_tokenizer_factory.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2::inverted_index {
 
@@ -82,11 +83,6 @@ std::unique_ptr<TextTokenStream> with_icu_char_filters(std::unique_ptr<TextToken
 
 class PinyinFilterTest : public ::testing::Test {
 public:
-    void SetUp() override {
-        const char* doris_home = std::getenv("DORIS_HOME");
-        doris::config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
-    }
-
     std::unique_ptr<TextTokenizer> createTokenizer(const std::string& tokenizer_type) {
         std::unique_ptr<TextTokenizer> tokenizer;
 
@@ -162,6 +158,12 @@ public:
         }
     }
 };
+
+// The dictionaries are in be/dict; DORIS_HOME is a test directory two levels below be/.
+DORIS_TEST_SUITE_CONFIG(PinyinFilterTest) {
+    const char* doris_home = std::getenv("DORIS_HOME");
+    doris::config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
+}
 
 TEST_F(PinyinFilterTest, TestTokenFilter_StandardAnalyzer_FirstLetter) {
     std::unordered_map<std::string, std::string> config;

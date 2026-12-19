@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/query/internal/docid_posting_reader.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris::snii::reader {
@@ -504,7 +505,7 @@ protected:
     static std::unique_ptr<Written> write(const writer::SniiIndexInput& input, bool sparse) {
         auto written = std::make_unique<Written>();
         const bool debug_points_were_enabled = config::enable_debug_points;
-        config::enable_debug_points = !sparse;
+        test::set_config(config::enable_debug_points, !sparse);
         DebugPoints::instance()->clear();
         if (!sparse) {
             DebugPoints::instance()->add(kDenseNormsPoint);
@@ -513,7 +514,7 @@ protected:
         assert_ok(compound_writer.add_logical_index(input));
         assert_ok(compound_writer.finish());
         DebugPoints::instance()->clear();
-        config::enable_debug_points = debug_points_were_enabled;
+        test::set_config(config::enable_debug_points, debug_points_were_enabled);
 
         assert_ok(SniiSegmentReader::open(&written->file, &written->segment));
         assert_ok(written->segment.open_index(12, "sparse", &written->index));

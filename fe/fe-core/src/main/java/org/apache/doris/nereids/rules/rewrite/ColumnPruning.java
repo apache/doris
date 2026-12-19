@@ -88,8 +88,17 @@ import java.util.function.Function;
  *                                                              plan
  */
 public class ColumnPruning extends DefaultPlanRewriter<PruneContext> implements CustomRewriter {
+    private final boolean requireSupportedFallback;
     private Set<Slot> keys;
     private JobContext jobContext;
+
+    public ColumnPruning() {
+        this(true);
+    }
+
+    protected ColumnPruning(boolean requireSupportedFallback) {
+        this.requireSupportedFallback = requireSupportedFallback;
+    }
 
     /**
      * collect all columns used in expressions, which should not be pruned
@@ -382,12 +391,14 @@ public class ColumnPruning extends DefaultPlanRewriter<PruneContext> implements 
                 );
 
         if (prunedOutputs.isEmpty()) {
-            List<NamedExpression> candidates = Lists.newArrayList(originOutput);
-            candidates.retainAll(keys);
+            // Discarded expressions can leave unreadable keys that must not hide readable non-key outputs.
+            List<NamedExpression> candidates = Utils.filterImmutableList(originOutput,
+                    output -> keys.contains(output)
+                            && (!requireSupportedFallback || !output.getDataType().typeContainsUnsupported()));
             if (candidates.isEmpty()) {
                 candidates = originOutput;
             }
-            NamedExpression minimumColumn = ExpressionUtils.selectMinimumColumn(candidates);
+            NamedExpression minimumColumn = ExpressionUtils.selectMinimumColumn(candidates, requireSupportedFallback);
             prunedOutputs = ImmutableList.of(minimumColumn);
         }
 
