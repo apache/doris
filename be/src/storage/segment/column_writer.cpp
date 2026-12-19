@@ -855,6 +855,11 @@ Status ScalarColumnWriter::_append_compact(const IColumn* values, size_t row_pos
         if (is_null) {
             _null_bitmap_builder->add_run(true, len);
             _next_rowid += len;
+            // Alternating NULLs make compact runs one row long. Inline only the per-run
+            // calls, not the same helpers in the dense index path.
+#ifdef __clang__
+            [[clang::always_inline]]
+#endif
             RETURN_IF_ERROR(_append_null_indexes(len));
         } else {
             RETURN_IF_ERROR(append_values(*values, row_pos + offset, len));
@@ -903,6 +908,9 @@ Status ScalarColumnWriter::append_data(const uint8_t* cells, size_t num_rows) {
 Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* data,
                                                                  size_t* num_written) {
     RETURN_IF_ERROR(_page_builder->add(data, num_written));
+#ifdef __clang__
+    [[clang::always_inline]]
+#endif
     RETURN_IF_ERROR(_append_value_indexes(data, *num_written));
     _next_rowid += *num_written;
     if (_use_dense_page) {
