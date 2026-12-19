@@ -338,6 +338,29 @@ public class OlapTableStreamWrapper extends OlapTable {
                 .collect(ImmutableList.toImmutableList());
     }
 
+    public List<Long> filterUnconsumedPartitionIds(List<Long> partitionIds) {
+        if (hasCloudReadStates()) {
+            return partitionIds.stream()
+                    .filter(id -> {
+                        Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
+                        if (state == null) {
+                            return true;
+                        }
+                        if (state.getVisibleVersion() <= Partition.PARTITION_INIT_VERSION) {
+                            return false;
+                        }
+                        return state.getOffsetState()
+                                == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING
+                                || !state.hasOffsetTso()
+                                || state.getOffsetTso() < state.getEndTso();
+                    })
+                    .collect(ImmutableList.toImmutableList());
+        }
+        return partitionIds.stream()
+                .filter(this::hasUnconsumedData)
+                .collect(ImmutableList.toImmutableList());
+    }
+
     public List<Long> filterConsumedPartitionIds(List<Long> partitionIds) {
         if (hasCloudReadStates()) {
             return partitionIds.stream()

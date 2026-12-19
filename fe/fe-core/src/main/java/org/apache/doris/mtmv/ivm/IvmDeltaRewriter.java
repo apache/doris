@@ -44,6 +44,14 @@ public class IvmDeltaRewriter {
     private final IvmDeltaRewriteHelper helper = IvmDeltaRewriteHelper.INSTANCE;
 
     /**
+     * Prunes the MV apply scan's selected partitions using the pinned delta stream scans in the
+     * rewritten incremental refresh plan (called in cloud mode after read states are installed).
+     */
+    public static Plan pruneApplyMvPartitions(Plan plan, MTMV mtmv) {
+        return IvmAggDeltaHandler.pruneApplyMvPartitions(plan, mtmv);
+    }
+
+    /**
      * Generates the rewritten sink child for the analyzer rule path.
      * The input sink child may already contain bind-sink adapter projects.
      */

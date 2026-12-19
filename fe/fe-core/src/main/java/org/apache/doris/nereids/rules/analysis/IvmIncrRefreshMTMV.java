@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.common.Config;
 import org.apache.doris.mtmv.ivm.IvmDeltaRewriteHelper;
 import org.apache.doris.mtmv.ivm.IvmDeltaRewriter;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
@@ -65,6 +66,9 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
         Plan rewritten = rewriteIncrementalPlan(plan, rewriteResult, context,
                 jobContext.getCascadesContext().getConnectContext());
         CloudTableStreamReadStateHook.installReadStates(rewritten);
+        if (Config.isCloudMode() && !context.isDryRun() && rewriteResult.canPruneApplyMvPartitions()) {
+            rewritten = IvmDeltaRewriter.pruneApplyMvPartitions(rewritten, context.getMtmv());
+        }
         rewriteResult.setIncrRefreshRewritten(true);
         return rewritten;
     }

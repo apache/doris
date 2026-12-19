@@ -58,6 +58,8 @@ import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -914,6 +916,145 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testResolveAffectedMvPartitionIdsPrunesAndGuardsEdgeCases() throws Exception {
+        LogicalOlapScan factScan = buildScanForTableWithTwoPartitions(1401L, "fact_pct");
+        OlapTable factTable = (OlapTable) factScan.getTable();
+        addTestPartition(factTable, "p3", 140103L);
+        LogicalOlapScan dimScan = buildScanForTable(1402L, "dim_non_pct");
+        OlapTable dimTable = (OlapTable) dimScan.getTable();
+
+        MTMV mtmv = buildMtmvFromPlan(factScan.getOutput());
+        addTestPartition(mtmv, "mv_p1", 240101L);
+        addTestPartition(mtmv, "mv_p2", 240102L);
+        addTestPartition(mtmv, "mv_p3", 240103L);
+        long mvP1 = mtmv.getPartition("mv_p1").getId();
+        long mvP2 = mtmv.getPartition("mv_p2").getId();
+        long mvP3 = mtmv.getPartition("mv_p3").getId();
+        long factP1 = factTable.getPartition("p1").getId();
+        long factP2 = factTable.getPartition("p2").getId();
+        long factP3 = factTable.getPartition("p3").getId();
+
+        org.apache.doris.mtmv.MTMVPartitionInfo followInfo = new org.apache.doris.mtmv.MTMVPartitionInfo(
+                org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType.FOLLOW_BASE_TABLE);
+        followInfo.setPctInfos(ImmutableList.of(
+                new org.apache.doris.mtmv.BaseColInfo("id", new org.apache.doris.mtmv.BaseTableInfo(factTable))));
+        mtmv.setMvPartitionInfo(followInfo);
+
+        java.util.Map<String, java.util.Map<org.apache.doris.mtmv.MTMVRelatedTableIf, Set<String>>> mappings
+                = new java.util.HashMap<>();
+        mappings.put("mv_p1", ImmutableMap.of(factTable, ImmutableSet.of("p1")));
+        mappings.put("mv_p2", ImmutableMap.of(factTable, ImmutableSet.of("p2")));
+        mappings.put("mv_p3", ImmutableMap.of(factTable, ImmutableSet.of("p3")));
+
+        // 1. Only p2 changed on PCT table -> prune MV scan to [mv_p2].
+        Optional<List<Long>> pruned = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertEquals(Optional.of(ImmutableList.of(mvP2)), pruned);
+
+        // 2. Non-PCT dim table also changed -> cannot prune statically.
+        long dimP1 = dimTable.getPartition("p1").getId();
+        Optional<List<Long>> withDimDelta = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2), dimTable, ImmutableSet.of(dimP1)), mappings);
+        Assertions.assertFalse(withDimDelta.isPresent());
+
+        // 3. All 3 partitions changed -> no pruning benefit, returns empty.
+        Optional<List<Long>> allChanged = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP1, factP2, factP3)), mappings);
+        Assertions.assertFalse(allChanged.isPresent());
+        Assertions.assertTrue(mvP1 > 0 && mvP3 > 0);
+
+        // 4. Unmapped / unsynced base partition -> conservatively skip pruning.
+        addTestPartition(factTable, "p4_unsynced", 140104L);
+        Optional<List<Long>> unsynced = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(140104L)), mappings);
+        Assertions.assertFalse(unsynced.isPresent());
+
+        // 5. Default LIST catch-all partition -> conservatively skip pruning.
+        org.apache.doris.catalog.ListPartitionInfo listPartInfo = new org.apache.doris.catalog.ListPartitionInfo(
+                ImmutableList.of(factTable.getBaseSchema().get(0)));
+        org.apache.doris.catalog.ListPartitionItem defaultItem = new org.apache.doris.catalog.ListPartitionItem(
+                ImmutableList.of(org.apache.doris.catalog.PartitionKey.createInfinityPartitionKey(
+                        ImmutableList.of(factTable.getBaseSchema().get(0)), true)));
+        defaultItem.setDefaultPartition(true);
+        listPartInfo.setItem(factP2, false, defaultItem);
+        factTable.setPartitionInfo(listPartInfo);
+        Optional<List<Long>> defaultListPart = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertFalse(defaultListPart.isPresent());
+
+        // 6. SELF_MANAGE MV -> never prune.
+        mtmv.setMvPartitionInfo(new org.apache.doris.mtmv.MTMVPartitionInfo(
+                org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType.SELF_MANAGE));
+        Optional<List<Long>> selfManage = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertFalse(selfManage.isPresent());
+    }
+
+    @Test
+    void testDeltaRewriteStateTracksPendingPartitionsAndSelfJoin() {
+        LogicalOlapScan scan = buildScanForTableWithTwoPartitions(1411L, "state_two_parts");
+        OlapTable table = (OlapTable) scan.getTable();
+        MTMV mtmv = buildMtmvFromPlan(scan.getOutput());
+        org.apache.doris.catalog.stream.OlapTableStream stream = getRegisteredStream(table, mtmv.getId());
+        // Advance only p2 to current TSO so only p1 has pending delta.
+        long p1Id = table.getPartition("p1").getId();
+        long p2Id = table.getPartition("p2").getId();
+        long p2Tso = table.getPartition("p2").getTso();
+        java.util.Map<Long, org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate> updates
+                = new java.util.HashMap<>();
+        updates.put(p2Id, new org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate(
+                null, org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState.initial().atOffset(p2Tso)));
+        stream.unprotectedUpdateStreamUpdate(
+                new org.apache.doris.catalog.stream.OlapTableStreamUpdate(updates), System.currentTimeMillis());
+
+        ConnectContext connectContext = newConnectContext();
+        IvmIncrRefreshContext refreshCtx = new IvmIncrRefreshContext(mtmv, connectContext, null, false);
+        IvmDeltaRewriteState singleState = IvmDeltaRewriteState.forUniqueKeys(
+                scan, refreshCtx, 1L, java.util.Collections.emptyMap());
+        Assertions.assertFalse(singleState.hasDuplicateBaseTable());
+        Optional<org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan> deltaScanOpt =
+                singleState.createDeltaScan(scan);
+        Assertions.assertTrue(deltaScanOpt.isPresent());
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
+
+        // Cloud pinned read state: if p2 also received a concurrent commit in the pinned snapshot,
+        // collectDeltaPartitionsFromPlan must include both p1 and p2 from the same pinned snapshot.
+        org.apache.doris.catalog.stream.OlapTableStreamWrapper wrapper = deltaScanOpt.get().getTable();
+        org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB p1CloudState =
+                org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(p1Id)
+                        .setVisibleVersion(2L)
+                        .setEndTso(100L)
+                        .setOffsetState(org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB
+                                .TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(50L)
+                        .build();
+        org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB p2CloudState =
+                org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(p2Id)
+                        .setVisibleVersion(2L)
+                        .setEndTso(200L)
+                        .setOffsetState(org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB
+                                .TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(100L)
+                        .build();
+        wrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1CloudState, p2Id, p2CloudState));
+        Assertions.assertEquals(ImmutableSet.of(p1Id, p2Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
+
+        // Self-join on the same base table must mark hasDuplicateBaseTable = true.
+        LogicalOlapScan scanCopy = new LogicalOlapScan(
+                org.apache.doris.nereids.util.PlanConstructor.getNextRelationId(), table, ImmutableList.of("test_db"));
+        LogicalJoin<?, ?> selfJoin = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(scan.getOutput().get(0), scanCopy.getOutput().get(0))),
+                scan, scanCopy, JoinReorderContext.EMPTY);
+        IvmDeltaRewriteState selfJoinState = IvmDeltaRewriteState.forUniqueKeys(
+                selfJoin, refreshCtx, 1L, java.util.Collections.emptyMap());
+        Assertions.assertTrue(selfJoinState.hasDuplicateBaseTable());
     }
 
     private static final class AggRewriteResult {

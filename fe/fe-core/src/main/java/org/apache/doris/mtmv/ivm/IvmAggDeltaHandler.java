@@ -19,6 +19,11 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Config;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggApplyContext;
 import org.apache.doris.mtmv.ivm.agg.IvmAggDeltaSlotRef;
 import org.apache.doris.mtmv.ivm.agg.IvmAggExpressionBuilder;
@@ -49,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
@@ -322,6 +328,20 @@ class IvmAggDeltaHandler {
             DeltaPlanParts delta, IvmAggMeta aggMeta, IvmIncrRefreshContext ctx,
             IvmDeltaRewriteState rewriteState, int maxDeltaIndex) {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
+        boolean isDryRun = ctx.getConnectContext() != null
+                && ctx.getConnectContext().getStatementContext() != null
+                && ctx.getConnectContext().getStatementContext().getIvmRewriteContext()
+                        .map(IvmRewriteContext::isDryRun)
+                        .orElse(false);
+        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable() && !isDryRun) {
+            if (Config.isNotCloudMode()) {
+                rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv());
+            } else if (ctx.getRewriteResult() != null) {
+                // In cloud mode, defer MV partition pruning until CloudTableStreamReadStateHook
+                // has pinned the authoritative Meta Service read snapshot on all stream scans.
+                ctx.getRewriteResult().setCanPruneApplyMvPartitions(true);
+            }
+        }
         LogicalPlan mvPlan = BindRelation.checkAndAddDeleteSignFilter(
                 rawMvScan, ctx.getConnectContext(), ctx.getMtmv());
         Slot mvRowId = helper.findSlotByName(rawMvScan.getOutput(), Column.IVM_ROW_ID_COL);
@@ -580,6 +600,114 @@ class IvmAggDeltaHandler {
             }
         }
         return -1;
+    }
+
+    /**
+     * Prunes the MV apply scan's selected partitions using the pinned delta stream scans in the
+     * rewritten incremental refresh plan. Called from {@code IvmIncrRefreshMTMV} after cloud read
+     * states have been installed so that the apply scan's partition restriction is derived from
+     * the exact same Meta Service snapshot as the delta scans.
+     */
+    public static Plan pruneApplyMvPartitions(Plan plan, MTMV mtmv) {
+        if (plan == null || mtmv == null || mtmv.getPartitionIds().size() <= 1) {
+            return plan;
+        }
+        return rewriteApplyJoinMvScan(plan, mtmv);
+    }
+
+    private static Plan rewriteApplyJoinMvScan(Plan plan, MTMV mtmv) {
+        if (plan instanceof LogicalJoin) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            if (join.getJoinType() == JoinType.RIGHT_OUTER_JOIN
+                    && containsMvScan(join.left(), mtmv.getId())) {
+                Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(join.right(), mtmv);
+                if (!affected.isPresent()) {
+                    return plan;
+                }
+                Plan prunedLeft = replaceMvScanPartitions(join.left(), mtmv.getId(), affected.get());
+                return join.withChildren(ImmutableList.of(prunedLeft, join.right()));
+            }
+        }
+        List<Plan> children = plan.children();
+        if (children.isEmpty()) {
+            return plan;
+        }
+        boolean changed = false;
+        List<Plan> newChildren = new ArrayList<>(children.size());
+        for (Plan child : children) {
+            Plan rewritten = rewriteApplyJoinMvScan(child, mtmv);
+            if (rewritten != child) {
+                changed = true;
+            }
+            newChildren.add(rewritten);
+        }
+        return changed ? plan.withChildren(newChildren) : plan;
+    }
+
+    private static boolean containsMvScan(Plan plan, long mtmvId) {
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            return ((LogicalOlapScan) plan).getTable().getId() == mtmvId;
+        }
+        for (Plan child : plan.children()) {
+            if (containsMvScan(child, mtmvId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Plan replaceMvScanPartitions(Plan plan, long mtmvId, List<Long> affectedMvPartitionIds) {
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            LogicalOlapScan scan = (LogicalOlapScan) plan;
+            if (scan.getTable().getId() == mtmvId) {
+                return scan.withSelectedPartitionIds(affectedMvPartitionIds);
+            }
+            return plan;
+        }
+        List<Plan> children = plan.children();
+        if (children.isEmpty()) {
+            return plan;
+        }
+        boolean changed = false;
+        List<Plan> newChildren = new ArrayList<>(children.size());
+        for (Plan child : children) {
+            Plan rewritten = replaceMvScanPartitions(child, mtmvId, affectedMvPartitionIds);
+            if (rewritten != child) {
+                changed = true;
+            }
+            newChildren.add(rewritten);
+        }
+        return changed ? plan.withChildren(newChildren) : plan;
+    }
+
+    private static LogicalOlapScan pruneMvScanPartitions(LogicalOlapScan rawMvScan, Plan deltaPlan, MTMV mtmv) {
+        Optional<List<Long>> affected = resolveAffectedMvPartitionIdsFromDelta(deltaPlan, mtmv);
+        return affected.map(rawMvScan::withSelectedPartitionIds).orElse(rawMvScan);
+    }
+
+    private static Optional<List<Long>> resolveAffectedMvPartitionIdsFromDelta(Plan deltaPlan, MTMV mtmv) {
+        Map<OlapTable, Set<Long>> deltaPartitionsByTable = collectDeltaPartitionsFromPlan(deltaPlan);
+        return MTMVPartitionUtil.resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable);
+    }
+
+    static Map<OlapTable, Set<Long>> collectDeltaPartitionsFromPlan(Plan deltaPlan) {
+        Map<OlapTable, Set<Long>> deltaPartitionsByTable = new LinkedHashMap<>();
+        deltaPlan.foreach(node -> {
+            if (!(node instanceof LogicalOlapTableStreamScan)) {
+                return;
+            }
+            LogicalOlapTableStreamScan streamScan = (LogicalOlapTableStreamScan) node;
+            if (streamScan.getReadMode() != StreamReadMode.INCREMENTAL) {
+                return;
+            }
+            OlapTableStreamWrapper wrapper = streamScan.getTable();
+            List<Long> unconsumed = wrapper.filterUnconsumedPartitionIds(streamScan.getSelectedPartitionIds());
+            if (!unconsumed.isEmpty()) {
+                deltaPartitionsByTable.computeIfAbsent(wrapper.getBaseTable(), k -> new LinkedHashSet<>())
+                        .addAll(unconsumed);
+            }
+        });
+        return deltaPartitionsByTable;
     }
 
 }
