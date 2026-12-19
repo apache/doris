@@ -83,6 +83,9 @@ jobs:
           wget https://github.com/Kitware/CMake/releases/download/v3.25.3/cmake-3.25.3-macos-universal.tar.gz
           tar -xzf cmake-3.25.3-macos-universal.tar.gz
           sudo cp -r cmake-3.25.3-macos-universal/CMake.app/Contents/* /usr/local/
+          # Hadoop's Maven plugin runs cmake from PATH on a thirdparty rebuild.
+          # Match build-thirdparty.yml so CMake 4 accepts Hadoop's 3.1 minimum.
+          export CMAKE_POLICY_VERSION_MINIMUM=3.10
           export CUSTOM_CMAKE=/usr/local/bin/cmake
           "${CUSTOM_CMAKE}" --version
 
