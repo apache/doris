@@ -134,8 +134,8 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
         std::string file1 = kTestDir + "/copy_obj1";
         {
             std::unique_ptr<segment_v2::ZoneMapIndexWriter> builder(nullptr);
-            static_cast<void>(
-                    segment_v2::ZoneMapIndexWriter::create(int_data_type_ptr, int_field, builder));
+            static_cast<void>(segment_v2::ZoneMapIndexWriter::create(
+                    int_data_type_ptr, int_field, builder, segment_v2::ZoneMapFormat::LEGACY));
             for (int i = 0; i < 100; i++) {
                 builder->add_values((const uint8_t*)&i, 1);
             }
@@ -143,7 +143,7 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
             {
                 io::FileWriterPtr file_writer;
                 EXPECT_TRUE(fs->create_file(file1, &file_writer).ok());
-                EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta1).ok());
+                EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta1).ok());
                 EXPECT_TRUE(file_writer->close().ok());
             }
         }
@@ -153,8 +153,8 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
         io::FileReaderSPtr file_reader;
         EXPECT_TRUE(fs->open_file(file1, &file_reader).ok());
         segment_v2::ZoneMapIndexReader zonemap_col_reader(
-                file_reader, index_meta1.zone_map_index().page_zone_maps());
-        Status status = zonemap_col_reader.load(true, false);
+                file_reader, index_meta1.zone_map_index().page_zone_maps(), int_data_type_ptr);
+        ASSERT_TRUE(zonemap_col_reader.load(true, false).ok());
 
         int mem_size = zonemap_col_reader.get_metadata_size();
 
@@ -170,8 +170,8 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
         std::string file2 = kTestDir + "/copy_obj2";
         {
             std::unique_ptr<segment_v2::ZoneMapIndexWriter> builder(nullptr);
-            static_cast<void>(
-                    segment_v2::ZoneMapIndexWriter::create(str_data_type_ptr, str_field, builder));
+            static_cast<void>(segment_v2::ZoneMapIndexWriter::create(
+                    str_data_type_ptr, str_field, builder, segment_v2::ZoneMapFormat::LEGACY));
             std::vector<std::string> values1 = {"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"};
             for (auto& value : values1) {
                 Slice slice(value);
@@ -181,7 +181,7 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
             {
                 io::FileWriterPtr file_writer;
                 EXPECT_TRUE(fs->create_file(file2, &file_writer).ok());
-                EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta2).ok());
+                EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta2).ok());
                 EXPECT_TRUE(file_writer->close().ok());
             }
         }
@@ -189,8 +189,8 @@ TEST_F(MetadataAdderTest, meta_load_with_pb_test) {
         io::FileReaderSPtr file_reader2;
         EXPECT_TRUE(fs->open_file(file2, &file_reader2).ok());
         segment_v2::ZoneMapIndexReader zonemap_col_reader2(
-                file_reader2, index_meta2.zone_map_index().page_zone_maps());
-        Status status2 = zonemap_col_reader2.load(true, false);
+                file_reader2, index_meta2.zone_map_index().page_zone_maps(), str_data_type_ptr);
+        ASSERT_TRUE(zonemap_col_reader2.load(true, false).ok());
 
         int mem_size2 = zonemap_col_reader2.get_metadata_size();
 

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
 #include "core/decimal12.h"
@@ -41,7 +42,9 @@
 #include "exprs/function/cast/cast_to_string.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "storage/index/indexed_column_reader.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
@@ -49,6 +52,25 @@
 
 namespace doris {
 namespace segment_v2 {
+
+// Inspect the legacy bytes independently of the decoded cache. In particular,
+// a stored finite float bound can become infinity or NaN after decoding.
+static void read_legacy_protos(const io::FileReaderSPtr& file, const IndexedColumnMetaPB& meta,
+                               std::vector<ZoneMapPB>* maps) {
+    IndexedColumnReader reader(file, meta);
+    ASSERT_TRUE(reader.load(true, false).ok());
+    IndexedColumnIterator iter(&reader);
+    ASSERT_TRUE(iter.seek_to_ordinal(0).ok());
+    MutableColumnPtr column = ColumnString::create();
+    size_t count = reader.num_values();
+    ASSERT_TRUE(iter.next_batch(&count, column).ok());
+    ASSERT_EQ(reader.num_values(), count);
+    maps->resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto bytes = column->get_data_at(i);
+        ASSERT_TRUE((*maps)[i].ParseFromArray(bytes.data, static_cast<int>(bytes.size)));
+    }
+}
 
 class ColumnZoneMapTest : public testing::Test {
 public:
@@ -68,7 +90,8 @@ public:
         auto fs = io::global_local_filesystem();
 
         std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-        static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+        static_cast<void>(
+                ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
         std::vector<std::string> values1 = {"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"};
         for (auto& value : values1) {
             Slice slice(value);
@@ -87,23 +110,37 @@ public:
         }
         static_cast<void>(builder->flush());
         // write out zone map index
-        ColumnIndexMetaPB index_meta;
+        ColumnMetaPB meta;
         {
             io::FileWriterPtr file_writer;
             EXPECT_TRUE(fs->create_file(filename, &file_writer).ok());
-            EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
-            EXPECT_EQ(ZONE_MAP_INDEX, index_meta.type());
+            ASSERT_TRUE(builder->finish(file_writer.get(), &meta).ok());
+            ASSERT_EQ(1, meta.indexes_size());
+            EXPECT_EQ(ZONE_MAP_INDEX, meta.indexes(0).type());
+            EXPECT_FALSE(meta.has_page_zone_map());
             EXPECT_TRUE(file_writer->close().ok());
         }
 
+        const auto& index_meta = meta.indexes(0);
         io::FileReaderSPtr file_reader;
         EXPECT_TRUE(fs->open_file(filename, &file_reader).ok());
-        ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+        ZoneMapIndexReader column_zone_map(
+                file_reader, index_meta.zone_map_index().page_zone_maps(), data_type_ptr);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
-        EXPECT_EQ(3, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        ASSERT_EQ(3, column_zone_map.num_pages());
+        const auto& first = column_zone_map.get_zone_map(0);
+        EXPECT_EQ("aaaa", first.min_value.as_string_view());
+        EXPECT_EQ("ffff", first.max_value.as_string_view());
+        EXPECT_TRUE(column_zone_map.get_zone_map(2).has_null);
+        EXPECT_FALSE(column_zone_map.get_zone_map(2).has_not_null);
+        OlapReaderStatistics repeat;
+        ASSERT_TRUE(column_zone_map.load(true, false, &repeat).ok());
+        EXPECT_EQ(0, repeat.total_pages_num);
+        EXPECT_EQ(&first, &column_zone_map.get_zone_map(0));
+        std::vector<ZoneMapPB> zone_maps;
+        ASSERT_NO_FATAL_FAILURE(read_legacy_protos(
+                file_reader, index_meta.zone_map_index().page_zone_maps(), &zone_maps));
         EXPECT_EQ(3, zone_maps.size());
         EXPECT_EQ("aaaa", zone_maps[0].min());
         EXPECT_EQ("ffff", zone_maps[0].max());
@@ -135,7 +172,8 @@ public:
         const TabletColumn* field = tab_col.get();
 
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
 
         // Create a string longer than MAX_ZONE_MAP_INDEX_SIZE (512)
         std::string short_string = "mmmm";
@@ -178,7 +216,7 @@ public:
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
 
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -206,16 +244,15 @@ public:
         EXPECT_TRUE(_fs->open_file(file_path, &file_reader).ok());
 
         ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+                                           index_meta.zone_map_index().page_zone_maps(), data_type);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(2, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        const auto& zone_maps = column_zone_map.page_zone_maps();
         EXPECT_EQ(2, zone_maps.size());
 
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[0], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[0];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -230,8 +267,7 @@ public:
             }
         }
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[1], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[1];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -261,7 +297,8 @@ public:
         std::string s_less_than_char_len1(length - 1, 'a');
         std::string s_less_than_char_len2(length - 2, 'b');
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
         Slice slices[] = {Slice(s_less_than_char_len1), Slice(s_less_than_char_len2)};
         writer->add_values(reinterpret_cast<const uint8_t*>(&slices), 2);
         if (pass_all) {
@@ -274,7 +311,7 @@ public:
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
 
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -302,16 +339,15 @@ public:
         EXPECT_TRUE(_fs->open_file(file_path, &file_reader).ok());
 
         ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+                                           index_meta.zone_map_index().page_zone_maps(), data_type);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(1, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        const auto& zone_maps = column_zone_map.page_zone_maps();
         EXPECT_EQ(1, zone_maps.size());
 
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[0], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[0];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -349,7 +385,8 @@ public:
         const TabletColumn* field = tab_col.get();
 
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
 
         decimal12_t decimal1 {.integer = 123, .fraction = 456};
         decimal12_t decimal2 {.integer = 223, .fraction = 4567};
@@ -369,7 +406,7 @@ public:
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
 
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -394,16 +431,15 @@ public:
         EXPECT_TRUE(_fs->open_file(file_path, &file_reader).ok());
 
         ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+                                           index_meta.zone_map_index().page_zone_maps(), data_type);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(1, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        const auto& zone_maps = column_zone_map.page_zone_maps();
         EXPECT_EQ(1, zone_maps.size());
 
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[0], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[0];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -437,7 +473,8 @@ public:
         const TabletColumn* field = tab_col.get();
 
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
 
         VecDateTimeValue value1(false, TIME_DATE, 0, 0, 0, 2026, 2, 1);
         VecDateTimeValue value2(false, TIME_DATE, 0, 0, 0, 2026, 2, 2);
@@ -456,7 +493,7 @@ public:
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
 
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -478,16 +515,15 @@ public:
         EXPECT_TRUE(_fs->open_file(file_path, &file_reader).ok());
 
         ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+                                           index_meta.zone_map_index().page_zone_maps(), data_type);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(1, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        const auto& zone_maps = column_zone_map.page_zone_maps();
         EXPECT_EQ(1, zone_maps.size());
 
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[0], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[0];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -518,7 +554,8 @@ public:
         const TabletColumn* field = tab_col.get();
 
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
 
         VecDateTimeValue value1(false, TIME_DATETIME, 18, 12, 10, 2026, 2, 1);
         VecDateTimeValue value2(false, TIME_DATETIME, 18, 13, 0, 2026, 2, 2);
@@ -538,7 +575,7 @@ public:
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
 
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -558,16 +595,15 @@ public:
         EXPECT_TRUE(_fs->open_file(file_path, &file_reader).ok());
 
         ZoneMapIndexReader column_zone_map(file_reader,
-                                           index_meta.zone_map_index().page_zone_maps());
+                                           index_meta.zone_map_index().page_zone_maps(), data_type);
         Status status = column_zone_map.load(true, false);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(1, column_zone_map.num_pages());
-        const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+        const auto& zone_maps = column_zone_map.page_zone_maps();
         EXPECT_EQ(1, zone_maps.size());
 
         {
-            ZoneMap page_zone_map;
-            ASSERT_TRUE(ZoneMap::from_proto(zone_maps[0], data_type, page_zone_map).ok());
+            const auto& page_zone_map = zone_maps[0];
             EXPECT_EQ(page_zone_map.has_null, false);
             EXPECT_EQ(page_zone_map.has_not_null, true);
             EXPECT_EQ(page_zone_map.pass_all, pass_all);
@@ -605,7 +641,9 @@ public:
         auto data_type = DataTypeFactory::instance().create_data_type(PType, false, 0, 0, length);
 
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, tab_col.get(), writer).ok());
+        ASSERT_TRUE(
+                ZoneMapIndexWriter::create(data_type, tab_col.get(), writer, ZoneMapFormat::LEGACY)
+                        .ok());
         Slice slices[] = {Slice(value), Slice(value)};
         writer->add_values(reinterpret_cast<const uint8_t*>(slices), 2);
         ASSERT_TRUE(writer->flush().ok());
@@ -614,7 +652,7 @@ public:
         io::FileWriterPtr file_writer;
         ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
         ColumnIndexMetaPB index_meta;
-        ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+        ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
         ASSERT_TRUE(file_writer->close().ok());
 
         // The bytes on disk always carry the '\0'; only the parse back can lose it.
@@ -661,7 +699,8 @@ TEST_F(ColumnZoneMapTest, NormalTestIntPage) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_INT, false);
 
     std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-    static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+    static_cast<void>(
+            ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
     std::vector<int> values1 = {1, 10, 11, 20, 21, 22};
     for (auto value : values1) {
         builder->add_values((const uint8_t*)&value, 1);
@@ -680,18 +719,21 @@ TEST_F(ColumnZoneMapTest, NormalTestIntPage) {
     {
         io::FileWriterPtr file_writer;
         EXPECT_TRUE(fs->create_file(filename, &file_writer).ok());
-        EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
+        EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok());
         EXPECT_EQ(ZONE_MAP_INDEX, index_meta.type());
         EXPECT_TRUE(file_writer->close().ok());
     }
 
     io::FileReaderSPtr file_reader;
     EXPECT_TRUE(fs->open_file(filename, &file_reader).ok());
-    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                                       data_type_ptr);
     Status status = column_zone_map.load(true, false);
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(3, column_zone_map.num_pages());
-    const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+    std::vector<ZoneMapPB> zone_maps;
+    ASSERT_NO_FATAL_FAILURE(read_legacy_protos(
+            file_reader, index_meta.zone_map_index().page_zone_maps(), &zone_maps));
     EXPECT_EQ(3, zone_maps.size());
 
     EXPECT_EQ(std::to_string(1), zone_maps[0].min());
@@ -708,6 +750,95 @@ TEST_F(ColumnZoneMapTest, NormalTestIntPage) {
     EXPECT_EQ(false, zone_maps[2].has_not_null());
 }
 
+TEST_F(ColumnZoneMapTest, V4BinaryStringPages) {
+    const auto path = kTestDir + "/v4_strings";
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    auto type = DataTypeFactory::instance().create_data_type(TYPE_VARCHAR, false);
+    std::unique_ptr<ZoneMapIndexWriter> writer;
+    ASSERT_TRUE(ZoneMapIndexWriter::create(type, &column, writer, ZoneMapFormat::V4).ok());
+
+    const std::string binary_value("a\0b", 3);
+    const StringRef strings[] = {StringRef("", 0), StringRef(binary_value)};
+    writer->add_values(reinterpret_cast<const uint8_t*>(strings), 2);
+    ASSERT_TRUE(writer->flush().ok());
+    writer->add_nulls(3);
+    ASSERT_TRUE(writer->flush().ok());
+    std::string long_value(MAX_ZONE_MAP_INDEX_SIZE + 1, 'z');
+    const StringRef long_string(long_value);
+    writer->add_values(reinterpret_cast<const uint8_t*>(&long_string), 1);
+    ASSERT_TRUE(writer->flush().ok());
+
+    ColumnMetaPB meta;
+    io::FileWriterPtr file;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->create_file(path, &file).ok());
+    ASSERT_TRUE(writer->finish(file.get(), &meta).ok());
+    ASSERT_TRUE(file->close().ok());
+    ZoneMap segment_map;
+    ASSERT_TRUE(ZoneMap::from_proto(meta.segment_zone_map(), type, segment_map).ok());
+    EXPECT_EQ(MAX_ZONE_MAP_INDEX_SIZE, segment_map.max_value.as_string_view().size());
+    EXPECT_GT(segment_map.max_value.as_string_view(), long_value);
+
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    ZoneMapIndexReader zonemaps(reader, meta.page_zone_map(), type);
+    ASSERT_TRUE(zonemaps.load(false, false).ok());
+    ASSERT_EQ(3, zonemaps.num_pages());
+
+    const auto& short_page = zonemaps.get_zone_map(0);
+    EXPECT_TRUE(short_page.has_not_null);
+    EXPECT_FALSE(short_page.has_null);
+    EXPECT_TRUE(short_page.min_value.as_string_view().empty());
+    EXPECT_EQ(binary_value, short_page.max_value.as_string_view());
+
+    const auto& null_page = zonemaps.get_zone_map(1);
+    EXPECT_FALSE(null_page.has_not_null);
+    EXPECT_TRUE(null_page.has_null);
+
+    const auto& truncated_page = zonemaps.get_zone_map(2);
+    EXPECT_TRUE(truncated_page.has_not_null);
+    EXPECT_EQ(MAX_ZONE_MAP_INDEX_SIZE, truncated_page.max_value.as_string_view().size());
+    EXPECT_LT(truncated_page.min_value.as_string_view(), long_value);
+    EXPECT_GT(truncated_page.max_value.as_string_view(), long_value);
+}
+
+TEST_F(ColumnZoneMapTest, V4BinaryFloatPages) {
+    const auto path = kTestDir + "/v4_float";
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_DOUBLE);
+    auto type = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, false);
+    std::unique_ptr<ZoneMapIndexWriter> writer;
+    ASSERT_TRUE(ZoneMapIndexWriter::create(type, &column, writer, ZoneMapFormat::V4).ok());
+    const double values[] = {-std::numeric_limits<double>::infinity(), 12.25,
+                             std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()};
+    writer->add_values(reinterpret_cast<const uint8_t*>(values), 4);
+    ASSERT_TRUE(writer->flush().ok());
+    writer->add_values(reinterpret_cast<const uint8_t*>(values + 2), 1);
+    ASSERT_TRUE(writer->flush().ok());
+
+    ColumnMetaPB meta;
+    io::FileWriterPtr file;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->create_file(path, &file).ok());
+    ASSERT_TRUE(writer->finish(file.get(), &meta).ok());
+    ASSERT_TRUE(file->close().ok());
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    ZoneMapIndexReader zonemaps(reader, meta.page_zone_map(), type);
+    ASSERT_TRUE(zonemaps.load(false, false).ok());
+    ASSERT_EQ(2, zonemaps.num_pages());
+
+    const auto& page = zonemaps.get_zone_map(0);
+    EXPECT_FALSE(page.pass_all);
+    EXPECT_TRUE(page.has_nan);
+    EXPECT_TRUE(page.has_positive_inf);
+    EXPECT_EQ(values[0], page.min_value.get<TYPE_DOUBLE>());
+    EXPECT_TRUE(page.max_value.is_nan());
+    EXPECT_TRUE(zonemaps.get_zone_map(1).pass_all);
+}
+
 TEST_F(ColumnZoneMapTest, UuidPage) {
     TabletColumn field;
     field.set_name("uuid");
@@ -720,7 +851,7 @@ TEST_F(ColumnZoneMapTest, UuidPage) {
     auto data_type = DataTypeFactory::instance().create_data_type(TYPE_UUID, true);
 
     std::unique_ptr<ZoneMapIndexWriter> writer;
-    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, &field, writer).ok());
+    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, &field, writer, ZoneMapFormat::LEGACY).ok());
 
     uint128_t values[3];
     ASSERT_TRUE(UUIDValue::from_string(values[0], "00112233-4455-6677-8899-aabbccddeeff"));
@@ -734,7 +865,7 @@ TEST_F(ColumnZoneMapTest, UuidPage) {
     io::FileWriterPtr file_writer;
     ASSERT_TRUE(_fs->create_file(filename, &file_writer).ok());
     ColumnIndexMetaPB index_meta;
-    ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+    ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
     ASSERT_TRUE(file_writer->close().ok());
 
     const auto& segment_zone_map = index_meta.zone_map_index().segment_zone_map();
@@ -827,7 +958,8 @@ TEST_F(ColumnZoneMapTest, NormalTestFloatPage) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_FLOAT, false);
 
     std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-    static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+    static_cast<void>(
+            ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
     std::vector<float> values1 = {
             -std::numeric_limits<float>::infinity(),
             std::numeric_limits<float>::lowest(),
@@ -865,7 +997,7 @@ TEST_F(ColumnZoneMapTest, NormalTestFloatPage) {
     {
         io::FileWriterPtr file_writer;
         EXPECT_TRUE(fs->create_file(filename, &file_writer).ok());
-        EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
+        EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok());
         EXPECT_EQ(ZONE_MAP_INDEX, index_meta.type());
         EXPECT_TRUE(file_writer->close().ok());
     }
@@ -882,11 +1014,14 @@ TEST_F(ColumnZoneMapTest, NormalTestFloatPage) {
     EXPECT_EQ(true, segment_zone_map.has_negative_inf());
     EXPECT_EQ(true, segment_zone_map.has_nan());
 
-    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                                       data_type_ptr);
     Status status = column_zone_map.load(true, false);
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(3, column_zone_map.num_pages());
-    const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+    std::vector<ZoneMapPB> zone_maps;
+    ASSERT_NO_FATAL_FAILURE(read_legacy_protos(
+            file_reader, index_meta.zone_map_index().page_zone_maps(), &zone_maps));
     EXPECT_EQ(3, zone_maps.size());
 
     EXPECT_EQ("-3.4028235e+38", zone_maps[0].min());
@@ -915,7 +1050,8 @@ TEST_F(ColumnZoneMapTest, NormalTestDoublePage) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, false);
 
     std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-    static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+    static_cast<void>(
+            ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
     std::vector<double> values1 = {
             -std::numeric_limits<double>::infinity(),
             std::numeric_limits<double>::lowest(),
@@ -953,7 +1089,7 @@ TEST_F(ColumnZoneMapTest, NormalTestDoublePage) {
     {
         io::FileWriterPtr file_writer;
         EXPECT_TRUE(fs->create_file(filename, &file_writer).ok());
-        EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
+        EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok());
         EXPECT_EQ(ZONE_MAP_INDEX, index_meta.type());
         EXPECT_TRUE(file_writer->close().ok());
     }
@@ -970,11 +1106,14 @@ TEST_F(ColumnZoneMapTest, NormalTestDoublePage) {
     EXPECT_EQ(true, segment_zone_map.has_negative_inf());
     EXPECT_EQ(true, segment_zone_map.has_nan());
 
-    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                                       data_type_ptr);
     Status status = column_zone_map.load(true, false);
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(3, column_zone_map.num_pages());
-    const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+    std::vector<ZoneMapPB> zone_maps;
+    ASSERT_NO_FATAL_FAILURE(read_legacy_protos(
+            file_reader, index_meta.zone_map_index().page_zone_maps(), &zone_maps));
     EXPECT_EQ(3, zone_maps.size());
 
     EXPECT_EQ("-1.7976931348623157e+308", zone_maps[0].min());
@@ -1006,7 +1145,8 @@ TEST_F(ColumnZoneMapTest, DoubleFiniteExtremesRoundTrip) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, false);
 
     std::unique_ptr<ZoneMapIndexWriter> builder;
-    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type_ptr, field, builder).ok());
+    ASSERT_TRUE(
+            ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY).ok());
     // Page holds ONLY finite values (incl. ±DBL_MAX) — no ±inf/NaN — so the
     // has_*_inf / has_nan flags stay false and from_proto must rebuild min/max
     // by parsing the stored strings (exactly the path that broke).
@@ -1026,7 +1166,7 @@ TEST_F(ColumnZoneMapTest, DoubleFiniteExtremesRoundTrip) {
     io::FileWriterPtr file_writer;
     ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
     ColumnIndexMetaPB index_meta;
-    ASSERT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
+    ASSERT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok());
     ASSERT_TRUE(file_writer->close().ok());
 
     const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -1046,11 +1186,11 @@ TEST_F(ColumnZoneMapTest, DoubleFiniteExtremesRoundTrip) {
 
     io::FileReaderSPtr file_reader;
     ASSERT_TRUE(_fs->open_file(file_path, &file_reader).ok());
-    ZoneMapIndexReader reader(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader reader(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                              data_type_ptr);
     ASSERT_TRUE(reader.load(true, false).ok());
     ASSERT_EQ(reader.num_pages(), 1);
-    ZoneMap pzm;
-    ASSERT_TRUE(ZoneMap::from_proto(reader.page_zone_maps()[0], data_type_ptr, pzm).ok());
+    const auto& pzm = reader.get_zone_map(0);
     EXPECT_EQ(pzm.min_value.get<TYPE_DOUBLE>(), std::numeric_limits<double>::lowest());
     EXPECT_EQ(pzm.max_value.get<TYPE_DOUBLE>(), std::numeric_limits<double>::max());
 }
@@ -1216,7 +1356,8 @@ void test_every_value_combination(const std::string& test_dir) {
         std::string filename =
                 fmt::format("{}/every_value_{}_{}", test_dir, is_double ? "double" : "float", mask);
         std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-        static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+        static_cast<void>(
+                ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
         // Stay above zone_map_row_num_threshold so the writer does not invalidate the page for
         // being small, which would hide what is being tested here.
         const size_t rows = config::zone_map_row_num_threshold + 5;
@@ -1230,7 +1371,7 @@ void test_every_value_combination(const std::string& test_dir) {
         {
             io::FileWriterPtr file_writer;
             ASSERT_TRUE(fs->create_file(filename, &file_writer).ok()) << label;
-            ASSERT_TRUE(builder->finish(file_writer.get(), &index_meta).ok()) << label;
+            ASSERT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok()) << label;
             ASSERT_TRUE(file_writer->close().ok()) << label;
         }
 
@@ -1369,7 +1510,8 @@ TEST_F(ColumnZoneMapTest, TimestamptzPage) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false);
 
     std::unique_ptr<ZoneMapIndexWriter> builder(nullptr);
-    static_cast<void>(ZoneMapIndexWriter::create(data_type_ptr, field, builder));
+    static_cast<void>(
+            ZoneMapIndexWriter::create(data_type_ptr, field, builder, ZoneMapFormat::LEGACY));
     cctz::time_zone time_zone = cctz::fixed_time_zone(std::chrono::hours(0));
     TimezoneUtils::load_offsets_to_cache();
     CastParameters params;
@@ -1446,7 +1588,7 @@ TEST_F(ColumnZoneMapTest, TimestamptzPage) {
     {
         io::FileWriterPtr file_writer;
         EXPECT_TRUE(fs->create_file(filename, &file_writer).ok());
-        EXPECT_TRUE(builder->finish(file_writer.get(), &index_meta).ok());
+        EXPECT_TRUE(builder->finish_legacy(file_writer.get(), &index_meta).ok());
         EXPECT_EQ(ZONE_MAP_INDEX, index_meta.type());
         EXPECT_TRUE(file_writer->close().ok());
     }
@@ -1465,11 +1607,14 @@ TEST_F(ColumnZoneMapTest, TimestamptzPage) {
     EXPECT_EQ(true, segment_zone_map.has_null());
     EXPECT_EQ(true, segment_zone_map.has_not_null());
 
-    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader column_zone_map(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                                       data_type_ptr);
     Status status = column_zone_map.load(true, false);
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(5, column_zone_map.num_pages());
-    const std::vector<ZoneMapPB>& zone_maps = column_zone_map.page_zone_maps();
+    std::vector<ZoneMapPB> zone_maps;
+    ASSERT_NO_FATAL_FAILURE(read_legacy_protos(
+            file_reader, index_meta.zone_map_index().page_zone_maps(), &zone_maps));
     EXPECT_EQ(5, zone_maps.size());
 
     // page 1
@@ -1535,7 +1680,8 @@ TEST_F(ColumnZoneMapTest, TimeStampNsWriteReadFilter) {
 
     auto data_type = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMP_NS, false, 0, 9);
     std::unique_ptr<ZoneMapIndexWriter> writer;
-    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, column.get(), writer).ok());
+    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, column.get(), writer, ZoneMapFormat::LEGACY)
+                        .ok());
 
     TimeStampNsValue values[] = {
             TimeStampNsValue(std::numeric_limits<int64_t>::min()),
@@ -1557,7 +1703,7 @@ TEST_F(ColumnZoneMapTest, TimeStampNsWriteReadFilter) {
     io::FileWriterPtr file_writer;
     ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
     ColumnIndexMetaPB index_meta;
-    ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+    ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
     ASSERT_TRUE(file_writer->close().ok());
 
     ZoneMap segment_zone_map;
@@ -1571,39 +1717,28 @@ TEST_F(ColumnZoneMapTest, TimeStampNsWriteReadFilter) {
 
     io::FileReaderSPtr file_reader;
     ASSERT_TRUE(_fs->open_file(file_path, &file_reader).ok());
-    ZoneMapIndexReader zone_map_reader(file_reader, index_meta.zone_map_index().page_zone_maps());
+    ZoneMapIndexReader zone_map_reader(file_reader, index_meta.zone_map_index().page_zone_maps(),
+                                       data_type);
     ASSERT_TRUE(zone_map_reader.load(true, false).ok());
     ASSERT_EQ(zone_map_reader.num_pages(), 4);
 
-    ZoneMap leading_null_page_zone_map;
-    ASSERT_TRUE(ZoneMap::from_proto(zone_map_reader.page_zone_maps()[0], data_type,
-                                    leading_null_page_zone_map)
-                        .ok());
+    const auto& leading_null_page_zone_map = zone_map_reader.get_zone_map(0);
     EXPECT_TRUE(leading_null_page_zone_map.has_null);
     EXPECT_FALSE(leading_null_page_zone_map.has_not_null);
 
-    ZoneMap negative_page_zone_map;
-    ASSERT_TRUE(ZoneMap::from_proto(zone_map_reader.page_zone_maps()[1], data_type,
-                                    negative_page_zone_map)
-                        .ok());
+    const auto& negative_page_zone_map = zone_map_reader.get_zone_map(1);
     EXPECT_EQ(negative_page_zone_map.min_value.get<TYPE_TIMESTAMP_NS>(), values[0]);
     EXPECT_EQ(negative_page_zone_map.max_value.get<TYPE_TIMESTAMP_NS>(), values[1]);
     EXPECT_FALSE(negative_page_zone_map.has_null);
     EXPECT_TRUE(negative_page_zone_map.has_not_null);
 
-    ZoneMap nonnegative_page_zone_map;
-    ASSERT_TRUE(ZoneMap::from_proto(zone_map_reader.page_zone_maps()[2], data_type,
-                                    nonnegative_page_zone_map)
-                        .ok());
+    const auto& nonnegative_page_zone_map = zone_map_reader.get_zone_map(2);
     EXPECT_EQ(nonnegative_page_zone_map.min_value.get<TYPE_TIMESTAMP_NS>(), values[2]);
     EXPECT_EQ(nonnegative_page_zone_map.max_value.get<TYPE_TIMESTAMP_NS>(), values[3]);
     EXPECT_TRUE(nonnegative_page_zone_map.has_null);
     EXPECT_TRUE(nonnegative_page_zone_map.has_not_null);
 
-    ZoneMap trailing_null_page_zone_map;
-    ASSERT_TRUE(ZoneMap::from_proto(zone_map_reader.page_zone_maps()[3], data_type,
-                                    trailing_null_page_zone_map)
-                        .ok());
+    const auto& trailing_null_page_zone_map = zone_map_reader.get_zone_map(3);
     EXPECT_TRUE(trailing_null_page_zone_map.has_null);
     EXPECT_FALSE(trailing_null_page_zone_map.has_not_null);
 
@@ -1626,7 +1761,8 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterIntValues_SegmentMinMaxPreserved) {
     auto data_type_ptr = DataTypeFactory::instance().create_data_type(TYPE_INT, false);
 
     std::unique_ptr<ZoneMapIndexWriter> writer;
-    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type_ptr, field, writer).ok());
+    ASSERT_TRUE(
+            ZoneMapIndexWriter::create(data_type_ptr, field, writer, ZoneMapFormat::LEGACY).ok());
 
     // Page 1: integers spanning [100, 200].
     std::vector<int32_t> values = {100, 150, 200};
@@ -1645,7 +1781,7 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterIntValues_SegmentMinMaxPreserved) {
     io::FileWriterPtr file_writer;
     ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
     ColumnIndexMetaPB index_meta;
-    ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+    ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
     ASSERT_TRUE(file_writer->close().ok());
 
     const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -1668,11 +1804,11 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterIntValues_SegmentMinMaxPreserved) {
 //   * page 2 flush (OLD, no _page_has_minmax guard):
 //       - segment.max("xxx...x") < _page_zone_map.max("xxx...y") -> TRUE
 //       - segment.max gets overwritten to "xxx...y"
-//   * finish():
+//   * finish_legacy():
 //       - modify_index_before_flush(_segment_zone_map) increments again:
 //         "xxx...y" -> "xxx...z"  // double-increment
 // With the guard the page-2 segment merge is skipped, so segment.max
-// stays "xxx...x" and finish() produces the correct single-incremented
+// stays "xxx...x" and finish_legacy() produces the correct single-incremented
 // "xxx...y".
 TEST_F(ColumnZoneMapTest, AllNullPageAfterMaxLenStringPage_NoSegmentMaxDoubleIncrement) {
     auto data_type = DataTypeFactory::instance().create_data_type(TYPE_STRING, true);
@@ -1680,7 +1816,7 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterMaxLenStringPage_NoSegmentMaxDoubleInc
     const TabletColumn* field = &(*tab_col);
 
     std::unique_ptr<ZoneMapIndexWriter> writer;
-    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer).ok());
+    ASSERT_TRUE(ZoneMapIndexWriter::create(data_type, field, writer, ZoneMapFormat::LEGACY).ok());
 
     // Page 1: one string of exactly MAX_ZONE_MAP_INDEX_SIZE bytes, all 'x'.
     std::string long_x(MAX_ZONE_MAP_INDEX_SIZE, 'x');
@@ -1696,7 +1832,7 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterMaxLenStringPage_NoSegmentMaxDoubleInc
     io::FileWriterPtr file_writer;
     ASSERT_TRUE(_fs->create_file(file_path, &file_writer).ok());
     ColumnIndexMetaPB index_meta;
-    ASSERT_TRUE(writer->finish(file_writer.get(), &index_meta).ok());
+    ASSERT_TRUE(writer->finish_legacy(file_writer.get(), &index_meta).ok());
     ASSERT_TRUE(file_writer->close().ok());
 
     const auto& seg_zm = index_meta.zone_map_index().segment_zone_map();
@@ -1714,7 +1850,7 @@ TEST_F(ColumnZoneMapTest, AllNullPageAfterMaxLenStringPage_NoSegmentMaxDoubleInc
     EXPECT_EQ(seg_zm.max(), expected_max)
             << "BUG: all-null page 2 merged the already-modified "
                "_page_zone_map.max_value into _segment_zone_map.max_value, "
-               "causing finish() to increment the last byte a second time.";
+               "causing finish_legacy() to increment the last byte a second time.";
     EXPECT_EQ(static_cast<unsigned char>(seg_zm.max().back()), static_cast<unsigned char>('y'));
 }
 
@@ -1742,7 +1878,9 @@ TEST_F(ColumnZoneMapTest, WriterRaisesEveryCutMax) {
     };
     auto raise_max = [&](const std::string& value) {
         std::unique_ptr<ZoneMapIndexWriter> writer;
-        EXPECT_TRUE(ZoneMapIndexWriter::create(data_type, tab_col.get(), writer).ok());
+        EXPECT_TRUE(
+                ZoneMapIndexWriter::create(data_type, tab_col.get(), writer, ZoneMapFormat::LEGACY)
+                        .ok());
         segment_v2::ZoneMap zone_map;
         zone_map.min_value = Field::create_field<TYPE_STRING>(value);
         zone_map.max_value = Field::create_field<TYPE_STRING>(value);

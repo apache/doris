@@ -452,7 +452,7 @@ TEST_F(SegmentIteratorExprZonemapTest, StatisticsIteratorFallsBackWithoutZoneMap
                                                      &value_reader);
     ASSERT_TRUE(st.ok()) << st;
     ASSERT_NE(nullptr, value_reader);
-    ASSERT_FALSE(value_reader->has_zone_map());
+    ASSERT_FALSE(value_reader->has_segment_zone_map());
 
     for (auto agg_type : {TPushAggOp::MINMAX, TPushAggOp::MIX}) {
         SCOPED_TRACE(agg_type);

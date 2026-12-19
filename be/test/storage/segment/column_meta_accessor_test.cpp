@@ -27,9 +27,17 @@
 #include "common/consts.h"
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/runtime_state.h"
+#include "storage/index/zone_map/zone_map_index.h"
+#include "storage/iterator/vgeneric_iterators.h"
+#include "storage/olap_common.h"
+#include "storage/olap_define.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_iterator.h"
 #include "storage/segment/vertical_segment_writer.h"
+#include "storage/tablet/tablet_schema_helper.h"
 #include "util/coding.h"
 
 using namespace doris;
@@ -691,6 +699,137 @@ TEST(ColumnMetaAccessorTest, FooterSizeWithManyColumnsExternalVsInline) {
 
     // External layout should significantly reduce the proto size of the footer.
     EXPECT_LT(external_footer_size, inline_footer_size / 10);
+}
+
+static void check_zone_map_round_trip(TabletStorageFormatPB format) {
+    const bool v4 = format == TABLET_STORAGE_FORMAT_V3;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->delete_directory(kTestDir).ok());
+    ASSERT_TRUE(fs->create_directory(kTestDir).ok());
+
+    auto column = std::make_shared<TabletColumn>();
+    column->_unique_id = 0;
+    column->_col_name = "k";
+    column->_type = FieldType::OLAP_FIELD_TYPE_INT;
+    column->_is_key = true;
+    column->_is_nullable = false;
+    column->_length = 4;
+    column->_index_length = 4;
+    auto schema = create_schema({column}, DUP_KEYS);
+    schema->set_storage_format(format);
+    schema->set_storage_page_size(4096);
+    VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = false;
+
+    constexpr size_t rows = 2500;
+    std::shared_ptr<Segment> segment;
+    std::string path;
+    build_segment(
+            opts, schema, 0, schema, rows,
+            [](size_t row, int, Field& out) {
+                out = Field::create_field<TYPE_INT>(static_cast<int32_t>(row) - 100);
+            },
+            &segment, std::string(kTestDir), &path);
+
+    ASSERT_NE(segment, nullptr);
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    SegmentFooterPB footer;
+    ASSERT_TRUE(read_footer_from_file(reader, &footer).ok());
+    ASSERT_EQ(v4 ? SEGMENT_FOOTER_VERSION_V4 : SEGMENT_FOOTER_VERSION_V2_BASELINE,
+              footer.version());
+    ASSERT_EQ(rows, footer.num_rows());
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(footer, reader).ok());
+    ColumnMetaPB meta;
+    ASSERT_TRUE(accessor.get_column_meta_by_uid(footer, 0, &meta, nullptr, nullptr).ok());
+    ASSERT_EQ(v4, meta.has_segment_zone_map());
+    ASSERT_EQ(v4, meta.has_page_zone_map());
+    bool legacy_index = false;
+    for (const auto& index : meta.indexes()) {
+        legacy_index |= index.type() == ZONE_MAP_INDEX;
+    }
+    EXPECT_EQ(!v4, legacy_index);
+    std::shared_ptr<ColumnReader> column_reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, rows, reader, &column_reader).ok());
+    ASSERT_TRUE(column_reader->has_segment_zone_map());
+    ASSERT_TRUE(column_reader->has_page_zone_map());
+    const auto& whole = column_reader->get_segment_zone_map();
+    EXPECT_EQ(-100, whole.min_value.get<TYPE_INT>());
+    EXPECT_EQ(2399, whole.max_value.get<TYPE_INT>());
+    EXPECT_EQ(&whole, &column_reader->get_segment_zone_map());
+
+    OlapReaderStatistics first_load;
+    ColumnIteratorOptions iter_opts {
+            .file_reader = reader.get(), .stats = &first_load, .io_ctx = {}};
+    const std::vector<doris::segment_v2::ZoneMap>* pages = nullptr;
+    ASSERT_TRUE(column_reader->get_page_zone_maps(iter_opts, &pages).ok());
+    if (v4) {
+        EXPECT_EQ(1, first_load.total_pages_num);
+    }
+    ASSERT_NE(nullptr, pages);
+    ASSERT_EQ(3, pages->size());
+    const auto& page = (*pages)[1];
+    EXPECT_EQ(924, page.min_value.get<TYPE_INT>());
+    EXPECT_EQ(1947, page.max_value.get<TYPE_INT>());
+
+    OlapReaderStatistics second_load;
+    iter_opts.stats = &second_load;
+    ASSERT_TRUE(column_reader->get_page_zone_maps(iter_opts, &pages).ok());
+    EXPECT_EQ(0, second_load.total_pages_num);
+    EXPECT_EQ(&page, &(*pages)[1]);
+}
+
+TEST(ColumnMetaAccessorTest, V4BinaryZoneMapRoundTrip) {
+    check_zone_map_round_trip(TABLET_STORAGE_FORMAT_V3);
+}
+
+TEST(ColumnMetaAccessorTest, LegacyZoneMapRoundTrip) {
+    check_zone_map_round_trip(TABLET_STORAGE_FORMAT_V2);
+}
+
+TEST(ColumnMetaAccessorTest, StringZoneMapMinMaxBoundary) {
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->delete_directory(kTestDir).ok());
+    ASSERT_TRUE(fs->create_directory(kTestDir).ok());
+    auto schema = create_schema({create_varchar_key(0, false, 1024)}, DUP_KEYS);
+    schema->set_storage_format(TABLET_STORAGE_FORMAT_V3);
+    auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+    RuntimeState state;
+    constexpr size_t limit = MAX_ZONE_MAP_INDEX_SIZE;
+    for (size_t length : {limit - 1, limit, limit + 1}) {
+        SCOPED_TRACE(length);
+        std::shared_ptr<Segment> segment;
+        std::string max_value(length, 'z');
+        if (length == limit) {
+            // Carry turns the final byte into NUL. VARCHAR must retain all 512 bytes.
+            max_value.back() = static_cast<char>(0xff);
+        }
+        build_segment(
+                {}, schema, length, schema, 2,
+                [&](size_t row, int, Field& out) {
+                    out = Field::create_field<TYPE_VARCHAR>(row == 0 ? "a" : max_value);
+                },
+                &segment, std::string(kTestDir));
+        ASSERT_NE(segment, nullptr);
+        OlapReaderStatistics stats;
+        StorageReadOptions options(stats);
+        options.runtime_state = &state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.push_down_agg_type_opt = TPushAggOp::MINMAX;
+        std::unique_ptr<RowwiseIterator> iter;
+        ASSERT_TRUE(segment->new_iterator(read_schema, options, &iter).ok());
+        // Even an exact-length maximum is incremented by the writer.
+        if (length < limit) {
+            EXPECT_NE(nullptr, dynamic_cast<VStatisticsIterator*>(iter.get()));
+        } else {
+            ASSERT_NE(nullptr, dynamic_cast<SegmentIterator*>(iter.get()));
+            Block block = read_schema->create_read_block();
+            ASSERT_TRUE(iter->next_batch(&block).ok());
+            ASSERT_EQ(2, block.rows());
+            EXPECT_EQ(max_value, block.get_by_position(0).column->get_data_at(1).to_string());
+        }
+    }
 }
 
 TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {

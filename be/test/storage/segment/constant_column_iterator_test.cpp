@@ -130,19 +130,18 @@ void expect_same_field(const Field& expected, const Field& actual) {
 
 void assert_constant_pipeline(const TabletColumn& column, const Field& field) {
     ConstantColumnReader reader(field, column.type());
-    EXPECT_TRUE(reader.has_zone_map());
+    EXPECT_TRUE(reader.has_segment_zone_map());
+    EXPECT_FALSE(reader.has_page_zone_map());
     EXPECT_EQ(column.type(), reader.get_meta_type());
 
-    segment_v2::ZoneMap zone_map;
-    auto st = reader.get_segment_zone_map(&zone_map);
-    ASSERT_TRUE(st.ok()) << st;
+    const auto& zone_map = reader.get_segment_zone_map();
     expect_same_field(field, zone_map.min_value);
     expect_same_field(field, zone_map.max_value);
     EXPECT_EQ(field.is_null(), zone_map.has_null);
     EXPECT_EQ(!field.is_null(), zone_map.has_not_null);
 
     ColumnIteratorUPtr iterator;
-    st = reader.new_iterator(&iterator, &column, nullptr);
+    auto st = reader.new_iterator(&iterator, &column, nullptr);
     ASSERT_TRUE(st.ok()) << st;
     auto data_type = column.get_vec_type();
     ASSERT_NE(nullptr, data_type);
@@ -177,12 +176,11 @@ TEST_F(ConstantColumnIteratorTest, ConstantColumnReaderExposesConstantValue) {
     const int64_t kValue = 8888;
     std::shared_ptr<ColumnReader> reader = std::make_shared<ConstantColumnReader>(
             Field::create_field<TYPE_BIGINT>(kValue), FieldType::OLAP_FIELD_TYPE_BIGINT);
-    EXPECT_TRUE(reader->has_zone_map());
+    EXPECT_TRUE(reader->has_segment_zone_map());
+    EXPECT_FALSE(reader->has_page_zone_map());
     EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_BIGINT, reader->get_meta_type());
 
-    segment_v2::ZoneMap zone_map;
-    auto st = reader->get_segment_zone_map(&zone_map);
-    ASSERT_TRUE(st.ok()) << st;
+    const auto& zone_map = reader->get_segment_zone_map();
     EXPECT_EQ(kValue, zone_map.min_value.get<TYPE_BIGINT>());
     EXPECT_EQ(kValue, zone_map.max_value.get<TYPE_BIGINT>());
     EXPECT_TRUE(zone_map.has_not_null);
@@ -190,7 +188,7 @@ TEST_F(ConstantColumnIteratorTest, ConstantColumnReaderExposesConstantValue) {
     TabletColumn column;
     column.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
     ColumnIteratorUPtr iter;
-    st = reader->new_iterator(&iter, &column);
+    auto st = reader->new_iterator(&iter, &column);
     ASSERT_TRUE(st.ok()) << st;
 
     MutableColumnPtr dst = ColumnVector<TYPE_BIGINT>::create();
@@ -218,18 +216,13 @@ TEST_F(ConstantColumnIteratorTest, MatchConditionUsesConstantZoneMap) {
         return SingleColumnBlockPredicate::create_unique(pred);
     };
 
-    bool matched = false;
     AndBlockColumnPredicate keep;
     keep.add_column_predicate(make_gt_predicate(kValue - 1));
-    auto st = reader.match_condition(&keep, &matched);
-    ASSERT_TRUE(st.ok()) << st;
-    EXPECT_TRUE(matched);
+    EXPECT_TRUE(reader.match_condition(&keep));
 
     AndBlockColumnPredicate prune;
     prune.add_column_predicate(make_gt_predicate(kValue));
-    st = reader.match_condition(&prune, &matched);
-    ASSERT_TRUE(st.ok()) << st;
-    EXPECT_FALSE(matched);
+    EXPECT_FALSE(reader.match_condition(&prune));
 }
 
 // next_batch fills every row with the constant value, advances the ordinal,
@@ -797,9 +790,7 @@ TEST_F(ConstantColumnIteratorTest, NullableAggStateUsesNullReaderIteratorAndZone
     ASSERT_TRUE(field.is_null());
 
     ConstantColumnReader reader(field, column.type());
-    segment_v2::ZoneMap zone_map;
-    st = reader.get_segment_zone_map(&zone_map);
-    ASSERT_TRUE(st.ok()) << st;
+    const auto& zone_map = reader.get_segment_zone_map();
     EXPECT_TRUE(zone_map.min_value.is_null());
     EXPECT_TRUE(zone_map.max_value.is_null());
     EXPECT_TRUE(zone_map.has_null);
