@@ -149,6 +149,16 @@ Do not use `--pull` on a component build that consumes a locally built base.
   standalone CLI from the Operator release that matches the target CRDs and
   controller.
 
+## Running FE and BE with docker run or docker compose
+
+Without Kubernetes, the FE and BE images start through `init_fe.sh` and
+`entry_point.sh`, which register the node from `FE_SERVERS`, `FE_ID` and
+`BE_ADDR`. When these addresses are host names, such as compose service names,
+the cluster runs in FQDN mode, and no container IP has to be pinned.
+`FE_CONFIG_EXTRA`, `BE_CONFIG_EXTRA` and `FE_HEAP` set configuration from the
+environment. For a three-FE, three-BE compose file and its details, see
+[docker-compose-demo/build-cluster](docker-compose-demo/build-cluster/README.md).
+
 ## Running FE, BE and Meta Service without root
 
 The standalone FE, BE and MS images run as `doris` (`10001:10001`) by default.
