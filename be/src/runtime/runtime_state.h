@@ -930,28 +930,28 @@ private:
     std::vector<std::string> _error_log;
 
     // _error_log[_unreported_error_idx+] has been not reported to the coordinator.
-    int _unreported_error_idx;
+    int _unreported_error_idx = 0;
 
     // Username of user that is executing the query to which this RuntimeState belongs.
     std::string _user;
 
     //Query-global timestamp_ms
-    int64_t _timestamp_ms;
-    int32_t _nano_seconds;
+    int64_t _timestamp_ms = 0;
+    int32_t _nano_seconds = 0;
     std::string _timezone;
     cctz::time_zone _timezone_obj;
     std::string _lc_time_names;
 
     TUniqueId _query_id;
     // fragment id for each TPipelineFragmentParams
-    int32_t _fragment_id;
+    int32_t _fragment_id = -1;
     TUniqueId _fragment_instance_id;
     TQueryOptions _query_options;
     ExecEnv* _exec_env = nullptr;
 
     AtomicStatus _exec_status;
 
-    int _per_fragment_instance_idx;
+    int _per_fragment_instance_idx = 0;
     int _num_per_fragment_instances = 0;
     int _load_stream_per_node = 0;
     int _total_load_streams = 0;
@@ -961,24 +961,24 @@ private:
     int64_t _backend_id = -1;
 
     // used as send id
-    int _be_number;
+    int _be_number = 0;
 
     // put here to collect files??
     std::vector<std::string> _output_files;
-    std::atomic<int64_t> _num_rows_load_total;      // total rows read from source
-    std::atomic<int64_t> _num_rows_load_filtered;   // unqualified rows
-    std::atomic<int64_t> _num_rows_load_unselected; // rows filtered by predicates
-    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update;
-    std::atomic<int64_t> _num_print_error_rows;
+    std::atomic<int64_t> _num_rows_load_total {0};      // total rows read from source
+    std::atomic<int64_t> _num_rows_load_filtered {0};   // unqualified rows
+    std::atomic<int64_t> _num_rows_load_unselected {0}; // rows filtered by predicates
+    std::atomic<int64_t> _num_rows_filtered_in_strict_mode_partial_update {0};
+    std::atomic<int64_t> _num_print_error_rows {0};
 
-    std::atomic<int64_t> _num_bytes_load_total; // total bytes read from source
-    std::atomic<int64_t> _num_finished_scan_range;
+    std::atomic<int64_t> _num_bytes_load_total {0}; // total bytes read from source
+    std::atomic<int64_t> _num_finished_scan_range {0};
 
     std::vector<std::string> _export_output_files;
     std::string _import_label;
     std::string _db_name;
     std::string _load_dir;
-    int64_t _load_job_id;
+    int64_t _load_job_id = -1;
     int64_t _wal_id = -1;
     size_t _content_length = 0;
 

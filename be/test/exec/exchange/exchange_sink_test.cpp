@@ -17,10 +17,16 @@
 
 #include "exec/exchange/exchange_sink_test.h"
 
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <new>
+#include <string>
 
+#include "exec/exchange/vdata_stream_sender.h"
 #include "exec/operator/exchange_sink_buffer.h"
 
 namespace doris {
@@ -231,6 +237,21 @@ TEST_F(ExchangeSinkTest, test_queue_size) {
         EXPECT_EQ(buffer->_rpc_instances[dest_ins_id_2]->rpc_channel_is_turn_off, true);
         EXPECT_EQ(buffer->_rpc_instances[dest_ins_id_3]->rpc_channel_is_turn_off, false);
         clear_all_done();
+    }
+}
+
+TEST_F(ExchangeSinkTest, test_channel_initializes_be_number_before_open) {
+    auto state = std::make_shared<MockRuntimeState>();
+    auto sink = ExchangeSinkLocalState::create_shared(state.get());
+
+    for (uint8_t pattern : {uint8_t {0x5A}, uint8_t {0xA5}}) {
+        alignas(Channel) unsigned char storage[sizeof(Channel)];
+        std::memset(storage, pattern, sizeof(storage));
+        auto* channel = ::new (static_cast<void*>(storage))
+                Channel(sink.get(), TNetworkAddress {}, dest_fragment_ins_id_1, 0);
+        EXPECT_EQ(channel->_be_number, 0);
+        EXPECT_NE(channel->debug_string().find("_be_number: 0"), std::string::npos);
+        channel->~Channel();
     }
 }
 
