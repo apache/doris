@@ -120,6 +120,7 @@ public:
                                   int64_t row_num) const override;
 
     std::string to_olap_string(const Field& field) const override;
+    Status from_zonemap_string(const std::string& str, Field& field) const override;
 
 protected:
     Status from_olap_string(const std::string& str, Field& field,

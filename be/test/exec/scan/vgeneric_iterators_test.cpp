@@ -33,6 +33,7 @@
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type.h"
 #include "core/field.h"
+#include "core/value/vdatetime_value.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -324,7 +325,7 @@ protected:
     }
     void TearDown() override { EXPECT_TRUE(_fs->delete_directory(kTestDir).ok()); }
 
-    static TabletSchemaSPtr make_schema() {
+    static TabletSchemaSPtr make_schema(FieldType value_type = FieldType::OLAP_FIELD_TYPE_VARCHAR) {
         auto tablet_schema = std::make_shared<TabletSchema>();
         TabletColumn key;
         key.set_name("c1");
@@ -339,8 +340,8 @@ protected:
         TabletColumn value;
         value.set_name("c2");
         value.set_unique_id(1);
-        value.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
-        value.set_length(65535);
+        value.set_type(value_type);
+        value.set_length(value_type == FieldType::OLAP_FIELD_TYPE_VARCHAR ? 65535 : 4);
         value.set_is_key(false);
         value.set_is_nullable(false);
         value.set_aggregation_method(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE);
@@ -422,6 +423,71 @@ protected:
     std::vector<std::unique_ptr<RuntimeState>> _states;
     std::vector<ReadSchemaSPtr> _schemas;
 };
+
+TEST_F(StatisticsIteratorStringBoundsTest, MissingDateBoundSkipsOnlySingleColumnSamples) {
+    auto tablet_schema = make_schema(FieldType::OLAP_FIELD_TYPE_DATEV2);
+    const std::string path = std::string(kTestDir) + "/date.dat";
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(_fs->create_file(path, &file_writer).ok());
+    VerticalSegmentWriterOptions options;
+    TestVerticalSegmentWriter writer(file_writer.get(), 0, tablet_schema, nullptr, nullptr, options,
+                                     nullptr);
+    ASSERT_TRUE(writer.init().ok());
+    RowCursor row;
+    OlapTuple tuple;
+    tuple.add_null();
+    tuple.add_null();
+    ASSERT_TRUE(row.init(tablet_schema, tuple).ok());
+    row.mutable_field(0) = Field::create_field<TYPE_INT>(1);
+    DateV2Value<DateV2ValueType> date;
+    date.unchecked_set_time(2020, 2, 29, 0, 0, 0, 0);
+    row.mutable_field(1) = Field::create_field<TYPE_DATEV2>(date);
+    ASSERT_TRUE(writer.append_row(row).ok());
+    uint64_t index_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    // Reproduce the legacy zero-filled maximum without changing the actual row.
+    for (auto& index : *writer._footer.mutable_columns(1)->mutable_indexes()) {
+        if (index.has_zone_map_index()) {
+            index.mutable_zone_map_index()->mutable_segment_zone_map()->set_max(
+                    std::string(24, '\0'));
+        }
+    }
+    uint64_t file_size = 0;
+    ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+    ASSERT_TRUE(file_writer->close().ok());
+    std::shared_ptr<segment_v2::Segment> segment;
+    ASSERT_TRUE(segment_v2::Segment::open(_fs, path, 100, 0, RowsetId {.version = 1}, tablet_schema,
+                                          io::FileReaderOptions {}, &segment)
+                        .ok());
+
+    auto check = [&](bool forced, const std::vector<ColumnId>& columns, bool skip) {
+        auto schema = std::make_shared<ReadSchema>(
+                project_columns_by_ordinal(tablet_schema->columns(), columns));
+        RuntimeState state;
+        TQueryOptions query_options;
+        query_options.__set_force_pushdown_zonemap_minmax(forced);
+        state.set_query_options(query_options);
+        StorageReadOptions read_options(_stats);
+        read_options.runtime_state = &state;
+        read_options.push_down_agg_type_opt = TPushAggOp::MINMAX;
+        std::unique_ptr<RowwiseIterator> iter;
+        ASSERT_TRUE(segment->new_iterator(schema, read_options, &iter).ok());
+        ASSERT_EQ(skip, iter->empty());
+        Block block;
+        create_block(*schema, block);
+        auto status = iter->next_batch(&block);
+        if (skip) {
+            EXPECT_TRUE(status.is<END_OF_FILE>());
+            EXPECT_EQ(0, block.rows());
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(1, block.rows());
+        }
+    };
+    check(true, {1}, true);
+    check(false, {1}, false);
+    check(true, {0, 1}, false);
+}
 
 TEST_F(StatisticsIteratorStringBoundsTest, ShortBoundsAnswerFromTheZoneMap) {
     // Every value fits well inside the 512-byte bound, so the stored min/max are the real ones.
