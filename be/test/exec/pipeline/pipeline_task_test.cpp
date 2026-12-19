@@ -1993,7 +1993,7 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
 
         // Take the submitted RevokableTask from the scheduler queue and run it
         auto revokable_task =
-                ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0);
+                ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0).task;
         EXPECT_NE(revokable_task, nullptr);
         bool done = false;
         EXPECT_TRUE(revokable_task->execute(&done).ok());
@@ -2089,6 +2089,33 @@ TEST_F(PipelineTaskTest, TEST_TERMINATE_RACE_FIX) {
         EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._terminated);
     }
     DebugPoints::instance()->clear();
+}
+
+TEST_F(PipelineTaskTest, DequeueKeepsItsLevelAcrossResubmission) {
+    auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+    OperatorPtr source = std::make_shared<DummyOperator>();
+    ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
+    DataSinkOperatorPtr sink = std::make_shared<DummySinkOperatorX>(1, 2, 3);
+    ASSERT_TRUE(pipeline->set_sink(sink).ok());
+    RuntimeProfile profile("Pipeline");
+    auto task = std::make_shared<PipelineTask>(
+            pipeline, 0, _runtime_state.get(), _context, &profile,
+            std::map<int, std::pair<std::shared_ptr<BasicSharedState>,
+                                    std::vector<std::shared_ptr<Dependency>>>> {},
+            0);
+
+    MultiCoreTaskQueue queue(2);
+    ASSERT_TRUE(queue.push_back(task, 0).ok());
+    auto first = queue.take(1); // Worker 1 steals the task from worker 0's queue.
+    ASSERT_EQ(first.task, task);
+    EXPECT_EQ(first.level, 0);
+
+    task->inc_runtime_ns(2'000'000'000);
+    ASSERT_TRUE(queue.push_back(task, 0).ok());
+    auto second = queue.take(0);
+    ASSERT_EQ(second.task, task);
+    EXPECT_EQ(second.level, 1);
+    EXPECT_EQ(first.level, 0);
 }
 
 TEST_F(PipelineTaskTest, TEST_SET_RUNNING_MUTUAL_EXCLUSION) {
