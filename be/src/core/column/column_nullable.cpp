@@ -130,7 +130,9 @@ void ColumnNullable::update_xxHash_with_value(size_t start, size_t end, uint64_t
         const auto* __restrict real_null_data = get_null_map_column().get_data().data();
         for (size_t i = start; i < end; ++i) {
             if (real_null_data[i] != 0) {
-                hash = HashUtil::xxHash64NullWithSeed(hash);
+                // Use a one-based position relative to the range so the first NULL
+                // differs from INT 0 and the hash is independent of the range's offset.
+                hash = HashUtil::xxHash64NullWithSeed(hash + (i - start + 1));
             }
         }
         _nested_column->update_xxHash_with_value(start, end, hash, real_null_data);

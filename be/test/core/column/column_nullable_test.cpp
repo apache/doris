@@ -452,4 +452,23 @@ TEST(ColumnNullableTest, PeelNullableRejectsAConstColumn) {
 #endif
 }
 
+TEST(ColumnNullableTest, XxHashUsesOneBasedPositionRelativeToRange) {
+    auto column = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+    auto zero = Field::create_field<TYPE_INT>(0);
+    auto seven = Field::create_field<TYPE_INT>(7);
+    for (const auto& value : {Field(), seven, seven, Field(), Field(), seven, zero, seven}) {
+        column->insert(value);
+    }
+
+    auto hash_range = [&](size_t start) {
+        uint64_t hash = 42;
+        column->update_xxHash_with_value(start, start + 2, hash, nullptr);
+        return hash;
+    };
+
+    EXPECT_EQ(hash_range(0), hash_range(4));
+    EXPECT_NE(hash_range(0), hash_range(2));
+    EXPECT_NE(hash_range(0), hash_range(6));
+}
+
 } // namespace doris
