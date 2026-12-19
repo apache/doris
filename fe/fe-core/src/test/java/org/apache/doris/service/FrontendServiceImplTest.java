@@ -24,6 +24,7 @@ import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.cloud.catalog.CloudPartition;
@@ -625,6 +626,56 @@ public class FrontendServiceImplTest extends TestWithFeService {
         Assertions.assertEquals(partition.getStatus().getStatusCode(), TStatusCode.OK);
         Partition p20230807 = table.getPartition("p20230807000000");
         Assertions.assertNotNull(p20230807);
+    }
+
+    @Test
+    public void testCreatePartitionRangeReusesExistingRangeWithDifferentName() throws Exception {
+        createTable("CREATE TABLE test.partition_range_reuse (event_day DATETIME NOT NULL, id INT) "
+                + "DUPLICATE KEY(event_day, id) "
+                + "AUTO PARTITION BY RANGE (date_trunc(event_day, 'day')) ("
+                + "PARTITION manual_jan10 VALUES [('2024-01-10 00:00:00'), ('2024-01-11 00:00:00'))"
+                + ") DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_range_reuse");
+        Partition manual = table.getPartition("manual_jan10");
+        Assertions.assertNotNull(manual);
+
+        TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(
+                createPartitionRequest(db, table, "2024-01-10 00:00:00"));
+
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+        Assertions.assertEquals(1, table.getPartitionNum());
+        Assertions.assertNull(table.getPartition("p20240110000000"));
+        Assertions.assertEquals(1, result.getPartitionsSize());
+        Assertions.assertEquals(manual.getId(), result.getPartitions().get(0).getId());
+    }
+
+    @Test
+    public void testCreatePartitionRangeNameCollisionCreatesFreeName() throws Exception {
+        createTable("CREATE TABLE test.partition_range_collision (event_day DATETIME NOT NULL, id INT) "
+                + "DUPLICATE KEY(event_day, id) "
+                + "AUTO PARTITION BY RANGE (date_trunc(event_day, 'day')) ("
+                + "PARTITION p20240104000000 VALUES [('2024-01-10 00:00:00'), ('2024-01-11 00:00:00'))"
+                + ") DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_range_collision");
+        Partition original = table.getPartition("p20240104000000");
+        Assertions.assertNotNull(original);
+
+        TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(
+                createPartitionRequest(db, table, "2024-01-04 00:00:00"));
+
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Assertions.assertEquals(original.getId(), table.getPartition("p20240104000000").getId());
+        Assertions.assertEquals(1, result.getPartitionsSize());
+        long createdPartitionId = result.getPartitions().get(0).getId();
+        Partition created = table.getPartition(createdPartitionId);
+        Assertions.assertNotEquals("p20240104000000", created.getName());
+        Assertions.assertTrue(created.getName().startsWith("p20240104000000_"));
+        RangePartitionItem createdItem = (RangePartitionItem) table.getPartitionInfo().getItem(createdPartitionId);
+        Assertions.assertEquals("2024-01-04", createdItem.getItems().lowerEndpoint().getKeys().get(0)
+                .getStringValue().substring(0, 10));
     }
 
     @Test

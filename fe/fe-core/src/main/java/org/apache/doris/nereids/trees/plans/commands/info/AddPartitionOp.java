@@ -95,6 +95,13 @@ public class AddPartitionOp extends AlterTableOp {
         return distributionDesc != null ? distributionDesc.translateToCatalogStyle() : null;
     }
 
+    public AddPartitionOp withPartitionName(String newName) {
+        SinglePartitionDesc desc = getSingeRangePartitionDesc();
+        SinglePartitionDesc renamed = new SinglePartitionDesc(desc.isSetIfNotExists(), newName,
+                desc.getPartitionKeyDesc(), desc.getProperties());
+        return new AddPartitionOp(renamed, this.distributionDesc, this.properties, this.isTempPartition);
+    }
+
     @Override
     public void validate(ConnectContext ctx) throws UserException {
         if (partitionDefinition instanceof StepPartition) {
