@@ -32,9 +32,11 @@ import org.apache.doris.analysis.LikePredicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.VarBinaryLiteral;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.thrift.TFunctionBinaryType;
 import org.apache.doris.thrift.TOdbcTableType;
 
 import mockit.Expectations;
@@ -47,6 +49,24 @@ import java.util.Arrays;
 import java.util.List;
 
 public class JdbcScanNodeTest {
+
+    @Test
+    public void testUdfNamedAbsStaysLocal() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        SlotRef slot = new SlotRef(null, "k");
+        slot.setType(Type.INT);
+        FunctionCallExpr call = new FunctionCallExpr("abs", Arrays.asList(slot));
+        Function function = new Function(call.getFnName(), Arrays.asList(Type.INT), Type.INT, false);
+        call.setFn(function);
+        Expr filter = new BinaryPredicate(Operator.EQ, call, new IntLiteral(1));
+        Assert.assertEquals(true, method.invoke(null, TOdbcTableType.MYSQL, filter));
+        function.setBinaryType(TFunctionBinaryType.JAVA_UDF);
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL, filter));
+        Expr nested = new FunctionCallExpr("abs", Arrays.asList(call));
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.CLICKHOUSE, nested));
+    }
 
     @Test
     public void testZonedTimestampCalendarFunctionsStayLocal() throws Exception {
