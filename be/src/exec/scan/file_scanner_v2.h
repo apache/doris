@@ -158,6 +158,8 @@ private:
                                  Block* result_block, int64_t* init_reader_ms,
                                  int64_t* get_block_ms);
     Status _get_next_scan_range(bool* has_next);
+    const TFileScanRangeParams* _scan_params_for_split() const;
+    Status _ensure_table_reader_for_split();
     Status _retire_current_source_split(std::vector<FileScanSplit> generated_splits = {});
     Status _complete_current_split();
     TFileFormatType::type _get_current_format_type() const;

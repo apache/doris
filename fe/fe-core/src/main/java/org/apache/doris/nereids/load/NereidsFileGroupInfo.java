@@ -28,6 +28,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileGroupInfo;
 import org.apache.doris.datasource.scan.FilePartitionUtils;
@@ -230,19 +231,19 @@ public class NereidsFileGroupInfo {
             List<TScanRangeLocations> scanRangeLocations) throws UserException {
         // Currently, we do not support mixed file types (or compress types).
         // If any of the file is unsplittable, all files will be treated as unsplittable.
+        FileFormatProperties formatProperties = context.fileGroup.getFileFormatProperties();
+        // A non-first range cannot recover the quote state of an enclosed CSV record.
+        boolean requiresWholeCsvFile = jobType == FileGroupInfo.JobType.BULK_LOAD
+                && formatProperties.getEnclose() != 0;
         boolean isSplittable = true;
         for (TBrokerFileStatus fileStatus : fileStatuses) {
-            TFileFormatType formatType = formatType(context.fileGroup.getFileFormatProperties().getFormatName(),
+            TFileFormatType formatType = formatType(formatProperties.getFormatName(), fileStatus.path);
+            TFileCompressType compressType = Util.getOrInferCompressType(formatProperties.getCompressionType(),
                     fileStatus.path);
-            TFileCompressType compressType = Util.getOrInferCompressType(
-                    context.fileGroup.getFileFormatProperties().getCompressionType(),
-                    fileStatus.path);
-            // Now only support split plain text
-            if (compressType == TFileCompressType.PLAIN
-                    && ((formatType == TFileFormatType.FORMAT_CSV_PLAIN && fileStatus.isSplitable)
-                            || formatType == TFileFormatType.FORMAT_JSON)) {
-                // is splittable
-            } else {
+            boolean splittableCsv = formatType == TFileFormatType.FORMAT_CSV_PLAIN
+                    && fileStatus.isSplitable && !requiresWholeCsvFile;
+            if (compressType != TFileCompressType.PLAIN
+                    || (!splittableCsv && formatType != TFileFormatType.FORMAT_JSON)) {
                 isSplittable = false;
                 break;
             }
@@ -265,6 +266,10 @@ public class NereidsFileGroupInfo {
         List<Long> fileSizes = fileStatuses.stream().map(x -> x.size).collect(Collectors.toList());
         List<List<Integer>> groups = assignFilesToInstances(fileSizes, numInstances);
         for (List<Integer> group : groups) {
+            // An empty assignment can end the BE scan before later file groups.
+            if (group.isEmpty()) {
+                continue;
+            }
             TScanRangeLocations locations = newLocations(context.params, brokerDesc, backendPolicy);
             for (int i : group) {
                 TBrokerFileStatus fileStatus = fileStatuses.get(i);
