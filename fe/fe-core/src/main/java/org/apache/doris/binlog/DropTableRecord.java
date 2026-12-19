@@ -33,6 +33,7 @@ public class DropTableRecord {
     private String tableName;
     @SerializedName(value = "isView")
     private boolean isView = false;
+    private transient boolean isAsyncMv = false;
     @SerializedName(value = "rawSql")
     private String rawSql;
 
@@ -42,6 +43,7 @@ public class DropTableRecord {
         this.tableId = info.getTableId();
         this.tableName = info.getTableName();
         this.isView = info.isView();
+        this.isAsyncMv = info.isAsyncMv();
         this.rawSql = info.isView()
             ? String.format("DROP VIEW IF EXISTS `%s`", this.tableName)
             : String.format("DROP TABLE IF EXISTS `%s`", this.tableName);
@@ -57,6 +59,10 @@ public class DropTableRecord {
 
     public long getTableId() {
         return tableId;
+    }
+
+    public boolean isAsyncMv() {
+        return isAsyncMv;
     }
 
     public String toJson() {

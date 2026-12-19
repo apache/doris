@@ -260,6 +260,11 @@ public class BinlogManager {
     }
 
     public void addDropTableRecord(DropTableRecord record) {
+        if (record.isAsyncMv()) {
+            LOG.debug("filter the async mv drop table binlog, db {}, table {}, commit seq {}, ts {}",
+                    record.getDbId(), record.getTableId(), record.getCommitSeq(), System.currentTimeMillis());
+            return;
+        }
         long dbId = record.getDbId();
         List<Long> tableIds = Lists.newArrayList();
         tableIds.add(record.getTableId());
