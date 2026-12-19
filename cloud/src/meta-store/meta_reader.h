@@ -35,6 +35,12 @@ using TableStreamOffsetMap =
 using TableStreamOffsetVersionstampMap =
         std::unordered_map<int64_t, std::unordered_map<int64_t, Versionstamp>>;
 
+struct VersionedRowsetMeta {
+    RowsetMetaCloudPB rowset_meta;
+    Versionstamp versionstamp;
+    bool is_compact = false;
+};
+
 // A versioned meta reader that encapsulates the logic to read versioned metadata.
 //
 // This class is lightweight and does not hold any state. So constructing multiple instances
@@ -212,6 +218,13 @@ public:
                                   bool snapshot = false);
     TxnErrorCode get_rowset_metas(Transaction* txn, int64_t tablet_id, int64_t start_version,
                                   int64_t end_version, std::vector<RowsetMetaCloudPB>* rowset_metas,
+                                  bool snapshot = false);
+    TxnErrorCode get_rowset_metas(int64_t tablet_id, int64_t start_version, int64_t end_version,
+                                  std::vector<VersionedRowsetMeta>* rowset_metas,
+                                  bool snapshot = false);
+    TxnErrorCode get_rowset_metas(Transaction* txn, int64_t tablet_id, int64_t start_version,
+                                  int64_t end_version,
+                                  std::vector<VersionedRowsetMeta>* rowset_metas,
                                   bool snapshot = false);
 
     // Get all tablet ids from all versioned tablet index key.

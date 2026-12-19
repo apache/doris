@@ -34,6 +34,7 @@
 #include "common/util.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-store/blob_message.h"
 #include "meta-store/codec.h"
 #include "meta-store/document_message.h"
 #include "meta-store/document_message_get_range.h"
@@ -2562,4 +2563,376 @@ TEST(RecycleVersionedKeysTest, BatchDeleteExceedsMaxBatchSize) {
         }
         EXPECT_EQ(count, 0) << "All ref_count keys should be cleaned up";
     }
+}
+
+namespace {
+
+void compact_rowsets_cumulative_with_txn(MetaServiceProxy* meta_service,
+                                         const std::string& cloud_unique_id, int64_t partition_id,
+                                         int64_t tablet_id, int64_t start_version,
+                                         int64_t end_version, int64_t txn_id, int num_rows,
+                                         std::string* output_rowset_id) {
+    TabletStatsPB stats;
+    ASSERT_NO_FATAL_FAILURE(get_tablet_stats(meta_service, cloud_unique_id, tablet_id, stats));
+    int base_compaction_cnt = stats.base_compaction_cnt();
+    int cumu_compaction_cnt = stats.cumulative_compaction_cnt();
+    std::string job_id =
+            fmt::format("compaction_{}_{}_{}_{}", tablet_id, start_version, end_version, txn_id);
+    ASSERT_NO_FATAL_FAILURE(start_compaction_job(
+            meta_service, cloud_unique_id, tablet_id, job_id, "test_case", base_compaction_cnt,
+            cumu_compaction_cnt, TabletCompactionJobPB::CUMULATIVE, {start_version, end_version}));
+    doris::RowsetMetaCloudPB compact_rowset =
+            create_rowset(txn_id, tablet_id, partition_id, start_version, num_rows);
+    *output_rowset_id = compact_rowset.rowset_id_v2();
+    compact_rowset.set_end_version(end_version);
+    ASSERT_NO_FATAL_FAILURE(prepare_rowset(meta_service, cloud_unique_id, compact_rowset));
+    ASSERT_NO_FATAL_FAILURE(commit_rowset(meta_service, cloud_unique_id, compact_rowset));
+    ASSERT_NO_FATAL_FAILURE(finish_compaction_job(
+            meta_service, cloud_unique_id, tablet_id, job_id, "test_case", base_compaction_cnt,
+            cumu_compaction_cnt, TabletCompactionJobPB::CUMULATIVE, *output_rowset_id,
+            {start_version, end_version}, txn_id));
+}
+
+void expect_rowset_ref_count(TxnKv* txn_kv, const std::string& instance_id, int64_t tablet_id,
+                             const std::string& rowset_id, int64_t expected_ref_count) {
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    auto ref_count_key =
+            versioned::data_rowset_ref_count_key({instance_id, tablet_id, rowset_id});
+    std::string value;
+    ASSERT_EQ(txn->get(ref_count_key, &value), TxnErrorCode::TXN_OK) << rowset_id;
+    int64_t ref_count = 0;
+    ASSERT_TRUE(txn->decode_atomic_int(value, &ref_count));
+    EXPECT_EQ(ref_count, expected_ref_count) << rowset_id;
+}
+
+} // namespace
+
+// Example 1: Tablet has [0-1], [2-2], [3-3], [4-4], [5-5], [6-6], and cumulative compaction [2-6].
+// Before CompactionLogPB is consumed, recycling the tablet must only recycle [0-1] and [2-6],
+// leaving [2-2]..[6-6] to CompactionLogPB so their ref_count is not decremented twice.
+TEST(RecycleVersionedKeysTest, RecycleVersionedTabletSkipsCompactionOwnedLoadRowsets) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    std::string instance_id = "skip_compaction_owned_load_rowsets_instance";
+    std::string cloud_unique_id = fmt::format("1:{}:0", instance_id);
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), instance_id));
+
+    int64_t db_id = 1, table_id = 2, index_id = 3, partition_id = 4, tablet_id = 5;
+    ASSERT_NO_FATAL_FAILURE(
+            prepare_and_commit_index(meta_service.get(), cloud_unique_id, db_id, table_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_partition(
+            meta_service.get(), cloud_unique_id, db_id, table_id, partition_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(create_tablet(meta_service.get(), cloud_unique_id, db_id, table_id,
+                                          index_id, partition_id, tablet_id));
+
+    auto accessor = std::make_shared<MockAccessor>();
+    std::vector<std::string> load_rowset_ids;
+    for (int i = 0; i < 5; ++i) { // versions [2-2]..[6-6]
+        std::string rowset_id;
+        ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), cloud_unique_id, db_id,
+                                              fmt::format("label_{}", i), table_id, partition_id,
+                                              tablet_id, &rowset_id, accessor.get()));
+        load_rowset_ids.push_back(rowset_id);
+    }
+
+    // Simulate a clone instance holding references to [2-2]..[6-6].
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        for (const auto& rowset_id : load_rowset_ids) {
+            txn->atomic_add(
+                    versioned::data_rowset_ref_count_key({instance_id, tablet_id, rowset_id}), 1);
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    // Compact [2-6]; CompactionLogPB owns [2-2]..[6-6] and has NOT been consumed yet.
+    std::string compact_rowset_id;
+    ASSERT_NO_FATAL_FAILURE(compact_rowsets_cumulative_with_txn(
+            meta_service.get(), cloud_unique_id, partition_id, tablet_id, 2, 6, 123321, 500,
+            &compact_rowset_id));
+    ASSERT_EQ(0, accessor->put_file(segment_path(tablet_id, compact_rowset_id, 0), "compact_data"));
+
+    config::force_immediate_recycle = true;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = false;
+    };
+
+    InstanceInfoPB instance_info;
+    ASSERT_NO_FATAL_FAILURE(get_instance(meta_service.get(), cloud_unique_id, instance_info));
+    auto recycler = get_instance_recycler(meta_service.get(), instance_info, accessor);
+    RecyclerMetricsContext ctx;
+    ASSERT_EQ(0, recycler->recycle_tablet(tablet_id, ctx));
+
+    // [2-6] is recycled, while [2-2]..[6-6] remain untouched for CompactionLogPB.
+    EXPECT_EQ(1, accessor->exists(segment_path(tablet_id, compact_rowset_id, 0)));
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        RowsetMetaCloudPB rs_meta;
+        Versionstamp v;
+        EXPECT_EQ(versioned::document_get(
+                          txn.get(), versioned::meta_rowset_compact_key({instance_id, tablet_id, 6}),
+                          &rs_meta, &v),
+                  TxnErrorCode::TXN_KEY_NOT_FOUND);
+        std::string val;
+        EXPECT_EQ(txn->get(versioned::data_rowset_ref_count_key(
+                                   {instance_id, tablet_id, compact_rowset_id}),
+                           &val),
+                  TxnErrorCode::TXN_KEY_NOT_FOUND);
+        for (size_t i = 0; i < load_rowset_ids.size(); ++i) {
+            int64_t ver = static_cast<int64_t>(i) + 2;
+            EXPECT_EQ(versioned::document_get(
+                              txn.get(),
+                              versioned::meta_rowset_load_key({instance_id, tablet_id, ver}),
+                              &rs_meta, &v),
+                      TxnErrorCode::TXN_OK);
+        }
+    }
+    for (const auto& rowset_id : load_rowset_ids) {
+        ASSERT_NO_FATAL_FAILURE(expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id,
+                                                        rowset_id, 2));
+        EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, rowset_id, 0)));
+    }
+
+    // Now consume CompactionLogPB and recycle_rowsets: ref_count should drop once to 1, data intact.
+    ASSERT_EQ(0, recycler->recycle_operation_logs());
+    ASSERT_EQ(0, recycler->recycle_rowsets());
+    for (const auto& rowset_id : load_rowset_ids) {
+        ASSERT_NO_FATAL_FAILURE(expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id,
+                                                        rowset_id, 1));
+        EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, rowset_id, 0)));
+    }
+}
+
+// Example 2: [4-6] is compacted into [2-6] (same end_version=6, different versionstamps).
+// Round 1 of recycle_versioned_tablet deletes [2-6] and exposes [4-6].
+// Round 2 must check operation logs and skip [4-6] so its ref_count is not double-decremented.
+TEST(RecycleVersionedKeysTest, RecycleVersionedTabletSkipsExposedHistoricalCompactRowsetOnRetry) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    std::string instance_id = "skip_exposed_historical_compact_rowset_instance";
+    std::string cloud_unique_id = fmt::format("1:{}:0", instance_id);
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), instance_id));
+
+    int64_t db_id = 1, table_id = 2, index_id = 3, partition_id = 4, tablet_id = 5;
+    ASSERT_NO_FATAL_FAILURE(
+            prepare_and_commit_index(meta_service.get(), cloud_unique_id, db_id, table_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_partition(
+            meta_service.get(), cloud_unique_id, db_id, table_id, partition_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(create_tablet(meta_service.get(), cloud_unique_id, db_id, table_id,
+                                          index_id, partition_id, tablet_id));
+
+    auto accessor = std::make_shared<MockAccessor>();
+    for (int i = 0; i < 5; ++i) { // versions [2-2]..[6-6]
+        std::string rowset_id;
+        ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), cloud_unique_id, db_id,
+                                              fmt::format("label_{}", i), table_id, partition_id,
+                                              tablet_id, &rowset_id, accessor.get()));
+    }
+
+    // Compaction #1: [4-6] -> meta_rowset_compact_key(6)@V1
+    std::string compact_4_6_id;
+    ASSERT_NO_FATAL_FAILURE(compact_rowsets_cumulative_with_txn(
+            meta_service.get(), cloud_unique_id, partition_id, tablet_id, 4, 6, 123321, 300,
+            &compact_4_6_id));
+    ASSERT_EQ(0, accessor->put_file(segment_path(tablet_id, compact_4_6_id, 0), "compact_4_6"));
+
+    // Simulate a clone instance holding a reference to [4-6].
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->atomic_add(
+                versioned::data_rowset_ref_count_key({instance_id, tablet_id, compact_4_6_id}), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    // Compaction #2: [2-6] -> meta_rowset_compact_key(6)@V2, owning [2-2], [3-3], [4-6].
+    std::string compact_2_6_id;
+    ASSERT_NO_FATAL_FAILURE(compact_rowsets_cumulative_with_txn(
+            meta_service.get(), cloud_unique_id, partition_id, tablet_id, 2, 6, 123322, 500,
+            &compact_2_6_id));
+    ASSERT_EQ(0, accessor->put_file(segment_path(tablet_id, compact_2_6_id, 0), "compact_2_6"));
+
+    config::force_immediate_recycle = true;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = false;
+    };
+
+    InstanceInfoPB instance_info;
+    ASSERT_NO_FATAL_FAILURE(get_instance(meta_service.get(), cloud_unique_id, instance_info));
+    auto recycler = get_instance_recycler(meta_service.get(), instance_info, accessor);
+    RecyclerMetricsContext ctx;
+
+    // Round 1: deletes [2-6]@V2, exposing [4-6]@V1 under compact_key(6).
+    ASSERT_EQ(0, recycler->recycle_versioned_tablet(tablet_id, ctx));
+    EXPECT_EQ(1, accessor->exists(segment_path(tablet_id, compact_2_6_id, 0)));
+    ASSERT_NO_FATAL_FAILURE(
+            expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id, compact_4_6_id, 2));
+    EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, compact_4_6_id, 0)));
+
+    // Round 2: sees exposed [4-6]@V1, must skip it because CompactionLogPB #2 owns [4-6].
+    ASSERT_EQ(0, recycler->recycle_versioned_tablet(tablet_id, ctx));
+    ASSERT_NO_FATAL_FAILURE(
+            expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id, compact_4_6_id, 2));
+    EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, compact_4_6_id, 0)));
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        RowsetMetaCloudPB rs_meta;
+        Versionstamp v;
+        ASSERT_EQ(versioned::document_get(
+                          txn.get(), versioned::meta_rowset_compact_key({instance_id, tablet_id, 6}),
+                          &rs_meta, &v),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(rs_meta.rowset_id_v2(), compact_4_6_id);
+    }
+
+    // Consume operation logs and recycle rowsets: [4-6] ref_count drops once to 1, data intact.
+    ASSERT_EQ(0, recycler->recycle_operation_logs());
+    ASSERT_EQ(0, recycler->recycle_rowsets());
+    ASSERT_NO_FATAL_FAILURE(
+            expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id, compact_4_6_id, 1));
+    EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, compact_4_6_id, 0)));
+}
+
+TEST(RecycleVersionedKeysTest, RecycleVersionedTabletSkipsSchemaChangeOwnedRowsets) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    std::string instance_id = "skip_schema_change_owned_rowsets_instance";
+    std::string cloud_unique_id = fmt::format("1:{}:0", instance_id);
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), instance_id));
+
+    int64_t db_id = 1, table_id = 2, index_id = 3, partition_id = 4, tablet_id = 5;
+    ASSERT_NO_FATAL_FAILURE(
+            prepare_and_commit_index(meta_service.get(), cloud_unique_id, db_id, table_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_partition(
+            meta_service.get(), cloud_unique_id, db_id, table_id, partition_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(create_tablet(meta_service.get(), cloud_unique_id, db_id, table_id,
+                                          index_id, partition_id, tablet_id));
+
+    auto accessor = std::make_shared<MockAccessor>();
+    std::string rowset_id;
+    ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), cloud_unique_id, db_id, "label_0",
+                                          table_id, partition_id, tablet_id, &rowset_id,
+                                          accessor.get()));
+
+    // Set ref_count = 2 and record an unconsumed SchemaChangeLogPB owning this rowset.
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->atomic_add(versioned::data_rowset_ref_count_key({instance_id, tablet_id, rowset_id}),
+                        1);
+
+        RowsetMetaCloudPB rs_meta;
+        Versionstamp v;
+        ASSERT_EQ(versioned::document_get(
+                          txn.get(), versioned::meta_rowset_load_key({instance_id, tablet_id, 2}),
+                          &rs_meta, &v),
+                  TxnErrorCode::TXN_OK);
+
+        OperationLogPB op_log;
+        op_log.set_min_timestamp(0);
+        auto* sc_log = op_log.mutable_schema_change();
+        sc_log->set_old_tablet_id(tablet_id - 1);
+        sc_log->set_new_tablet_id(tablet_id);
+        sc_log->set_alter_version(2);
+        auto* recycle_rs = sc_log->add_recycle_rowsets();
+        recycle_rs->set_type(RecycleRowsetPB::DROP);
+        recycle_rs->set_creation_time(::time(nullptr));
+        recycle_rs->mutable_rowset_meta()->CopyFrom(rs_meta);
+        versioned::blob_put(txn.get(), versioned::log_key({instance_id}), op_log);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    config::force_immediate_recycle = true;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = false;
+    };
+
+    InstanceInfoPB instance_info;
+    ASSERT_NO_FATAL_FAILURE(get_instance(meta_service.get(), cloud_unique_id, instance_info));
+    auto recycler = get_instance_recycler(meta_service.get(), instance_info, accessor);
+    RecyclerMetricsContext ctx;
+    ASSERT_EQ(0, recycler->recycle_versioned_tablet(tablet_id, ctx));
+
+    ASSERT_NO_FATAL_FAILURE(
+            expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id, rowset_id, 2));
+    EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, rowset_id, 0)));
+
+    ASSERT_EQ(0, recycler->recycle_operation_logs());
+    ASSERT_EQ(0, recycler->recycle_rowsets());
+    ASSERT_NO_FATAL_FAILURE(
+            expect_rowset_ref_count(txn_kv.get(), instance_id, tablet_id, rowset_id, 1));
+    EXPECT_EQ(0, accessor->exists(segment_path(tablet_id, rowset_id, 0)));
+}
+
+TEST(RecycleVersionedKeysTest, RecycleVersionedTabletPreservesConcurrentRecycleRowsetKey) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    std::string instance_id = "preserve_concurrent_recycle_rowset_key_instance";
+    std::string cloud_unique_id = fmt::format("1:{}:0", instance_id);
+    ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), instance_id));
+
+    int64_t db_id = 1, table_id = 2, index_id = 3, partition_id = 4, tablet_id = 5;
+    ASSERT_NO_FATAL_FAILURE(
+            prepare_and_commit_index(meta_service.get(), cloud_unique_id, db_id, table_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(prepare_and_commit_partition(
+            meta_service.get(), cloud_unique_id, db_id, table_id, partition_id, index_id));
+    ASSERT_NO_FATAL_FAILURE(create_tablet(meta_service.get(), cloud_unique_id, db_id, table_id,
+                                          index_id, partition_id, tablet_id));
+
+    auto accessor = std::make_shared<MockAccessor>();
+    std::string rowset_a_id;
+    ASSERT_NO_FATAL_FAILURE(insert_rowset(meta_service.get(), cloud_unique_id, db_id, "label_a",
+                                          table_id, partition_id, tablet_id, &rowset_a_id,
+                                          accessor.get()));
+
+    std::string rowset_b_id = next_rowset_id();
+    std::string concurrent_recycle_key =
+            recycle_rowset_key({instance_id, tablet_id, rowset_b_id});
+    RowsetMetaCloudPB rowset_b = create_rowset(999999, tablet_id, partition_id, 3);
+    rowset_b.set_rowset_id_v2(rowset_b_id);
+
+    auto sp = SyncPoint::get_instance();
+    bool injected = false;
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+        sp->clear_call_back("MockAccessor::delete_files");
+    };
+    sp->set_call_back("MockAccessor::delete_files", [&](auto&&) {
+        if (injected) {
+            return;
+        }
+        injected = true;
+        RecycleRowsetPB recycle_pb;
+        recycle_pb.set_type(RecycleRowsetPB::COMPACT);
+        recycle_pb.set_creation_time(::time(nullptr));
+        recycle_pb.mutable_rowset_meta()->CopyFrom(rowset_b);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(concurrent_recycle_key, recycle_pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    });
+    sp->enable_processing();
+
+    config::force_immediate_recycle = true;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = false;
+    };
+
+    InstanceInfoPB instance_info;
+    ASSERT_NO_FATAL_FAILURE(get_instance(meta_service.get(), cloud_unique_id, instance_info));
+    auto recycler = get_instance_recycler(meta_service.get(), instance_info, accessor);
+    RecyclerMetricsContext ctx;
+    ASSERT_EQ(0, recycler->recycle_tablet(tablet_id, ctx));
+    EXPECT_TRUE(injected);
+
+    EXPECT_EQ(1, accessor->exists(segment_path(tablet_id, rowset_a_id, 0)));
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    EXPECT_EQ(txn->get(concurrent_recycle_key, &value), TxnErrorCode::TXN_OK)
+            << "Concurrent recycle_rowset_key handed off during tablet recycling must be preserved";
 }

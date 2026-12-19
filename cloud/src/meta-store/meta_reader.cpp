@@ -757,7 +757,44 @@ TxnErrorCode MetaReader::get_rowset_metas(Transaction* txn, int64_t tablet_id,
                                           int64_t start_version, int64_t end_version,
                                           std::vector<RowsetMetaCloudPB>* rowset_metas,
                                           bool snapshot) {
-    std::map<int64_t, std::pair<RowsetMetaCloudPB, Versionstamp>> rowset_graph;
+    std::vector<VersionedRowsetMeta> versioned_metas;
+    TxnErrorCode err = get_rowset_metas(txn, tablet_id, start_version, end_version,
+                                        &versioned_metas, snapshot);
+    if (err != TxnErrorCode::TXN_OK) {
+        return err;
+    }
+
+    rowset_metas->clear();
+    rowset_metas->reserve(versioned_metas.size());
+    for (auto& entry : versioned_metas) {
+        rowset_metas->emplace_back(std::move(entry.rowset_meta));
+    }
+
+    return TxnErrorCode::TXN_OK;
+}
+
+TxnErrorCode MetaReader::get_rowset_metas(int64_t tablet_id, int64_t start_version,
+                                          int64_t end_version,
+                                          std::vector<VersionedRowsetMeta>* rowset_metas,
+                                          bool snapshot) {
+    DCHECK(txn_kv_) << "TxnKv must be set before calling";
+    if (!txn_kv_) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        return err;
+    }
+    return get_rowset_metas(txn.get(), tablet_id, start_version, end_version, rowset_metas,
+                            snapshot);
+}
+
+TxnErrorCode MetaReader::get_rowset_metas(Transaction* txn, int64_t tablet_id,
+                                          int64_t start_version, int64_t end_version,
+                                          std::vector<VersionedRowsetMeta>* rowset_metas,
+                                          bool snapshot) {
+    std::map<int64_t, VersionedRowsetMeta> rowset_graph;
 
     {
         std::string start_key =
@@ -776,7 +813,10 @@ TxnErrorCode MetaReader::get_rowset_metas(Transaction* txn, int64_t tablet_id,
                 versioned::document_get_range<RowsetMetaCloudPB>(txn, start_key, end_key, options);
         for (auto&& kvp = iter->next(); kvp.has_value(); kvp = iter->next()) {
             auto&& [key, version, rowset_meta] = *kvp;
-            rowset_graph.try_emplace(rowset_meta.end_version(), std::move(rowset_meta), version);
+            int64_t rs_end_version = rowset_meta.end_version();
+            rowset_graph.try_emplace(
+                    rs_end_version,
+                    VersionedRowsetMeta {std::move(rowset_meta), version, /*is_compact=*/false});
             DCHECK(version < snapshot_version_)
                     << "version: " << version.to_string()
                     << ", snapshot_version: " << snapshot_version_.to_string();
@@ -814,18 +854,20 @@ TxnErrorCode MetaReader::get_rowset_metas(Transaction* txn, int64_t tablet_id,
                     << "version: " << version.to_string()
                     << ", snapshot_version: " << snapshot_version_.to_string();
 
-            int64_t start_version = rowset_meta.start_version();
-            int64_t end_version = rowset_meta.end_version();
-            if (last_start_version <= start_version) {
+            int64_t rs_start_version = rowset_meta.start_version();
+            int64_t rs_end_version = rowset_meta.end_version();
+            if (last_start_version <= rs_start_version) {
                 // This compact rowset has been covered by a large compact rowset
                 continue;
             }
 
-            last_start_version = start_version;
+            last_start_version = rs_start_version;
             // erase the rowsets that are covered by this compact rowset
-            rowset_graph.erase(rowset_graph.lower_bound(start_version),
-                               rowset_graph.upper_bound(end_version));
-            rowset_graph.try_emplace(end_version, std::move(rowset_meta), version);
+            rowset_graph.erase(rowset_graph.lower_bound(rs_start_version),
+                               rowset_graph.upper_bound(rs_end_version));
+            rowset_graph.try_emplace(
+                    rs_end_version,
+                    VersionedRowsetMeta {std::move(rowset_meta), version, /*is_compact=*/true});
         }
         if (!iter->is_valid()) {
             LOG_ERROR("failed to get compacted rowset metas")
@@ -842,9 +884,8 @@ TxnErrorCode MetaReader::get_rowset_metas(Transaction* txn, int64_t tablet_id,
     rowset_metas->reserve(rowset_graph.size());
     // Only returned rowsets contribute dependencies after both scans succeed.
     for (auto&& [end_version, entry] : rowset_graph) {
-        auto& [rowset_meta, versionstamp] = entry;
-        min_read_versionstamp_ = std::min(min_read_versionstamp_, versionstamp);
-        rowset_metas->emplace_back(std::move(rowset_meta));
+        min_read_versionstamp_ = std::min(min_read_versionstamp_, entry.versionstamp);
+        rowset_metas->emplace_back(std::move(entry));
     }
 
     return TxnErrorCode::TXN_OK;
