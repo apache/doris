@@ -147,6 +147,11 @@ public class NereidsSqlCacheManager {
                 || context.getUsedViews().containsKey(invalidateTableName));
     }
 
+    /** Advance only the O(1) metadata revision cells without sweeping cached entries. */
+    public void invalidateMetadataVersionsAboutTable(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateTable(tableId, invalidateTableName);
+    }
+
     public void invalidateAll() {
         metadataVersions.invalidateAll();
         sqlCaches.invalidateAll();
@@ -443,6 +448,9 @@ public class NereidsSqlCacheManager {
     }
 
     private void publishIfDependenciesValid(ConnectContext context, String key, SqlCacheContext candidate) {
+        // Release temporary pre-resolution watches (such as unselected candidate MTMVs) before
+        // validating and retaining this context in sqlCaches.
+        candidate.clearWatchedMetadataVersions();
         // Validate against fresh MVCC snapshots instead of the executing statement's retained metadata.
         StatementContext executing = context.getStatementContext();
         try (StatementContext validation = new StatementContext(context, null)) {
