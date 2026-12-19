@@ -55,6 +55,8 @@ suite("test_pythonudf_drop", "nonConcurrent") {
         sql """
             CREATE FUNCTION py_drop_once(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udf.evaluate",
                 "runtime_version" = "${runtime_version}"
@@ -74,6 +76,8 @@ suite("test_pythonudf_drop", "nonConcurrent") {
         sql """
             CREATE FUNCTION py_drop_a(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udf.evaluate",
                 "runtime_version" = "${runtime_version}"
@@ -82,6 +86,8 @@ suite("test_pythonudf_drop", "nonConcurrent") {
         sql """
             CREATE FUNCTION py_drop_b(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipB}",
                 "symbol" = "drop_udf.evaluate",
                 "runtime_version" = "${runtime_version}"
@@ -109,6 +115,8 @@ suite("test_pythonudf_drop", "nonConcurrent") {
         sql """
             CREATE FUNCTION py_drop_reconnect(INT) RETURNS INT PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "file" = "file://${zipA}",
                 "symbol" = "drop_udf.evaluate",
                 "runtime_version" = "${runtime_version}"
@@ -134,6 +142,8 @@ suite("test_pythonudf_drop", "nonConcurrent") {
             RETURNS INT
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "symbol" = "evaluate",
                 "runtime_version" = "${runtime_version}",
                 "always_nullable" = "true"
@@ -154,6 +164,8 @@ def evaluate(x):
             RETURNS INT
             PROPERTIES (
                 "type" = "PYTHON_UDF",
+                "auto_suspend" = "0",
+                "pool_size" = "1",
                 "symbol" = "evaluate",
                 "runtime_version" = "${runtime_version}",
                 "always_nullable" = "true"
@@ -184,6 +196,8 @@ def evaluate(x):
                 RETURNS INT
                 PROPERTIES (
                     "type" = "PYTHON_UDF",
+                    "auto_suspend" = "0",
+                    "pool_size" = "1",
                     "symbol" = "evaluate",
                     "runtime_version" = "${runtime_version}",
                     "always_nullable" = "true"
@@ -213,6 +227,8 @@ def evaluate(x):
                 RETURNS INT
                 PROPERTIES (
                     "type" = "PYTHON_UDF",
+                    "auto_suspend" = "0",
+                    "pool_size" = "1",
                     "symbol" = "evaluate",
                     "runtime_version" = "${runtime_version}",
                     "always_nullable" = "true"
@@ -229,6 +245,58 @@ def evaluate(x):
         } finally {
             sql """USE ${originalDb}"""
             try_sql("DROP DATABASE IF EXISTS ${registryDb} FORCE")
+        }
+
+        // Case 6: dropping a database with FORCE must retire BE resident Python workers.
+        def forceEraseDb = "${originalDb}_force_erase_cleanup"
+        try {
+            sql """DROP DATABASE IF EXISTS ${forceEraseDb} FORCE"""
+            sql """CREATE DATABASE ${forceEraseDb}"""
+            sql """USE ${forceEraseDb}"""
+            sql """
+                CREATE FUNCTION py_drop_db_resident(INT)
+                RETURNS INT
+                PROPERTIES (
+                    "type" = "PYTHON_UDF",
+                    "auto_suspend" = "-1",
+                    "pool_size" = "1",
+                    "symbol" = "evaluate",
+                    "runtime_version" = "${runtime_version}",
+                    "always_nullable" = "true"
+                )
+                AS \$\$
+import os
+def evaluate(x):
+    if x is None:
+        return None
+    return os.getpid()
+\$\$
+            """
+            def workerPid = sql("""SELECT py_drop_db_resident(10);""")[0][0]
+            assert workerPid != null && workerPid > 0
+
+            sql """DROP DATABASE ${forceEraseDb} FORCE"""
+
+            String waitWorkerExitCmd = '''
+for i in $(seq 1 30); do
+    if ! ps -p ''' + workerPid + ''' -o args= 2>/dev/null | grep -q python_server.py; then
+        exit 0
+    fi
+    sleep 0.5
+done
+echo "Resident Python worker pid ''' + workerPid + ''' still alive after DROP DATABASE FORCE" >&2
+exit 1
+'''
+            backendId_to_backendIP.values().each { be_ip ->
+                if (be_ip == "127.0.0.1" || be_ip == "localhost") {
+                    cmd(waitWorkerExitCmd)
+                } else {
+                    sshExec("root", be_ip, waitWorkerExitCmd, true)
+                }
+            }
+        } finally {
+            sql """USE ${originalDb}"""
+            try_sql("DROP DATABASE IF EXISTS ${forceEraseDb} FORCE")
         }
     } finally {
         try_sql("DROP FUNCTION IF EXISTS py_drop_once(INT);")
