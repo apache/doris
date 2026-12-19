@@ -154,6 +154,7 @@ private:
 
     std::vector<std::unique_ptr<MutableBlock>> _partitioned_blocks;
     std::unique_ptr<MutableBlock> _recovered_build_block;
+    PrimaryKeyBoundsVariant _recovered_build_key_bounds;
 
     std::vector<SpillFileSPtr> _probe_spilling_groups;
     std::vector<SpillFileWriterSPtr> _probe_writers;

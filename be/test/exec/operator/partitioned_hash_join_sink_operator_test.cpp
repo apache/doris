@@ -30,7 +30,9 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/common/asof_grouping.h"
 #include "exec/common/data_gen_functions/vnumbers_tvf.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/partitioned_hash_join_probe_operator.h"
@@ -38,6 +40,7 @@
 #include "exec/pipeline/pipeline_task.h"
 #include "exec/spill/spill_file_manager.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -487,5 +490,50 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, RevocableMemSizeAfterRevoke) {
 
     // After revoke with no data, revocable_mem_size should be 0
     ASSERT_EQ(sink_operator->revocable_mem_size(_helper.runtime_state.get()), 0);
+}
+
+TEST_F(PartitionedHashJoinSinkOperatorTest, ForwardPendingEosBlockToInnerSinkReserve) {
+    auto* state = _helper.runtime_state.get();
+    TPlanNode tnode = _helper.create_test_plan_node();
+    tnode.hash_join_node.join_op = TJoinOp::ASOF_LEFT_OUTER_JOIN;
+    auto inner_sink = std::make_shared<HashJoinBuildSinkOperatorX>(_helper.obj_pool.get(), 0, 0,
+                                                                   tnode, state->desc_tbl());
+    auto key_type = std::make_shared<DataTypeInt32>();
+    inner_sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+    inner_sink->_serialize_null_into_key = {false};
+    inner_sink->_is_null_safe_eq_join = {false};
+    inner_sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
+
+    auto [_, sink_operator] = _helper.create_operators();
+    sink_operator->_inner_sink_operator = inner_sink;
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared_state;
+    (void)_helper.create_sink_local_state(state, sink_operator.get(), shared_state);
+    shared_state->_is_spilled = false;
+
+    auto inner_shared = HashJoinSharedState::create_shared();
+    inner_shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
+    inner_shared->build_exprs_size = 1;
+    auto inner_local = std::make_unique<HashJoinBuildSinkLocalState>(
+            inner_sink.get(), shared_state->_inner_runtime_state.get());
+    inner_local->_shared_state = inner_shared.get();
+    inner_local->_build_expr_ctxs = inner_sink->_build_expr_ctxs;
+    inner_local->_build_col_ids = {0};
+    constexpr size_t prefix_rows = (1U << 18) + 1;
+    inner_local->_build_side_mutable_block = MutableBlock(
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(prefix_rows, 0)));
+    shared_state->_inner_runtime_state->emplace_sink_local_state(inner_sink->operator_id(),
+                                                                 std::move(inner_local));
+
+    Block empty_eos;
+    Block outlier_eos = ColumnHelper::create_block<DataTypeInt32>({1 << 23});
+    const size_t dense_reserved = sink_operator->get_reserve_mem_size(state, true, &empty_eos);
+    const size_t outlier_reserved = sink_operator->get_reserve_mem_size(state, true, &outlier_eos);
+    EXPECT_GT(outlier_reserved, dense_reserved);
+    const size_t total_rows = prefix_rows + 1;
+    EXPECT_GE(outlier_reserved,
+              hash_join_table_calc_bucket_size(total_rows + 1) * sizeof(uint32_t) +
+                      estimate_asof_index_bytes<uint64_t>(total_rows, 2, false, total_rows));
 }
 } // namespace doris
