@@ -123,15 +123,28 @@ public:
         return _inner->lists_rows(context, binding_key);
     }
 
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override {
+        return _inner->estimated_rows(context, binding_key);
+    }
+    bool reads_last(const QueryExecutionContext& context,
+                    const std::string& binding_key) const override {
+        return _inner->reads_last(context, binding_key);
+    }
+
     index_query::TruthSet listed_rows(const QueryExecutionContext& context,
                                       const std::string& binding_key,
                                       const roaring::Roaring* candidates) override {
         auto rows = _inner->listed_rows(context, binding_key, candidates);
+        if (_nulls_are_false) {
+            // No NULL row is kept, so the field's are only taken from the TRUE ones.
+            rows.true_rows -= rows.null_rows;
+            rows.true_rows -= *_nulls;
+            rows.null_rows = roaring::Roaring();
+            return rows;
+        }
         rows.null_rows |= candidates == nullptr ? *_nulls : *_nulls & *candidates;
         rows.true_rows -= rows.null_rows;
-        if (_nulls_are_false) {
-            rows.null_rows = roaring::Roaring();
-        }
         return rows;
     }
 
