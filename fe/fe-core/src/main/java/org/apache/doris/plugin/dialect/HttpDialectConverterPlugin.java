@@ -66,6 +66,8 @@ import javax.annotation.Nullable;
  * */
 public class HttpDialectConverterPlugin extends Plugin implements DialectConverterPlugin {
 
+    private static final int BUILTIN_HTTP_PRIORITY = -100;
+
     private volatile boolean isInit = false;
     private volatile ImmutableSet<Dialect> acceptDialects;
     private final PluginInfo pluginInfo;
@@ -98,7 +100,26 @@ public class HttpDialectConverterPlugin extends Plugin implements DialectConvert
     }
 
     @Override
+    public int priority() {
+        return BUILTIN_HTTP_PRIORITY;
+    }
+
+    @Override
+    public boolean handlesViaSqlRewrite(SessionVariable sessionVariable) {
+        return resolveTargetUrl() != null;
+    }
+
+    @Override
     public @Nullable String convertSql(String originSql, SessionVariable sessionVariable) {
+        String targetURL = resolveTargetUrl();
+        if (targetURL == null) {
+            return null;
+        }
+        return HttpDialectUtils.convertSql(targetURL, originSql, sessionVariable.getSqlDialect(),
+                sessionVariable.getSqlConvertorFeatures(), sessionVariable.getSqlConvertorConfig());
+    }
+
+    private @Nullable String resolveTargetUrl() {
         String targetURL = GlobalVariable.sqlConverterServiceUrl;
         if (Strings.isNullOrEmpty(targetURL)) {
             return null;
@@ -108,12 +129,10 @@ public class HttpDialectConverterPlugin extends Plugin implements DialectConvert
         for (String url : urlArray) {
             String trimmedUrl = url.trim();
             if (!trimmedUrl.isEmpty()) {
-                targetURL = trimmedUrl;
-                break;
+                return trimmedUrl;
             }
         }
-        return HttpDialectUtils.convertSql(targetURL, originSql, sessionVariable.getSqlDialect(),
-                sessionVariable.getSqlConvertorFeatures(), sessionVariable.getSqlConvertorConfig());
+        return null;
     }
 
     // no need to override parseSqlWithDialect, just return null

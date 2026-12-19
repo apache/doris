@@ -238,6 +238,7 @@ under the License.
         <module>fe-connector</module>
         <module>fe-extension-loader</module>
         <module>fe-sql-parser</module>
+        <module>fe-sql-parser-spark</module>
         <module>fe-core</module>
         <module>hive-udf</module>
         <module>be-java-extensions</module>

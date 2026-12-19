@@ -26,6 +26,7 @@ import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.NonReservedContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.DialectConversionException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
@@ -241,7 +242,7 @@ public class NereidsParser {
     private List<StatementBase> parseSQLWithDialect(String sql,
                                                     SessionVariable sessionVariable) {
         @Nullable Dialect sqlDialect = Dialect.getByName(sessionVariable.getSqlDialect());
-        if (sqlDialect == null) {
+        if (sqlDialect == null || sqlDialect == Dialect.DORIS) {
             return parseSQL(sql);
         }
 
@@ -249,17 +250,22 @@ public class NereidsParser {
         List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
         for (DialectConverterPlugin plugin : plugins) {
             try {
+                if (plugin.handlesViaSqlRewrite(sessionVariable)) {
+                    break;
+                }
                 List<StatementBase> statementBases = plugin.parseSqlWithDialect(sql, sessionVariable);
                 if (CollectionUtils.isNotEmpty(statementBases)) {
                     return statementBases;
                 }
-            } catch (Throwable throwable) {
+            } catch (DialectConversionException exception) {
+                throw exception;
+            } catch (Exception exception) {
                 LOG.warn("Parse sql with dialect {} failed, plugin: {}, sql: {}.",
-                            sqlDialect, plugin.getClass().getSimpleName(), sql, throwable);
+                            sqlDialect, plugin.getClass().getSimpleName(), sql, exception);
             }
         }
 
-        // fallback if any exception occurs before
+        // fallback if no dialect plugin handled the statement
         return parseSQL(sql);
     }
 

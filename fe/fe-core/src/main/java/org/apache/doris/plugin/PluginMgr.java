@@ -28,6 +28,7 @@ import org.apache.doris.plugin.PluginInfo.PluginType;
 import org.apache.doris.plugin.PluginLoader.PluginStatus;
 import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.plugin.audit.AuditLogBuilder;
+import org.apache.doris.plugin.dialect.EmbeddedDialectConverterPlugin;
 import org.apache.doris.plugin.dialect.HttpDialectConverterPlugin;
 
 import com.google.common.base.Strings;
@@ -43,10 +44,12 @@ import java.io.DataOutput;
 import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 public class PluginMgr implements Writable {
     private static final Logger LOG = LogManager.getLogger(PluginMgr.class);
@@ -56,6 +59,7 @@ public class PluginMgr implements Writable {
     private final Map<String, PluginLoader>[] plugins;
     // use this for
     private final Map<String, DialectConverterPlugin>[] dialectPlugins;
+    private final AtomicReferenceArray<ImmutableList<DialectConverterPlugin>> sortedDialectPlugins;
 
     // all dynamic plugins should have unique names,
     private final Set<String> dynamicPluginNames;
@@ -73,9 +77,11 @@ public class PluginMgr implements Writable {
         dynamicPluginNames = Collections.synchronizedSortedSet(Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER));
 
         dialectPlugins = new Map[Dialect.MAX_DIALECT_SIZE];
+        sortedDialectPlugins = new AtomicReferenceArray<>(Dialect.MAX_DIALECT_SIZE);
         for (int i = 0; i < Dialect.MAX_DIALECT_SIZE; i++) {
             // use synchronized wrapper for thread-safe
             dialectPlugins[i] = Collections.synchronizedSortedMap(Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER));
+            sortedDialectPlugins.set(i, ImmutableList.of());
         }
     }
 
@@ -126,6 +132,11 @@ public class PluginMgr implements Writable {
             LOG.warn("failed to register http dialect converter plugin");
         }
 
+        EmbeddedDialectConverterPlugin embeddedDialectConverterPlugin = new EmbeddedDialectConverterPlugin();
+        if (!registerBuiltinPlugin(embeddedDialectConverterPlugin.getPluginInfo(), embeddedDialectConverterPlugin)) {
+            LOG.warn("failed to register embedded dialect converter plugin");
+        }
+
         // other builtin plugins
     }
 
@@ -170,17 +181,32 @@ public class PluginMgr implements Writable {
 
     private void addDialectPlugin(DialectConverterPlugin plugin, PluginInfo info) {
         for (Dialect dialect : plugin.acceptDialects()) {
-            dialectPlugins[dialect.ordinal()].put(info.getName(), plugin);
+            int ordinal = dialect.ordinal();
+            Map<String, DialectConverterPlugin> m = dialectPlugins[ordinal];
+            synchronized (m) {
+                m.put(info.getName(), plugin);
+                sortedDialectPlugins.set(ordinal, buildSortedDialectPlugins(m));
+            }
         }
     }
 
     private void removeDialectPlugin(String name) {
         for (int i = 0; i < Dialect.MAX_DIALECT_SIZE; i++) {
-            dialectPlugins[i].remove(name);
+            Map<String, DialectConverterPlugin> m = dialectPlugins[i];
+            synchronized (m) {
+                if (m.remove(name) != null) {
+                    sortedDialectPlugins.set(i, buildSortedDialectPlugins(m));
+                }
+            }
         }
     }
 
-
+    private static ImmutableList<DialectConverterPlugin> buildSortedDialectPlugins(
+            Map<String, DialectConverterPlugin> m) {
+        List<DialectConverterPlugin> plugins = Lists.newArrayList(m.values());
+        plugins.sort(Comparator.comparingInt(DialectConverterPlugin::priority).reversed());
+        return ImmutableList.copyOf(plugins);
+    }
 
     /**
      * Dynamic uninstall plugin.
@@ -310,8 +336,7 @@ public class PluginMgr implements Writable {
     }
 
     public final List<DialectConverterPlugin> getActiveDialectPluginList(Dialect dialect) {
-        Map<String, DialectConverterPlugin> m = dialectPlugins[dialect.ordinal()];
-        return ImmutableList.copyOf(m.values());
+        return sortedDialectPlugins.get(dialect.ordinal());
     }
 
     public final List<PluginInfo> getAllDynamicPluginInfo() {

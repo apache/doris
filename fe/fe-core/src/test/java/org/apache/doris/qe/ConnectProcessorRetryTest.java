@@ -18,18 +18,29 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConnectionException;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.Dialect;
+import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.plugin.DialectConverterPlugin;
+import org.apache.doris.plugin.Plugin;
+import org.apache.doris.plugin.PluginMgr;
+import org.apache.doris.plugin.dialect.EmbeddedDialectConverterPlugin;
+import org.apache.doris.plugin.dialect.HttpDialectConverterPlugin;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
@@ -231,6 +242,45 @@ public class ConnectProcessorRetryTest extends TestWithFeService {
     }
 
     @Test
+    public void testLegacyConvertSqlSparkPluginBypassesEmbeddedConverter() throws ConnectionException {
+        SessionVariable session = new SessionVariable();
+        session.setSqlDialect(Dialect.SPARK.getDialectName());
+        String originalSqlConverterUrl = GlobalVariable.sqlConverterServiceUrl;
+        GlobalVariable.sqlConverterServiceUrl = "";
+
+        DialectConverterPlugin legacyRewritePlugin = new LegacySparkRewritePlugin();
+        HttpDialectConverterPlugin httpPlugin = new HttpDialectConverterPlugin();
+        EmbeddedDialectConverterPlugin embeddedPlugin = new EmbeddedDialectConverterPlugin();
+        Env env = Mockito.mock(Env.class);
+        PluginMgr pluginMgr = Mockito.mock(PluginMgr.class);
+        Mockito.when(env.getPluginMgr()).thenReturn(pluginMgr);
+        Mockito.when(pluginMgr.getActiveDialectPluginList(Dialect.SPARK))
+                .thenReturn(ImmutableList.of(legacyRewritePlugin, httpPlugin, embeddedPlugin));
+
+        try {
+            // Both distinct rewritten SQL and identical-text rewritten SQL must parse natively
+            // rather than being re-fed into EmbeddedDialectConverterPlugin.
+            for (String originSql : new String[] {"SPARK_ONLY_SELECT", "SELECT 1"}) {
+                SqlDialectHelper.ConversionResult conversion;
+                try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class)) {
+                    envMock.when(Env::getCurrentEnv).thenReturn(env);
+                    conversion = SqlDialectHelper.convertSqlByDialectWithResult(originSql, session);
+                }
+                Assertions.assertTrue(conversion.isConverted(), originSql);
+                List<StatementBase> statements = testProcessor.parseWithFallback(
+                        originSql, conversion.getSql(), conversion.isConverted(), session);
+                Assertions.assertNotNull(statements, originSql);
+                Assertions.assertEquals(1, statements.size(), originSql);
+            }
+            // Control check: without prior convertSql rewrite, the real FE EmbeddedDialectConverterPlugin
+            // intercepts Spark SELECT queries fail-closed (parseWithFallback catches and returns null).
+            Assertions.assertNull(testProcessor.parseWithFallback("SELECT 1", "SELECT 1", false, session));
+        } finally {
+            GlobalVariable.sqlConverterServiceUrl = originalSqlConverterUrl;
+        }
+    }
+
+    @Test
     public void testTryRetryOriginalSqlRetryDisabledIncorrectOriginStmt() {
         Mockito.when(mockSessionVariable.isRetryOriginSqlOnConvertFail()).thenReturn(false);
 
@@ -263,9 +313,31 @@ public class ConnectProcessorRetryTest extends TestWithFeService {
             return super.parseWithFallback(originStmt, convertedStmt, sessionVariable);
         }
 
+        public List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
+                boolean alreadyConverted, SessionVariable sessionVariable) throws ConnectionException {
+            return super.parseWithFallback(originStmt, convertedStmt, alreadyConverted, sessionVariable);
+        }
+
         public List<StatementBase> tryRetryOriginalSql(String originStmt, String convertedStmt,
                 SessionVariable sessionVariable) {
             return super.tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
+        }
+    }
+
+    private static final class LegacySparkRewritePlugin extends Plugin implements DialectConverterPlugin {
+        @Override
+        public ImmutableSet<Dialect> acceptDialects() {
+            return ImmutableSet.of(Dialect.SPARK);
+        }
+
+        @Override
+        public String convertSql(String originSql, SessionVariable sessionVariable) {
+            return "SELECT 1";
+        }
+
+        @Override
+        public List<StatementBase> parseSqlWithDialect(String sql, SessionVariable sessionVariable) {
+            return null;
         }
     }
 }

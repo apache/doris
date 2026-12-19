@@ -126,6 +126,11 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_QUERY_ALL;
     public static LongCounterMetric COUNTER_QUERY_ERR;
     public static LongCounterMetric COUNTER_SECONDARY_PASSWORD_AUTH;
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_DIALECT_CONVERT_SUCCESS;
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_DIALECT_INVALID_SYNTAX;
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_DIALECT_UNSUPPORTED;
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_DIALECT_CONVERTER_ERROR;
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_DIALECT_NATIVE_ROUTE;
     public static LongCounterMetric COUNTER_QUERY_SLOW;
     public static LongCounterMetric COUNTER_QUERY_TABLE;
     public static LongCounterMetric COUNTER_QUERY_OLAP_TABLE;
@@ -587,6 +592,21 @@ public final class MetricRepo {
         // query
         COUNTER_REQUEST_ALL = new LongCounterMetric("request_total", MetricUnit.REQUESTS, "total request");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_REQUEST_ALL);
+        COUNTER_DIALECT_CONVERT_SUCCESS = addLabeledMetrics("dialect", () ->
+                new LongCounterMetric("sql_dialect_convert_success",
+                        MetricUnit.REQUESTS, "successful SQL dialect conversions"));
+        COUNTER_DIALECT_INVALID_SYNTAX = addLabeledMetrics("dialect", () ->
+                new LongCounterMetric("sql_dialect_invalid_syntax",
+                        MetricUnit.REQUESTS, "SQL dialect syntax failures"));
+        COUNTER_DIALECT_UNSUPPORTED = addLabeledMetrics("dialect", () ->
+                new LongCounterMetric("sql_dialect_unsupported",
+                        MetricUnit.REQUESTS, "unsupported SQL dialect features"));
+        COUNTER_DIALECT_CONVERTER_ERROR = addLabeledMetrics("dialect", () ->
+                new LongCounterMetric("sql_dialect_converter_error",
+                        MetricUnit.REQUESTS, "SQL dialect converter errors"));
+        COUNTER_DIALECT_NATIVE_ROUTE = addLabeledMetrics("dialect", () ->
+                new LongCounterMetric("sql_dialect_native_route",
+                        MetricUnit.REQUESTS, "statements routed to the native parser by dialect dispatch"));
         COUNTER_QUERY_ALL = new LongCounterMetric("query_total", MetricUnit.REQUESTS, "total query");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_QUERY_ALL);
         COUNTER_QUERY_ERR = new LongCounterMetric("query_err", MetricUnit.REQUESTS, "total error query");
