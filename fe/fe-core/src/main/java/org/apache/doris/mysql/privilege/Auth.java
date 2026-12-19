@@ -434,8 +434,8 @@ public class Auth implements Writable {
         }
     }
 
-    private AuthenticationIntegrationMeta validateAndGetIntegrationForBinding(UserIdentity identity,
-            String integrationName, PasswordOptions options) throws DdlException {
+    private String normalizeAuthenticationBinding(UserIdentity identity, String integrationName,
+            String rawIdentity, PasswordOptions options) throws DdlException {
         if (identity.isRootUser() || ADMIN_USER.equals(identity.getQualifiedUser())) {
             throw new DdlException("Can not bind root or admin to an authentication integration");
         }
@@ -447,11 +447,6 @@ public class Auth implements Writable {
         if (meta == null) {
             throw new DdlException("Authentication integration " + integrationName + " does not exist");
         }
-        return meta;
-    }
-
-    private String normalizeAuthenticationBinding(AuthenticationIntegrationMeta meta, String rawIdentity)
-            throws DdlException {
         try {
             return Env.getCurrentEnv().getAuthenticationIntegrationRuntime().normalizeBoundIdentity(meta, rawIdentity);
         } catch (org.apache.doris.authentication.AuthenticationException e) {
@@ -677,40 +672,16 @@ public class Auth implements Writable {
 
     public void createUser(CreateUserInfo info) throws DdlException {
         AuthenticationIntegrationMgr integrations = Env.getCurrentEnv().getAuthenticationIntegrationMgr();
-        String integration = info.getAuthIntegration();
-        if (integration == null) {
-            integrations.readLock();
-            try {
-                createUserInternal(info.getUserIdent(), info.getRole(),
-                        info.getPassword(), info.isIfNotExist(),
-                        info.getPasswordOptions(), info.getComment(), info.getUserId(), false, null, null);
-            } finally {
-                integrations.readUnlock();
-            }
-            return;
-        }
-        // Normalize outside the metadata read lock so a cold plugin init cannot deadlock with a queued writer.
-        while (true) {
-            AuthenticationIntegrationMeta observedMeta = validateAndGetIntegrationForBinding(
-                    info.getUserIdent(), integration, info.getPasswordOptions());
-            String identity = normalizeAuthenticationBinding(observedMeta, info.getAuthIdentity());
-            Object expectedToken = observedMeta.getRuntimeConfigToken();
-            integrations.readLock();
-            try {
-                AuthenticationIntegrationMeta currentMeta = integrations.getAuthenticationIntegration(integration);
-                if (currentMeta == null) {
-                    throw new DdlException("Authentication integration " + integration + " does not exist");
-                }
-                if (currentMeta.getRuntimeConfigToken() != expectedToken) {
-                    continue;
-                }
-                createUserInternal(info.getUserIdent(), info.getRole(),
-                        newBoundPassword(), info.isIfNotExist(),
-                        info.getPasswordOptions(), info.getComment(), info.getUserId(), false, integration, identity);
-                return;
-            } finally {
-                integrations.readUnlock();
-            }
+        integrations.readLock();
+        try {
+            String integration = info.getAuthIntegration();
+            String identity = integration == null ? null : normalizeAuthenticationBinding(info.getUserIdent(),
+                    integration, info.getAuthIdentity(), info.getPasswordOptions());
+            createUserInternal(info.getUserIdent(), info.getRole(),
+                    integration == null ? info.getPassword() : newBoundPassword(), info.isIfNotExist(),
+                    info.getPasswordOptions(), info.getComment(), info.getUserId(), false, integration, identity);
+        } finally {
+            integrations.readUnlock();
         }
     }
 
@@ -2249,40 +2220,17 @@ public class Auth implements Writable {
 
     public void alterUser(AlterUserInfo info) throws DdlException {
         AuthenticationIntegrationMgr integrations = Env.getCurrentEnv().getAuthenticationIntegrationMgr();
-        String integration = info.getAuthIntegration();
-        if (integration == null) {
-            integrations.readLock();
-            try {
-                alterUserInternal(info.isIfExist(), info.getOpType(), info.getUserIdent(), info.getPassword(), null,
-                        info.getPasswordOptions(), info.getComment(), info.isRetainCurrentPassword(), false,
-                        null, null);
-            } finally {
-                integrations.readUnlock();
-            }
-            return;
-        }
-        // Normalize outside the metadata read lock so a cold plugin init cannot deadlock with a queued writer.
-        while (true) {
-            AuthenticationIntegrationMeta observedMeta = validateAndGetIntegrationForBinding(
-                    info.getUserIdent(), integration, info.getPasswordOptions());
-            String identity = normalizeAuthenticationBinding(observedMeta, info.getAuthIdentity());
-            Object expectedToken = observedMeta.getRuntimeConfigToken();
-            integrations.readLock();
-            try {
-                AuthenticationIntegrationMeta currentMeta = integrations.getAuthenticationIntegration(integration);
-                if (currentMeta == null) {
-                    throw new DdlException("Authentication integration " + integration + " does not exist");
-                }
-                if (currentMeta.getRuntimeConfigToken() != expectedToken) {
-                    continue;
-                }
-                alterUserInternal(info.isIfExist(), info.getOpType(), info.getUserIdent(), newBoundPassword(), null,
-                        info.getPasswordOptions(), info.getComment(), info.isRetainCurrentPassword(), false,
-                        integration, identity);
-                return;
-            } finally {
-                integrations.readUnlock();
-            }
+        integrations.readLock();
+        try {
+            String integration = info.getAuthIntegration();
+            String identity = integration == null ? null : normalizeAuthenticationBinding(info.getUserIdent(),
+                    integration, info.getAuthIdentity(), info.getPasswordOptions());
+            byte[] password = integration == null ? info.getPassword() : newBoundPassword();
+            alterUserInternal(info.isIfExist(), info.getOpType(), info.getUserIdent(), password, null,
+                    info.getPasswordOptions(), info.getComment(), info.isRetainCurrentPassword(), false,
+                    integration, identity);
+        } finally {
+            integrations.readUnlock();
         }
     }
 

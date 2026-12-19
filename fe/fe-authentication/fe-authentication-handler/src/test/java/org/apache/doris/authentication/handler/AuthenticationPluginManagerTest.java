@@ -18,7 +18,6 @@
 package org.apache.doris.authentication.handler;
 
 import org.apache.doris.authentication.AuthenticationException;
-import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationRequest;
 import org.apache.doris.authentication.AuthenticationResult;
@@ -49,14 +48,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -269,66 +260,6 @@ public class AuthenticationPluginManagerTest {
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-024: getPlugin recreates and closes cached plugin when config changes")
-    void testGetPluginRecreatesAndClosesWhenConfigChanges() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
-
-        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .comment("initial")
-                .build();
-        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v2")
-                .comment("initial")
-                .build();
-
-        AuthenticationPlugin first = pluginManager.getPlugin(v1);
-        Assertions.assertSame(first, pluginManager.getPlugin(v1));
-
-        AuthenticationPlugin second = pluginManager.getPlugin(v2);
-        Assertions.assertNotSame(first, second);
-        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-        Assertions.assertEquals(Arrays.asList("v1", "v2"), initialized);
-        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertEquals(Collections.singletonList("v1"), closed);
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-025: getPlugin preserves cached plugin when only comment changes")
-    void testGetPluginPreservesCachedInstanceWhenOnlyCommentChanges() throws AuthenticationException {
-        List<String> initialized = new ArrayList<>();
-        List<String> closed = new ArrayList<>();
-        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
-
-        AuthenticationIntegration initial = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .comment("initial comment")
-                .build();
-        AuthenticationIntegration commentUpdated = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .comment("updated comment")
-                .build();
-
-        AuthenticationPlugin first = pluginManager.getPlugin(initial);
-        AuthenticationPlugin afterComment = pluginManager.getPlugin(commentUpdated);
-
-        Assertions.assertSame(first, afterComment);
-        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-        Assertions.assertEquals(Collections.singletonList("v1"), initialized);
-        Assertions.assertTrue(closed.isEmpty());
-    }
-
-    @Test
     @DisplayName("UT-HANDLER-PM-016: Load external plugin from plugin roots")
     void testLoadAllFromPluginRoots() throws Exception {
         // Given
@@ -516,598 +447,76 @@ public class AuthenticationPluginManagerTest {
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-026: RuntimeException in close() does not abort eviction, replace, or clearCache")
-    void testCloseRuntimeExceptionDoesNotAbortEvictionOrClearCache() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
-
-        AuthenticationIntegration throwingV1 = AuthenticationIntegration.builder()
-                .name("throwing")
-                .type("recording-config")
-                .property("endpoint", "throwing_v1")
-                .property("fail_close", "true")
-                .build();
-        AuthenticationIntegration throwingV2 = AuthenticationIntegration.builder()
-                .name("throwing")
-                .type("recording-config")
-                .property("endpoint", "throwing_v2")
-                .property("fail_close", "true")
-                .build();
-        AuthenticationIntegration healthy = AuthenticationIntegration.builder()
-                .name("healthy")
-                .type("recording-config")
-                .property("endpoint", "healthy_v1")
-                .build();
-
-        // Warm both integrations, then verify config-changing getPlugin() handles close() exception cleanly.
-        pluginManager.getPlugin(throwingV1);
-        AuthenticationPlugin v2Plugin = pluginManager.getPlugin(throwingV2);
-        Assertions.assertNotNull(v2Plugin);
-        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-
-        // Verify installPlugin() isolates close() exception on displaced plugin.
-        AuthenticationIntegration throwingV3 = AuthenticationIntegration.builder()
-                .name("throwing")
-                .type("recording-config")
-                .property("endpoint", "throwing_v3")
-                .property("fail_close", "true")
-                .build();
-        AuthenticationPlugin preparedV3 = pluginManager.createPlugin(throwingV3);
-        pluginManager.installPlugin(throwingV3, preparedV3);
-        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-
-        // Verify removePlugin() isolates close() exception and evicts the entry.
-        pluginManager.removePlugin("throwing");
-        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-
-        // Verify clearCache() closes every plugin individually even when an earlier close() throws.
-        pluginManager.getPlugin(throwingV1);
-        pluginManager.getPlugin(healthy);
-        Assertions.assertEquals(2, pluginManager.getCachedPluginCount());
-        pluginManager.clearCache();
-
-        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(closed.contains("throwing_v1"));
-        Assertions.assertTrue(closed.contains("throwing_v2"));
-        Assertions.assertTrue(closed.contains("throwing_v3"));
-        Assertions.assertTrue(closed.contains("healthy_v1"));
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-027: Slow initialize() on one integration does not block other cache operations")
-    void testSlowInitializeDoesNotBlockUnrelatedCacheOperations() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch slowInitEntered = new CountDownLatch(1);
-        CountDownLatch releaseSlowInit = new CountDownLatch(1);
-        pluginManager.registerFactory(new BlockingInitPluginFactory(
-                initialized, closed, "slow_a", slowInitEntered, releaseSlowInit));
-
-        AuthenticationIntegration slowA = AuthenticationIntegration.builder()
-                .name("A")
-                .type("blocking-init")
-                .property("endpoint", "slow_a")
-                .build();
-        AuthenticationIntegration fastB = AuthenticationIntegration.builder()
-                .name("B")
-                .type("blocking-init")
-                .property("endpoint", "fast_b")
-                .build();
-        AuthenticationIntegration fastC = AuthenticationIntegration.builder()
-                .name("C")
-                .type("blocking-init")
-                .property("endpoint", "fast_c")
-                .build();
-
-        AuthenticationPlugin warmedB = pluginManager.getPlugin(fastB);
-        Assertions.assertNotNull(warmedB);
-
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try {
-            Future<AuthenticationPlugin> slowFuture = executor.submit(() -> pluginManager.getPlugin(slowA));
-            Assertions.assertTrue(slowInitEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for slow initialize() to start");
-
-            // While A is blocked in initialize(), warm hit on B, cold init on C, and remove on B must all proceed.
-            Assertions.assertSame(warmedB, pluginManager.getPlugin(fastB));
-            AuthenticationPlugin warmedC = pluginManager.getPlugin(fastC);
-            Assertions.assertNotNull(warmedC);
-            pluginManager.removePlugin("B");
-            Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-            Assertions.assertEquals(Collections.singletonList("fast_b"), closed);
-
-            releaseSlowInit.countDown();
-            AuthenticationPlugin installedA = slowFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertNotNull(installedA);
-            Assertions.assertEquals(2, pluginManager.getCachedPluginCount());
-        } finally {
-            releaseSlowInit.countDown();
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-028: retirePluginIfConfigMismatch preserves matching config and retires stale")
-    void testRetirePluginIfConfigMismatchPreservesMatchingAndRetiresStale() throws Exception {
+    @DisplayName("UT-HANDLER-PM-024: getPlugin replaces and closes cached instance when runtime config changes")
+    void testGetPluginReplacesOnRuntimeConfigChange() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
         pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
 
         AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .comment("c1")
-                .build();
-        AuthenticationIntegration sameConfigDifferentComment = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .comment("c2")
-                .build();
+                .name("corp").type("recording-config").property("endpoint", "v1").build();
+        AuthenticationIntegration v1CommentOnly = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v1").comment("new comment").build();
         AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("corp_rec")
-                .type("recording-config")
-                .property("endpoint", "v2")
-                .comment("c2")
-                .build();
-        AuthenticationIntegration absent = AuthenticationIntegration.builder()
-                .name("missing")
-                .type("recording-config")
-                .property("endpoint", "v1")
-                .build();
+                .name("corp").type("recording-config").property("endpoint", "v2").build();
 
-        Assertions.assertFalse(pluginManager.retirePluginIfConfigMismatch(absent));
-
-        AuthenticationPlugin installedV1 = pluginManager.getPlugin(v1);
-        Assertions.assertTrue(pluginManager.retirePluginIfConfigMismatch(sameConfigDifferentComment));
-        try (AuthenticationPluginManager.PluginLease lease =
-                pluginManager.acquireCachedPluginLease(sameConfigDifferentComment)) {
-            Assertions.assertNotNull(lease);
-            Assertions.assertSame(installedV1, lease.getPlugin());
-        }
+        AuthenticationPlugin first = pluginManager.getPlugin(v1);
+        Assertions.assertSame(first, pluginManager.getPlugin(v1CommentOnly));
         Assertions.assertTrue(closed.isEmpty());
 
-        Assertions.assertFalse(pluginManager.retirePluginIfConfigMismatch(v2));
-        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
+        AuthenticationPlugin second = pluginManager.getPlugin(v2);
+        Assertions.assertNotSame(first, second);
+        Assertions.assertEquals(Arrays.asList("v1", "v2"), initialized);
         Assertions.assertEquals(Collections.singletonList("v1"), closed);
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-029: Concurrent cold lookups share a single plugin initialization")
-    void testConcurrentColdLookupsShareSingleInitialization() throws Exception {
+    @DisplayName("UT-HANDLER-PM-025: removePluginIfConfigMismatch preserves matching config and evicts mismatch")
+    void testRemovePluginIfConfigMismatch() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch firstInitEntered = new CountDownLatch(1);
-        CountDownLatch releaseFirstInit = new CountDownLatch(1);
-        pluginManager.registerFactory(new BlockingInitPluginFactory(
-                initialized, closed, "shared_cold", firstInitEntered, releaseFirstInit));
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
 
-        AuthenticationIntegration integration = AuthenticationIntegration.builder()
-                .name("shared")
-                .type("blocking-init")
-                .property("endpoint", "shared_cold")
-                .build();
+        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v1").build();
+        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
+                .name("corp").type("recording-config").property("endpoint", "v2").build();
 
-        int concurrency = 4;
-        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
-        try {
-            Future<AuthenticationPlugin> first = executor.submit(() -> pluginManager.getPlugin(integration));
-            Assertions.assertTrue(firstInitEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for first cold initialization to enter");
+        Assertions.assertFalse(pluginManager.removePluginIfConfigMismatch(v1));
+        AuthenticationPlugin cached = pluginManager.getPlugin(v1);
+        Assertions.assertTrue(pluginManager.removePluginIfConfigMismatch(v1));
+        Assertions.assertSame(cached, pluginManager.getPlugin(v1));
+        Assertions.assertTrue(closed.isEmpty());
 
-            List<Future<AuthenticationPlugin>> waiters = new ArrayList<>();
-            for (int i = 1; i < concurrency; i++) {
-                waiters.add(executor.submit(() -> pluginManager.getPlugin(integration)));
-            }
-            Assertions.assertTrue(pluginManager.awaitInFlightWaiters(concurrency - 1, 5, TimeUnit.SECONDS),
-                    "Timed out waiting for concurrent peers to reach single-flight wait");
-
-            releaseFirstInit.countDown();
-            AuthenticationPlugin firstPlugin = first.get(5, TimeUnit.SECONDS);
-            Assertions.assertNotNull(firstPlugin);
-            for (Future<AuthenticationPlugin> waiter : waiters) {
-                Assertions.assertSame(firstPlugin, waiter.get(5, TimeUnit.SECONDS));
-            }
-            Assertions.assertEquals(Collections.singletonList("shared_cold"), initialized);
-            Assertions.assertTrue(closed.isEmpty());
-            Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-        } finally {
-            releaseFirstInit.countDown();
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-030: Retired plugin stays alive until active lease closes and closes off-thread")
-    void testRetiredPluginStaysAliveUntilActiveLeaseClosesAndClosesAsync() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch closeEntered = new CountDownLatch(1);
-        CountDownLatch releaseClose = new CountDownLatch(1);
-        pluginManager.registerFactory(new BlockingClosePluginFactory(
-                initialized, closed, closeEntered, releaseClose));
-
-        AuthenticationIntegration integration = AuthenticationIntegration.builder()
-                .name("leased")
-                .type("blocking-close")
-                .property("endpoint", "v1")
-                .build();
-
-        AuthenticationPluginManager.PluginLease activeLease = pluginManager.acquireOrCreatePluginLease(
-                integration, new Object(), null);
-        Assertions.assertNotNull(activeLease);
-        BlockingClosePlugin plugin = (BlockingClosePlugin) activeLease.getPlugin();
-        Assertions.assertFalse(plugin.isClosed());
-
-        // Removing while a lease is held detaches cache immediately without waiting for or triggering close().
-        pluginManager.removePlugin("leased");
+        Assertions.assertFalse(pluginManager.removePluginIfConfigMismatch(v2));
         Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-        Assertions.assertFalse(plugin.isClosed());
-        Assertions.assertEquals(1, closeEntered.getCount());
-
-        // Releasing the last lease schedules async close() without blocking lease.close().
-        activeLease.close();
-        Assertions.assertTrue(closeEntered.await(5, TimeUnit.SECONDS),
-                "Timed out waiting for async close() to start");
-        releaseClose.countDown();
-        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(plugin.isClosed());
         Assertions.assertEquals(Collections.singletonList("v1"), closed);
     }
 
     @Test
-    @DisplayName("UT-HANDLER-PM-031: Slow closes are isolated across integrations and bounded globally")
-    void testSlowCloseIsolationAndBoundedRetirements() throws Exception {
+    @DisplayName("UT-HANDLER-PM-026: removePlugin and clearCache isolate RuntimeException from close()")
+    void testCloseRuntimeExceptionIsIsolated() throws Exception {
         List<String> initialized = Collections.synchronizedList(new ArrayList<>());
         List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch slowCloseEntered = new CountDownLatch(1);
-        CountDownLatch releaseSlowCloses = new CountDownLatch(1);
-        CountDownLatch fastCloseDone = new CountDownLatch(1);
+        pluginManager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
 
-        AuthenticationPluginManager boundedManager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
-                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                2,
-                2);
-        boundedManager.registerFactory(new BlockingClosePluginFactory(
-                initialized, closed, slowCloseEntered, releaseSlowCloses, fastCloseDone));
+        AuthenticationIntegration flaky1 = AuthenticationIntegration.builder()
+                .name("flaky1").type("recording-config")
+                .property("endpoint", "f1").property("fail_close", "true").build();
+        AuthenticationIntegration healthy = AuthenticationIntegration.builder()
+                .name("healthy").type("recording-config")
+                .property("endpoint", "h1").build();
 
-        AuthenticationIntegration slowA1 = AuthenticationIntegration.builder()
-                .name("slow_a").type("blocking-close").property("endpoint", "a1").build();
-        AuthenticationIntegration slowA2 = AuthenticationIntegration.builder()
-                .name("slow_a").type("blocking-close").property("endpoint", "a2").build();
-        AuthenticationIntegration slowA3 = AuthenticationIntegration.builder()
-                .name("slow_a").type("blocking-close").property("endpoint", "a3").build();
-        AuthenticationIntegration fastB1 = AuthenticationIntegration.builder()
-                .name("fast_b").type("blocking-close")
-                .property("endpoint", "b1").property("block_close", "false").build();
-        AuthenticationIntegration fastB2 = AuthenticationIntegration.builder()
-                .name("fast_b").type("blocking-close")
-                .property("endpoint", "b2").property("block_close", "false").build();
-        AuthenticationIntegration slowB1 = AuthenticationIntegration.builder()
-                .name("slow_b").type("blocking-close").property("endpoint", "sb1").build();
-        AuthenticationIntegration slowB2 = AuthenticationIntegration.builder()
-                .name("slow_b").type("blocking-close").property("endpoint", "sb2").build();
-        AuthenticationIntegration otherC1 = AuthenticationIntegration.builder()
-                .name("other_c").type("blocking-close")
-                .property("endpoint", "c1").property("block_close", "false").build();
+        pluginManager.getPlugin(flaky1);
+        Assertions.assertDoesNotThrow(() -> pluginManager.removePlugin("flaky1"));
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertEquals(Collections.singletonList("f1"), closed);
 
-        try {
-            boundedManager.getPlugin(slowA1);
-            boundedManager.getPlugin(slowA2);
-            Assertions.assertTrue(slowCloseEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for slow_a close to block");
-            boundedManager.removePlugin("slow_a");
-
-            // While slow_a occupies one worker with one queued close, fast_b closes immediately on the other worker.
-            boundedManager.getPlugin(fastB1);
-            boundedManager.removePlugin("fast_b");
-            Assertions.assertTrue(fastCloseDone.await(5, TimeUnit.SECONDS),
-                    "Healthy plugin close should not be blocked behind unrelated slow closes");
-            Assertions.assertTrue(closed.contains("b1"));
-
-            // Exceeding maxRetiringPerIntegration rejects slow_a with continuable SOURCE_UNAVAILABLE.
-            AuthenticationException capacityEx = Assertions.assertThrows(AuthenticationException.class,
-                    () -> boundedManager.getPlugin(slowA3));
-            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, capacityEx.getFailureType());
-
-            // Unrelated fast_b remains unaffected while slow_a is saturated.
-            Assertions.assertNotNull(boundedManager.getPlugin(fastB2));
-
-            // Saturating both workers and hitting maxRetiringPerIntegration on slow_b too still must not
-            // abort unrelated healthy cold provider other_c.
-            boundedManager.getPlugin(slowB1);
-            boundedManager.getPlugin(slowB2);
-            boundedManager.removePlugin("slow_b");
-            AuthenticationException slowBCapacityEx = Assertions.assertThrows(AuthenticationException.class,
-                    () -> boundedManager.getPlugin(AuthenticationIntegration.builder()
-                            .name("slow_b").type("blocking-close").property("endpoint", "sb3").build()));
-            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, slowBCapacityEx.getFailureType());
-            Assertions.assertNotNull(boundedManager.getPlugin(otherC1));
-        } finally {
-            releaseSlowCloses.countDown();
-        }
-
-        Assertions.assertTrue(boundedManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertNotNull(boundedManager.getPlugin(slowA3));
-        Assertions.assertNotNull(boundedManager.getPlugin(otherC1));
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("a1", "a2", "b1", "sb1", "sb2")));
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-032: Retirement queue keeps draining after a provider close throws LinkageError")
-    void testRetirementQueueRecoversAfterLinkageError() throws Exception {
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        AtomicBoolean firstCloseThrew = new AtomicBoolean(false);
-        CountDownLatch v1CloseEntered = new CountDownLatch(1);
-        CountDownLatch releaseV1Throw = new CountDownLatch(1);
-        AuthenticationPluginManager manager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
-                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                1,
-                4);
-        manager.registerFactory(new AuthenticationPluginFactory() {
-            @Override
-            public String name() {
-                return "error-close";
-            }
-
-            @Override
-            public AuthenticationPlugin create() {
-                return new AuthenticationPlugin() {
-                    private String marker;
-
-                    @Override
-                    public void initialize(AuthenticationIntegration integration) {
-                        marker = integration.getProperty("marker", "unset");
-                    }
-
-                    @Override
-                    public void close() {
-                        if ("v1".equals(marker)) {
-                            v1CloseEntered.countDown();
-                            try {
-                                if (!releaseV1Throw.await(5, TimeUnit.SECONDS)) {
-                                    throw new AssertionError("Timed out waiting to release v1 close()");
-                                }
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new AssertionError("Interrupted during v1 close()", e);
-                            }
-                            closed.add(marker);
-                            firstCloseThrew.set(true);
-                            throw new LinkageError("Simulated linkage error in close");
-                        }
-                        closed.add(marker);
-                    }
-
-                    @Override
-                    public String name() {
-                        return "error-close";
-                    }
-
-                    @Override
-                    public boolean supports(AuthenticationRequest request) {
-                        return true;
-                    }
-
-                    @Override
-                    public AuthenticationResult authenticate(
-                            AuthenticationRequest request, AuthenticationIntegration integration) {
-                        return AuthenticationResult.success(BasicPrincipal.builder()
-                                .name(request.getUsername())
-                                .authenticator(marker)
-                                .build());
-                    }
-                };
-            }
-        });
-
-        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("flaky").type("error-close").property("marker", "v1").build();
-        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("flaky").type("error-close").property("marker", "v2").build();
-        AuthenticationIntegration v3 = AuthenticationIntegration.builder()
-                .name("flaky").type("error-close").property("marker", "v3").build();
-        AuthenticationIntegration v4 = AuthenticationIntegration.builder()
-                .name("flaky").type("error-close").property("marker", "v4").build();
-
-        AuthenticationPluginManager.PluginLease lease1 = manager.acquireOrCreatePluginLease(v1, new Object(), null);
-        manager.removePlugin("flaky");
-        AuthenticationPluginManager.PluginLease lease2 = manager.acquireOrCreatePluginLease(v2, new Object(), null);
-        manager.removePlugin("flaky");
-        try {
-            // Start v1's close and deterministically enqueue v2 while v1 is still running inside close().
-            lease1.close();
-            Assertions.assertTrue(v1CloseEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for v1 close() to enter");
-            lease2.close();
-        } finally {
-            releaseV1Throw.countDown();
-        }
-        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(firstCloseThrew.get());
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
-
-        // Subsequent retirements for the same integration must still schedule and close cleanly.
-        manager.getPlugin(v3);
-        manager.removePlugin("flaky");
-        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(closed.contains("v3"));
-        Assertions.assertNotNull(manager.getPlugin(v4));
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-033: Detached plugins with active leases reserve per-integration retiring capacity")
-    void testDetachedActiveLeasesReservePerIntegrationCapacity() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager manager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
-                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                2,
-                2);
-        manager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
-
-        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("leased_cap").type("recording-config").property("endpoint", "v1").build();
-        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("leased_cap").type("recording-config").property("endpoint", "v2").build();
-        AuthenticationIntegration v3 = AuthenticationIntegration.builder()
-                .name("leased_cap").type("recording-config").property("endpoint", "v3").build();
-
-        AuthenticationPluginManager.PluginLease lease1 = manager.acquireOrCreatePluginLease(v1, new Object(), null);
-        manager.removePlugin("leased_cap");
-        AuthenticationPluginManager.PluginLease lease2 = manager.acquireOrCreatePluginLease(v2, new Object(), null);
-        manager.removePlugin("leased_cap");
-
-        try {
-            // Even with zero queued closes, two active detached leases reserve the integration's retiring slots.
-            Assertions.assertTrue(closed.isEmpty());
-            AuthenticationException ex = Assertions.assertThrows(AuthenticationException.class,
-                    () -> manager.getPlugin(v3));
-            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, ex.getFailureType());
-            Assertions.assertTrue(closed.isEmpty());
-        } finally {
-            lease1.close();
-            lease2.close();
-        }
-
-        Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
-        Assertions.assertNotNull(manager.getPlugin(v3));
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-034: Worker start failure retains pending closes without aborting removal")
-    void testWorkerStartFailurePreservesPendingClosesAndDoesNotAbortRemoval() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        AtomicBoolean failSubmissions = new AtomicBoolean(true);
-        AtomicInteger failedAttempts = new AtomicInteger(0);
-        ExecutorService backing = Executors.newSingleThreadExecutor();
-        Executor flakyExecutor = command -> {
-            if (failSubmissions.get()) {
-                failedAttempts.incrementAndGet();
-                throw new OutOfMemoryError("unable to create native thread");
-            }
-            backing.execute(command);
-        };
-        AuthenticationPluginManager manager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
-                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                flakyExecutor,
-                4);
-        manager.registerFactory(new ConfigurableRecordingPluginFactory(initialized, closed));
-
-        try {
-            AuthenticationIntegration i1 = AuthenticationIntegration.builder()
-                    .name("int_a").type("recording-config").property("endpoint", "v1").build();
-            AuthenticationIntegration i2 = AuthenticationIntegration.builder()
-                    .name("int_b").type("recording-config").property("endpoint", "v2").build();
-            manager.getPlugin(i1);
-            manager.getPlugin(i2);
-
-            Assertions.assertDoesNotThrow(() -> manager.removePlugin("int_a"));
-            Assertions.assertDoesNotThrow(manager::clearCache);
-            Assertions.assertTrue(failedAttempts.get() > 0);
-            Assertions.assertTrue(closed.isEmpty());
-            Assertions.assertFalse(manager.awaitPendingClosures(50, TimeUnit.MILLISECONDS));
-            Assertions.assertTrue(closed.isEmpty());
-
-            failSubmissions.set(false);
-            Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-            Assertions.assertTrue(closed.containsAll(Arrays.asList("v1", "v2")));
-        } finally {
-            backing.shutdownNow();
-        }
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-035: Retirement capacity is reserved before concurrent cold init begins")
-    void testRetirementCapacityReservedBeforeConcurrentColdInit() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch v1InitEntered = new CountDownLatch(1);
-        CountDownLatch releaseV1Init = new CountDownLatch(1);
-        AuthenticationPluginManager manager = new AuthenticationPluginManager(
-                new DirectoryPluginRuntimeManager<AuthenticationPluginFactory>(),
-                new ClassLoadingPolicy(Collections.singletonList("org.apache.doris.authentication.")),
-                2,
-                1);
-        manager.registerFactory(new BlockingInitPluginFactory(
-                initialized, closed, "v1", v1InitEntered, releaseV1Init));
-
-        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("res_int").type("blocking-init").property("endpoint", "v1").build();
-        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("res_int").type("blocking-init").property("endpoint", "v2").build();
-
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try {
-            Future<AuthenticationPlugin> first = executor.submit(() -> manager.getPlugin(v1));
-            Assertions.assertTrue(v1InitEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for v1 initialize() to enter");
-
-            AuthenticationException ex = Assertions.assertThrows(AuthenticationException.class,
-                    () -> manager.getPlugin(v2));
-            Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE, ex.getFailureType());
-
-            releaseV1Init.countDown();
-            Assertions.assertNotNull(first.get(5, TimeUnit.SECONDS));
-            Assertions.assertEquals(Collections.singletonList("v1"), initialized);
-            Assertions.assertTrue(closed.isEmpty());
-        } finally {
-            releaseV1Init.countDown();
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    @DisplayName("UT-HANDLER-PM-036: Explicit reload reuses concurrent same-config initialization")
-    void testReloadPluginReusesConcurrentSameConfigInit() throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        CountDownLatch v2InitEntered = new CountDownLatch(1);
-        CountDownLatch releaseV2Init = new CountDownLatch(1);
-        AuthenticationPluginManager manager = new AuthenticationPluginManager();
-        manager.registerFactory(new BlockingInitPluginFactory(
-                initialized, closed, "v2", v2InitEntered, releaseV2Init));
-
-        AuthenticationIntegration v1 = AuthenticationIntegration.builder()
-                .name("reload_int").type("blocking-init").property("endpoint", "v1").build();
-        AuthenticationIntegration v2 = AuthenticationIntegration.builder()
-                .name("reload_int").type("blocking-init").property("endpoint", "v2").build();
-
-        manager.getPlugin(v1);
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-        try {
-            Future<AuthenticationPlugin> lookupFuture = executor.submit(() -> manager.getPlugin(v2));
-            Assertions.assertTrue(v2InitEntered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for v2 initialize() to enter");
-
-            Future<?> reloadFuture = executor.submit(() -> {
-                manager.reloadPlugin(v2);
-                return null;
-            });
-            Assertions.assertTrue(manager.awaitInFlightWaiters(1, 5, TimeUnit.SECONDS),
-                    "Timed out waiting for reloadPlugin() to join in-flight initialization");
-
-            releaseV2Init.countDown();
-            AuthenticationPlugin lookedUp = lookupFuture.get(5, TimeUnit.SECONDS);
-            reloadFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertSame(lookedUp, manager.getPlugin(v2));
-            Assertions.assertTrue(manager.awaitPendingClosures(5, TimeUnit.SECONDS));
-            Assertions.assertEquals(1, Collections.frequency(initialized, "v2"));
-            Assertions.assertEquals(Collections.singletonList("v1"), closed);
-        } finally {
-            releaseV2Init.countDown();
-            executor.shutdownNow();
-        }
+        pluginManager.getPlugin(flaky1);
+        pluginManager.getPlugin(healthy);
+        Assertions.assertDoesNotThrow(() -> pluginManager.clearCache());
+        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
+        Assertions.assertTrue(closed.contains("h1"));
     }
 
     private static void createServiceOnlyJar(Path jarPath, String providerClassName) throws IOException {
@@ -1381,152 +790,6 @@ public class AuthenticationPluginManagerTest {
                     .name(request.getUsername())
                     .authenticator(endpoint)
                     .build());
-        }
-    }
-
-    private static class BlockingInitPluginFactory implements AuthenticationPluginFactory {
-        private final List<String> initialized;
-        private final List<String> closed;
-        private final String blockingEndpoint;
-        private final CountDownLatch slowInitEntered;
-        private final CountDownLatch releaseSlowInit;
-
-        private BlockingInitPluginFactory(List<String> initialized, List<String> closed,
-                String blockingEndpoint, CountDownLatch slowInitEntered, CountDownLatch releaseSlowInit) {
-            this.initialized = initialized;
-            this.closed = closed;
-            this.blockingEndpoint = blockingEndpoint;
-            this.slowInitEntered = slowInitEntered;
-            this.releaseSlowInit = releaseSlowInit;
-        }
-
-        @Override
-        public String name() {
-            return "blocking-init";
-        }
-
-        @Override
-        public AuthenticationPlugin create() {
-            return new BlockingInitPlugin(initialized, closed, blockingEndpoint, slowInitEntered, releaseSlowInit);
-        }
-    }
-
-    private static class BlockingInitPlugin extends ConfigurableRecordingPlugin {
-        private final String blockingEndpoint;
-        private final CountDownLatch slowInitEntered;
-        private final CountDownLatch releaseSlowInit;
-
-        private BlockingInitPlugin(List<String> initialized, List<String> closed,
-                String blockingEndpoint, CountDownLatch slowInitEntered, CountDownLatch releaseSlowInit) {
-            super(initialized, closed);
-            this.blockingEndpoint = blockingEndpoint;
-            this.slowInitEntered = slowInitEntered;
-            this.releaseSlowInit = releaseSlowInit;
-        }
-
-        @Override
-        public void initialize(AuthenticationIntegration integration) {
-            if (blockingEndpoint.equals(integration.getProperty("endpoint", ""))) {
-                slowInitEntered.countDown();
-                try {
-                    if (!releaseSlowInit.await(5, TimeUnit.SECONDS)) {
-                        throw new AssertionError("Timed out waiting to release slow plugin init");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError("Interrupted during slow plugin init", e);
-                }
-            }
-            super.initialize(integration);
-        }
-
-        @Override
-        public String name() {
-            return "blocking-init";
-        }
-    }
-
-    private static class BlockingClosePluginFactory implements AuthenticationPluginFactory {
-        private final List<String> initialized;
-        private final List<String> closed;
-        private final CountDownLatch closeEntered;
-        private final CountDownLatch releaseClose;
-        private final CountDownLatch nonBlockingCloseDone;
-
-        private BlockingClosePluginFactory(List<String> initialized, List<String> closed,
-                CountDownLatch closeEntered, CountDownLatch releaseClose) {
-            this(initialized, closed, closeEntered, releaseClose, null);
-        }
-
-        private BlockingClosePluginFactory(List<String> initialized, List<String> closed,
-                CountDownLatch closeEntered, CountDownLatch releaseClose, CountDownLatch nonBlockingCloseDone) {
-            this.initialized = initialized;
-            this.closed = closed;
-            this.closeEntered = closeEntered;
-            this.releaseClose = releaseClose;
-            this.nonBlockingCloseDone = nonBlockingCloseDone;
-        }
-
-        @Override
-        public String name() {
-            return "blocking-close";
-        }
-
-        @Override
-        public AuthenticationPlugin create() {
-            return new BlockingClosePlugin(
-                    initialized, closed, closeEntered, releaseClose, nonBlockingCloseDone);
-        }
-    }
-
-    private static class BlockingClosePlugin extends ConfigurableRecordingPlugin {
-        private final CountDownLatch closeEntered;
-        private final CountDownLatch releaseClose;
-        private final CountDownLatch nonBlockingCloseDone;
-        private final AtomicBoolean closedFlag = new AtomicBoolean(false);
-        private boolean blockOnClose = true;
-
-        private BlockingClosePlugin(List<String> initialized, List<String> closed,
-                CountDownLatch closeEntered, CountDownLatch releaseClose, CountDownLatch nonBlockingCloseDone) {
-            super(initialized, closed);
-            this.closeEntered = closeEntered;
-            this.releaseClose = releaseClose;
-            this.nonBlockingCloseDone = nonBlockingCloseDone;
-        }
-
-        @Override
-        public void initialize(AuthenticationIntegration integration) {
-            blockOnClose = Boolean.parseBoolean(integration.getProperty("block_close", "true"));
-            super.initialize(integration);
-        }
-
-        @Override
-        public void close() {
-            if (blockOnClose) {
-                closeEntered.countDown();
-                try {
-                    if (!releaseClose.await(5, TimeUnit.SECONDS)) {
-                        throw new AssertionError("Timed out waiting to release plugin close");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError("Interrupted during plugin close", e);
-                }
-            }
-            closedFlag.set(true);
-            super.close();
-            if (!blockOnClose && nonBlockingCloseDone != null) {
-                nonBlockingCloseDone.countDown();
-            }
-        }
-
-        private boolean isClosed() {
-            return closedFlag.get();
-        }
-
-        @Override
-        public String name() {
-            return "blocking-close";
         }
     }
 

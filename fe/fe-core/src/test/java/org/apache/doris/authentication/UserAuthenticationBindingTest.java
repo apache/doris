@@ -20,7 +20,6 @@ package org.apache.doris.authentication;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.auth2.FlightCredentialValidator;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
-import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
@@ -44,7 +43,6 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.mysql.privilege.User;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.CreateUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowCreateUserCommand;
@@ -75,14 +73,7 @@ import java.io.DataOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 class UserAuthenticationBindingTest {
     private Env env;
@@ -633,174 +624,6 @@ class UserAuthenticationBindingTest {
         context.getState().reset();
         Command command = (Command) new NereidsParser().parseSingle(sql);
         command.run(context, null);
-    }
-
-    @Test
-    void testCreateAndAlterUserDoNotDeadlockWithColdLoginAndQueuedIntegrationWriter() throws Exception {
-        CountDownLatch createV1Entered = new CountDownLatch(1);
-        CountDownLatch releaseCreateV1 = new CountDownLatch(1);
-        CountDownLatch alterV1Entered = new CountDownLatch(1);
-        CountDownLatch releaseAlterV1 = new CountDownLatch(1);
-        Map<String, CountDownLatch[]> pauses = new HashMap<>();
-        pauses.put("create_v1", new CountDownLatch[] {createV1Entered, releaseCreateV1});
-        pauses.put("alter_v1", new CountDownLatch[] {alterV1Entered, releaseAlterV1});
-
-        AuthenticationPluginManager localPlugins = new AuthenticationPluginManager();
-        localPlugins.registerFactory(new AuthenticationPluginFactory() {
-            @Override
-            public String name() {
-                return "blocking_bind";
-            }
-
-            @Override
-            public AuthenticationPlugin create() {
-                return new AuthenticationPlugin() {
-                    private String marker;
-
-                    @Override
-                    public String name() {
-                        return "blocking_bind";
-                    }
-
-                    @Override
-                    public void initialize(AuthenticationIntegration integration) {
-                        marker = integration.getProperty("marker", "missing");
-                        CountDownLatch[] latchPair = pauses.get(marker);
-                        if (latchPair != null) {
-                            latchPair[0].countDown();
-                            try {
-                                if (!latchPair[1].await(5, TimeUnit.SECONDS)) {
-                                    throw new AssertionError("Timed out waiting to release " + marker + " init");
-                                }
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new AssertionError("Interrupted during " + marker + " init", e);
-                            }
-                        }
-                    }
-
-                    @Override
-                    public boolean supports(AuthenticationRequest request) {
-                        return true;
-                    }
-
-                    @Override
-                    public String normalizeBoundIdentity(String identity) {
-                        return marker + ":" + identity.trim().toLowerCase(Locale.ROOT);
-                    }
-
-                    @Override
-                    public AuthenticationResult authenticate(AuthenticationRequest request,
-                            AuthenticationIntegration integration) {
-                        return AuthenticationResult.success(BasicPrincipal.builder()
-                                .name(request.getUsername())
-                                .authenticator(marker)
-                                .build());
-                    }
-                };
-            }
-        });
-        AuthenticationIntegrationRuntime localRuntime = new AuthenticationIntegrationRuntime(localPlugins);
-        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(localRuntime);
-
-        Map<String, String> createProps = new HashMap<>();
-        createProps.put("type", "blocking_bind");
-        createProps.put("marker", "create_v1");
-        integrations.createAuthenticationIntegration("slow_create", false, createProps, "", "root");
-        AuthenticationIntegrationMeta createMeta = integrations.getAuthenticationIntegration("slow_create");
-
-        CreateUserCommand createCmd = (CreateUserCommand) new NereidsParser().parseSingle(
-                "CREATE USER 'bob' IDENTIFIED WITH AUTHENTICATION INTEGRATION slow_create AS ' Bob '");
-        createCmd.getInfo().validate();
-
-        AuthenticationRequest authReq = AuthenticationRequest.builder()
-                .username("alice")
-                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
-                .credential("pw".getBytes(StandardCharsets.UTF_8))
-                .build();
-
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-        try {
-            Future<AuthenticationOutcome> createLoginFuture = executor.submit(() -> {
-                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
-                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    return localRuntime.authenticate(Collections.singletonList(createMeta), authReq);
-                }
-            });
-            Assertions.assertTrue(createV1Entered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for create_v1 initialize() to enter");
-
-            Future<?> createUserFuture = executor.submit(() -> {
-                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
-                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    auth.createUser(createCmd.getInfo());
-                    return null;
-                }
-            });
-            Assertions.assertTrue(localPlugins.awaitInFlightWaiters(1, 5, TimeUnit.SECONDS),
-                    "Timed out waiting for CREATE USER to join cold initialization");
-
-            // Must succeed without waiting for releaseCreateV1 because CREATE USER released metadata readLock.
-            integrations.alterAuthenticationIntegrationProperties(
-                    "slow_create", Collections.singletonMap("marker", "create_v2"), "root");
-            Assertions.assertEquals("create_v2",
-                    integrations.getAuthenticationIntegration("slow_create").getProperties().get("marker"));
-
-            releaseCreateV1.countDown();
-            AuthenticationOutcome createLoginOutcome = createLoginFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertTrue(createLoginOutcome.isSuccess());
-            Assertions.assertEquals("create_v2",
-                    createLoginOutcome.getPrincipal().orElseThrow().getAuthenticator());
-            createUserFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertEquals("create_v2:bob", user("bob").getAuthIdentity());
-
-            Map<String, String> alterProps = new HashMap<>();
-            alterProps.put("type", "blocking_bind");
-            alterProps.put("marker", "alter_v1");
-            integrations.createAuthenticationIntegration("slow_alter", false, alterProps, "", "root");
-            AuthenticationIntegrationMeta alterMeta = integrations.getAuthenticationIntegration("slow_alter");
-
-            AlterUserCommand alterCmd = (AlterUserCommand) new NereidsParser().parseSingle(
-                    "ALTER USER 'bob' IDENTIFIED WITH AUTHENTICATION INTEGRATION slow_alter AS ' Bob2 '");
-            alterCmd.validate();
-
-            Future<AuthenticationOutcome> alterLoginFuture = executor.submit(() -> {
-                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
-                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    return localRuntime.authenticate(Collections.singletonList(alterMeta), authReq);
-                }
-            });
-            Assertions.assertTrue(alterV1Entered.await(5, TimeUnit.SECONDS),
-                    "Timed out waiting for alter_v1 initialize() to enter");
-
-            Future<?> alterUserFuture = executor.submit(() -> {
-                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
-                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    auth.alterUser(alterCmd.getAlterUserInfo());
-                    return null;
-                }
-            });
-            Assertions.assertTrue(localPlugins.awaitInFlightWaiters(1, 5, TimeUnit.SECONDS),
-                    "Timed out waiting for ALTER USER to join cold initialization");
-
-            // Must succeed without waiting for releaseAlterV1 because ALTER USER released metadata readLock.
-            integrations.alterAuthenticationIntegrationProperties(
-                    "slow_alter", Collections.singletonMap("marker", "alter_v2"), "root");
-            Assertions.assertEquals("alter_v2",
-                    integrations.getAuthenticationIntegration("slow_alter").getProperties().get("marker"));
-
-            releaseAlterV1.countDown();
-            AuthenticationOutcome alterLoginOutcome = alterLoginFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertTrue(alterLoginOutcome.isSuccess());
-            Assertions.assertEquals("alter_v2",
-                    alterLoginOutcome.getPrincipal().orElseThrow().getAuthenticator());
-            alterUserFuture.get(5, TimeUnit.SECONDS);
-            Assertions.assertEquals("alter_v2:bob2", user("bob").getAuthIdentity());
-        } finally {
-            releaseCreateV1.countDown();
-            releaseAlterV1.countDown();
-            executor.shutdownNow();
-        }
     }
 
     private User user(String name) {

@@ -42,8 +42,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 
 class AuthenticationIntegrationRuntimeTest {
     private static final String CREATE_USER = "creator";
@@ -102,9 +100,15 @@ class AuthenticationIntegrationRuntimeTest {
         AuthenticationIntegrationMeta ldap = meta("corp_ldap", "ldap", Collections.emptyMap());
         AuthenticationPlugin iamPlugin = Mockito.mock(AuthenticationPlugin.class);
         AuthenticationPlugin ldapPlugin = Mockito.mock(AuthenticationPlugin.class);
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(factory("aws_iam", iamPlugin));
-        pluginManager.registerFactory(factory("ldap", ldapPlugin));
+        AuthenticationPluginManager pluginManager = Mockito.mock(AuthenticationPluginManager.class);
+        Mockito.when(pluginManager.hasFactory("aws_iam")).thenReturn(true);
+        Mockito.when(pluginManager.hasFactory("ldap")).thenReturn(true);
+        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+                integration -> integration != null && integration.getType().equals("aws_iam"))))
+                .thenReturn(iamPlugin);
+        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+                integration -> integration != null && integration.getType().equals("ldap"))))
+                .thenReturn(ldapPlugin);
 
         AuthenticationRequest request = request();
         Mockito.when(iamPlugin.supports(request)).thenReturn(true);
@@ -316,41 +320,6 @@ class AuthenticationIntegrationRuntimeTest {
     }
 
     @Test
-    void testFailedRefreshAfterDirtyRetiresOldPlugin() throws Exception {
-        List<String> initializedMarkers = new CopyOnWriteArrayList<>();
-        List<String> closedMarkers = new CopyOnWriteArrayList<>();
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
-
-        AuthenticationIntegrationMeta oldMeta = meta("corp", "recording", map("marker", "old"));
-        AuthenticationIntegrationMeta brokenMeta = meta(
-                "corp", "recording", map("marker", "broken", "fail_init", "true"));
-        runtime.activatePreparedAuthenticationIntegration(runtime.prepareAuthenticationIntegration(oldMeta));
-        Assertions.assertEquals(1, pluginManager.getCachedPluginCount());
-
-        runtime.markAuthenticationIntegrationDirty("corp");
-        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-        Assertions.assertTrue(pluginManager.awaitPendingClosures(5, TimeUnit.SECONDS));
-        Assertions.assertEquals(Collections.singletonList("old"), closedMarkers);
-
-        Env env = Mockito.mock(Env.class);
-        AuthenticationIntegrationMgr mgr = Mockito.mock(AuthenticationIntegrationMgr.class);
-        envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
-        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(mgr);
-        Mockito.when(mgr.getAuthenticationIntegration("corp")).thenReturn(brokenMeta);
-
-        AuthenticationOutcome outcome = runtime.authenticate(Collections.singletonList(oldMeta), request());
-
-        Assertions.assertTrue(outcome.isFailure());
-        Assertions.assertEquals(AuthenticationFailureType.MISCONFIGURED,
-                outcome.getAuthResult().getException().getFailureType());
-        Assertions.assertEquals(AuthenticationIntegrationRuntime.RuntimeState.BROKEN,
-                runtime.getRuntimeState("corp"));
-        Assertions.assertEquals(0, pluginManager.getCachedPluginCount());
-    }
-
-    @Test
     void testPrepareAuthenticationIntegrationLoadsPluginFactoriesFromMultipleRoots() throws Exception {
         org.apache.doris.common.Config.authentication_plugins_dir = "/tmp/auth-root-a, /tmp/auth-root-b";
         AuthenticationPluginManager pluginManager = Mockito.mock(AuthenticationPluginManager.class);
@@ -387,20 +356,6 @@ class AuthenticationIntegrationRuntimeTest {
 
     private static Set<String> set(String... roles) {
         return new LinkedHashSet<>(Arrays.asList(roles));
-    }
-
-    private static AuthenticationPluginFactory factory(String name, AuthenticationPlugin plugin) {
-        return new AuthenticationPluginFactory() {
-            @Override
-            public String name() {
-                return name;
-            }
-
-            @Override
-            public AuthenticationPlugin create() {
-                return plugin;
-            }
-        };
     }
 
     private static AuthenticationRequest request() {
@@ -471,15 +426,9 @@ class AuthenticationIntegrationRuntimeTest {
 
     private static class RecordingPluginFactory implements AuthenticationPluginFactory {
         private final List<String> initializedMarkers;
-        private final List<String> closedMarkers;
 
         private RecordingPluginFactory(List<String> initializedMarkers) {
-            this(initializedMarkers, null);
-        }
-
-        private RecordingPluginFactory(List<String> initializedMarkers, List<String> closedMarkers) {
             this.initializedMarkers = initializedMarkers;
-            this.closedMarkers = closedMarkers;
         }
 
         @Override
@@ -489,35 +438,22 @@ class AuthenticationIntegrationRuntimeTest {
 
         @Override
         public AuthenticationPlugin create() {
-            return new RecordingPlugin(initializedMarkers, closedMarkers);
+            return new RecordingPlugin(initializedMarkers);
         }
     }
 
     private static class RecordingPlugin implements AuthenticationPlugin {
         private final List<String> initializedMarkers;
-        private final List<String> closedMarkers;
         private String marker;
 
-        private RecordingPlugin(List<String> initializedMarkers, List<String> closedMarkers) {
+        private RecordingPlugin(List<String> initializedMarkers) {
             this.initializedMarkers = initializedMarkers;
-            this.closedMarkers = closedMarkers;
         }
 
         @Override
-        public void initialize(AuthenticationIntegration integration) throws AuthenticationException {
+        public void initialize(AuthenticationIntegration integration) {
             marker = integration.getProperty("marker", "missing");
-            if (Boolean.parseBoolean(integration.getProperty("fail_init", "false"))) {
-                throw new AuthenticationException(
-                        "Simulated init failure for " + marker, AuthenticationFailureType.MISCONFIGURED);
-            }
             initializedMarkers.add(marker);
-        }
-
-        @Override
-        public void close() {
-            if (closedMarkers != null && marker != null) {
-                closedMarkers.add(marker);
-            }
         }
 
         @Override
