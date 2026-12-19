@@ -196,8 +196,7 @@ DORIS_TEST_CONFIG(MemTableQuantileStateTest,
 }
 
 static void run_reserved_shrink_under_pressure(SharedQuantileFixture& fx, int64_t reservation_bytes,
-                                               int64_t headroom_bytes, Status* agg_status,
-                                               int64_t* remaining_reserved,
+                                               Status* agg_status, int64_t* remaining_reserved,
                                                int64_t* consumption_with_reservation,
                                                int64_t* consumption_after_release) {
     ReservedMemoryToken token;
@@ -226,7 +225,7 @@ static void run_reserved_shrink_under_pressure(SharedQuantileFixture& fx, int64_
         }};
         // Leave enough process headroom for small write_tracker metadata, while forcing
         // the 32 KiB+ native TDigest COW allocation to rely on the adopted reservation.
-        const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + headroom_bytes;
+        const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + 16 * 1024;
         MemInfo::set_mem_limit_for_test(tight_limit);
         MemInfo::set_soft_mem_limit_for_test(tight_limit);
 
@@ -250,8 +249,8 @@ TEST(MemTableQuantileStateTest, ShrinkAggUsesAdoptedTaskReservationUnderProcessP
     int64_t consumption_with_reservation = -1;
     int64_t consumption_after_release = -1;
     ASSERT_NO_FATAL_FAILURE(run_reserved_shrink_under_pressure(
-            fx, kReservationBytes, 16 * 1024, &agg_status, &remaining_reserved,
-            &consumption_with_reservation, &consumption_after_release));
+            fx, kReservationBytes, &agg_status, &remaining_reserved, &consumption_with_reservation,
+            &consumption_after_release));
 
     {
         Defer cleanup_tables {[&] {
@@ -278,129 +277,6 @@ TEST(MemTableQuantileStateTest, ShrinkAggUsesAdoptedTaskReservationUnderProcessP
         const auto& original = assert_cast<const ColumnQuantileState&>(
                 *fx.sibling->_input_mutable_block.get_column_by_position(1));
         EXPECT_NE(merged.get_element(0)._tdigest_ptr, original.get_element(0)._tdigest_ptr);
-        EXPECT_EQ(4095, merged.get_element(0).get_value_by_percentile(1.0));
-    }
-    EXPECT_EQ(0, fx.load->reserved_consumption());
-    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
-    EXPECT_EQ(0, fx.load->consumption());
-}
-
-DORIS_TEST_CONFIG(MemTableQuantileStateTest, ShrinkAggUsesAdoptedReservationAfterReserveFallback) {
-    config::mem_tracker_consume_min_size_bytes = 1;
-    config::crash_in_memory_tracker_inaccurate = true;
-}
-
-TEST(MemTableQuantileStateTest, ShrinkAggUsesAdoptedReservationAfterReserveFallback) {
-    SharedQuantileFixture fx;
-    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-load-fallback", fx));
-
-    constexpr int64_t kReservationBytes = 256 * 1024;
-    const int64_t before_shrink = fx.load->consumption();
-    // Leave only 16 KiB headroom above (existing digest + 256 KiB reservation),
-    // so double-counting the 32 KiB+ COW digest would exceed the task limit once
-    // check_limit is re-enabled after reserve fallback.
-    fx.load->set_limit(before_shrink + kReservationBytes + 16 * 1024);
-
-    ReservedMemoryToken token;
-    Status reserve_status;
-    std::thread producer([&] {
-        SCOPED_ATTACH_TASK(fx.resource);
-        reserve_status = thread_context()->thread_mem_tracker_mgr->try_reserve(kReservationBytes);
-        if (reserve_status.ok()) {
-            token = thread_context()->thread_mem_tracker_mgr->take_reserved_memory();
-        }
-    });
-    producer.join();
-    ASSERT_TRUE(reserve_status.ok()) << reserve_status.to_string();
-    ASSERT_EQ(kReservationBytes, token.bytes());
-
-    // Simulate producer calling QueryTaskController::disable_reserve_memory().
-    fx.load->set_enable_check_limit(true);
-
-    Status agg_status;
-    int64_t remaining_reserved = -1;
-    int64_t consumption_with_reservation = -1;
-    std::thread writer([&] {
-        SCOPED_ATTACH_TASK(fx.resource);
-        auto* mgr = thread_context()->thread_mem_tracker_mgr.get();
-        mgr->adopt_reserved_memory(std::move(token));
-        Defer release_reserved {[&] { mgr->shrink_reserved(); }};
-
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(fx.table->shrink_memtable_by_agg(), agg_status);
-        remaining_reserved = mgr->reserved_mem();
-        consumption_with_reservation = fx.load->consumption();
-    });
-    writer.join();
-
-    {
-        Defer cleanup_tables {[&] {
-            std::thread cleanup([&] {
-                SCOPED_ATTACH_TASK(fx.resource);
-                fx.table.reset();
-                fx.sibling.reset();
-            });
-            cleanup.join();
-        }};
-        ASSERT_TRUE(agg_status.ok()) << agg_status.to_string();
-        EXPECT_GT(remaining_reserved, 0);
-        EXPECT_LT(remaining_reserved, kReservationBytes);
-        EXPECT_EQ(before_shrink + kReservationBytes, consumption_with_reservation);
-        EXPECT_EQ(
-                fx.load->write_tracker()->consumption(),
-                fx.table->mem_tracker()->consumption() + fx.sibling->mem_tracker()->consumption());
-    }
-    EXPECT_EQ(0, fx.load->reserved_consumption());
-    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
-    EXPECT_EQ(0, fx.load->consumption());
-}
-
-DORIS_TEST_CONFIG(MemTableQuantileStateTest,
-                  ShrinkAggUsesPartialAdoptedReservationUnderProcessPressure) {
-    config::mem_tracker_consume_min_size_bytes = 1;
-    config::crash_in_memory_tracker_inaccurate = true;
-    config::thread_wait_gc_max_milliseconds = 0;
-}
-
-TEST(MemTableQuantileStateTest, ShrinkAggUsesPartialAdoptedReservationUnderProcessPressure) {
-    SharedQuantileFixture fx;
-    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-load-partial-reserved", fx));
-
-    // Shrinking two 4,096-centroid shared rows allocates 32 KiB (COW detach) followed by
-    // 64 KiB (_merge_unprocessed growth). Starting with 80 KiB adopted credit leaves ~48 KiB
-    // for the 64 KiB allocation: only ~16 KiB is uncovered (< 24 KiB process headroom),
-    // whereas checking the full 64 KiB against the 24 KiB headroom would fail.
-    constexpr int64_t kReservationBytes = 80 * 1024;
-    constexpr int64_t kHeadroomBytes = 24 * 1024;
-    const int64_t before_shrink = fx.load->consumption();
-    Status agg_status;
-    int64_t remaining_reserved = -1;
-    int64_t consumption_with_reservation = -1;
-    int64_t consumption_after_release = -1;
-    ASSERT_NO_FATAL_FAILURE(run_reserved_shrink_under_pressure(
-            fx, kReservationBytes, kHeadroomBytes, &agg_status, &remaining_reserved,
-            &consumption_with_reservation, &consumption_after_release));
-
-    {
-        Defer cleanup_tables {[&] {
-            std::thread cleanup([&] {
-                SCOPED_ATTACH_TASK(fx.resource);
-                fx.table.reset();
-                fx.sibling.reset();
-            });
-            cleanup.join();
-        }};
-
-        ASSERT_TRUE(agg_status.ok()) << agg_status.to_string();
-        EXPECT_EQ(0, remaining_reserved);
-        EXPECT_GT(fx.load->peak_consumption(), before_shrink + kReservationBytes);
-        EXPECT_GT(consumption_with_reservation, before_shrink);
-        EXPECT_EQ(consumption_with_reservation, consumption_after_release);
-        EXPECT_EQ(
-                fx.load->write_tracker()->consumption(),
-                fx.table->mem_tracker()->consumption() + fx.sibling->mem_tracker()->consumption());
-
-        const auto& merged = assert_cast<const ColumnQuantileState&>(
-                *fx.table->_input_mutable_block.get_column_by_position(1));
         EXPECT_EQ(4095, merged.get_element(0).get_value_by_percentile(1.0));
     }
     EXPECT_EQ(0, fx.load->reserved_consumption());

@@ -529,7 +529,8 @@ public:
         next._process(source);
         // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
         DorisVector<Centroid>().swap(next._unprocessed);
-        *this = std::move(next);
+        // QuantileState also reads the compression settings outside its digest lock.
+        _take_samples(std::move(next));
     }
 
     // A reader can fail its memory check while building the cumulative index, after
