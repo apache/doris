@@ -20,6 +20,8 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -32,13 +34,17 @@
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/sink_test_utils.h"
 #include "io/fs/local_file_system.h"
+#include "load/delta_writer/delta_writer_v2.h"
+#include "load/memtable/memtable_flush_executor.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/column_helper.h"
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
+#include "util/countdown_latch.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -154,33 +160,45 @@ static TDataSink create_vtablet_writer_sink(const TOlapTableSchemaParam& schema,
     return t_sink;
 }
 
-TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_creator_runtime_state) {
-    const int32_t old_flush_running_count_limit = config::memtable_flush_running_count_limit;
-    test::set_config(config::share_delta_writers, true);
-    Defer remove_debug_point(
-            [&] { DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait"); });
+class SharedDeltaWriterV2Test : public testing::Test {
+protected:
+    void SetUp() override;
 
-    ExecEnv* exec_env = ExecEnv::GetInstance();
-    auto old_load_stream_map_pool = std::move(exec_env->_load_stream_map_pool);
-    auto old_delta_writer_v2_pool = std::move(exec_env->_delta_writer_v2_pool);
-    auto old_memtable_memory_limiter = std::move(exec_env->_memtable_memory_limiter);
-    auto old_storage_engine = std::move(exec_env->_storage_engine);
-    char cwd_buffer[1024];
-    ASSERT_NE(nullptr, getcwd(cwd_buffer, sizeof(cwd_buffer)));
-    const std::string test_data_dir =
-            std::string(cwd_buffer) + "/vtablet_writer_v2_shared_delta_writer_test";
-    Defer restore_exec_env([&]() mutable {
-        exec_env->_delta_writer_v2_pool.reset();
-        exec_env->_load_stream_map_pool.reset();
-        exec_env->_storage_engine.reset();
-        exec_env->_memtable_memory_limiter.reset();
-        exec_env->_storage_engine = std::move(old_storage_engine);
-        exec_env->_memtable_memory_limiter = std::move(old_memtable_memory_limiter);
+    void TearDown() override {
+        current_writer.reset();
+        creator_writer.reset();
         exec_env->_delta_writer_v2_pool = std::move(old_delta_writer_v2_pool);
         exec_env->_load_stream_map_pool = std::move(old_load_stream_map_pool);
-        static_cast<void>(io::global_local_filesystem()->delete_directory(test_data_dir));
-    });
+        exec_env->_storage_engine = std::move(old_storage_engine);
+        exec_env->_memtable_memory_limiter = std::move(old_memtable_memory_limiter);
+        if (!test_data_dir.empty()) {
+            EXPECT_TRUE(io::global_local_filesystem()->delete_directory(test_data_dir).ok());
+        }
+    }
 
+    ExecEnv* exec_env = ExecEnv::GetInstance();
+    std::unique_ptr<LoadStreamMapPool> old_load_stream_map_pool;
+    std::unique_ptr<DeltaWriterV2Pool> old_delta_writer_v2_pool;
+    std::unique_ptr<MemTableMemoryLimiter> old_memtable_memory_limiter;
+    std::unique_ptr<BaseStorageEngine> old_storage_engine;
+    std::string test_data_dir;
+    std::unique_ptr<OperatorContext> creator_ctx;
+    OperatorContext current_ctx;
+    VExprContextSPtrs output_exprs;
+    std::unique_ptr<VTabletWriterV2> creator_writer;
+    std::unique_ptr<VTabletWriterV2> current_writer;
+    std::shared_ptr<Block> block;
+    Rows rows;
+};
+
+void SharedDeltaWriterV2Test::SetUp() {
+    old_load_stream_map_pool = std::move(exec_env->_load_stream_map_pool);
+    old_delta_writer_v2_pool = std::move(exec_env->_delta_writer_v2_pool);
+    old_memtable_memory_limiter = std::move(exec_env->_memtable_memory_limiter);
+    old_storage_engine = std::move(exec_env->_storage_engine);
+    char cwd_buffer[1024];
+    ASSERT_NE(nullptr, getcwd(cwd_buffer, sizeof(cwd_buffer)));
+    test_data_dir = std::string(cwd_buffer) + "/vtablet_writer_v2_shared_delta_writer_test";
     test::set_config(config::storage_root_path, test_data_dir);
     ASSERT_TRUE(io::global_local_filesystem()->delete_directory(test_data_dir).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(test_data_dir).ok());
@@ -195,8 +213,7 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
     exec_env->_load_stream_map_pool = std::make_unique<LoadStreamMapPool>();
     exec_env->_delta_writer_v2_pool = std::make_unique<DeltaWriterV2Pool>();
 
-    auto creator_ctx = std::make_unique<OperatorContext>();
-    OperatorContext current_ctx;
+    creator_ctx = std::make_unique<OperatorContext>();
     prepare_load_runtime_state(creator_ctx->state, 0);
     prepare_load_runtime_state(current_ctx.state, 1);
 
@@ -214,9 +231,8 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
     const auto location = sink_test_utils::build_location_param();
     const auto t_sink = create_vtablet_writer_sink(schema, partition, location, tuple_id, load_id);
 
-    VExprContextSPtrs output_exprs;
-    auto creator_writer = std::make_unique<VTabletWriterV2>(t_sink, output_exprs, nullptr, nullptr);
-    auto current_writer = std::make_unique<VTabletWriterV2>(t_sink, output_exprs, nullptr, nullptr);
+    creator_writer = std::make_unique<VTabletWriterV2>(t_sink, output_exprs, nullptr, nullptr);
+    current_writer = std::make_unique<VTabletWriterV2>(t_sink, output_exprs, nullptr, nullptr);
     ASSERT_TRUE(creator_writer->_init(&creator_ctx->state, &creator_ctx->profile).ok());
     ASSERT_TRUE(current_writer->_init(&current_ctx.state, &current_ctx.profile).ok());
     ASSERT_EQ(creator_writer->_delta_writer_for_tablet, current_writer->_delta_writer_for_tablet);
@@ -224,8 +240,7 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
     const auto tablet_schema = create_int_tablet_schema();
     prepare_open_streams(creator_writer->_load_stream_map, 1, index_id, tablet_schema);
 
-    auto block = std::make_shared<Block>(ColumnHelper::create_block<DataTypeInt32>({1}));
-    Rows rows;
+    block = std::make_shared<Block>(ColumnHelper::create_block<DataTypeInt32>({1}));
     rows.partition_id = 1;
     rows.index_id = index_id;
     rows.row_payload.row_idxs.push_back(0);
@@ -233,26 +248,26 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
     const auto first_write_status = creator_writer->_write_memtable(block, 100, rows);
     ASSERT_TRUE(first_write_status.ok()) << first_write_status;
     ASSERT_EQ(1, creator_writer->_delta_writer_for_tablet->size());
+}
 
-    // The first write above creates the shared DeltaWriterV2 and stores
-    // creator_ctx->state in DeltaWriterV2::_state. Destroy the creator sink and
-    // its RuntimeState to reproduce the original lifetime boundary: another
-    // local sink can still reuse the shared writer after the creator state is
-    // gone. Do not call creator_writer->_cancel() here because it cancels the
-    // shared writer and would hide the dangling RuntimeState path.
+DORIS_TEST_SUITE_CONFIG(SharedDeltaWriterV2Test) {
+    config::share_delta_writers = true;
+    config::enable_debug_points = true;
+}
+
+TEST_F(SharedDeltaWriterV2Test,
+       shared_delta_writer_should_not_access_destroyed_creator_runtime_state) {
+    Defer remove_debug_point(
+            [&] { DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait"); });
+    // Another sink can keep using this writer after its creator and RuntimeState are gone.
     creator_writer.reset();
     creator_ctx.reset();
 
-    // Force the current sink into DeltaWriterV2::write()'s flush-limit wait
-    // path, then cancel the current RuntimeState. Fixed code should observe the
-    // current sink's cancel state and exit cleanly; current broken code reads
-    // the destroyed creator RuntimeState from the shared DeltaWriterV2 and ASAN
-    // reports heap-use-after-free in the child process.
+    // Cancel the live sink inside the flush wait to exercise its RuntimeState callback.
     auto debug_point = std::make_shared<DebugPoint>();
     debug_point->execute_limit = 1;
     debug_point->callback = std::function<void()>(
             [&] { current_ctx.state.cancel(Status::Cancelled("current state cancelled")); });
-    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("DeltaWriterV2.write.flush_limit_wait", debug_point);
     test::set_config(config::memtable_flush_running_count_limit, 0);
 
@@ -268,10 +283,53 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
             },
             ::testing::ExitedWithCode(0), "");
 
-    test::set_config(config::memtable_flush_running_count_limit, old_flush_running_count_limit);
-    DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait");
-
     current_writer->_cancel(Status::Cancelled("test cleanup"));
+}
+
+DORIS_TEST_CONFIG(SharedDeltaWriterV2Test, PeerCancellationInterruptsQueuedFlushWait) {
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::memtable_flush_running_count_limit = 1;
+}
+
+TEST_F(SharedDeltaWriterV2Test, PeerCancellationInterruptsQueuedFlushWait) {
+    auto memtable_writer = creator_writer->_delta_writer_for_tablet->_map.at(100)->_memtable_writer;
+    auto* pool = memtable_writer->_flush_token->_thread_pool;
+    CountDownLatch release(1);
+    Defer drain {[&] {
+        release.count_down();
+        pool->wait();
+    }};
+    ASSERT_TRUE(pool->submit_func([&] { release.wait(); }).ok());
+    ASSERT_TRUE(memtable_writer->flush_async().ok());
+
+    CountDownLatch waiting(1);
+    DebugPoints::instance()->add_with_callback(
+            "DeltaWriterV2.write.flush_limit_wait",
+            std::function<void()>([&] { waiting.count_down(); }));
+    Defer remove_debug_point(
+            [&] { DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait"); });
+    auto write = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(memtable_writer->_resource_ctx);
+        return current_writer->_write_memtable(block, 100, rows);
+    });
+    EXPECT_TRUE(waiting.wait_for(std::chrono::seconds(5)));
+    const auto reason = Status::Cancelled("peer sink cancelled");
+    auto cancel = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(memtable_writer->_resource_ctx);
+        creator_writer->_cancel(reason);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (cancel.wait_until(deadline) != std::future_status::ready ||
+        write.wait_until(deadline) != std::future_status::ready) {
+        ADD_FAILURE() << "peer cancellation waited for a queued flush";
+        current_ctx.state.cancel(Status::Cancelled("test timed out"));
+        release.count_down();
+    }
+    cancel.get();
+    const auto st = write.get();
+    EXPECT_EQ(st.to_string(), reason.to_string());
+    current_writer->_cancel(reason);
 }
 
 TEST_F(TestVTabletWriterV2, close_wait_notifier_should_be_scoped_to_load_stream_map) {
