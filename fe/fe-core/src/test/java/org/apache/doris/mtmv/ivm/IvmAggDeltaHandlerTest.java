@@ -25,6 +25,7 @@ import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -34,11 +35,13 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BitmapUnion;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapFromString;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -54,6 +57,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
@@ -141,7 +146,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     private LogicalProject<?> getDeltaTopProject(AggRewriteResult result) {
-        return (LogicalProject<?>) getJoin(result).right();
+        Plan delta = getJoin(result).right();
+        return (LogicalProject<?>) (delta instanceof LogicalFilter ? delta.child(0) : delta);
     }
 
     private LogicalProject<?> getNormalizedTopProject(AggRewriteResult result) {
@@ -292,6 +298,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     @Test
     void testScalarAggSkipsNetZeroFilterButKeepsDeleteSignSink() {
         AggRewriteResult result = rewriteAgg(buildScalarAgg(buildScan()));
+        Assertions.assertInstanceOf(LogicalProject.class, getJoin(result).right());
 
         Assertions.assertInstanceOf(LogicalJoin.class, stripProjects(getApplyProject(result).child()));
         Assertions.assertEquals(Column.DELETE_SIGN,
@@ -301,6 +308,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     @Test
     void testAggWithMaxProducesValidPlan() {
         AggRewriteResult result = rewriteAgg(buildMaxAgg(buildScan()));
+        Assertions.assertInstanceOf(LogicalProject.class, getJoin(result).right());
         Assertions.assertEquals(Column.DELETE_SIGN,
                 result.finalProject.getOutput().get(result.finalProject.getOutput().size() - 1).getName());
     }
@@ -308,6 +316,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     @Test
     void testAggWithMinProducesValidPlan() {
         AggRewriteResult result = rewriteAgg(buildMinAgg(buildScan()));
+        Assertions.assertInstanceOf(LogicalProject.class, getJoin(result).right());
         Assertions.assertEquals(Column.DELETE_SIGN,
                 result.finalProject.getOutput().get(result.finalProject.getOutput().size() - 1).getName());
     }
@@ -447,6 +456,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 true, java.util.Optional.empty(), scan);
 
         AggRewriteResult result = rewriteAgg(agg);
+        Assertions.assertInstanceOf(LogicalFilter.class, getJoin(result).right());
         Assertions.assertEquals(Column.DELETE_SIGN,
                 result.finalProject.getOutput().get(result.finalProject.getOutput().size() - 1).getName());
     }
@@ -454,6 +464,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     @Test
     void testCountExprAggProducesHiddenCountState() {
         AggRewriteResult result = rewriteAgg(buildCountExprAgg(buildScan()));
+        Assertions.assertInstanceOf(LogicalFilter.class, getJoin(result).right());
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
 
         Assertions.assertEquals(3, deltaAgg.getOutputExpressions().size());
@@ -579,6 +590,46 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
         Assertions.assertFalse(new IvmAggDeltaHandler().rewriteAggregate(agg, visitor,
                 new IvmIncrRefreshContext(buildMtmvFromPlan(agg.getOutput()), new ConnectContext(), null, false)).isPresent());
+    }
+
+    @Test
+    void testDeltaFilterChecksGroupCountSumAndHiddenCount() {
+        LogicalOlapScan scan = buildScan();
+        Slot key = scan.getOutput().get(0);
+        AggRewriteResult result = rewriteAgg(new LogicalAggregate<>(ImmutableList.of(key),
+                ImmutableList.of(key, new Alias(new Count(), "cnt"), new Alias(new Sum(key), "total")),
+                true, Optional.empty(), scan));
+        LogicalFilter<?> filter = Assertions.assertInstanceOf(LogicalFilter.class, getJoin(result).right());
+        Not predicate = Assertions.assertInstanceOf(Not.class, filter.getConjuncts().iterator().next());
+        List<Expression> checks = ExpressionUtils.extractConjunction(predicate.child());
+        Assertions.assertEquals(3, checks.size());
+        for (Expression check : checks) {
+            NullSafeEqual equal = Assertions.assertInstanceOf(NullSafeEqual.class, check);
+            Assertions.assertEquals(new BigIntLiteral(0), equal.right());
+        }
+        Assertions.assertEquals(ImmutableList.of(Column.IVM_DELTA_GROUP_COUNT_COL,
+                IvmUtil.ivmAggHiddenColumnName(1, "SUM"), IvmUtil.ivmAggHiddenColumnName(1, "COUNT")),
+                checks.stream().map(check -> ((Slot) check.child(0)).getName()).collect(Collectors.toList()));
+    }
+
+    @Test
+    void testBitmapDisablesDeltaFilterForEntireGroup() {
+        LogicalOlapScan scan = buildScan();
+        Slot key = scan.getOutput().get(0);
+        Alias bitmap = new Alias(new BitmapUnion(new BitmapFromString(scan.getOutput().get(1))), "bu");
+        AggRewriteResult result = rewriteAgg(new LogicalAggregate<>(ImmutableList.of(key),
+                ImmutableList.of(key, new Alias(new Count(), "cnt"), bitmap), true, Optional.empty(), scan));
+        Assertions.assertInstanceOf(LogicalProject.class, getJoin(result).right());
+    }
+
+    @Test
+    void testFloatingPointSumSkipsDeltaFilter() {
+        LogicalOlapScan scan = buildScan();
+        Slot key = scan.getOutput().get(0);
+        Alias sum = new Alias(new Sum(new Cast(key, DoubleType.INSTANCE)), "total");
+        AggRewriteResult result = rewriteAgg(new LogicalAggregate<>(ImmutableList.of(key),
+                ImmutableList.of(key, sum), true, Optional.empty(), scan));
+        Assertions.assertInstanceOf(LogicalProject.class, getJoin(result).right());
     }
 
     @Test

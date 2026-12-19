@@ -23,6 +23,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.ImmutableList;
 
@@ -138,6 +139,17 @@ public class IvmAggFunctionRegistry {
      */
     public boolean visibleColumnHoldsValueState(IvmAggTarget target) {
         return processorFor(target).visibleColumnHoldsValueState(target);
+    }
+
+    public boolean supportsNetZeroSkip(IvmAggTarget target) {
+        if (target.getFunctionKind() == IvmAggFunctionKind.COUNT) {
+            return true;
+        }
+        if (target.getFunctionKind() != IvmAggFunctionKind.SUM) {
+            return false;
+        }
+        DataType type = target.getExprArgs().get(0).getDataType();
+        return type.isIntegralType() || type.isDecimalLikeType();
     }
 
     private IvmAggFunctionProcessor processorFor(IvmAggTarget target) {
