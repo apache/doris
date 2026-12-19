@@ -20,16 +20,15 @@
 // Lightweight join-op level types split out of join_utils.h so that
 // exec/pipeline/dependency.h (which holds JoinOpVariants / AsofIndexVariant
 // members by value) does not have to see the hash-table machinery.
-// Everything here depends only on thrift enums and std containers.
 
 #include <gen_cpp/PlanNodes_types.h>
 #include <pdqsort.h>
 
 #include <cstdint>
 #include <variant>
-#include <vector>
 
 #include "common/compiler_util.h"
+#include "core/custom_allocator.h"
 
 namespace doris {
 
@@ -74,11 +73,18 @@ struct AsofIndexGroup {
         uint32_t row_index; // 1-based, 0 = invalid/padding
     };
 
-    std::vector<Entry> entries;
-    std::vector<IntType> asof_values;
-    std::vector<uint32_t> row_indexes;
+    DorisVector<Entry> entries;
+    DorisVector<IntType> asof_values;
+    DorisVector<uint32_t> row_indexes;
 
-    void add_row(IntType value, uint32_t row_idx) { entries.push_back({value, row_idx}); }
+    ALWAYS_INLINE void add_row(IntType value, uint32_t row_idx) {
+        // Clang can leave the allocator-aware vector append out of line even
+        // for a preallocated group, adding a call for every build row.
+#if __has_cpp_attribute(clang::always_inline)
+        [[clang::always_inline]]
+#endif
+        entries.emplace_back(Entry {value, row_idx});
+    }
 
     void sort_and_finalize() {
         if (entries.empty()) {
@@ -96,7 +102,7 @@ struct AsofIndexGroup {
             row_indexes[i] = entries[i].row_index;
         }
 
-        std::vector<Entry>().swap(entries);
+        DorisVector<Entry>().swap(entries);
     }
 
     const IntType* values_data() const { return asof_values.data(); }
@@ -150,10 +156,12 @@ struct AsofIndexGroup {
     }
 };
 
+template <typename IntType>
+using AsofIndexGroups = DorisVector<AsofIndexGroup<IntType>>;
+
 // Type-erased container for all ASOF index groups.
 // DateV2 -> uint32_t, DateTimeV2/TimestampTZ -> uint64_t, TimestampNs -> int64_t.
-using AsofIndexVariant =
-        std::variant<std::monostate, std::vector<AsofIndexGroup<uint32_t>>,
-                     std::vector<AsofIndexGroup<uint64_t>>, std::vector<AsofIndexGroup<int64_t>>>;
+using AsofIndexVariant = std::variant<std::monostate, AsofIndexGroups<uint32_t>,
+                                      AsofIndexGroups<uint64_t>, AsofIndexGroups<int64_t>>;
 
 } // namespace doris

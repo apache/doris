@@ -20,6 +20,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 
 #include <limits>
+#include <span>
 
 #include "common/exception.h"
 #include "common/status.h"
@@ -27,6 +28,9 @@
 #include "core/custom_allocator.h"
 
 namespace doris {
+
+template <typename IntType>
+struct AsofIndexGroup;
 
 inline uint32_t hash_join_table_calc_bucket_size(size_t num_elem) {
     size_t expect_bucket_size = num_elem + (num_elem - 1) / 7;
@@ -37,6 +41,7 @@ inline uint32_t hash_join_table_calc_bucket_size(size_t num_elem) {
 template <typename Key, typename Hash, bool DirectMapping>
 class JoinHashTable {
 public:
+    static constexpr bool is_direct_mapping = DirectMapping;
     using key_type = Key;
     using mapped_type = void*;
     using value_type = void*;
@@ -44,7 +49,8 @@ public:
 
     size_t get_byte_size() const {
         auto cal_vector_mem = [](const auto& vec) { return vec.capacity() * sizeof(vec[0]); };
-        return cal_vector_mem(visited) + cal_vector_mem(first) + cal_vector_mem(next);
+        return cal_vector_mem(visited) + cal_vector_mem(first) + cal_vector_mem(next) +
+               cal_vector_mem(asof_key_links);
     }
 
     template <TJoinOp::type JoinOpType>
@@ -61,7 +67,12 @@ public:
             bucket_size = hash_join_table_calc_bucket_size(num_elem + 1);
         }
         first.resize(no_match_bucket(bucket_size) + 1);
-        next.resize(num_elem);
+        _num_elem = num_elem;
+        // ASOF heads are one-based group IDs. Hashed keys have one link per group.
+        if constexpr (JoinOpType != TJoinOp::ASOF_LEFT_INNER_JOIN &&
+                      JoinOpType != TJoinOp::ASOF_LEFT_OUTER_JOIN) {
+            next.resize(num_elem);
+        }
 
         if constexpr (JoinOpType == TJoinOp::FULL_OUTER_JOIN ||
                       JoinOpType == TJoinOp::RIGHT_OUTER_JOIN ||
@@ -77,7 +88,7 @@ public:
     // bucket_size itself is reserved for NULL and may contain build rows.
     static uint32_t no_match_bucket(uint32_t bucket_size) { return bucket_size + 1; }
 
-    size_t size() const { return next.size(); }
+    size_t size() const { return _num_elem; }
 
     DorisVector<uint8_t>& get_visited() { return visited; }
 
@@ -85,9 +96,36 @@ public:
 
     const DorisVector<uint32_t>& get_next() const { return next; }
 
-    const Key* get_build_keys() const { return build_keys; }
-
     bool empty_build_side() const { return _empty_build_side; }
+
+    void init_asof_build(const Key* keys, bool keep_null_key) {
+        build_keys = keys;
+        _keep_null_key = keep_null_key;
+    }
+
+    // Defined in asof_grouping.h so ordinary joins need no time-index definitions.
+    template <typename IntType, typename ReadValue>
+    void build_asof_groups(std::span<const uint32_t> buckets, const uint8_t* time_nulls,
+                           ReadValue read_value, DorisVector<AsofIndexGroup<IntType>>& groups);
+
+    uint32_t find_asof_group(uint32_t head, const Key& key) const {
+        static_assert(!DirectMapping);
+        while (head != 0) {
+            const auto& link = asof_key_links[head - 1];
+            if (build_keys[link.build_row] == key) {
+                break;
+            }
+            head = link.next;
+        }
+        return head;
+    }
+
+    void prefetch_asof_group(uint32_t head) const {
+        static_assert(!DirectMapping);
+        if (head != 0) {
+            __builtin_prefetch(&asof_key_links[head - 1], 0, 1);
+        }
+    }
 
     void build(const Key* __restrict keys, const uint32_t* __restrict bucket_nums,
                uint32_t num_elem, bool keep_null_key) {
@@ -109,6 +147,9 @@ public:
                     uint32_t* __restrict probe_idxs, bool& probe_visited,
                     uint32_t* __restrict build_idxs, const uint8_t* null_map,
                     bool with_other_conjuncts, bool is_mark_join, bool has_mark_join_conjunct) {
+        static_assert(JoinOpType != TJoinOp::ASOF_LEFT_INNER_JOIN &&
+                              JoinOpType != TJoinOp::ASOF_LEFT_OUTER_JOIN,
+                      "ASOF heads identify groups, use the ASOF probe instead of row chains");
         if ((JoinOpType == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
              JoinOpType == TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) &&
             _empty_build_side) {
@@ -146,14 +187,6 @@ public:
             return _find_batch_inner_outer_join<JoinOpType>(keys, build_idx_map, probe_idx,
                                                             build_idx, probe_rows, probe_idxs,
                                                             probe_visited, build_idxs);
-        }
-        // ASOF JOIN: for each probe row, find one matching build row (the closest match)
-        // The actual closest match logic is handled in ProcessHashTableProbe
-        if (JoinOpType == TJoinOp::ASOF_LEFT_INNER_JOIN ||
-            JoinOpType == TJoinOp::ASOF_LEFT_OUTER_JOIN) {
-            // Use conjunct path to get all matching rows, then filter in ProcessHashTableProbe
-            return _find_batch_conjunct<JoinOpType, false>(
-                    keys, build_idx_map, probe_idx, build_idx, probe_rows, probe_idxs, build_idxs);
         }
         if (JoinOpType == TJoinOp::LEFT_ANTI_JOIN || JoinOpType == TJoinOp::LEFT_SEMI_JOIN ||
             JoinOpType == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN) {
@@ -348,8 +381,7 @@ private:
                           JoinOpType == TJoinOp::LEFT_SEMI_JOIN ||
                           JoinOpType == TJoinOp::LEFT_ANTI_JOIN ||
                           JoinOpType == doris::TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
-                          JoinOpType == doris::TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN ||
-                          JoinOpType == TJoinOp::ASOF_LEFT_OUTER_JOIN) {
+                          JoinOpType == doris::TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) {
                 // may over batch_size when emplace 0 into build_idxs
                 if (!build_idx) {
                     probe_idxs[matched_cnt] = probe_idx;
@@ -504,11 +536,20 @@ private:
     const Key* __restrict build_keys;
     DorisVector<uint8_t> visited;
 
+    size_t _num_elem = 1;
     uint32_t bucket_size = 1;
     int max_batch_size = 4064;
 
     DorisVector<uint32_t> first = {0};
     DorisVector<uint32_t> next = {0};
+
+    // Hashed ASOF joins link distinct keys, not rows. For example, if A and B
+    // share a bucket, A1, B2, A3 need just two links. Zero terminates the chain.
+    struct AsofKeyLink {
+        uint32_t build_row;
+        uint32_t next;
+    };
+    DorisVector<AsofKeyLink> asof_key_links;
 
     // use in iter hash map
     mutable uint32_t iter_idx = 1;

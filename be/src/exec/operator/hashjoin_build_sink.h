@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "common/thread_safety_annotations.h"
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
@@ -51,9 +53,16 @@ public:
     Status close(RuntimeState* state, Status exec_status) override;
 
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
+    [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                            const Block* block);
+
+    void set_recovered_build_key_bounds(PrimaryKeyBoundsVariant bounds) {
+        _build_key_bounds = std::move(bounds);
+    }
 
 protected:
-    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs);
+    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs,
+                            const uint8_t* key_null_map = nullptr);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
     Status _do_evaluate(Block& block, VExprContextSPtrs& exprs,
                         RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids,
@@ -77,6 +86,9 @@ protected:
     int _task_idx;
 
     MutableBlock _build_side_mutable_block;
+    // Cached min/max bounds for a single primary key, populated during ASOF EOS
+    // memory reservation and extended over any final-block rows at hash table init.
+    PrimaryKeyBoundsVariant _build_key_bounds;
     std::shared_ptr<RuntimeFilterProducerHelper> _runtime_filter_producer_helper;
 
     /*
@@ -123,6 +135,12 @@ public:
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
+    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
+
+    size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
+                                     std::span<const int> key_ids = {},
+                                     PrimaryKeyBoundsVariant* cached_bounds = nullptr,
+                                     const Block* pending_block = nullptr) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 
@@ -260,10 +278,15 @@ struct ProcessHashTableBuild {
             keep_null_key = true;
         }
 
-        hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
-                                         _rows, keep_null_key);
-        hash_table_ctx.bucket_nums.resize(_batch_size);
-        hash_table_ctx.bucket_nums.shrink_to_fit();
+        if constexpr (is_asof_join_op_v<JoinOpType>) {
+            // build_asof_index consumes the prepared bucket numbers when inserting groups.
+            hash_table_ctx.hash_table->init_asof_build(hash_table_ctx.keys, keep_null_key);
+        } else {
+            hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
+                                             _rows, keep_null_key);
+            hash_table_ctx.bucket_nums.resize(_batch_size);
+            hash_table_ctx.bucket_nums.shrink_to_fit();
+        }
 
         COUNTER_SET(_parent->_hash_table_memory_usage,
                     (int64_t)hash_table_ctx.hash_table->get_byte_size());

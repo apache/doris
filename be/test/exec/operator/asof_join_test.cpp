@@ -24,6 +24,8 @@
 // already supply pdqsort. Only this test pays for it.
 #include <pdqsort.h>
 
+#include <array>
+#include <functional>
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
@@ -32,6 +34,8 @@
 #include "core/column/column_vector.h"
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
+#include "exec/common/asof_grouping.h"
+#include "exec/common/hash_table/join_hash_table.h"
 #include "exec/common/join_utils.h"
 
 namespace doris {
@@ -63,7 +67,7 @@ static AsofIndexGroup<IntType> make_group(
 }
 
 template <typename IntType>
-static void expect_sorted(const std::vector<IntType>& values) {
+static void expect_sorted(const DorisVector<IntType>& values) {
     for (size_t i = 1; i < values.size(); ++i) {
         EXPECT_LE(values[i - 1], values[i]);
     }
@@ -91,8 +95,8 @@ TEST_F(AsofIndexGroupFinalizeTest, EmptyGroup) {
 TEST_F(AsofIndexGroupFinalizeTest, SortAndFinalizeBuildsSoA) {
     auto group = make_group<uint32_t>({{40, 1}, {10, 2}, {30, 3}, {20, 4}, {50, 5}});
     EXPECT_TRUE(group.entries.empty());
-    EXPECT_EQ(group.asof_values, (std::vector<uint32_t> {10, 20, 30, 40, 50}));
-    EXPECT_EQ(group.row_indexes, (std::vector<uint32_t> {2, 4, 3, 1, 5}));
+    EXPECT_EQ(group.asof_values, (DorisVector<uint32_t> {10, 20, 30, 40, 50}));
+    EXPECT_EQ(group.row_indexes, (DorisVector<uint32_t> {2, 4, 3, 1, 5}));
     EXPECT_EQ(group.values_data(), group.asof_values.data());
 }
 
@@ -131,18 +135,255 @@ TEST_F(AsofIndexGroupFinalizeTest, SingleElementSkipsPdqsort) {
 
 TEST_F(AsofIndexGroupFinalizeTest, DoubleFinalizeIsIdempotent) {
     auto group = make_group<uint32_t>({{20, 2}, {10, 1}});
-    EXPECT_EQ(group.asof_values, (std::vector<uint32_t> {10, 20}));
+    EXPECT_EQ(group.asof_values, (DorisVector<uint32_t> {10, 20}));
     group.sort_and_finalize();
-    EXPECT_EQ(group.asof_values, (std::vector<uint32_t> {10, 20}));
-    EXPECT_EQ(group.row_indexes, (std::vector<uint32_t> {1, 2}));
+    EXPECT_EQ(group.asof_values, (DorisVector<uint32_t> {10, 20}));
+    EXPECT_EQ(group.row_indexes, (DorisVector<uint32_t> {1, 2}));
 }
 
 TEST_F(AsofIndexGroupFinalizeTest, UInt64GroupsAreSupported) {
     auto group =
             make_group<uint64_t>({{30000000003ULL, 3}, {10000000001ULL, 1}, {20000000002ULL, 2}});
     EXPECT_EQ(group.asof_values,
-              (std::vector<uint64_t> {10000000001ULL, 20000000002ULL, 30000000003ULL}));
-    EXPECT_EQ(group.row_indexes, (std::vector<uint32_t> {1, 2, 3}));
+              (DorisVector<uint64_t> {10000000001ULL, 20000000002ULL, 30000000003ULL}));
+    EXPECT_EQ(group.row_indexes, (DorisVector<uint32_t> {1, 2, 3}));
+}
+
+TEST(AsofDenseGroupingTest, EligibilityLimits) {
+    constexpr uint32_t limit = 1U << 18;
+    EXPECT_TRUE(use_dense_asof_grouping(limit, limit));
+    EXPECT_FALSE(use_dense_asof_grouping(limit - 1, limit));
+    EXPECT_FALSE(use_dense_asof_grouping(limit, limit + 1));
+}
+
+TEST(AsofIndexReservationTest, EntriesCoexistWithBothSearchArrays) {
+    constexpr size_t rows = 1U << 18;
+    using Group = AsofIndexGroup<uint64_t>;
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(0, 0, false), 0);
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(rows, 1, true),
+              sizeof(Group) + rows * (sizeof(Group::Entry) + sizeof(uint64_t) + sizeof(uint32_t)));
+    EXPECT_EQ(estimate_asof_index_bytes<uint32_t>(rows, 1, true),
+              sizeof(AsofIndexGroup<uint32_t>) +
+                      rows * (sizeof(AsofIndexGroup<uint32_t>::Entry) + 2 * sizeof(uint32_t)));
+    // Dense grouping pre-reserves the exact group count, so non-power-of-two group counts
+    // should not incur vector-doubling or reallocation growth slack.
+    constexpr size_t dense_groups = (1U << 17) + 1;
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(rows, dense_groups, true),
+              dense_groups * sizeof(Group) +
+                      rows * (sizeof(Group::Entry) + sizeof(uint64_t) + sizeof(uint32_t)));
+}
+
+TEST(AsofIndexReservationTest, HashedGroupsGrowPastCapacity) {
+    // Appending a ninth key can leave both the eight- and sixteen-group
+    // buffers live while the group objects move to the larger allocation.
+    using Group = AsofIndexGroup<int64_t>;
+    const auto bytes = estimate_asof_index_bytes<int64_t>(9, 9, false);
+    EXPECT_GE(bytes, 24 * sizeof(Group) + 16 * 2 * sizeof(uint32_t) + 8 * sizeof(Group::Entry));
+    EXPECT_GT(bytes, estimate_asof_index_bytes<int64_t>(9, 1, false));
+    EXPECT_GT(estimate_asof_index_bytes<int64_t>(200000000, 1, true), UINT32_MAX);
+}
+
+TEST(AsofDenseGroupingTest, MatchesChainOrderAndSkipsGroupsWithOnlyNullTimes) {
+    // Pad to the counting threshold with NULL equality keys. Bucket 6 is
+    // reserved for NULL, and 0 is the out-of-range probe bucket.
+    constexpr size_t rows = 1U << 18;
+    std::vector<uint32_t> buckets {0, 3, 1, 3, 5, 1, 5, 3};
+    buckets.resize(rows, 6);
+    const std::array<uint64_t, 8> values {0, 40, 60, 40, 70, 20, 80, 50};
+    std::vector<uint8_t> time_nulls {1, 0, 1, 0, 1, 0, 1, 0};
+    time_nulls.resize(rows, 0);
+    AsofIndexGroups<uint64_t> groups;
+    JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(rows, 8, true, 6);
+    table.init_asof_build(nullptr, false);
+    const auto bytes = table.get_byte_size();
+    table.build_asof_groups(
+            buckets, time_nulls.data(), [&](uint32_t row) { return values.at(row); }, groups);
+
+    EXPECT_EQ(table.get_byte_size(), bytes);
+    EXPECT_TRUE(table.asof_key_links.empty());
+    // Bucket 5 only has NULL timestamps, so it does not allocate a group slot.
+    EXPECT_EQ(table.get_first(), (DorisVector<uint32_t> {0, 1, 0, 2, 0, 0, 0, 0}));
+    ASSERT_EQ(groups.size(), 2);
+    EXPECT_EQ(groups.capacity(), 2U);
+    ASSERT_EQ(groups[0].entries.size(), 1);
+    EXPECT_EQ(groups[0].entries[0].row_index, 5);
+    EXPECT_EQ(groups[0].entries[0].asof_value, 20);
+    ASSERT_EQ(groups[1].entries.size(), 3);
+    EXPECT_EQ(groups[1].entries[0].row_index, 7);
+    EXPECT_EQ(groups[1].entries[1].row_index, 3);
+    EXPECT_EQ(groups[1].entries[2].row_index, 1);
+    EXPECT_EQ(groups[1].entries[0].asof_value, 50);
+    EXPECT_EQ(groups[1].entries[1].asof_value, 40);
+    EXPECT_EQ(groups[1].entries[2].asof_value, 40);
+}
+
+TEST(AsofDenseGroupingTest, NonNullableTimesAndHighKeys) {
+    const std::array<uint32_t, 4> keys {0, UINT32_MAX, UINT32_MAX - 2, UINT32_MAX};
+    const std::array<uint32_t, 4> buckets {0, 3, 1, 3};
+    const std::array<int64_t, 4> values {0, -20, 10, -10};
+    AsofIndexGroups<int64_t> groups;
+    JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 4);
+    table.init_asof_build(keys.data(), false);
+    const auto bytes = table.get_byte_size();
+    table.build_asof_groups(
+            buckets, nullptr, [&](uint32_t row) { return values[row]; }, groups);
+    EXPECT_EQ(table.get_byte_size(), bytes);
+    EXPECT_TRUE(table.asof_key_links.empty());
+    EXPECT_EQ(table.get_first(), (DorisVector<uint32_t> {0, 2, 0, 1, 0, 0}));
+    ASSERT_EQ(groups.size(), 2);
+    for (auto& group : groups) {
+        group.sort_and_finalize();
+    }
+    EXPECT_EQ(groups[0].row_indexes, (DorisVector<uint32_t> {1, 3}));
+    EXPECT_EQ(groups[0].asof_values, (DorisVector<int64_t> {-20, -10}));
+    EXPECT_EQ(groups[1].row_indexes, (DorisVector<uint32_t> {2}));
+}
+
+TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndSkipNullTimes) {
+    // Bucket zero is a real hash bucket. NULL-time rows (row 5 for key 11 and
+    // row 6 for key 31) are skipped without allocating empty groups or links.
+    const std::array<uint32_t, 8> keys {0, 11, 21, 11, 21, 11, 31, 0};
+    JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
+    table.init_asof_build(keys.data(), false);
+    const auto null_bucket = table.get_bucket_size();
+    const std::array<uint32_t, 8> buckets {0, 0, 0, 0, 0, 0, 0, null_bucket};
+    const std::array<uint8_t, 8> time_nulls {1, 0, 0, 0, 0, 1, 1, 0};
+    const std::array<uint64_t, 8> values {0, 10, 11, 10, 12, 0, 99, 13};
+    AsofIndexGroups<uint64_t> groups;
+    const auto bytes = table.get_byte_size();
+    table.asof_key_links.reserve(8); // Count spare capacity as well as the two live links.
+    table.build_asof_groups(
+            buckets, time_nulls.data(), [&](uint32_t row) { return values[row]; }, groups);
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(table.asof_key_links.size(), 2);
+    EXPECT_EQ(table.get_byte_size(),
+              bytes + table.asof_key_links.capacity() * sizeof(table.asof_key_links[0]));
+    DorisVector<uint32_t> heads {0, null_bucket, table.no_match_bucket(null_bucket)};
+    table.pre_build_idxs(heads);
+    EXPECT_EQ(heads[1], 0);
+    EXPECT_EQ(heads[2], 0);
+    // Reverse scan encounters valid row 4 (key 21) first, then valid row 3 (key 11);
+    // key 31 only has a NULL timestamp so it is absent from both links and groups.
+    EXPECT_EQ(table.find_asof_group(heads[0], 21U), 1);
+    EXPECT_EQ(table.find_asof_group(heads[0], 11U), 2);
+    EXPECT_EQ(table.find_asof_group(heads[0], 31U), 0);
+    ASSERT_EQ(groups[1].entries.size(), 2);
+    EXPECT_EQ(groups[1].entries[0].row_index, 3);
+    EXPECT_EQ(groups[1].entries[1].row_index, 1);
+    groups[0].sort_and_finalize();
+    EXPECT_EQ((groups[0].find_best_match<true, false>(11)), 2);
+    EXPECT_EQ((groups[0].find_best_match<false, true>(11)), 4);
+}
+
+TEST(AsofHashedGroupingTest, AllNullTimesProduceNoGroups) {
+    // Dense path: all rows have NULL timestamps -> zero groups, zero heads.
+    {
+        constexpr size_t rows = 1U << 18;
+        std::vector<uint32_t> buckets(rows, 1);
+        buckets[0] = 0;
+        std::vector<uint8_t> time_nulls(rows, 1);
+        AsofIndexGroups<uint64_t> groups;
+        JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
+        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(rows, 8, true, 4);
+        table.init_asof_build(nullptr, true);
+        table.build_asof_groups(
+                buckets, time_nulls.data(), [](uint32_t) -> uint64_t { return 0; }, groups);
+        EXPECT_TRUE(groups.empty());
+        EXPECT_EQ(groups.capacity(), 0U);
+        EXPECT_EQ(table.get_first(), (DorisVector<uint32_t>(table.get_first().size(), 0)));
+    }
+    // Hashed path with keep_null_key=true: all rows have NULL timestamps -> zero groups and links.
+    {
+        const std::array<uint32_t, 5> keys {0, 11, 21, 0, 11};
+        JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
+        table.init_asof_build(keys.data(), true);
+        const auto null_bucket = table.get_bucket_size();
+        const std::array<uint32_t, 5> buckets {0, 0, 0, null_bucket, 1};
+        const std::array<uint8_t, 5> time_nulls {1, 1, 1, 1, 1};
+        AsofIndexGroups<uint64_t> groups;
+        table.build_asof_groups(
+                buckets, time_nulls.data(), [](uint32_t) -> uint64_t { return 0; }, groups);
+        EXPECT_TRUE(groups.empty());
+        EXPECT_TRUE(table.asof_key_links.empty());
+        EXPECT_EQ(table.get_first(), (DorisVector<uint32_t>(table.get_first().size(), 0)));
+    }
+}
+
+TEST(AsofHashedGroupingTest, PreservesFirstEncounterOrderOnCollisions) {
+    // Reverse scan visits hot key 11 first (row 5), then cold keys 31 (row 4) and 21 (row 3),
+    // then earlier rows of 11 (rows 2 and 1). Appending new links at the tail keeps key 11 at
+    // the bucket head so subsequent build rows and probes hit it on the first comparison.
+    const std::array<uint32_t, 6> keys {0, 11, 11, 21, 31, 11};
+    const std::array<uint32_t, 6> buckets {0, 0, 0, 0, 0, 0};
+    JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 0);
+    table.init_asof_build(keys.data(), false);
+    AsofIndexGroups<uint32_t> groups;
+    table.build_asof_groups(
+            buckets, nullptr, [](uint32_t row) { return row * 10; }, groups);
+
+    ASSERT_EQ(groups.size(), 3);
+    ASSERT_EQ(table.asof_key_links.size(), 3);
+    EXPECT_EQ(table.get_first()[0], 1U);
+    EXPECT_EQ(table.asof_key_links[0].build_row, 5U);
+    EXPECT_EQ(table.asof_key_links[0].next, 2U);
+    EXPECT_EQ(table.asof_key_links[1].build_row, 4U);
+    EXPECT_EQ(table.asof_key_links[1].next, 3U);
+    EXPECT_EQ(table.asof_key_links[2].build_row, 3U);
+    EXPECT_EQ(table.asof_key_links[2].next, 0U);
+    EXPECT_EQ(table.find_asof_group(1U, 11U), 1U);
+    EXPECT_EQ(table.find_asof_group(1U, 31U), 2U);
+    EXPECT_EQ(table.find_asof_group(1U, 21U), 3U);
+    EXPECT_EQ(table.find_asof_group(1U, 41U), 0U);
+    ASSERT_EQ(groups[0].entries.size(), 3);
+    EXPECT_EQ(groups[0].entries[0].row_index, 5U);
+    EXPECT_EQ(groups[0].entries[1].row_index, 2U);
+    EXPECT_EQ(groups[0].entries[2].row_index, 1U);
+}
+
+TEST(AsofHashedGroupingTest, NullSafeBucketIsSeparateFromZero) {
+    const std::array<uint32_t, 4> keys {};
+    JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, true, 0);
+    table.init_asof_build(keys.data(), true);
+    const auto null_bucket = table.get_bucket_size();
+    const std::array<uint32_t, 4> buckets {0, 0, null_bucket, null_bucket};
+    AsofIndexGroups<uint32_t> groups;
+    table.build_asof_groups(
+            buckets, nullptr, [](uint32_t row) { return row; }, groups);
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(table.asof_key_links.size(), 2);
+    const auto& heads = table.get_first();
+    EXPECT_NE(heads[0], heads[null_bucket]);
+    EXPECT_EQ(heads[1], 0);
+    EXPECT_EQ(table.find_asof_group(heads[0], 0U), 2);
+    EXPECT_EQ(table.find_asof_group(heads[null_bucket], 0U), 1);
+    EXPECT_EQ(groups[0].entries.size(), 2);
+    EXPECT_EQ(groups[1].entries.size(), 1);
+}
+
+TEST_F(AsofIndexGroupFinalizeTest, CountsRetainedCapacityAfterReleasingEntries) {
+    AsofIndexGroups<uint64_t> groups;
+    EXPECT_EQ(finalize_asof_groups(groups), 0);
+
+    groups.reserve(4);
+    groups.emplace_back().add_row(20, 1);
+    groups.front().entries.reserve(16);
+    groups.front().asof_values.reserve(3);
+    groups.front().row_indexes.reserve(5);
+    groups.emplace_back(); // All times for this key are NULL.
+
+    const size_t bytes = finalize_asof_groups(groups);
+    const auto& group = groups.front();
+    EXPECT_EQ(group.entries.capacity(), 0);
+    EXPECT_EQ(bytes, groups.capacity() * sizeof(AsofIndexGroup<uint64_t>) +
+                             group.asof_values.capacity() * sizeof(uint64_t) +
+                             group.row_indexes.capacity() * sizeof(uint32_t));
+    EXPECT_EQ((group.find_best_match<true, false>(20)), 1);
 }
 
 class AsofIndexGroupBoundTest : public ::testing::Test {};
@@ -392,34 +633,33 @@ TEST_F(AsofIndexVariantTest, MonostateIsDefault) {
 
 TEST_F(AsofIndexVariantTest, EmplaceUint32Groups) {
     AsofIndexVariant variant;
-    auto& groups = variant.emplace<std::vector<AsofIndexGroup<uint32_t>>>();
+    auto& groups = variant.emplace<AsofIndexGroups<uint32_t>>();
     groups.emplace_back();
     groups[0].add_row(10, 1);
     groups[0].sort_and_finalize();
-    EXPECT_TRUE(std::holds_alternative<std::vector<AsofIndexGroup<uint32_t>>>(variant));
-    EXPECT_EQ(std::get<std::vector<AsofIndexGroup<uint32_t>>>(variant)[0].asof_values[0], 10U);
+    EXPECT_TRUE(std::holds_alternative<AsofIndexGroups<uint32_t>>(variant));
+    EXPECT_EQ(std::get<AsofIndexGroups<uint32_t>>(variant)[0].asof_values[0], 10U);
 }
 
 TEST_F(AsofIndexVariantTest, EmplaceUint64Groups) {
     AsofIndexVariant variant;
-    auto& groups = variant.emplace<std::vector<AsofIndexGroup<uint64_t>>>();
+    auto& groups = variant.emplace<AsofIndexGroups<uint64_t>>();
     groups.emplace_back();
     groups[0].add_row(99999999999ULL, 1);
     groups[0].sort_and_finalize();
-    EXPECT_TRUE(std::holds_alternative<std::vector<AsofIndexGroup<uint64_t>>>(variant));
-    EXPECT_EQ(std::get<std::vector<AsofIndexGroup<uint64_t>>>(variant)[0].asof_values[0],
-              99999999999ULL);
+    EXPECT_TRUE(std::holds_alternative<AsofIndexGroups<uint64_t>>(variant));
+    EXPECT_EQ(std::get<AsofIndexGroups<uint64_t>>(variant)[0].asof_values[0], 99999999999ULL);
 }
 
 TEST_F(AsofIndexVariantTest, EmplaceInt64Groups) {
     AsofIndexVariant variant;
-    auto& groups = variant.emplace<std::vector<AsofIndexGroup<int64_t>>>();
+    auto& groups = variant.emplace<AsofIndexGroups<int64_t>>();
     groups.emplace_back();
     groups[0].add_row(-1, 1);
     groups[0].add_row(0, 2);
     groups[0].sort_and_finalize();
-    EXPECT_TRUE(std::holds_alternative<std::vector<AsofIndexGroup<int64_t>>>(variant));
-    EXPECT_EQ(std::get<std::vector<AsofIndexGroup<int64_t>>>(variant)[0].asof_values[0], -1);
+    EXPECT_TRUE(std::holds_alternative<AsofIndexGroups<int64_t>>(variant));
+    EXPECT_EQ(std::get<AsofIndexGroups<int64_t>>(variant)[0].asof_values[0], -1);
 }
 
 } // namespace doris

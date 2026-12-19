@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <variant>
 
 #include "common/exception.h"
 #include "common/logging.h"
@@ -219,6 +220,7 @@ Status PartitionedHashJoinProbeLocalState::close(RuntimeState* state) {
         _current_probe_reader.reset();
     }
     _recovered_build_block.reset();
+    _recovered_build_key_bounds = std::monostate {};
 
     // Clean up any remaining spill partition queue entries
     for (auto& entry : _spill_partition_queue) {
@@ -483,6 +485,7 @@ Status PartitionedHashJoinProbeLocalState::repartition_current_partition(
     RETURN_IF_ERROR(_repartitioner.finalize());
     RETURN_IF_CANCELLED(state);
     _recovered_build_block.reset();
+    _recovered_build_key_bounds = std::monostate {};
     _current_build_reader.reset(); // clear any leftover reader state
     partition.build_file.reset();
 
@@ -680,6 +683,16 @@ Status PartitionedHashJoinProbeOperatorX::_setup_internal_operators_from_partiti
         block = local_state._recovered_build_block->to_block();
         local_state._recovered_build_block.reset();
     }
+    auto recovered_bounds =
+            std::exchange(local_state._recovered_build_key_bounds, std::monostate {});
+    if (is_asof_join(_join_op) && block.rows() > 0 &&
+        !std::holds_alternative<std::monostate>(recovered_bounds)) {
+        // The inner sink prepends mock row 0 before merging `block`, shifting the
+        // already-scanned rows [0, N) to [1, N + 1).
+        shift_primary_key_bounds_for_mock_row(recovered_bounds, block.rows());
+        assert_cast<HashJoinBuildSinkLocalState*>(sink_local_state)
+                ->set_recovered_build_key_bounds(std::move(recovered_bounds));
+    }
 
     COUNTER_UPDATE(local_state._build_rows, block.rows());
 
@@ -764,6 +777,7 @@ Status PartitionedHashJoinProbeOperatorX::_pull_from_spill_queue(
             local_state._current_partition = std::move(local_state._spill_partition_queue.front());
             local_state._spill_partition_queue.pop_front();
             local_state._recovered_build_block.reset();
+            local_state._recovered_build_key_bounds = std::monostate {};
             local_state._queue_probe_blocks.clear();
             VLOG_DEBUG << fmt::format(
                     "Query:{}, hash join probe:{}, task:{},"
@@ -925,14 +939,22 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
                                 !local_state._current_partition.build_finished;
 
     if (about_to_build && local_state._recovered_build_block) {
-        // Estimate rows that will land in the hash table so we can reserve
-        // enough for JoinHashTable::first[] + JoinHashTable::next[].
+        // Recovery yields between reads. Only the next call after the build
+        // file is exhausted constructs the ASOF index in the inner sink.
         size_t rows = std::max(static_cast<size_t>(state->batch_size()),
                                static_cast<size_t>(local_state._recovered_build_block->rows()));
 
         const size_t bucket_size = hash_join_table_calc_bucket_size(rows);
         size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
+        if (is_asof_join(_join_op)) {
+            if (!local_state._current_partition.build_file) {
+                size_to_reserve += _inner_sink_operator->get_asof_reserve_mem_size(
+                        *local_state._recovered_build_block, rows, {},
+                        &local_state._recovered_build_key_bounds);
+            }
+        } else {
+            size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
+        }
 
         if (_join_op == TJoinOp::FULL_OUTER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             _join_op == TJoinOp::RIGHT_ANTI_JOIN || _join_op == TJoinOp::RIGHT_SEMI_JOIN) {
