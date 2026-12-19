@@ -29,18 +29,27 @@ suite("sparse_ancestor_promotion_extended", "p0,nonConcurrent") {
         assert code == 0 : err
         parseJson(out)
     }
+    def dataRowsets = { status ->
+        // Cloud full compaction can leave the empty initial version outside the compacted range.
+        status.rowsets.findAll { !(isCloudMode() && it.startsWith("[0-1] 0 DATA ")) }
+    }
     def compact = { String tableName ->
         def tablet = sql_return_maparray("SHOW TABLETS FROM ${tableName}")[0]
         def before = statusOf(tablet)
-        assert before.rowsets.size() > 1 : before
+        def inputs = dataRowsets(before)
+        assert inputs.size() > 1 : before
         trigger_and_wait_compaction(tableName, "full", 300)
         def after = statusOf(tablet)
         // Query equality alone also passes when compaction fails and leaves inputs intact.
         qt_compaction_status "SELECT '${after['last full status'].toString().replace("'", "''")}'"
-        assert after.rowsets.size() == 1 : after
-        assert after.rowsets.intersect(before.rowsets).isEmpty() : after
+        def outputs = dataRowsets(after)
+        assert outputs.size() == 1 : after
+        assert outputs.intersect(inputs).isEmpty() : after
+        def versions = inputs.collect { it.substring(1, it.indexOf("]")).split("-")*.toLong() }
+        assert outputs[0].startsWith("[${versions*.first().min()}-${versions*.last().max()}] ") : after
         qt_output_rows """SELECT count(*), sum(NUM_SEGMENTS), sum(ROWSET_NUM_ROWS)
-            FROM information_schema.rowsets WHERE TABLET_ID=${tablet.TabletId} AND NUM_SEGMENTS>0"""
+            FROM information_schema.rowsets
+            WHERE TABLET_ID=${tablet.TabletId} AND BACKEND_ID=${tablet.BackendId} AND NUM_SEGMENTS>0"""
         logger.info("${tableName}: replaced ${before.rowsets} with ${after.rowsets}")
     }
     // The existing sparse_ancestor_promotion suite covers the format/shard/key-model
