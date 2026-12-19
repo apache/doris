@@ -37,6 +37,18 @@
 
 namespace doris {
 namespace {
+// The caller owns the column. Expose the nested keys and only keep a mask when
+// real NULLs exist; a NULL at row zero in an accumulated block is just padding.
+const uint8_t* unwrap_build_key(const IColumn*& column, size_t start) {
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+        column = &nullable->get_nested_column();
+        if (nullable->has_null(start, column->size())) {
+            return nullable->get_null_map_data().data();
+        }
+    }
+    return nullptr;
+}
+
 template <typename T>
 DirectMappingPlan select_direct_mapping(const IColumn* prefix, const uint8_t* null_map,
                                         const IColumn* incoming, size_t rows) {
@@ -48,11 +60,8 @@ DirectMappingPlan select_direct_mapping(const IColumn* prefix, const uint8_t* nu
     T max_key = std::numeric_limits<T>::min();
     auto scan = [&](const IColumn* column, size_t start, const uint8_t* mask) {
         // Reservation sees nullable columns; the build already extracted the mask.
-        if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-            if (nullable->has_null(start, column->size())) {
-                mask = nullable->get_null_map_data().data();
-            }
-            column = &nullable->get_nested_column();
+        if (!mask) {
+            mask = unwrap_build_key(column, start);
         }
         const auto* keys = reinterpret_cast<const T*>(column->get_raw_data().data);
         const auto end = column->size();
@@ -209,7 +218,9 @@ uint32_t HashJoinBuildSinkLocalState::_reserve_bucket_count(const Block* input, 
     if (_direct_mapping_plan.buckets != 0) {
         return _direct_mapping_plan.buckets;
     }
-    if (!p._select_direct_mapping || p._short_circuit_for_null_in_build_side || !input) {
+    // A nullable NOT IN key can still use a compact directory when no real row is NULL.
+    const bool check_null = p._short_circuit_for_null_in_build_side && _build_expr_ctxs.size() == 1;
+    if (!input || (!p._select_direct_mapping && !check_null)) {
         return p.max_build_buckets(rows);
     }
     const IColumn* incoming = nullptr;
@@ -225,6 +236,17 @@ uint32_t HashJoinBuildSinkLocalState::_reserve_bucket_count(const Block* input, 
     const IColumn* prefix = nullptr;
     if (_build_side_mutable_block.rows() != 0) {
         prefix = _build_side_mutable_block.get_column_by_position(_build_col_ids.front()).get();
+    }
+    if (check_null) {
+        // Only the prefix contains the mock row. Pass the nested columns on success so
+        // the range selector does not scan the same NULL maps again.
+        if ((prefix && unwrap_build_key(prefix, 1)) ||
+            (incoming && unwrap_build_key(incoming, 0))) {
+            return 0; // process_build_block() skips table preparation.
+        }
+        if (!p._select_direct_mapping) {
+            return hash_join_table_calc_bucket_size(rows);
+        }
     }
     _direct_mapping_plan = p._select_direct_mapping(prefix, nullptr, incoming, rows);
     return _direct_mapping_plan.buckets;
@@ -259,7 +281,15 @@ size_t HashJoinBuildSinkLocalState::_reserve_mem_size(RuntimeState* state, bool 
         // First sink() prepends a mock row, even when the first block is also the last.
         const size_t rows = std::max<size_t>(build_block_rows, 1) +
                             (input ? input->rows() : state->batch_size());
+        size_to_reserve += _evaluate_mem_usage;
+        // NOT IN materializes the NULL map even if it then skips the entire table.
+        if (p._short_circuit_for_null_in_build_side) {
+            size_to_reserve += rows * sizeof(UInt8);
+        }
         const auto bucket_size = _reserve_bucket_count(input, rows);
+        if (bucket_size == 0) {
+            return size_to_reserve;
+        }
         size_to_reserve += (bucket_size + 2) * sizeof(uint32_t); // JoinHashTable::first
         size_to_reserve += rows * sizeof(uint32_t);              // JoinHashTable::next
 
@@ -267,9 +297,18 @@ size_t HashJoinBuildSinkLocalState::_reserve_mem_size(RuntimeState* state, bool 
             p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
             size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
         }
-        size_to_reserve += _evaluate_mem_usage;
-
-        if (build_block_rows > 0 && !p._select_direct_mapping) {
+        // The first block may also be EOS: no accumulated column or initialized method
+        // is available yet. Bound packed and unpacked keys without scanning the strings.
+        const bool string_key =
+                _build_expr_ctxs.size() == 1 &&
+                is_string_type(_build_expr_ctxs.front()->root()->data_type()->get_primitive_type());
+        if (p._select_direct_mapping || string_key) {
+            size_to_reserve += rows * sizeof(uint32_t); // bucket_nums
+            if (string_key) {
+                size_to_reserve +=
+                        rows * std::max(packed_string_join::MAX_WIDTH, sizeof(StringRef));
+            }
+        } else if (build_block_rows > 0) {
             ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
             auto block = _build_side_mutable_block.to_block();
             std::vector<uint16_t> converted_columns;

@@ -270,15 +270,26 @@ public:
             ASSERT_FALSE(st.ok());
         }
 
-        if (join_params.expected_eos_buckets) {
-            // These single-slot INNER JOINs need only the directory and row links at EOS.
+        if (join_params.expected_eos_buckets || join_params.expect_short_circuit) {
             auto* state = _helper.runtime_state.get();
             DataSinkOperatorXBase& sink = *sink_operator;
             const auto rows =
                     std::max<size_t>(1, sink_local_state->_build_side_mutable_block.rows()) +
                     final_block.rows();
-            const auto expected = sink.get_reserve_mem_size(state, false, &final_block) +
-                                  (rows + *join_params.expected_eos_buckets + 2) * sizeof(uint32_t);
+            auto expected = sink.get_reserve_mem_size(state, false, &final_block);
+            if (join_params.join_op_type == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN &&
+                !join_params.is_mark_join) {
+                expected += rows * sizeof(UInt8); // Build NULL map, even on short circuit.
+            }
+            if (join_params.expected_eos_buckets) {
+                expected += (*join_params.expected_eos_buckets + 2) * sizeof(uint32_t);
+                expected += rows * 2 * sizeof(uint32_t); // next and bucket_nums
+                if (key_types.front() == TPrimitiveType::STRING) {
+                    expected += rows * sizeof(UInt128);
+                }
+            }
+            EXPECT_EQ(sink.get_reserve_mem_size(state, true, &final_block), expected);
+            // The same EOS block is retried if admission pauses the task.
             EXPECT_EQ(sink.get_reserve_mem_size(state, true, &final_block), expected);
         }
         st = sink_operator->sink(_helper.runtime_state.get(), &final_block, true);
@@ -601,6 +612,19 @@ TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneHeadBeyondOneMiB) {
                      {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
     ASSERT_EQ(output.rows(), 1);
     check_column_value<Int32>(*output.get_by_position(1).column, 0, keys.back());
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringReservesKeysOnFirstBlockAtEos) {
+    const std::string key = "0123456789abcdef";
+    std::vector<Block> build = {
+            ColumnHelper::create_block<DataTypeString>(std::vector<std::string>(128, key))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({key})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_eos_buckets = 256, .last_block_at_eos = true},
+                                     {TPrimitiveType::STRING}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 128);
+    check_column_value(*output.get_by_position(1).column, 0, key);
 }
 
 TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenLongKeys) {
@@ -1230,6 +1254,35 @@ TEST_F(HashJoinProbeOperatorTest, NotInSkipsDirectMappingSelection) {
     ASSERT_EQ(output.rows(), 0);
 }
 
+TEST_F(HashJoinProbeOperatorTest, NotInReservesCompactNullableBroadcastDirectory) {
+    // Only the mock row is NULL. The real TINYINT keys need four heads, not 20,480.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt8>(
+            std::vector<Int8>(7167, 10), std::vector<UInt8>(7167, 0))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt8>({10, 20})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_broadcast_join = true,
+                                      .expected_direct_mapping_range = 2,
+                                      .expected_eos_buckets = 2},
+                                     {TPrimitiveType::TINYINT}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int8>(*output.get_by_position(0).column, 0, 20);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsReservationForNullAtStartOfEosBlock) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({10}, {0}),
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 11}, {1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .expect_short_circuit = true,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
 TEST_F(HashJoinProbeOperatorTest, NotInMarkKeepsPackedStrings) {
     std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
             {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
@@ -1237,7 +1290,8 @@ TEST_F(HashJoinProbeOperatorTest, NotInMarkKeepsPackedStrings) {
     Block output;
     ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
                                       .is_mark_join = true,
-                                      .expect_packed_string32 = true},
+                                      .expect_packed_string32 = true,
+                                      .expected_eos_buckets = 8},
                                      {TPrimitiveType::STRING}, {false}, {true}, build, probe,
                                      output));
     ASSERT_EQ(output.rows(), 2);
@@ -1251,9 +1305,11 @@ TEST_F(HashJoinProbeOperatorTest, NotInWithoutNullKeepsPackedStrings) {
             ColumnHelper::create_nullable_block<DataTypeString>({"CN", "US"}, {0, 0})};
     std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
     Block output;
-    ASSERT_NO_FATAL_FAILURE(run_test(
-            {.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, .expect_packed_string32 = true},
-            {TPrimitiveType::STRING}, {false}, {true}, build, probe, output));
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .expect_packed_string32 = true,
+                                      .expected_eos_buckets = 8},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
     ASSERT_EQ(output.rows(), 1);
     check_column_values(*output.get_by_position(0).column,
                         {Field::create_field<TYPE_STRING>("UK")});
