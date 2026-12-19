@@ -82,8 +82,6 @@ public abstract class GreatestLeast extends ScalarFunction
                             commonType.get(), stringLiteral.getDataType(), false, false);
                     if (!commonType.isPresent()) {
                         SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
-                    } else {
-                        break;
                     }
                 }
             }

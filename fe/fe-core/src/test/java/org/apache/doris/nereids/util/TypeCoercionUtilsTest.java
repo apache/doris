@@ -1421,6 +1421,47 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testCharacterLiteralTypeCoercionCharVarcharLength() {
+        // Overflow beyond bounded CHAR/VARCHAR width must return empty instead of truncating.
+        Assertions.assertTrue(TypeCoercionUtils.characterLiteralTypeCoercion(
+                "2026-10-22", VarcharType.createVarcharType(4)).isEmpty());
+        Assertions.assertTrue(TypeCoercionUtils.characterLiteralTypeCoercion(
+                "abcdef", CharType.createCharType(2)).isEmpty());
+        // Multi-byte UTF-8 overflow (2 UTF-16 chars, 6 UTF-8 bytes > width 4).
+        Assertions.assertTrue(TypeCoercionUtils.characterLiteralTypeCoercion(
+                "你好", VarcharType.createVarcharType(4)).isEmpty());
+        Assertions.assertTrue(TypeCoercionUtils.characterLiteralTypeCoercion(
+                "你好", CharType.createCharType(4)).isEmpty());
+
+        // Fitting and unbounded targets preserve the literal value and target type.
+        Expression fitVarchar4 = TypeCoercionUtils.characterLiteralTypeCoercion(
+                "NULL", VarcharType.createVarcharType(4)).orElseThrow();
+        Assertions.assertEquals(VarcharType.createVarcharType(4), fitVarchar4.getDataType());
+        Assertions.assertEquals("NULL", ((VarcharLiteral) fitVarchar4).getValue());
+
+        Expression fitVarchar10 = TypeCoercionUtils.characterLiteralTypeCoercion(
+                "2026-10-22", VarcharType.createVarcharType(10)).orElseThrow();
+        Assertions.assertEquals(VarcharType.createVarcharType(10), fitVarchar10.getDataType());
+        Assertions.assertEquals("2026-10-22", ((VarcharLiteral) fitVarchar10).getValue());
+
+        Expression fitUtf8 = TypeCoercionUtils.characterLiteralTypeCoercion(
+                "你好", VarcharType.createVarcharType(6)).orElseThrow();
+        Assertions.assertEquals(VarcharType.createVarcharType(6), fitUtf8.getDataType());
+        Assertions.assertEquals("你好", ((VarcharLiteral) fitUtf8).getValue());
+
+        Assertions.assertEquals(VarcharType.SYSTEM_DEFAULT,
+                TypeCoercionUtils.characterLiteralTypeCoercion("2026-10-22", VarcharType.SYSTEM_DEFAULT)
+                        .orElseThrow().getDataType());
+        Expression unboundedChar = TypeCoercionUtils.characterLiteralTypeCoercion(
+                "2026-10-22", CharType.SYSTEM_DEFAULT).orElseThrow();
+        Assertions.assertEquals(VarcharType.SYSTEM_DEFAULT, unboundedChar.getDataType());
+        Assertions.assertEquals("2026-10-22", ((VarcharLiteral) unboundedChar).getValue());
+        Assertions.assertEquals(StringType.INSTANCE,
+                TypeCoercionUtils.characterLiteralTypeCoercion("2026-10-22", StringType.INSTANCE)
+                        .orElseThrow().getDataType());
+    }
+
+    @Test
     public void testProcessBoundFunction() {
         SlotReference jsonCol = new SlotReference("c_json", JsonType.INSTANCE);
         BoundFunction sum = new Sum(jsonCol);
