@@ -31,6 +31,24 @@ import java.util.Map;
 class HiveCatalogPropertiesTest {
 
     @Test
+    void hudiViewSettingsAreCheckedOnSubmission() {
+        HiveConnectorProvider provider = new HiveConnectorProvider();
+        String sync = "hoodie.filesystem.view.incr.timeline.sync.enable";
+        String cache = "meta.cache.hudi.fs_view.";
+        Map.of(sync, "typo", cache + "capacity", "-1", cache + "enable", "typo",
+                cache + "ttl-second", "-2", cache + "max-weight", "bad").forEach((key, value) -> {
+                    Map<String, String> bad = HiveTestProperties.mapWith(key, value);
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(bad));
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                            HiveTestProperties.mapWith(), Map.of(key, value)));
+                    provider.validatePropertiesForUpdate(bad, Map.of("comment", "unrelated"));
+                });
+        provider.validateProperties(HiveTestProperties.mapWith(sync, "true", cache + "enable", "false"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                HiveTestProperties.mapWith("meta.cache.max-weight", "1MB"), Map.of(cache + "max-weight", "2MB")));
+    }
+
+    @Test
     void bindsEveryKeyAndDefaults() {
         Map<String, String> m = HiveTestProperties.mapWith(
                 HiveCatalogProperties.HMS_CLIENT_POOL_SIZE, "16",
