@@ -151,13 +151,7 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 while (wait_milliseconds < doris::config::thread_wait_gc_max_milliseconds) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     if (!doris::GlobalMemoryArbitrator::is_exceed_hard_mem_limit(size)) {
-                        const int64_t uncovered =
-                                doris::GlobalMemoryArbitrator::sub_thread_reserve_memory(
-                                        static_cast<int64_t>(size));
-                        if (uncovered > 0) {
-                            doris::GlobalMemoryArbitrator::refresh_interval_memory_growth +=
-                                    uncovered;
-                        }
+                        doris::GlobalMemoryArbitrator::refresh_interval_memory_growth += size;
                         break;
                     }
                     wait_milliseconds += 100;
@@ -210,22 +204,16 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         return false;
     }
 #endif
-    auto* thread_mem_ctx = doris::thread_context()->thread_mem_tracker_mgr.get();
-    if (UNLIKELY(thread_mem_ctx->skip_memory_check != 0)) {
+    if (UNLIKELY(doris::thread_context()->thread_mem_tracker_mgr->skip_memory_check != 0)) {
         return false;
     }
 
-    const int64_t reserved = thread_mem_ctx->reserved_mem();
-    if (reserved > 0 && size <= static_cast<size_t>(reserved)) {
-        return false;
-    }
-    const int64_t check_bytes = reserved > 0
-                                        ? static_cast<int64_t>(size - static_cast<size_t>(reserved))
-                                        : static_cast<int64_t>(size);
-    auto st = thread_mem_ctx->limiter_mem_tracker()->check_limit(check_bytes);
+    auto st = doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->check_limit(
+            size);
     if (!st) {
         *err_msg += fmt::format("Allocator mem tracker check failed, {}", st.to_string());
-        thread_mem_ctx->limiter_mem_tracker()->print_log_usage(*err_msg);
+        doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->print_log_usage(
+                *err_msg);
         return true;
     }
     return false;

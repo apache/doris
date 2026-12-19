@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -391,11 +392,14 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
                             .get_element(0);
             retained = cached_row;
             unread = cached_row;
+            // Copying pending snapshots charges the tracked reader-local views before any read.
+            const auto reader_views_bytes = reader->consumption();
+            EXPECT_GT(reader_views_bytes, 0);
             // First read materializes the reader-local view once under `reader`, leaving
             // the cache snapshot fixed; subsequent reads reuse it without extra allocation.
             EXPECT_EQ(4095, retained.get_value_by_percentile(1));
             const auto reader_after_first_read = reader->consumption();
-            EXPECT_GT(reader_after_first_read, 0);
+            EXPECT_GT(reader_after_first_read, reader_views_bytes);
             std::vector<uint8_t> serialized(retained.get_serialized_size());
             EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
             EXPECT_EQ(expected, serialized);
@@ -537,6 +541,83 @@ static std::pair<double, std::vector<uint8_t>> union_median_and_bytes(
     return {median, std::move(bytes)};
 }
 
+DORIS_TEST_CONFIG(QueryCacheTest, SkipOversizedShardEntryAndPreserveLruKHistory) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+static CacheResult make_string_cache_result(size_t payload_bytes, int64_t* block_bytes) {
+    auto column = ColumnString::create();
+    column->insert_data(std::string(payload_bytes, 'x').data(), payload_bytes);
+    auto block = Block::create_unique();
+    block->insert({std::move(column), std::make_shared<DataTypeString>(), "s"});
+    *block_bytes = static_cast<int64_t>(block->allocated_bytes());
+    CacheResult res;
+    res.emplace_back(std::move(block));
+    return res;
+}
+
+TEST_F(QueryCacheTest, SkipOversizedShardEntryAndPreserveLruKHistory) {
+    // 1 shard of 24 KiB, while session entry_max_bytes defaults to 5 MiB.
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(24 * 1024, 1));
+    const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+
+    int64_t ignored_bytes = 0;
+    auto small = make_string_cache_result(64, &ignored_bytes);
+    ASSERT_TRUE(cache->insert("filler", 1, small, {0}, 10 * 1024).ok());
+    {
+        QueryCacheHandle h;
+        ASSERT_TRUE(cache->lookup("filler", 1, &h));
+    }
+
+    // First visit of "warm" (16 KiB): 10 KiB + 16 KiB > 24 KiB, so "warm" enters LRU-K visits.
+    ASSERT_TRUE(cache->insert("warm", 1, small, {0}, 16 * 1024).ok());
+    {
+        QueryCacheHandle h;
+        EXPECT_FALSE(cache->lookup("warm", 1, &h));
+    }
+
+    // A 32 KiB pending quantile result fits entry_max_bytes (5 MiB) but exceeds the 24 KiB
+    // shard capacity. It must be skipped before digest allocation AND must not wipe "warm".
+    CacheResult oversized;
+    auto qcol = ColumnQuantileState::create();
+    auto& q = qcol->get_data().emplace_back();
+    for (int i = 0; i < 4096; ++i) {
+        q.add_value(i);
+    }
+    auto qblock = Block::create_unique();
+    qblock->insert({std::move(qcol), std::make_shared<DataTypeQuantileState>(), "q"});
+    const auto q_block_bytes = static_cast<int64_t>(qblock->allocated_bytes());
+    oversized.emplace_back(std::move(qblock));
+
+    const auto baseline = tracker->consumption();
+    const auto prev_limit = tracker->limit();
+    Defer restore {[&] { tracker->set_limit(prev_limit); }};
+    tracker->set_limit(baseline + 4096);
+
+    Status oversized_st;
+    std::thread writer([&] {
+        oversized_st =
+                cache->insert("oversized", 1, oversized, {0}, q_block_bytes, 0, 5 * 1024 * 1024);
+    });
+    writer.join();
+    EXPECT_TRUE(oversized_st.ok()) << oversized_st.to_string();
+    EXPECT_EQ(baseline, tracker->consumption());
+
+    // Direct oversized insert into the underlying LRU-K shard must also keep "warm"'s visit.
+    tracker->set_limit(prev_limit);
+    {
+        auto* raw_val = new QueryCache::CacheValue(1, CacheResult {}, {0}, 0, 32 * 1024);
+        QueryCacheHandle huge(cache.get(),
+                              cache->LRUCachePolicy::insert("huge-raw", raw_val, 32 * 1024,
+                                                            32 * 1024, CachePriority::NORMAL));
+    }
+
+    // Second visit of "warm" must now be admitted because its first visit was preserved.
+    ASSERT_TRUE(cache->insert("warm", 1, small, {0}, 16 * 1024).ok());
+    QueryCacheHandle warm_handle;
+    EXPECT_TRUE(cache->lookup("warm", 1, &warm_handle));
+}
+
 TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
     auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
     const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
@@ -589,6 +670,105 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
             union_median_and_bytes(cached_group, singleton, false);
     EXPECT_DOUBLE_EQ(miss_median, second_hit_median);
     EXPECT_EQ(miss_bytes, second_hit_bytes);
+    EXPECT_EQ(stored, cache_tracker->consumption());
+}
+
+static void run_concurrent_read_and_merge(const QuantileState& cached_group,
+                                          const QuantileState& singleton,
+                                          const std::shared_ptr<MemTrackerLimiter>& reader) {
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+    QuantileState view = cached_group;
+    QuantileState sibling_view = view;
+    QuantileState batch_copy = view;
+
+    std::promise<void> entered_compress;
+    std::promise<void> release_compress;
+    auto release_future = release_compress.get_future();
+    std::atomic<bool> signaled {false};
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "QuantileState::read_processed:compress",
+            [&](auto&&) {
+                if (!signaled.exchange(true)) {
+                    entered_compress.set_value();
+                    release_future.wait();
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable_sync {[&] { sync->disable_processing(); }};
+
+    double read_min = -1.0;
+    std::thread reader_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        read_min = view.get_value_by_percentile(0.0);
+    });
+    ASSERT_EQ(std::future_status::ready,
+              entered_compress.get_future().wait_for(std::chrono::seconds(10)));
+
+    // Overlap native merge and batch ownership probe with the first-read materialization.
+    std::promise<double> merge_done;
+    auto merge_future = merge_done.get_future();
+    std::thread merge_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        QuantileState acc = singleton;
+        acc.merge(sibling_view);
+        merge_done.set_value(acc.get_value_by_percentile(0.5));
+    });
+    std::thread retain_thread([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        auto col = ColumnQuantileState::create();
+        col->get_data().push_back(batch_copy);
+        Block b;
+        b.insert({std::move(col), std::make_shared<DataTypeQuantileState>(), "q"});
+        MutableBlock mb(std::move(b));
+        QuantileState::own_batch_digests(mb, 0);
+    });
+
+    release_compress.set_value();
+    reader_thread.join();
+    merge_thread.join();
+    retain_thread.join();
+
+    EXPECT_DOUBLE_EQ(0.0, read_min);
+    const double merged_median = merge_future.get();
+    EXPECT_TRUE(merged_median == 4094.5 || merged_median == 4095.0) << merged_median;
+}
+
+TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheView) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+
+    QuantileState group(2048);
+    for (int i = 0; i < 4096; ++i) {
+        group.add_value(static_cast<double>(i * 2));
+    }
+    QuantileState singleton(2048);
+    singleton.add_value(4095.0);
+
+    CacheResult input;
+    auto col = ColumnQuantileState::create();
+    col->get_data().push_back(group);
+    auto block = Block::create_unique();
+    block->insert({std::move(col), std::make_shared<DataTypeQuantileState>(), "q"});
+    const auto block_bytes = static_cast<int64_t>(block->allocated_bytes());
+    input.emplace_back(std::move(block));
+
+    ASSERT_TRUE(cache->insert("concurrent-view", 1, input, {0}, block_bytes).ok());
+    const auto stored = cache_tracker->consumption();
+
+    QueryCacheHandle handle;
+    ASSERT_TRUE(cache->lookup("concurrent-view", 1, &handle));
+    const auto& cached_group =
+            assert_cast<const ColumnQuantileState&>(
+                    *handle.get_cache_result()->front()->get_by_position(0).column)
+                    .get_element(0);
+
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "conc-reader");
+    ASSERT_NO_FATAL_FAILURE(run_concurrent_read_and_merge(cached_group, singleton, reader));
+    EXPECT_EQ(0, reader->consumption());
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 

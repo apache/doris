@@ -130,8 +130,7 @@ void GlobalMemoryArbitrator::shrink_process_reserved(int64_t bytes) {
 }
 
 int64_t GlobalMemoryArbitrator::sub_thread_reserve_memory(int64_t bytes) {
-    const int64_t reserved = doris::thread_context()->thread_mem_tracker_mgr->reserved_mem();
-    return reserved > 0 ? bytes - reserved : bytes;
+    return bytes - doris::thread_context()->thread_mem_tracker_mgr->reserved_mem();
 }
 
 } // namespace doris

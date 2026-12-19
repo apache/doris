@@ -75,12 +75,18 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
                           int64_t delta_count, int64_t entry_max_bytes) {
     DorisMetrics::instance()->query_cache_write_back_total->increment(1);
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
-    // A disabled BE uses a dummy LRU. Staging blocks for it can fail a query
-    // at EOS even though it cannot retain the result.
-    if (cache_size > entry_max_bytes || get_capacity() == 0) {
+    // A disabled BE uses a dummy LRU, and an entry larger than its target shard
+    // can never be retained. Skip before staging blocks or copying digests.
+    const size_t shard_max = max_entry_charge(key);
+    if (shard_max == 0 || entry_max_bytes <= 0 || cache_size < 0 || cache_size > entry_max_bytes) {
         return Status::OK();
     }
-    const auto budget = static_cast<size_t>(entry_max_bytes - cache_size);
+    const size_t effective_max_bytes = std::min(static_cast<size_t>(entry_max_bytes), shard_max);
+    const auto cache_bytes = static_cast<size_t>(cache_size);
+    if (cache_bytes > effective_max_bytes) {
+        return Status::OK();
+    }
+    const size_t budget = effective_max_bytes - cache_bytes;
     bool has_digests = false;
     bool fits = false;
     // Reject over-budget single- or multi-digest entries before copying blocks or digests.

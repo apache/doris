@@ -1474,4 +1474,88 @@ TEST_F(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses_once) {
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
+DORIS_TEST_CONFIG(QueryCacheOperatorTest,
+                  test_distinct_pending_hits_track_views_without_alias_map) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+static Status insert_distinct_pending_quantile_entry(
+        QueryCache* cache, const std::vector<TScanRangeParams>& scan_ranges,
+        const TQueryCacheParam& cache_param, const DataTypePtr& quantile_type, size_t groups) {
+    auto column = ColumnQuantileState::create();
+    auto& rows = column->get_data();
+    rows.reserve(groups);
+    for (size_t g = 0; g < groups; ++g) {
+        // Compression 32 converts to TDIGEST and auto-compresses at 33; sample 34 stays pending.
+        auto& q = rows.emplace_back(32.0F);
+        for (int i = 0; i < 34; ++i) {
+            q.add_value(static_cast<double>(g * 100 + i));
+        }
+    }
+    Block cached_block;
+    cached_block.insert({std::move(column), quantile_type, "q"});
+    const auto block_bytes = static_cast<int64_t>(cached_block.allocated_bytes());
+    CacheResult to_cache;
+    to_cache.emplace_back(Block::create_unique(std::move(cached_block)));
+    std::string cache_key;
+    int64_t version = 0;
+    RETURN_IF_ERROR(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version));
+    return cache->insert(cache_key, version, to_cache, {0}, block_bytes);
+}
+
+TEST_F(QueryCacheOperatorTest, test_distinct_pending_hits_track_views_without_alias_map) {
+    auto quantile_type = std::make_shared<DataTypeQuantileState>();
+    auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
+
+    TQueryCacheParam cache_param;
+    cache_param.node_id = 0;
+    cache_param.digest = "quantile_distinct_pending_views";
+    cache_param.output_slot_mapping[0] = 0;
+    cache_param.tablet_to_range.insert({42, "test"});
+    cache_param.force_refresh_query_cache = false;
+    cache_param.entry_max_bytes = 4 * 1024 * 1024;
+    cache_param.entry_max_rows = 1000;
+
+    constexpr size_t kGroups = 64;
+    ASSERT_TRUE(insert_distinct_pending_quantile_entry(query_cache, scan_ranges, cache_param,
+                                                       quantile_type, kGroups)
+                        .ok());
+
+    sink = std::make_unique<CacheSinkOperatorX>();
+    source = std::make_unique<CacheSourceOperatorX>();
+    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
+    EXPECT_TRUE(source->set_child(child_op));
+    source->_cache_param = cache_param;
+    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
+    source->_row_descriptor = *row_desc;
+    create_local_state();
+    ASSERT_NE(source_local_state->_hit_cache_results, nullptr);
+
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "distinct-hit");
+    auto stranger = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "stranger");
+    Block hit_block;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        bool eos = false;
+        ASSERT_TRUE(source->get_block(state.get(), &hit_block, &eos).ok());
+        ASSERT_EQ(hit_block.rows(), kGroups);
+        // Retained cache-hit views must be charged to the reader before any scalar read,
+        // and distinct groups must not build a temporary DorisMap tree (peak == live).
+        EXPECT_GT(reader->consumption(), 0);
+        EXPECT_EQ(reader->peak_consumption(), reader->consumption());
+    }
+
+    // Releasing the block on another thread under a different limiter must still return
+    // the view bytes to the allocating reader limiter.
+    std::thread releaser([&] {
+        ScopedInitThreadContext init_ctx;
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(stranger);
+        hit_block.clear();
+    });
+    releaser.join();
+    EXPECT_EQ(0, reader->consumption());
+    EXPECT_EQ(0, stranger->consumption());
+}
+
 } // namespace doris
