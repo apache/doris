@@ -28,10 +28,14 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "exprs/vcompound_pred.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vsearch.h"
 #include "storage/index/index_iterator.h"
+#include "storage/index/inverted/inverted_index_iterator.h"
+#include "storage/index/inverted/inverted_index_parser.h"
+#include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/tablet/tablet_schema.h"
 
@@ -1549,9 +1553,67 @@ TEST_F(VSearchExprTest, EvaluateInvertedIndexPropagatesFunctionFailure) {
     EXPECT_FALSE(status_map[0][expr.get()]);
 }
 
-// Note: Full testing with actual IndexExecContext and real iterators
-// would require complex setup and is better suited for integration tests
-// The tests above cover the main execution paths in evaluate_inverted_index
+TEST_F(VSearchExprTest, BoundSearchPreservesMissingReaderError) {
+    test_node.__set_node_type(TExprNodeType::SEARCH_EXPR_WITH_ANALYZERS);
+    test_node.search_param.field_bindings[0].index_properties[INVERTED_INDEX_PARSER_KEY] =
+            INVERTED_INDEX_PARSER_ENGLISH;
+    test_node.search_param.field_bindings[0].__isset.index_properties = true;
+
+    auto expr = VSearchExpr::create_shared(test_node);
+    expr->add_child(create_slot_ref(0, "title"));
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.set_index_id(1);
+    index_pb.set_index_name("search_fallback_index");
+    index_pb.add_col_unique_id(1);
+    (*index_pb.mutable_properties())[INVERTED_INDEX_PARSER_KEY] = INVERTED_INDEX_PARSER_STANDARD;
+    TabletIndex index_meta;
+    index_meta.init_from_pb(index_pb);
+    // Only reader metadata is needed for selection. No segment path means the synthetic
+    // reader cannot consult the process-wide DSL cache before the binding fails.
+    auto reader = std::make_shared<segment_v2::FullTextIndexReader>(&index_meta, nullptr);
+    auto iterator = std::make_unique<segment_v2::InvertedIndexIterator>();
+    iterator->add_reader(segment_v2::InvertedIndexReaderType::FULLTEXT, reader);
+
+    std::vector<std::unique_ptr<segment_v2::IndexIterator>> index_iterators;
+    index_iterators.emplace_back(std::move(iterator));
+    std::vector<IndexFieldNameAndTypePair> storage_types;
+    storage_types.emplace_back("title", std::make_shared<DataTypeString>());
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+    status_map[0][expr.get()] = false;
+
+    std::vector<ColumnId> col_ids = {0};
+    auto inverted_ctx = make_inverted_context(col_ids, index_iterators, storage_types, status_map);
+    auto context = std::make_shared<VExprContext>(expr);
+    context->set_index_context(inverted_ctx);
+
+    auto status = expr->evaluate_inverted_index(context.get(), 256);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, status.code());
+    EXPECT_NE(status.to_string().find("cannot fall back"), std::string::npos);
+    EXPECT_NE(status.to_string().find("No inverted index found for analyzer"), std::string::npos);
+    EXPECT_FALSE(status_map[0][expr.get()]);
+
+    VExprSPtr child = expr;
+    for (TExprOpcode::type opcode : {TExprOpcode::COMPOUND_AND, TExprOpcode::COMPOUND_OR}) {
+        TExprNode compound_node;
+        compound_node.__set_type(test_node.type);
+        compound_node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+        compound_node.__set_opcode(opcode);
+        compound_node.__set_num_children(1);
+        compound_node.__set_is_nullable(false);
+        auto compound = VCompoundPred::create_shared(compound_node);
+        compound->add_child(child);
+        child = compound;
+
+        status = compound->evaluate_inverted_index(context.get(), 256);
+        EXPECT_FALSE(status.ok());
+        EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, status.code());
+        EXPECT_NE(status.to_string().find("No inverted index found for analyzer"),
+                  std::string::npos);
+    }
+}
 
 namespace {
 
@@ -1612,6 +1674,16 @@ TEST_F(VSearchExprTest, DigestChangesWithSearchOptions) {
     TExprNode unicode = test_node;
     unicode.search_param.field_bindings[0].__set_index_properties({{"parser", "unicode"}});
     EXPECT_NE(search_digest(english), search_digest(unicode));
+    auto explicit_index = english;
+    explicit_index.__set_node_type(TExprNodeType::SEARCH_EXPR_WITH_ANALYZERS);
+    EXPECT_NE(search_digest(english), search_digest(explicit_index));
+
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    auto overridden = english;
+    overridden.search_param.__set_search_analyzer(query);
+    EXPECT_NE(search_digest(english), search_digest(overridden));
+    EXPECT_EQ(search_digest(overridden), search_digest(overridden));
 }
 
 TEST_F(VSearchExprTest, DigestStillDependsOnBoundColumn) {

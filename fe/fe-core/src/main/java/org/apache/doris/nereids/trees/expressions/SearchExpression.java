@@ -56,6 +56,10 @@ public class SearchExpression extends Expression {
         return dslString;
     }
 
+    public Optional<String> getOptionsJson() {
+        return optionsJson;
+    }
+
     public SearchDslParser.QsPlan getQsPlan() {
         return qsPlan;
     }
@@ -100,7 +104,7 @@ public class SearchExpression extends Expression {
 
     @Override
     public String toString() {
-        return "search('" + dslString + "')";
+        return qsPlan.hasAnalyzerOptions() ? computeToSql() : "search('" + dslString + "')";
     }
 
     @Override

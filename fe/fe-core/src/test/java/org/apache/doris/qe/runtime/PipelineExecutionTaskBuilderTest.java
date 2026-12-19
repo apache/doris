@@ -17,8 +17,15 @@
 
 package org.apache.doris.qe.runtime;
 
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.profile.ExecutionProfile;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
+import org.apache.doris.qe.CoordinatorContext;
+import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.thrift.TDetailedReportParams;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
@@ -28,14 +35,40 @@ import org.apache.doris.thrift.TRuntimeProfileNode;
 import org.apache.doris.thrift.TRuntimeProfileTree;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.Mockito;
 
 import java.util.Map;
 
 public class PipelineExecutionTaskBuilderTest {
+    @Test
+    public void analyzerOptionsRequireEveryWorkerToHaveFreshSupport() {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "requiresSearchAnalyzer", true);
+        Backend fresh = new Backend(1, "127.0.0.1", 9050);
+        Backend legacy = new Backend(2, "127.0.0.1", 9051);
+        long now = System.currentTimeMillis();
+        BackendHbResponse heartbeat = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
+                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
+        heartbeat.setSearchAnalyzerSupported(true);
+        fresh.handleHbResponse(heartbeat, false);
+        Assert.assertTrue(fresh.isSearchAnalyzerSupported());
+        Map<DistributedPlanWorker, TPipelineFragmentParamsList> workers = ImmutableMap.of(
+                new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, fresh), new TPipelineFragmentParamsList(),
+                new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, legacy), new TPipelineFragmentParamsList());
+        IllegalStateException error = Assert.assertThrows(IllegalStateException.class,
+                () -> PipelineExecutionTaskBuilder.build(context, workers));
+        Assert.assertTrue(error.getMessage(), error.getMessage().contains("backend 2"));
+        heartbeat.setSearchAnalyzerSupported(false);
+        fresh.handleHbResponse(heartbeat, false);
+        Assert.assertTrue(fresh.isAlive());
+        Assert.assertFalse(fresh.isSearchAnalyzerSupported());
+    }
+
     @Test
     public void buildSingleFragmentPipelineTaskRegistersBackendWithExecutionProfile() {
         TUniqueId queryId = new TUniqueId(1, 2);

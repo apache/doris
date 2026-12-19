@@ -18,12 +18,14 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -43,6 +45,8 @@ import java.util.List;
  * - default_operator: "and" or "or" for multi-term queries (default: "and")
  * - mode: "lucene" (default, ES/Lucene-style boolean parsing) or "standard"
  * - minimum_should_match: integer for Lucene mode (default: 0 for filter context)
+ * - index_analyzers: field-to-analyzer map for selecting tokenized indexes
+ * - search_analyzer: query analyzer shared by TERM, ANY and ALL clauses
  * <p>
  * Example options: '{"default_field":"title","mode":"lucene","minimum_should_match":0}'
  */
@@ -105,11 +109,11 @@ public class Search extends ScalarFunction
         if (children().size() < 2) {
             return null;
         }
-        Expression optionsArg = child(1);
-        if (optionsArg instanceof StringLikeLiteral) {
-            return ((StringLikeLiteral) optionsArg).getStringValue();
+        Expression optionsArg = ExpressionUtils.foldConstantArgument(child(1));
+        if (!(optionsArg instanceof StringLikeLiteral)) {
+            throw new AnalysisException("SEARCH options must be a constant JSON string");
         }
-        return optionsArg.toString();
+        return ((StringLikeLiteral) optionsArg).getStringValue();
     }
 
     /**

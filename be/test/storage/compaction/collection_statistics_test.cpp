@@ -2209,6 +2209,69 @@ TEST_F(CollectionStatisticsTest, SearchExactSelectsKeywordStatisticsWithDualInde
     EXPECT_EQ(infos.begin()->second.term_infos.begin()->get_single_term(), "Apple banana");
 }
 
+TEST_F(CollectionStatisticsTest, SearchStatisticsUseSelectedIndexAndQueryAnalyzer) {
+    auto schema = create_tablet_schema_with_inverted_index();
+    TabletIndex selected;
+    selected._index_id = 12;
+    selected._index_type = IndexType::INVERTED;
+    selected._col_unique_ids.push_back(1);
+    selected._properties = {{"parser", "standard"},
+                            {"char_filter_type", "char_replace"},
+                            {"char_filter_pattern", "X"},
+                            {"char_filter_replacement", " "}};
+    TSearchFieldBinding field;
+    field.__set_field_name("content");
+    field.__set_index_properties(selected._properties);
+    schema->append_index(std::move(selected));
+    TabletIndex keyword;
+    keyword._index_id = 13;
+    keyword._index_type = IndexType::INVERTED;
+    keyword._col_unique_ids.push_back(1);
+    schema->append_index(std::move(keyword));
+
+    TSearchParam param;
+    param.__set_field_bindings({field});
+    param.root.__set_clause_type("TERM");
+    param.root.__set_field_name("content");
+    param.root.__set_value("RedXBlue");
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    param.__set_search_analyzer(query);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR_WITH_ANALYZERS);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+    auto expr = VSearchExpr::create_shared(node);
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, expr, &infos).ok());
+    ASSERT_EQ(1U, infos.size());
+    const auto& info = infos.begin()->second;
+    EXPECT_EQ(12, info.index_meta->index_id());
+    ASSERT_EQ(1U, info.term_infos.size());
+    EXPECT_EQ("redxblue", info.term_infos.begin()->get_single_term());
+    auto exact = make_scoring_search("EXACT", "Apple");
+    auto st = collector.collect(runtime_state_.get(), schema, exact, &infos);
+    EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, st.code());
+    infos.clear();
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, exact, &infos).ok());
+    st = collector.collect(runtime_state_.get(), schema, expr, &infos);
+    EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, st.code());
+
+    // Two legacy predicates may have already collected terms from different indexes.
+    // A later explicit binding must reject the mix even if it selects the first index.
+    infos.clear();
+    auto legacy = make_scoring_search("TERM", "Apple");
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, legacy, &infos).ok());
+    ASSERT_EQ(1, infos.begin()->second.index_meta->index_id());
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, exact, &infos).ok());
+    field.__set_index_properties({{"parser", "standard"}});
+    param.__set_field_bindings({field});
+    node.__set_search_param(param);
+    st = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node), &infos);
+    EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, st.code());
+}
+
 TEST_F(CollectionStatisticsTest, SearchRejectsNumericBkdScoring) {
     auto schema = std::make_shared<TabletSchema>();
     TabletColumn column;
@@ -2234,7 +2297,7 @@ TEST(SearchPredicateCollectorTest, MatchAllDoesNotRequireFieldStatistics) {
     clause.clause_type = "MATCH_ALL_DOCS";
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(clause, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(clause, nullptr, nullptr, &infos, nullptr);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2253,7 +2316,7 @@ TEST(SearchPredicateCollectorTest, LucenePureExclusionAllowsFieldlessMatchAll) {
     root.__set_children({all, excluded});
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(root, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(root, nullptr, nullptr, &infos, nullptr);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2312,7 +2375,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndexForSe
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
     auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
-                                              &collect_infos);
+                                              &collect_infos, nullptr);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
     auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.host"));
@@ -2374,7 +2437,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
     auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
-                                              &collect_infos);
+                                              &collect_infos, nullptr);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
     auto it = collect_infos.find(StringHelper::to_wstring(std::to_string(kVariantUid) + ".v.key"));

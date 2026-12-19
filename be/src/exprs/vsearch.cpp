@@ -35,7 +35,6 @@
 #include "storage/schema.h"
 #include "util/hash_util.hpp"
 #include "util/json/path_in_data.h"
-#include "util/thrift_util.h"
 
 namespace doris {
 using namespace segment_v2;
@@ -207,19 +206,27 @@ Status collect_search_inputs(const VSearchExpr& expr, VExprContext* context,
     return Status::OK();
 }
 
+bool search_status_allows_row_fallback(const Status& status) {
+    DORIS_CHECK(!status.ok());
+    return status.is<ErrorCode::INVERTED_INDEX_BYPASS>() ||
+           status.is<ErrorCode::INVERTED_INDEX_EVALUATE_SKIPPED>() ||
+           status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>() ||
+           status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>() ||
+           status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>();
+}
+
 } // namespace
 
 VSearchExpr::VSearchExpr(const TExprNode& node) : VExpr(node) {
     if (node.__isset.search_param) {
         _search_param = node.search_param;
         _original_dsl = _search_param.original_dsl;
-        ThriftSerializer serializer(false, 1024);
-        Status st = serializer.serialize(&_search_param, &_search_param_key);
-        if (!st.ok()) {
-            LOG(WARNING) << "VSearchExpr: cannot serialize search param, condition cache disabled: "
-                         << st.to_string();
-            _search_param_key.clear();
+        if (node.node_type == TExprNodeType::SEARCH_EXPR_WITH_ANALYZERS ||
+            _search_param.__isset.search_analyzer) {
+            _analyzers = std::make_shared<SearchAnalyzerBinding>(_search_param);
         }
+        _search_param_key =
+                FunctionSearch::dsl_cache_signature(_search_param, _analyzers != nullptr);
     }
 }
 
@@ -276,15 +283,21 @@ Status VSearchExpr::evaluate_inverted_index(VExprContext* context, uint32_t segm
 
     auto index_query_context = index_context->get_index_query_context();
 
-    auto function = std::make_shared<FunctionSearch>();
+    FunctionSearch function;
     auto result_bitmap = InvertedIndexResultBitmap();
-    auto status = function->evaluate_inverted_index_with_search_param(
+    auto status = function.evaluate_inverted_index_with_search_param(
             _search_param, bundle.field_types, bundle.iterators, segment_num_rows, result_bitmap,
-            _enable_cache, index_context.get(), bundle.field_name_to_column_id,
-            index_query_context);
+            _enable_cache, index_context.get(), bundle.field_name_to_column_id, index_query_context,
+            _analyzers.get());
 
     if (!status.ok()) {
         LOG(WARNING) << "VSearchExpr: Function evaluation failed: " << status.to_string();
+        // SEARCH has no row evaluator. Preserve the binding error instead of losing it
+        // when a segment has an index, but not the one chosen for this predicate.
+        if (_analyzers && search_status_allows_row_fallback(status)) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                    "SEARCH cannot fall back to row execution: {}", status.to_string());
+        }
         return status;
     }
 

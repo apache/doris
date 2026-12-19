@@ -174,6 +174,14 @@ public class HeartbeatMgr extends MasterDaemon {
                 isChanged = handleHbResponse(response, false);
 
                 if (isChanged) {
+                    if (response instanceof BackendHbResponse) {
+                        BackendHbResponse backendResponse = (BackendHbResponse) response;
+                        Backend backend = nodeMgr.getBackend(backendResponse.getBeId());
+                        // A backend can be removed while the asynchronous heartbeat is in flight.
+                        if (backend != null) {
+                            response = backend.heartbeatForJournal(backendResponse);
+                        }
+                    }
                     hbPackage.addHbResponse(response);
                 }
             } catch (InterruptedException | ExecutionException e) {
@@ -409,6 +417,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
+                    response.setSearchAnalyzerSupported(tBackendInfo.isSetSupportsSearchAnalyzer()
+                            && tBackendInfo.isSupportsSearchAnalyzer());
                     ok = true;
                     return response;
                 } else {

@@ -134,6 +134,15 @@ struct InvertedIndexAnalyzerCtx {
     std::shared_ptr<lucene::analysis::Analyzer> analyzer;
     segment_v2::inverted_index::AnalyzerProviderPtr analyzer_provider;
 
+    // MATCH keeps the reader key and the row tokenizer above. Only the lookup
+    // terms and their scoring statistics use the optional query provider.
+    segment_v2::inverted_index::AnalyzerProviderPtr search_analyzer;
+    std::string match_predicate_key;
+
+    std::shared_ptr<lucene::analysis::Analyzer> get_query_analyzer() const {
+        return search_analyzer ? search_analyzer->get_analyzer() : get_analyzer();
+    }
+
     std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const {
         if (analyzer_provider != nullptr) {
             return analyzer_provider->get_analyzer();
