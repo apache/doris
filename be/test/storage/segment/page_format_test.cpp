@@ -901,6 +901,30 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
             }
         }
     }
+    // Compare bitmap values directly without re-serializing both columns.
+    if (const auto* expected_bitmaps =
+                check_and_get_column<ColumnBitmap>(*remove_nullable(input.data.column));
+        expected_bitmaps != nullptr) {
+        const auto* expected_nullable = check_and_get_column<ColumnNullable>(*input.data.column);
+        const auto* actual_nullable = check_and_get_column<ColumnNullable>(read);
+        const auto& actual_bitmaps = assert_cast<const ColumnBitmap&>(
+                actual_nullable != nullptr ? actual_nullable->get_nested_column() : read);
+        for (size_t i = 0; i < rowids.size(); ++i) {
+            if (expected_nullable != nullptr && expected_nullable->is_null_at(rowids[i])) {
+                continue;
+            }
+            const auto& actual_val = actual_bitmaps.get_element(i);
+            const auto& expected_val = expected_bitmaps->get_element(rowids[i]);
+            if (actual_val.cardinality() != expected_val.cardinality() ||
+                actual_val.to_string() != expected_val.to_string()) {
+                return Status::InternalError(
+                        "row {} reads back as {} (card={}) instead of {} (card={})", rowids[i],
+                        actual_val.to_string(), actual_val.cardinality(), expected_val.to_string(),
+                        expected_val.cardinality());
+            }
+        }
+        return Status::OK();
+    }
     const auto written_cells = storage_cells(input.column.type(), *input.data.column);
     std::vector<std::string> expected;
     expected.reserve(rowids.size());
@@ -908,17 +932,6 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
         expected.push_back(written_cells[row]);
     }
     auto actual = storage_cells(input.column.type(), read);
-    // Reading turns a single-value bitmap into a one-value set, which is written differently, so
-    // bitmaps are compared by value.
-    if (check_and_get_column<ColumnBitmap>(*remove_nullable(input.data.column)) != nullptr) {
-        for (auto* cells : {&expected, &actual}) {
-            for (auto& cell : *cells) {
-                if (!cell.empty()) {
-                    cell = BitmapValue(cell.data()).to_string();
-                }
-            }
-        }
-    }
     // CHAR is written padded to its length and read back without the padding, which loading a page
     // strips, except from a PREFIX page, which no writer writes for CHAR: its rows read back
     // padded.
@@ -1237,6 +1250,95 @@ TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
         const auto compared = compare_goldens(goldens);
         EXPECT_TRUE(compared.ok()) << compared;
     }
+}
+
+TEST_F(PageFormatTest, BitmapWireVersion2RoundTripsThroughSegmentPages) {
+    const auto old_version = config::bitmap_serialize_version;
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    config::bitmap_serialize_version = 2;
+    config::enable_set_in_bitmap_value = false;
+
+    const TypeSpec spec {"bitmap", "BITMAP", 16, 0, 0, false, {}, {}, 0};
+    auto input = create_input(spec);
+    ASSERT_TRUE(input.has_value()) << input.error();
+
+    BitmapValue flat_bm;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t base = c << 16;
+        flat_bm.add(base + 1);
+        flat_bm.add(base + 3);
+        flat_bm.add(base + 5);
+    }
+    flat_bm.add(UINT32_MAX - 3);
+    flat_bm.add(UINT32_MAX - 2);
+    flat_bm.add(UINT32_MAX - 1);
+    flat_bm.add(UINT32_MAX);
+
+    BitmapValue portable_bm;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        portable_bm.add(i);
+    }
+
+    BitmapValue bitmap64_bm;
+    for (uint64_t i = 0; i < 1024; ++i) {
+        bitmap64_bm.add(i);
+    }
+    bitmap64_bm.add((uint64_t {1} << 32) + 1);
+    bitmap64_bm.add((uint64_t {1} << 32) + 3);
+    bitmap64_bm.add((uint64_t {1} << 32) + 5);
+    for (uint64_t i = 10; i < 60; ++i) {
+        bitmap64_bm.add((uint64_t {5} << 32) + i);
+    }
+
+    std::string flat_bytes;
+    flat_bm.write(flat_bytes);
+    ASSERT_GE(flat_bytes.size(), 2);
+    EXPECT_EQ(static_cast<unsigned char>(flat_bytes[0]), BitmapTypeCode::BITMAP32_V2);
+    EXPECT_EQ(flat_bytes[1], 1);
+
+    std::string portable_bytes;
+    portable_bm.write(portable_bytes);
+    ASSERT_GE(portable_bytes.size(), 2);
+    EXPECT_EQ(static_cast<unsigned char>(portable_bytes[0]), BitmapTypeCode::BITMAP32_V2);
+    EXPECT_EQ(portable_bytes[1], 2);
+
+    std::string bitmap64_bytes;
+    bitmap64_bm.write(bitmap64_bytes);
+    ASSERT_GE(bitmap64_bytes.size(), 1);
+    EXPECT_EQ(static_cast<unsigned char>(bitmap64_bytes[0]), BitmapTypeCode::BITMAP64_V2);
+
+    auto bitmaps = ColumnBitmap::create();
+    const BitmapValue single_bm(uint64_t {42});
+    const BitmapValue empty_bm;
+    const std::array<BitmapValue, 5> pattern {flat_bm, portable_bm, bitmap64_bm, single_bm,
+                                              empty_bm};
+    for (size_t row = 0; row < 40; ++row) {
+        bitmaps->insert_value(pattern[row % pattern.size()]);
+    }
+    input.value().data.column = std::move(bitmaps);
+
+    for (const auto& page_case : page_format_cases(spec, input.value().column.type())) {
+        SCOPED_TRACE(page_case.name);
+        const auto path = fmt::format("{}/v2_{}.dat", kTestDir, page_case.name);
+        auto written = write_column(page_case, input.value(), path);
+        ASSERT_TRUE(written.has_value()) << written.error();
+        EXPECT_GE(written.value().data_pages.size(), 2U);
+        const auto contains_payload = [&](const std::string& payload) {
+            return std::any_of(written.value().data_pages.begin(), written.value().data_pages.end(),
+                               [&](const std::string& page) {
+                                   return page.find(payload) != std::string::npos;
+                               });
+        };
+        EXPECT_TRUE(contains_payload(flat_bytes));
+        EXPECT_TRUE(contains_payload(portable_bytes));
+        EXPECT_TRUE(contains_payload(bitmap64_bytes));
+        const auto read_back =
+                verify_read_back(input.value(), written.value(), path, *input.value().data.column);
+        EXPECT_TRUE(read_back.ok()) << read_back;
+    }
+
+    config::enable_set_in_bitmap_value = old_enable_set;
+    config::bitmap_serialize_version = old_version;
 }
 
 } // namespace doris::segment_v2
