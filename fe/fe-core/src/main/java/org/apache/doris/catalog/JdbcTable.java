@@ -30,6 +30,7 @@ import org.apache.doris.thrift.TTableType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Strings;
 import com.google.gson.annotations.SerializedName;
+import lombok.Getter;
 import lombok.Setter;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.commons.collections4.map.CaseInsensitiveMap;
@@ -93,6 +94,9 @@ public class JdbcTable extends Table {
 
     @SerializedName("cid")
     private long catalogId = -1;
+
+    @Getter
+    private transient long jdbcSchemaGeneration;
 
     private int connectionPoolMinSize;
     private int connectionPoolMaxSize;

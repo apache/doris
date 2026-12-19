@@ -23,6 +23,7 @@ import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.FunctionCallExpr;
@@ -39,6 +40,7 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalFunctionRules;
 import org.apache.doris.datasource.ExternalScanNode;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
@@ -59,6 +61,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.stream.Collectors;
 
 public class JdbcScanNode extends ExternalScanNode {
@@ -77,11 +80,10 @@ public class JdbcScanNode extends ExternalScanNode {
     private JdbcTable tbl;
     private long catalogId;
 
-    public JdbcScanNode(PlanNodeId id, TupleDescriptor desc, boolean isJdbcExternalTable, ScanContext scanContext) {
+    public JdbcScanNode(PlanNodeId id, TupleDescriptor desc, DescriptorTable descriptorTable, ScanContext scanContext) {
         super(id, desc, "JdbcScanNode", StatisticalType.JDBC_SCAN_NODE, scanContext, false);
-        if (isJdbcExternalTable) {
-            JdbcExternalTable jdbcExternalTable = (JdbcExternalTable) (desc.getTable());
-            tbl = jdbcExternalTable.getJdbcTable();
+        if (desc.getTable() instanceof JdbcExternalTable) {
+            tbl = descriptorTable.bindJdbcScanTable((JdbcExternalTable) desc.getTable());
         } else {
             tbl = (JdbcTable) (desc.getTable());
         }
@@ -144,9 +146,15 @@ public class JdbcScanNode extends ExternalScanNode {
                 tbl.getExternalFunctionRules());
 
         for (Expr individualConjunct : pushDownConjuncts) {
-            String filter = conjunctExprToString(jdbcType, individualConjunct, tbl);
-            filters.add(filter);
-            pushedDownConjuncts.add(individualConjunct);
+            if (jdbcType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(individualConjunct)) {
+                BinaryPredicate range = (BinaryPredicate) individualConjunct;
+                filters.add(clickHouseTimestampOperand(range.getChild(0), tbl, tableName)
+                        + " " + range.getOp() + " " + clickHouseTimestampOperand(range.getChild(1), tbl, tableName));
+                // Keep the existing local range evaluation and LIMIT.
+            } else {
+                filters.add(conjunctExprToString(jdbcType, individualConjunct, tbl));
+                pushedDownConjuncts.add(individualConjunct);
+            }
         }
     }
 
@@ -154,6 +162,22 @@ public class JdbcScanNode extends ExternalScanNode {
             ExternalFunctionRules functionRules) {
         List<Expr> pushDownConjuncts = new ArrayList<>();
         for (Expr p : conjunctsList) {
+            if (jdbcType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(p)) {
+                // A manual JDBC schema does not establish the physical type; opt in only on Catalog tables.
+                if (desc.getTable() instanceof JdbcExternalTable) {
+                    JdbcExternalTable externalTable = (JdbcExternalTable) desc.getTable();
+                    JdbcExternalCatalog catalog = (JdbcExternalCatalog) externalTable.getCatalog();
+                    // The bound table may have refreshed since the slot was analyzed.
+                    Expr left = p.getChild(0);
+                    SlotRef slot = (SlotRef) (left instanceof SlotRef ? left : p.getChild(1));
+                    Column boundColumn = tbl.getColumn(slot.getColumnName());
+                    if (boundColumn != null && boundColumn.getType().isTimeStampTz()
+                            && catalog.allowClickHouseTimestampRangePushdown(tbl)) {
+                        pushDownConjuncts.add(p);
+                    }
+                }
+                continue;
+            }
             if (shouldPushDownConjunct(jdbcType, p)) {
                 List<Expr> individualConjuncts = p.getConjuncts();
                 for (Expr individualConjunct : individualConjuncts) {
@@ -579,6 +603,40 @@ public class JdbcScanNode extends ExternalScanNode {
         } else {
             return true;
         }
+    }
+
+    private static boolean isClickHouseTimestampRange(Expr expr) {
+        if (!(expr instanceof BinaryPredicate)) {
+            return false;
+        }
+        BinaryPredicate predicate = (BinaryPredicate) expr;
+        Expr column = predicate.getChild(0);
+        Expr literal = predicate.getChild(1);
+        BinaryPredicate.Operator op = predicate.getOp();
+        boolean forward = op == BinaryPredicate.Operator.GE || op == BinaryPredicate.Operator.LT;
+        if (column instanceof DateLiteral) {
+            column = predicate.getChild(1);
+            literal = predicate.getChild(0);
+            forward = op == BinaryPredicate.Operator.LE || op == BinaryPredicate.Operator.GT;
+        }
+        if (!forward || !(column instanceof SlotRef) || !column.getType().isTimeStampTz()
+                || !(literal instanceof DateLiteral) || !literal.getType().isTimeStampTz()) {
+            return false;
+        }
+        // These half-open bounds remain equivalent when DateTime64(7..9) is truncated
+        // to Doris' microsecond precision. Keep other comparisons local.
+        long micros = ((DateLiteral) literal).getUnixTimestampWithMicroseconds(TimeZone.getTimeZone("UTC"));
+        return micros > 0 && micros <= 4294967295000000L;
+    }
+
+    private static String clickHouseTimestampOperand(Expr expr, JdbcTable tbl, String tableName) {
+        if (expr instanceof DateLiteral) {
+            // TimestampTzLiteral.toLegacyLiteral stores UTC fields, independent of the session zone.
+            long micros = ((DateLiteral) expr).getUnixTimestampWithMicroseconds(TimeZone.getTimeZone("UTC"));
+            return "fromUnixTimestamp64Micro(toInt64(" + micros + "), 'UTC')";
+        }
+        // Qualify only the new range so ClickHouse binds the source column instead of its projection alias.
+        return tableName + "." + expr.toExternalSql(TableType.JDBC_EXTERNAL_TABLE, tbl);
     }
 
     private static boolean containsFunctionCallExpr(Expr expr) {
