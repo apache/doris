@@ -268,6 +268,7 @@ collect_env_info()
     fi
 
     if [[ "x$HOST_TYPE" == "xIP" ]] ; then
+        log_stderr "[warn] HOST_TYPE=IP, so the node registers itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
         MY_SELF=$MY_IP
     else
         MY_SELF=$MY_HOSTNAME
