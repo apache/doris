@@ -47,9 +47,11 @@ import org.apache.doris.load.loadv2.JobState;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import lombok.Getter;
 import lombok.extern.log4j.Log4j2;
@@ -668,7 +670,8 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         }
     }
 
-    private static void addNeedCancelLoadJob(String label, String state,
+    @VisibleForTesting
+    public static void addNeedCancelLoadJob(String label, String state,
                                              Expression operator,
                                              List<InsertJob> loadJobs,
                                              List<InsertJob> matchLoadJobs)
@@ -679,7 +682,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
                 loadJobs.stream()
                 .filter(job -> !job.isCancelled())
                 .filter(job -> {
-                    if (operator != null) {
+                    if (operator instanceof And || operator instanceof Or) {
                         // compound
                         boolean labelFilter =
                                 label.contains("%") ? matcher.match(job.getLabelName())
