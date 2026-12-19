@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 
@@ -190,6 +191,9 @@ public final class IcebergCatalogProperties {
         // passed, and the bound instance is deliberately not kept -- it was built without storage and must
         // not be mistaken for the one the HMS catalog build needs.
         MetaStoreProviders.bindForType(flavor, raw, Collections.emptyMap()).validate();
+        // The engine's generic storage DDL validation is HMS-only; Iceberg must validate its
+        // source-resolved credentials here before CREATE/ALTER can publish an unusable catalog.
+        S3FileSystemProperties.validateCredentialTuple(raw);
         IcebergGoogleCredentialValidator.validate(raw);
         return this;
     }
