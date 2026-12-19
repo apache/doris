@@ -51,14 +51,18 @@ public:
     QuantileState();
     explicit QuantileState(float compression);
     explicit QuantileState(const Slice& slice);
-    QuantileState& operator=(const QuantileState& other) = default;
-    QuantileState(const QuantileState& other) = default;
+    QuantileState& operator=(const QuantileState& other);
+    QuantileState(const QuantileState& other);
     QuantileState& operator=(QuantileState&& other) noexcept = default;
     QuantileState(QuantileState&& other) noexcept = default;
 
     // Charge the newly retained rows [first_row, end) to the current limiter.
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
+
+    // Deduplicate reader-local views of the same cached pending digest within a hit block
+    // so aliased rows compress once and observe the same state.
+    static void share_cache_views(MutableBlock& block);
 
     // Check whether the compact byte total of all distinct native digests fits
     // the remaining entry budget without copying any digest buffers.

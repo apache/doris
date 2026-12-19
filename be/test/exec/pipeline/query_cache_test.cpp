@@ -383,37 +383,44 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
         QuantileState retained;
+        QuantileState unread;
         const auto usage = cache->get_usage();
         {
             QueryCacheHandle handle;
             ASSERT_TRUE(cache->lookup("quantiles", 1, &handle));
-            retained = assert_cast<const ColumnQuantileState&>(
-                               *handle.get_cache_result()->front()->get_by_position(0).column)
-                               .get_element(0);
-            // Read the shared holder while it is still charged to the cache: scratch
-            // compression bills the reader and leaves the cached snapshot unchanged.
+            const auto& cached_row =
+                    assert_cast<const ColumnQuantileState&>(
+                            *handle.get_cache_result()->front()->get_by_position(0).column)
+                            .get_element(0);
+            retained = cached_row;
+            unread = cached_row;
+            // First read materializes the reader-local view once under `reader`, leaving
+            // the cache snapshot fixed; subsequent reads reuse it without extra allocation.
             EXPECT_EQ(4095, retained.get_value_by_percentile(1));
+            const auto reader_after_first_read = reader->consumption();
+            EXPECT_GT(reader_after_first_read, 0);
             std::vector<uint8_t> serialized(retained.get_serialized_size());
             EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
             EXPECT_EQ(expected, serialized);
-            EXPECT_GT(reader->peak_consumption(), 0);
-            EXPECT_EQ(0, reader->consumption());
+            EXPECT_EQ(reader_after_first_read, reader->consumption());
             EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
             EXPECT_EQ(block_bytes + digest_bytes, handle.get_cache_total_bytes());
             EXPECT_EQ(usage, cache->get_usage());
             auto copy = retained;
             copy.add_value(5000);
-            EXPECT_GT(reader->consumption(), 0);
+            EXPECT_GT(reader->consumption(), reader_after_first_read);
             EXPECT_EQ(5000, copy.get_value_by_percentile(1));
         }
+        // `unread` still pins the evicted cache snapshot, so FreedMemory excludes its digest.
         cache->prune_all(true);
         EXPECT_EQ(0, cache->get_usage());
         EXPECT_EQ(usage - digest_bytes, cache->profile()->get_counter("FreedMemory")->value());
         EXPECT_EQ(0, cache->value_mem_consumption());
-        EXPECT_EQ(0, reader->consumption());
+        EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
+        // Reading `unread` after eviction materializes its reader copy and frees the cache snapshot.
+        EXPECT_EQ(4095, unread.get_value_by_percentile(1));
+        EXPECT_EQ(baseline, cache_tracker->consumption());
         EXPECT_EQ(4095, retained.get_value_by_percentile(1));
-        EXPECT_EQ(0, reader->consumption());
-        EXPECT_GT(cache_tracker->consumption(), baseline);
     }
     EXPECT_EQ(0, reader->consumption());
     EXPECT_EQ(baseline, cache_tracker->consumption());
@@ -519,6 +526,20 @@ DORIS_TEST_CONFIG(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
+static std::pair<double, std::vector<uint8_t>> union_median_and_bytes(
+        const QuantileState& source, const QuantileState& singleton, bool read_before_union) {
+    QuantileState state = source;
+    QuantileState merged = state;
+    if (read_before_union) {
+        EXPECT_DOUBLE_EQ(0.0, state.get_value_by_percentile(0.0));
+    }
+    merged.merge(singleton);
+    const double median = merged.get_value_by_percentile(0.5);
+    std::vector<uint8_t> bytes(merged.get_serialized_size());
+    EXPECT_EQ(bytes.size(), merged.serialize(bytes.data()));
+    return {median, std::move(bytes)};
+}
+
 TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
     auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
     const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
@@ -531,12 +552,8 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
     QuantileState singleton(2048);
     singleton.add_value(4095.0);
 
-    // Miss path merges the original pending state with the singleton before compression.
-    QuantileState miss_union = group;
-    miss_union.merge(singleton);
-    const double miss_median = miss_union.get_value_by_percentile(0.5);
-    std::vector<uint8_t> miss_bytes(miss_union.get_serialized_size());
-    ASSERT_EQ(miss_bytes.size(), miss_union.serialize(miss_bytes.data()));
+    const auto [miss_median, miss_bytes] = union_median_and_bytes(group, singleton, false);
+    EXPECT_DOUBLE_EQ(4095.0, miss_median);
 
     CacheResult input;
     auto column = ColumnQuantileState::create();
@@ -557,14 +574,24 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
                     *handle.get_cache_result()->front()->get_by_position(0).column)
                     .get_element(0);
 
-    // Hit path must preserve the pending representation so downstream native unions match.
-    QuantileState hit_union = cached_group;
-    hit_union.merge(singleton);
-    EXPECT_DOUBLE_EQ(miss_median, hit_union.get_value_by_percentile(0.5));
-    EXPECT_DOUBLE_EQ(4095.0, hit_union.get_value_by_percentile(0.5));
-    std::vector<uint8_t> hit_bytes(hit_union.get_serialized_size());
-    ASSERT_EQ(hit_bytes.size(), hit_union.serialize(hit_bytes.data()));
+    // Hit without an intervening read preserves pending samples.
+    const auto [hit_median, hit_bytes] = union_median_and_bytes(cached_group, singleton, false);
+    EXPECT_DOUBLE_EQ(miss_median, hit_median);
     EXPECT_EQ(miss_bytes, hit_bytes);
+
+    // Hit with a preceding scalar read matches a miss on its reader-local view.
+    const auto [miss_read_median, miss_read_bytes] = union_median_and_bytes(group, singleton, true);
+    EXPECT_DOUBLE_EQ(4094.5, miss_read_median);
+    const auto [hit_read_median, hit_read_bytes] =
+            union_median_and_bytes(cached_group, singleton, true);
+    EXPECT_DOUBLE_EQ(miss_read_median, hit_read_median);
+    EXPECT_EQ(miss_read_bytes, hit_read_bytes);
+
+    // A later independent hit without a preceding read still observes the pending snapshot.
+    const auto [second_hit_median, second_hit_bytes] =
+            union_median_and_bytes(cached_group, singleton, false);
+    EXPECT_DOUBLE_EQ(miss_median, second_hit_median);
+    EXPECT_EQ(miss_bytes, second_hit_bytes);
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 

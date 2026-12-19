@@ -66,31 +66,73 @@ struct QuantileState::TDigestHolder {
     // NOLINTNEXTLINE(modernize-pass-by-value)
     explicit TDigestHolder(const TDigest& source) : digest(source) {}
 
+    // Reader-local view over an immutable pending cache snapshot: copies metadata
+    // with zero buffer allocation until the first read materializes a compressed copy.
+    explicit TDigestHolder(std::shared_ptr<TDigestHolder> source)
+            : digest(source->digest.compression(), source->digest.max_unprocessed(),
+                     source->digest.max_processed()),
+              cache_source(std::move(source)) {}
+
     ~TDigestHolder() {
         // The last reference to a cached row can be dropped by another query.
         // Release the buffers before the switch goes out of scope, not in member teardown.
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
-        const auto bytes = cache_bytes ? digest.allocated_bytes() : 0;
-        digest = TDigest(0);
-        if (cache_bytes) {
-            cache_bytes->fetch_sub(bytes, std::memory_order_relaxed);
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+            const auto bytes = cache_bytes ? digest.allocated_bytes() : 0;
+            digest = TDigest(0);
+            if (cache_bytes) {
+                cache_bytes->fetch_sub(bytes, std::memory_order_relaxed);
+            }
         }
+        cache_source.reset();
     }
 
     bool uses_current_limiter() const {
-        return owner.get() == thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker();
+        return !cache_source && !cache_bytes &&
+               owner.get() == thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker();
+    }
+
+    // Caller must hold `mutex` (shared or unique). `cache_source` is always an
+    // immutable published cache snapshot with `cache_source == nullptr`.
+    const TDigest& active_digest_locked() const {
+        return cache_source ? cache_source->digest : digest;
+    }
+
+    const TDigestHolder* source_holder_locked() const {
+        return cache_source ? cache_source.get() : this;
     }
 
     template <typename Read>
     auto read_processed(Read read) {
         std::shared_lock read_lock(mutex);
-        if (digest.have_unprocessed()) {
-            // A cache hit can serialize the same holder that was charged to the
-            // LRU. Processing grows the index even after clearing pending samples.
-            // Keep that snapshot fixed and use the reader's allocator for scratch.
+        if (cache_source) {
+            read_lock.unlock();
+            std::shared_ptr<TDigestHolder> released_source;
+            {
+                std::unique_lock write_lock(mutex);
+                if (cache_source) {
+                    // Materialize once into this reader-local view under the reader's
+                    // limiter, leaving the cached snapshot immutable and releasing it
+                    // once the compressed view is ready.
+                    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+#ifdef BE_TEST
+                    TEST_SYNC_POINT("QuantileState::read_processed:compress");
+#endif
+                    digest.compress_from(cache_source->digest);
+                    released_source = std::move(cache_source);
+                }
+            }
+            released_source.reset();
+            read_lock.lock();
+        } else if (digest.have_unprocessed()) {
+            // Direct read on an unwrapped immutable cache snapshot: keep the snapshot
+            // fixed and use the reader's allocator for scratch.
             if (cache_bytes) {
                 TDigest copy(digest);
                 read_lock.unlock();
+#ifdef BE_TEST
+                TEST_SYNC_POINT("QuantileState::read_processed:compress");
+#endif
                 copy.compress();
                 return read(copy);
             }
@@ -101,6 +143,9 @@ struct QuantileState::TDigestHolder {
                     // A reader may outlive the producing task or run under a sibling
                     // MemTable. The new buffers stay in this shared holder.
                     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+#ifdef BE_TEST
+                    TEST_SYNC_POINT("QuantileState::read_processed:compress");
+#endif
                     digest.compress_for_read();
                 }
             }
@@ -113,8 +158,11 @@ struct QuantileState::TDigestHolder {
     const std::shared_ptr<MemTrackerLimiter> owner =
             thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     TDigest digest;
-    // Set only on immutable cache snapshots, before publication.
+    // Set only on immutable cache snapshots, before publication. Once set, `digest`
+    // is never mutated, so `have_unprocessed()` may be read without taking `mutex`.
     std::shared_ptr<std::atomic<size_t>> cache_bytes;
+    // Set only on reader-local views of an immutable pending cache snapshot.
+    std::shared_ptr<TDigestHolder> cache_source;
     std::shared_mutex mutex;
 };
 
@@ -159,20 +207,23 @@ struct QuantileState::DigestCopies {
 
     bool retain(QuantileState& row) {
         auto& holder = row._tdigest_ptr;
-        if (auto it = copies.find(holder.get()); it != copies.end()) {
+        std::shared_lock lock(holder->mutex);
+        const auto* key = holder->source_holder_locked();
+        if (auto it = copies.find(key); it != copies.end()) {
+            lock.unlock();
             holder = it->second;
             return true;
         }
 
-        std::shared_lock lock(holder->mutex);
+        const auto& src = holder->active_digest_locked();
         // With an exact-fit entry an alias is free, but even the map node for
         // the next distinct digest could fail before we reject the entry.
-        if (remaining && holder->digest.compact_bytes() > *remaining) {
+        if (remaining && src.compact_bytes() > *remaining) {
             return false;
         }
         // Preserve pending samples verbatim so cache misses and hits feed identical
         // inputs into downstream native quantile_union operators.
-        auto snapshot = std::make_shared<TDigestHolder>(holder->digest);
+        auto snapshot = std::make_shared<TDigestHolder>(src);
         lock.unlock();
         if (remaining) {
             // Charge the allocator's actual capacity even if the copy has spare room.
@@ -187,7 +238,7 @@ struct QuantileState::DigestCopies {
             snapshot->cache_bytes = cache_bytes;
             cache_bytes->fetch_add(allocated, std::memory_order_relaxed);
         }
-        copies.emplace(holder.get(), snapshot);
+        copies.emplace(key, snapshot);
         holder = std::move(snapshot);
         return true;
     }
@@ -199,6 +250,39 @@ void QuantileState::own_batch_digests(MutableBlock& block, size_t first_row) {
         visit_quantile_states(*column, first_row, [&](QuantileState& row) {
             if (row._type == TDIGEST && !row._tdigest_ptr->uses_current_limiter()) {
                 batch.retain(row);
+            }
+        });
+    }
+}
+
+void QuantileState::share_cache_views(MutableBlock& block) {
+    const TDigestHolder* first_source = nullptr;
+    std::shared_ptr<TDigestHolder> first_view;
+    DorisMap<const TDigestHolder*, std::shared_ptr<TDigestHolder>> views;
+    for (auto& column : block.mutable_columns()) {
+        visit_quantile_states(*column, 0, [&](QuantileState& row) {
+            if (row._type != TDIGEST) {
+                return;
+            }
+            auto& holder = row._tdigest_ptr;
+            std::shared_lock lock(holder->mutex);
+            const auto* src = holder->cache_source.get();
+            lock.unlock();
+            if (src == nullptr) {
+                return;
+            }
+            if (first_source == nullptr) {
+                first_source = src;
+                first_view = holder;
+                return;
+            }
+            if (src == first_source) {
+                holder = first_view;
+                return;
+            }
+            auto [it, inserted] = views.emplace(src, holder);
+            if (!inserted) {
+                holder = it->second;
             }
         });
     }
@@ -220,13 +304,15 @@ bool QuantileState::cache_digests_fit(const std::vector<std::unique_ptr<Block>>&
                     return;
                 }
                 auto* holder = row._tdigest_ptr.get();
-                if (holder == first_holder || (!seen.empty() && seen.contains(holder))) {
-                    return;
-                }
+                const TDigestHolder* key = nullptr;
                 size_t compact = 0;
                 {
                     std::shared_lock lock(holder->mutex);
-                    compact = holder->digest.compact_bytes();
+                    key = holder->source_holder_locked();
+                    if (key == first_holder || (!seen.empty() && seen.contains(key))) {
+                        return;
+                    }
+                    compact = holder->active_digest_locked().compact_bytes();
                 }
                 if (compact > remaining) {
                     fits = false;
@@ -234,9 +320,9 @@ bool QuantileState::cache_digests_fit(const std::vector<std::unique_ptr<Block>>&
                 }
                 remaining -= compact;
                 if (first_holder == nullptr) {
-                    first_holder = holder;
+                    first_holder = key;
                 } else {
-                    seen.emplace(holder, 1);
+                    seen.emplace(key, 1);
                 }
             });
             if (!fits) {
@@ -288,9 +374,9 @@ QuantileState QuantileState::copy_for_result() const {
 }
 
 TDigest& QuantileState::_mutable_tdigest() {
-    // Even a sole remaining reference must detach before growing another task's buffers.
-    if (_tdigest_ptr.use_count() == 1 && _tdigest_ptr->uses_current_limiter() &&
-        !_tdigest_ptr->cache_bytes) {
+    // Even a sole remaining reference must detach before growing another task's buffers
+    // or mutating a cached snapshot / view.
+    if (_tdigest_ptr.use_count() == 1 && _tdigest_ptr->uses_current_limiter()) {
         return _tdigest_ptr->digest;
     }
     std::shared_ptr<TDigestHolder> detached;
@@ -299,7 +385,7 @@ TDigest& QuantileState::_mutable_tdigest() {
 #ifdef BE_TEST
         TEST_SYNC_POINT("QuantileState::detach:source_locked");
 #endif
-        detached = std::make_shared<TDigestHolder>(_tdigest_ptr->digest);
+        detached = std::make_shared<TDigestHolder>(_tdigest_ptr->active_digest_locked());
     }
     _tdigest_ptr = std::move(detached);
     return _tdigest_ptr->digest;
@@ -315,6 +401,35 @@ void QuantileState::_add_to_digest(TDigest& digest, double value) const {
 }
 
 QuantileState::QuantileState() : _compression(QUANTILE_STATE_COMPRESSION_DEFAULT) {}
+
+QuantileState::QuantileState(const QuantileState& other)
+        : _type(other._type),
+          _tdigest_ptr(other._tdigest_ptr),
+          _single_data(other._single_data),
+          _explicit_data(other._explicit_data),
+          _compression(other._compression) {
+    if (UNLIKELY(_type == TDIGEST && _tdigest_ptr->cache_bytes != nullptr &&
+                 _tdigest_ptr->digest.have_unprocessed())) {
+        _tdigest_ptr = std::make_shared<TDigestHolder>(std::move(_tdigest_ptr));
+    }
+}
+
+QuantileState& QuantileState::operator=(const QuantileState& other) {
+    if (this == &other) {
+        return *this;
+    }
+    auto next_ptr = other._tdigest_ptr;
+    if (UNLIKELY(other._type == TDIGEST && next_ptr->cache_bytes != nullptr &&
+                 next_ptr->digest.have_unprocessed())) {
+        next_ptr = std::make_shared<TDigestHolder>(std::move(next_ptr));
+    }
+    _explicit_data = other._explicit_data;
+    _type = other._type;
+    _single_data = other._single_data;
+    _compression = other._compression;
+    _tdigest_ptr = std::move(next_ptr);
+    return *this;
+}
 
 QuantileState::QuantileState(float compression) : _compression(compression) {}
 
@@ -569,7 +684,7 @@ void QuantileState::_normalize_digest() {
     auto rebuilt = std::make_shared<TDigestHolder>(_compression);
     {
         std::shared_lock lock(_tdigest_ptr->mutex);
-        rebuilt->digest.merge_bounded(&_tdigest_ptr->digest);
+        rebuilt->digest.merge_bounded(&_tdigest_ptr->active_digest_locked());
     }
     _tdigest_ptr = std::move(rebuilt);
 }
@@ -664,12 +779,13 @@ void QuantileState::merge(const QuantileState& other) {
 #ifdef BE_TEST
         TEST_SYNC_POINT("QuantileState::merge:source_locked");
 #endif
+        const auto& other_digest = other._tdigest_ptr->active_digest_locked();
         if (_compression < QUANTILE_STATE_COMPRESSION_DEFAULT) {
             // A high-C partial may have tens of thousands of pending centroids;
             // bulk merge would retain that allocation in this low-C result.
-            digest.merge_bounded(&other._tdigest_ptr->digest);
+            digest.merge_bounded(&other_digest);
         } else {
-            digest.merge_preserving_extrema(&other._tdigest_ptr->digest);
+            digest.merge_preserving_extrema(&other_digest);
         }
     }
 }
