@@ -50,6 +50,8 @@ public class DropInfo implements Writable {
     private boolean forceDrop = false;
     @SerializedName(value = "recycleTime")
     private long recycleTime = 0;
+    @SerializedName(value = "isTemporary")
+    private boolean isTemporary = false;
 
     public DropInfo() {
     }
@@ -121,6 +123,14 @@ public class DropInfo implements Writable {
         return this.recycleTime;
     }
 
+    public boolean isTemporary() {
+        return this.isTemporary;
+    }
+
+    public void setTemporary(boolean temporary) {
+        this.isTemporary = temporary;
+    }
+
     @Override
     public void write(DataOutput out) throws IOException {
         Text.writeString(out, GsonUtils.GSON.toJson(this));
@@ -142,7 +152,8 @@ public class DropInfo implements Writable {
         DropInfo info = (DropInfo) obj;
 
         return (dbId == info.dbId) && (tableId == info.tableId) && (indexId == info.indexId)
-                && (isView == info.isView) && (forceDrop == info.forceDrop) && (recycleTime == info.recycleTime);
+                && (isView == info.isView) && (forceDrop == info.forceDrop)
+                && (isTemporary == info.isTemporary) && (recycleTime == info.recycleTime);
     }
 
     public String toJson() {
