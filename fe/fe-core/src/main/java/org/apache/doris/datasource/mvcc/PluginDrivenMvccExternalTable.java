@@ -150,8 +150,17 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return materializeLatest(Optional.empty());
     }
 
-    private PluginDrivenMvccSnapshot materializeLatest(
-            Optional<ConnectorMvccSnapshot> existingFence) {
+    private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence) {
+        return materializeLatest(existingFence, false);
+    }
+
+    /** Pins the rewrite's snapshot and schema before file selection, without enumerating partitions. */
+    public PluginDrivenMvccSnapshot loadRewriteSnapshot() {
+        return materializeLatest(Optional.empty(), true);
+    }
+
+    private PluginDrivenMvccSnapshot materializeLatest(Optional<ConnectorMvccSnapshot> existingFence,
+            boolean deferForRewrite) {
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
@@ -182,7 +191,13 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
         // An empty (no-snapshot) connector still pins: fall back to a snapshot id of -1.
         ConnectorMvccSnapshot connectorSnapshot = existingFence.orElseGet(
-                () -> read.execute(() -> metadata.beginQuerySnapshot(session, handle)).orElseGet(this::emptySnapshot));
+                () -> read.execute(() -> {
+                    if (deferForRewrite) {
+                        session.getStatementScope().computeIfAbsentForPlanning(
+                                PluginDrivenMvccSnapshot.REWRITE_SNAPSHOT_KEY, () -> true);
+                    }
+                    return metadata.beginQuerySnapshot(session, handle);
+                }).orElseGet(this::emptySnapshot));
 
         // A connector that can materialize a partition predicate remotely must not populate the latest
         // snapshot with every partition before Nereids has supplied that predicate. Plain Hive reaches this
@@ -213,7 +228,7 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             // Eager pins bypass the schema cache loader, so preserve its mapped-column validation.
             pinnedSchema.validateSchema();
         }
-        if (deferPartitionPruning) {
+        if (deferPartitionPruning || deferForRewrite) {
             return PluginDrivenMvccSnapshot.deferred(connectorSnapshot, pinnedSchema);
         }
         if (canDeferPartitionView(metadata, session, pinnedHandle)) {

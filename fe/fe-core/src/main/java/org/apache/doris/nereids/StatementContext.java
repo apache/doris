@@ -2116,6 +2116,11 @@ public class StatementContext implements Closeable {
         snapshots.put(mvccTableInfo, snapshot);
     }
 
+    /** Sets the version to use when this statement loads its own schema and partition view. */
+    public void setLatestSnapshotFence(MvccTableInfo table, MvccSnapshot snapshot) {
+        latestSnapshotFences.put(table, snapshot);
+    }
+
     public Collection<ExternalTablePreloadInfo> getExternalTablePreloadInfos() {
         return Collections.unmodifiableCollection(externalTablePreloadInfos.values());
     }

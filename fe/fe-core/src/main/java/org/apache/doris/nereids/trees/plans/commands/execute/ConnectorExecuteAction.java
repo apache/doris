@@ -160,12 +160,17 @@ public class ConnectorExecuteAction implements ExecuteAction {
             tableHandle = metadata.getTableHandle(session, table.getRemoteDbName(), table.getRemoteName())
                     .orElseThrow(() -> new AnalysisException("Table not found: " + table.getRemoteDbName()
                             + "." + table.getRemoteName() + " in catalog " + catalog.getName()));
+            ConnectContext ctx = ConnectContext.get();
+            if (whereCondition.isPresent()) {
+                // WHERE column lookup uses the ambient schema. Seed the same read pin the driver will use.
+                ConnectorRewriteDriver.pinOperationSnapshot(ctx, table);
+            }
             ConnectorPredicate loweredWhere = whereCondition.isPresent()
                     ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)
                     : null;
-            ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ConnectContext.get(), table, catalog,
+            ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ctx, table, catalog,
                     metadata, procedureOps, session, tableHandle, actionType, properties, partitionNames,
-                    loweredWhere, ConnectContext.get() == null ? null : ConnectContext.get().getExecutor());
+                    loweredWhere, ctx == null ? null : ctx.getExecutor());
             try {
                 ConnectorProcedureResult result = driver.run();
                 return wrapResult(result);
