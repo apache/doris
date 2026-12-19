@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <openssl/evp.h>
 #include <openssl/md5.h>
 #include <stddef.h>
 
@@ -29,6 +30,11 @@ static constexpr size_t MD5_HEX_LENGTH = 2 * MD5_DIGEST_LENGTH;
 class Md5Digest {
 public:
     Md5Digest();
+    ~Md5Digest();
+    Md5Digest(const Md5Digest&) = delete;
+    Md5Digest& operator=(const Md5Digest&) = delete;
+    Md5Digest(Md5Digest&& other) noexcept;
+    Md5Digest& operator=(Md5Digest&& other) noexcept;
 
     void update(const void* data, size_t length);
     void digest();
@@ -36,7 +42,7 @@ public:
     const std::string& hex() const { return _hex; }
 
 private:
-    MD5_CTX _md5_ctx;
+    EVP_MD_CTX* _md5_ctx;
     std::string _hex;
 };
 
