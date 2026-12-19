@@ -28,8 +28,11 @@
 #include <cassert>
 #include <cstddef>
 #include <memory>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "core/assert_cast.h"
@@ -38,6 +41,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "core/string_ref.h"
+#include "exec/common/join_utils.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/operator.h"
@@ -116,6 +120,11 @@ public:
         bool is_broadcast_join {false};
         bool null_safe_equal {false};
         bool has_other_join_conjuncts {false};
+        std::optional<uint32_t> expected_direct_mapping_range = std::nullopt;
+        bool expect_packed_string32 {false};
+        bool expect_short_circuit {false};
+        std::optional<uint32_t> expected_eos_buckets = std::nullopt;
+        bool last_block_at_eos {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -239,6 +248,11 @@ public:
 
         std::cout << "probe debug string: " << probe_operator->debug_string(0) << std::endl;
 
+        Block final_block;
+        if (join_params.last_block_at_eos) {
+            final_block = std::move(build_blocks.back());
+            build_blocks.pop_back();
+        }
         for (auto& build_block : build_blocks) {
             st = sink_operator->sink(_helper.runtime_state.get(), &build_block, false);
             ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
@@ -256,8 +270,62 @@ public:
             ASSERT_FALSE(st.ok());
         }
 
-        st = sink_operator->sink(_helper.runtime_state.get(), &empty_block, true);
+        if (join_params.expected_eos_buckets || join_params.expect_short_circuit) {
+            auto* state = _helper.runtime_state.get();
+            DataSinkOperatorXBase& sink = *sink_operator;
+            const auto rows =
+                    std::max<size_t>(1, sink_local_state->_build_side_mutable_block.rows()) +
+                    final_block.rows();
+            auto expected = sink.get_reserve_mem_size(state, false, &final_block);
+            if (join_params.join_op_type == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN &&
+                !join_params.is_mark_join) {
+                expected += rows * sizeof(UInt8); // Build NULL map, even on short circuit.
+            }
+            if (join_params.expected_eos_buckets) {
+                expected += (*join_params.expected_eos_buckets + 2) * sizeof(uint32_t);
+                expected += rows * 2 * sizeof(uint32_t); // next and bucket_nums
+                if (key_types.front() == TPrimitiveType::STRING) {
+                    expected += rows * sizeof(UInt128);
+                }
+            }
+            EXPECT_EQ(sink.get_reserve_mem_size(state, true, &final_block), expected);
+            // The same EOS block is retried if admission pauses the task.
+            EXPECT_EQ(sink.get_reserve_mem_size(state, true, &final_block), expected);
+        }
+        st = sink_operator->sink(_helper.runtime_state.get(), &final_block, true);
         ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
+
+        auto& method =
+                sink_local_state->_shared_state->hash_table_variant_vector.front()->method_variant;
+        if (join_params.expect_packed_string32) {
+            EXPECT_TRUE(std::holds_alternative<PackedStringJoinContext<UInt32>>(method));
+        }
+        if (join_params.expect_short_circuit) {
+            EXPECT_TRUE(sink_local_state->_shared_state->short_circuit_for_probe);
+            if (key_types.front() == TPrimitiveType::STRING) {
+                EXPECT_TRUE(std::holds_alternative<MethodOneString>(method));
+            } else {
+                ASSERT_EQ(key_types.front(), TPrimitiveType::INT);
+                EXPECT_TRUE(std::holds_alternative<PrimaryTypeHashTableContext<UInt32>>(method));
+            }
+        }
+        if (join_params.expected_direct_mapping_range) {
+            std::visit(
+                    [&](auto& ctx) {
+                        if constexpr (std::is_same_v<std::decay_t<decltype(ctx)>, std::monostate>) {
+                            FAIL() << "Expected a built hash table";
+                        } else {
+                            const auto range = *join_params.expected_direct_mapping_range;
+                            EXPECT_EQ(ctx.direct_mapping_range(), range);
+                            const auto& table = *ctx.hash_table;
+                            const auto buckets =
+                                    range == 0 ? hash_join_table_calc_bucket_size(table.size())
+                                               : range;
+                            EXPECT_EQ(table.get_first().size(), buckets + 2);
+                        }
+                    },
+                    method);
+        }
 
         st = sink_operator->close(_helper.runtime_state.get(), st);
         ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
@@ -345,6 +413,248 @@ TEST_F(HashJoinProbeOperatorTest, InnerJoin) {
     check_column_values(
             *sorted_block.get_by_position(3).column,
             {Field::create_field<TYPE_STRING>("c"), Field::create_field<TYPE_STRING>("d")});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIgnoresHiddenBuildKey) {
+    // Counting the zero under NULL would force a fallback to an ordinary hash table.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000000, 0, 100000005}, {0, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000005, 0, 100000000}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 7}, {TPrimitiveType::INT},
+                                     {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(0).column, 0, 100000005);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsNullSafeMatch) {
+    // The hidden zero would enlarge the range from 3 to 8,000,003. NULL still matches NULL.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({8000000, 8000001, 0}, {0, 0, 1})};
+    std::vector<Block> probe = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 8000001}, {0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expected_direct_mapping_range = 3},
+                                     {TPrimitiveType::INT}, {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(1).column, {Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsSparseRange) {
+    // Ignoring the hidden zero puts the span below the absolute cap, but only two keys are real.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>(
+            {100000000, 108000000, 0}, {0, 0, 1})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({108000000, 0})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0}, {TPrimitiveType::INT},
+                                     {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 108000000);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsAllNullBuildCompact) {
+    // NULL must match once in a semi join; neither real zero nor the masked value can match.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 42, 0, 0}, {1, 1, 1, 1})};
+    std::vector<Block> probe = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({42, 0, 0}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::LEFT_SEMI_JOIN,
+                                      .null_safe_equal = true,
+                                      .expected_direct_mapping_range = 2},
+                                     {TPrimitiveType::INT}, {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(0).column, {Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesRealZero) {
+    // Two build rows get eight ordinary buckets. A direct range of exactly eight still fits.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt32>({0, 6}, {0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 8}, {TPrimitiveType::INT},
+                                     {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingBudgetLimits) {
+    EXPECT_EQ(hash_join_direct_bucket_limit(8), 8);
+    EXPECT_EQ(hash_join_direct_bucket_limit(16), 18);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 20), (1U << 20) * 5 / 4 - 2);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 21), (1U << 21) + (1U << 18));
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 23), 1U << 23);
+    EXPECT_EQ(hash_join_direct_bucket_limit(1U << 31), 1U << 23);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingCountsBothSentinelsForSmallTables) {
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({0, 7})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({7, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0}, {TPrimitiveType::INT},
+                                     {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 7);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsRepeatedRightSemiProbes) {
+    // A 2,049-slot direct range used to miss the 2,048-bucket budget by one.
+    std::vector<int32_t> keys(1000, 10);
+    keys.back() = 2057;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(1000, 10))};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::RIGHT_SEMI_JOIN, .expected_direct_mapping_range = 2049},
+            {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 999);
+    check_column_value<Int32>(*output.get_by_position(0).column, 998, 10);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingKeepsOutOfRangeLeftOuterProbes) {
+    // 3073 hashes to the same ordinary bucket as 10, but is outside [10, 2057].
+    std::vector<int32_t> keys(1000, 10);
+    keys.back() = 2057;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(1000, 3073))};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::LEFT_OUTER_JOIN, .expected_direct_mapping_range = 2049},
+            {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1000);
+    EXPECT_TRUE(output.get_by_position(1).column->is_null_at(999));
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingReservesCompactBroadcastDirectory) {
+    // 7,168 rows including the mock row are on an ordinary bucket-growth boundary.
+    std::vector<Block> build = {
+            ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(7167, 10))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.is_broadcast_join = true,
+                                      .expected_direct_mapping_range = 2,
+                                      .expected_eos_buckets = 2},
+                                     {TPrimitiveType::INT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingFirstBlockAtEos) {
+    // The incoming block has no mock row. Keep its first value and skip the hidden zero.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({100, 0, 103}, {0, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({100})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 5,
+                                      .expected_eos_buckets = 5,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 100);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingIncludesFinalBlockAtMargin) {
+    // H=16: the direct range plus the two sentinel heads can use 20 entries.
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({10, 10, 10, 10, 10, 10}),
+                                ColumnHelper::create_block<DataTypeInt32>({26})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({26})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 18,
+                                      .expected_eos_buckets = 18,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 26);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsFinalBlockAboveMargin) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({10, 10, 10, 10, 10},
+                                                               {0, 0, 0, 0, 0}),
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 27}, {1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({27})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_direct_mapping_range = 0,
+                                      .expected_eos_buckets = 16,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, 27);
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingAllowsOneMiBExtra) {
+    // H = 2^21. The absolute limit binds before the 25% margin.
+    constexpr uint32_t range = (1U << 21) + (1U << 18);
+    std::vector<int32_t> keys(1U << 20, 0);
+    keys.back() = range - 2;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({keys.back()})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.expected_direct_mapping_range = range, .expected_eos_buckets = range},
+                     {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, keys.back());
+}
+
+TEST_F(HashJoinProbeOperatorTest, DirectMappingRejectsOneHeadBeyondOneMiB) {
+    std::vector<int32_t> keys(1U << 20, 0);
+    keys.back() = (1U << 21) + (1U << 18) - 1;
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(keys)};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({keys.back()})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.expected_direct_mapping_range = 0, .expected_eos_buckets = 1U << 21},
+                     {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(1).column, 0, keys.back());
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringReservesKeysOnFirstBlockAtEos) {
+    const std::string key = "0123456789abcdef";
+    std::vector<Block> build = {
+            ColumnHelper::create_block<DataTypeString>(std::vector<std::string>(128, key))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({key})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expected_eos_buckets = 256, .last_block_at_eos = true},
+                                     {TPrimitiveType::STRING}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 128);
+    check_column_value(*output.get_by_position(1).column, 0, key);
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenLongKeys) {
+    // The hidden keys would widen the packed key to UInt64 or disable packing altogether.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"CN", "12345678", "abcdefghijklmnopq", "US"}, {0, 1, 1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"US", "12345678", "CN"}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.expect_packed_string32 = true}, {TPrimitiveType::STRING},
+                                     {true}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(1).column,
+                        {Field::create_field<TYPE_STRING>("US")});
+}
+
+TEST_F(HashJoinProbeOperatorTest, PackedStringIgnoresHiddenTrailingZero) {
+    // A real trailing zero precludes packing. A masked one must not affect empty-string or NULL matches.
+    const std::string trailing_zero("a\0", 2);
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeString>({"", trailing_zero}, {0, 1})};
+    std::vector<Block> probe = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"", trailing_zero, ""}, {0, 0, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.null_safe_equal = true, .expect_packed_string32 = true},
+                                     {TPrimitiveType::STRING}, {true}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 2);
+    check_column_values(*output.get_by_position(1).column,
+                        {Field::create_field<TYPE_STRING>(""), Field()});
 }
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoinEmptyBuildSide) {
@@ -917,6 +1227,92 @@ TEST_F(HashJoinProbeOperatorTest, RightSemiJoinMarkJoin) {
             *sorted_block.get_by_position(4).column,
             {Field::create_field<TYPE_BOOLEAN>(0), Field(), Field::create_field<TYPE_BOOLEAN>(1),
              Field::create_field<TYPE_BOOLEAN>(1), Field::create_field<TYPE_BOOLEAN>(0)});
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsPackedStringSelection) {
+    // The first real row is NULL, even though its nested value is too long to pack.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_broadcast_join = true,
+                                      .expect_short_circuit = true},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsDirectMappingSelection) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 10, 11}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({10, 12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, .expect_short_circuit = true},
+            {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInReservesCompactNullableBroadcastDirectory) {
+    // Only the mock row is NULL. The real TINYINT keys need four heads, not 20,480.
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeInt8>(
+            std::vector<Int8>(7167, 10), std::vector<UInt8>(7167, 0))};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt8>({10, 20})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_broadcast_join = true,
+                                      .expected_direct_mapping_range = 2,
+                                      .expected_eos_buckets = 2},
+                                     {TPrimitiveType::TINYINT}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int8>(*output.get_by_position(0).column, 0, 20);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInSkipsReservationForNullAtStartOfEosBlock) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeInt32>({10}, {0}),
+            ColumnHelper::create_nullable_block<DataTypeInt32>({0, 11}, {1, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({12})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .expect_short_circuit = true,
+                                      .last_block_at_eos = true},
+                                     {TPrimitiveType::INT}, {false}, {true}, build, probe, output));
+    ASSERT_EQ(output.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInMarkKeepsPackedStrings) {
+    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
+            {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .is_mark_join = true,
+                                      .expect_packed_string32 = true,
+                                      .expected_eos_buckets = 8},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 2);
+    auto sorted = sort_block_by_columns(output, {0});
+    check_column_values(*sorted.get_by_position(1).column,
+                        {Field::create_field<TYPE_BOOLEAN>(0), Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, NotInWithoutNullKeepsPackedStrings) {
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeString>({"CN", "US"}, {0, 0})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .expect_packed_string32 = true,
+                                      .expected_eos_buckets = 8},
+                                     {TPrimitiveType::STRING}, {false}, {true}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(0).column,
+                        {Field::create_field<TYPE_STRING>("UK")});
 }
 
 TEST_F(HashJoinProbeOperatorTest, NullAwareLeftAntiJoin) {

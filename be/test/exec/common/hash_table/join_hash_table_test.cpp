@@ -26,6 +26,47 @@
 
 namespace doris {
 
+template <typename Key, TJoinOp::type JoinOpType>
+static void check_repeated_right_probes() {
+    JoinHashTable<Key, std::hash<Key>, false> table;
+    // Force a single chain 2 -> 1 -> 3 -> 2 -> 1, independent of the hash function.
+    const std::array<Key, 6> build_keys = {0, 1, 2, 3, 1, 2};
+    const std::array<uint32_t, 6> buckets = {};
+    table.template prepare_build<JoinOpType>(build_keys.size(), 8, false, 0);
+    table.build(build_keys.data(), buckets.data(), build_keys.size(), false);
+
+    const auto head = table.get_first()[0];
+    const std::array<uint32_t, 3> heads = {head, head, head};
+    auto probe = [&](std::array<Key, 3> keys) {
+        bool probe_visited = false;
+        table.template find_batch<JoinOpType>(keys.data(), heads.data(), 0, 0, keys.size(), nullptr,
+                                              probe_visited, nullptr, nullptr, false, false, false);
+    };
+    probe({2, 2, 2});
+    // A visited 2 must not hide either 1. The unprobed 3 must remain unmatched.
+    probe({2, 1, 1});
+
+    auto rows = ColumnOffset32::create();
+    ASSERT_TRUE((table.template iterate_map<JoinOpType, false>(*rows, nullptr)));
+    if constexpr (JoinOpType == TJoinOp::RIGHT_SEMI_JOIN) {
+        ASSERT_EQ(rows->size(), 4);
+        EXPECT_EQ(rows->get_element(0), 1);
+        EXPECT_EQ(rows->get_element(1), 2);
+        EXPECT_EQ(rows->get_element(2), 4);
+        EXPECT_EQ(rows->get_element(3), 5);
+    } else {
+        ASSERT_EQ(rows->size(), 1);
+        EXPECT_EQ(rows->get_element(0), 3);
+    }
+}
+
+TEST(JoinHashTableTest, RepeatedRightProbesWithCollisions) {
+    check_repeated_right_probes<uint32_t, TJoinOp::RIGHT_SEMI_JOIN>();
+    check_repeated_right_probes<uint32_t, TJoinOp::RIGHT_ANTI_JOIN>();
+    check_repeated_right_probes<uint64_t, TJoinOp::RIGHT_SEMI_JOIN>();
+    check_repeated_right_probes<uint64_t, TJoinOp::RIGHT_ANTI_JOIN>();
+}
+
 TEST(JoinHashTableTest, NullAwareOtherConjunctSentinelResetsNullFlag) {
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
     table.prepare_build<TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN>(2, 8, false, 0);
