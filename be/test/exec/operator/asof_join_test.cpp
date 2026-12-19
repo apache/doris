@@ -198,6 +198,7 @@ TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) 
     EXPECT_TRUE(table.asof_key_links.empty());
     EXPECT_EQ(table.get_first(), (DorisVector<uint32_t> {0, 1, 0, 2, 0, 3, 0, 0}));
     ASSERT_EQ(groups.size(), 3);
+    EXPECT_EQ(groups.capacity(), 3U);
     ASSERT_EQ(groups[0].entries.size(), 1);
     EXPECT_EQ(groups[0].entries[0].row_index, 5);
     EXPECT_EQ(groups[0].entries[0].asof_value, 20);

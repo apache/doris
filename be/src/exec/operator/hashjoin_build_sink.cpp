@@ -173,6 +173,7 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
     // row for a compact fixed-width key (e.g. 100M rows in a few thousand regions).
     size_t eligible_rows = rows;
     size_t max_groups = rows;
+    size_t direct_heads_extra = 0;
     bool dense = false;
     if (key) {
         PrimaryKeyBoundsVariant local_bounds;
@@ -193,6 +194,16 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
                 eligible_rows = std::min(rows, stats->non_null_rows + pending_rows);
                 max_groups = eligible_rows;
             }
+            if (stats->allow_direct_mapping) {
+                // JoinHashTable::first allocates no_match_bucket(direct_mapping_range()) + 1
+                // = (range + 1) + 2 slots (up to ~32 MiB). Callers already budgeted hashed heads
+                // by row count; add any direct-mapping excess for sparse nullable/non-nullable keys.
+                const size_t direct_slots = stats->range + 3;
+                const size_t hashed_slots = hash_join_table_calc_bucket_size(rows);
+                if (direct_slots > hashed_slots) {
+                    direct_heads_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
+                }
+            }
             if (stats->range < rows) {
                 const size_t null_group = keep_null_key ? 1 : 0;
                 max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
@@ -204,9 +215,11 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
-    return type == TYPE_DATEV2
-                   ? estimate_asof_index_bytes<uint32_t>(eligible_rows, max_groups, dense, rows)
-                   : estimate_asof_index_bytes<uint64_t>(eligible_rows, max_groups, dense, rows);
+    const size_t index_bytes =
+            type == TYPE_DATEV2
+                    ? estimate_asof_index_bytes<uint32_t>(eligible_rows, max_groups, dense, rows)
+                    : estimate_asof_index_bytes<uint64_t>(eligible_rows, max_groups, dense, rows);
+    return direct_heads_extra + index_bytes;
 }
 
 size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {

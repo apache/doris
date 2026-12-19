@@ -1159,13 +1159,26 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
     std::shared_ptr<MockPartitionedHashJoinSharedState> shared;
     auto* local = _helper.create_probe_local_state(state, probe.get(), shared);
     local->_child_eos = true;
-    local->_current_partition = JoinSpillPartitionInfo(nullptr, nullptr, 0);
     constexpr size_t rows = 1U << 18;
     auto block = ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(rows, 42));
     local->_recovered_build_block = MutableBlock::create_unique(std::move(block));
     const auto baseline = state->minimum_operator_memory_required_bytes();
     const auto overhead = baseline + local->_recovered_build_block->allocated_bytes() +
                           hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
+
+    // While build_file still has unread chunks, ASOF index reservation must be skipped.
+    SpillFileSPtr build_file;
+    auto relative_path = fmt::format("{}/asof_reserve_build-{}", print_id(state->query_id()),
+                                     ExecEnv::GetInstance()->spill_file_mgr()->next_id());
+    ASSERT_TRUE(ExecEnv::GetInstance()
+                        ->spill_file_mgr()
+                        ->create_spill_file(relative_path, build_file)
+                        .ok());
+    local->_current_partition = JoinSpillPartitionInfo(build_file, nullptr, 0);
+    EXPECT_EQ(probe->get_reserve_mem_size(state), overhead);
+
+    // Once build_file is exhausted, the ASOF index budget is included.
+    local->_current_partition.build_file.reset();
     const auto reserved = probe->get_reserve_mem_size(state);
     EXPECT_GE(reserved, overhead + rows * 28);
     // A single repeated key must not reserve a group object for every row.
