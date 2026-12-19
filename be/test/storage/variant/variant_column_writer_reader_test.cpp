@@ -51,6 +51,7 @@
 #include "core/value/variant/variant_assembler.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
+#include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "exec/rowid_fetcher.h"
 #include "exprs/function/search/function_search.h"
@@ -2355,6 +2356,74 @@ class VariantWriterCompatibilityTest : public VariantColumnWriterReaderTest,
 
 static const ColumnMetaPB* find_footer_column_meta_by_relative_path(const SegmentFooterPB& footer,
                                                                     std::string_view relative_path);
+
+TEST_F(VariantColumnWriterReaderTest, LegacySparseOrderWithAndWithoutFooterKeyCount) {
+    init_variant_tablet(110093, 1);
+    auto& root = _tablet_schema->mutable_column_by_uid(1);
+    root.set_variant_sparse_hash_shard_count(2);
+    root.set_variant_max_sparse_column_statistics_size(2);
+    SegmentFooterPB footer;
+    std::string file_path;
+    // Both paths hash to bucket 1. Reproduce the pre-#70001 component order on disk.
+    auto* sync = SyncPoint::get_instance();
+    sync->enable_processing();
+    Defer cleanup([&] { sync->disable_processing(); });
+    SyncPoint::CallbackGuard guard;
+    bool reversed = false;
+    sync->set_call_back(
+            "VariantShredder::publish_sparse:bucket",
+            [&](auto&& args) {
+                auto* map = try_any_cast<ColumnMap*>(args[0]);
+                if (map->get_keys().empty()) {
+                    return;
+                }
+                ASSERT_EQ(2, map->get_keys().size());
+                ASSERT_EQ("a-d", map->get_keys().get_data_at(0).to_string());
+                ASSERT_EQ("a.c", map->get_keys().get_data_at(1).to_string());
+                IColumn::Permutation order {1, 0};
+                map->get_keys_ptr() = map->get_keys().permute(order, 0);
+                map->get_values_ptr() = map->get_values().permute(order, 0);
+                reversed = true;
+            },
+            &guard);
+    ASSERT_TRUE(write_storage_parsed_segment({R"({"keep":7,"a":{"c":1},"a-d":2})", R"({"keep":8})"},
+                                             "legacy_sparse_order", &footer, &file_path)
+                        .ok());
+    ASSERT_TRUE(reversed);
+    auto* bucket = footer.mutable_columns(footer.columns_size() - 1);
+    ASSERT_EQ(2, bucket->variant_statistics().sparse_column_non_null_size_size());
+    ASSERT_EQ(2, bucket->children_columns(0).num_rows());
+    io::FileReaderSPtr file;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(file_path, &file).ok());
+    for (bool has_count : {true, false}) {
+        SCOPED_TRACE(has_count);
+        if (!has_count) {
+            bucket->mutable_children_columns(0)->clear_num_rows();
+        }
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(create_variant_root_reader(footer, file, _tablet_schema, &reader).ok());
+        EXPECT_EQ(
+                !has_count,
+                assert_cast<VariantColumnReader*>(reader.get())->is_exceeded_sparse_column_limit());
+    }
+    // The MAP decoder needs the key count for physical reads. Keep the real count
+    // and truncate the statistics to switch from exact to masked hierarchy.
+    bucket->mutable_children_columns(0)->set_num_rows(2);
+    for (int cap : {2, 1}) {
+        SCOPED_TRACE(cap);
+        if (cap == 1) {
+            root.set_variant_max_sparse_column_statistics_size(1);
+            bucket->mutable_variant_statistics()->mutable_sparse_column_non_null_size()->erase(
+                    "a-d");
+        }
+        std::vector<std::string> rows;
+        auto st = read_variant_path_rows(footer, file_path, "a.c",
+                                         FieldType::OLAP_FIELD_TYPE_VARIANT, &rows);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(2, rows.size());
+        EXPECT_EQ("1", rows.front());
+    }
+}
 
 TEST_P(VariantWriterCompatibilityTest, ordinary_materialized_sparse_round_trip) {
     init_variant_tablet(10001, 2);
@@ -4842,18 +4911,19 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     EXPECT_TRUE(st.ok()) << st.msg();
     EXPECT_TRUE(assert_cast<ConstantColumnIterator*>(it1.get()) != nullptr);
 
-    // 13. check statistics size == limit
+    // 13. Emulate a shard at its statistics limit. No entry matches the queried key10.
     auto& variant_stats = variant_column_reader->_statistics;
-    EXPECT_TRUE(variant_stats->sparse_column_non_null_size.size() <
-                variant_column_reader->_variant_sparse_column_statistics_size);
-    auto limit = variant_column_reader->_variant_sparse_column_statistics_size -
-                 variant_stats->sparse_column_non_null_size.size();
-    for (int i = 0; i < limit; ++i) {
-        std::string key = parent_column.name_lower_case() + ".key10" + std::to_string(i);
-        variant_stats->sparse_column_non_null_size[key] = 10000;
+    auto uncapped_stats = *variant_stats;
+    const size_t limit = variant_column_reader->_variant_sparse_column_statistics_size;
+    EXPECT_LT(variant_stats->max_sparse_shard_statistics_size, limit);
+    VariantStatisticsPB capped_shard;
+    for (size_t i = 0; i < limit; ++i) {
+        (*capped_shard.mutable_sparse_column_non_null_size())["key10" + std::to_string(i)] = 10000;
     }
-    EXPECT_TRUE(variant_stats->sparse_column_non_null_size.size() ==
-                variant_column_reader->_variant_sparse_column_statistics_size);
+    variant_stats->merge_sparse_from_pb(capped_shard);
+    // The synthetic statistics have no footer to account for the bucket's persisted keys.
+    ASSERT_TRUE(variant_column_reader->_incomplete_sparse_buckets.empty());
+    variant_column_reader->_incomplete_sparse_buckets.push_back(0);
     EXPECT_TRUE(variant_column_reader->is_exceeded_sparse_column_limit());
 
     ColumnIteratorUPtr it2;
@@ -5057,10 +5127,8 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
         EXPECT_TRUE(sparse_dst->size() == 1);
     }
 
-    for (int i = 0; i < limit; ++i) {
-        std::string key = parent_column.name_lower_case() + ".key10" + std::to_string(i);
-        variant_stats->sparse_column_non_null_size.erase(key);
-    }
+    *variant_stats = std::move(uncapped_stats);
+    variant_column_reader->_incomplete_sparse_buckets.clear();
 
     // 18. check compacton sparse extract column
     ColumnIteratorUPtr it6;

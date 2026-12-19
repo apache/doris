@@ -119,7 +119,10 @@ Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
         }
         auto data_type =
                 segment->get_data_type_of(*tablet_column, schema.data_type(ordinal), read_options);
-        if (data_type == nullptr) {
+        // A reconstructed path can have sparse descendants even when its physical leaf is
+        // NULL throughout the segment. Only an exact leaf read can use its zone map.
+        if (data_type == nullptr || (tablet_column->is_extracted_column() &&
+                                     data_type->get_primitive_type() == TYPE_VARIANT)) {
             continue;
         }
         ZoneMapEvalContext::SlotZoneMap slot_zone_map;

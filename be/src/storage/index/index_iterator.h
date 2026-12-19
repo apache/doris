@@ -23,6 +23,11 @@
 #include "common/status.h"
 #include "storage/index/index_reader.h"
 
+namespace doris {
+class IDataType;
+using DataTypePtr = std::shared_ptr<const IDataType>;
+} // namespace doris
+
 namespace doris::segment_v2 {
 
 struct AnnTopNParam;
@@ -54,8 +59,21 @@ public:
     void set_context(const IndexQueryContextPtr& context) { _context = context; }
     IndexQueryContextPtr get_context() const { return _context; }
 
+    // A field_pattern index may bind even when no scalar leaf type can be inferred.
+    // Its physical NULL bitmap still cannot represent a reconstructed subtree.
+    void set_variant_binding(bool reconstruct, const DataTypePtr& leaf_type) {
+        _requires_variant_reconstruction = reconstruct;
+        _variant_leaf_type = leaf_type;
+    }
+    bool requires_variant_reconstruction() const { return _requires_variant_reconstruction; }
+    const DataTypePtr& variant_leaf_type() const { return _variant_leaf_type; }
+
 protected:
     IndexQueryContextPtr _context = nullptr;
+
+private:
+    bool _requires_variant_reconstruction = false;
+    DataTypePtr _variant_leaf_type;
 };
 
 } // namespace doris::segment_v2

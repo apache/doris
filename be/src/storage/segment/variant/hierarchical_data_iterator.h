@@ -78,7 +78,7 @@ public:
                          std::unique_ptr<SubstreamIterator>&& root_column_reader,
                          ColumnReaderCache* column_reader_cache, OlapReaderStatistics* stats,
                          ReadType read_type, const io::IOContext* io_ctx = nullptr,
-                         uint32_t path_encoding = 0);
+                         uint32_t path_encoding = 0, bool preserve_exact_empty_array = false);
 
     ~HierarchicalDataIterator() override;
 
