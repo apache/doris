@@ -487,8 +487,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         // if this txn has been calculated by previously task but commit rpc is timeout,
         // be will send another commit request to fe, so if txn is committed or visible,
         // no need to calculate delete bitmap again, just return ok to be to finish this commit.
-        TransactionState transactionState = Env.getCurrentGlobalTransactionMgr()
-                .getTransactionState(dbId, transactionId);
+        TransactionState transactionState = lookupTransactionState(dbId, transactionId, "before commit");
         if (transactionState == null) {
             throw new TransactionCommitFailedException("txn does not exist: " + transactionId);
         }
@@ -2512,8 +2511,12 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             TransactionStatus txnStatus = null;
             if (request.isSetTxnId()) {
                 long txnId = request.getTxnId();
-                TransactionState txnState = Env.getCurrentGlobalTransactionMgr()
-                        .getTransactionState(dbId, txnId);
+                TransactionState txnState;
+                try {
+                    txnState = lookupTransactionState(dbId, txnId, "waiting for txn status");
+                } catch (TransactionCommitFailedException e) {
+                    throw new AnalysisException(e.getMessage(), e);
+                }
                 if (txnState == null) {
                     throw new AnalysisException("txn does not exist: " + txnId);
                 }
@@ -2661,6 +2664,45 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             throw new AnalysisException("get txn by label " + label + " failed, errMsg:" + e.getMessage());
         }
         return getTxnResponse;
+    }
+
+    private TransactionState lookupTransactionState(long dbId, long transactionId, String operation)
+            throws TransactionCommitFailedException {
+        if (subTxnIdToTxnId.containsKey(transactionId)) {
+            transactionId = subTxnIdToTxnId.get(transactionId);
+        }
+        GetTxnRequest.Builder builder = GetTxnRequest.newBuilder()
+                .setRequestIp(FrontendOptions.getLocalHostAddressCached());
+        builder.setDbId(dbId);
+        builder.setTxnId(transactionId);
+        builder.setCloudUniqueId(Config.cloud_unique_id);
+        GetTxnResponse getTxnResponse;
+        try {
+            getTxnResponse = MetaServiceProxy.getInstance().getTxn(builder.build());
+        } catch (RpcException e) {
+            LOG.warn("failed to get transaction state for txn {} ({}), dbId:{}, exception:",
+                    transactionId, operation, dbId, e);
+            throw new TransactionCommitFailedException("failed to get transaction state for txn "
+                    + transactionId + " (" + operation + "): meta service rpc failed: " + e.getMessage(), e);
+        }
+        if (getTxnResponse == null) {
+            throw new TransactionCommitFailedException("failed to get transaction state for txn "
+                    + transactionId + " (" + operation + "): meta service returned empty response");
+        }
+        MetaServiceCode code = getTxnResponse.getStatus().getCode();
+        if (code == MetaServiceCode.TXN_ID_NOT_FOUND) {
+            return null;
+        }
+        if (code != MetaServiceCode.OK) {
+            throw new TransactionCommitFailedException("failed to get transaction state for txn "
+                    + transactionId + " (" + operation + "): meta service returned " + code + ": "
+                    + getTxnResponse.getStatus().getMsg());
+        }
+        if (!getTxnResponse.hasTxnInfo()) {
+            throw new TransactionCommitFailedException("failed to get transaction state for txn "
+                    + transactionId + " (" + operation + "): meta service response has no transaction info");
+        }
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo());
     }
 
     @Override
@@ -2861,7 +2903,12 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
     @Override
     public List<List<String>> getSingleTranInfo(long dbId, long txnId) throws AnalysisException {
         List<List<String>> infos = new ArrayList<List<String>>();
-        TransactionState txnState = this.getTransactionState(dbId, txnId);
+        TransactionState txnState;
+        try {
+            txnState = lookupTransactionState(dbId, txnId, "SHOW TRANSACTION");
+        } catch (TransactionCommitFailedException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
         if (txnState == null) {
             throw new AnalysisException("transaction with id " + txnId + " does not exist");
         }
