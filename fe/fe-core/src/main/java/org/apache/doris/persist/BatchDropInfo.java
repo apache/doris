@@ -46,6 +46,10 @@ public class BatchDropInfo implements Writable {
     private Set<Long> indexIdSet;
     @SerializedName(value = "indexNameMap")
     private Map<Long, String> indexNameMap; // not used in equals and hashCode
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public BatchDropInfo(long dbId, long tableId, String tableName, Map<Long, String> indexNameMap) {
         this.dbId = dbId;
@@ -96,6 +100,19 @@ public class BatchDropInfo implements Writable {
 
     public long getDbId() {
         return dbId;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     public long getTableId() {

@@ -54,6 +54,10 @@ public class TableAddOrDropColumnsInfo implements Writable {
     private long jobId;
     @SerializedName(value = "rawSql")
     private String rawSql;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public TableAddOrDropColumnsInfo(String rawSql, long dbId, long tableId, long baseIndexId,
             Map<Long, LinkedList<Column>> indexSchemaMap,
@@ -89,6 +93,19 @@ public class TableAddOrDropColumnsInfo implements Writable {
 
     public long getJobId() {
         return jobId;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     @Override

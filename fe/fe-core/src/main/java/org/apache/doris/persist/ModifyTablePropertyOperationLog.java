@@ -45,6 +45,10 @@ public class ModifyTablePropertyOperationLog implements Writable {
     private Map<String, String> properties = new HashMap<>();
     @SerializedName(value = "sql")
     private String sql;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public ModifyTablePropertyOperationLog(long dbId, long tableId, String tableName, Map<String, String> properties) {
         this.dbId = dbId;
@@ -93,6 +97,19 @@ public class ModifyTablePropertyOperationLog implements Writable {
 
     public Map<String, String> getProperties() {
         return properties;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     @Override

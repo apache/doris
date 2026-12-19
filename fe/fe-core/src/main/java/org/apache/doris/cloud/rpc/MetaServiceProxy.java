@@ -527,6 +527,12 @@ public class MetaServiceProxy {
                 Cloud.PartitionResponse::getStatus);
     }
 
+    public Cloud.UpdateTableVersionResponse updateTableVersion(Cloud.UpdateTableVersionRequest request)
+            throws RpcException {
+        return executeWithMetrics("updateTableVersion", (client) -> client.updateTableVersion(request),
+                Cloud.UpdateTableVersionResponse::getStatus);
+    }
+
     public Cloud.GetTabletStatsResponse getTabletStats(Cloud.GetTabletStatsRequest request) throws RpcException {
         return executeWithMetrics("getTabletStats", (client) -> client.getTabletStats(request),
                 Cloud.GetTabletStatsResponse::getStatus);

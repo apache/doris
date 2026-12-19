@@ -481,7 +481,10 @@ void MetaServiceImpl::commit_index(::google::protobuf::RpcController* controller
         msg = "db_id is required for versioned write, please upgrade your FE version";
         return;
     }
-    if (request->has_is_new_table() && request->is_new_table() && is_versioned_write) {
+    bool should_update_table_version =
+            (request->has_is_new_table() && request->is_new_table()) ||
+            (request->has_need_update_table_version() && request->need_update_table_version());
+    if (should_update_table_version && is_versioned_write) {
         txn->enable_get_versionstamp();
     }
 
@@ -612,7 +615,7 @@ void MetaServiceImpl::commit_index(::google::protobuf::RpcController* controller
         }
     }
 
-    if (request->has_is_new_table() && request->is_new_table()) {
+    if (should_update_table_version) {
         if (is_versioned_read) {
             // Read the table version, to build the operation log visible version range.
             Versionstamp table_version;
@@ -650,7 +653,7 @@ void MetaServiceImpl::commit_index(::google::protobuf::RpcController* controller
             }
             response->set_table_version(table_version + 1);
         }
-        // init table version, for create and truncate table
+        // init or advance table version, for create/truncate/heavy schema change/rollup
         update_table_version(txn.get(), instance_id, request->db_id(), request->table_id());
         commit_index_log.set_update_table_version(true);
     }
@@ -677,7 +680,7 @@ void MetaServiceImpl::commit_index(::google::protobuf::RpcController* controller
     }
 
     // set table version in response
-    if (request->has_is_new_table() && request->is_new_table() && is_versioned_read) {
+    if (should_update_table_version && is_versioned_read) {
         Versionstamp vs;
         err = txn->get_versionstamp(&vs);
         if (err != TxnErrorCode::TXN_OK) {
@@ -1858,6 +1861,88 @@ void MetaServiceImpl::check_kv(::google::protobuf::RpcController* controller,
         msg = "not support op";
         return;
     };
+}
+
+// 0. Preprocess RPC, resolve instance_id, apply rate limit, and validate db_id / table_ids.
+// 1. Open one FDB transaction and check whether versioned read is enabled.
+// 2. For each table_id: snapshot-read old version (+1) as response hint (when non-versioned),
+//    then call update_table_version() to atomically increment in FDB.
+// 3. Commit txn; if versioned read is enabled, fill response with the committed Versionstamp.
+void MetaServiceImpl::update_table_version(::google::protobuf::RpcController* controller,
+                                           const UpdateTableVersionRequest* request,
+                                           UpdateTableVersionResponse* response,
+                                           ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(update_table_version, get, put);
+    instance_id = get_instance_id(resource_mgr_, request->cloud_unique_id());
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        return;
+    }
+    RPC_RATE_LIMIT(update_table_version)
+
+    if (!request->has_db_id() || request->table_ids().empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty db_id or table_ids";
+        return;
+    }
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        return;
+    }
+
+    bool is_versioned_read = is_version_read_enabled(instance_id);
+    if (is_versioned_read) {
+        txn->enable_get_versionstamp();
+    }
+    for (int64_t table_id : request->table_ids()) {
+        if (!is_versioned_read) {
+            std::string ver_key = table_version_key({instance_id, request->db_id(), table_id});
+            std::string ver_val;
+            // snapshot read: hint for FE's cache without adding ver_key to read-conflict set
+            err = txn->get(ver_key, &ver_val, true);
+            int64_t table_version = 0;
+            if (err == TxnErrorCode::TXN_OK) {
+                if (!txn->decode_atomic_int(ver_val, &table_version)) {
+                    code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+                    msg = fmt::format("malformed table version value, err={} table_id={}", err,
+                                      table_id);
+                    LOG(WARNING) << msg;
+                    return;
+                }
+            } else if (err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                code = cast_as<ErrCategory::READ>(err);
+                msg = fmt::format("failed to get table version, err={} table_id={}", err, table_id);
+                return;
+            }
+            response->add_table_versions(table_version + 1);
+        }
+        update_table_version(txn.get(), instance_id, request->db_id(), table_id);
+    }
+
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit txn: {}", err);
+        return;
+    }
+
+    if (is_versioned_read) {
+        Versionstamp vs;
+        err = txn->get_versionstamp(&vs);
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::READ>(err);
+            msg = fmt::format("failed to get kv txn versionstamp, err={}", err);
+            LOG(WARNING) << msg;
+            return;
+        }
+        for (int i = 0; i < request->table_ids_size(); ++i) {
+            response->add_table_versions(vs.version());
+        }
+    }
 }
 
 } // namespace doris::cloud

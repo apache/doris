@@ -28,6 +28,7 @@ import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -108,12 +109,17 @@ public class CloudRollupJobV2 extends RollupJobV2 {
     }
 
     @Override
-    protected void onCreateRollupReplicaDone() throws AlterCancelException {
+    protected void onCreateRollupReplicaDone(OlapTable tbl) throws AlterCancelException {
         List<Long> rollupIndexList = new ArrayList<Long>();
         rollupIndexList.add(rollupIndexId);
         try {
-            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                    .commitMaterializedIndex(dbId, tableId, rollupIndexList, null, false);
+            long tableVersion = ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .commitMaterializedIndex(dbId, tableId, rollupIndexList, null, false, true);
+            if (tableVersion > 0) {
+                tbl.setCachedTableVersion(tableVersion);
+                ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
+                        .pushVersionAsync(dbId, tbl, tableVersion);
+            }
         } catch (Exception e) {
             LOG.warn("commitMaterializedIndex Exception:{}", e);
             throw new AlterCancelException(e.getMessage());
