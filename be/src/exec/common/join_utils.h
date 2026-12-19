@@ -336,6 +336,7 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
 struct PrimaryKeyRangeStats {
     size_t range = 0;
     size_t non_null_rows = 0;
+    bool allow_direct_mapping = false;
 };
 
 // Dispatch a single build key type matching get_hash_key_type() for direct-mapping
@@ -354,7 +355,7 @@ inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
             bounds = &cached_bounds.emplace<PrimaryKeyBounds<FieldType>>();
         }
         update_primary_key_bounds(column, first_row, nullptr, *bounds);
-        return {bounds->capped_range(), bounds->non_null_rows};
+        return {bounds->capped_range(), bounds->non_null_rows, bounds->allow_direct_mapping()};
     };
     switch (t->get_size_of_value_in_memory()) {
     case sizeof(UInt8):

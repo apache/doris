@@ -559,6 +559,63 @@ TEST_F(HashJoinBuildSinkTest, NullSkippingDirectMappingBoundsScopedToAsofJoin) {
     }
 }
 
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHeads) {
+    auto* state = _helper.runtime_state.get();
+    auto key_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN, {TPrimitiveType::INT},
+                                              {true}, {true});
+    auto [probe, sink] = _helper.create_operators(node);
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+    sink->_serialize_null_into_key = {false};
+    sink->_is_null_safe_eq_join = {false};
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
+
+    // 40,000 nullable rows: 39,998 NULLs with payload 0 and 2 real keys spanning 8,000,000.
+    // Skipping NULLs selects direct mapping with ~8M head slots (~30.5 MiB).
+    constexpr size_t rows = 40000;
+    std::vector<int32_t> vals(rows, 0);
+    std::vector<uint8_t> nulls(rows, 1);
+    vals[1] = 100000000;
+    nulls[1] = 0;
+    vals[2] = 108000000;
+    nulls[2] = 0;
+    auto col = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
+    MutableBlock block(Block {{col, key_type, "k"}});
+
+    constexpr size_t direct_slots = 8000001U + 3U;
+    const size_t hashed_slots = hash_join_table_calc_bucket_size(rows);
+    const size_t expected_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows),
+              expected_extra + estimate_asof_index_bytes<uint64_t>(2, 2, false, rows));
+
+    // EOS reservation combines hashed heads + direct-mapping excess to cover direct_slots * 4.
+    auto shared = HashJoinSharedState::create_shared();
+    shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
+    shared->build_exprs_size = 1;
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    local._build_expr_ctxs = sink->_build_expr_ctxs;
+    local._build_col_ids = {0};
+    auto eos_col = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
+    local._build_side_mutable_block = MutableBlock(Block {{std::move(eos_col), key_type, "k"}});
+    const size_t eos_rows = rows + state->batch_size();
+    const size_t eos_reserved = local.get_reserve_mem_size(state, true);
+    EXPECT_GE(eos_reserved,
+              direct_slots * sizeof(uint32_t) +
+                      estimate_asof_index_bytes<uint64_t>(
+                              2 + state->batch_size(), 2 + state->batch_size(), false, eos_rows));
+
+    // Adding a wide key disables direct mapping, so no direct-mapping head excess is added.
+    vals.push_back(100000000 + (1 << 23));
+    nulls.push_back(0);
+    auto wide_col = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
+    MutableBlock wide_block(Block {{wide_col, key_type, "k"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(wide_block, rows + 1),
+              estimate_asof_index_bytes<uint64_t>(3, 3, false, rows + 1));
+}
+
 TEST_F(HashJoinBuildSinkTest, MaterializeAsofKeyWithoutEvaluatingMockRow) {
     for (const auto join_op : {TJoinOp::ASOF_LEFT_INNER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {
         for (bool nullable : {false, true}) {

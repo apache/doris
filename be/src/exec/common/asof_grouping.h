@@ -89,6 +89,11 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
             if (!_keep_null_key) {
                 heads[null_bucket] = 0;
             }
+            size_t num_groups = 0;
+            for (uint32_t head : heads) {
+                num_groups += head != 0;
+            }
+            groups.reserve(num_groups);
             for (auto& head : heads) {
                 if (head != 0) {
                     groups.emplace_back().entries.reserve(head - 1);
