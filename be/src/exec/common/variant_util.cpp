@@ -1354,6 +1354,14 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         choose_sparse_compaction_subpaths(*column, input_rows,
                                           extended_info.path_to_none_null_values, paths_set_info);
 
+        // Bound the sparse paths before any group is written. A capped input can hide
+        // paths, and compaction can demote previously extracted paths. In V2 count-zero
+        // mode get_subpaths leaves both sets empty, but all input sparse paths remain.
+        const auto limit = static_cast<size_t>(column->variant_max_sparse_column_statistics_size());
+        paths_set_info.may_have_capped_sparse_stats =
+                extended_info.sparse_paths.size() >= limit ||
+                paths_set_info.sparse_path_set.size() >= limit;
+
         // 4. append subcolumns
         if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
             get_compaction_subcolumns_from_subpaths(paths_set_info, column, target,

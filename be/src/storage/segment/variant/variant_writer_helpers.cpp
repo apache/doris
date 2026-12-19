@@ -43,6 +43,67 @@
 
 namespace doris::segment_v2::variant_writer_helpers {
 
+bool can_defer_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
+    return (is_scalar_type(column.type()) || column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) &&
+           can_prune_empty_subcolumn(ctx, column);
+}
+
+bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
+    if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn() ||
+        ctx == nullptr || !ctx->variant_compaction_paths) {
+        return false;
+    }
+    const auto& paths = *ctx->variant_compaction_paths;
+    const auto it = paths.find(column.parent_unique_id());
+    if (it == paths.end() || it->second.may_have_capped_sparse_stats) {
+        return false;
+    }
+    const auto& parent = ctx->tablet_schema->column_by_uid(column.parent_unique_id());
+    return !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group();
+}
+
+Status append_missing_rows(ColumnWriter* writer, size_t rows) {
+    if (writer->get_column()->type() != FieldType::OLAP_FIELD_TYPE_ARRAY) {
+        return writer->append_nulls(rows);
+    }
+    // Only unindexed arrays are deferred. Bound the offsets and NULL map allocated
+    // by append_nulls when the first value appears late in a large segment.
+    while (rows != 0) {
+        const size_t count = std::min(rows, size_t {4096});
+        RETURN_IF_ERROR(writer->append_nulls(count));
+        rows -= count;
+    }
+    return Status::OK();
+}
+
+void prune_empty_subcolumns(SegmentFooterPB* footer,
+                            std::vector<std::unique_ptr<ColumnWriter>>& writers) {
+    // At the end of append each group has one meta per slot. Compact this slice before
+    // finish() can append more metas, and before the segment DESC fingerprint is computed.
+    auto* columns = footer->mutable_columns();
+    int next = columns->size() - cast_set<int>(writers.size());
+    int kept = next;
+    for (auto& writer : writers) {
+        const int index = next++;
+        if (!writer) {
+            continue;
+        }
+        if (auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
+            variant != nullptr && variant->can_prune_empty_path()) {
+            writer.reset();
+            continue;
+        }
+        if (index != kept) {
+            columns->SwapElements(kept, index);
+        }
+        ++kept;
+    }
+    if (kept != columns->size()) {
+        columns->DeleteSubrange(kept, columns->size() - kept);
+        std::erase(writers, nullptr);
+    }
+}
+
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id) {
     return std::ranges::any_of(tablet_schema.columns(),
                                [parent_column_unique_id](const auto& column) {
