@@ -941,6 +941,9 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                     EXPECT_EQ(nullable.get_nested_column().size(), nulls.size());
                     if (corrupt) {
                         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+                        EXPECT_NE(st.to_string().find("dictionary index 1 at skipped row 8209 "),
+                                  std::string::npos)
+                                << st;
                         EXPECT_EQ(nulls, (NullMap {1}));
                     } else {
                         ASSERT_TRUE(st.ok()) << st;
@@ -1066,6 +1069,13 @@ TEST(ParquetV2NativeDecoderTest, DictionaryFilterRejectsInvalidIdOnDiscardedRow)
                                                  std::array<uint8_t, 4> {1, 0, 1, 1});
     EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
     EXPECT_NE(status.to_string().find("dictionary index 3 at row 1"), std::string::npos) << status;
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPagePositionAfterPrefix) {
+    // Two valid IDs in the first read. The second read rejects both rows.
+    const auto st = read_test_dictionary_ids({2, 6, 0, 2, 3}, std::array<uint8_t, 2> {0, 0}, true);
+    EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_NE(st.to_string().find("dictionary index 3 at skipped row 3 "), std::string::npos) << st;
 }
 
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPartialDecodePosition) {
