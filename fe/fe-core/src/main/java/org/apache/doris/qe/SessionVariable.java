@@ -3384,15 +3384,18 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent).")
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent).")
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
