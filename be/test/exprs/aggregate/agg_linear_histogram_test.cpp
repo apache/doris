@@ -28,6 +28,7 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "gtest/gtest_pred_impl.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -378,6 +379,11 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
     AggregateDataPtr place = memory.get();
     std::memset(place, 0xAA, agg_function->size_of_data());
     agg_function->create(place);
+    Defer destroy([&] { agg_function->destroy(place); });
+
+    constexpr size_t kEmptySerializedSize = 4 * sizeof(double) + sizeof(size_t);
+    constexpr size_t kSingleBucketSerializedSize =
+            kEmptySerializedSize + sizeof(int32_t) + sizeof(size_t);
 
     auto assert_zero_serialized = [&](AggregateDataPtr state) {
         ColumnString buf;
@@ -385,7 +391,9 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
         agg_function->serialize(state, buf_writer);
         buf_writer.commit();
 
-        VectorBufferReader buf_reader(buf.get_data_at(0));
+        StringRef serialized = buf.get_data_at(0);
+        ASSERT_EQ(serialized.size, kEmptySerializedSize);
+        VectorBufferReader buf_reader(serialized);
         double offset = 1.0;
         double interval = 1.0;
         double lower = 1.0;
@@ -404,7 +412,7 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
         EXPECT_EQ(bucket_size, 0u);
     };
 
-    assert_zero_serialized(place);
+    ASSERT_NO_FATAL_FAILURE(assert_zero_serialized(place));
 
     ColumnString non_zero_buf;
     VectorBufferWriter non_zero_writer(non_zero_buf);
@@ -417,8 +425,19 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
     non_zero_writer.write_binary(size_t {7});  // count
     non_zero_writer.commit();
 
-    VectorBufferReader non_zero_reader(non_zero_buf.get_data_at(0));
+    StringRef non_zero_serialized = non_zero_buf.get_data_at(0);
+    ASSERT_EQ(non_zero_serialized.size, kSingleBucketSerializedSize);
+    VectorBufferReader non_zero_reader(non_zero_serialized);
     agg_function->deserialize(place, non_zero_reader, _agg_arena_pool);
+
+    {
+        auto decoded_result = ColumnString::create();
+        agg_function->insert_result_into(place, *decoded_result);
+        ASSERT_EQ(decoded_result->size(), 1u);
+        EXPECT_EQ(decoded_result->get_data_at(0).to_string(),
+                  "{\"num_buckets\":1,\"buckets\":[{\"lower\":32.5,\"upper\":42.5,\"count\":7,"
+                  "\"acc_count\":7}]}");
+    }
 
     {
         ColumnString populated_buf;
@@ -426,7 +445,9 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
         agg_function->serialize(place, populated_writer);
         populated_writer.commit();
 
-        VectorBufferReader populated_reader(populated_buf.get_data_at(0));
+        StringRef populated_serialized = populated_buf.get_data_at(0);
+        ASSERT_EQ(populated_serialized.size, kSingleBucketSerializedSize);
+        VectorBufferReader populated_reader(populated_serialized);
         double offset = 0.0;
         double interval = 0.0;
         double lower = 0.0;
@@ -452,9 +473,7 @@ TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
     }
 
     agg_function->reset(place);
-    assert_zero_serialized(place);
-
-    agg_function->destroy(place);
+    ASSERT_NO_FATAL_FAILURE(assert_zero_serialized(place));
 }
 
 } // namespace doris

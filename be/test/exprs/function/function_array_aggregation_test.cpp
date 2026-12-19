@@ -402,6 +402,12 @@ concept product_without_multiplier = requires(Data data, Value value) {
 } && !requires(Data data, Value value) { data.merge(data, value); };
 
 template <typename Function>
+concept has_product_scale_field = requires(Function fn) { fn.scale; };
+
+template <typename Function>
+concept has_product_multiplier_field = requires(Function fn) { fn.multiplier; };
+
+template <typename Function>
 concept has_product_scale = requires(Function fn) { fn.test_scale(); };
 
 template <typename Function>
@@ -434,6 +440,8 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
         using Data = AggregateFunctionProductData<TYPE_INT>;
         using Function = AggregateFunctionProduct<TYPE_INT, TYPE_INT, Data>;
         static_assert(product_without_multiplier<Data, Int32>);
+        static_assert(!has_product_scale_field<Function>);
+        static_assert(!has_product_multiplier_field<Function>);
         static_assert(!has_product_scale<Function>);
         static_assert(!has_product_multiplier<Function>);
 
@@ -452,6 +460,8 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
         using Data = AggregateFunctionProductData<TYPE_DOUBLE>;
         using Function = AggregateFunctionProduct<TYPE_DOUBLE, TYPE_DOUBLE, Data>;
         static_assert(product_without_multiplier<Data, double>);
+        static_assert(!has_product_scale_field<Function>);
+        static_assert(!has_product_multiplier_field<Function>);
         static_assert(!has_product_scale<Function>);
         static_assert(!has_product_multiplier<Function>);
 
@@ -469,6 +479,8 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
     {
         using Data = AggregateFunctionProductData<TYPE_DECIMAL128I>;
         using Function = AggregateFunctionProduct<TYPE_DECIMAL128I, TYPE_DECIMAL128I, Data>;
+        static_assert(has_product_scale_field<Function>);
+        static_assert(has_product_multiplier_field<Function>);
         PoisonedStorage<Function> dec_fn_storage(
                 0xAA, DataTypes {std::make_shared<DataTypeDecimal128>(10, 2)});
         auto& dec_fn = *dec_fn_storage;
@@ -488,6 +500,8 @@ TEST(VFunctionArrayAggregationTest, TestArrayProductDirectStateAndMerge) {
     {
         using Data = AggregateFunctionProductData<TYPE_DECIMAL128I>;
         using Function = AggregateFunctionProduct<TYPE_DECIMAL32, TYPE_DECIMAL128I, Data>;
+        static_assert(has_product_scale_field<Function>);
+        static_assert(has_product_multiplier_field<Function>);
         PoisonedStorage<Function> widen_fn_storage(
                 0xAA, DataTypes {std::make_shared<DataTypeDecimal32>(9, 2)});
         auto& widen_fn = *widen_fn_storage;
