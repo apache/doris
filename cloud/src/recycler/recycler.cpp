@@ -3871,6 +3871,7 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
     InvertedIndexStorageFormatPB index_format = rs_meta_pb.has_inverted_index_storage_format()
                                                         ? rs_meta_pb.inverted_index_storage_format()
                                                         : InvertedIndexStorageFormatPB::V1;
+    int inverted_index_get_ret = 0;
     bool delete_rowset_data_by_prefix = false;
     if (rs_meta_pb.rowset_state() == RowsetStatePB::BEGIN_PARTIAL_UPDATE) {
         // if rowset state is RowsetStatePB::BEGIN_PARTIAL_UPDATE, the number of segments data
@@ -3892,7 +3893,7 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
     } else {
         // otherwise, try to get schema kv
         InvertedIndexInfo index_info;
-        int inverted_index_get_ret = inverted_index_id_cache_->get(
+        inverted_index_get_ret = inverted_index_id_cache_->get(
                 rs_meta_pb.index_id(), rs_meta_pb.schema_version(), index_info);
         TEST_SYNC_POINT_CALLBACK("InstanceRecycler::delete_rowset_data.tmp_rowset",
                                  &inverted_index_get_ret);
@@ -3954,7 +3955,7 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
                                                index_id.second),
                         &file_paths);
             }
-        } else if (!index_ids.empty()) {
+        } else if (!index_ids.empty() || inverted_index_get_ret == 1) {
             add_file_to_delete_if_not_packed(
                     rs_meta_pb, inverted_index_path_v2(tablet_id, rowset_id, segment_id),
                     &file_paths);

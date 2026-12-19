@@ -1199,6 +1199,60 @@ TEST(RecycleVersionedKeysTest, RecycleRowset_SchemaChangeAndCompaction) {
     });
 }
 
+TEST(RecycleVersionedKeysTest, RecycleCompactionInputAfterSchemaRemoval) {
+    auto meta_service = get_meta_service();
+    auto txn_kv = meta_service->txn_kv();
+    InstanceInfoPB instance;
+    instance.set_instance_id("recycle_after_schema_removal");
+    instance.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    auto accessor = std::make_shared<MockAccessor>();
+    constexpr int64_t tablet_id = 5;
+
+    for (auto format : {InvertedIndexStorageFormatPB::V1, InvertedIndexStorageFormatPB::V2,
+                        InvertedIndexStorageFormatPB::V3}) {
+        SCOPED_TRACE(format);
+        RecycleRowsetPB recycle;
+        recycle.set_type(RecycleRowsetPB::COMPACT);
+        recycle.set_creation_time(1);
+        auto& rowset = *recycle.mutable_rowset_meta();
+        rowset = create_rowset(10, tablet_id);
+        rowset.set_index_id(3);
+        rowset.set_schema_version(rowset.tablet_schema().schema_version());
+        rowset.clear_tablet_schema();
+        // Older rowsets may lack the format field even when their files use V2.
+        if (format != InvertedIndexStorageFormatPB::V2) {
+            rowset.set_inverted_index_storage_format(format);
+        }
+
+        const auto& rowset_id = rowset.rowset_id_v2();
+        auto recycle_key = recycle_rowset_key({instance.instance_id(), tablet_id, rowset_id});
+        auto ref_key = versioned::data_rowset_ref_count_key(
+                {instance.instance_id(), tablet_id, rowset_id});
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(recycle_key, recycle.SerializeAsString());
+        txn->atomic_add(ref_key, 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        auto segment = segment_path(tablet_id, rowset_id, 0);
+        bool is_v1 = format == InvertedIndexStorageFormatPB::V1;
+        auto index = is_v1 ? inverted_index_path_v1(tablet_id, rowset_id, 0, 42, "field")
+                           : inverted_index_path_v2(tablet_id, rowset_id, 0);
+        ASSERT_EQ(0, accessor->put_file(segment, "data"));
+        ASSERT_EQ(0, accessor->put_file(index, "index"));
+
+        auto recycler = get_instance_recycler(meta_service.get(), instance, accessor);
+        ASSERT_EQ(0, recycler->recycle_rowsets());
+        EXPECT_EQ(1, accessor->exists(segment));
+        // As in batch deletion, the V1 filename needs index information from the schema.
+        EXPECT_EQ(is_v1 ? 0 : 1, accessor->exists(index));
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string value;
+        EXPECT_EQ(txn->get(recycle_key, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+        EXPECT_EQ(txn->get(ref_key, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+    }
+}
+
 TEST(RecycleVersionedKeysTest, RecycleTabletWithRowsetRefCount) {
     auto meta_service = get_meta_service();
     auto txn_kv = meta_service->txn_kv();
