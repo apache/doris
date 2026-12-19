@@ -56,7 +56,9 @@
 #include "storage/index/index_reader_helper.h"
 #include "storage/index/inverted/analyzer/analyzer.h"
 #include "storage/index/inverted/inverted_index_cache.h"
+#include "storage/index/inverted/inverted_index_compound_reader.h"
 #include "storage/index/inverted/inverted_index_reader.h"
+#include "storage/index/inverted/norm_length_sums.h"
 #include "storage/index/inverted/similarity/bm25_similarity.h"
 #include "storage/index/inverted/util/string_helper.h"
 #include "storage/index/inverted/util/term_iterator.h"
@@ -110,6 +112,57 @@ Result<std::shared_ptr<lucene::search::IndexSearcher>> open_optional_clucene_sta
     stream->setIoContext(nullptr);
     stream->setIndexFile(false);
     return std::make_shared<lucene::search::IndexSearcher>(reader, true);
+}
+
+// A segment's CLucene searcher of a field as the statistics read it, and the norm length sums kept
+// with it: with the searcher cache on, outside tests, the searcher the query path caches; with
+// enable_inverted_index_searcher_cache off, one the query owns. No searcher when the segment has no
+// terms for the field.
+struct CluceneStatsSearcher {
+    std::shared_ptr<lucene::search::IndexSearcher> owned_searcher;
+    segment_v2::NormLengthSums owned_norm_length_sums;
+    InvertedIndexCacheHandle cache_handle;
+    lucene::search::IndexSearcher* searcher = nullptr;
+    segment_v2::NormLengthSums* norm_length_sums = nullptr;
+};
+
+Status open_clucene_stats_searcher(const segment_v2::IndexFileReader& file_reader,
+                                   const TabletIndex* index, const io::IOContext* io_ctx,
+                                   [[maybe_unused]] bool use_searcher_cache,
+                                   CluceneStatsSearcher* out) {
+#ifndef BE_TEST
+    if (use_searcher_cache) {
+        InvertedIndexSearcherCache::CacheKey cache_key(file_reader.get_index_file_cache_key(index));
+        if (!InvertedIndexSearcherCache::instance()->lookup(cache_key, &out->cache_handle)) {
+            auto opened =
+                    DORIS_TRY(open_optional_clucene_stats_searcher(file_reader, index, io_ctx));
+            if (opened == nullptr) {
+                return Status::OK();
+            }
+            const size_t reader_size = opened->getReader()->getTermInfosRAMUsed();
+            auto* cache_value = new InvertedIndexSearcherCache::CacheValue(
+                    std::move(opened), reader_size, UnixMillis());
+            InvertedIndexSearcherCache::instance()->insert(cache_key, cache_value,
+                                                           &out->cache_handle);
+        }
+        auto* cache_value = out->cache_handle.get_index_cache_value();
+        // CAST(v['n'] AS BIGINT) = 1 caches the BKD searcher of v.n under this key, so a BKD index
+        // can also arrive from the cache: no terms, as in open_optional_clucene_stats_searcher.
+        const auto* fulltext_searcher =
+                std::get_if<FulltextIndexSearcherPtr>(&cache_value->index_searcher);
+        if (fulltext_searcher == nullptr) {
+            return Status::OK();
+        }
+        out->searcher = fulltext_searcher->get();
+        out->norm_length_sums = &cache_value->norm_length_sums;
+        return Status::OK();
+    }
+#endif
+    out->owned_searcher =
+            DORIS_TRY(open_optional_clucene_stats_searcher(file_reader, index, io_ctx));
+    out->searcher = out->owned_searcher.get();
+    out->norm_length_sums = &out->owned_norm_length_sums;
+    return Status::OK();
 }
 
 } // namespace
@@ -340,10 +393,36 @@ Status sum_non_null_norm_lengths(lucene::index::IndexReader* reader, const std::
     return Status::OK();
 }
 
-Status exclude_hidden_docs(std::span<const uint32_t> hidden_docs, const roaring::Roaring& null_docs,
-                           uint64_t non_null_length_sum,
+namespace {
+
+// The sum of the lengths the norms of the non-NULL rows among the ascending `hidden_docs` stand
+// for. Most segments have no NULL rows, and then every hidden row counts. Otherwise only the
+// non-NULL hidden rows count, so a set of hidden rows that differs from a kept one only in NULL
+// rows takes the sum `sums` keeps of its non-NULL rows.
+Status sum_hidden_norm_lengths(const std::wstring& field, std::span<const uint32_t> hidden_docs,
+                               const roaring::Roaring& null_docs,
+                               const SumNormLengthsOf& sum_norm_lengths_of,
+                               segment_v2::NormLengthSums* sums, uint64_t* out) {
+    if (null_docs.isEmpty()) {
+        return sum_norm_lengths_of(hidden_docs, out);
+    }
+    DorisVector<uint32_t> hidden_non_null_docs;
+    std::ranges::copy_if(hidden_docs, std::back_inserter(hidden_non_null_docs),
+                         [&null_docs](uint32_t doc) { return !null_docs.contains(doc); });
+    return sums->hidden_non_null_norm_length_sum(
+            field, hidden_non_null_docs,
+            [&](uint64_t* lengths) { return sum_norm_lengths_of(hidden_non_null_docs, lengths); },
+            out);
+}
+
+} // namespace
+
+Status exclude_hidden_docs(const std::wstring& field, std::span<const uint32_t> hidden_docs,
+                           const ReadNullDocs& read_null_docs,
+                           const SumNonNullNormLengths& sum_non_null_norm_lengths,
                            const SumNormLengthsOf& sum_norm_lengths_of,
-                           SegmentScoringStats* stats) {
+                           segment_v2::NormLengthSums* sums, SegmentScoringStats* stats) {
+    DORIS_CHECK(sums != nullptr);
     DORIS_CHECK(stats != nullptr);
     if (!hidden_docs.empty() && hidden_docs.back() >= stats->doc_count) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>(
@@ -359,20 +438,41 @@ Status exclude_hidden_docs(std::span<const uint32_t> hidden_docs, const roaring:
     // The exact token count of the hidden rows is not stored anywhere, and norms hold lengths
     // only approximately, so count the lengths the norms of the returned rows stand for. A
     // replica that has compacted the hidden rows away counts the same rows with the same norms.
-    // Most segments have no NULL rows, and then the hidden rows are summed as they are.
-    DorisVector<uint32_t> hidden_non_null_docs;
-    std::span<const uint32_t> summed_docs = hidden_docs;
-    if (!null_docs.isEmpty()) {
-        std::ranges::copy_if(hidden_docs, std::back_inserter(hidden_non_null_docs),
-                             [&null_docs](uint32_t doc) { return !null_docs.contains(doc); });
-        summed_docs = hidden_non_null_docs;
+    // The sums are kept with the index, so a query whose sums are kept reads neither norms nor
+    // NULL rows; the NULL rows are read once at most, when a sum is not kept yet.
+    std::shared_ptr<const roaring::Roaring> null_docs;
+    auto ensure_null_docs = [&]() {
+        if (null_docs == nullptr) {
+            RETURN_IF_ERROR(read_null_docs(&null_docs));
+            DORIS_CHECK(null_docs != nullptr);
+        }
+        return Status::OK();
+    };
+    uint64_t non_null_length_sum = 0;
+    RETURN_IF_ERROR(sums->non_null_norm_length_sum(
+            field,
+            [&](uint64_t* out) {
+                RETURN_IF_ERROR(ensure_null_docs());
+                // Row ID lists are as large as the segment's NULL or hidden rows, so they are
+                // charged to the query's memory.
+                DorisVector<uint32_t> null_doc_ids(null_docs->cardinality());
+                null_docs->toUint32Array(null_doc_ids.data());
+                return sum_non_null_norm_lengths(null_doc_ids, out);
+            },
+            &non_null_length_sum));
+    uint64_t hidden_length_sum = 0;
+    if (!hidden_docs.empty()) {
+        RETURN_IF_ERROR(sums->hidden_norm_length_sum(
+                field, hidden_docs,
+                [&](uint64_t* out) {
+                    RETURN_IF_ERROR(ensure_null_docs());
+                    return sum_hidden_norm_lengths(field, hidden_docs, *null_docs,
+                                                   sum_norm_lengths_of, sums, out);
+                },
+                &hidden_length_sum));
     }
-    uint64_t hidden_lengths = 0;
-    if (!summed_docs.empty()) {
-        RETURN_IF_ERROR(sum_norm_lengths_of(summed_docs, &hidden_lengths));
-    }
-    DORIS_CHECK(hidden_lengths <= non_null_length_sum);
-    stats->token_count = non_null_length_sum - hidden_lengths;
+    DORIS_CHECK(hidden_length_sum <= non_null_length_sum);
+    stats->token_count = non_null_length_sum - hidden_length_sum;
     return Status::OK();
 }
 
@@ -496,13 +596,14 @@ Status CollectionStatistics::collect(RuntimeState* state,
         return Status::OK();
     }
 
+    const bool use_searcher_cache = state->query_options().enable_inverted_index_searcher_cache;
     for (const auto& rs_split : rs_splits) {
         const auto& rs_reader = rs_split.rs_reader;
         auto rowset = rs_reader->rowset();
         auto num_segments = rowset->num_segments();
         for (int32_t seg_id = 0; seg_id < num_segments; ++seg_id) {
             auto status = process_segment(rowset, seg_id, tablet_schema.get(), collect_infos,
-                                          hidden_rows, io_ctx);
+                                          hidden_rows, io_ctx, use_searcher_cache);
             if (!status.ok()) {
                 if (status.code() == ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND ||
                     status.code() == ErrorCode::INVERTED_INDEX_BYPASS) {
@@ -604,7 +705,7 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
                                              const TabletSchema* tablet_schema,
                                              const CollectInfoMap& collect_infos,
                                              const MowHiddenRows* hidden_rows,
-                                             io::IOContext* io_ctx) {
+                                             io::IOContext* io_ctx, bool use_searcher_cache) {
     auto seg_path = DORIS_TRY(rowset->segment_path(seg_id));
     auto rowset_meta = rowset->rowset_meta();
 
@@ -626,47 +727,13 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
     int32_t total_seg_num_docs = 0;
 
     for (const auto& [ws_field_name, collect_info] : collect_infos) {
-        lucene::search::IndexSearcher* index_searcher = nullptr;
-        lucene::index::IndexReader* index_reader = nullptr;
-
-#ifdef BE_TEST
-        auto searcher_ptr = DORIS_TRY(open_optional_clucene_stats_searcher(
-                *idx_file_reader, collect_info.index_meta, io_ctx));
-        if (searcher_ptr == nullptr) {
-            continue;
+        CluceneStatsSearcher stats_searcher;
+        RETURN_IF_ERROR(open_clucene_stats_searcher(*idx_file_reader, collect_info.index_meta,
+                                                    io_ctx, use_searcher_cache, &stats_searcher));
+        if (stats_searcher.searcher == nullptr) {
+            continue; // This field has no terms in this segment; collect the other fields.
         }
-        index_searcher = searcher_ptr.get();
-        index_reader = index_searcher->getReader();
-#else
-        InvertedIndexCacheHandle inverted_index_cache_handle;
-        auto index_file_key = idx_file_reader->get_index_file_cache_key(collect_info.index_meta);
-        InvertedIndexSearcherCache::CacheKey searcher_cache_key(index_file_key);
-
-        if (!InvertedIndexSearcherCache::instance()->lookup(searcher_cache_key,
-                                                            &inverted_index_cache_handle)) {
-            auto searcher_ptr = DORIS_TRY(open_optional_clucene_stats_searcher(
-                    *idx_file_reader, collect_info.index_meta, io_ctx));
-            if (searcher_ptr == nullptr) {
-                continue;
-            }
-            index_reader = searcher_ptr->getReader();
-            size_t reader_size = index_reader->getTermInfosRAMUsed();
-            auto* cache_value = new InvertedIndexSearcherCache::CacheValue(
-                    std::move(searcher_ptr), reader_size, UnixMillis());
-            InvertedIndexSearcherCache::instance()->insert(searcher_cache_key, cache_value,
-                                                           &inverted_index_cache_handle);
-        }
-
-        auto searcher_variant = inverted_index_cache_handle.get_index_searcher();
-        // CAST(v['n'] AS BIGINT) = 1 caches the BKD searcher of v.n under this key, so a BKD index
-        // can also arrive from the cache: no terms, as in open_optional_clucene_stats_searcher.
-        const auto* fulltext_searcher = std::get_if<FulltextIndexSearcherPtr>(&searcher_variant);
-        if (fulltext_searcher == nullptr) {
-            continue;
-        }
-        index_searcher = fulltext_searcher->get();
-        index_reader = index_searcher->getReader();
-#endif
+        lucene::index::IndexReader* index_reader = stats_searcher.searcher->getReader();
         // BM25 on an analyzed index needs the record length of every row, and CLucene keeps
         // them, together with the field's token count, in the norms. A segment written without
         // norms would feed a zero avgdl, or rank its rows as zero-length documents next to the
@@ -691,46 +758,35 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
                 .token_count = token_count.value_or(index_reader->maxDoc()),
                 .has_norms = token_count.has_value()};
         if (hidden_rows != nullptr) {
-            std::shared_ptr<roaring::Roaring> null_docs = std::make_shared<roaring::Roaring>();
-            uint64_t non_null_length_sum = 0;
-            if (scoring_stats.has_norms) {
-                segment_v2::InvertedIndexQueryCacheHandle null_bitmap_cache_handle;
+            segment_v2::InvertedIndexQueryCacheHandle null_bitmap_cache_handle;
+            auto read_null_docs = [&](std::shared_ptr<const roaring::Roaring>* out) {
                 RETURN_IF_ERROR(segment_v2::read_inverted_index_null_bitmap(
                         *idx_file_reader, *collect_info.index_meta, io_ctx,
                         &null_bitmap_cache_handle));
-                null_docs = null_bitmap_cache_handle.get_bitmap();
-                DORIS_CHECK(null_docs != nullptr);
-                auto sum_lengths = [index_reader, &ws_field_name, &null_docs](uint64_t* out) {
-                    DorisVector<uint32_t> null_doc_ids(null_docs->cardinality());
-                    null_docs->toUint32Array(null_doc_ids.data());
-                    return collection_statistics_detail::sum_non_null_norm_lengths(
-                            index_reader, ws_field_name, null_doc_ids, out);
-                };
-#ifdef BE_TEST
-                RETURN_IF_ERROR(sum_lengths(&non_null_length_sum));
-#else
-                RETURN_IF_ERROR(inverted_index_cache_handle.get_index_cache_value()
-                                        ->non_null_norm_length_sum(ws_field_name, sum_lengths,
-                                                                   &non_null_length_sum));
-#endif
-            }
-            // The statistics keep no norms, so the lengths of a segment's hidden rows are summed
-            // once per set of hidden rows and kept with the searcher.
-            auto sum_hidden_lengths = [&](std::span<const uint32_t> docs, uint64_t* out) {
-                auto sum = [index_reader, &ws_field_name, docs](uint64_t* lengths) {
-                    return collection_statistics_detail::sum_norm_lengths_of(
-                            index_reader, ws_field_name, docs, lengths);
-                };
-#ifdef BE_TEST
-                return sum(out);
-#else
-                return inverted_index_cache_handle.get_index_cache_value()->hidden_norm_length_sum(
-                        ws_field_name, docs, sum, out);
-#endif
+                *out = null_bitmap_cache_handle.get_bitmap();
+                return Status::OK();
             };
+            // The reader reads the norms through a stream it shares with every query of the
+            // cached searcher, which cannot hold this query's I/O context; the reads take it for
+            // their duration.
+            auto sum_non_null_lengths = [index_reader, &ws_field_name, io_ctx](
+                                                std::span<const uint32_t> null_docs,
+                                                uint64_t* out) {
+                segment_v2::DorisCompoundReader::ScopedIOContext io_context_scope(io_ctx);
+                return collection_statistics_detail::sum_non_null_norm_lengths(
+                        index_reader, ws_field_name, null_docs, out);
+            };
+            auto sum_lengths_of = [index_reader, &ws_field_name, io_ctx](
+                                          std::span<const uint32_t> docs, uint64_t* out) {
+                segment_v2::DorisCompoundReader::ScopedIOContext io_context_scope(io_ctx);
+                return collection_statistics_detail::sum_norm_lengths_of(index_reader,
+                                                                         ws_field_name, docs, out);
+            };
+            // The statistics keep no norms, so the norm length sums of a segment are summed once
+            // and kept with the searcher.
             RETURN_IF_ERROR(collection_statistics_detail::exclude_hidden_docs(
-                    hidden_docs, *null_docs, non_null_length_sum, sum_hidden_lengths,
-                    &scoring_stats));
+                    ws_field_name, hidden_docs, read_null_docs, sum_non_null_lengths,
+                    sum_lengths_of, stats_searcher.norm_length_sums, &scoring_stats));
         }
         total_seg_num_docs =
                 std::max(total_seg_num_docs, cast_set<int32_t>(scoring_stats.doc_count));
