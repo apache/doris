@@ -47,6 +47,10 @@ public class DropAndRecoverInfoTest {
         DropInfo info2 = new DropInfo(1, 2, "t2", -1, "", false, true, 0);
         info2.write(dos);
 
+        DropInfo info3 = new DropInfo(1, 3, "t3", -1, "", false, true, 0);
+        info3.setTemporary(true);
+        info3.write(dos);
+
         dos.flush();
         dos.close();
 
@@ -59,9 +63,14 @@ public class DropAndRecoverInfoTest {
         DropInfo rInfo2 = DropInfo.read(dis);
         Assertions.assertEquals(rInfo2, info2);
 
+        DropInfo rInfo3 = DropInfo.read(dis);
+        Assertions.assertEquals(rInfo3, info3);
+
         Assertions.assertEquals(1, rInfo2.getDbId());
         Assertions.assertEquals(2, rInfo2.getTableId());
         Assertions.assertTrue(rInfo2.isForceDrop());
+        Assertions.assertFalse(rInfo2.isTemporary());
+        Assertions.assertTrue(rInfo3.isTemporary());
 
         Assertions.assertEquals(rInfo2, rInfo2);
         Assertions.assertNotEquals(rInfo2, this);
@@ -69,6 +78,9 @@ public class DropAndRecoverInfoTest {
         Assertions.assertNotEquals(info2, new DropInfo(1, 0, "t0", -1L, "", false, true, 0));
         Assertions.assertNotEquals(info2, new DropInfo(1, 2, "t2", -1L, "", false, false, 0));
         Assertions.assertEquals(info2, new DropInfo(1, 2, "t2", -1L, "", false, true, 0));
+        DropInfo temporaryCopy = new DropInfo(1, 2, "t2", -1L, "", false, true, 0);
+        temporaryCopy.setTemporary(true);
+        Assertions.assertNotEquals(info2, temporaryCopy);
 
         // 3. delete files
         dis.close();
