@@ -269,6 +269,38 @@ TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndNullTimes) {
     EXPECT_EQ((groups[1].find_best_match<false, true>(11)), 4);
 }
 
+TEST(AsofHashedGroupingTest, PreservesFirstEncounterOrderOnCollisions) {
+    // Reverse scan visits hot key 11 first (row 5), then cold keys 31 (row 4) and 21 (row 3),
+    // then earlier rows of 11 (rows 2 and 1). Appending new links at the tail keeps key 11 at
+    // the bucket head so subsequent build rows and probes hit it on the first comparison.
+    const std::array<uint32_t, 6> keys {0, 11, 11, 21, 31, 11};
+    const std::array<uint32_t, 6> buckets {0, 0, 0, 0, 0, 0};
+    JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 0);
+    table.init_asof_build(keys.data(), false);
+    AsofIndexGroups<uint32_t> groups;
+    table.build_asof_groups(
+            buckets, nullptr, [](uint32_t row) { return row * 10; }, groups);
+
+    ASSERT_EQ(groups.size(), 3);
+    ASSERT_EQ(table.asof_key_links.size(), 3);
+    EXPECT_EQ(table.get_first()[0], 1U);
+    EXPECT_EQ(table.asof_key_links[0].build_row, 5U);
+    EXPECT_EQ(table.asof_key_links[0].next, 2U);
+    EXPECT_EQ(table.asof_key_links[1].build_row, 4U);
+    EXPECT_EQ(table.asof_key_links[1].next, 3U);
+    EXPECT_EQ(table.asof_key_links[2].build_row, 3U);
+    EXPECT_EQ(table.asof_key_links[2].next, 0U);
+    EXPECT_EQ(table.find_asof_group(1U, 11U), 1U);
+    EXPECT_EQ(table.find_asof_group(1U, 31U), 2U);
+    EXPECT_EQ(table.find_asof_group(1U, 21U), 3U);
+    EXPECT_EQ(table.find_asof_group(1U, 41U), 0U);
+    ASSERT_EQ(groups[0].entries.size(), 3);
+    EXPECT_EQ(groups[0].entries[0].row_index, 5U);
+    EXPECT_EQ(groups[0].entries[1].row_index, 2U);
+    EXPECT_EQ(groups[0].entries[2].row_index, 1U);
+}
+
 TEST(AsofHashedGroupingTest, NullSafeBucketIsSeparateFromZero) {
     const std::array<uint32_t, 4> keys {};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;

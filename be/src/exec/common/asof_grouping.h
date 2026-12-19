@@ -107,6 +107,8 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
 
     // Match the old prepend-and-traverse order, including ties. For example,
     // rows A1, B2, A3 in one bucket create two groups with A3 before A1.
+    // Append colliding keys at the tail so the first-encountered key stays at
+    // the bucket head for subsequent build rows and probes.
     for (uint32_t row = last; row != 0; --row) {
         const uint32_t bucket = buckets[row];
         if (!_keep_null_key && bucket == null_bucket) {
@@ -115,12 +117,26 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
         auto& head = heads[bucket];
         uint32_t id = head;
         if constexpr (!DirectMapping) {
-            id = find_asof_group(head, build_keys[row]);
-        }
-        if (id == 0) {
-            if constexpr (!DirectMapping) {
-                asof_key_links.push_back({row, head});
+            uint32_t prev = 0;
+            while (id != 0) {
+                const auto& link = asof_key_links[id - 1];
+                if (build_keys[link.build_row] == build_keys[row]) {
+                    break;
+                }
+                prev = id;
+                id = link.next;
             }
+            if (id == 0) {
+                asof_key_links.push_back({row, 0});
+                groups.emplace_back();
+                id = static_cast<uint32_t>(groups.size());
+                if (prev == 0) {
+                    head = id;
+                } else {
+                    asof_key_links[prev - 1].next = id;
+                }
+            }
+        } else if (id == 0) {
             groups.emplace_back();
             head = id = static_cast<uint32_t>(groups.size());
         }

@@ -197,7 +197,9 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
                 const size_t null_group = keep_null_key ? 1 : 0;
                 max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
                 // An all-NULL prefix (range == 0) does not qualify for direct mapping.
-                dense = stats->range > 0 && use_dense_asof_grouping(block.rows(), stats->range + 1);
+                // Recovered blocks lack mock row 0 until the inner sink prepends it.
+                const size_t build_slots = block.rows() + (1 - first_row);
+                dense = stats->range > 0 && use_dense_asof_grouping(build_slots, stats->range + 1);
             }
         }
     }
@@ -583,10 +585,12 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     }
 
     // Record before _convert_block_to_null(), which wraps non-nullable columns for
-    // outer joins and marks only mock row 0 NULL. For a single key, rows >= 1 can
-    // contain NULLs only if the column was already nullable here.
-    const bool single_key_nullable = _build_col_ids.size() == 1 &&
-                                     block.get_by_position(_build_col_ids[0]).column->is_nullable();
+    // outer joins and marks only mock row 0 NULL. Scope NULL-skipping bounds to
+    // ASOF joins so ordinary nullable joins retain their prior direct-mapping
+    // selection and branchless bounds scan.
+    const bool single_asof_key_nullable =
+            is_asof_join(p._join_op) && _build_col_ids.size() == 1 &&
+            block.get_by_position(_build_col_ids[0]).column->is_nullable();
     ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
     ColumnUInt8::MutablePtr null_map_val;
     if (p._join_op == TJoinOp::LEFT_OUTER_JOIN || p._join_op == TJoinOp::FULL_OUTER_JOIN ||
@@ -612,7 +616,7 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     RETURN_IF_ERROR(_extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids));
 
     const uint8_t* key_null_map =
-            single_key_nullable && null_map_val ? null_map_val->get_data().data() : nullptr;
+            single_asof_key_nullable && null_map_val ? null_map_val->get_data().data() : nullptr;
     RETURN_IF_ERROR(_hash_table_init(state, raw_ptrs, key_null_map));
 
     Status st = std::visit(
@@ -710,10 +714,11 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
     }
+    auto* cached_bounds = is_asof_join(p._join_op) ? &_build_key_bounds : nullptr;
     std::visit(
             [&](auto&& arg) {
                 try_convert_to_direct_mapping(&arg, raw_ptrs, variant_ptrs, key_null_map,
-                                              &_build_key_bounds);
+                                              cached_bounds);
             },
             variant_ptrs[0]->method_variant);
     return Status::OK();
