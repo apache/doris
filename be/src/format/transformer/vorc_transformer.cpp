@@ -30,6 +30,7 @@
 
 #include "common/cast_set.h"
 #include "common/check.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/binary_cast.hpp"
@@ -65,6 +66,7 @@
 #include "orc/Vector.hh"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "util/debug_util.h"
 #include "util/timezone_utils.h"
 
@@ -295,6 +297,14 @@ VOrcTransformer::VOrcTransformer(RuntimeState* state, doris::io::FileWriter* fil
     }
 }
 
+VOrcTransformer::~VOrcTransformer() {
+    if (_writer) {
+        // A canceled async sink can destroy the writer outside the allocating task's scope.
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_writer_mem_tracker);
+        _writer.reset();
+    }
+}
+
 Status VOrcTransformer::open() {
     if (!_schema_str.empty()) {
         try {
@@ -335,8 +345,12 @@ Status VOrcTransformer::open() {
     }
     _output_stream = std::make_unique<VOrcOutputStream>(_file_writer);
     try {
+        SCOPED_INIT_THREAD_CONTEXT();
+        _writer_mem_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
         _write_options->setMemoryPool(ExecEnv::GetInstance()->orc_memory_pool());
-        _writer = orc::createWriter(*_schema, _output_stream.get(), *_write_options);
+        // ORC creates the zlib workspaces here, including when an async sink opens the writer.
+        RETURN_IF_CATCH_EXCEPTION(
+                _writer = orc::createWriter(*_schema, _output_stream.get(), *_write_options));
     } catch (const std::exception& e) {
         return Status::InternalError("failed to create writer: {}", e.what());
     }
