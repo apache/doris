@@ -2455,12 +2455,8 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
                 remember_column_selection(position);
                 continue;
             }
-            bool already_compact = source_rows.size() == *selected_rows &&
-                                   old_column->size() == static_cast<size_t>(*selected_rows);
-            for (uint16_t row = 0; already_compact && row < *selected_rows; ++row) {
-                already_compact = source_rows[row] == selection->get_index(row);
-            }
-            if (already_compact) {
+            // Each predicate only removes rows, so equal lengths imply the same ordinals.
+            if (source_rows.size() == *selected_rows) {
                 continue;
             }
             auto& filter = _predicate_compaction_filter_scratch;
