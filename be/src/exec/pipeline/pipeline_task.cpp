@@ -23,6 +23,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <ostream>
 #include <vector>
@@ -776,35 +777,58 @@ Status PipelineTask::do_revoke_memory(const std::shared_ptr<SpillContext>& spill
         _task_cpu_timer->update(delta_cpu_time);
         fragment_context->get_query_ctx()->resource_ctx()->cpu_context()->update_cpu_cost_ms(
                 delta_cpu_time);
-
-        // If task is woke up early, unblock all dependencies and terminate all operators,
-        // so this task could be closed immediately.
-        if (_wake_up_early) {
-            unblock_all_dependencies();
-            THROW_IF_ERROR(_root->terminate(_state));
-            THROW_IF_ERROR(_sink->terminate(_state));
-            _eos = true;
-        }
-
-        // SpillContext tracks pipeline task count, not operator count.
-        // Notify completion once after all operators + sink have finished revoking.
-        if (spill_context) {
-            spill_context->on_task_finished();
-        }
     }};
 
-    // Revoke memory from every operator that has enough revocable memory,
-    // then revoke from the sink.
-    for (auto& op : _operators) {
-        if (op->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
-            RETURN_IF_ERROR(op->revoke_memory(_state));
+    // Use the scheduler's exception-to-Status policy for each step, so a throwing
+    // terminate cannot replace an earlier spill I/O error during cleanup.
+    auto run_step = [](auto&& step) -> Status {
+        Status status;
+        try {
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = step(), status);
+        } catch (const std::exception& e) {
+            status = Status::InternalError("Catch std::exception: {}", e.what());
+        }
+        return status;
+    };
+    auto status = run_step([&]() -> Status {
+        for (auto& op : _operators) {
+            if (op->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
+                RETURN_IF_ERROR(op->revoke_memory(_state));
+            }
+        }
+        if (_sink->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
+            RETURN_IF_ERROR(_sink->revoke_memory(_state));
+        }
+        return Status::OK();
+    });
+
+    // Early wake-up still needs termination, even when spilling has failed.
+    if (_wake_up_early) {
+        auto terminate_status = run_step([&]() -> Status {
+            RETURN_IF_ERROR(_root->terminate(_state));
+            RETURN_IF_ERROR(_sink->terminate(_state));
+            return Status::OK();
+        });
+        // A spill I/O error wins over a secondary termination error. If spilling
+        // succeeded, report termination failure instead of reporting success.
+        if (status.ok()) {
+            status = std::move(terminate_status);
+        }
+        // On failure, cancellation will unblock dependencies after publishing
+        // the original error; cleanup must not wake a normal waiter first.
+        if (status.ok()) {
+            unblock_all_dependencies();
+            _eos = true;
         }
     }
 
-    if (_sink->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
-        RETURN_IF_ERROR(_sink->revoke_memory(_state));
+    // Failed spill is cancelled by the scheduler. Do not resume waiting tasks
+    // before it publishes the original error in QueryContext::cancel().
+    RETURN_IF_ERROR(status);
+    if (spill_context) {
+        spill_context->on_task_finished();
     }
-    return Status::OK();
+    return status;
 }
 
 bool PipelineTask::_try_to_reserve_memory(const size_t reserve_size, OperatorBase* op) {

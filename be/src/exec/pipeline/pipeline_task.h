@@ -62,6 +62,9 @@ public:
 
     virtual Status execute(bool* done);
 
+    // Called at the worker's finalized-task skip boundary, not on queue destruction.
+    virtual void on_task_skipped() {}
+
     // if the pipeline create a bunch of pipeline task
     // must be call after all pipeline task is finish to release resource
     virtual Status close(Status exec_status, bool close_sink = true);
