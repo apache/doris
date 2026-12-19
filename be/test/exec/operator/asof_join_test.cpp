@@ -165,6 +165,12 @@ TEST(AsofIndexReservationTest, EntriesCoexistWithBothSearchArrays) {
     EXPECT_EQ(estimate_asof_index_bytes<uint32_t>(rows, 1, true),
               sizeof(AsofIndexGroup<uint32_t>) +
                       rows * (sizeof(AsofIndexGroup<uint32_t>::Entry) + 2 * sizeof(uint32_t)));
+    // Dense grouping pre-reserves the exact group count, so non-power-of-two group counts
+    // should not incur vector-doubling or reallocation growth slack.
+    constexpr size_t dense_groups = (1U << 17) + 1;
+    EXPECT_EQ(estimate_asof_index_bytes<uint64_t>(rows, dense_groups, true),
+              dense_groups * sizeof(Group) +
+                      rows * (sizeof(Group::Entry) + sizeof(uint64_t) + sizeof(uint32_t)));
 }
 
 TEST(AsofIndexReservationTest, HashedGroupsGrowPastCapacity) {

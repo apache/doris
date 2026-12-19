@@ -51,9 +51,10 @@ size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense,
     if (rows == 0 || max_groups == 0) {
         return buckets;
     }
-    // A hashed group also has a representative row and a link to the next group.
-    // Allow for vector doubling and the old group array during reallocation.
-    const size_t slots = std::bit_ceil(max_groups);
+    // Dense grouping pre-reserves both the group array and each group's entries
+    // from bucket counts, so neither doubles. A hashed group also has a
+    // representative row and a link to the next group and grows by doubling.
+    const size_t slots = dense ? max_groups : std::bit_ceil(max_groups);
     const size_t groups = slots * (sizeof(Group) + (dense ? 0 : 2 * sizeof(uint32_t)));
     const size_t entries = rows * sizeof(typename Group::Entry);
     const size_t search = rows * (sizeof(IntType) + sizeof(uint32_t));
@@ -62,7 +63,7 @@ size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense,
     // Only one vector grows at a time. Finalization instead keeps entries alive
     // while allocating the time and row ID arrays (28 bytes/row for one dense
     // DATETIMEV2 group). The bucket numbers are released before that phase.
-    const size_t growth = std::max(dense ? 0 : entries, slots / 2 * sizeof(Group));
+    const size_t growth = dense ? 0 : std::max(entries, slots / 2 * sizeof(Group));
     const size_t grouping = buckets + growth;
     return groups + (dense ? entries : 2 * entries) + std::max(grouping, search);
 }
