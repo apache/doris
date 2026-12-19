@@ -3024,8 +3024,12 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     DORIS_CHECK(prefetched != nullptr);
     // Row-ID requests remain selective even without conjuncts. Whole-chunk dry-run prefetch
     // would download unselected bytes without query accounting; demand reads retain IOContext stats.
-    if (request.row_ids.has_value() || _current_merge_range_active || *prefetched ||
-        scan_columns.empty() || _current_row_group_id < 0 ||
+    // On a cached selection, whole-chunk prefetch can fetch bytes that the page
+    // cache already serves. Keep misses on the normal, accounted demand path.
+    const bool cached_selection = file_context.native_page_cache_enabled && _condition_cache_ctx &&
+                                  _condition_cache_ctx->is_hit;
+    if (request.row_ids.has_value() || cached_selection || _current_merge_range_active ||
+        *prefetched || scan_columns.empty() || _current_row_group_id < 0 ||
         file_context.native_metadata == nullptr) {
         return Status::OK();
     }
