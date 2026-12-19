@@ -1,0 +1,301 @@
+--- a/bindings/c/src/resource.rs
++++ b/bindings/c/src/resource.rs
+@@ -16,13 +16,117 @@
+ // under the License.
+ 
+ use std::ffi::c_void;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
+ 
+-use paimon::resource::ResourceContext;
++use paimon::resource::{MemoryPool, ResourceContext};
+ 
+-use crate::error::{check_non_null, paimon_error};
++use crate::error::{check_non_null, paimon_error, PaimonErrorCode};
+ use crate::result::paimon_result_resource_context;
+ use crate::types::{paimon_resource_context, paimon_resource_metrics};
+ 
++/// Thread-safe host callbacks. Success is zero; rejection must not change host usage.
++/// Release must not fail. No callback may unwind or wait for consumer-side reclamation.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct paimon_memory_pool_callbacks_v1 {
++    pub try_reserve: Option<unsafe extern "C" fn(*mut c_void, usize) -> i32>,
++    pub release: Option<unsafe extern "C" fn(*mut c_void, usize)>,
++    pub destroy: Option<unsafe extern "C" fn(*mut c_void)>,
++}
++
++#[derive(Debug)]
++struct CMemoryPool {
++    try_reserve: unsafe extern "C" fn(*mut c_void, usize) -> i32,
++    release: unsafe extern "C" fn(*mut c_void, usize),
++    destroy: unsafe extern "C" fn(*mut c_void),
++    user_data: *mut c_void,
++    owns_user_data: AtomicBool,
++}
++
++unsafe impl Send for CMemoryPool {}
++unsafe impl Sync for CMemoryPool {}
++
++impl MemoryPool for CMemoryPool {
++    fn try_reserve(&self, bytes: usize) -> paimon::Result<()> {
++        if unsafe { (self.try_reserve)(self.user_data, bytes) } == 0 {
++            Ok(())
++        } else {
++            Err(paimon::Error::ResourceExhausted {
++                message: format!("external memory pool refused {bytes} bytes"),
++            })
++        }
++    }
++
++    fn release(&self, bytes: usize) {
++        unsafe { (self.release)(self.user_data, bytes) }
++    }
++}
++
++impl Drop for CMemoryPool {
++    fn drop(&mut self) {
++        if self.owns_user_data.load(Ordering::Acquire) {
++            unsafe { (self.destroy)(self.user_data) }
++        }
++    }
++}
++
++/// Create a context using a host pool. Zero omits the local cap, unlike create().
++/// Copies the callback table. On success Rust owns user_data and calls destroy once
++/// after all context clones and reservations are dropped. On error the caller
++/// retains ownership, and no callback is invoked.
++///
++/// # Safety
++/// callbacks must be readable or null. Its functions must be thread-safe and valid
++/// until destroy. user_data must remain valid for every callback, including destroy.
++#[no_mangle]
++pub unsafe extern "C" fn paimon_resource_context_create_with_pool(
++    memory_limit_bytes: usize,
++    callbacks: *const paimon_memory_pool_callbacks_v1,
++    user_data: *mut c_void,
++) -> paimon_result_resource_context {
++    let failure = |message: &str| paimon_result_resource_context {
++        context: std::ptr::null_mut(),
++        error: paimon_error::new(PaimonErrorCode::InvalidInput, message.to_owned()),
++    };
++    if callbacks.is_null() {
++        return failure("memory pool callbacks must not be null");
++    }
++    let callbacks = *callbacks;
++    let (Some(try_reserve), Some(release), Some(destroy)) =
++        (callbacks.try_reserve, callbacks.release, callbacks.destroy)
++    else {
++        return failure("memory pool callbacks must all be present");
++    };
++    let pool = Arc::new(CMemoryPool {
++        try_reserve,
++        release,
++        destroy,
++        user_data,
++        owns_user_data: AtomicBool::new(false),
++    });
++    let mut builder = ResourceContext::builder().memory_pool(pool.clone());
++    if memory_limit_bytes != 0 {
++        builder = builder.memory_limit(memory_limit_bytes);
++    }
++    match builder.build() {
++        Ok(resources) => {
++            let context = Box::into_raw(Box::new(paimon_resource_context {
++                inner: Box::into_raw(Box::new(resources)) as *mut c_void,
++            }));
++            pool.owns_user_data.store(true, Ordering::Release);
++            paimon_result_resource_context {
++                context,
++                error: std::ptr::null_mut(),
++            }
++        }
++        Err(error) => paimon_result_resource_context {
++            context: std::ptr::null_mut(),
++            error: paimon_error::from_paimon(error),
++        },
++    }
++}
++
+ /// Create a shared reader and writer reservation budget in bytes.
+ /// Zero rejects nonempty reservations.
+ #[no_mangle]
+@@ -87,3 +191,178 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod pool_tests {
++    use super::*;
++    use std::sync::atomic::AtomicUsize;
++
++    #[derive(Default)]
++    struct Host {
++        used: AtomicUsize,
++        limit: AtomicUsize,
++        destroyed: AtomicUsize,
++    }
++
++    unsafe extern "C" fn reserve(user_data: *mut c_void, bytes: usize) -> i32 {
++        let host = &*(user_data as *const Host);
++        host.used
++            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
++                used.checked_add(bytes)
++                    .filter(|total| *total <= host.limit.load(Ordering::SeqCst))
++            })
++            .map(|_| 0)
++            .unwrap_or(1)
++    }
++
++    unsafe extern "C" fn release(user_data: *mut c_void, bytes: usize) {
++        let host = &*(user_data as *const Host);
++        assert!(host.used.fetch_sub(bytes, Ordering::SeqCst) >= bytes);
++    }
++
++    unsafe extern "C" fn destroy(user_data: *mut c_void) {
++        let host = &*(user_data as *const Host);
++        host.destroyed.fetch_add(1, Ordering::SeqCst);
++    }
++
++    fn callbacks() -> paimon_memory_pool_callbacks_v1 {
++        paimon_memory_pool_callbacks_v1 {
++            try_reserve: Some(reserve),
++            release: Some(release),
++            destroy: Some(destroy),
++        }
++    }
++
++    unsafe fn create(host: &Host, limit: usize) -> *mut paimon_resource_context {
++        let result = paimon_resource_context_create_with_pool(
++            limit,
++            &callbacks(),
++            host as *const Host as *mut c_void,
++        );
++        assert!(result.error.is_null());
++        result.context
++    }
++
++    unsafe fn resources(context: *mut paimon_resource_context) -> ResourceContext {
++        (&*((*context).inner as *const ResourceContext)).clone()
++    }
++
++    #[test]
++    fn dynamic_limit_and_rejection_balance() {
++        let host = Host::default();
++        host.limit.store(64, Ordering::SeqCst);
++        unsafe {
++            let context = create(&host, 0);
++            let resources = resources(context);
++            let mut first = resources.reservation();
++            first.try_grow(64).unwrap();
++            let mut second = resources.reservation();
++            assert!(second.try_grow(128).is_err());
++            assert_eq!(host.used.load(Ordering::SeqCst), 64);
++            drop(first);
++            host.limit.store(1024, Ordering::SeqCst);
++            second.try_grow(128).unwrap();
++            host.limit.store(64, Ordering::SeqCst);
++            assert!(second.try_grow(1).is_err());
++            drop(second);
++            drop(resources);
++            paimon_resource_context_free(context);
++        }
++        assert_eq!(host.used.load(Ordering::SeqCst), 0);
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn reservation_outlives_context_and_clone() {
++        let host = Host::default();
++        host.limit.store(1024, Ordering::SeqCst);
++        unsafe {
++            let context = create(&host, 0);
++            let resources = resources(context);
++            let mut reservation = resources.reservation();
++            reservation.try_grow(64).unwrap();
++            drop(resources);
++            paimon_resource_context_free(context);
++            assert_eq!(host.used.load(Ordering::SeqCst), 64);
++            assert_eq!(host.destroyed.load(Ordering::SeqCst), 0);
++            drop(reservation);
++        }
++        assert_eq!(host.used.load(Ordering::SeqCst), 0);
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn independent_contexts_share_host_budget() {
++        let host = Host::default();
++        host.limit.store(100, Ordering::SeqCst);
++        unsafe {
++            let first_context = create(&host, 0);
++            let second_context = create(&host, 0);
++            let mut first = resources(first_context).reservation();
++            let mut second = resources(second_context).reservation();
++            first.try_grow(60).unwrap();
++            assert!(second.try_grow(60).is_err());
++            paimon_resource_context_free(first_context);
++            drop(first);
++            second.try_grow(60).unwrap();
++            paimon_resource_context_free(second_context);
++            drop(second);
++        }
++        assert_eq!(host.used.load(Ordering::SeqCst), 0);
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 2);
++    }
++
++    #[test]
++    fn invalid_callbacks_do_not_take_ownership() {
++        let host = Host::default();
++        unsafe {
++            let result = paimon_resource_context_create_with_pool(
++                0,
++                std::ptr::null(),
++                &host as *const Host as *mut c_void,
++            );
++            assert!(result.context.is_null());
++            assert!(!result.error.is_null());
++            crate::error::paimon_error_free(result.error);
++            let mut invalid = callbacks();
++            invalid.release = None;
++            let result = paimon_resource_context_create_with_pool(
++                0,
++                &invalid,
++                &host as *const Host as *mut c_void,
++            );
++            assert!(result.context.is_null());
++            assert!(!result.error.is_null());
++            crate::error::paimon_error_free(result.error);
++        }
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 0);
++    }
++
++    #[test]
++    fn uncommitted_pool_drop_does_not_destroy() {
++        let host = Host::default();
++        drop(CMemoryPool {
++            try_reserve: reserve,
++            release,
++            destroy,
++            user_data: &host as *const Host as *mut c_void,
++            owns_user_data: AtomicBool::new(false),
++        });
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 0);
++    }
++
++    #[test]
++    fn local_cap_rejects_without_charging_host() {
++        let host = Host::default();
++        host.limit.store(1024, Ordering::SeqCst);
++        unsafe {
++            let context = create(&host, 32);
++            let mut reservation = resources(context).reservation();
++            assert!(reservation.try_grow(64).is_err());
++            assert_eq!(host.used.load(Ordering::SeqCst), 0);
++            drop(reservation);
++            paimon_resource_context_free(context);
++        }
++        assert_eq!(host.destroyed.load(Ordering::SeqCst), 1);
++    }
++}

@@ -43,6 +43,7 @@
 #include "format_v2/column_data.h"
 #include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "gen_cpp/PlanNodes_types.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "util/url_coding.h"
@@ -92,6 +93,7 @@ protected:
         _scan_params.__set_paimon_table_desc(make_table_descriptor());
         _query_options.__set_batch_size(3);
         _runtime_state = RuntimeState::create_unique(_query_options, _query_globals);
+        _runtime_state->init_mem_trackers("paimon-rust-reader-ut");
     }
 
     Status init_reader_with_count(PaimonRustTableReader* reader,
@@ -105,6 +107,33 @@ protected:
                              .scanner_profile = nullptr,
                              .push_down_agg_type = TPushAggOp::type::COUNT,
                              .push_down_count_columns = std::move(count_columns)});
+    }
+
+    void prepare_local_fixture(SplitReadOptions* options) {
+        const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
+        const auto read_file = [](const std::filesystem::path& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input),
+                               std::istreambuf_iterator<char>());
+        };
+        auto split = read_file(fixture / "split.bin");
+        const auto placeholder = split.find("__BUCKET__");
+        ASSERT_NE(placeholder, std::string::npos);
+        ASSERT_GE(placeholder, 2);
+        const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
+        ASSERT_LT(bucket.size(), 65536);
+        const std::string length = {static_cast<char>(bucket.size() >> 8),
+                                    static_cast<char>(bucket.size() & 0xff)};
+        split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
+        std::string encoded;
+        base64_encode(split, &encoded);
+        _scan_params.paimon_table_desc.__set_table_path(
+                std::filesystem::canonical(fixture).string());
+        _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
+        options->current_range = make_rust_range();
+        options->current_range.table_format_params.paimon_params.__set_paimon_split(encoded);
+        options->current_split_format = FileFormat::JNI;
+        options->all_runtime_filters_applied = true;
     }
 
     TFileScanRangeParams _scan_params;
@@ -253,6 +282,46 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
         ASSERT_TRUE(reader.abort_split().ok());
     }
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(PaimonRustTableReaderTest, MemoryPoolUsesUpdatedLimitOnTheSameReader) {
+    SplitReadOptions options;
+    ASSERT_NO_FATAL_FAILURE(prepare_local_fixture(&options));
+    const auto value_column = make_column("v", std::make_shared<DataTypeString>());
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &_scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = nullptr})
+                        .ok());
+    auto tracker = _runtime_state->query_mem_tracker();
+    tracker->set_limit(0);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    Block block(
+            {ColumnWithTypeAndName(_projected_column.type->create_column(), _projected_column.type,
+                                   "k"),
+             ColumnWithTypeAndName(value_column.type->create_column(), value_column.type, "v")});
+    bool eos = false;
+    const auto denied = reader.get_block(&block, &eos);
+    EXPECT_TRUE(denied.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << denied;
+    EXPECT_NE(denied.to_string().find("external memory pool refused"), std::string::npos);
+    ASSERT_TRUE(reader.abort_split().ok());
+    tracker->set_limit(64 * 1024 * 1024);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    size_t rows = 0;
+    eos = false;
+    while (!eos) {
+        const auto status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(status.ok()) << status;
+        rows += block.rows();
+    }
+    EXPECT_EQ(rows, 65);
+    EXPECT_GT(tracker->peak_consumption(), 0);
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): keep one reader's abort/reopen lifecycle together.
