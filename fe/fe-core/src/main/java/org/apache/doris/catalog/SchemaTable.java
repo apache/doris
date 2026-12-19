@@ -783,6 +783,7 @@ public class SchemaTable extends Table {
                             .column("CREATE_TIME", ScalarType.createType(PrimitiveType.DATETIME))
                             .column("UPDATE_TIME", ScalarType.createType(PrimitiveType.DATETIME))
                             .column("IS_OVERLAP", ScalarType.createType(PrimitiveType.BOOLEAN))
+                            .column("COMPRESSION_TYPE", ScalarType.createStringType())
                             .build())
             )
             .put("view_dependency",

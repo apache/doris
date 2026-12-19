@@ -19,6 +19,7 @@
 
 #include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/olap_common.pb.h>
+#include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -44,6 +45,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_schema.h"
 
 namespace doris {
 class Block;
@@ -62,6 +64,7 @@ struct TabletInfoSnapshot {
     int64_t row_size = 0;
     int32_t compaction_score = 0;
     std::string compress_kind;
+    std::string compression_type;
     bool is_used = false;
     bool is_alter_failed = false;
     int64_t create_time = 0;
@@ -92,6 +95,7 @@ std::vector<SchemaScanner::ColumnDesc> SchemaTabletsScanner::_s_tbls_columns = {
         {"CREATE_TIME", TYPE_DATETIME, sizeof(int64_t), true},
         {"UPDATE_TIME", TYPE_DATETIME, sizeof(int64_t), true},
         {"IS_OVERLAP", TYPE_BOOLEAN, sizeof(bool), true},
+        {"COMPRESSION_TYPE", TYPE_STRING, sizeof(StringRef), true},
 };
 
 SchemaTabletsScanner::SchemaTabletsScanner()
@@ -165,6 +169,10 @@ Status SchemaTabletsScanner::_fill_block_impl(Block* block) {
             snapshot.num_columns = static_cast<int64_t>(tablet_meta->tablet_columns_num());
             snapshot.row_size = static_cast<int64_t>(tablet->row_size());
             snapshot.compress_kind = CompressKind_Name(tablet->compress_kind());
+            // The page codec segments are written with. COMPRESS_KIND is a separate, older
+            // metadata field that is always COMPRESS_LZ4.
+            snapshot.compression_type = segment_v2::CompressionTypePB_Name(
+                    tablet_meta->tablet_schema()->compression_type());
             snapshot.is_used = [&tablet]() {
                 if (config::is_cloud_mode()) {
                     return true;
@@ -267,6 +275,9 @@ Status SchemaTabletsScanner::_fill_block_impl(Block* block) {
 
         // IS_OVERLAP
         SchemaScannerHelper::insert_bool_value(17, snapshot.is_overlap, block);
+
+        // COMPRESSION_TYPE
+        SchemaScannerHelper::insert_string_value(18, snapshot.compression_type, block);
     }
 
     return Status::OK();
