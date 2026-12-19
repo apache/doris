@@ -26,6 +26,7 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.OlapTableWrapper.PartitionScanState;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
@@ -55,7 +56,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.planner.OlapScanNode;
-import org.apache.doris.tso.TSOTimestamp;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -241,9 +241,9 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         if (!table.hasChangelogTtl()) {
             return offsetMap;
         }
-        long cutoffTso = TSOTimestamp.calculateCutoff(
-                cascadesContext.getStatementContext().getChangelogReferenceTso(),
-                table.getChangelogConfig().getTtlSeconds());
+        long referenceTso = cascadesContext.getStatementContext().getChangelogReferenceTso();
+        Long cutoffTso = StreamResumabilityChecker.calculateCutoffTso(table, referenceTso);
+        Preconditions.checkArgument(cutoffTso != null, "Invalid changelog reference TSO: %s", referenceTso);
         // An expired start is rejected for MIN_DELTA and clipped to the first retained TSO otherwise. An IVM read
         // rejects it whatever its scan type: a duplicate-key base table is read APPEND_ONLY, and a clipped start
         // would skip the rows written between the offset and the cutoff while the refresh succeeds. The rejection
