@@ -28,6 +28,7 @@ import com.google.gson.annotations.SerializedName;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -52,11 +53,14 @@ public class TableAddOrDropInvertedIndicesInfo implements Writable {
     private long jobId;
     @SerializedName(value = "rawSql")
     private String rawSql;
+    // Ids of the added indexes that BUILD IMMEDIATE builds for the existing data; absent in older records.
+    @SerializedName(value = "buildIndexIds")
+    private List<Long> buildIndexIds;
 
     public TableAddOrDropInvertedIndicesInfo(String rawSql, long dbId, long tableId,
             Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> indexes,
             List<Index> alterInvertedIndexes, boolean isDropInvertedIndex,
-            long jobId) {
+            long jobId, List<Long> buildIndexIds) {
         this.rawSql = rawSql;
         this.dbId = dbId;
         this.tableId = tableId;
@@ -65,6 +69,7 @@ public class TableAddOrDropInvertedIndicesInfo implements Writable {
         this.alterInvertedIndexes = alterInvertedIndexes;
         this.isDropInvertedIndex = isDropInvertedIndex;
         this.jobId = jobId;
+        this.buildIndexIds = buildIndexIds;
     }
 
     public long getDbId() {
@@ -93,6 +98,10 @@ public class TableAddOrDropInvertedIndicesInfo implements Writable {
 
     public long getJobId() {
         return jobId;
+    }
+
+    public List<Long> getBuildIndexIds() {
+        return buildIndexIds == null ? Collections.emptyList() : buildIndexIds;
     }
 
     public String toJson() {
@@ -125,7 +134,8 @@ public class TableAddOrDropInvertedIndicesInfo implements Writable {
                 && indexes.equals(info.indexes)
                 && alterInvertedIndexes.equals(info.alterInvertedIndexes)
                 && isDropInvertedIndex == info.isDropInvertedIndex
-                && jobId == info.jobId);
+                && jobId == info.jobId
+                && getBuildIndexIds().equals(info.getBuildIndexIds()));
     }
 
     @Override
@@ -138,6 +148,7 @@ public class TableAddOrDropInvertedIndicesInfo implements Writable {
         sb.append(" alterInvertedIndexes: ").append(alterInvertedIndexes);
         sb.append(" isDropInvertedIndex: ").append(isDropInvertedIndex);
         sb.append(" jobId: ").append(jobId);
+        sb.append(" buildIndexIds: ").append(getBuildIndexIds());
         return sb.toString();
     }
 }

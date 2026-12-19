@@ -631,6 +631,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 // add db to catalog
                 fullNameToDb.put(db.getFullName(), db);
                 idToDb.put(db.getId(), db);
+                watchPendingIndexBuilds(db);
                 // log
                 RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
                 Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
@@ -687,6 +688,7 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             Env.getCurrentRecycleBin().recoverPartition(db.getId(), olapTable, partitionName,
                                                             partitionId, newPartitionName);
+            Env.getCurrentEnv().getSchemaChangeHandler().watchPendingIndexBuilds(db.getId(), olapTable);
         } finally {
             olapTable.writeUnlock();
         }
@@ -721,7 +723,18 @@ public class InternalCatalog implements CatalogIf<Database> {
         replayCreateDb(db, newDbName);
         db.unmarkDropped();
         registerDbFunctionsToNereids(db);
+        watchPendingIndexBuilds(db);
         LOG.info("replay recover db[{}]", dbId);
+    }
+
+    // Tables of a recovered database can hold pending BUILD IMMEDIATE builds that the master stopped looking at
+    // while the database was in the recycle bin.
+    private void watchPendingIndexBuilds(Database db) {
+        for (Table table : db.getTables()) {
+            if (table.isManagedTable()) {
+                Env.getCurrentEnv().getSchemaChangeHandler().watchPendingIndexBuilds(db.getId(), (OlapTable) table);
+            }
+        }
     }
 
     private void registerDbFunctionsToNereids(Database db) {
@@ -2213,6 +2226,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         try {
             Env.getCurrentRecycleBin().replayRecoverPartition(olapTable, info.getPartitionId(),
                     info.getNewPartitionName());
+            Env.getCurrentEnv().getSchemaChangeHandler().watchPendingIndexBuilds(db.getId(), olapTable);
         } finally {
             olapTable.writeUnlock();
         }

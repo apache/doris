@@ -3849,10 +3849,11 @@ public class SessionVariable implements Serializable, Writable {
         return enableESParallelScroll;
     }
 
-    @VarAttrDef.VarAttr(name = ENABLE_ADD_INDEX_FOR_NEW_DATA, needForward = true, description = "Whether to enable add "
-            + "index mode that only affects new data, "
-            + "when enabled new indexes only affect subsequently written data, "
-            + "when disabled rebuild indexes for all data")
+    @VarAttrDef.VarAttr(name = ENABLE_ADD_INDEX_FOR_NEW_DATA, needForward = true, description = "Deprecated, use "
+            + "ADD INDEX ... BUILD DEFERRED or BUILD IMMEDIATE instead. It only affects an ADD INDEX or CREATE INDEX "
+            + "without a BUILD clause: when enabled, the index covers only data written afterwards where the index "
+            + "type allows it; when disabled, only INVERTED and ANN indexes in local mode do so, and other indexes "
+            + "are built for the existing data as well")
     public boolean enableAddIndexForNewData = false;
 
     @VarAttrDef.VarAttr(name = HNSW_EF_SEARCH, needForward = true,

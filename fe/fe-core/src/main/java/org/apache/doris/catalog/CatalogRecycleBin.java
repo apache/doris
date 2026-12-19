@@ -1012,6 +1012,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             // Only olap table need recover dynamic partition, other table like jdbc odbc view.. do not need it
             if (table.isManagedTable()) {
                 DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), (OlapTable) table, isReplay);
+                Env.getCurrentEnv().getSchemaChangeHandler().watchPendingIndexBuilds(db.getId(), (OlapTable) table);
             }
         } finally {
             table.writeUnlock();

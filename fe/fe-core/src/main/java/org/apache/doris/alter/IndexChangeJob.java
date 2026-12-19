@@ -58,6 +58,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
+import java.util.stream.Collectors;
 
 
 public class IndexChangeJob implements Writable {
@@ -123,9 +124,7 @@ public class IndexChangeJob implements Writable {
     @SerializedName(value = "idxs")
     private List<Index> idxList = null;
 
-    public IndexChangeJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs, int schemaVersion,
-            List<Column> colList, List<Index> indexList)
-            throws Exception {
+    private IndexChangeJob(long jobId, long dbId, long tableId, String tableName) {
         this.jobId = jobId;
         this.dbId = dbId;
         this.tableId = tableId;
@@ -133,11 +132,30 @@ public class IndexChangeJob implements Writable {
 
         this.createTimeMs = System.currentTimeMillis();
         this.jobState = JobState.WAITING_TXN;
+    }
+
+    public IndexChangeJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs, int schemaVersion,
+            List<Column> colList, List<Index> indexList)
+            throws Exception {
+        this(jobId, dbId, tableId, tableName);
         this.watershedTxnId = Env.getCurrentGlobalTransactionMgr().getNextTransactionId();
         this.timeoutMs = timeoutMs;
         this.schemaVersion = schemaVersion;
         this.colList = colList;
         this.idxList = indexList;
+    }
+
+    // No job was recovered for this partition. Journal only the terminal state, without allocating a transaction.
+    static IndexChangeJob cancelMissingBuild(long dbId, OlapTable table, Partition partition, Index index) {
+        IndexChangeJob job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), dbId, table.getId(), table.getName());
+        job.setOriginIndexId(table.getBaseIndexId());
+        job.setPartitionId(partition.getId());
+        job.setPartitionName(partition.getName());
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        // This job has never been scheduled, so there are no tasks to remove from the agent queue.
+        job.markCancelled("Missing BUILD IMMEDIATE job after a possible FE master change or restart."
+                + " Retry with BUILD INDEX.");
+        return job;
     }
 
     public long getJobId() {
@@ -166,6 +184,10 @@ public class IndexChangeJob implements Writable {
 
     public void setOriginIndexId(long originIndexId) {
         this.originIndexId = originIndexId;
+    }
+
+    public List<Long> getAlterInvertedIndexIds() {
+        return alterInvertedIndexes.stream().map(Index::getIndexId).collect(Collectors.toList());
     }
 
     public void setAlterInvertedIndexInfo(boolean isDropOp, List<Index> alterInvertedIndexes) {
@@ -475,7 +497,11 @@ public class IndexChangeJob implements Writable {
         }
 
         cancelInternal();
+        markCancelled(errMsg);
+        return true;
+    }
 
+    private void markCancelled(String errMsg) {
         jobState = JobState.CANCELLED;
         this.errMsg = errMsg;
         this.finishedTimeMs = System.currentTimeMillis();
@@ -483,7 +509,6 @@ public class IndexChangeJob implements Writable {
             Env.getCurrentEnv().getEditLog().logIndexChangeJob(this);
         }
         LOG.info("cancel index job {}, err: {}", jobId, errMsg);
-        return true;
     }
 
     private void cancelInternal() {
