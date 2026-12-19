@@ -85,6 +85,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -1048,8 +1049,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     public Plan visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, NormalizeContext context) {
         IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
         Plan newChild = sink.child().accept(this, context);
+        List<NamedExpression> sinkOutputs = alignResultSinkOutputsWithMtmv(sink.getOutputExprs());
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink));
+                rewriteOutputsWithIvmHiddenColumns(newChild, sinkOutputs, context.isFirstNonSink));
 
         List<Slot> childKeys = useFullKeys ? identityKeysByNode.get(newChild) : null;
         List<Slot> sinkKeys = new ArrayList<>();
@@ -1085,6 +1087,36 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             rewriteResult.setIdentityKeySlots(sinkKeys);
         }
         return result;
+    }
+
+    /**
+     * When normalizing a {@link LogicalResultSink} against an existing MV (such as
+     * {@code REFRESH ... INCREMENTAL WITH DRY RUN}), {@code BindExpression} skips
+     * {@code InferPlanOutputAlias} because the statement is a query, leaving unnamed expressions
+     * with raw expression names instead of the MV's physical column names. Rename each visible
+     * output slot positionally to the MV's visible column name (preserving ExprId) so downstream
+     * state rebinding and delta finalization see the MV's actual column names.
+     */
+    private List<NamedExpression> alignResultSinkOutputsWithMtmv(List<NamedExpression> outputs) {
+        MTMV mtmv = ivmRewriteContext.getMtmv();
+        if (mtmv == null) {
+            return outputs;
+        }
+        List<Column> visibleColumns = mtmv.getBaseSchema(false);
+        if (visibleColumns.size() != outputs.size()) {
+            return outputs;
+        }
+        List<NamedExpression> aligned = new ArrayList<>(outputs.size());
+        for (int i = 0; i < outputs.size(); i++) {
+            NamedExpression output = outputs.get(i);
+            String mvColName = visibleColumns.get(i).getName();
+            if (output instanceof Slot && !mvColName.equals(output.getName())) {
+                aligned.add(((Slot) output).withName(mvColName));
+            } else {
+                aligned.add(output);
+            }
+        }
+        return aligned;
     }
 
     @Override
@@ -1317,11 +1349,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * first incremental refresh of an otherwise accepted MV. Failing here instead keeps the failure
      * attached to the statement that produced the layout: CREATE MATERIALIZED VIEW, or a refresh
      * re-normalizing the same query SQL.
-     *
-     * <p>Targets whose visible column the analyzer stores under a generated name (an unnamed aggregate
-     * such as {@code SUM(v1)} is stored as {@code __sum_1}) are skipped: their state column name cannot
-     * be mapped from the plan at all, so their incremental refresh was never maintainable and the check
-     * has nothing to compare against. Their hidden state columns are still checked.
      */
     private void validateAggStateColumnsPersisted(Plan normalizedPlan) {
         IvmAggMeta aggMeta = rewriteResult.getAggMeta();
@@ -1339,16 +1366,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
-        // A visible column the analyzer stores under a generated name (an unnamed aggregate such as
-        // COUNT(v1), or a hidden state column the pool shared with it) cannot be checked by name: the MV
-        // renames it after normalize, so its incremental refresh was never maintainable.
-        Set<String> generatedColumnNames = aggMeta.getAggTargets().stream()
-                .filter(IvmAggTarget::visibleColumnNameIsGenerated)
-                .map(target -> target.getVisibleSlot().getName())
-                .collect(Collectors.toSet());
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             if (aggFunctionRegistry.visibleColumnHoldsValueState(target)) {
                 requiredStateSlots.add(target.getValueStateSlot() != null
@@ -1357,8 +1377,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             requiredStateSlots.addAll(target.getHiddenStateSlots().values());
         }
         for (Slot stateSlot : requiredStateSlots) {
-            if (!persistedColumns.contains(stateSlot.getName())
-                    && !generatedColumnNames.contains(stateSlot.getName())) {
+            if (!persistedColumns.contains(stateSlot.getName())) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM normalization error: aggregate state column '" + stateSlot.getName()
                                 + "' is missing from the normalized MV output, so incremental refresh"
