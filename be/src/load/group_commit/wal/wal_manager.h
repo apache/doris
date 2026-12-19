@@ -26,13 +26,16 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 
 #include "common/config.h"
+#include "io/fs/path.h"
 #include "load/group_commit/wal/wal_dirs_info.h"
 #include "load/group_commit/wal/wal_table.h"
 #include "load/group_commit/wal/wal_writer.h"
@@ -106,6 +109,10 @@ private:
     Status _init_wal_dirs();
     Status _init_wal_dirs_info();
     Status _update_wal_dir_info_thread();
+
+    // Create the database and table directories as needed and persist both entries beneath the WAL root.
+    Status _create_and_sync_wal_table_dir(const io::Path& table_dir);
+    Status _create_and_sync_wal_root(const std::string& wal_dir);
 
     // scan all wal files under storage path
     Status _scan_wals(const std::string& wal_path, std::vector<ScanWalInfo>& res);
