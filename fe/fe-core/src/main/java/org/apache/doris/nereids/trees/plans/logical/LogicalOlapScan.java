@@ -21,7 +21,6 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.stream.BaseTableStream;
@@ -1334,9 +1333,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         if (!scanParams.isPresent() || !scanParams.get().incrementalRead()) {
             return false;
         }
-        OlapTable source = table instanceof OlapChangelogTableWrapper
-                ? ((OlapChangelogTableWrapper) table).getOriginTable() : getTable();
-        TChangelogScanType mode = OlapScanNode.parseChangelogScanType(scanParams.get(), source);
+        TChangelogScanType mode = OlapScanNode.parseChangelogScanType(scanParams.get(), getTable());
         return mode == TChangelogScanType.DETAIL || mode == TChangelogScanType.MIN_DELTA;
     }
 

@@ -2953,21 +2953,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     private boolean shouldUseRowStore(Relation rel, List<Slot> lazySlots) {
-        boolean useRowStore = false;
-        if (rel instanceof PhysicalOlapScan) {
-            OlapTable olapTable = ((PhysicalOlapScan) rel).getTable();
-            useRowStore = olapTable.storeRowColumn()
-                    && CollectionUtils.isEmpty(olapTable.getTableProperty().getCopiedRowStoreColumns());
+        if (!(rel instanceof PhysicalOlapScan)) {
+            return false;
         }
-        return useRowStore && canUseRowStoreForLazySlots(lazySlots)
-                && !hasNestedAccessPaths(rel, lazySlots);
-    }
-
-    private boolean hasNestedAccessPaths(Relation rel, List<Slot> lazySlots) {
+        OlapTable table = ((PhysicalOlapScan) rel).getTable();
+        if (!table.storeRowColumn() || !CollectionUtils.isEmpty(table.getTableProperty().getCopiedRowStoreColumns())
+                || !canUseRowStoreForLazySlots(lazySlots)) {
+            return false;
+        }
         Set<Integer> lazyColumnUniqueIds = new HashSet<>();
         for (Slot lazySlot : lazySlots) {
-            SlotReference slotReference = (SlotReference) lazySlot;
-            lazyColumnUniqueIds.add(slotReference.getOriginalColumn().get().getUniqueId());
+            Column column = ((SlotReference) lazySlot).getOriginalColumn().get();
+            // Old row-store documents lack newly added UIDs. Column fetch preserves schema
+            // defaults (including the empty string) without disabling lazy materialization.
+            if (table instanceof OlapTableWrapper && column.hasDefaultValue()) {
+                return false;
+            }
+            lazyColumnUniqueIds.add(column.getUniqueId());
         }
         for (Slot outputSlot : rel.getOutput()) {
             if (outputSlot instanceof SlotReference) {
@@ -2975,11 +2977,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 if (slotReference.getOriginalColumn().isPresent()
                         && lazyColumnUniqueIds.contains(slotReference.getOriginalColumn().get().getUniqueId())
                         && hasNestedAccessPaths(slotReference)) {
-                    return true;
+                    return false;
                 }
             }
         }
-        return false;
+        return true;
     }
 
     private boolean hasNestedAccessPaths(SlotReference slotReference) {
@@ -3228,8 +3230,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             preserveChangelogSemanticSlots(scanNode, requiredSlotIds);
             return;
         }
-        if (scanNode.getOlapTable() instanceof OlapTableWrapper
-                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)) {
+        if (!(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper) && scanNode.hasPartitionTsoBounds()) {
             preserveSnapshotCommitTsoSlot(scanNode, requiredSlotIds);
         }
         preserveMergeSequenceSlots(scanNode, requiredSlotIds, requireSequenceForLazyMaterialization);
@@ -3263,7 +3264,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private void preserveChangelogSemanticSlots(OlapScanNode scanNode, Set<SlotId> requiredSlotIds) {
         OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) scanNode.getOlapTable();
         TChangelogScanType scanType = OlapScanNode.parseChangelogScanType(
-                scanNode.getScanParams(), wrapper.getOriginTable());
+                scanNode.getScanParams(), wrapper);
         if (scanType == TChangelogScanType.NONE) {
             return;
         }
@@ -3275,6 +3276,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         slot -> slot.getColumn().getName(), slot -> slot, (left, right) -> left));
 
         preserveStorageSlot(slotByName.get(Column.CHANGELOG_TSO_COL), requiredSlotIds);
+        if (scanType == TChangelogScanType.SNAPSHOT_BEFORE) {
+            preserveStorageSlot(slotByName.get(Column.CHANGELOG_PREV_COMMIT_TSO_COL), requiredSlotIds);
+            return;
+        }
         preserveStorageSlot(slotByName.get(Column.CHANGELOG_OP_COL), requiredSlotIds);
         if (scanType == TChangelogScanType.APPEND_ONLY) {
             return;

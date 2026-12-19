@@ -74,6 +74,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.TableGener
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.table.Changelog;
 import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.PluginMetadataTable;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
@@ -1992,6 +1993,9 @@ public class BindExpression implements AnalysisRuleFactory {
             sqlCacheContext.get().setCannotProcessExpression(true);
         }
         TableValuedFunction tableValuedFunction = (TableValuedFunction) bound;
+        if (tableValuedFunction instanceof Changelog) {
+            statementContext.addPlannerHook(DecodeChangelogPredecessor.INSTANCE);
+        }
         if (!(tableValuedFunction instanceof ExternalSearch)) {
             return new LogicalTVFRelation(unboundTVFRelation.getRelationId(), tableValuedFunction, ImmutableList.of());
         }

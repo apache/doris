@@ -338,6 +338,13 @@ Status BaseRowsetBuilder::submit_calc_delete_bitmap_task() {
         }
     }
 
+    // Historical values were probed at flush. Leave newer rowsets in the publish delta so
+    // a concurrent full-row upsert is rewritten with its actual predecessor. Commit-time
+    // bitmap calculation alone would advance _rowset_ids without replacing that BEFORE.
+    if (!_attach_rowset_ids.empty() && _changelog_column_mappings->need_historical_value()) {
+        return Status::OK();
+    }
+
     // For partial update, we need to fill in the entire row of data, during the calculation
     // of the delete bitmap. This operation is resource-intensive, and we need to minimize
     // the number of times it occurs. Therefore, we skip this operation here.
@@ -578,7 +585,6 @@ Status GroupRowsetBuilder::init() {
     RETURN_IF_ERROR(RowsetFactory::create_empty_group_rowset_writer(&group_writer));
     group_writer->set_data_writer(_txn_rs_builder->rowset_writer());
     group_writer->set_changelog_writer(_changelog_rowset_builder->rowset_writer());
-    RETURN_IF_ERROR(group_writer->init(_txn_rs_builder->rowset_writer()->context()));
 
     {
         const auto& data_ctx = _txn_rs_builder->rowset_writer()->context();
@@ -591,8 +597,6 @@ Status GroupRowsetBuilder::init() {
         }
         RETURN_IF_ERROR(changelog::resolve_layout(
                 data_ctx.tablet_schema, changelog_ctx.tablet_schema, *mapping, &cfg.layout));
-        cfg.write_before = cfg.layout->need_historical_value;
-        cfg.source.tablet_schema = data_ctx.tablet_schema;
         cfg.source.partial_update_info = data_ctx.partial_update_info;
         cfg.source.mow_context = data_ctx.mow_context;
         cfg.source.is_transient_rowset_writer = data_ctx.is_transient_rowset_writer;
@@ -600,6 +604,7 @@ Status GroupRowsetBuilder::init() {
         cfg.source.base_tablet = _txn_rs_builder->tablet_sptr();
     }
 
+    RETURN_IF_ERROR(group_writer->init(_txn_rs_builder->rowset_writer()->context()));
     _rowset_writer = std::move(group_writer);
     _is_init = true;
     return Status::OK();

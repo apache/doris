@@ -349,6 +349,19 @@ Status OlapScanner::_open_impl(RuntimeState* state) {
 }
 
 Status OlapScanner::_init_tso_predicates() {
+    if (_tablet_reader_params.changelog_scan_type == TChangelogScanType::SNAPSHOT_BEFORE) {
+        // A partition whose consumed TSO is S has start_tso = nextTso(S).
+        // An update at T contributes its old row only when prev_tso <= S < T.
+        const auto& read_schema = _tablet_reader_params.read_schema;
+        const int32_t ordinal = read_schema->prev_commit_tso_ordinal();
+        if (!_start_tso || !_end_tso || ordinal < 0) {
+            return Status::InvalidArgument("snapshot BEFORE scan requires both bounds and {}",
+                                           CHANGELOG_PREV_COMMIT_TSO_COL);
+        }
+        _tablet_reader_params.predicates.push_back(create_comparison_predicate<PredicateType::LT>(
+                ordinal, CHANGELOG_PREV_COMMIT_TSO_COL, read_schema->data_type(ordinal),
+                Field::create_field<TYPE_BIGINT>(*_start_tso), false));
+    }
     if (!_start_tso.has_value() && !_end_tso.has_value()) {
         return Status::OK();
     }
@@ -736,7 +749,7 @@ Status OlapScanner::_init_changelog_read_mappings(const TOlapScanNode& scan_node
         }
     }
     RETURN_IF_ERROR(read_schema.init_changelog_column_mappings(tablet_schema, pairs));
-    if (scan_type != TChangelogScanType::NONE &&
+    if (scan_type != TChangelogScanType::NONE && scan_type != TChangelogScanType::SNAPSHOT_BEFORE &&
         (read_schema.tso_ordinal() < 0 || read_schema.op_ordinal() < 0)) {
         return Status::InvalidArgument("Changelog scan requires TSO and OP columns");
     }
@@ -748,7 +761,8 @@ Status OlapScanner::_init_changelog_read_mappings(const TOlapScanNode& scan_node
         for (ColumnId cid = 0; cid < tablet_schema.num_columns(); ++cid) {
             if (static_cast<int32_t>(cid) == tablet_schema.changelog_tso_col_idx() ||
                 static_cast<int32_t>(cid) == tablet_schema.changelog_lsn_col_idx() ||
-                static_cast<int32_t>(cid) == tablet_schema.changelog_op_col_idx()) {
+                static_cast<int32_t>(cid) == tablet_schema.changelog_op_col_idx() ||
+                tablet_schema.column(cid).name() == CHANGELOG_PREV_COMMIT_TSO_COL) {
                 continue;
             }
             const auto& column = tablet_schema.column(cid);
