@@ -206,9 +206,6 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
                 }
                 dataType = VariantType.resolveForNewColumn(analyzedSlots.get(i), exprDefinitions, ctx, false);
             }
-            if (dataType.isVarBinaryType()) {
-                throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
-            }
             if (i == 0 && dataType.isStringType()) {
                 // first column of olap table can not be string type.
                 // So change it to varchar type.
