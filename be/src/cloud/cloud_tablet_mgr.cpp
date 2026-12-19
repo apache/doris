@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <chrono>
 #include <set>
+#include <shared_mutex>
+#include <unordered_map>
 #include <utility>
 
 #include "cloud/cloud_cluster_info.h"
@@ -313,6 +315,58 @@ void CloudTabletMgr::erase_tablet(int64_t tablet_id) {
     auto tablet_id_str = std::to_string(tablet_id);
     CacheKey key(tablet_id_str.data(), tablet_id_str.size());
     _cache->erase(key);
+}
+
+void CloudTabletMgr::recycle_cached_data_on_drop(const std::vector<RowsetSharedPtr>& rowsets) {
+    std::vector<RowsetSharedPtr> deferred;
+    CloudTablet::recycle_cached_data(rowsets, &deferred);
+    // Most drops have no active readers and need no work from vacuum.
+    if (!deferred.empty()) {
+        LOG_INFO("defer cache cleanup for dropped tablet")
+                .tag("tablet_id", deferred.front()->rowset_meta()->tablet_id())
+                .tag("num_rowsets", deferred.size());
+        std::lock_guard lock(_dropped_rowsets_lock);
+        _dropped_rowsets.insert(deferred.begin(), deferred.end());
+    }
+}
+
+void CloudTabletMgr::vacuum_dropped_rowsets(const CountDownLatch& stop_latch) {
+    std::unordered_map<int64_t, std::vector<RowsetSharedPtr>> ready;
+    {
+        std::lock_guard lock(_dropped_rowsets_lock);
+        std::erase_if(_dropped_rowsets, [&](const auto& rs) {
+            // The old tablet, query or compaction can outlive the DROP callback.
+            if (rs.use_count() != 1) {
+                return false;
+            }
+            ready[rs->rowset_meta()->tablet_id()].push_back(rs);
+            return true;
+        });
+    }
+
+    for (auto& [tablet_id, rowsets] : ready) {
+        // Stop between tablets if shutdown starts during a large cleanup.
+        if (stop_latch.count() <= 0) {
+            break;
+        }
+        // A reload can create another Rowset for the same cache keys. Leave those
+        // keys to the new tablet. Never take a tablet lock under the queue lock.
+        if (auto tablet = get_tablet_if_cached(tablet_id)) {
+            std::shared_lock lock(tablet->get_header_lock());
+            std::erase_if(rowsets, [&](const auto& rs) {
+                auto current = tablet->get_rowset_by_version(rs->version(), true);
+                return current && current->rowset_id() == rs->rowset_id();
+            });
+        }
+
+        auto recycled = CloudTablet::recycle_cached_data(rowsets);
+        // A reload may have claimed every rowset in this batch.
+        if (!recycled.empty()) {
+            LOG_INFO("finished deferred cache cleanup for dropped tablet")
+                    .tag("tablet_id", tablet_id)
+                    .tag("num_rowsets", recycled.size());
+        }
+    }
 }
 
 void CloudTabletMgr::vacuum_stale_rowsets(const CountDownLatch& stop_latch) {
