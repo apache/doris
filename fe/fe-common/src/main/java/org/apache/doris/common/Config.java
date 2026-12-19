@@ -3461,6 +3461,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static String deploy_mode = "";
 
+    @ConfField(sensitive = true,
+            description = "Operations HTTP token for node-local http_token rotation endpoints.")
+    public static volatile String http_token = "";
+
     // compatibily with elder version.
     // cloud_unique_id has higher priority than cluster_id.
     @ConfField

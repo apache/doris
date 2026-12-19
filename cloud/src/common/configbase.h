@@ -189,4 +189,14 @@ std::string show_config(const std::string& conf_name);
 std::pair<bool, std::string> update_config(const std::string& configs, bool persist,
                                            const std::string& custom_conf_path);
 
+void set_base_conf_path(const std::string& conf_path);
+std::string get_base_conf_path();
+
+// Read a single string config from effective config files (base conf overlaid by custom conf if
+// present) without mutating or reloading unrelated in-memory configs.
+// Returns false on file read/parse failure; otherwise sets *found to whether key exists.
+bool read_effective_string_config(const std::string& key, std::string* value, bool* found,
+                                  const std::string& base_conf_path = "",
+                                  const std::string& custom_conf_path = "");
+
 } // namespace doris::cloud::config
