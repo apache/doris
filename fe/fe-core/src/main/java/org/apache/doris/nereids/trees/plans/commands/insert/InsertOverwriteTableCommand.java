@@ -258,12 +258,21 @@ public class InsertOverwriteTableCommand extends Command
                 InternalDatabaseUtil
                         .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ConnectContext.get());
                 // check auth
+                ConnectContext currentCtx = ConnectContext.get();
+                boolean isInternalMvRefresh = targetTable instanceof MTMV
+                        && currentCtx != null
+                        && currentCtx.getState().isInternal()
+                        && currentCtx.getStatementContext() != null
+                        && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTable.getId()
+                        && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+                PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
                 if (!Env.getCurrentEnv().getAccessManager()
-                        .checkTblPriv(ConnectContext.get(), targetTable.getDatabase().getCatalog().getName(),
+                        .checkTblPriv(currentCtx, targetTable.getDatabase().getCatalog().getName(),
                                 ((OlapTable) targetTable).getQualifiedDbName(),
-                                targetTable.getName(), PrivPredicate.LOAD)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                            ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                                targetTable.getName(), requiredPriv)) {
+                    ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                            isInternalMvRefresh ? "CREATE" : "LOAD",
+                            currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                             ((OlapTable) targetTable).getQualifiedDbName() + ": " + targetTable.getName());
                 }
             }
@@ -364,6 +373,17 @@ public class InsertOverwriteTableCommand extends Command
                             + " queryId: {}", ctx.getQueryIdentifier());
                 }
                 failBetweenTheTwoHalvesOfAnOverwrite(targetTable);
+                // Fence transparent rewrite durably before replacing live MV partitions if the executing
+                // write plan ran under a different owner data policy than the MV's published baseline.
+                if (targetTable instanceof MTMV
+                        && ctx.getStatementContext() != null
+                        && ctx.getStatementContext().getMtmvRefreshTargetId() == targetTable.getId()) {
+                    MTMV targetMtmv = (MTMV) targetTable;
+                    String actualPolicySig = ctx.getStatementContext().getAppliedDataPolicySignature();
+                    if (!targetMtmv.isPolicySignatureMatched(actualPolicySig)) {
+                        targetMtmv.markPolicyBaselineMixed();
+                    }
+                }
                 // The publication below is a lambda, so the partitions it replaces need a name that is final:
                 // partitionNames is assigned on more than one path above.
                 final List<String> replacedPartitionNames = partitionNames;
@@ -534,7 +554,22 @@ public class InsertOverwriteTableCommand extends Command
             ConnectContext ctx, StmtExecutor executor) throws Exception {
         InsertIntoTableCommand insertCommand = new InsertIntoTableCommand(logicalQuery, labelName,
                 Optional.of(insertCtx), Optional.empty(), false, branchName);
-        insertCommand.run(ctx, executor);
+        // Re-enable authorization for the executing source plan of an internal MTMV refresh
+        // (skipAuth only exempts internal temp-partition creation and atomic replacement on the target MV).
+        boolean isInternalMvRefresh = ctx.getStatementContext() != null
+                && ctx.getStatementContext().getMtmvRefreshTargetId() != -1L;
+        boolean prevSkipAuth = ctx.isSkipAuth();
+        if (isInternalMvRefresh) {
+            ctx.setSkipAuth(false);
+            ctx.getStatementContext().setPrivChecked(false);
+        }
+        try {
+            insertCommand.run(ctx, executor);
+        } finally {
+            if (isInternalMvRefresh) {
+                ctx.setSkipAuth(prevSkipAuth);
+            }
+        }
         if (ctx.getState().getStateType() == MysqlStateType.ERR) {
             if (insertCtx.hasCommitted()) {
                 // The rows are durable and only their publication timed out, which the session's

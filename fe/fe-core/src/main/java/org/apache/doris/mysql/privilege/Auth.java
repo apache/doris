@@ -666,7 +666,7 @@ public class Auth implements Writable {
     }
 
     // Check if LDAP authentication is enabled.
-    private boolean isLdapAuthEnabled() {
+    public boolean isLdapAuthEnabled() {
         return AuthenticateType.getAuthTypeConfig() == AuthenticateType.LDAP;
     }
 

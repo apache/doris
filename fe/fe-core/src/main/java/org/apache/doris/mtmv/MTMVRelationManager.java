@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -660,7 +661,8 @@ public class MTMVRelationManager implements MTMVHookService {
         ConnectContext previousCtx = ConnectContext.get();
         try {
             analyzedQueryInfo = MTMVPlanUtil.ensureMTMVQueryUsable(mtmv,
-                    MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK));
+                    MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK,
+                            UserIdentity.ADMIN));
         } catch (Exception e) {
             LOG.info("Invalidate MV, the MV query is no longer usable. baseTable={}, mtmv={}, reason={}",
                     baseTableInfo, mtmv.getName(), e.getMessage());
@@ -689,6 +691,14 @@ public class MTMVRelationManager implements MTMVHookService {
                     mtmv.getName());
             mtmv.invalidateWholeMv("The MV query reads a column the change is about: " + baseTableInfo)
                     .await();
+            return true;
+        }
+        if (mtmv.policyReferencesAnyColumn(baseTableInfo, queryJudgedChange.columns())) {
+            LOG.info("Invalidate MV, the MV owner data policy reads a column the change is about. "
+                            + "baseTable={}, columns={}, mtmv={}", baseTableInfo, queryJudgedChange.columns(),
+                    mtmv.getName());
+            mtmv.invalidateWholeMv("The MV owner data policy reads a column the change is about: "
+                    + baseTableInfo).await();
             return true;
         }
         // And the answer has to be about the table the change left. The analysis reads the table as it is

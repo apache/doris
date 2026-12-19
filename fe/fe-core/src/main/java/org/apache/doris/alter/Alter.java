@@ -1470,21 +1470,25 @@ public class Alter {
             try {
                 createStreamsForUnExcludedTables(db, mtmv, oldExcludedTriggerTables,
                         newExcludedTriggerTables, createdStreamNames);
-            } catch (UserException e) {
+                // Step 2: apply the property, the source of truth for refresh. Compensate newly
+                // created streams if property validation (e.g., owner CG/WG recheck) rejects the ALTER.
+                mtmv.alterMvProperties(alterMTMV, false);
+            } catch (UserException | RuntimeException e) {
                 try {
                     dropStreamsByNames(db, createdStreamNames, false);
                 } catch (UserException compensateException) {
                     // Keep the original failure for the client; a failed compensation
                     // leaves stray streams that the idempotent retry of the ALTER
                     // cleans up.
-                    LOG.error("failed to compensate streams created for mv={} after create failure",
+                    LOG.error("failed to compensate streams created for mv={} after alter failure",
                             mtmv.getName(), compensateException);
                 }
                 throw e;
             }
+        } else {
+            // Step 2 (replay): apply the property directly; streams were journaled separately.
+            mtmv.alterMvProperties(alterMTMV, true);
         }
-        // Step 2: apply the property, the source of truth for refresh.
-        mtmv.alterMvProperties(alterMTMV, isReplay);
         // Step 3: drop streams of base tables that just joined the excluded set. This
         // runs after the property on purpose: a failed drop then only leaks the stream
         // of a table that is already excluded (harmless, and stream leaks are a
@@ -1515,8 +1519,10 @@ public class Alter {
             }
             failCreateStreamIfDebugPointed(createdCount);
             TableIf baseTable = MTMVUtil.getTable(baseTableInfo);
-            CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable);
-            createdStreamNames.add(IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers()));
+            String streamName = IvmUtil.streamName(mtmv.getId(), baseTable.getFullQualifiers());
+            if (CreateMTMVCommand.createTableStream(ConnectContext.get(), db, mtmv, baseTable)) {
+                createdStreamNames.add(streamName);
+            }
             createdCount++;
         }
     }

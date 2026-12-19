@@ -71,6 +71,7 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
@@ -2349,6 +2350,16 @@ public class StmtExecutor {
             }
             planner = new NereidsPlanner(statementContext);
             planner.plan(adapter, context.getSessionVariable().toThrift());
+            String expectedPolicySig = statementContext.getExpectedIncrementalPolicySignature();
+            if (expectedPolicySig != null) {
+                String actualPolicySig = statementContext.getAppliedDataPolicySignature();
+                if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
+                        || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
+                        || !Objects.equals(expectedPolicySig, actualPolicySig)) {
+                    throw new UserException("Owner data policy changed during refresh for MV; "
+                            + "cannot perform INCREMENTAL dry run. Use COMPLETE, AUTO, or FALLBACK.");
+                }
+            }
 
             // A plan that FE can compute on its own (e.g. the empty delta of a dry run) must be
             // answered by the frontend, like a regular query does. Otherwise the coordinator

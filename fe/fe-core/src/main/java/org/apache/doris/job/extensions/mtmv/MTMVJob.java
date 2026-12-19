@@ -79,7 +79,8 @@ public class MTMVJob extends AbstractJob<MTMVTask, MTMVTaskContext> {
             new Column("ExecuteType", ScalarType.createStringType()),
             new Column("RecurringStrategy", ScalarType.createStringType()),
             new Column("Status", ScalarType.createStringType()),
-            new Column("CreateTime", ScalarType.createStringType()));
+            new Column("CreateTime", ScalarType.createStringType()),
+            new Column("User", ScalarType.createStringType()));
 
     public static final ImmutableMap<String, Integer> COLUMN_TO_INDEX;
 
@@ -251,6 +252,9 @@ public class MTMVJob extends AbstractJob<MTMVTask, MTMVTaskContext> {
         trow.addToColumnValue(new TCell().setStringVal(super.getJobConfig().convertRecurringStrategyToString()));
         trow.addToColumnValue(new TCell().setStringVal(super.getJobStatus().name()));
         trow.addToColumnValue(new TCell().setStringVal(TimeUtils.longToTimeString(super.getCreateTimeMs())));
+        UserIdentity createUser = super.getCreateUser();
+        trow.addToColumnValue(new TCell().setStringVal(
+                createUser == null ? UserIdentity.ADMIN.getQualifiedUser() : createUser.getQualifiedUser()));
         return trow;
     }
 

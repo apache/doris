@@ -1213,6 +1213,7 @@ public class MetadataGenerator {
                 trow.addToColumnValue(new TCell().setStringVal(mv.getMvPartitionInfo().toNameString()));
                 trow.addToColumnValue(new TCell().setBoolVal(isSync));
                 trow.addToColumnValue(new TCell().setStringVal(buildIvmStreams(db, mv)));
+                trow.addToColumnValue(new TCell().setStringVal(mv.getOwner().getQualifiedUser()));
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("mv end: {}", mv.getName());
                 }

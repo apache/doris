@@ -22,6 +22,7 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.CloudOlapTableStreamUpdate;
@@ -41,6 +42,10 @@ import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
+import org.apache.doris.mtmv.MTMVPolicySignature;
+import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -315,20 +320,33 @@ public class InsertIntoTableCommand extends Command
             // plan defaults and partition fields against the table version that triggered the retry.
             ctx.getStatementContext().resetConnectorStatementScope();
             // A retry rebuilds the logical query from scratch, so the previous attempt's revoked partition-policy
-            // proofs must not block this attempt's collect/preload/lock planning.
+            // proofs and applied policy observations must not bleed into this attempt's planning.
             ctx.getStatementContext().beginPartitionPolicyReplan();
+            ctx.getStatementContext().resetAppliedDataPolicy();
+            if (ctx.getStatementContext().getMtmvRefreshTargetId() != -1L) {
+                ctx.getStatementContext().setPrivChecked(false);
+            }
             ctx.getStatementContext().getInsertTargetTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getOneLevelTables().remove(qualifiedTargetTableName);
             TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
             DatabaseIf<?> targetDatabase = getTargetDatabase(targetTableIf);
             // check auth
+            ConnectContext currentCtx = ConnectContext.get();
+            boolean isInternalMvRefresh = targetTableIf instanceof MTMV
+                    && currentCtx != null
+                    && currentCtx.getState().isInternal()
+                    && currentCtx.getStatementContext() != null
+                    && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
+                    && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+            PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
             if (needAuthCheck(targetTableIf) && !Env.getCurrentEnv().getAccessManager()
-                    .checkTblPriv(ConnectContext.get(), targetDatabase.getCatalog().getName(),
+                    .checkTblPriv(currentCtx, targetDatabase.getCatalog().getName(),
                             targetDatabase.getFullName(), targetTableIf.getName(),
-                            PrivPredicate.LOAD)) {
-                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                        ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                            requiredPriv)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                        isInternalMvRefresh ? "CREATE" : "LOAD",
+                        currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                         targetDatabase.getFullName()
                                 + "." + Util.getTempTableDisplayName(targetTableIf.getName()));
             }
@@ -525,6 +543,19 @@ public class InsertIntoTableCommand extends Command
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
+            // Validate expected MTMV policy signature before creating an executor or registering
+            // an InsertLoadJob so rejected refreshes leave no pending load entry.
+            StatementContext stmtCtx = ctx == null ? null : ctx.getStatementContext();
+            String expectedPolicySig = stmtCtx == null ? null : stmtCtx.getExpectedIncrementalPolicySignature();
+            if (expectedPolicySig != null) {
+                String actualPolicySig = stmtCtx.getAppliedDataPolicySignature();
+                if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
+                        || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
+                        || !Objects.equals(expectedPolicySig, actualPolicySig)) {
+                    throw new IvmException(IvmFailureReason.POLICY_SIGNATURE_MISMATCH,
+                            IvmFailureClassifier.POLICY_SIGNATURE_MISMATCH_MSG_PREFIX + targetTableIf.getName());
+                }
+            }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()
                     .<PhysicalSink<?>>collect(PhysicalSink.class::isInstance)).stream()
                     .findAny();
@@ -811,12 +842,21 @@ public class InsertIntoTableCommand extends Command
      */
     public TableIf getTable(ConnectContext ctx) throws Exception {
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
+        ConnectContext currentCtx = ConnectContext.get();
+        boolean isInternalMvRefresh = targetTableIf instanceof MTMV
+                && currentCtx != null
+                && currentCtx.getState().isInternal()
+                && currentCtx.getStatementContext() != null
+                && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
+                && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+        PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkTblPriv(ConnectContext.get(), targetTableIf.getDatabase().getCatalog().getName(),
+                .checkTblPriv(currentCtx, targetTableIf.getDatabase().getCatalog().getName(),
                         targetTableIf.getDatabase().getFullName(), targetTableIf.getName(),
-                        PrivPredicate.LOAD)) {
-            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "LOAD",
-                    ConnectContext.get().getQualifiedUser(), ConnectContext.get().getRemoteIP(),
+                        requiredPriv)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR,
+                    isInternalMvRefresh ? "CREATE" : "LOAD",
+                    currentCtx.getQualifiedUser(), currentCtx.getRemoteIP(),
                     targetTableIf.getDatabase().getFullName() + "."
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }
