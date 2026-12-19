@@ -599,7 +599,7 @@ public abstract class BaseAnalysisTask {
                 analysisManager.replayCreateAnalysisJob(jobInfo);
             }
             if (tableStatsStatus == null || columnStatsMeta == null
-                    || tableStatsStatus.updatedRows.get() > columnStatsMeta.updatedRows) {
+                    || tableStatsStatus.updatedRows.get() != columnStatsMeta.updatedRows) {
                 doSample();
             } else {
                 job.taskDoneWithoutData(this);

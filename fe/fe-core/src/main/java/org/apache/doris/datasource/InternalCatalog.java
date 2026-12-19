@@ -2145,6 +2145,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.updateVisibleVersionAndTime(version, versionTime);
             }
         }
+        long removedRows = partition != null && !isTempPartition
+                ? Math.max(0, partition.getBaseIndex().getRowCount()) : 0;
         if (partition != null && !isTempPartition) {
             Env.getCurrentEnv().onTableChanged(olapTable);
         }
@@ -2165,10 +2167,11 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (tableStats != null && tableStats.partitionChanged != null) {
             tableStats.partitionChanged.set(true);
         }
+        Env.getCurrentEnv().getAnalysisManager().updateRemovedRows(olapTable.getId(), removedRows);
         // log
         long partitionId = partition == null ? -1L : partition.getId();
         DropPartitionInfo info = new DropPartitionInfo(db.getId(), olapTable.getId(), partitionId, partitionName,
-                isTempPartition, isForceDrop, recycleTime, version, versionTime);
+                isTempPartition, isForceDrop, recycleTime, version, versionTime, removedRows);
         Env.getCurrentEnv().getEditLog().logDropPartition(info);
         LOG.info("succeed in dropping partition[{}], table : [{}-{}], is temp : {}, is force : {}",
                 partitionName, olapTable.getId(), olapTable.getName(), isTempPartition, isForceDrop);
@@ -2197,6 +2200,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (stats != null && stats.partitionChanged != null) {
                 stats.partitionChanged.set(true);
             }
+            Env.getCurrentEnv().getAnalysisManager().updateRemovedRows(olapTable.getId(), info.getRemovedRows());
         } finally {
             olapTable.writeUnlock();
         }
