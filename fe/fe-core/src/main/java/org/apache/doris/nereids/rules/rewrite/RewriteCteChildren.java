@@ -28,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -44,21 +43,19 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
 
 /**
  * rewrite CteAnchor consumer side and producer side recursively， all CteAnchor must at top of the plan
@@ -256,63 +253,55 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
     }
 
     /*
-     * An expression can only be pushed down if it has filter expressions on all consumers that reference the slot.
-     * For example, let's assume a producer has two consumers, consumer1 and consumer2:
+     * A producer row is needed if at least one consumer keeps it, so the predicate pushed to the producer is the
+     * disjunction of the filters collected above all consumers. For example, let's assume a producer has two
+     * consumers, consumer1 and consumer2:
      *
      * filter(a > 5 and b < 1) -> consumer1
      * filter(a < 8) -> consumer2
      *
-     * In this case, the only expression that can be pushed down to the producer is filter(a > 5 or a < 8).
+     * In this case, the expression that can be pushed down to the producer is
+     * filter((a > 5 and b < 1) or (a < 8)). Conjuncts shared by all consumers are factored out, and the disjunction
+     * of the remaining conjuncts is omitted when some consumer has no remaining conjunct. If any consumer has no
+     * collected filter at all, nothing is pushed.
      */
     private LogicalPlan tryToConstructFilter(CascadesContext cascadesContext, CTEId cteId, LogicalPlan child) {
-        Set<RelationId> consumerIds = cascadesContext.getCteIdToConsumers().get(cteId).stream()
-                .map(LogicalCTEConsumer::getRelationId)
-                .collect(Collectors.toSet());
-        List<Set<Expression>> filtersAboveEachConsumer = cascadesContext.getConsumerIdToFilters().entrySet().stream()
-                .filter(kv -> consumerIds.contains(kv.getKey()))
-                .map(Entry::getValue)
-                .collect(Collectors.toList());
-        Set<Expression> someone = filtersAboveEachConsumer.stream().findFirst().orElse(null);
-        if (someone == null) {
+        Set<LogicalCTEConsumer> consumers = cascadesContext.getCteIdToConsumers().get(cteId);
+        Map<RelationId, Set<Expression>> consumerIdToFilters = cascadesContext.getConsumerIdToFilters();
+        List<Set<Expression>> filtersAboveEachConsumer = new ArrayList<>(consumers.size());
+        for (LogicalCTEConsumer consumer : consumers) {
+            Set<Expression> filters = consumerIdToFilters.get(consumer.getRelationId());
+            if (filters == null || filters.isEmpty()) {
+                return child;
+            }
+            filtersAboveEachConsumer.add(filters);
+        }
+        if (filtersAboveEachConsumer.isEmpty()) {
             return child;
         }
-        int filterSize = cascadesContext.getCteIdToConsumers().get(cteId).size();
-        Set<Expression> conjuncts = new HashSet<>();
-        for (Expression f : someone) {
-            int matchCount = 0;
-            Set<SlotReference> slots = f.collect(e -> e instanceof SlotReference);
-            Set<Expression> mightBeJoined = new HashSet<>();
-            for (Set<Expression> another : filtersAboveEachConsumer) {
-                if (another.equals(someone)) {
-                    matchCount++;
-                    continue;
-                }
-                Set<Expression> matched = new HashSet<>();
-                for (Expression e : another) {
-                    Set<SlotReference> otherSlots = e.collect(ae -> ae instanceof SlotReference);
-                    if (otherSlots.equals(slots)) {
-                        matched.add(e);
-                    }
-                }
-                if (!matched.isEmpty()) {
-                    matchCount++;
-                }
-                mightBeJoined.addAll(matched);
-            }
-            if (matchCount >= filterSize) {
-                mightBeJoined.add(f);
-                conjuncts.add(ExpressionUtils.or(mightBeJoined));
+        Set<Expression> commonConjuncts = new HashSet<>(filtersAboveEachConsumer.get(0));
+        for (int i = 1; i < filtersAboveEachConsumer.size(); i++) {
+            commonConjuncts.retainAll(filtersAboveEachConsumer.get(i));
+        }
+        List<Expression> residualDisjuncts = new ArrayList<>(filtersAboveEachConsumer.size());
+        boolean everyConsumerHasResidual = true;
+        for (Set<Expression> filters : filtersAboveEachConsumer) {
+            Set<Expression> residual = new HashSet<>(filters);
+            residual.removeAll(commonConjuncts);
+            if (residual.isEmpty()) {
+                everyConsumerHasResidual = false;
+            } else {
+                residualDisjuncts.add(ExpressionUtils.and(residual));
             }
         }
-        if (!conjuncts.isEmpty()) {
-            // distinct conjuncts
-            ImmutableSet.Builder<Expression> newConjuncts = ImmutableSet.builderWithExpectedSize(conjuncts.size());
-            for (Expression conjunct : conjuncts) {
-                newConjuncts.addAll(ExpressionUtils.extractConjunction(conjunct));
-            }
-            LogicalPlan filter = new LogicalFilter<>(newConjuncts.build(), child);
-            return pushPlanUnderAnchor(filter);
+        Set<Expression> newConjuncts = new HashSet<>(commonConjuncts);
+        if (everyConsumerHasResidual) {
+            newConjuncts.add(ExpressionUtils.or(residualDisjuncts));
         }
-        return child;
+        if (newConjuncts.isEmpty()) {
+            return child;
+        }
+        LogicalPlan filter = new LogicalFilter<>(newConjuncts, child);
+        return pushPlanUnderAnchor(filter);
     }
 }
