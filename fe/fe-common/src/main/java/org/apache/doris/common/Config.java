@@ -17,6 +17,8 @@
 
 package org.apache.doris.common;
 
+import org.apache.doris.qe.QueryAuditPolicy;
+
 import java.io.File;
 import java.lang.reflect.Field;
 
@@ -113,7 +115,8 @@ public class Config extends ConfigBase {
             "The maximum number of FE audit log files. "
                     + "After exceeding this number, the oldest log file will be deleted"})
     public static int audit_log_roll_num = 90;
-    @ConfField(description = {"FE 审计日志文件的种类", "The type of FE audit log file"},
+    @ConfField(description = {"FE 审计日志文件的种类。启用强制查询审计时始终包含 query。",
+            "The type of FE audit log file. query is always included when query_audit_always_on is true."},
             options = {"slow_query", "query", "load", "stream_load"})
     public static String[] audit_log_modules = {"slow_query", "query", "load", "stream_load"};
     @ConfField(mutable = true, description = {"慢查询的阈值，单位为毫秒。如果一个查询的响应时间超过这个阈值，"
@@ -139,6 +142,18 @@ public class Config extends ConfigBase {
     @ConfField(description = {"是否压缩 FE 的 Audit 日志", "enable compression for FE audit log file"})
     public static boolean audit_log_enable_compress = false;
 
+    @ConfField(description = {
+            "启用后，此 FE 的 MySQL 查询审计不可在运行时关闭或削弱，修改配置后需重启 FE。",
+            "When true, MySQL query auditing stays enabled for this FE and sends events to "
+            + "fe.audit.log and __internal_schema.audit_log. "
+            + "enable_audit_plugin and enable_prepared_stmt_audit_log stay on. The protected audit_plugin_* "
+            + "variables "
+            + "and the configs audit_event_log_queue_size, query_audit_log_timeout_ms, "
+            + "be_report_query_statistics_timeout_ms and workload_runtime_status_thread_interval_ms cannot be set "
+            + "weaker than their defaults, skip_audit_user_list is ignored, and audit_log_modules always includes "
+            + "query. Changing it requires editing fe.conf and restarting the FE."})
+    public static boolean query_audit_always_on = false;
+
     @ConfField(mutable = false,
             description = "The local resource group passed when forwarding requests between frontend nodes. "
                     + "An empty string means unset.")
@@ -149,10 +164,11 @@ public class Config extends ConfigBase {
     public static String[] activate_lineage_plugin = {};
 
     @ConfField(description = {"是否使用文件记录日志。当使用 --console 启动 FE 时，全部日志同时写入到标准输出和文件。"
-            + "如果关闭这个选项，不再使用文件记录日志。",
+            + "如果关闭这个选项，不再使用文件记录日志。启用强制查询审计时仍写入审计文件。",
             "Whether to use file to record log. When starting FE with --console, "
                     + "all logs will be written to both standard output and file. "
-                    + "Close this option will no longer use file to record log."})
+                    + "Close this option will no longer use file to record log. "
+                    + "query_audit_always_on keeps the audit file enabled."})
     public static boolean enable_file_logger = true;
 
     @ConfField(mutable = false, masterOnly = false,
@@ -3226,22 +3242,25 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static int workload_max_action_num_in_policy = 5; // mainly used to limit set session var action
 
-    @ConfField(mutable = true)
-    public static int workload_runtime_status_thread_interval_ms = 2000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int workload_runtime_status_thread_interval_ms
+            = QueryAuditPolicy.DEFAULT_WORKLOAD_RUNTIME_STATUS_THREAD_INTERVAL_MS;
 
     // NOTE: it should bigger than be config report_query_statistics_interval_ms
-    @ConfField(mutable = true)
-    public static int query_audit_log_timeout_ms = 5000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int query_audit_log_timeout_ms = QueryAuditPolicy.DEFAULT_QUERY_AUDIT_LOG_TIMEOUT_MS;
 
     @ConfField(description = {
-            "在这个列表中的用户的操作，不会被记录到审计日志中。多个用户之间用逗号分隔。",
+            "在这个列表中的用户的操作，不会被记录到审计日志中。多个用户之间用逗号分隔。启用强制查询审计时忽略该列表。",
             "The operations of the users in this list will not be recorded in the audit log. "
-                    + "Multiple users are separated by commas."
+                    + "Multiple users are separated by commas. "
+                    + "Ignored when query_audit_always_on is true."
     })
     public static String skip_audit_user_list = "";
 
-    @ConfField(mutable = true)
-    public static int be_report_query_statistics_timeout_ms = 60000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int be_report_query_statistics_timeout_ms
+            = QueryAuditPolicy.DEFAULT_BE_REPORT_QUERY_STATISTICS_TIMEOUT_MS;
 
     @ConfField(mutable = true, masterOnly = true)
     public static int workload_group_max_num = 15;
@@ -3854,8 +3873,8 @@ public class Config extends ConfigBase {
     public static boolean enable_cloud_running_txn_check = true;
 
     //* audit_event_log_queue_size = qps * query_audit_log_timeout_ms
-    @ConfField(mutable = true)
-    public static int audit_event_log_queue_size = 250000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int audit_event_log_queue_size = QueryAuditPolicy.DEFAULT_AUDIT_EVENT_LOG_QUEUE_SIZE;
 
     @ConfField(description = {"血缘事件队列最大长度，超过长度事件会被舍弃",
             "Max size of lineage event queue， events will be discarded when exceeded"})
