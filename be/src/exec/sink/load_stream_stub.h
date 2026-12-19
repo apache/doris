@@ -280,7 +280,7 @@ protected:
     std::atomic<bool> _is_eos;
 
     PUniqueId _load_id;
-    brpc::StreamId _stream_id;
+    brpc::StreamId _stream_id = brpc::INVALID_STREAM_ID;
     int64_t _src_id = -1; // source backend_id
     int64_t _dst_id = -1; // destination backend_id
     Status _status = Status::InternalError<false>("Stream is not open");
