@@ -187,8 +187,9 @@ std::string CGroupUtil::cgroupv2_of_process() {
     if (!cgroup.starts_with(v2_prefix)) {
         return "";
     }
-    cgroup = cgroup.substr(v2_prefix.length());
-    return cgroup;
+    // In a private cgroup namespace, 0::/ names the mount root. Keep the empty
+    // result reserved for an unknown membership so CPU limits are read at the root.
+    return cgroup == v2_prefix ? "." : cgroup.substr(v2_prefix.length());
 #else
     return "";
 #endif
