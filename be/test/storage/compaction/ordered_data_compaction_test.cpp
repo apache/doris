@@ -921,4 +921,76 @@ TEST_F(OrderedDataCompactionTest, test_index_disk_size) {
               << std::endl;
     EXPECT_EQ(out_rowset->rowset_meta()->total_disk_size(), expected_total_size);
 }
+
+TEST_F(OrderedDataCompactionTest, test_negative_data_disk_size) {
+    auto num_input_rowset = 3;
+    auto num_segments = 2;
+    auto rows_per_segment = 50;
+    std::vector<std::vector<std::vector<std::tuple<int64_t, int64_t>>>> input_data;
+    generate_input_data(num_input_rowset, num_segments, rows_per_segment, input_data);
+
+    TabletSchemaSPtr tablet_schema = create_inverted_index_v1_schema();
+    TabletSharedPtr tablet = create_tablet(*tablet_schema, false, 10001, false);
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(tablet->tablet_path()).ok());
+
+    std::vector<RowsetSharedPtr> input_rowsets;
+    SegmentsOverlapPB new_overlap = NONOVERLAPPING;
+    int64_t expected_data_size = 0;
+    int64_t expected_total_size = 0;
+    for (auto rowset_idx = 0; rowset_idx < num_input_rowset; rowset_idx++) {
+        RowsetWriterContext writer_context;
+        create_rowset_writer_context(tablet_schema, tablet->tablet_path(), new_overlap, UINT32_MAX,
+                                     &writer_context);
+
+        auto res = RowsetFactory::create_rowset_writer(*engine_ref, writer_context, false);
+        EXPECT_TRUE(res.has_value()) << res.error();
+        auto rowset_writer = std::move(res).value();
+
+        uint32_t num_rows = 0;
+        for (size_t seg_idx = 0; seg_idx < input_data[rowset_idx].size(); ++seg_idx) {
+            Block block = tablet_schema->create_storage_block();
+            auto columns = std::move(block).mutate_columns();
+            for (size_t rid = 0; rid < input_data[rowset_idx][seg_idx].size(); ++rid) {
+                int32_t c1 = std::get<0>(input_data[rowset_idx][seg_idx][rid]);
+                int32_t c2 = std::get<1>(input_data[rowset_idx][seg_idx][rid]);
+                columns[0]->insert_data((const char*)&c1, sizeof(c1));
+                columns[1]->insert_data((const char*)&c2, sizeof(c2));
+
+                if (tablet_schema->keys_type() == UNIQUE_KEYS) {
+                    uint8_t num = 0;
+                    columns[2]->insert_data((const char*)&num, sizeof(num));
+                }
+                num_rows++;
+            }
+            block.set_columns(std::move(columns));
+            auto status = rowset_writer->add_block(&block);
+            EXPECT_TRUE(status.ok());
+            status = rowset_writer->flush();
+            EXPECT_TRUE(status.ok());
+        }
+
+        RowsetSharedPtr rowset;
+        EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        EXPECT_EQ(input_data[rowset_idx].size(), rowset->rowset_meta()->num_segments());
+        EXPECT_EQ(num_rows, rowset->rowset_meta()->num_rows());
+
+        expected_data_size += rowset->rowset_meta()->data_disk_size();
+        expected_total_size += rowset->rowset_meta()->total_disk_size();
+
+        // Simulate corrupted negative data_disk_size and total_disk_size from legacy metadata.
+        rowset->rowset_meta()->set_data_disk_size(-1024000LL);
+        rowset->rowset_meta()->set_total_disk_size(-1024000LL);
+        input_rowsets.push_back(rowset);
+    }
+
+    CumulativeCompaction cu_compaction(*engine_ref, tablet);
+    cu_compaction._input_rowsets = std::move(input_rowsets);
+    EXPECT_EQ(cu_compaction.handle_ordered_data_compaction(), true);
+
+    auto& out_rowset = cu_compaction._output_rowset;
+    EXPECT_GT(expected_data_size, 0);
+    EXPECT_EQ(out_rowset->rowset_meta()->data_disk_size(), expected_data_size);
+    EXPECT_EQ(out_rowset->rowset_meta()->total_disk_size(), expected_total_size);
+    EXPECT_EQ(cu_compaction._input_rowsets_total_size, expected_total_size);
+}
 } // namespace doris

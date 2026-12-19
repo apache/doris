@@ -109,4 +109,39 @@ TEST_F(TestBaseCompaction, zero_input_rows) {
     EXPECT_EQ(compaction.get_avg_segment_rows(), 1);
 }
 
+TEST_F(TestBaseCompaction, negative_input_data_size_no_div_zero) {
+    StorageEngine engine({});
+    TabletMetaSharedPtr tablet_meta;
+    tablet_meta.reset(new TabletMeta(2, 3, 15676, 15677, 6, 7, TTabletSchema(), 6, {{7, 8}},
+                                     UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                     TCompressionType::LZ4F));
+    TabletSharedPtr tablet(new Tablet(engine, tablet_meta, nullptr, CUMULATIVE_SIZE_BASED_POLICY));
+    BaseCompaction compaction(engine, tablet);
+
+    // Previously, _input_rowsets_data_size in (-2 * (_input_row_num + 1), -(_input_row_num + 1)]
+    // evaluated (_input_rowsets_data_size / (_input_row_num + 1) + 1) to 0 and triggered SIGFPE.
+    compaction._input_row_num = 99;
+    compaction._input_rowsets_data_size = -150;
+    EXPECT_EQ(compaction.get_avg_segment_rows(), 100);
+
+    compaction._input_rowsets_data_size = -100;
+    EXPECT_EQ(compaction.get_avg_segment_rows(), 100);
+
+    // Smaller negative values previously yielded a negative quotient that failed cast_set<uint32_t>.
+    compaction._input_rowsets_data_size = -10000;
+    EXPECT_EQ(compaction.get_avg_segment_rows(), 100);
+
+    // Negative _input_row_num == -1 previously divided by (_input_row_num + 1) == 0.
+    compaction._input_row_num = -1;
+    compaction._input_rowsets_data_size = -10;
+    EXPECT_EQ(compaction.get_avg_segment_rows(), 1);
+
+    // Verify the time series policy branch is equally protected.
+    tablet_meta->set_compaction_policy(std::string(CUMULATIVE_TIME_SERIES_POLICY));
+    tablet_meta->set_time_series_compaction_goal_size_mbytes(100);
+    compaction._input_row_num = 99;
+    compaction._input_rowsets_data_size = -150;
+    EXPECT_EQ(compaction.get_avg_segment_rows(), 100);
+}
+
 } // namespace doris
