@@ -1006,8 +1006,110 @@ suite("test_bitmap_function") {
     // BITMAP_FROM_ARRAY
     qt_sql """ select bitmap_to_string(BITMAP_FROM_ARRAY([]));"""
 
-    test {
-        sql """ SELECT bitmap_from_base64('CQoL') AS result; """ 
-        exception "bitmap_from_base64 decode failed"
-    }
+    // An empty string must not reuse the bytes decoded for the previous row.
+    sql """ drop table if exists test_bitmap_from_base64_empty """
+    sql """
+        CREATE TABLE test_bitmap_from_base64_empty (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        properties("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_bitmap_from_base64_empty VALUES
+            (1, ''),
+            (2, 'AXKHJwM='),
+            (3, ''),
+            (4, 'AA=='),
+            (5, NULL),
+            (6, ''),
+            (7, 'AwAAAAABAAAA');
+    """
+    qt_sql_bitmap_from_base64_empty """
+        select k,
+               bitmap_from_base64(v) is null,
+               bitmap_count(bitmap_from_base64(v)),
+               bitmap_to_string(bitmap_from_base64(v))
+        from test_bitmap_from_base64_empty order by k;
+    """
+
+    // Invalid input is NULL on its own row and the rows after it still decode.
+    // AQ== is truncated, CQoL has an unknown type code, !!!! is not base64, abc has a
+    // length that is not a multiple of 4. AAAA is a complete empty bitmap followed by
+    // extra bytes, so it is a non-NULL empty bitmap. Row 8 is a SET payload whose two
+    // values are equal, which the parser rejects. Row 9 is a complete roaring payload
+    // with two containers under key 0; row 10 is the same layout with keys 0 and 1.
+    sql """ drop table if exists test_bitmap_from_base64_invalid """
+    sql """
+        CREATE TABLE test_bitmap_from_base64_invalid (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        properties("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_bitmap_from_base64_invalid VALUES
+            (1, 'AXKHJwM='),
+            (2, 'AQ=='),
+            (3, 'CQoL'),
+            (4, '!!!!'),
+            (5, 'AAAA'),
+            (6, 'abc'),
+            (7, 'AwAAAAABAAAA'),
+            (8, 'BQIHAAAAAAAAAAcAAAAAAAAA'),
+            (9, 'AjowAAACAAAAAAAAAAAAAAAYAAAAGgAAAAEAAgA='),
+            (10, 'AjowAAACAAAAAAAAAAEAAAAYAAAAGgAAAAEAAgA=');
+    """
+    qt_sql_bitmap_from_base64_invalid """
+        select k,
+               bitmap_from_base64(v) is null,
+               bitmap_count(bitmap_from_base64(v)),
+               bitmap_to_string(bitmap_from_base64(v))
+        from test_bitmap_from_base64_invalid order by k;
+    """
+
+    // Literal arguments reach BE as constant columns, or are folded on BE before planning
+    // when enable_fold_constant_by_be is on. Both must match the table results above.
+    def bitmapFromBase64ConstSql = """
+        select bitmap_from_base64('') is null,
+               bitmap_from_base64('AQ==') is null,
+               bitmap_from_base64('CQoL') is null,
+               bitmap_from_base64('!!!!') is null,
+               bitmap_count(bitmap_from_base64('AAAA')),
+               bitmap_to_string(bitmap_from_base64('AXKHJwM=')),
+               bitmap_from_base64('AjowAAACAAAAAAAAAAAAAAAYAAAAGgAAAAEAAgA=') is null;
+    """
+    sql """ set enable_fold_constant_by_be = false """
+    qt_sql_bitmap_from_base64_const bitmapFromBase64ConstSql
+    sql """ set enable_fold_constant_by_be = true """
+    qt_sql_bitmap_from_base64_const_fold_by_be bitmapFromBase64ConstSql
+    sql """ set enable_fold_constant_by_be = false """
+
+    // Every selected row is NULL. A literal NULL would be folded on FE and never reach BE.
+    qt_sql_bitmap_from_base64_all_null """
+        select bitmap_from_base64(v) is null from test_bitmap_from_base64_empty where k = 5;
+    """
+
+    // NULLIF keeps the malformed payload under the NULL mask; that row must not be decoded.
+    sql """ drop table if exists test_bitmap_from_base64_nullif """
+    sql """
+        CREATE TABLE test_bitmap_from_base64_nullif (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        properties("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_bitmap_from_base64_nullif VALUES
+            (1, 'AXKHJwM='),
+            (2, 'AQ=='),
+            (3, '');
+    """
+    qt_sql_bitmap_from_base64_nullif """
+        select k, bitmap_to_string(bitmap_from_base64(nullif(v, 'AQ==')))
+        from test_bitmap_from_base64_nullif order by k;
+    """
 }
