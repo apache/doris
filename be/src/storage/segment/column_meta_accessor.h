@@ -27,6 +27,7 @@
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "storage/olap_common.h"
+#include "storage/segment/external_col_meta_util.h"
 
 namespace doris::segment_v2 {
 
@@ -91,10 +92,20 @@ public:
                           OlapReaderStatistics* stats = nullptr,
                           const io::IOContext* source_io_ctx = nullptr) const;
 
+    // The shared, immutable external-meta offset table for V3 segments, created once
+    // during init() and shared with variant root readers so it is not duplicated per
+    // reader. Null for V2 segments (no external Column Meta Region).
+    const std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers>& external_meta_pointers()
+            const {
+        return _external_meta_ptrs;
+    }
+
 private:
     std::unique_ptr<Impl> _impl;
     // map column unique id ---> column ordinal id (footer ordinal in legacy mode, or external CMO column id)
     std::unordered_map<int32_t, size_t> _column_uid_to_column_ordinal;
+    // Owns the V3 offset table so it can be shared with variant root readers; null for V2.
+    std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> _external_meta_ptrs;
 };
 
 } // namespace doris::segment_v2

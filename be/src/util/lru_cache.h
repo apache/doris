@@ -145,6 +145,7 @@ private:
 enum class CachePriority { NORMAL = 0, DURABLE = 1 };
 
 using CachePrunePredicate = std::function<bool(const LRUHandle*)>;
+using CacheValuePredicate = std::function<bool(const void*)>;
 // CacheValueTimeExtractor can extract timestamp
 // in cache value through the specified function,
 // such as last_visit_time in InvertedIndexSearcherCache::CacheValue
@@ -196,6 +197,15 @@ public:
     // Grow an entry's eviction charge after lazy initialization, without changing its
     // memory tracker. The caller must hold a live handle. Stale smaller charges are ignored.
     virtual void update_charge(Handle* handle, size_t charge) = 0;
+
+    // Under the shard lock, optionally refresh recency by key without counting a request.
+    // This touches the current entry on a hit or promotes an existing LRU-K record on a miss.
+    // Charge and tracker updates require a matching value. The predicate must only inspect
+    // the value, which may be null. A nonzero tracking delta requires initialized trackers
+    // and applies to each matching call, even if a higher charge was already published.
+    virtual void update_charge_if_resident(const CacheKey& key, const CacheValuePredicate& matches,
+                                           size_t charge, size_t tracking_delta,
+                                           bool refresh_recency) = 0;
 
     // Return the value encapsulated in a handle returned by a
     // successful lookup().
@@ -353,6 +363,9 @@ public:
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
     void release(Cache::Handle* handle);
     void update_charge(Cache::Handle* handle, size_t charge);
+    void update_charge_if_resident(const CacheKey& key, uint32_t hash,
+                                   const CacheValuePredicate& matches, size_t charge,
+                                   size_t tracking_delta, bool refresh_recency);
     void erase(const CacheKey& key, uint32_t hash);
     PrunedInfo prune();
     PrunedInfo prune_if(CachePrunePredicate pred, bool lazy_mode = false);
@@ -374,9 +387,16 @@ private:
     void _lru_remove(LRUHandle* e);
     void _lru_append(LRUHandle* list, LRUHandle* e);
     bool _unref(LRUHandle* e);
-    void _evict_from_lru(size_t total_size, LRUHandle** to_remove_head);
-    void _evict_from_lru_with_time(size_t total_size, LRUHandle** to_remove_head);
+    void _ref_and_touch_entry_locked(LRUHandle* e);
+    void _refresh_lru_k_visit_locked(uint32_t hash);
+    bool _release_entry_locked(LRUHandle* e);
+    void _evict_from_lru(size_t total_size, LRUHandle** to_remove_head,
+                         const LRUHandle* protected_entry = nullptr);
+    void _evict_from_lru_with_time(size_t total_size, LRUHandle** to_remove_head,
+                                   const LRUHandle* protected_entry = nullptr);
     void _evict_one_entry(LRUHandle* e);
+    void _grow_entry_charge_locked(LRUHandle* e, size_t charge, LRUHandle** to_remove_head);
+    void _remove_charged_entry_locked(LRUHandle* e, LRUHandle** to_remove_head);
     bool _check_element_count_limit();
     bool _lru_k_insert_visits_list(size_t total_size, visits_lru_cache_key visits_key);
 
@@ -426,6 +446,9 @@ public:
     Handle* lookup(const CacheKey& key) override;
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override;
+    void update_charge_if_resident(const CacheKey& key, const CacheValuePredicate& matches,
+                                   size_t charge, size_t tracking_delta,
+                                   bool refresh_recency) override;
     void erase(const CacheKey& key) override;
     void* value(Handle* handle) override;
     uint64_t new_id() override;
@@ -491,6 +514,9 @@ public:
     Handle* lookup(const CacheKey& key) override { return nullptr; };
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override {}
+    void update_charge_if_resident(const CacheKey& key, const CacheValuePredicate& matches,
+                                   size_t charge, size_t tracking_delta,
+                                   bool refresh_recency) override {}
     void erase(const CacheKey& key) override {};
     void* value(Handle* handle) override;
     uint64_t new_id() override { return 0; };
