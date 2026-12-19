@@ -33,6 +33,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.CachingSha2PasswordExchange;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.mysql.MysqlDollarQuoteProbe;
 import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
@@ -42,6 +43,7 @@ import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.Dialect;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -78,6 +80,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
     private static final Logger LOG = LogManager.getLogger(MysqlConnectProcessor.class);
     private static final int CURSOR_TYPE_READ_ONLY = 0x01;
 
+    private final MysqlDollarQuoteProbe dollarQuoteProbe = new MysqlDollarQuoteProbe();
     private ByteBuffer packetBuf;
 
     public MysqlConnectProcessor(ConnectContext context) {
@@ -434,6 +437,13 @@ public class MysqlConnectProcessor extends ConnectProcessor {
     private void dispatch() throws IOException {
         int code = packetBuf.get();
         MysqlCommand command = MysqlCommand.fromCode(code);
+        if (dollarQuoteProbe.consume(command, packetBuf, ctx.getConnectAttributes(), ctx.isProxy())) {
+            // A dialect plugin may rewrite the probe into a different statement.
+            Dialect dialect = ctx.getSessionVariable().getSqlParseDialect();
+            if (dialect == null || Env.getCurrentEnv().getPluginMgr().getActiveDialectPluginList(dialect).isEmpty()) {
+                MysqlProtocolAdapter.of(ctx).beginCapabilityProbe();
+            }
+        }
         if (command == null) {
             ErrorReport.report(ErrorCode.ERR_UNKNOWN_COM_ERROR);
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_COM_ERROR, "Unknown command(" + code + ")");

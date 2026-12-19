@@ -1133,6 +1133,13 @@ public class StmtExecutor {
             planner = new NereidsPlanner(statementContext);
             try {
                 checkBlockRulesByRegex(originStmt);
+                // The client expects only a status packet. Apply normal query policies before acknowledging it.
+                if (context.getProtocolAdapter().isCapabilityProbe()) {
+                    isHandleQueryInFe = true;
+                    context.getState().setIsQuery(false);
+                    context.getState().setOk();
+                    return;
+                }
                 planner.plan(parsedStmt, context.getSessionVariable().toThrift());
                 checkBlockRulesByScan(planner);
             } catch (Exception e) {
