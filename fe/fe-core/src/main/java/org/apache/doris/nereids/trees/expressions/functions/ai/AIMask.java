@@ -40,7 +40,7 @@ public class AIMask extends AIFunction {
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(VarcharType.SYSTEM_DEFAULT, ArrayType.of(VarcharType.SYSTEM_DEFAULT)),
             FunctionSignature.ret(StringType.INSTANCE)
-                    .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
+                    .args(StringType.INSTANCE, StringType.INSTANCE, ArrayType.of(StringType.INSTANCE)),
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(VarcharType.SYSTEM_DEFAULT,
                             VarcharType.SYSTEM_DEFAULT, ArrayType.of(VarcharType.SYSTEM_DEFAULT))
