@@ -753,8 +753,8 @@ Status ConstantColumnReader::new_index_iterator(
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                               BlockCompressionCodec* codec,
-                               io::ReadAheadRangeBuffer* read_ahead) const {
+                               BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead,
+                               DenseNullBitmapView* dense_null_view) const {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().column_reader_read_page);
     iter_opts.sanity_check();
     PageReadOptions opts(iter_opts.io_ctx);
@@ -768,6 +768,7 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.stats = iter_opts.stats;
     opts.encoding_info = _encoding_info;
     opts.is_adaptive_dense_column = _adaptive_dense_nulls;
+    opts.dense_null_view = dense_null_view;
     opts.read_ahead = read_ahead;
 
     return PageIO::read_and_decompress_page(opts, handle, page_body, footer);
@@ -3138,9 +3139,16 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     _opts.type = DATA_PAGE;
     PageDecoderOptions decoder_opts;
     decoder_opts.only_read_offsets = _opts.only_read_offsets;
+    DenseNullBitmapView bitmap;
+    auto* prepared = _reader->is_adaptive_dense_nulls() ? &bitmap : nullptr;
     auto read_page = [&](const ColumnIteratorOptions& options, io::ReadAheadRangeBuffer* source) {
+        if (prepared) {
+            // Retire the old page before reusing its decompression buffer.
+            _page.data_decoder.reset();
+            bitmap = std::move(_page.dense_null_view);
+        }
         return _reader->read_page(options, iter.page(), &handle, &page_body, &footer,
-                                  _compress_codec, source);
+                                  _compress_codec, source, prepared);
     };
     auto retry_original = [&](const Status& status) {
         if (!context.retry_on_error) {
@@ -3171,13 +3179,13 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
 
     st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                             _reader->encoding_info(), iter.page(), iter.page_index(), &_page,
-                            decoder_opts, _reader->is_adaptive_dense_nulls());
+                            decoder_opts, prepared);
     if (!st.ok() && context.retry_on_error) {
         st = retry_original(st);
         if (st.ok()) {
             st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                                     _reader->encoding_info(), iter.page(), iter.page_index(),
-                                    &_page, decoder_opts, _reader->is_adaptive_dense_nulls());
+                                    &_page, decoder_opts, prepared);
         }
     }
     if (!st.ok()) {

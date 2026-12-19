@@ -440,20 +440,14 @@ Status VerticalSegmentWriter::_append_generated_column(const DerivedColumnGenera
     return Status::OK();
 }
 
-// An open dense page is estimated at raw size while appending. For final disk
-// admission we seal any dense scalar pages (including nested ARRAY/MAP/STRUCT
-// children) in memory without touching arbitrary writers like VARIANT that write
-// child columns to disk during finish().
-static Status seal_dense_tail(ColumnWriter& writer) {
-    return writer.seal_dense_pages();
-}
-
 Status VerticalSegmentWriter::_check_column_writer_disk_capacity(size_t cid) {
     if (_data_dir == nullptr) {
         return Status::OK();
     }
     auto& writer = *_column_writers[cid];
-    RETURN_IF_ERROR(seal_dense_tail(writer));
+    if (_enable_dense_nullmap) {
+        RETURN_IF_ERROR(writer.seal_dense_pages());
+    }
     if (_data_dir->reach_capacity_limit(cast_set<int64_t>(writer.estimate_buffer_size()))) {
         return Status::Error<DISK_REACH_CAPACITY_LIMIT>("disk {} exceed capacity limit.",
                                                         _data_dir->path_hash());
@@ -740,8 +734,11 @@ void VerticalSegmentWriter::_abandon_index_staging() {
 
 Status VerticalSegmentWriter::_finalize_columns_data() {
     if (_data_dir != nullptr) {
-        for (auto& writer : _column_writers) {
-            RETURN_IF_ERROR(seal_dense_tail(*writer));
+        // Only dense tails need sealing to replace their raw size estimates before admission.
+        if (_enable_dense_nullmap) {
+            for (auto& writer : _column_writers) {
+                RETURN_IF_ERROR(writer->seal_dense_pages());
+            }
         }
         if (_data_dir->reach_capacity_limit(static_cast<int64_t>(estimate_segment_size()))) {
             return Status::Error<DISK_REACH_CAPACITY_LIMIT>(

@@ -170,8 +170,8 @@ public:
     // read a page from file into a page handle
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                     BlockCompressionCodec* codec,
-                     io::ReadAheadRangeBuffer* read_ahead = nullptr) const;
+                     BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead = nullptr,
+                     DenseNullBitmapView* dense_null_view = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
 

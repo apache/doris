@@ -22,6 +22,7 @@
 #include <bit>
 #include <cstring>
 
+#include "cpp/sync_point.h"
 #include "util/bitmap.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
@@ -52,6 +53,7 @@ constexpr std::array<uint64_t, 256> make_byte_to_flags_table() {
 constexpr auto kByteToFlags = make_byte_to_flags_table();
 
 Status decompress_dense_nullmap_lz4(Slice encoded, size_t packed_size, uint8_t* dst) {
+    TEST_SYNC_POINT("DenseNullBitmapView::decompress");
     BlockCompressionCodec* codec = nullptr;
     RETURN_IF_ERROR(get_block_compression_codec(LZ4, &codec));
     Slice decoded(dst, packed_size);
@@ -129,7 +131,7 @@ Status encode_dense_nullmap(const uint8_t* flags, size_t num_rows, OwnedSlice* r
     return Status::OK();
 }
 
-Status validate_dense_nullmap(Slice encoded, size_t num_rows) {
+Status DenseNullBitmapView::init(Slice encoded, size_t num_rows, bool validate_flags) {
     if (num_rows == 0) {
         return Status::Corruption("Invalid dense NULL block: zero rows");
     }
@@ -139,63 +141,27 @@ Status validate_dense_nullmap(Slice encoded, size_t num_rows) {
                                   num_rows);
     }
 
-    uint8_t stack_buf[2048];
-    DorisVector<uint8_t> heap_buf;
-    const uint8_t* packed = nullptr;
-    if (encoded.size == packed_size) {
-        packed = reinterpret_cast<const uint8_t*>(encoded.data);
-    } else {
-        uint8_t* dst = stack_buf;
-        if (packed_size > sizeof(stack_buf)) {
-            heap_buf.resize(packed_size);
-            dst = heap_buf.data();
-        }
-        RETURN_IF_ERROR(decompress_dense_nullmap_lz4(encoded, packed_size, dst));
-        packed = dst;
+    const auto* packed = reinterpret_cast<const uint8_t*>(encoded.data);
+    if (encoded.size < packed_size) {
+        RETURN_IF_CATCH_EXCEPTION({ _decompressed.resize(packed_size); });
+        RETURN_IF_ERROR(decompress_dense_nullmap_lz4(encoded, packed_size, _decompressed.data()));
+        packed = _decompressed.data();
     }
-
     if (has_invalid_padding_bits(packed, num_rows)) {
         return Status::Corruption("Invalid dense NULL padding bits");
     }
-    uint8_t any = 0;
-    for (size_t i = 0; i < packed_size; ++i) {
-        any |= packed[i];
-    }
-    // An all-valid page must omit the nullmap (nullmap_size == 0).
-    if (any == 0) {
-        return Status::Corruption("Invalid dense NULL flags");
-    }
-    return Status::OK();
-}
-
-Status DenseNullBitmapView::init(Slice encoded, size_t num_rows) {
-    _packed = nullptr;
-    _num_rows = num_rows;
-    if (encoded.empty()) {
-        return Status::OK();
-    }
-    if (num_rows == 0) {
-        return Status::Corruption("Invalid dense NULL block: zero rows");
-    }
-    const size_t packed_size = BitmapSize(num_rows);
-    if (encoded.size > packed_size) {
-        return Status::Corruption("Invalid dense NULL block size {} for {} rows", encoded.size,
-                                  num_rows);
-    }
-    if (encoded.size == packed_size) {
-        const auto* raw = reinterpret_cast<const uint8_t*>(encoded.data);
-        if (has_invalid_padding_bits(raw, num_rows)) {
-            return Status::Corruption("Invalid dense NULL padding bits");
+    if (validate_flags) {
+        // An all-valid page must omit the nullmap (nullmap_size == 0).
+        uint8_t any = 0;
+        for (size_t i = 0; i < packed_size; ++i) {
+            any |= packed[i];
         }
-        _packed = raw;
-        return Status::OK();
+        if (any == 0) {
+            return Status::Corruption("Invalid dense NULL flags");
+        }
     }
-    RETURN_IF_CATCH_EXCEPTION({ _decompressed.resize(packed_size); });
-    RETURN_IF_ERROR(decompress_dense_nullmap_lz4(encoded, packed_size, _decompressed.data()));
-    if (has_invalid_padding_bits(_decompressed.data(), num_rows)) {
-        return Status::Corruption("Invalid dense NULL padding bits");
-    }
-    _packed = _decompressed.data();
+    _num_rows = num_rows;
+    _packed = packed;
     return Status::OK();
 }
 

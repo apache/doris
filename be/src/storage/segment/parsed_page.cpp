@@ -64,20 +64,19 @@ Status decode_non_null_values(MutableColumnPtr& dst, const Decode& decode) {
 Status ParsedPage::create(PageHandle handle, const Slice& body, const DataPageFooterPB& footer,
                           const EncodingInfo* encoding, const PagePointer& page_pointer,
                           uint32_t page_index, ParsedPage* result, PageDecoderOptions opts,
-                          bool is_adaptive_dense_column) {
-    // Preserve any LZ4 decompression buffer allocated by a prior page on this iterator
-    // so scanning across many dense pages does not reallocate per page.
-    DorisVector<uint8_t> reusable_null_buf = result->dense_null_view.release_buffer();
+                          DenseNullBitmapView* adaptive_bitmap) {
     result->~ParsedPage();
     ParsedPage* page = new (result)(ParsedPage);
-    page->dense_null_view.adopt_buffer(std::move(reusable_null_buf));
+    if (adaptive_bitmap) {
+        page->dense_null_view = std::move(*adaptive_bitmap);
+    }
     page->page_handle = std::move(handle);
 
-    if (footer.is_dense_null() && !is_adaptive_dense_column) {
+    if (footer.is_dense_null() && !adaptive_bitmap) {
         return Status::Corruption("Dense NULL page flag set on non-adaptive column encoding {}",
                                   EncodingTypePB_Name(encoding->encoding()));
     }
-    page->dense_nulls = is_adaptive_dense_column && footer.is_dense_null();
+    page->dense_nulls = footer.is_dense_null();
     page->has_null = footer.nullmap_size() > 0;
     const size_t null_size = footer.nullmap_size();
     if (null_size > body.size) {
@@ -92,8 +91,11 @@ Status ParsedPage::create(PageHandle handle, const Slice& body, const DataPageFo
     page->null_bitmap = Slice(body.data + body.size - null_size, null_size);
 
     if (page->dense_nulls) {
-        if (page->has_null) {
-            RETURN_IF_ERROR(page->dense_null_view.init(page->null_bitmap, footer.num_values()));
+        // PageIO already inflated LZ4 on a miss or bypass. Cache hits and raw maps
+        // still need a view over this page.
+        if (page->has_null && !page->dense_null_view.has_null()) {
+            RETURN_IF_ERROR(page->dense_null_view.init(page->null_bitmap, footer.num_values(),
+                                                       /*validate_flags=*/false));
         }
     } else if (page->has_null) {
         page->null_decoder =
@@ -299,46 +301,34 @@ Status ParsedPage::read_batch(size_t count, MutableColumnPtr& dst, bool* has_nul
 
 Status ParsedPage::_read_dense_by_rowids(const rowid_t* rowids, size_t* count,
                                          MutableColumnPtr& dst, uint8_t* null_only_output) {
-    // The caller sought to rowids[0]. Gather every consecutive requested rowid that
-    // falls within this page (for example, sparse [0, 99] in a 100-row page).
-    size_t rows = 1;
-    while (rows < *count && contains(rowids[rows])) {
-        ++rows;
-    }
-
-    auto* output = null_only_output;
-    if (!output) {
-        if (auto* nullable = check_and_get_column<ColumnNullable>(dst.get()); nullable != nullptr) {
-            const size_t start = nullable->size();
-            MutableColumnPtr nested = nullable->get_nested_column_ptr();
-            const IColumn* const orig_nested = nested.get();
-            size_t decoded = rows;
-            RETURN_IF_ERROR(data_decoder->read_by_rowids(rowids, first_ordinal, &decoded, nested));
-            DCHECK_EQ(decoded, rows);
-            DCHECK_EQ(nested->size(), start + rows);
-            if (nested.get() != orig_nested) {
-                ColumnPtr replacement = std::move(nested);
-                nullable->change_nested_column(replacement);
-            }
-            auto& map = nullable->get_null_map_data();
-            map.resize(start + rows);
-            output = map.data() + start;
-        } else {
-            if (has_null) {
-                for (size_t i = 0; i < rows; ++i) {
-                    if (dense_null_view.bit_at(rowids[i] - first_ordinal)) {
-                        return Status::InternalError("unexpected column type in column reader");
-                    }
-                }
-            }
-            const size_t start = dst->size();
-            size_t decoded = rows;
-            RETURN_IF_ERROR(data_decoder->read_by_rowids(rowids, first_ordinal, &decoded, dst));
-            DCHECK_EQ(decoded, rows);
-            DCHECK_EQ(dst->size(), start + rows);
+    size_t rows = 0;
+    if (null_only_output) {
+        while (rows < *count && contains(rowids[rows])) {
+            null_only_output[rows] =
+                    has_null && dense_null_view.bit_at(rowids[rows] - first_ordinal);
+            ++rows;
         }
-    }
-    if (output) {
+    } else if (auto* nullable = check_and_get_column<ColumnNullable>(dst.get())) {
+        // The decoder stops at the first out-of-page ID. Probe exponentially to
+        // bound its scratch for sparse multi-page batches without scanning every ID.
+        rows = 1;
+        while (rows < *count && contains(rowids[rows])) {
+            rows *= 2;
+        }
+        rows = std::min(rows, *count);
+        const size_t start = nullable->size();
+        MutableColumnPtr nested = nullable->get_nested_column_ptr();
+        const IColumn* const orig_nested = nested.get();
+        RETURN_IF_ERROR(data_decoder->read_by_rowids(rowids, first_ordinal, &rows, nested));
+        DCHECK_GT(rows, 0);
+        DCHECK_EQ(nested->size(), start + rows);
+        if (nested.get() != orig_nested) {
+            ColumnPtr replacement = std::move(nested);
+            nullable->change_nested_column(replacement);
+        }
+        auto& map = nullable->get_null_map_data();
+        map.resize(start + rows);
+        auto* output = map.data() + start;
         if (has_null) {
             for (size_t i = 0; i < rows; ++i) {
                 output[i] = dense_null_view.bit_at(rowids[i] - first_ordinal);
@@ -346,6 +336,19 @@ Status ParsedPage::_read_dense_by_rowids(const rowid_t* rowids, size_t* count,
         } else {
             memset(output, 0, rows);
         }
+    } else {
+        // Reject NULLs before appending any value to a non-nullable destination.
+        while (rows < *count && contains(rowids[rows])) {
+            if (has_null && dense_null_view.bit_at(rowids[rows] - first_ordinal)) {
+                return Status::InternalError("unexpected column type in column reader");
+            }
+            ++rows;
+        }
+        const size_t start = dst->size();
+        size_t decoded = rows;
+        RETURN_IF_ERROR(data_decoder->read_by_rowids(rowids, first_ordinal, &decoded, dst));
+        DCHECK_EQ(decoded, rows);
+        DCHECK_EQ(dst->size(), start + rows);
     }
 
     // Most value decoders (BitShuffle, Plain, BinaryPlain, BinaryDict) do not advance

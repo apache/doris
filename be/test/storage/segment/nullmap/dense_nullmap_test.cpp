@@ -49,6 +49,7 @@
 #include "core/value/decimalv2_value.h"
 #include "core/value/jsonb_value.h"
 #include "core/value/vdatetime_value.h"
+#include "cpp/sync_point.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -71,6 +72,7 @@
 #include "util/bitmap.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/faststring.h"
 
 namespace doris::segment_v2::dense_nullmap_test {
@@ -780,6 +782,12 @@ TEST(DenseNullMapTest, SeekBatchGatherAndMetaOnly) {
         EXPECT_TRUE(has_null);
         ASSERT_NO_FATAL_FAILURE(
                 check_rows<int32_t>(*dst, flags, {0, 3, 4, 5, 1, 2}, null_only, true));
+
+        dst->clear();
+        ids = {0, 3, 4, 4, 5, 9, 9};
+        ASSERT_TRUE(it.read_by_rowids(ids.data(), ids.size(), dst).ok());
+        ASSERT_NO_FATAL_FAILURE(check_rows<int32_t>(*dst, flags, ids, null_only, true));
+        EXPECT_EQ(it.get_current_ordinal(), flags.size());
     }
     FileColumnIterator it(col.reader);
     ASSERT_TRUE(it.init(options).ok());
@@ -962,6 +970,19 @@ TEST(DenseNullMapTest, SparseNullGatherAccounting) {
 }
 
 TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    sync->enable_processing();
+    Defer restore {[&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    }};
+    int inflations = 0;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "DenseNullBitmapView::decompress", [&](auto&&) { ++inflations; }, &guard);
+
     // Raw and LZ4 bit-packed maps stay compact in PageCache (no 1-byte/row expansion).
     // Keep a cache handle live while opening a fresh iterator per key.
     for (size_t rows : {8, 16384}) {
@@ -978,6 +999,17 @@ TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
         opts.type = DATA_PAGE;
         OrdinalPageIndexIterator pages;
         ASSERT_TRUE(col.reader->seek_at_or_before(0, &pages, opts).ok());
+        // Bypass, cold miss, then cache hit. A miss must not inflate once for
+        // validation and again while binding the same page to the iterator.
+        for (bool cache : {false, true, true}) {
+            opts.use_page_cache = cache;
+            FileColumnIterator it(col.reader);
+            ASSERT_TRUE(it.init(opts).ok());
+            inflations = 0;
+            ASSERT_TRUE(it.seek_to_ordinal(0).ok());
+            EXPECT_EQ(inflations, rows > 8 ? 1 : 0);
+            EXPECT_EQ(it.get_current_page()->dense_null_view.bit_at(1), flags[1]);
+        }
         PageHandle pin;
         Slice body;
         PageFooterPB footer;
@@ -1028,8 +1060,9 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_EQ(body.data[body.size - 1], 1);
     ParsedPage page;
     auto parse = [&](const Slice& data, const DataPageFooterPB& f, bool adaptive = true) {
+        DenseNullBitmapView bitmap;
         return ParsedPage::create(PageHandle(), data, f, col.reader->encoding_info(), pages.page(),
-                                  0, &page, PageDecoderOptions(), adaptive);
+                                  0, &page, PageDecoderOptions(), adaptive ? &bitmap : nullptr);
     };
     ASSERT_TRUE(parse(body, meta).ok());
     ASSERT_TRUE(page.dense_nulls);
@@ -1144,8 +1177,7 @@ TEST(DenseNullMapTest, FormatContract) {
                             .ok());
         ParsedPage bad_page;
         auto st = ParsedPage::create(PageHandle(), body, footer.data_page_footer(), legacy_encoding,
-                                     pages.page(), 0, &bad_page, PageDecoderOptions(),
-                                     /*is_adaptive_dense_column=*/false);
+                                     pages.page(), 0, &bad_page);
         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
 
         PageReadOptions read(io::IOContext {});
@@ -1235,16 +1267,24 @@ void check_null_gather_scratch(const ColumnFile& col, const ColumnNullable& sour
         }
     }
     ASSERT_FALSE(ids.empty());
+    const auto in_page = ids.size();
+    // A long suffix from later pages must not determine this decoder's allocation.
+    ids.resize(8 * in_page, static_cast<rowid_t>(page->first_ordinal + page->num_rows));
+    ASSERT_TRUE(it.seek_to_ordinal(ids.front()).ok());
     auto dst = source.clone_empty();
-    dst->reserve(ids.size());
+    dst->reserve(in_page);
     auto tracker = std::make_shared<MemTracker>("dense-gather-scratch");
     SCOPED_CONSUME_MEM_TRACKER(tracker);
-    ASSERT_TRUE(it.read_by_rowids(ids.data(), ids.size(), dst).ok());
-    const auto bytes = static_cast<int64_t>(ids.size() * bytes_per_row);
+    size_t count = ids.size();
+    ASSERT_TRUE(page->read_by_rowids(ids.data(), &count, dst, nullptr).ok());
+    ASSERT_EQ(count, in_page);
+    ASSERT_EQ(dst->size(), in_page);
+    const auto bytes = static_cast<int64_t>(in_page * bytes_per_row);
     if (bytes <= 1024) {
         EXPECT_EQ(tracker->peak_consumption(), 0);
     } else {
         EXPECT_GE(tracker->consumption(), bytes);
+        EXPECT_LE(tracker->consumption(), 2 * bytes);
     }
     page->data_decoder.reset();
     EXPECT_EQ(tracker->consumption(), 0);
