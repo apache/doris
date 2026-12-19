@@ -19,10 +19,12 @@ package org.apache.doris.cdcclient.sink;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.doris.cdcclient.exception.StreamLoadException;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -30,6 +32,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -74,6 +77,46 @@ class DorisBatchStreamLoadTest {
                         "StreamLoadException: commit offset failed with: " + expectedReason,
                         ExceptionUtils.getRootCauseMessage(error));
                 assertEquals(4, requests.get());
+            } finally {
+                streamLoad.close();
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void commitOffsetEncodesTableSchemasAsUtf8() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        server.createContext(
+                "/api/streaming/commit_offset",
+                exchange -> {
+                    try {
+                        requestBody.set(
+                                new String(
+                                        exchange.getRequestBody().readAllBytes(),
+                                        StandardCharsets.UTF_8));
+                        byte[] body = "{\"code\":0}".getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(200, body.length);
+                        exchange.getResponseBody().write(body);
+                    } finally {
+                        exchange.close();
+                    }
+                });
+        server.start();
+        try {
+            DorisBatchStreamLoad streamLoad = new DorisBatchStreamLoad("1", "test_db");
+            try {
+                streamLoad.setFrontendAddress("127.0.0.1:" + server.getAddress().getPort());
+                streamLoad.setToken("test-token");
+                streamLoad.commitOffset(
+                        "2",
+                        Collections.emptyList(),
+                        0,
+                        new LoadStatistic(),
+                        "{\"table\":\"été\"}");
+                assertTrue(requestBody.get().contains("été"));
             } finally {
                 streamLoad.close();
             }

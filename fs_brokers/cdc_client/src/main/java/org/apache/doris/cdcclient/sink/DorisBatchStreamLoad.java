@@ -32,6 +32,7 @@ import org.apache.http.util.EntityUtils;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -543,7 +544,7 @@ public class DorisBatchStreamLoad implements Serializable {
                             .addTokenAuth(token)
                             .setUrl(url)
                             .commit()
-                            .setEntity(new StringEntity(param));
+                            .setEntity(new StringEntity(param, StandardCharsets.UTF_8));
 
             LOG.info(
                     "commit offset for jobId {} taskId {}, commitRequest {}",
@@ -641,7 +642,7 @@ public class DorisBatchStreamLoad implements Serializable {
                             .addBodyContentType()
                             .addTokenAuth(token)
                             .setUrl(url)
-                            .setEntity(new StringEntity(param));
+                            .setEntity(new StringEntity(param, StandardCharsets.UTF_8));
             try (CloseableHttpClient client = HttpUtil.getHttpClient(REPORT_FAILURE_TIMEOUT_MS);
                     CloseableHttpResponse resp = client.execute(builder.build())) {
                 LOG.info(
