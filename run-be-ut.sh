@@ -333,6 +333,8 @@ update_submodule() {
 # unconditionally, and its cmake-protect target add_subdirectory()s both faiss and openblas,
 # so the configure step fails outright when either is missing. The H3 wrapper also
 # requires its submodule to be initialized before configuring BE.
+. "${DORIS_HOME}/build-support/prepare-regexp-jit.sh"
+
 contrib_modules=(
     "datasketches-cpp https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
     "apache-orc https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
@@ -341,6 +343,9 @@ contrib_modules=(
     "faiss https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
     "h3 https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
 )
+if [[ -n "${regexp_jit_llvm_archive:-}" ]]; then
+    contrib_modules+=("llvm-project ${regexp_jit_llvm_archive}")
+fi
 contrib_paths=()
 for module in "${contrib_modules[@]}"; do
     contrib_paths+=("contrib/${module%% *}")
@@ -447,6 +452,7 @@ cmake_args=(
     -DBUILD_AZURE="${BUILD_AZURE}"
     "${BE_EXTRA_CMAKE_ARGS[@]}"
     "${COMPILE_BENCH_CMAKE_ARGS[@]}"
+    ${DORIS_RE2_AST_SOURCE:+"-DDORIS_RE2_AST_SOURCE:PATH=${DORIS_RE2_AST_SOURCE}"}
     "${DORIS_HOME}/be"
 )
 

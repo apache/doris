@@ -57,6 +57,7 @@
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "exprs/regexp_jit.h"
 #include "exprs/string_functions.h"
 #include "runtime/runtime_state.h"
 
@@ -454,6 +455,11 @@ struct FourParamTypes {
     }
 };
 
+struct RegexpReplaceJitState {
+    std::shared_ptr<re2::RE2> regexp;
+    std::shared_ptr<RegexpJitMatcher> matcher;
+};
+
 // template FunctionRegexpFunctionality is used for regexp_replace/regexp_replace_one
 template <typename Impl, typename ParamTypes>
 class FunctionRegexpReplace : public IFunction {
@@ -481,7 +487,25 @@ public:
     }
 
     Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) override {
+        if constexpr (std::is_same_v<ThreeParamTypes, ParamTypes>) {
+            if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL &&
+                context->is_col_constant(1) && context->is_col_constant(2)) {
+                const auto pattern = context->get_constant_col(1)->column_ptr();
+                const auto replacement = context->get_constant_col(2)->column_ptr();
+                if (!pattern->is_null_at(0) && !replacement->is_null_at(0) &&
+                    replacement->get_data_at(0).to_string_view() == R"(\1)") {
+                    return compile_constant_pattern(context, scope, pattern->get_data_at(0), {});
+                }
+            }
+        }
         if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
+            if (const auto* state =
+                        static_cast<const RegexpReplaceJitState*>(context->get_function_state(
+                                FunctionContext::FunctionStateScope::FRAGMENT_LOCAL))) {
+                // Drivers can share the parsed RE2 pattern used by fragment open.
+                context->set_function_state(scope, state->regexp);
+                return Status::OK();
+            }
             if (context->is_col_constant(1)) {
                 DCHECK(!context->get_function_state(scope));
                 const auto pattern_col = context->get_constant_col(1)->column_ptr();
@@ -500,7 +524,7 @@ public:
                     }
                     options_value = options_col->get_data_at(0);
                 }
-                return compile_constant_pattern(context, pattern_col->get_data_at(0),
+                return compile_constant_pattern(context, scope, pattern_col->get_data_at(0),
                                                 options_value);
             }
         }
@@ -557,8 +581,8 @@ public:
                                         FunctionContext::FunctionStateScope::THREAD_LOCAL) ==
                                         nullptr) {
                                 Status st = compile_constant_pattern(
-                                        context, argument_columns[1]->get_data_at(0),
-                                        options_value);
+                                        context, FunctionContext::FunctionStateScope::THREAD_LOCAL,
+                                        argument_columns[1]->get_data_at(0), options_value);
                                 if (!st.ok()) {
                                     throw Exception(st);
                                 }
@@ -581,9 +605,10 @@ public:
     }
 
 private:
-    // Compiles a constant pattern into the THREAD_LOCAL state. An empty pattern is not compiled
-    // here, and each row compiles it instead.
-    static Status compile_constant_pattern(FunctionContext* context, const StringRef& pattern,
+    // Empty patterns are compiled by the existing per-row RE2 path.
+    static Status compile_constant_pattern(FunctionContext* context,
+                                           FunctionContext::FunctionStateScope scope,
+                                           const StringRef& pattern,
                                            const StringRef& options_value) {
         if (pattern.size == 0) {
             return Status::OK();
@@ -597,8 +622,15 @@ private:
             context->set_error(error_str.c_str());
             return Status::InvalidArgument(error_str);
         }
-        std::shared_ptr<re2::RE2> re(scoped_re.release());
-        context->set_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL, re);
+        std::shared_ptr<re2::RE2> re(std::move(scoped_re));
+        if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+            auto matcher = RegexpJitMatcher::compile(*re);
+            context->set_function_state(
+                    scope, std::make_shared<RegexpReplaceJitState>(RegexpReplaceJitState {
+                                   .regexp = std::move(re), .matcher = std::move(matcher)}));
+        } else {
+            context->set_function_state(scope, std::move(re));
+        }
         return Status::OK();
     }
 };
@@ -642,12 +674,26 @@ struct RegexpReplaceImpl {
         // Pattern and replacement are constant within this block. Skip NULL rows before
         // validating, and do not retain validation state across blocks of a lazy join.
         bool validate_rewrite = true;
+        const auto* state = static_cast<const RegexpReplaceJitState*>(
+                context->get_function_state(FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+        const auto* matcher = state ? state->matcher.get() : nullptr;
+        const auto function = matcher ? matcher->function() : nullptr;
         for (size_t i = 0; i < input_rows_count; ++i) {
             if constexpr (CheckNull) {
                 if (null_map[i]) {
                     StringOP::push_empty_string(i, result_data, result_offset);
                     continue;
                 }
+            }
+            if (function) {
+                const auto input = str_col->get_data_at(index_check_const(i, source_const));
+                uint64_t capture[2];
+                const auto result =
+                        RegexpJitMatcher::match(function, input.data, input.size, capture)
+                                ? std::string_view(input.data + capture[0], capture[1] - capture[0])
+                                : input.to_string_view();
+                StringOP::push_value_string(result, i, result_data, result_offset);
+                continue;
             }
             _execute_inner_loop<true>(context, str_col, pattern_col, replace_col, source_const,
                                       options_value, result_data, result_offset, i,
