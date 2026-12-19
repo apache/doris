@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -73,6 +74,48 @@ public class DropFunctionTest extends TestWithFeService {
 
             mockedAgentTaskExecutor.verifyNoInteractions();
         }
+    }
+
+    @Test
+    public void testDropLegacyGlobalFunctionDoesNotAffectDbFunction() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabaseWithSql("create database if not exists legacy_udf_db;");
+        ctx.setDatabase("legacy_udf_db");
+
+        // Create a database-scoped alias function with the same name and signature.
+        createFunction(
+                "create alias function legacy_udf_db.shared_fn(bigint) with parameter(id) "
+                        + "as concat(left(id, 3), '****', right(id, 4));",
+                ctx);
+
+        // Simulate replaying a legacy global function whose persisted FunctionName carried a db name.
+        ScalarFunction legacyGlobal = ScalarFunction.createUdf(
+                Function.BinaryType.JAVA_UDF,
+                new FunctionName("legacy_udf_db", "shared_fn"),
+                new Type[] {Type.BIGINT},
+                Type.STRING,
+                false,
+                null,
+                "com.example.LegacySharedFn",
+                null,
+                null);
+        Env.getCurrentEnv().getGlobalFunctionMgr().replayAddFunction(legacyGlobal);
+
+        // Unqualified lookup and DROP GLOBAL FUNCTION must succeed.
+        FunctionSearchDesc globalSearch = new FunctionSearchDesc(
+                new FunctionName("shared_fn"), new Type[] {Type.BIGINT}, false);
+        Assertions.assertNotNull(Env.getCurrentEnv().getGlobalFunctionMgr().getFunction(globalSearch));
+
+        dropFunction("drop global function shared_fn(bigint)", ctx);
+
+        Assertions.assertThrows(AnalysisException.class,
+                () -> Env.getCurrentEnv().getGlobalFunctionMgr().getFunction(globalSearch));
+
+        // Database-scoped function with the same name must remain intact.
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("legacy_udf_db");
+        FunctionSearchDesc dbSearch = new FunctionSearchDesc(
+                new FunctionName("legacy_udf_db", "shared_fn"), new Type[] {Type.BIGINT}, false);
+        Assertions.assertNotNull(db.getFunction(dbSearch));
     }
 
     private void createFunction(String sql, ConnectContext ctx) throws Exception {
