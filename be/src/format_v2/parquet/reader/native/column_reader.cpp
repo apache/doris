@@ -1135,6 +1135,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
             conversion_failure_map(*_field_schema, type, _materialization_state.enable_strict_mode,
                                    map_data_column, &compatibility_scratch);
     const size_t materialization_start_row = data_column->size();
+    BaseDictDecoder::RowWindow window(
+            filter_map.has_filter() &&
+                            _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY
+                    ? _chunk_reader->dictionary_decoder()
+                    : nullptr,
+            _chunk_reader->remaining_num_values(), _null_run_lengths);
     const auto status =
             use_fused_nullable_selection
                     ? _chunk_reader->materialize_fused_nullable_values(
@@ -1511,6 +1517,10 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_dictionary_filter_
                                         _filter_map_index));
     _filter_map_index += num_values;
     bool used_filter = false;
+    // Without NULLs the predicate decoder already receives an explicit page offset.
+    BaseDictDecoder::RowWindow window(
+            _select_vector.num_nulls() ? _chunk_reader->dictionary_decoder() : nullptr,
+            _chunk_reader->remaining_num_values(), _null_run_lengths);
     RETURN_IF_ERROR(_chunk_reader->filter_dictionary_indices(
             dictionary_filter, _select_vector, typed_dictionary, projected_values,
             matched_dictionary_ids, row_filter, survivor_count, projected_directly, &used_filter));

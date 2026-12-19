@@ -161,10 +161,32 @@ public:
     bool has_dictionary() const override { return true; }
     uint64_t dictionary_generation() const override { return _dictionary_generation; }
 
+    // Column readers decode a window of physical IDs. Only a failed read
+    // needs to walk the alternating non-null / null runs to recover a logical page row.
+    class RowWindow {
+    public:
+        RowWindow(Decoder* decoder, size_t remaining, std::span<const uint16_t> runs)
+                : _decoder(static_cast<BaseDictDecoder*>(decoder)) {
+            if (_decoder) {
+                _decoder->_window = {_decoder->_expected_values - remaining, runs, 0};
+            }
+        }
+        ~RowWindow() {
+            if (_decoder) {
+                _decoder->_window = {};
+            }
+        }
+        RowWindow(const RowWindow&) = delete;
+        RowWindow& operator=(const RowWindow&) = delete;
+
+    private:
+        BaseDictDecoder* _decoder;
+    };
+
     Status decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) override {
         DORIS_CHECK(indices != nullptr);
         indices->resize(num_values);
-        return decode_dictionary_indices_into(*indices, 0);
+        return decode_dictionary_indices_into(*indices, _advance_run(num_values));
     }
 
     Status decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset) {
@@ -173,8 +195,8 @@ public:
                 _index_batch_decoder->GetBatch(indices.data(), cast_set<uint32_t>(num_values));
         if (UNLIKELY(decoded != num_values)) {
             return Status::IOError(
-                    "Can't read enough Parquet dictionary indices at row {}: {} of {}", row_offset,
-                    decoded, num_values);
+                    "Can't read enough Parquet dictionary indices at row {}: {} of {}",
+                    _page_row(row_offset), decoded, num_values);
         }
         const size_t num_dictionary_values = dictionary_size();
         if (UNLIKELY(!dictionary_indices_in_bounds(indices.data(), num_values,
@@ -187,7 +209,7 @@ public:
                 }
                 return Status::Corruption(
                         "Parquet dictionary index {} at row {} exceeds dictionary size {}",
-                        indices[row], row_offset + row, num_dictionary_values);
+                        indices[row], _page_row(row_offset + row), num_dictionary_values);
             }
         }
         return Status::OK();
@@ -230,7 +252,8 @@ public:
 
     Status decode_dictionary_values(size_t num_values,
                                     ParquetDictionaryValueConsumer& consumer) override {
-        return _decode_dictionary_values(num_values, 0, dictionary_size(), consumer);
+        return _decode_dictionary_values(num_values, _advance_run(num_values), dictionary_size(),
+                                         consumer);
     }
 
     Status decode_selected_dictionary_values(const ParquetSelection& selection,
@@ -263,6 +286,27 @@ public:
     size_t active_scratch_bytes() const override { return _skip_indices.size() * sizeof(uint32_t); }
 
 protected:
+    size_t _page_row(size_t ordinal) const {
+        const auto runs = _window.runs;
+        size_t row = _window.page_start + ordinal;
+        // Even runs consume IDs. Odd runs add logical rows but consume no IDs.
+        for (size_t i = 0; i + 1 < runs.size() && ordinal >= runs[i]; i += 2) {
+            ordinal -= runs[i];
+            row += runs[i + 1];
+        }
+        return row;
+    }
+
+    // A nullable column without a compact expansion path decodes one run at a time.
+    size_t _advance_run(size_t count) {
+        if (_window.runs.empty()) {
+            return 0;
+        }
+        const size_t start = _window.physical_start;
+        _window.physical_start += count;
+        return start;
+    }
+
     static bool _is_fragmented_selection(const ParquetSelection& selection) {
         constexpr size_t MIN_FRAGMENTED_RANGES = 8;
         constexpr size_t MAX_AVERAGE_RANGE_VALUES = 4;
@@ -307,7 +351,8 @@ protected:
     }
 
     Status skip_values(size_t num_values) override {
-        return _decode_and_validate_skipped(num_values, 0, dictionary_size());
+        return _decode_and_validate_skipped(num_values, _advance_run(num_values),
+                                            dictionary_size());
     }
 
     Status _decode_and_validate_skipped(size_t num_values, size_t row_offset,
@@ -324,7 +369,7 @@ protected:
             if (UNLIKELY(skipped != batch_size)) {
                 return Status::IOError(
                         "Can't skip enough Parquet dictionary indices at row {}: {} of {}",
-                        row_offset + skipped_values, skipped, batch_size);
+                        _page_row(row_offset + skipped_values), skipped, batch_size);
             }
             // Filter gaps may be huge RLE runs; validate them in bounded SIMD-sized batches.
             if (UNLIKELY(!dictionary_indices_in_bounds(_skip_indices.data(), batch_size,
@@ -336,7 +381,7 @@ protected:
                     return Status::Corruption(
                             "Parquet dictionary index {} at skipped row {} exceeds dictionary "
                             "size {}",
-                            _skip_indices[row], row_offset + skipped_values + row,
+                            _skip_indices[row], _page_row(row_offset + skipped_values + row),
                             num_dictionary_values);
                 }
             }
@@ -359,7 +404,7 @@ protected:
                 if (UNLIKELY(static_cast<size_t>(index) >= num_dictionary_values)) {
                     return Status::Corruption(
                             "Parquet dictionary index {} at row {} exceeds dictionary size {}",
-                            index, row_offset + decoded_values, num_dictionary_values);
+                            index, _page_row(row_offset + decoded_values), num_dictionary_values);
                 }
                 RETURN_IF_ERROR(consumer.consume_repeated(index, run));
                 decoded_values += run;
@@ -385,7 +430,7 @@ protected:
                     }
                     return Status::Corruption(
                             "Parquet dictionary index {} at row {} exceeds dictionary size {}",
-                            _skip_indices[row], row_offset + decoded_values + row,
+                            _skip_indices[row], _page_row(row_offset + decoded_values + row),
                             num_dictionary_values);
                 }
             }
@@ -394,6 +439,12 @@ protected:
         }
         return Status::OK();
     }
+
+    struct {
+        size_t page_start = 0;
+        std::span<const uint16_t> runs;
+        size_t physical_start = 0;
+    } _window;
 
     // For dictionary encoding
     DorisUniqueBufferPtr<uint8_t> _dict;

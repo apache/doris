@@ -842,7 +842,8 @@ std::shared_ptr<NativeDecoderMemoryFileReader> make_test_dictionary_chunk(
 }
 
 Status read_test_dictionary_ids(const std::vector<uint8_t>& data, std::span<const uint8_t> mask,
-                                bool read_prefix = false, size_t* selected_capacity = nullptr) {
+                                bool read_prefix = false, size_t* selected_capacity = nullptr,
+                                bool nullable = false) {
     const size_t page_rows = mask.size() + (read_prefix ? 2 : 0);
     tparquet::ColumnChunk chunk;
     auto file = make_test_dictionary_chunk({data}, page_rows, &chunk);
@@ -850,7 +851,12 @@ Status read_test_dictionary_ids(const std::vector<uint8_t>& data, std::span<cons
     field.physical_type = tparquet::Type::INT32;
     field.data_type = std::make_shared<DataTypeInt32>();
     field.parquet_schema.__set_type(tparquet::Type::INT32);
-    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    field.parquet_schema.__set_repetition_type(nullable ? tparquet::FieldRepetitionType::OPTIONAL
+                                                        : tparquet::FieldRepetitionType::REQUIRED);
+    if (nullable) {
+        field.definition_level = 1;
+        field.data_type = make_nullable(field.data_type);
+    }
     const auto ranges = RowRanges::create_single(0, page_rows);
     ScalarColumnReader<false, false> reader(ranges, page_rows, chunk, nullptr, nullptr, nullptr);
     RETURN_IF_ERROR(
@@ -988,6 +994,7 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                 const auto status = read();
                 if (corrupt) {
                     EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+                    EXPECT_NE(status.to_string().find("row 8209 "), std::string::npos) << status;
                     continue;
                 }
                 ASSERT_TRUE(status.ok()) << status;
@@ -1076,6 +1083,22 @@ TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPagePositionAfterPrefix)
     const auto st = read_test_dictionary_ids({2, 6, 0, 2, 3}, std::array<uint8_t, 2> {0, 0}, true);
     EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
     EXPECT_NE(st.to_string().find("dictionary index 3 at skipped row 3 "), std::string::npos) << st;
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsLogicalRowsAcrossNullRuns) {
+    // Read a two-row prefix, then four rows. The only bad ID is at logical row 4.
+    // Put the NULL in the prefix, before the bad ID, or after it. A NULL consumes no ID.
+    for (const auto& page :
+         std::vector<std::vector<uint8_t>> {{4, 0, 0, 0, 2, 0, 10, 1, 1, 6, 0, 2, 1, 2, 0},
+                                            {6, 0, 0, 0, 4, 1, 2, 0, 6, 1, 1, 6, 0, 2, 1, 2, 0},
+                                            {4, 0, 0, 0, 10, 1, 2, 0, 1, 8, 0, 2, 1}}) {
+        for (uint8_t keep : std::array<uint8_t, 2> {0, 1}) {
+            const auto st = read_test_dictionary_ids(page, std::array<uint8_t, 4> {0, 0, keep, 0},
+                                                     true, nullptr, true);
+            EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+            EXPECT_NE(st.to_string().find("row 4 "), std::string::npos) << st;
+        }
+    }
 }
 
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPartialDecodePosition) {
