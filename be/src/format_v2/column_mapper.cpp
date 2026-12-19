@@ -490,8 +490,14 @@ std::string ColumnDefinition::debug_string() const {
 
 std::string LocalColumnIndex::debug_string() const {
     std::ostringstream out;
-    out << "LocalColumnIndex{index=" << index << ", project_all_children=" << project_all_children
-        << ", read_null_only=" << read_null_only << ", timestamp_is_adjusted_to_utc="
+    const char* mode_name = "PARTIAL";
+    if (is_full()) {
+        mode_name = "FULL";
+    } else if (is_null_only()) {
+        mode_name = "NULL_ONLY";
+    }
+    out << "LocalColumnIndex{index=" << index << ", mode=" << mode_name
+        << ", timestamp_is_adjusted_to_utc="
         << (timestamp_is_adjusted_to_utc.has_value()
                     ? (*timestamp_is_adjusted_to_utc ? "true" : "false")
                     : "unset")
@@ -1976,8 +1982,7 @@ static bool needs_full_map_shape_for_null_value(const DataTypePtr& file_type,
 static Status rebuild_projected_file_children_and_type(
         const DataTypePtr& file_type, const std::vector<ColumnDefinition>& original_file_children,
         const std::vector<ColumnMapping>& child_mappings,
-        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type,
-        bool enable_nullability_only_projection) {
+        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type) {
     DORIS_CHECK(file_type != nullptr);
     DORIS_CHECK(projected_file_children != nullptr);
     DORIS_CHECK(projected_type != nullptr);
@@ -2000,7 +2005,7 @@ static Status rebuild_projected_file_children_and_type(
 
     // SELECT payload can require only new defaulted children. Reading its historical subtree
     // would interpret dropped/unsupported siblings instead of just the parent NULL state.
-    if (enable_nullability_only_projection && projection.children.empty() &&
+    if (projection.children.empty() &&
         remove_nullable(file_type)->get_primitive_type() == TYPE_STRUCT) {
         projection = LocalColumnIndex::nullability_only(-1);
     }
@@ -2034,18 +2039,19 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
     }
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
     projection->timestamp_is_adjusted_to_utc = mapping.timestamp_is_adjusted_to_utc;
-    projection->project_all_children = mapping.child_mappings.empty();
+    projection->mode =
+            mapping.child_mappings.empty() ? ProjectionMode::FULL : ProjectionMode::PARTIAL;
     projection->children.clear();
     if (needs_full_map_shape_for_null_value(mapping.file_type, mapping.child_mappings)) {
-        projection->project_all_children = true;
+        projection->mode = ProjectionMode::FULL;
         return Status::OK();
     }
     const auto present_children = present_child_mappings_in_file_order(mapping.child_mappings);
-    if (!projection->project_all_children && present_children.empty()) {
+    if (!projection->is_full() && present_children.empty()) {
         // All requested table children under this complex node are missing/default-only. The file
         // reader cannot expose an empty complex projection, but NativeTableReader can still rematerialize
         // the table shape from a full file subtree and fill the missing children with defaults.
-        projection->project_all_children = true;
+        projection->mode = ProjectionMode::FULL;
         return Status::OK();
     }
     for (const auto* child_mapping : present_children) {
@@ -2054,7 +2060,7 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
                                                  enable_variant_leaf_projection));
         projection->children.push_back(std::move(child_projection));
     }
-    if (!projection->project_all_children && projection->children.empty()) {
+    if (!projection->is_full() && projection->children.empty()) {
         return Status::NotSupported("Projection for complex column {} contains no file children",
                                     mapping.file_column_name);
     }
@@ -2079,7 +2085,7 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
         if (child_it == projection->children.end()) {
             // Full/hidden mappings can omit child_mappings when their types already match.
             // Recover overrides from the annotated file schema without widening partial reads.
-            if (!projection->project_all_children || !has_timestamp_semantics(file_child)) {
+            if (!projection->is_full() || !has_timestamp_semantics(file_child)) {
                 continue;
             }
             projection->children.push_back(LocalColumnIndex::local(file_child.local_id));
@@ -2223,7 +2229,7 @@ static bool build_variant_leaf_path_projection(const ColumnMapping& mapping,
                 current_projection->children.push_back(
                         LocalColumnIndex::local(residual->file_local_id()));
             }
-            typed_projection.project_all_children = true;
+            typed_projection.mode = ProjectionMode::FULL;
         } else if (typed->type == nullptr ||
                    remove_nullable(typed->type)->get_primitive_type() != TYPE_STRUCT) {
             // Every intermediate typed_value must be an object. This prevents a legacy untyped
@@ -2262,22 +2268,16 @@ static bool build_variant_projection(const ColumnMapping& mapping, LocalColumnIn
     return true;
 }
 
-static Status build_scan_projection(ColumnMapping* mapping, bool force_full_complex_scan_projection,
-                                    bool enable_variant_leaf_projection,
+static Status build_scan_projection(ColumnMapping* mapping, bool enable_variant_leaf_projection,
                                     LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     const auto file_column_id = LocalColumnId(mapping->file_local_id.value());
     *projection = LocalColumnIndex::top_level(file_column_id);
     projection->timestamp_is_adjusted_to_utc = mapping->timestamp_is_adjusted_to_utc;
-    // Columnar readers can turn a complex mapping into a nested file projection, but
-    // row-oriented readers must scan the full top-level complex field because all children are
-    // encoded in the same text cell.
-    if (enable_variant_leaf_projection && !force_full_complex_scan_projection &&
-        build_variant_projection(*mapping, projection)) {
+    if (enable_variant_leaf_projection && build_variant_projection(*mapping, projection)) {
         // The per-file Parquet reader will validate residual-value statistics before honoring this
         // physical leaf projection; unsafe files atomically fall back to the complete Variant.
-    } else if (!force_full_complex_scan_projection &&
-               needs_nested_file_projection(*mapping, enable_variant_leaf_projection)) {
+    } else if (needs_nested_file_projection(*mapping, enable_variant_leaf_projection)) {
         RETURN_IF_ERROR(
                 build_complex_projection(*mapping, projection, enable_variant_leaf_projection));
     }
@@ -2287,11 +2287,9 @@ static Status build_scan_projection(ColumnMapping* mapping, bool force_full_comp
 }
 
 static Status add_scan_column(FileScanRequest* file_request, ColumnMapping* mapping,
-                              bool is_predicate_column, bool force_full_complex_scan_projection,
-                              bool enable_variant_leaf_projection) {
+                              bool is_predicate_column, bool enable_variant_leaf_projection) {
     LocalColumnIndex projection;
-    RETURN_IF_ERROR(build_scan_projection(mapping, force_full_complex_scan_projection,
-                                          enable_variant_leaf_projection, &projection));
+    RETURN_IF_ERROR(build_scan_projection(mapping, enable_variant_leaf_projection, &projection));
     FileScanRequestBuilder builder(file_request);
     if (is_predicate_column) {
         return builder.add_predicate_column(std::move(projection));
@@ -2823,7 +2821,6 @@ Status TableColumnMapper::create_scan_request(
             }
             if (!used_by_filter || !enable_lazy_materialization()) {
                 RETURN_IF_ERROR(add_scan_column(file_request, mapping, false,
-                                                force_full_complex_scan_projection(),
                                                 enable_variant_leaf_projection()));
             }
         }
@@ -2965,7 +2962,6 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             // all-access-path mapping is read as one unit instead of inferring another subtree
             // from VExpr and risking a shape that disagrees with final materialization.
             RETURN_IF_ERROR(add_scan_column(file_request, mapping, enable_lazy_materialization(),
-                                            force_full_complex_scan_projection(),
                                             enable_variant_leaf_projection()));
             auto* output_mapping = _find_mapping(global_index);
             if (!enable_independent_predicate_projection() || output_mapping == nullptr ||
@@ -2973,9 +2969,8 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
                 continue;
             }
             LocalColumnIndex output_projection;
-            RETURN_IF_ERROR(
-                    build_scan_projection(output_mapping, force_full_complex_scan_projection(),
-                                          enable_variant_leaf_projection(), &output_projection));
+            RETURN_IF_ERROR(build_scan_projection(output_mapping, enable_variant_leaf_projection(),
+                                                  &output_projection));
             const auto* predicate_projection = find_scan_projection(file_request->predicate_columns,
                                                                     output_projection.column_id());
             DORIS_CHECK(predicate_projection != nullptr);
@@ -3307,8 +3302,7 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
             // If complex projection prunes some children, we have to rebuild the projected file type to make sure the reader expression can find the correct child types by name.
             RETURN_IF_ERROR(rebuild_projected_file_children_and_type(
                     mapping->file_type, mapping->original_file_children, mapping->child_mappings,
-                    &mapping->projected_file_children, &mapping->file_type,
-                    _nested_projection == NestedProjection::CHILDREN_OR_NULL_MAP));
+                    &mapping->projected_file_children, &mapping->file_type));
             DCHECK(mapping->table_type != nullptr);
             mapping->is_trivial = mapping_can_use_file_column_directly(*mapping);
             mapping->filter_conversion = projected_filter_conversion(*mapping);

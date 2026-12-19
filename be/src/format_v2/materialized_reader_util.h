@@ -18,23 +18,22 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
+#include "format_v2/file_reader.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
-class Block;
-
 namespace io {
 struct IOContext;
 } // namespace io
 
 namespace format {
-struct FileScanRequest;
-struct ColumnDefinition;
 
 // Describe children of already materialized ARRAY/MAP/STRUCT values in their local schema.
 std::vector<ColumnDefinition> materialized_schema_children(const DataTypePtr& type);
@@ -63,6 +62,33 @@ struct MaterializedReaderFilterProfile {
 Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOContext* io_ctx,
                                          Block* file_block, size_t* rows,
                                          const MaterializedReaderFilterProfile* profile = nullptr);
+
+// Whole-field decoders bind the physical layout once at open and use a scoped projector
+// per batch. A full projection writes directly into the caller's block.
+class FileBlockProjector {
+    struct ProjectedColumn {
+        size_t position;
+        ColumnDefinition field;
+        LocalColumnIndex projection;
+        DataTypePtr output_type;
+    };
+
+public:
+    using Plan = std::vector<ProjectedColumn>;
+    static Status build_plan(const FileReader& reader, const FileScanRequest& request, Plan* plan);
+
+    FileBlockProjector(const Plan& plan, Block* output);
+    Block* decode_block() { return _decoded ? &*_decoded : _output; }
+
+    // Call after the decoder releases its column guards and before applying file-local
+    // filters. Until then, an error or early EOF leaves the projected layout intact.
+    void project();
+
+private:
+    const Plan& _plan;
+    Block* _output;
+    std::optional<Block> _decoded;
+};
 
 } // namespace format
 } // namespace doris

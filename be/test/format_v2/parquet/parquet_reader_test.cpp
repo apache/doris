@@ -2920,7 +2920,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &row_group_projection, &residual_projections),
               1);
-    EXPECT_FALSE(row_group_projection.project_all_children);
+    EXPECT_FALSE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
 
     // A partially shredded object's ancestor residual contains unrelated keys. The requested field
@@ -2931,7 +2931,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &row_group_projection, &residual_projections),
               1);
-    EXPECT_FALSE(row_group_projection.project_all_children);
+    EXPECT_FALSE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
     row_group.columns[1].meta_data.statistics.__set_null_count(10);
 
@@ -2945,7 +2945,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(9);
@@ -2957,7 +2957,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(full_projections, 1);
     row_group.columns[2].meta_data.__set_num_values(10);
     row_group.columns[2].meta_data.__isset.statistics = false;
@@ -2968,7 +2968,7 @@ TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection
                       row_group, *root, &row_group_projection, &residual_projections,
                       &full_projections),
               0);
-    EXPECT_TRUE(row_group_projection.project_all_children);
+    EXPECT_TRUE(row_group_projection.is_full());
     EXPECT_EQ(full_projections, 1);
 }
 
@@ -3040,7 +3040,7 @@ TEST(ParquetVariantProjectionTest, PrunesResidualColumnsOnlyWhenStatisticsProveT
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &retained, &residual_projections),
               1);
-    EXPECT_FALSE(retained.project_all_children);
+    EXPECT_FALSE(retained.is_full());
     EXPECT_EQ(residual_projections, 1);
     ASSERT_EQ(retained.children.size(), 2);
     EXPECT_EQ(retained.children[0].local_id(), 0);
@@ -3101,7 +3101,7 @@ TEST(ParquetVariantProjectionTest, RepeatedVariantKeepsTheCompleteWrapper) {
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &finalized, &residual_projections, &full_projections),
               0);
-    EXPECT_TRUE(finalized.project_all_children);
+    EXPECT_TRUE(finalized.is_full());
     EXPECT_EQ(residual_projections, 0);
     EXPECT_EQ(full_projections, 1);
 }
@@ -3332,7 +3332,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &projection),
               1);
-    EXPECT_FALSE(projection.children[0].project_all_children);
+    EXPECT_FALSE(projection.children[0].is_full());
 
     // This projection does not read the residual, so a residual that carries values restores the
     // complete Variant.
@@ -3341,7 +3341,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &fallback),
               0);
-    EXPECT_TRUE(fallback.children[0].project_all_children);
+    EXPECT_TRUE(fallback.children[0].is_full());
 
     // Row-group null counts are per value, not per row, so a repeated Variant can never prove its
     // residual is empty either.
@@ -3350,7 +3350,7 @@ TEST(ParquetVariantProjectionTest, FinalizesNestedVariantProjectionPerRowGroup) 
     EXPECT_EQ(format::parquet::detail::finalize_variant_leaf_projection_for_row_group(
                       row_group, *root, &repeated),
               0);
-    EXPECT_TRUE(repeated.children[0].project_all_children);
+    EXPECT_TRUE(repeated.children[0].is_full());
 }
 
 TEST_F(NewParquetReaderTest, ReadsAnnotatedVariantFallbackArrayLayouts) {
@@ -4128,7 +4128,7 @@ TEST_F(NewParquetReaderTest, WholeStructInt96HonoursPerChildTimestampSemantics) 
     projection.children.push_back(format::LocalColumnIndex::local(schema[0].children[1].local_id));
     projection.children.back().timestamp_is_adjusted_to_utc = true;
     // The children carry semantics only; the projection still selects the whole struct.
-    ASSERT_TRUE(projection.project_all_children);
+    ASSERT_TRUE(projection.is_full());
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->non_predicate_columns.push_back(projection);
@@ -4203,6 +4203,34 @@ TEST_F(NewParquetReaderTest, CountArrayColumnUsesLevelsOnlyPath) {
     EXPECT_EQ(result.count, 4);
     ASSERT_NE(profile.get_counter("MaterializationTime"), nullptr);
     EXPECT_EQ(profile.get_counter("MaterializationTime")->value(), 0);
+}
+
+TEST_F(NewParquetReaderTest, ReadStructPresenceWithScalarAndRepeatedFirstLeaf) {
+    ASSERT_NO_FATAL_FAILURE(write_nullable_struct_with_list_parquet_file(_file_path));
+    RuntimeProfile profile("struct_presence");
+    auto reader = create_reader(0, -1, &profile);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    Block block;
+    for (int32_t i : {0, 1}) {
+        request->non_predicate_columns.push_back(format::LocalColumnIndex::nullability_only(i));
+        request->local_positions.emplace(format::LocalColumnId(i), format::LocalIndex(i));
+        block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), std::to_string(i)});
+    }
+    ASSERT_TRUE(reader->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader->get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 5);
+    for (size_t i : {0, 1}) {
+        const auto& carrier = block.get_by_position(i).column;
+        ASSERT_EQ(carrier->size(), rows);
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(carrier->is_null_at(row), row == 1);
+        }
+    }
 }
 
 TEST_F(NewParquetReaderTest, CountStructColumnUsesLevelsOnlyPath) {

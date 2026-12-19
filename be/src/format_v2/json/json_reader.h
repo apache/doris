@@ -30,7 +30,7 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/simdjson_read_context.h"
 #include "exprs/json_functions.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 
@@ -118,6 +118,7 @@ public:
 #endif
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     // A requested column keeps both identities:
     // - `source_index`: index in FE file slots, used for jsonpaths and SerDe lookup.
@@ -165,7 +166,6 @@ private:
     Status _append_null_for_malformed_json(Block* block);
     Status _handle_json_error(const Status& status, Block* block, size_t original_rows,
                               bool* is_empty_row);
-    Status _apply_filters(Block* file_block, size_t* rows);
     void _truncate_block_to_rows(Block* block, size_t num_rows);
     void _pop_back_last_inserted_value(Block* block, size_t column_index);
     size_t _column_index(std::string_view key, size_t key_index);

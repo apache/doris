@@ -314,7 +314,7 @@ TEST(ColumnMapperCreateMappingTest, NullChildrenIgnorePhysicalValuesUnderStructA
     ASSERT_TRUE(
             mapper.create_scan_request({}, {table_struct, table_array, table_map}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 3);
-    EXPECT_TRUE(request.non_predicate_columns[2].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[2].is_full());
 }
 
 TEST(ColumnMapperTest, ParquetRetainsIdlessComplexWrapperWithNestedFieldId) {
@@ -906,7 +906,7 @@ TEST(ColumnMapperNestedHelperTest, BuildsProjectionByNameAndOrdinalSelectors) {
 
 // Scenario: row-oriented readers such as CSV/Text cannot lazy-read predicate columns separately.
 // For a complex root that is both projected and referenced by a filter, the materialized mapper
-// keeps one non-predicate scan entry and asks the reader to read the full top-level struct.
+// keeps one non-predicate entry for the selected children.
 TEST(ColumnMapperScanRequestTest, MaterializedMapperUsesSingleScanColumnList) {
     const auto int_type = i32();
     const auto string_type = str();
@@ -935,8 +935,11 @@ TEST(ColumnMapperScanRequestTest, MaterializedMapperUsesSingleScanColumnList) {
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(5));
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
+    const auto& root = request.non_predicate_columns[0];
+    ASSERT_EQ(root.mode, ProjectionMode::PARTIAL);
+    ASSERT_EQ(root.children.size(), 1) << request.debug_string();
+    EXPECT_EQ(root.children[0].local_id(), 0);
+    EXPECT_TRUE(root.children[0].children.empty());
 }
 
 // Scenario: a FileReader must expose semantic children for complex file columns. If it returns a
@@ -962,7 +965,7 @@ TEST(ColumnMapperScanRequestTest, MalformedComplexFileSchemaReturnsError) {
 
 // Scenario: when the projected table schema contains the child referenced by the filter, the
 // materialized mapper can still rewrite the table-level struct child predicate into a file-local
-// conjunct. It remains a single full-root scan column; only the expression is localized.
+// conjunct. The third file field is unused by both the expression and the output.
 TEST(ColumnMapperScanRequestTest, MaterializedMapperLocalizesMappedStructChildConjunct) {
     const auto int_type = i32();
     const auto string_type = str();
@@ -989,15 +992,16 @@ TEST(ColumnMapperScanRequestTest, MaterializedMapperLocalizesMappedStructChildCo
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(5));
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
+    const auto& root = request.non_predicate_columns[0];
+    ASSERT_EQ(root.mode, ProjectionMode::PARTIAL);
+    ASSERT_EQ(root.children.size(), 2) << request.debug_string();
+    EXPECT_EQ(root.children[0].local_id(), 0);
+    EXPECT_EQ(root.children[1].local_id(), 1);
+    EXPECT_TRUE(root.children[0].children.empty());
     ASSERT_EQ(request.conjuncts.size(), 1);
 }
 
-// Scenario: even output-only partial complex projections such as `SELECT s.a` must scan the full
-// top-level struct for materialized readers, because delimited text formats cannot physically read
-// only one nested child from a single text field.
-TEST(ColumnMapperScanRequestTest, MaterializedMapperScansFullComplexRootForOutputOnlyProjection) {
+TEST(ColumnMapperScanRequestTest, MaterializedMapperProjectsOnlyOutputChildren) {
     const auto int_type = i32();
     const auto string_type = str();
     auto table_a = name_col("a", int_type, 0);
@@ -1015,8 +1019,11 @@ TEST(ColumnMapperScanRequestTest, MaterializedMapperScansFullComplexRootForOutpu
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(5));
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
+    const auto& root = request.non_predicate_columns[0];
+    ASSERT_EQ(root.mode, ProjectionMode::PARTIAL);
+    ASSERT_EQ(root.children.size(), 1) << request.debug_string();
+    EXPECT_EQ(root.children[0].local_id(), 0);
+    EXPECT_TRUE(root.children[0].children.empty());
     EXPECT_TRUE(request.predicate_columns.empty());
 }
 
@@ -1042,7 +1049,7 @@ TEST(ColumnMapperScanRequestTest, FullProjectionRetainsOnlyTimestampSemanticPath
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root_projection = request.non_predicate_columns[0];
-    EXPECT_TRUE(root_projection.project_all_children);
+    EXPECT_TRUE(root_projection.is_full());
     ASSERT_EQ(root_projection.children.size(), 1);
     EXPECT_EQ(root_projection.children[0].local_id(), 0);
     ASSERT_EQ(root_projection.children[0].children.size(), 1);
@@ -1052,10 +1059,7 @@ TEST(ColumnMapperScanRequestTest, FullProjectionRetainsOnlyTimestampSemanticPath
     EXPECT_TRUE(*timestamp_projection.timestamp_is_adjusted_to_utc);
 }
 
-// Scenario: array/map nested projections also scan the full top-level complex root for
-// materialized readers. This keeps row-oriented formats from receiving Parquet-style partial
-// projections for `array<struct>` elements or map value structs.
-TEST(ColumnMapperScanRequestTest, MaterializedMapperScansFullArrayAndMapRoots) {
+TEST(ColumnMapperScanRequestTest, MaterializedMapperProjectsArrayElementsAndMapValues) {
     const auto key_type = str();
     const auto int_type = i32();
     const auto string_type = str();
@@ -1095,11 +1099,19 @@ TEST(ColumnMapperScanRequestTest, MaterializedMapperScansFullArrayAndMapRoots) {
 
     ASSERT_EQ(request.non_predicate_columns.size(), 2);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(4));
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
+    const auto& array_root = request.non_predicate_columns[0];
+    ASSERT_EQ(array_root.children.size(), 1);
+    EXPECT_EQ(array_root.children[0].local_id(), 0);
+    ASSERT_EQ(array_root.children[0].children.size(), 1);
+    EXPECT_EQ(array_root.children[0].children[0].local_id(), 1);
+    EXPECT_TRUE(array_root.children[0].children[0].children.empty());
     EXPECT_EQ(request.non_predicate_columns[1].column_id(), LocalColumnId(6));
-    EXPECT_TRUE(request.non_predicate_columns[1].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[1].children.empty());
+    const auto& map_root = request.non_predicate_columns[1];
+    ASSERT_EQ(map_root.children.size(), 1);
+    EXPECT_EQ(map_root.children[0].local_id(), 1);
+    ASSERT_EQ(map_root.children[0].children.size(), 1);
+    EXPECT_EQ(map_root.children[0].children[0].local_id(), 1);
+    EXPECT_TRUE(map_root.children[0].children[0].children.empty());
     EXPECT_TRUE(request.predicate_columns.empty());
 }
 
@@ -1524,7 +1536,9 @@ TEST(ColumnMapperCreateMappingTest, NestedFieldIdTreatsSameNameDifferentFieldIdA
     ASSERT_TRUE(status.ok()) << status.to_string();
 
     ASSERT_EQ(mapper.mappings().size(), 1);
-    expect_mapping(mapper.mappings()[0], 0, "root", 0, "root", file_root.type, table_root.type);
+    EXPECT_TRUE(mapper.mappings()[0].reads_nullability_only());
+    EXPECT_TRUE(mapper.mappings()[0].original_file_type->equals(*file_root.type));
+    EXPECT_TRUE(mapper.mappings()[0].table_type->equals(*table_root.type));
     ASSERT_EQ(mapper.mappings()[0].child_mappings.size(), 1);
     expect_missing(mapper.mappings()[0].child_mappings[0]);
 }
@@ -2789,7 +2803,7 @@ TEST(ColumnMapperScanRequestTest, StructAllAccessPathsAreEagerWithoutPredicateMa
     EXPECT_TRUE(request.non_predicate_columns.empty());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     EXPECT_EQ(request.predicate_columns[0].column_id(), LocalColumnId(5));
-    ASSERT_FALSE(request.predicate_columns[0].project_all_children);
+    ASSERT_FALSE(request.predicate_columns[0].is_full());
     EXPECT_EQ(projection_ids(request.predicate_columns[0].children), std::vector<int32_t>({0, 1}));
 }
 
@@ -2818,7 +2832,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructProjectionPrunesElementChildren) {
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(4));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 1);
     EXPECT_EQ(projection.children[0].local_id(), 0);
     ASSERT_EQ(projection.children[0].children.size(), 1);
@@ -2860,7 +2874,7 @@ TEST(ColumnMapperScanRequestTest, MapValueStructProjectionPrunesValueChildren) {
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(6));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 1);
     EXPECT_EQ(projection.children[0].local_id(), 1);
     ASSERT_EQ(projection.children[0].children.size(), 1);
@@ -2899,7 +2913,7 @@ TEST(ColumnMapperScanRequestTest, StructProjectionPrunesChildrenByName) {
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(0));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 1);
     EXPECT_EQ(projection.children[0].local_id(), 1);
 
@@ -2943,7 +2957,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructPathBuildsNestedPredicateFilter) {
     EXPECT_EQ(projection.column_id(), LocalColumnId(0));
     // Array indexing still needs the complete repeated sequence, while the localized accessor lets
     // Parquet metadata pruning resolve the selected struct leaf.
-    EXPECT_TRUE(projection.project_all_children);
+    EXPECT_TRUE(projection.is_full());
     EXPECT_TRUE(projection.children.empty());
 }
 
@@ -3055,7 +3069,7 @@ TEST(ColumnMapperScanRequestTest, MapFilterOnlyValueChildMergesWithOutputProject
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(0));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 1);
     EXPECT_EQ(projection.children[0].local_id(), 1);
     EXPECT_EQ(projection_ids(projection.children[0].children), std::vector<int32_t>({0, 1}));
@@ -3137,7 +3151,7 @@ TEST(ColumnMapperScanRequestTest, MatchingProjectedStructDoesNotNeedComplexRemat
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
-    EXPECT_FALSE(projection.project_all_children);
+    EXPECT_FALSE(projection.is_full());
     EXPECT_EQ(projection_ids(projection.children), std::vector<int32_t>({0, 1}));
     EXPECT_TRUE(mapper.mappings()[0].is_trivial);
 }
@@ -3170,7 +3184,7 @@ TEST(ColumnMapperScanRequestTest, RenameOnlyProjectedStructDoesNotRebuildFilePro
     ASSERT_TRUE(mapper.create_scan_request({}, {table_struct}, &request).ok());
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
     EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
     EXPECT_TRUE(mapper.mappings()[0].is_trivial);
 }
@@ -3207,7 +3221,7 @@ TEST(ColumnMapperScanRequestTest, MissingPredicateAccessPathsDoNotInferStructPro
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
-    EXPECT_FALSE(projection.project_all_children);
+    EXPECT_FALSE(projection.is_full());
     EXPECT_EQ(projection_ids(projection.children), std::vector<int32_t>({0, 1}));
 
     const auto* mapped_type = assert_cast<const DataTypeStruct*>(
@@ -3282,7 +3296,7 @@ TEST(ColumnMapperScanRequestTest, HiddenFullStructRetainsNestedTimestampSemantic
                         .ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     const auto& root = request.predicate_columns[0];
-    ASSERT_TRUE(root.project_all_children);
+    ASSERT_TRUE(root.is_full());
     // These children carry metadata; the normal partial-projection accessor intentionally
     // ignores them for a full projection.
     ASSERT_EQ(root.children.size(), 1);
@@ -3326,7 +3340,7 @@ TEST(ColumnMapperScanRequestTest, PredicateOnlyTopLevelColumnUsesHiddenMapping) 
     ASSERT_EQ(request.predicate_columns.size(), 1);
     EXPECT_EQ(request.predicate_columns[0].column_id(), LocalColumnId(10));
     EXPECT_EQ(request.predicate_only_columns, std::vector<LocalColumnId>({LocalColumnId(10)}));
-    EXPECT_TRUE(request.predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.predicate_columns[0].is_full());
     EXPECT_TRUE(request.predicate_columns[0].children.empty());
 
     ASSERT_EQ(request.conjuncts.size(), 1);
@@ -3356,7 +3370,7 @@ TEST(ColumnMapperScanRequestTest, NestedPredicateProjectionUsesMappedRenamedChil
     FileScanRequest request;
     ASSERT_TRUE(mapper.create_scan_request({filter}, {table_struct}, &request).ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
-    EXPECT_TRUE(request.predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.predicate_columns[0].is_full());
     EXPECT_TRUE(request.predicate_columns[0].children.empty());
 }
 
@@ -3778,9 +3792,7 @@ TEST(ColumnMapperScanRequestTest, MapKeysConjunctWithEvolvedValueStructStaysTabl
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(1));
 }
 
-// Scenario: an array element struct projection only contains missing/default children; the mapper
-// falls back to reading the full physical element so the reader never gets an empty projection.
-TEST(ColumnMapperScanRequestTest, ArrayStructOnlyMissingElementChildUsesFullFileProjection) {
+TEST(ColumnMapperScanRequestTest, ArrayMissingChildOnlyNeedsElementNullMap) {
     const auto int_type = i32();
     const auto string_type = str();
 
@@ -3801,15 +3813,15 @@ TEST(ColumnMapperScanRequestTest, ArrayStructOnlyMissingElementChildUsesFullFile
 
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(10));
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].children.empty());
+    const auto& projection = request.non_predicate_columns[0];
+    ASSERT_EQ(projection.children.size(), 1);
+    EXPECT_EQ(projection.children[0].local_id(), 0);
+    EXPECT_TRUE(projection.children[0].is_null_only());
     ASSERT_EQ(mapper.mappings().size(), 1);
     EXPECT_FALSE(mapper.mappings()[0].is_trivial);
 }
 
-// Scenario: a map value struct projection only contains missing/default children; the mapper keeps
-// the map key/value shape and reads the full physical value struct instead of an empty value child.
-TEST(ColumnMapperScanRequestTest, MapValueStructOnlyMissingChildUsesFullValueProjection) {
+TEST(ColumnMapperScanRequestTest, MapMissingChildOnlyNeedsValueNullMap) {
     const auto key_type = i32();
     const auto int_type = i32();
     const auto string_type = str();
@@ -3833,10 +3845,10 @@ TEST(ColumnMapperScanRequestTest, MapValueStructOnlyMissingChildUsesFullValuePro
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(10));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     ASSERT_EQ(projection.children.size(), 1);
     EXPECT_EQ(projection.children[0].local_id(), 1);
-    EXPECT_TRUE(projection.children[0].project_all_children);
+    EXPECT_TRUE(projection.children[0].is_null_only());
     EXPECT_TRUE(projection.children[0].children.empty());
     ASSERT_EQ(mapper.mappings().size(), 1);
     EXPECT_FALSE(mapper.mappings()[0].is_trivial);
@@ -3877,7 +3889,7 @@ TEST(ColumnMapperSchemaEvolutionTest, StructChildrenHandleMissingRenameReorderAn
     EXPECT_FALSE(v1_mapping.child_mappings[2].file_local_id.has_value());
     ASSERT_EQ(v1_request.non_predicate_columns.size(), 1);
     EXPECT_EQ(v1_request.non_predicate_columns[0].column_id(), LocalColumnId(5));
-    EXPECT_TRUE(v1_request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(v1_request.non_predicate_columns[0].is_full());
 
     TableColumnMapper v2_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
     ASSERT_TRUE(v2_mapper.create_mapping({table_struct}, {}, {file_v2}).ok());
@@ -3891,7 +3903,7 @@ TEST(ColumnMapperSchemaEvolutionTest, StructChildrenHandleMissingRenameReorderAn
     EXPECT_EQ(*v2_mapping.child_mappings[2].file_local_id, 2);
     ASSERT_EQ(v2_request.non_predicate_columns.size(), 1);
     EXPECT_EQ(v2_request.non_predicate_columns[0].column_id(), LocalColumnId(8));
-    EXPECT_TRUE(v2_request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(v2_request.non_predicate_columns[0].is_full());
 }
 
 TEST(ColumnMapperSchemaEvolutionTest, DroppedStructChildrenAreNotRead) {
@@ -3914,7 +3926,7 @@ TEST(ColumnMapperSchemaEvolutionTest, DroppedStructChildrenAreNotRead) {
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& projection = request.non_predicate_columns[0];
     EXPECT_EQ(projection.column_id(), LocalColumnId(5));
-    ASSERT_FALSE(projection.project_all_children);
+    ASSERT_FALSE(projection.is_full());
     EXPECT_EQ(projection_ids(projection.children), std::vector<int32_t>({0}));
 }
 
@@ -4916,13 +4928,13 @@ TEST(ColumnMapperTest, VariantAccessPathProjectsTypedLeafWithResidualAndMetadata
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
-    ASSERT_FALSE(root.project_all_children);
+    ASSERT_FALSE(root.is_full());
 
     // The root keeps metadata(0) and typed_value(2). Its own value(1) stays unprojected: it holds
     // every unshredded field, so reading it would give back all the pruned I/O.
     ASSERT_EQ(root.children.size(), 2);
     EXPECT_EQ(root.children[0].local_id(), 0);
-    EXPECT_TRUE(root.children[0].project_all_children);
+    EXPECT_TRUE(root.children[0].is_full());
     EXPECT_EQ(root.children[1].local_id(), 2);
 
     ASSERT_EQ(root.children[1].children.size(), 1);
@@ -4933,9 +4945,9 @@ TEST(ColumnMapperTest, VariantAccessPathProjectsTypedLeafWithResidualAndMetadata
     // can be merged instead of rejecting the batch.
     ASSERT_EQ(wrapper.children.size(), 2);
     EXPECT_EQ(wrapper.children[0].local_id(), 0);
-    EXPECT_TRUE(wrapper.children[0].project_all_children);
+    EXPECT_TRUE(wrapper.children[0].is_full());
     EXPECT_EQ(wrapper.children[1].local_id(), 1);
-    EXPECT_TRUE(wrapper.children[1].project_all_children);
+    EXPECT_TRUE(wrapper.children[1].is_full());
 }
 
 TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection) {
@@ -4964,7 +4976,7 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
     ASSERT_EQ(request.non_predicate_columns.size(), 1) << request.debug_string();
     ASSERT_EQ(request.predicate_columns[0].children.size(), 1);
     EXPECT_EQ(request.predicate_columns[0].children[0].local_id(), 1);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
     EXPECT_EQ(request.local_positions.at(LocalColumnId(0)), LocalIndex(0));
     EXPECT_EQ(request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(0)));
@@ -4996,7 +5008,7 @@ TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDe
                         .ok());
     ASSERT_EQ(request.conjuncts.size(), 1);
     ASSERT_TRUE(request.has_deferred_non_predicate_column(LocalColumnId(0)));
-    ASSERT_TRUE(request.non_predicate_columns[0].project_all_children);
+    ASSERT_TRUE(request.non_predicate_columns[0].is_full());
     auto key = LocalColumnIndex::partial_local(0);
     auto parent = LocalColumnIndex::partial_local(0);
     parent.children.push_back(LocalColumnIndex::local(0));
@@ -5006,7 +5018,7 @@ TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDe
     // The inner selector declared STRUCT<b> before the key inserted k before b. Scanner retains
     // the original conjunct; a stale localized copy would reject the now wider eager STRUCT.
     EXPECT_TRUE(request.conjuncts.empty());
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
 
 TEST(ColumnMapperTest, EagerLocalizedPredicatesKeepRealCountCarrierValues) {
@@ -5029,7 +5041,7 @@ TEST(ColumnMapperTest, EagerLocalizedPredicatesKeepRealCountCarrierValues) {
     EXPECT_TRUE(request.count_star_placeholder_columns.empty());
 }
 
-TEST(ColumnMapperTest, RejectedMissingStructPredicateRestoresFullOutputMapping) {
+TEST(ColumnMapperTest, RejectedMissingStructPredicateKeepsOnlyOutputChildren) {
     auto table_renamed = field_id_col("renamed", 2, i64());
     auto table_keep = field_id_col("keep", 3, i64());
     auto table_added = field_id_col("added", 6, i64());
@@ -5055,14 +5067,16 @@ TEST(ColumnMapperTest, RejectedMissingStructPredicateRestoresFullOutputMapping) 
     ASSERT_TRUE(mapper.create_scan_request({filter}, {table_struct}, &request).ok());
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1) << request.debug_string();
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    const auto& root = request.non_predicate_columns[0];
+    ASSERT_EQ(root.children.size(), 2);
+    EXPECT_EQ(root.children[0].local_id(), 1);
+    EXPECT_EQ(root.children[1].local_id(), 2);
 
     ASSERT_EQ(mapper.mappings().size(), 1);
     const auto& mapping = mapper.mappings()[0];
-    ASSERT_EQ(mapping.projected_file_children.size(), 3);
-    EXPECT_EQ(mapping.projected_file_children[0].name, "removed");
-    EXPECT_EQ(mapping.projected_file_children[1].name, "rename_me");
-    EXPECT_EQ(mapping.projected_file_children[2].name, "keep");
+    ASSERT_EQ(mapping.projected_file_children.size(), 2);
+    EXPECT_EQ(mapping.projected_file_children[0].name, "rename_me");
+    EXPECT_EQ(mapping.projected_file_children[1].name, "keep");
 }
 
 TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredVariantRootProjection) {
@@ -5091,8 +5105,8 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredVariantRootProjection) 
     ASSERT_TRUE(mapper.create_scan_request({filter}, {table_variant}, &request).ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
-    EXPECT_FALSE(request.predicate_columns[0].project_all_children);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_FALSE(request.predicate_columns[0].is_full());
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
     EXPECT_EQ(request.local_positions.at(LocalColumnId(0)), LocalIndex(0));
     EXPECT_EQ(request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(0)));
@@ -5179,7 +5193,7 @@ TEST(ColumnMapperTest, NestedVariantAccessPathProjectsPhysicalTypedLeaf) {
     ASSERT_TRUE(mapper.create_scan_request({}, {table_struct}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
-    ASSERT_FALSE(root.project_all_children);
+    ASSERT_FALSE(root.is_full());
     ASSERT_EQ(root.children.size(), 1);
     const auto& variant = root.children[0];
     EXPECT_EQ(variant.local_id(), 0);
@@ -5225,7 +5239,7 @@ TEST(ColumnMapperTest, NestedVariantAllAccessPathKeepsPhysicalTypedLeaf) {
     const auto& root = request.predicate_columns[0];
     ASSERT_EQ(root.children.size(), 1);
     const auto& variant = root.children[0];
-    ASSERT_FALSE(variant.project_all_children);
+    ASSERT_FALSE(variant.is_full());
     ASSERT_EQ(variant.children.size(), 2);
     EXPECT_EQ(variant.children[0].local_id(), 0);
     EXPECT_EQ(variant.children[1].local_id(), 2);
@@ -5246,7 +5260,7 @@ TEST(ColumnMapperTest, ArrayAndMapNestedVariantPathsReachPhysicalTypedLeaf) {
         return variant;
     };
     auto assert_variant_leaf = [](const LocalColumnIndex& variant) {
-        ASSERT_FALSE(variant.project_all_children);
+        ASSERT_FALSE(variant.is_full());
         ASSERT_EQ(variant.children.size(), 2);
         EXPECT_EQ(variant.children[0].local_id(), 0);
         EXPECT_EQ(variant.children[1].local_id(), 2);
@@ -5325,7 +5339,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
         FileScanRequest request;
         ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
-        EXPECT_TRUE(request.non_predicate_columns[0].project_all_children)
+        EXPECT_TRUE(request.non_predicate_columns[0].is_full())
                 << "unsafe Variant path must fall back to the complete physical subtree";
     }
 
@@ -5338,7 +5352,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
         FileScanRequest request;
         ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
-        EXPECT_FALSE(request.non_predicate_columns[0].project_all_children)
+        EXPECT_FALSE(request.non_predicate_columns[0].is_full())
                 << "non-numeric object keys must preserve their exact spelling";
     }
 
@@ -5349,7 +5363,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
     FileScanRequest mixed_request;
     ASSERT_TRUE(mixed_mapper.create_scan_request({}, {mixed_table_variant}, &mixed_request).ok());
     ASSERT_EQ(mixed_request.non_predicate_columns.size(), 1);
-    EXPECT_TRUE(mixed_request.non_predicate_columns[0].project_all_children)
+    EXPECT_TRUE(mixed_request.non_predicate_columns[0].is_full())
             << "one unsupported path must conservatively disable the merged leaf projection";
 }
 
@@ -5375,7 +5389,7 @@ TEST(ColumnMapperTest, VariantDeepObjectPathProjectsPhysicalTypedLeaf) {
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
-    ASSERT_FALSE(root.project_all_children);
+    ASSERT_FALSE(root.is_full());
     ASSERT_EQ(root.children.size(), 2);
     EXPECT_EQ(root.children[0].local_id(), 0);
     EXPECT_EQ(root.children[1].local_id(), 2);
@@ -5410,7 +5424,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionRequiresObjectTypedValue) {
     FileScanRequest request;
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
 
 TEST(ColumnMapperTest, VariantDeepLeafProjectionRejectsRepeatedAncestor) {
@@ -5431,7 +5445,7 @@ TEST(ColumnMapperTest, VariantDeepLeafProjectionRejectsRepeatedAncestor) {
     FileScanRequest request;
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
 
 TEST(ColumnMapperTest, VariantLeafProjectionAcceptsAmbiguousPrimitiveIdentity) {
@@ -5453,7 +5467,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionAcceptsAmbiguousPrimitiveIdentity) {
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
-    ASSERT_FALSE(root.project_all_children);
+    ASSERT_FALSE(root.is_full());
     ASSERT_EQ(root.children.size(), 2);
     EXPECT_EQ(root.children[0].local_id(), 0);
     EXPECT_EQ(root.children[1].local_id(), 2);
@@ -5477,7 +5491,7 @@ TEST(ColumnMapperTest, VariantLeafProjectionDeclinesComplexTypedLeaf) {
     FileScanRequest request;
     ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
-    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+    EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
 
 } // namespace

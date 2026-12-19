@@ -44,8 +44,7 @@ namespace {
 
 class WalColumnMapper final : public TableColumnMapper {
 public:
-    explicit WalColumnMapper(TableColumnMapperOptions options)
-            : TableColumnMapper(options, NestedProjection::FULL) {}
+    using TableColumnMapper::TableColumnMapper;
 
     Status create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                           const std::map<std::string, Field>& partition_values,
@@ -191,6 +190,7 @@ std::unique_ptr<TableColumnMapper> WalReader::create_column_mapper(
 
 Status WalReader::open(std::shared_ptr<FileScanRequest> request) {
     RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     _first_block_consumed = false;
     _eof = false;
     return Status::OK();
@@ -242,9 +242,11 @@ Status WalReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     // Empty projections still contribute every WAL row. Capture the count before materialization
     // moves source columns into the output block and can leave the source with no owned columns.
     const size_t source_rows = source_block.rows();
-    RETURN_IF_ERROR(_materialize_requested_columns(&source_block, file_block));
+    FileBlockProjector projector(_projection_plan, file_block);
+    RETURN_IF_ERROR(_materialize_requested_columns(&source_block, projector.decode_block()));
     *rows = source_rows;
     _record_scan_rows(cast_set<int64_t>(*rows));
+    projector.project();
     RETURN_IF_ERROR(
             apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
     return Status::OK();

@@ -275,7 +275,7 @@ Status collect_projected_map_type_ids(const ::orc::Type& type,
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::MAP);
     DORIS_CHECK(type.getSubtypeCount() == 2);
     type_ids->insert(type.getColumnId());
-    if (projection.project_all_children) {
+    if (projection.is_full()) {
         collect_type_and_descendant_ids(type, type_ids);
         return Status::OK();
     }
@@ -307,9 +307,15 @@ Status collect_projected_type_ids(const ::orc::Type& type,
                                   std::set<uint64_t>* const type_ids) {
     DORIS_CHECK(type_ids != nullptr);
     type_ids->insert(type.getColumnId());
-    if (projection.project_all_children) {
+    if (projection.is_full()) {
         collect_type_and_descendant_ids(type, type_ids);
         return Status::OK();
+    }
+    if (projection.is_null_only()) {
+        // Selecting the STRUCT id alone keeps its PRESENT stream and skips every child.
+        return type.getKind() == ::orc::TypeKind::STRUCT
+                       ? Status::OK()
+                       : Status::InvalidArgument("ORC nullability projection requires a STRUCT");
     }
     if (projection.children.empty()) {
         return Status::NotSupported("ORC projection contains no children");
@@ -403,7 +409,7 @@ const format::LocalColumnIndex* find_request_projection(const format::FileScanRe
 }
 
 bool has_pruned_projection(const format::LocalColumnIndex& projection) {
-    return !projection.project_all_children;
+    return !projection.is_full();
 }
 
 Status collect_lazy_filter_type_ids(const ::orc::Type& root_type,
@@ -741,7 +747,7 @@ Status find_projected_minmax_leaf_in_type(const ::orc::Type& type,
                                           const format::LocalColumnIndex& projection,
                                           const ::orc::Type** leaf_type) {
     DORIS_CHECK(leaf_type != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         if (type.getSubtypeCount() > 0) {
             return Status::NotSupported(
                     "ORC aggregate pushdown only supports primitive column kind {}",
@@ -1646,7 +1652,11 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
         data_type = _convert_map_to_doris_type(type);
         break;
     case ::orc::TypeKind::STRUCT:
-        data_type = _convert_struct_to_doris_type(type);
+        if (type.getSubtypeCount() == 0) {
+            data_type = std::make_shared<DataTypeUInt8>();
+        } else {
+            data_type = _convert_struct_to_doris_type(type);
+        }
         break;
     default:
         throw doris::Exception(
@@ -2822,7 +2832,7 @@ Status OrcReader::_decode_column(const ::orc::Type& file_type, const ::orc::Type
     view.selected_rows = selected_rows;
     view.timestamp_context = &_state->timestamp_plan.decode_context();
     view.enable_mapping_timestamp_tz = _enable_mapping_timestamp_tz;
-    return column_type->get_serde()->read_column_from_orc(*column, view);
+    return orc_serde_utils::read_orc_column(column_type->get_serde(), column, view);
 }
 
 Status OrcReader::get_block(Block* file_block, size_t* rows, bool* eof) {
@@ -3043,7 +3053,7 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
             return Status::NotSupported("ORC COUNT pushdown only supports one count column");
         }
         const auto& count_projection = request.columns[0].projection;
-        if (!count_projection.project_all_children || !count_projection.children.empty()) {
+        if (!count_projection.is_full() || !count_projection.children.empty()) {
             return Status::NotSupported(
                     "ORC COUNT pushdown only supports top-level column projection");
         }

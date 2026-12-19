@@ -211,19 +211,12 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
                                 const std::vector<ColumnDefinition>& file_children,
                                 LocalColumnIndex* projection);
 
-// The smallest nested projection a reader can materialize. A null map alone preserves
-// a NULL parent when all projected STRUCT children come from table defaults.
-enum class NestedProjection { FULL, CHILDREN, CHILDREN_OR_NULL_MAP };
-
 // Generic mapping layer from table schema to file schema.
 // Iceberg uses BY_FIELD_ID. Plain by-name formats can reuse this component as well, so keep this
 // abstraction table-format neutral instead of making it Iceberg-only.
 class TableColumnMapper {
 public:
-    explicit TableColumnMapper(TableColumnMapperOptions options = {},
-                               NestedProjection projection = NestedProjection::CHILDREN)
-            : _options(options), _nested_projection(projection) {}
-    NestedProjection nested_projection() const { return _nested_projection; }
+    explicit TableColumnMapper(TableColumnMapperOptions options = {}) : _options(options) {}
     virtual ~TableColumnMapper() = default;
 
     // Resolve table requirements through the mapper's authoritative name/ID/position matcher.
@@ -281,12 +274,6 @@ protected:
     // lazily read the rest. Row-oriented readers such as CSV/Text materialize one row at a time and
     // should keep all required columns in one scan list.
     virtual bool enable_lazy_materialization() const { return true; }
-    // Row-oriented readers such as CSV/Text cannot physically read only a nested child from one
-    // delimited text field. They must scan the whole complex top-level field and let NativeTableReader
-    // rematerialize the requested table child after row-level filters have run.
-    bool force_full_complex_scan_projection() const {
-        return _nested_projection == NestedProjection::FULL;
-    }
     // Only Parquet currently has a Variant physical shredding schema and a reader that can
     // validate residual-value completeness before honoring a typed-leaf projection.
     virtual bool enable_variant_leaf_projection() const { return false; }
@@ -319,7 +306,6 @@ protected:
     ColumnMapping* _find_filter_mapping(GlobalIndex global_index);
 
     TableColumnMapperOptions _options;
-    const NestedProjection _nested_projection;
     // Column mapping for each projected column, in the same order as projected_columns. Each entry
     // describes how to get one table/global column from file-local sources, and carries metadata
     // for filter localization and result finalize.
@@ -354,9 +340,7 @@ protected:
 // predicate_columns are not populated.
 class MaterializedColumnMapper final : public TableColumnMapper {
 public:
-    explicit MaterializedColumnMapper(TableColumnMapperOptions options = {},
-                                      NestedProjection projection = NestedProjection::FULL)
-            : TableColumnMapper(options, projection) {}
+    using TableColumnMapper::TableColumnMapper;
 
 protected:
     bool enable_lazy_materialization() const override { return false; }

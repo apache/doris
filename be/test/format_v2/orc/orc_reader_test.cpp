@@ -83,6 +83,7 @@
 #include "format_v2/file_reader.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_profile.h"
+#include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
@@ -4714,9 +4715,8 @@ const ColumnInt64& int64_data_column(const IColumn& column) {
 }
 
 format::LocalColumnIndex field_projection(int32_t field_id, bool project_all_children = true) {
-    auto projection = format::LocalColumnIndex::top_level(format::LocalColumnId(field_id));
-    projection.project_all_children = project_all_children;
-    return projection;
+    return project_all_children ? format::LocalColumnIndex::local(field_id)
+                                : format::LocalColumnIndex::partial_local(field_id);
 }
 
 format::LocalColumnIndex make_projection(const format::ColumnDefinition& field,
@@ -13231,6 +13231,54 @@ TEST_F(NewOrcReaderTest, ReadProjectedListElementStructChildren) {
     EXPECT_EQ(element_a.get_element(0), 1);
     EXPECT_EQ(element_a.get_element(1), 2);
     EXPECT_EQ(element_a.get_element(2), 3);
+}
+
+void check_list_presence(const Block& block) {
+    const auto& array_column = assert_cast<const ColumnArray&>(
+            assert_cast<const ColumnNullable&>(*block.get_by_position(0).column)
+                    .get_nested_column());
+    ASSERT_EQ(array_column.get_offsets().size(), COMPLEX_ROW_COUNT);
+    EXPECT_EQ(array_column.get_offsets()[0], 1);
+    EXPECT_EQ(array_column.get_offsets()[1], 3);
+    EXPECT_EQ(array_column.get_offsets()[2], 3);
+
+    const auto& element_nullable = assert_cast<const ColumnNullable&>(array_column.get_data());
+    ASSERT_EQ(element_nullable.size(), 3);
+    EXPECT_NE(check_and_get_column<ColumnUInt8>(element_nullable.get_nested_column()), nullptr);
+    for (size_t i = 0; i < element_nullable.size(); ++i) {
+        EXPECT_FALSE(element_nullable.is_null_at(i));
+    }
+}
+
+TEST_F(NewOrcReaderTest, ReadListElementStructPresence) {
+    const auto complex_file_path = (_test_dir / "list_presence.orc").string();
+    ASSERT_NO_FATAL_FAILURE(write_complex_orc_file(complex_file_path));
+    auto reader = create_reader_for_path(complex_file_path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_GT(schema.size(), 3);
+
+    auto projection = format::LocalColumnIndex::partial_local(3);
+    projection.children.push_back(format::LocalColumnIndex::nullability_only(0));
+    format::ColumnDefinition projected;
+    ASSERT_TRUE(format::project_column_definition(schema[3], projection, &projected).ok());
+    Block block;
+    block.insert({projected.type, projected.name});
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {projection};
+    request->local_positions.emplace(format::LocalColumnId(3), format::LocalIndex(0));
+    ASSERT_TRUE(reader->open(request).ok());
+
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    EXPECT_FALSE(eof);
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+
+    ASSERT_NO_FATAL_FAILURE(check_list_presence(block));
 }
 
 TEST_F(NewOrcReaderTest, ReadProjectedMapValueStructChildren) {
