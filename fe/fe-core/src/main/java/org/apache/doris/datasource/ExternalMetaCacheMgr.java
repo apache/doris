@@ -44,6 +44,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -118,6 +119,12 @@ public class ExternalMetaCacheMgr {
                 Config.max_external_cache_loader_thread_pool_size,
                 Config.max_external_cache_loader_thread_pool_size * 10000,
                 "CommonRefreshExecutor", 10, true);
+        if (!isCheckpointCatalog) {
+            // Connector caches refresh like FE's own ones. A checkpoint catalog must not install its short-lived
+            // executor: the policy is process-wide and serving catalogs build their caches with it.
+            MetaCacheGovernance.configureAutoRefresh(
+                    Duration.ofMinutes(Config.external_cache_refresh_time_minutes), commonRefreshExecutor);
+        }
 
         // The queue size should be large enough,
         // because there may be thousands of partitions being queried at the same time.

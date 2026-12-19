@@ -101,9 +101,12 @@ public class HiveFileListingCache {
                         CacheSpec.metaCacheTtlKey(ENGINE, ENTRY_FILE)));
         CacheSpec spec = CacheSpec.fromProperties(props, ENGINE, ENTRY_FILE,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, DEFAULT_FILE_CAPACITY));
+        // Listings are streamed by scans under their byte budgets and published at EOF, so they are not reloaded in
+        // the background: a listing older than FE's refresh interval expires and the next scan lists again.
         this.cache = owner.create(MetaCacheDefinition
                 .<FileListingKey, FileListingValue>builder("hive-file", spec, FileListingKey::scope)
                 .sizeEstimator(HiveFileListingSizeEstimator::estimateEntry)
+                .expireAtRefreshInterval()
                 .build());
         Map<String, String> summaryProps = CacheSpec.applyCompatibilityMap(properties.getRaw(),
                 Collections.singletonMap(LEGACY_FILE_META_CACHE_TTL_SECOND,
@@ -114,6 +117,7 @@ public class HiveFileListingCache {
                 .<FileListingKey, Long>builder("hive-file-summary", summarySpec, FileListingKey::scope)
                 .sizeEstimator((key, value) -> MetaCacheSizeEstimate.complete(JvmSizeUtils.saturatedAdd(
                         HiveFileListingSizeEstimator.estimateKey(key), JvmSizeUtils.instanceSize(Long.class))))
+                .expireAtRefreshInterval()
                 .build());
         this.lister = Objects.requireNonNull(lister, "lister can not be null");
         this.entryMaxBytes = properties.getFileListingCacheEntryMaxBytes();

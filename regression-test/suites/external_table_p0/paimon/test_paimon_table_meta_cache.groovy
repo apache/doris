@@ -28,11 +28,14 @@ suite("test_paimon_table_meta_cache", "p0,external") {
     String catalogWithCache = "test_paimon_table_cache_with_cache"
     String catalogNoCache = "test_paimon_table_cache_no_cache"
     String catalogWeighted = "test_paimon_table_cache_weighted"
+    // ttl-second = -1: cached without expiry or background refresh, until REFRESH (not the no-cache catalog)
+    String catalogNoExpiry = "test_paimon_table_cache_no_expiry"
     String testDb = "paimon_cache_test_db"
 
     sql """drop catalog if exists ${catalogWithCache}"""
     sql """drop catalog if exists ${catalogNoCache}"""
     sql """drop catalog if exists ${catalogWeighted}"""
+    sql """drop catalog if exists ${catalogNoExpiry}"""
 
     sql """
         CREATE CATALOG ${catalogWithCache} PROPERTIES (
@@ -84,6 +87,18 @@ suite("test_paimon_table_meta_cache", "p0,external") {
 
     // A catalog-level memory bound puts the table handle and snapshot projections under weight.
     sql """
+        CREATE CATALOG ${catalogNoExpiry} PROPERTIES (
+            'type' = 'paimon',
+            'warehouse' = 's3://warehouse/wh',
+            's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
+            's3.access_key' = 'admin',
+            's3.secret_key' = 'password',
+            's3.path.style.access' = 'true',
+            'meta.cache.paimon.table.ttl-second' = '-1'
+        );
+    """
+
+    sql """
         CREATE CATALOG ${catalogWeighted} PROPERTIES (
             'type' = 'paimon',
             'warehouse' = 's3://warehouse/wh',
@@ -112,6 +127,10 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         def result1NoCache = sql """select * from ${testDb}.test_insert order by id"""
         assertEquals(1, result1NoCache.size())
 
+        sql """switch ${catalogNoExpiry}"""
+        def result1NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(1, result1NoExpiry.size())
+
         spark_paimon "INSERT INTO paimon.${testDb}.test_insert VALUES (2, 'external_insert')"
 
         // The cached catalog keeps reading the latest snapshot it cached until REFRESH (or its TTL).
@@ -122,6 +141,14 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         sql """switch ${catalogNoCache}"""
         def result2NoCache = sql """select * from ${testDb}.test_insert order by id"""
         assertEquals(2, result2NoCache.size())
+
+        // -1 keeps the pinned snapshot like a cached catalog (it used to disable caching like 0)
+        sql """switch ${catalogNoExpiry}"""
+        def result2NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(1, result2NoExpiry.size())
+        sql """refresh table ${testDb}.test_insert"""
+        def result3NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(2, result3NoExpiry.size())
 
         sql """switch ${catalogWithCache}"""
         sql """refresh table ${testDb}.test_insert"""
@@ -221,5 +248,6 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         sql """drop catalog if exists ${catalogWithCache}"""
         sql """drop catalog if exists ${catalogNoCache}"""
         sql """drop catalog if exists ${catalogWeighted}"""
+        sql """drop catalog if exists ${catalogNoExpiry}"""
     }
 }

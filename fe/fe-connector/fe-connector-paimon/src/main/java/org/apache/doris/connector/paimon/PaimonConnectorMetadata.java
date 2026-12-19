@@ -109,7 +109,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
 
     // FIX-4: per-catalog latest-snapshot-id cache (injected by PaimonConnector, the long-lived owner) so the
     // query-begin pin serves a STABLE snapshot id across queries within the TTL (restores the legacy table
-    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl<=0 => always live) so the
+    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl=0 => always live) so the
     // existing direct-construction tests compile unchanged; production goes through the 5-arg ctor.
     private final PaimonLatestSnapshotCache latestSnapshotCache;
 
@@ -666,7 +666,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         // FIX-4: serve the latest snapshot id through the per-catalog cache so the with-cache catalog pins a
         // STABLE id across queries (an external write made after the pin is invisible until the entry expires
         // or REFRESH TABLE/CATALOG invalidates it). The live read (resolveTable + latestSnapshotId) runs only
-        // on a miss; when caching is disabled (ttl-second<=0, the no-cache catalog) it runs every call.
+        // on a miss; when caching is disabled (ttl-second=0, the no-cache catalog) it runs every call.
         Identifier identifier = Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName());
         long id = latestSnapshotCache.getOrLoad(identifier,
                 () -> readMetadataAuthenticated(

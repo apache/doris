@@ -17,12 +17,15 @@
 
 package org.apache.doris.connector.cache;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 
 /** Process-wide bridge used because connector-cache is parent-first for every connector plugin. */
 public final class MetaCacheGovernance {
@@ -32,8 +35,48 @@ public final class MetaCacheGovernance {
     private static volatile MetaCacheBudgetManager budgetManager =
             new MetaCacheBudgetManager(OptionalLong.empty());
     private static volatile OptionalLong configuredGlobalMaxWeight = OptionalLong.empty();
+    private static volatile AutoRefresh autoRefresh = AutoRefresh.DISABLED;
 
     private MetaCacheGovernance() {
+    }
+
+    /**
+     * Installs the background refresh of every definition that declares
+     * {@link MetaCacheDefinition.Builder#autoRefresh()}: the age after which a value that is read again is reloaded,
+     * and the executor that runs the reloads. A null or non-positive interval turns automatic refresh off. A cache
+     * keeps the policy it was built with, so FE installs it before any catalog builds its caches.
+     */
+    public static void configureAutoRefresh(Duration interval, Executor executor) {
+        if (interval == null || interval.isZero() || interval.isNegative()) {
+            autoRefresh = AutoRefresh.DISABLED;
+            return;
+        }
+        autoRefresh = new AutoRefresh(interval, Objects.requireNonNull(executor, "executor can not be null"));
+    }
+
+    static AutoRefresh autoRefresh() {
+        return autoRefresh;
+    }
+
+    /** The installed refresh interval and executor; both null when automatic refresh is off. */
+    static final class AutoRefresh {
+        static final AutoRefresh DISABLED = new AutoRefresh(null, null);
+
+        private final Duration interval;
+        private final Executor executor;
+
+        private AutoRefresh(Duration interval, Executor executor) {
+            this.interval = interval;
+            this.executor = executor;
+        }
+
+        Duration interval() {
+            return interval;
+        }
+
+        Executor executor() {
+            return executor;
+        }
     }
 
     public static void configureGlobalMaxWeight(OptionalLong globalMaxWeight) {

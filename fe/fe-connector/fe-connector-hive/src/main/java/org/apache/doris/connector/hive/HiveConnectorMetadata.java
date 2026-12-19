@@ -1158,9 +1158,15 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
 
     /** The derivation seam PERF-06 cache A wraps: builds the full partition-view list, uncached. */
     private List<ConnectorPartitionInfo> listPartitionsUncached(HiveTableHandle hiveHandle) {
-        List<String> partKeyNames = hiveHandle.getPartitionKeyNames();
         // Query partition pruning: CACHED listing (use_meta_cache contract; legacy pruned off HiveExternalMetaCache).
-        List<String> partitionNames = collectPartitionNames(hiveHandle, false);
+        return buildPartitionView(collectPartitionNames(hiveHandle, false), hiveHandle.getPartitionKeyNames());
+    }
+
+    /**
+     * The partition view of a table: one {@link ConnectorPartitionInfo} per rendered partition name. Shared by a
+     * query's miss and the view's background refresh ({@code HiveConnector}).
+     */
+    static List<ConnectorPartitionInfo> buildPartitionView(List<String> partitionNames, List<String> partKeyNames) {
         List<ConnectorPartitionInfo> result = new ArrayList<>(partitionNames.size());
         for (String partitionName : partitionNames) {
             // Parse the ordered values ONCE (connector-side); supply them to fe-core so it does not re-run the

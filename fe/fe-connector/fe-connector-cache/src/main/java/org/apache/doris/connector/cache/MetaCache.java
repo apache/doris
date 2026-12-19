@@ -54,7 +54,8 @@ public final class MetaCache<K, V> {
 
     /**
      * Share completed values, but coalesce in-flight loads only within this identity-scoped owner.
-     * The cache must have automatic refresh disabled: a request-owned loader cannot outlive its request.
+     * A request-owned loader cannot outlive its request, so a refreshed cache refreshes with its definition's
+     * loader; a cache that refreshes without one rejects request-owned loads.
      */
     public V getForLoadScope(K key, Object loadScope, Function<K, V> loader) {
         K nonNullKey = Objects.requireNonNull(key, "key can not be null");
@@ -94,6 +95,15 @@ public final class MetaCache<K, V> {
     public V getIfPresent(K key) {
         K nonNullKey = Objects.requireNonNull(key, "key can not be null");
         return delegate.getIfPresent(nonNullKey, definition.scope(nonNullKey));
+    }
+
+    /**
+     * Like {@link #getIfPresent}, and a hit that is older than the refresh interval schedules a background refresh
+     * with the definition's loader. For caches whose readers fill misses in bulk instead of through {@link #get}.
+     */
+    public V getIfPresentAndRefresh(K key) {
+        K nonNullKey = Objects.requireNonNull(key, "key can not be null");
+        return delegate.getIfPresentAndRefresh(nonNullKey, definition.scope(nonNullKey));
     }
 
     public void put(K key, V value) {
@@ -202,8 +212,9 @@ public final class MetaCache<K, V> {
         return definition.cacheSpec();
     }
 
+    /** Whether values are reloaded in the background; never for a TTL of "no expiration". */
     public boolean isAutoRefresh() {
-        return definition.refreshAfterWrite() != null;
+        return delegate.isAutoRefresh();
     }
 
     public void forEach(BiConsumer<K, V> consumer) {

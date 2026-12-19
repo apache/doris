@@ -276,11 +276,12 @@ public interface Connector extends Closeable {
 
     /**
      * Optional per-connector override of the catalog's schema-cache TTL (in seconds), consulted generically by
-     * the engine when sizing the schema meta-cache. Semantics match {@code schema.cache.ttl-second}:
-     * {@code 0} disables schema caching (always read fresh), {@code -1} = no expiration, {@code > 0} = TTL.
-     * Lets a connector make its own cache knob also govern schema freshness (e.g. paimon's
-     * {@code meta.cache.paimon.table.ttl-second}, which legacy used for the whole table cache). An explicit
-     * user {@code schema.cache.ttl-second} always wins over this. Default: no override.
+     * the engine when sizing the schema meta-cache. Semantics match {@code meta.cache.*.ttl-second}:
+     * {@code 0} disables schema caching (always read fresh), {@code -1} = no expiration and no background
+     * refresh, {@code > 0} = TTL. Lets a connector make its own cache knob also govern schema freshness (e.g.
+     * paimon's {@code meta.cache.paimon.table.ttl-second}, which legacy used for the whole table cache). An
+     * explicit user schema TTL ({@code schema.cache.ttl-second} or {@code meta.cache.default.schema.ttl-second})
+     * wins over {@code -1} and positive values; {@code 0} always reads the schema live. Default: no override.
      */
     default OptionalLong schemaCacheTtlSecondOverride() {
         return OptionalLong.empty();

@@ -19,11 +19,13 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -53,6 +55,27 @@ public class HiveConnectorPartitionViewCacheTest {
         HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
         Assertions.assertNotNull(connector.partitionViewCacheForTest(),
                 "a fresh hive connector must always build the partition-view cache");
+    }
+
+    @Test
+    public void viewAndFileListingsFollowTheRefreshIntervalUnlessTtlIsNoExpiration() {
+        // The view refreshes itself (a hit never reads the partition names); a file listing expires at the refresh
+        // interval so the next scan lists again; -1 turns both off. MUTATION: dropping either wiring -> red.
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofMinutes(10), Runnable::run);
+        try {
+            HiveConnector connector = new HiveConnector(props(), new FakeConnectorContext());
+            Assertions.assertTrue(connector.partitionViewCacheForTest().isAutoRefresh());
+            Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file").isAutoRefresh());
+            Assertions.assertTrue(connector.metaCacheEntryForTest("hive-file-summary").isAutoRefresh());
+            Map<String, String> pinned = props();
+            pinned.put("meta.cache.hive.partition_names.ttl-second", "-1");
+            pinned.put("meta.cache.hive.file.ttl-second", "-1");
+            HiveConnector noExpiry = new HiveConnector(pinned, new FakeConnectorContext());
+            Assertions.assertFalse(noExpiry.partitionViewCacheForTest().isAutoRefresh());
+            Assertions.assertFalse(noExpiry.metaCacheEntryForTest("hive-file").isAutoRefresh());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 
     @Test

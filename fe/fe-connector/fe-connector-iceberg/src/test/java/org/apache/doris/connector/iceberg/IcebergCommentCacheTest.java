@@ -97,7 +97,9 @@ public class IcebergCommentCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergCommentCache c = new IcebergCommentCache(-1, 1000);
         c.getOrLoad(id("db", "t"), () -> {
@@ -108,9 +110,9 @@ public class IcebergCommentCacheTest {
             loads.incrementAndGet();
             return "b";
         });
-        Assertions.assertEquals("b", second, "ttl-second=-1 must always load live");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals("a", second, "ttl-second=-1 keeps the cached comment");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test
