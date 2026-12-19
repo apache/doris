@@ -3797,7 +3797,7 @@ public class SessionVariable implements Serializable, Writable {
     // for getting version is memory operation in master node,
     // but it will slightly increase the pressure on the FE master.
     @VarAttrDef.VarAttr(name = ENABLE_SCHEMA_SCAN_FROM_MASTER_FE, description = "Whether to allow scanning "
-            + "information_schema.tables from the master node")
+            + "information_schema.tables and information_schema.routine_load_jobs from the master node")
     public boolean enableSchemaScanFromMasterFe = true;
 
     @VarAttrDef.VarAttr(name = SHOW_COLUMN_COMMENT_IN_DESCRIBE, needForward = true,
