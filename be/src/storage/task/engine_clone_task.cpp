@@ -29,6 +29,7 @@
 #include <gen_cpp/Types_constants.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -867,17 +868,15 @@ Status EngineCloneTask::_finish_clone(Tablet* tablet, const std::string& clone_d
     std::lock_guard build_inverted_index_lock(tablet->get_build_inverted_index_lock());
     std::lock_guard<std::mutex> push_lock(tablet->get_push_lock());
     std::lock_guard<std::mutex> rwlock(tablet->get_rowset_update_lock());
-    std::lock_guard wrlock(tablet->get_header_lock());
-    SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
     if (is_incremental_clone) {
         status = _finish_incremental_clone(tablet, cloned_tablet_meta, version);
     } else {
+        std::lock_guard wrlock(tablet->get_header_lock());
+        SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
         status = _finish_full_clone(tablet, cloned_tablet_meta);
-    }
-
-    // if full clone success, need to update cumulative layer point
-    if (!is_incremental_clone && status.ok()) {
-        tablet->set_cumulative_layer_point(Tablet::K_INVALID_CUMULATIVE_POINT);
+        if (status.ok()) {
+            tablet->set_cumulative_layer_point(Tablet::K_INVALID_CUMULATIVE_POINT);
+        }
     }
 
     // clear clone dir
@@ -896,6 +895,7 @@ Status EngineCloneTask::_finish_incremental_clone(Tablet* tablet,
 
     /// Get missing versions again from local tablet.
     /// We got it before outside the lock, so it has to be got again.
+    std::unique_lock header_lock(tablet->get_header_lock());
     Versions missed_versions = tablet->get_missed_versions_unlocked(version);
     VLOG_NOTICE << "get missed versions again when finish incremental clone. "
                 << "tablet=" << tablet->tablet_id() << ", clone version=" << version
@@ -914,10 +914,38 @@ Status EngineCloneTask::_finish_incremental_clone(Tablet* tablet,
         rowsets_to_clone.push_back(std::move(rs));
     }
 
-    /// clone_data to tablet
-    /// For incremental clone, nothing will be deleted.
-    /// So versions_to_delete is empty.
-    return tablet->revise_tablet_meta(rowsets_to_clone, {}, true);
+    DeleteBitmapPtr prepared_bitmap;
+    // Appending v3 to [0-2] only reads the old prefix. Filling a gap before v4
+    // also needs to recompute v4 against v3, so keep that path under the lock.
+    if (tablet->keys_type() == UNIQUE_KEYS && tablet->enable_unique_key_merge_on_write() &&
+        rowsets_to_clone.size() == 1 && missed_versions.front() == Version(version, version) &&
+        rowsets_to_clone.front()->num_segments() > 0 &&
+        tablet->max_version_unlocked() == version - 1) {
+        RowsetIdUnorderedSet ids;
+        RETURN_IF_ERROR(tablet->get_all_rs_id_unlocked(version - 1, &ids));
+        auto base_rowsets = tablet->get_rowset_by_ids(&ids);
+        // The outer compaction, index, push and rowset update locks still serialize
+        // changes to the prefix. Readers can use it while we wait for a bitmap worker.
+        const auto state = tablet->tablet_state();
+        header_lock.unlock();
+        prepared_bitmap = std::make_shared<DeleteBitmap>(tablet->tablet_id());
+        RETURN_IF_ERROR(BaseTablet::calc_delete_bitmap_for_rowset(
+                tablet->shared_from_this(), rowsets_to_clone.front(), base_rowsets, ids,
+                prepared_bitmap));
+        header_lock.lock();
+        // Never install a bitmap calculated against a replaced rowset, even if the
+        // replacement covers the same version.
+        if (tablet->tablet_state() != state || tablet->max_version_unlocked() != version - 1 ||
+            std::ranges::any_of(base_rowsets, [&](const auto& rs) {
+                return tablet->get_rowset_by_version(rs->version()) != rs;
+            })) {
+            return Status::Error<TRY_LOCK_FAILED>("tablet {} changed during incremental clone",
+                                                  tablet->tablet_id());
+        }
+    }
+
+    SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
+    return tablet->revise_tablet_meta(rowsets_to_clone, {}, true, prepared_bitmap.get());
 }
 
 /// This method will do:
