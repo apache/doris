@@ -1347,6 +1347,10 @@ Public Domain
     * "Java Concurrency in Practice" book annotations:
         - net.jcip:jcip-annotations:1.0 (http://jcip.net/)
 
+BSD Zero Clause License (0BSD)
+    * XZ for Java:
+        - org.tukaani:xz:1.12 (https://tukaani.org/xz/java.html)
+
 The 2-Clause BSD License
     * Javolution -- licenses/LICENSE-javolution.txt
         - javolution:javolution:5.5.1 (http://javolution.org)
