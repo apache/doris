@@ -959,6 +959,8 @@ class UpCommand(Command):
                     config[key] = line[line.find('=') + 1:].strip()
 
         for key, value in config.items():
+            if key == "DORIS_CLOUD_PREFIX":
+                continue
             if not value:
                 raise Exception(
                     "Should provide none empty property '{}' in file {}".
