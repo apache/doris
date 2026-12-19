@@ -881,6 +881,96 @@ Status read_test_dictionary_ids(const std::vector<uint8_t>& data, std::span<cons
     return Status::OK();
 }
 
+TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkippedIds) {
+    constexpr size_t page_rows = 32768;
+    for (bool filtered_tail : {false, true}) {
+        SCOPED_TRACE(filtered_tail);
+        const size_t total_rows = filtered_tail ? page_rows : 2 * page_rows;
+        const size_t expected = filtered_tail ? 1 : 7;
+        for (bool predicate : {false, true}) {
+            for (bool corrupt : {false, true}) {
+                SCOPED_TRACE(predicate);
+                SCOPED_TRACE(corrupt);
+                faststring encoded;
+                RleEncoder<uint32_t> encoder(&encoded, 1);
+                for (size_t i = 0; i < page_rows; ++i) {
+                    encoder.Put(corrupt && i == 8209 ? 1 : 0);
+                }
+                encoder.Flush();
+                std::vector<uint8_t> payload(encoded.size() + 1, 1);
+                memcpy(payload.data() + 1, encoded.data(), encoded.size());
+                tparquet::ColumnChunk chunk;
+                auto file = filtered_tail ? make_test_dictionary_chunk({payload}, page_rows, &chunk)
+                                          : make_test_dictionary_chunk({payload, payload},
+                                                                       page_rows, &chunk);
+                NativeFieldSchema field;
+                field.physical_type = tparquet::Type::INT32;
+                field.data_type = std::make_shared<DataTypeInt32>();
+                field.parquet_schema.__set_type(tparquet::Type::INT32);
+                field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+                const auto ranges = segment_v2::RowRanges::create_single(0, total_rows);
+                auto native = std::make_unique<ScalarColumnReader<false, false>>(
+                        ranges, total_rows, chunk, nullptr, nullptr, nullptr);
+                ASSERT_TRUE(native->init(file, &field, file->size(), nullptr, {}, {}, true).ok());
+                ParquetColumnSchema schema;
+                schema.name = "value";
+                schema.type = field.data_type;
+                NativeColumnReader reader(schema, schema.type, schema.type, nullptr, {});
+                reader._native_reader = std::move(native);
+                reader._row_group_rows = total_rows;
+                auto dict = ColumnInt32::create();
+                dict->insert_value(0);
+                MutableColumnPtr output = ColumnInt32::create();
+                std::vector<uint8_t> mask(filtered_tail ? total_rows : total_rows - 1, 0);
+                if (filtered_tail) {
+                    // The skipped invalid ID must be checked even if the rest of this page is filtered.
+                    mask[0] = 1;
+                } else {
+                    for (size_t i : {0, 8191, 8192, 24576, 32767, 32768, 65534}) {
+                        mask[i] = 1;
+                    }
+                }
+                int64_t rows = 0;
+                auto read = [&]() {
+                    if (!predicate) {
+                        return reader.read_with_filter(mask.size(), mask.data(), false, output,
+                                                       schema.type, false, &rows);
+                    }
+                    IColumn::Filter matches;
+                    int64_t survivors = 0;
+                    bool direct = false;
+                    bool used = false;
+                    auto st = reader.read_with_dictionary_filter(
+                            mask.size(), mask.data(), false, IColumn::Filter {1}, dict.get(),
+                            output.get(), nullptr, &matches, &survivors, &rows, &direct, &used);
+                    if (st.ok()) {
+                        EXPECT_TRUE(used && direct);
+                        EXPECT_EQ(survivors, expected);
+                        EXPECT_EQ(matches, IColumn::Filter(expected, 1));
+                    }
+                    return st;
+                };
+                const auto status = read();
+                if (corrupt) {
+                    EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+                    continue;
+                }
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(rows, mask.size());
+                ASSERT_EQ(output->size(), expected);
+                if (filtered_tail) {
+                    continue;
+                }
+                ASSERT_TRUE(reader.read_with_filter(1, nullptr, false, output, schema.type, false,
+                                                    &rows)
+                                    .ok());
+                EXPECT_EQ(rows, 1);
+                EXPECT_EQ(output->size(), 8);
+            }
+        }
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterHandlesEmptyIdSectionBetweenPages) {
     // Two RLE definition levels per page. Only the first and last pages contain dictionary IDs.
     const std::vector<uint8_t> present {2, 0, 0, 0, 4, 1, 1, 4, 0};
@@ -2400,7 +2490,7 @@ std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt) {
     return payload;
 }
 
-void check_sparse_dictionary_selection(size_t count, bool corrupt) {
+void check_sparse_dictionary_selection(size_t count, bool corrupt, size_t stride = 21) {
     int32_t length = 0;
     auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
     ByteArrayDictDecoder decoder;
@@ -2408,7 +2498,7 @@ void check_sparse_dictionary_selection(size_t count, bool corrupt) {
 
     ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
     std::vector<uint32_t> expected;
-    for (size_t row = 1; row < count; row += 21) {
+    for (size_t row = 1; row < count; row += stride) {
         selection.ranges.push_back({.first = row, .count = 1});
         expected.push_back(row % 2);
     }
@@ -2440,6 +2530,15 @@ TEST(ParquetV2NativeDecoderTest, SparseShortGapsBatchAndValidateUnselectedIds) {
         SCOPED_TRACE(count);
         check_sparse_dictionary_selection(count, false);
         check_sparse_dictionary_selection(count, true);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedLongGapsStillValidateUnselectedIds) {
+    // The skipped id at row 20 must fail even if only one row per 128 survives.
+    for (size_t count : {4096, 8192, 8193}) {
+        SCOPED_TRACE(count);
+        check_sparse_dictionary_selection(count, false, 128);
+        check_sparse_dictionary_selection(count, true, 128);
     }
 }
 

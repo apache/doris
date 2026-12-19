@@ -128,6 +128,13 @@ protected:
 
 class BaseDictDecoder : public Decoder {
 public:
+    // A bounded ID buffer lets a sparse page fragment use the existing batched decoder.
+    static constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
+
+    static size_t batch_size(size_t rows, double filter_ratio) {
+        return filter_ratio > 0.875 ? std::min(rows, MAX_SPARSE_BATCH_VALUES) : rows;
+    }
+
     BaseDictDecoder() = default;
     ~BaseDictDecoder() override = default;
 
@@ -260,15 +267,15 @@ protected:
         constexpr size_t MIN_FRAGMENTED_RANGES = 8;
         constexpr size_t MAX_AVERAGE_RANGE_VALUES = 4;
         constexpr size_t MAX_DECODE_EXPANSION = 8;
-        // A selection such as one id in every 20 still requires decoding and validating the
-        // other 19. When ranges split 32-value unpack batches, compact the validated ids once.
-        // Limit the additional scratch for sparse inputs to 32 KiB per decoder.
+        // Even gaps must be decoded to validate skipped ids. For a bounded batch, amortize
+        // the extra scratch pass once there are enough separate gaps to fragment the decoder.
+        // Keep a few scattered reads on the range path and cap sparse scratch at 32 KiB.
         constexpr size_t UNPACK_VALUES = 32;
-        constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
-        const bool short_gaps = selection.total_values <= MAX_SPARSE_BATCH_VALUES &&
-                                selection.ranges.size() > selection.total_values / UNPACK_VALUES;
+        const bool batch_gaps = selection.total_values <= MAX_SPARSE_BATCH_VALUES &&
+                                (selection.ranges.size() > selection.total_values / UNPACK_VALUES ||
+                                 selection.ranges.size() >= UNPACK_VALUES);
         return selection.ranges.size() >= MIN_FRAGMENTED_RANGES && selection.selected_values != 0 &&
-               (short_gaps ||
+               (batch_gaps ||
                 selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION) &&
                selection.selected_values <= selection.ranges.size() * MAX_AVERAGE_RANGE_VALUES;
     }

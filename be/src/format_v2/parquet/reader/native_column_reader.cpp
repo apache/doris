@@ -605,10 +605,14 @@ Status NativeColumnReader::read_with_dictionary_filter(
         size_t loop_survivors = 0;
         bool loop_projected_directly = false;
         bool loop_used = false;
+        // Retain the filter cursor across fragments. Wide sparse probes otherwise
+        // fall back to one decode and validation call per gap.
+        const size_t request = native::BaseDictDecoder::batch_size(
+                static_cast<size_t>(rows - *rows_read), filter.filter_ratio());
         RETURN_IF_ERROR(_native_reader->read_dictionary_filter(
-                dictionary_filter, filter, static_cast<size_t>(rows - *rows_read), typed_dictionary,
-                projected_values, matched_dictionary_ids, row_filter, &loop_survivors, &loop_rows,
-                &eof, &loop_projected_directly, &loop_used));
+                dictionary_filter, filter, request, typed_dictionary, projected_values,
+                matched_dictionary_ids, row_filter, &loop_survivors, &loop_rows, &eof,
+                &loop_projected_directly, &loop_used));
         if (!loop_used) {
             if (UNLIKELY(*rows_read != 0)) {
                 return Status::Corruption(
