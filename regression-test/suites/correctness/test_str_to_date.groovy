@@ -66,6 +66,15 @@ suite("test_str_to_date") {
     qt_short_3 " select STR_TO_DATE('2023', null) "
     qt_short_4 " select STR_TO_DATE(null, null) "
 
+    qt_numeric_date_fields """
+        SELECT number,
+               STR_TO_DATE(CAST(20240228 + number AS STRING), '%Y%m%d'),
+               STR_TO_DATE(CONCAT('24-2-', 28 + number, ' 3:4:5'), '%Y-%c-%e %T'),
+               STR_TO_DATE(CONCAT('2024-0', 59 + number), '%Y-%j')
+        FROM numbers("number" = "3")
+        ORDER BY number
+    """
+
     qt_select_from_table1 """
         SELECT id, STR_TO_DATE(s1, '%Y-%m-%d') as result from test_str_to_date_db order by id;
     """
