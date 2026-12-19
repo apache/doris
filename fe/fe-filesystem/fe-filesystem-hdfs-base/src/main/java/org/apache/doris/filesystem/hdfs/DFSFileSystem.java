@@ -23,12 +23,16 @@ import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.capability.Capability;
+import org.apache.doris.filesystem.capability.ExclusiveDirectoryRename;
 import org.apache.doris.filesystem.spi.GlobPattern;
 import org.apache.doris.foundation.security.ExecutionAuthenticator;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.Options;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.hdfs.DistributedFileSystem;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -40,6 +44,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -47,7 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * SPI FileSystem implementation for HDFS, ViewFS, JFS, OFS, and OSSHdfs.
  * Has zero dependency on fe-core; accepts {@code Map<String, String>} configuration.
  */
-public class DFSFileSystem implements org.apache.doris.filesystem.FileSystem {
+public class DFSFileSystem implements org.apache.doris.filesystem.FileSystem, ExclusiveDirectoryRename {
 
     private static final Logger LOG = LogManager.getLogger(DFSFileSystem.class);
 
@@ -188,6 +193,29 @@ public class DFSFileSystem implements org.apache.doris.filesystem.FileSystem {
         });
     }
 
+    @Override
+    public <T extends Capability> Optional<T> capability(Class<T> capabilityType) {
+        if (capabilityType == ExclusiveDirectoryRename.class) {
+            return Optional.of(capabilityType.cast(this));
+        }
+        return org.apache.doris.filesystem.FileSystem.super.capability(capabilityType);
+    }
+
+    @Override
+    public boolean supportsExclusiveRename(Location source) throws IOException {
+        // ViewFS and third-party HDFS-compatible clients can implement rename as a check followed by a move.
+        return "hdfs".equalsIgnoreCase(source.scheme())
+                && getHadoopFs(new Path(source.uri())).getClass() == DistributedFileSystem.class;
+    }
+
+    @Override
+    public void renameDirectoryExclusive(Location source, Location destination) throws IOException {
+        if (!supportsExclusiveRename(source) || !"hdfs".equalsIgnoreCase(destination.scheme())) {
+            throw new IOException("Exclusive HDFS rename is not supported: " + source + " -> " + destination);
+        }
+        renameDirectory(source, destination, true);
+    }
+
     /**
      * Renames a directory on HDFS, creating any missing parent of {@code dst} first.
      *
@@ -208,6 +236,10 @@ public class DFSFileSystem implements org.apache.doris.filesystem.FileSystem {
             whenSrcNotExists.run();
             return;
         }
+        renameDirectory(src, dst, false);
+    }
+
+    private void renameDirectory(Location src, Location dst, boolean exclusive) throws IOException {
         Path srcPath = new Path(src.toString());
         Path dstPath = new Path(dst.toString());
         String srcAuth = srcPath.toUri().getAuthority();
@@ -232,6 +264,11 @@ public class DFSFileSystem implements org.apache.doris.filesystem.FileSystem {
                     throw new IOException("renameDirectory parent mkdirs returned false for "
                             + dstParent, e);
                 }
+            }
+            if (exclusive) {
+                // HDFS rename2 checks the destination under the same NameNode lock as the move.
+                ((DistributedFileSystem) hadoopFs).rename(srcPath, dstPath, Options.Rename.NONE);
+                return null;
             }
             boolean ok = hadoopFs.rename(srcPath, dstPath);
             if (!ok) {

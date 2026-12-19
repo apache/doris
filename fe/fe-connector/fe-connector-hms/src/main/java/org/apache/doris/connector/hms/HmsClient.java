@@ -359,6 +359,37 @@ public interface HmsClient extends Closeable {
      */
     default void addPartitions(String dbName, String tableName,
             List<HmsPartitionWithStatistics> partitions) {
+        addPartitions(dbName, tableName, partitions, new AddPartitionsProgress());
+    }
+
+    /**
+     * Track the two prefixes of the input list as each RPC starts and returns. If a call fails,
+     * only the submitted but unconfirmed range has an unknown outcome. Use one tracker per call.
+     */
+    final class AddPartitionsProgress {
+        private int submittedCount;
+        private int confirmedCount;
+
+        public void batchStarted(int size) {
+            submittedCount += size;
+        }
+
+        public void batchSucceeded() {
+            confirmedCount = submittedCount;
+        }
+
+        public int getSubmittedCount() {
+            return submittedCount;
+        }
+
+        public int getConfirmedCount() {
+            return confirmedCount;
+        }
+    }
+
+    /** Reports progress in input order, including when the method exits exceptionally. */
+    default void addPartitions(String dbName, String tableName,
+            List<HmsPartitionWithStatistics> partitions, AddPartitionsProgress progress) {
         throw new UnsupportedOperationException("addPartitions is not supported by this client");
     }
 

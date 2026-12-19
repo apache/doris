@@ -653,8 +653,9 @@ public class CachingHmsClient implements HmsClient {
     }
 
     @Override
-    public void addPartitions(String dbName, String tableName, List<HmsPartitionWithStatistics> partitions) {
-        delegate.addPartitions(dbName, tableName, partitions);
+    public void addPartitions(String dbName, String tableName,
+            List<HmsPartitionWithStatistics> partitions, AddPartitionsProgress progress) {
+        delegate.addPartitions(dbName, tableName, partitions, progress);
     }
 
     @Override

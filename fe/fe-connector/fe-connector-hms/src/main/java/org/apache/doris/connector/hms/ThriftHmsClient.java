@@ -559,13 +559,16 @@ public class ThriftHmsClient implements HmsClient {
 
     @Override
     public void addPartitions(String dbName, String tableName,
-            List<HmsPartitionWithStatistics> partitions) {
+            List<HmsPartitionWithStatistics> partitions, AddPartitionsProgress progress) {
         execute(client -> {
             List<Partition> hivePartitions =
                     HmsWriteConverter.toHivePartitions(dbName, tableName, partitions);
             for (int i = 0; i < hivePartitions.size(); i += ADD_PARTITIONS_BATCH_SIZE) {
                 int end = Math.min(i + ADD_PARTITIONS_BATCH_SIZE, hivePartitions.size());
-                client.add_partitions(new ArrayList<>(hivePartitions.subList(i, end)));
+                List<Partition> batch = new ArrayList<>(hivePartitions.subList(i, end));
+                progress.batchStarted(batch.size());
+                client.add_partitions(batch);
+                progress.batchSucceeded();
             }
             return null;
         });

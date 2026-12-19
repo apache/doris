@@ -42,6 +42,7 @@ import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.capability.ExclusiveDirectoryRename;
 import org.apache.doris.filesystem.spi.ObjFileSystem;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.THiveLocationParams;
@@ -52,6 +53,7 @@ import org.apache.doris.thrift.TUpdateMode;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Verify;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.logging.log4j.LogManager;
@@ -324,6 +326,9 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                 }
             }
 
+            if (fileType == TFileType.FILE_HDFS) {
+                hmsCommitter.publishNewPartitionDirectories();
+            }
             for (Map.Entry<NameMapping, Map<List<String>, Action<PartitionAndMore>>> tableEntry
                     : partitionActions.entrySet()) {
                 NameMapping nm = tableEntry.getKey();
@@ -356,6 +361,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             } catch (RuntimeException e) {
                 t.addSuppressed(new Exception("Failed to roll back after commit failure", e));
             }
+            hmsCommitter.undoPublishedDirectories(t);
             throw t;
         } finally {
             hmsCommitter.runClearPathsForFinish();
@@ -1271,6 +1277,8 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
         // add new partition
         private final AddPartitionsTask addPartitionsTask = new AddPartitionsTask();
+        // Worker threads record successful moves. Only the commit thread iterates, after draining them.
+        private final Set<PartitionAndMore> publishedDirectories = Collections.synchronizedSet(Sets.newHashSet());
 
         // for file system rename operation: whether to cancel the file system tasks
         private final AtomicBoolean fileSystemTaskCancelled = new AtomicBoolean(false);
@@ -1309,7 +1317,10 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             if (addPartitionsTask.isEmpty()) {
                 return;
             }
-            List<List<String>> rollbackFailedPartitions = addPartitionsTask.rollback(hmsClient);
+            Set<List<String>> movedPartitions = publishedDirectories.stream()
+                    .map(PartitionAndMore::getPartitionValues)
+                    .collect(Collectors.toSet());
+            List<List<String>> rollbackFailedPartitions = addPartitionsTask.rollback(hmsClient, movedPartitions);
             if (!rollbackFailedPartitions.isEmpty()) {
                 LOG.warn("Failed to rollback: add_partition for partition values {}", rollbackFailedPartitions);
             }
@@ -1379,10 +1390,81 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                     tableAndMore.getStatisticsUpdate(), false));
         }
 
+        // Resolve all exclusive ADDs before an ALTER can move an existing partition out of the way.
+        // A failed or interrupted commit must also wait for every in-flight move to record its outcome.
+        private void publishNewPartitionDirectories() {
+            List<CompletableFuture<Void>> moves = new ArrayList<>();
+            try {
+                for (Map<List<String>, Action<PartitionAndMore>> actions : partitionActions.values()) {
+                    for (Action<PartitionAndMore> action : actions.values()) {
+                        if (action.getType() == ActionType.ADD) {
+                            scheduleDirectoryMove(action.getData(), moves);
+                        }
+                    }
+                }
+                moves.forEach(HiveConnectorTransaction::getFutureValue);
+            } catch (Throwable t) {
+                CompletableFuture.allOf(moves.toArray(new CompletableFuture<?>[0]))
+                        .handle((ignored, failure) -> null).join();
+                throw t;
+            }
+        }
+
+        private void scheduleDirectoryMove(PartitionAndMore partition, List<CompletableFuture<Void>> moves) {
+            if (partition.getCurrentLocation().equals(partition.getTargetPath())) {
+                return;
+            }
+            Location source = Location.of(partition.getCurrentLocation());
+            Location target = Location.of(partition.getTargetPath());
+            try {
+                Optional<ExclusiveDirectoryRename> capability = getFileSystem().forLocation(source)
+                        .capability(ExclusiveDirectoryRename.class);
+                if (capability.isEmpty() || !capability.get().supportsExclusiveRename(source)) {
+                    return;
+                }
+                moves.add(CompletableFuture.runAsync(() -> {
+                    try {
+                        // Authenticate inside the future so a failed login also completes the task.
+                        context.executeAuthenticated(() -> {
+                            capability.get().renameDirectoryExclusive(source, target);
+                            publishedDirectories.add(partition);
+                            return null;
+                        });
+                    } catch (Exception e) {
+                        throw new DorisConnectorException("Failed to publish Hive partition "
+                                + partition.getPartitionName() + " of " + nameMapping.getFullRemoteName()
+                                + " from " + source + " to " + target + ": " + e.getMessage(), e);
+                    }
+                }, fileSystemExecutor));
+            } catch (IOException e) {
+                throw new DorisConnectorException("Failed to resolve filesystem for " + source, e);
+            }
+        }
+
+        private void undoPublishedDirectories(Throwable failure) {
+            for (PartitionAndMore partition : publishedDirectories) {
+                Location target = Location.of(partition.getTargetPath());
+                if (addPartitionsTask.possiblyRegistered.contains(partition.getPartitionValues())) {
+                    failure.addSuppressed(new IOException("HMS registration uncertain, preserving " + target));
+                    continue;
+                }
+                // Only remove the files reported by this write. A concurrent writer may now share the directory.
+                try {
+                    FileSystem fs = getFileSystem();
+                    for (String file : partition.getFileNames()) {
+                        fs.delete(target.resolve(file), false);
+                    }
+                    fs.delete(target, false);
+                } catch (IOException | RuntimeException e) {
+                    failure.addSuppressed(new IOException("Failed to roll back Hive partition " + target, e));
+                }
+            }
+        }
+
         void prepareAddPartition(NameMapping nameMapping, PartitionAndMore partitionAndMore) {
             String targetPath = partitionAndMore.getTargetPath();
             String writePath = partitionAndMore.getCurrentLocation();
-            if (!targetPath.equals(writePath)) {
+            if (!targetPath.equals(writePath) && !publishedDirectories.contains(partitionAndMore)) {
                 directoryCleanUpTasksForAbort.add(new DirectoryCleanUpTask(targetPath, true));
                 FileSystemUtil.asyncRenameDir(getFileSystem(), authWrappingExecutor, asyncFileSystemTaskFutures,
                         fileSystemTaskCancelled, writePath, targetPath, () -> { });
@@ -1663,7 +1745,9 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
     private static class AddPartitionsTask {
         private final List<HmsPartitionWithStatistics> partitions = new ArrayList<>();
-        private final List<List<String>> createdPartitionValues = new ArrayList<>();
+        private final HmsClient.AddPartitionsProgress progress = new HmsClient.AddPartitionsProgress();
+        private final Set<List<String>> possiblyRegistered = Sets.newHashSet();
+        private boolean addCompleted;
         private NameMapping nameMapping;
 
         boolean isEmpty() {
@@ -1672,7 +1756,6 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
 
         void clear() {
             partitions.clear();
-            createdPartitionValues.clear();
         }
 
         void addPartition(NameMapping nameMapping, HmsPartitionWithStatistics partition) {
@@ -1681,23 +1764,39 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         }
 
         void run(HmsClient client) {
-            client.addPartitions(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(), partitions);
-            for (HmsPartitionWithStatistics partition : partitions) {
-                createdPartitionValues.add(partition.getPartitionValues());
+            try {
+                client.addPartitions(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
+                        partitions, progress);
+                addCompleted = true;
+            } finally {
+                // Preserve submitted files until HMS confirms the corresponding partition was removed.
+                for (int i = 0; i < progress.getSubmittedCount(); i++) {
+                    possiblyRegistered.add(partitions.get(i).getPartitionValues());
+                }
             }
         }
 
-        List<List<String>> rollback(HmsClient client) {
+        List<List<String>> rollback(HmsClient client, Set<List<String>> movedPartitions) {
             List<List<String>> rollbackFailedPartitions = new ArrayList<>();
-            for (List<String> createdPartitionValue : createdPartitionValues) {
-                try {
-                    client.dropPartition(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
-                            createdPartitionValue, false);
-                } catch (Throwable t) {
-                    LOG.warn("Failed to drop partition on {} when rollback: {}",
-                            nameMapping.getFullLocalName(), createdPartitionValue);
-                    rollbackFailedPartitions.add(createdPartitionValue);
+            // Never drop a partition from a batch whose response was lost. Another writer may own it.
+            for (int i = 0; i < progress.getConfirmedCount(); i++) {
+                List<String> values = partitions.get(i).getPartitionValues();
+                // Before the whole add returns, only undo registrations whose files we can roll back.
+                // Dropping metadata alone would hide published objects from a subsequent overwrite.
+                if (!addCompleted && !movedPartitions.contains(values)) {
+                    continue;
                 }
+                try {
+                    if (client.dropPartition(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
+                            values, false)) {
+                        possiblyRegistered.remove(values);
+                        continue;
+                    }
+                } catch (Throwable t) {
+                    LOG.warn("Failed to drop partition on {} when rollback: {}", nameMapping.getFullLocalName(),
+                            values, t);
+                }
+                rollbackFailedPartitions.add(values);
             }
             return rollbackFailedPartitions;
         }
