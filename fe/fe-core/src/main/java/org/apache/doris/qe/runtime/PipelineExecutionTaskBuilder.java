@@ -29,6 +29,8 @@ import org.apache.doris.qe.protocol.TFastSerializer;
 import org.apache.doris.rpc.BackendServiceClient;
 import org.apache.doris.rpc.NativeFileEncryptionSupport;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TExprNode;
+import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
 import org.apache.doris.thrift.TPipelineInstanceParams;
@@ -36,7 +38,12 @@ import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.Maps;
 import com.google.protobuf.ByteString;
-import org.apache.thrift.protocol.TCompactProtocol.Factory;
+import org.apache.thrift.TException;
+import org.apache.thrift.protocol.TCompactProtocol;
+import org.apache.thrift.protocol.TField;
+import org.apache.thrift.protocol.TProtocolFactory;
+import org.apache.thrift.protocol.TStruct;
+import org.apache.thrift.transport.TTransport;
 
 import java.util.Map;
 import java.util.Map.Entry;
@@ -65,15 +72,6 @@ public class PipelineExecutionTaskBuilder {
                 && !BackendServiceClient.supportsRemoteWorkers()) {
             throw new IllegalStateException("Private RPC TLS requires local query workers; set "
                     + "use_arrow_flight=true on the remote Doris catalog to read its results into local workers");
-        }
-        if (coordinatorContext.requiresSearchAnalyzer) {
-            for (DistributedPlanWorker worker : workerToFragmentsParam.keySet()) {
-                Backend backend = ((BackendWorker) worker).getBackend();
-                if (!backend.isSearchAnalyzerSupported()) {
-                    throw new IllegalStateException("MATCH and SEARCH analyzer options require an upgraded backend"
-                            + " with a fresh capability heartbeat. Check backend " + backend.getId());
-                }
-            }
         }
         PipelineExecutionTask pipelineExecutionTask = new PipelineExecutionTask(
                 coordinatorContext,
@@ -146,7 +144,7 @@ public class PipelineExecutionTaskBuilder {
                                 () -> NativeFileEncryptionSupport.supported(((BackendWorker) kv.getKey()).getBackend()),
                                 isInternalWorker(kv.getKey()));
                         ByteString serializeString =
-                                new TFastSerializer(1024, new Factory(),
+                                new TFastSerializer(1024, fragmentProtocol((BackendWorker) kv.getKey()),
                                         needsCapability ? 64 << 20 : Integer.MAX_VALUE).serialize(kv.getValue());
                         return Pair.of(kv.getKey(), new SerializedFragments(serializeString, needsCapability));
                     } catch (Throwable t) {
@@ -162,6 +160,50 @@ public class PipelineExecutionTaskBuilder {
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSerializeTime);
 
         return serializedFragments;
+    }
+
+    private TProtocolFactory fragmentProtocol(BackendWorker worker) {
+        Backend backend = worker.getBackend();
+        if (!coordinatorContext.requiresSearchAnalyzer
+                || (isInternalWorker(worker) && backend.isSearchAnalyzerSupported())) {
+            return new TCompactProtocol.Factory();
+        }
+        return transport -> new SearchAnalyzerGuard(transport, backend.getId());
+    }
+
+    // Check the actual wire nodes for this worker during the existing serialization pass.
+    // This covers expressions in projections, sinks and nested plans as well as scan predicates.
+    private static final class SearchAnalyzerGuard extends TCompactProtocol {
+        private final long backendId;
+        private boolean expression;
+        private boolean nodeType;
+
+        SearchAnalyzerGuard(TTransport transport, long backendId) {
+            super(transport);
+            this.backendId = backendId;
+        }
+
+        @Override
+        public void writeStructBegin(TStruct struct) throws TException {
+            expression = TExprNode.class.getSimpleName().equals(struct.name);
+            super.writeStructBegin(struct);
+        }
+
+        @Override
+        public void writeFieldBegin(TField field) throws TException {
+            nodeType = expression && field.id == TExprNode._Fields.NODE_TYPE.getThriftFieldId();
+            super.writeFieldBegin(field);
+        }
+
+        @Override
+        public void writeI32(int value) throws TException {
+            if (nodeType && (value == TExprNodeType.MATCH_PRED_WITH_OPTIONS.getValue()
+                    || value == TExprNodeType.SEARCH_EXPR_WITH_ANALYZERS.getValue())) {
+                throw new IllegalStateException("MATCH and SEARCH analyzer options require an upgraded backend"
+                        + " with a fresh capability heartbeat. Check backend " + backendId);
+            }
+            super.writeI32(value);
+        }
     }
 
     private record SerializedFragments(ByteString bytes, boolean needsCapability) {

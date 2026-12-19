@@ -144,6 +144,8 @@ suite("test_search_analyzer_options", "p0") {
         // MATCH and SEARCH must score the same single term using the same index statistics.
         for (def query in [["match", "MATCH(name, 'app', '${edge}')"],
                            ["search", "SEARCH('name:app', '${fields}')"],
+                           // The case-sensitive index retains APP, but the query must score app.
+                           ["sku", """SEARCH('sku:APP', '{"search_analyzer":"standard"}')"""],
                            ["multi", "SEARCH('name:app OR description:mobile', '${fields}')"]]) {
             quickTest("${format}_${query[0]}_score", """
                 SELECT id, ROUND(s, 5) FROM (
@@ -269,7 +271,8 @@ suite("test_search_analyzer_options", "p0") {
         exception "select different inverted indexes"
     }
 
-    // Only the existing standard index is built for the old rows. It cannot answer the prefix query.
+    // A light ADD leaves old segments without the new index. Cloud rewrites those segments.
+    sql "SET enable_sql_cache = false"
     sql """ALTER TABLE search_analyzer_products ADD INDEX idx_desc_edge(description)
            USING INVERTED PROPERTIES("analyzer"="search_options_edge")"""
     waitForSchemaChangeDone {
@@ -277,20 +280,29 @@ suite("test_search_analyzer_options", "p0") {
                ORDER BY CreateTime DESC LIMIT 1"""
         time 60
     }
+    def prefixMatch = """SELECT id FROM search_analyzer_products
+                         WHERE MATCH(description, 'mob', '${edge}') ORDER BY id"""
+    def prefixSearch = """SELECT id FROM search_analyzer_products WHERE SEARCH('description:mob',
+                          '{"index_analyzers":{"description":"search_options_edge"},"search_analyzer":"standard"}')
+                          ORDER BY id"""
     sql "SET enable_match_without_inverted_index = true"
-    qt_unbuilt_fallback """SELECT id FROM search_analyzer_products
-                           WHERE MATCH(description, 'mob', '${edge}') ORDER BY id"""
+    qt_unbuilt_fallback prefixMatch
     qt_existing_index """SELECT id FROM search_analyzer_products
                          WHERE MATCH(description, 'mob', '{"index_analyzer":"standard"}') ORDER BY id"""
-    test {
-        sql """SELECT id FROM search_analyzer_products WHERE SEARCH('description:mob',
-               '{"index_analyzers":{"description":"search_options_edge"},"search_analyzer":"standard"}')"""
-        exception "No inverted index found for analyzer 'search_options_edge'"
-    }
-    sql "SET enable_match_without_inverted_index = false"
-    test {
-        sql """SELECT id FROM search_analyzer_products WHERE MATCH(description, 'mob', '${edge}')"""
-        exception "not support execute_match"
+    if (isCloudMode()) {
+        sql "SET enable_match_without_inverted_index = false"
+        assertEquals([[2], [3], [4]], sql(prefixSearch))
+        assertEquals([[2], [3], [4]], sql(prefixMatch))
+    } else {
+        test {
+            sql prefixSearch
+            exception "No inverted index found for analyzer 'search_options_edge'"
+        }
+        sql "SET enable_match_without_inverted_index = false"
+        test {
+            sql prefixMatch
+            exception "not support execute_match"
+        }
     }
 
     // These columns have inverted indexes but cannot participate in an explicit analyzer binding.
