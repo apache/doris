@@ -1135,6 +1135,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
             conversion_failure_map(*_field_schema, type, _materialization_state.enable_strict_mode,
                                    map_data_column, &compatibility_scratch);
     const size_t materialization_start_row = data_column->size();
+    BaseDictDecoder::RowWindow window(
+            filter_map.has_filter() &&
+                            _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY
+                    ? _chunk_reader->dictionary_decoder()
+                    : nullptr,
+            _chunk_reader->remaining_num_values(), _null_run_lengths);
     const auto status =
             use_fused_nullable_selection
                     ? _chunk_reader->materialize_fused_nullable_values(
@@ -1511,6 +1517,10 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_dictionary_filter_
                                         _filter_map_index));
     _filter_map_index += num_values;
     bool used_filter = false;
+    // Without NULLs the predicate decoder already receives an explicit page offset.
+    BaseDictDecoder::RowWindow window(
+            _select_vector.num_nulls() ? _chunk_reader->dictionary_decoder() : nullptr,
+            _chunk_reader->remaining_num_values(), _null_run_lengths);
     RETURN_IF_ERROR(_chunk_reader->filter_dictionary_indices(
             dictionary_filter, _select_vector, typed_dictionary, projected_values,
             matched_dictionary_ids, row_filter, survivor_count, projected_directly, &used_filter));
@@ -1867,6 +1877,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
             }
             // load page data to decode or skip values
             RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
+            // Split only within a page we already decided to read. Returning early here
+            // would let the page-skip path bypass validation of a filtered dictionary tail.
+            const size_t window =
+                    _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY
+                            ? BaseDictDecoder::batch_size(batch_size, filter_map.filter_ratio())
+                            : batch_size;
             size_t has_read = 0;
             for (size_t idx = 0; idx < read_ranges.range_size(); idx++) {
                 auto range = read_ranges.get_range(idx);
@@ -1880,8 +1896,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
                 if (skip_whole_batch) {
                     RETURN_IF_ERROR(_skip_values(read_values));
                 } else {
-                    RETURN_IF_ERROR(_read_values(read_values, doris_column, materialization_type,
-                                                 filter_map, is_dict_filter));
+                    for (size_t left = read_values; left > 0;) {
+                        const size_t count = std::min(left, window);
+                        RETURN_IF_ERROR(_read_values(count, doris_column, materialization_type,
+                                                     filter_map, is_dict_filter));
+                        left -= count;
+                    }
                 }
                 has_read += read_values;
                 *read_rows += read_values;

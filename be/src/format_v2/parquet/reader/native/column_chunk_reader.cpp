@@ -2559,8 +2559,13 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     }
     if (num_nulls == 0) {
         if (num_selected == 0) {
-            RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
-        } else if (num_selected <= num_values / 16) {
+            // A fully filtered window still validates skipped IDs at their page offsets.
+            const ParquetSelection skipped {
+                    .total_values = num_values, .selected_values = 0, .ranges = {}};
+            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+            RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(skipped, {}, row_offset));
+        } else if (num_selected <= num_values / 16 &&
+                   num_values > BaseDictDecoder::MAX_SPARSE_BATCH_VALUES) {
             // A short survivor run should not require a full-page ID allocation. The range
             // decoder still validates the IDs in the skipped gaps.
             SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
