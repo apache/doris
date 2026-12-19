@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <ostream>
 #include <string>
@@ -748,36 +749,78 @@ Status RuntimeFilterMergeControllerEntity::_send_rf_to_target(
     return st;
 }
 
-// Reset merge context for the next recursive CTE round.
-// Recreates the merger to clear accumulated state, preserving expected producer count.
-// Increments the stage counter so stale merge/size RPCs from old rounds are discarded.
-Status GlobalMergeContext::reset(QueryContext* query_ctx) {
-    std::unique_lock<std::mutex> lock(mtx);
-    // Merger must exist: reset() is only called on fully initialized merge contexts.
-    DORIS_CHECK(merger);
-    int producer_size = merger->get_expected_producer_num();
-    RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &runtime_filter_desc, &merger));
-    merger->increase_expected_producer_num(producer_size);
-    arrive_id.clear();
-    source_addrs.clear();
-    sync_size_callbacks.clear();
-    publish_callbacks.clear();
-    done = false;
-    stage++;
-    // Keep the Merger's own stage in sync for consistent debug output.
-    merger->set_stage(stage);
-    return Status::OK();
-}
-
 Status RuntimeFilterMergeControllerEntity::reset_global_rf(
-        QueryContext* query_ctx, const google::protobuf::RepeatedField<int32_t>& filter_ids) {
-    for (const auto& filter_id : filter_ids) {
-        GlobalMergeContext* cnt_val;
-        {
-            LockGuard guard(_filter_map_mutex);
-            cnt_val = &_filter_map[filter_id]; // may inplace construct default object
+        QueryContext* query_ctx, const google::protobuf::RepeatedField<int32_t>& filter_ids,
+        const std::optional<RecursiveCteRound>& target_round) {
+    if (target_round) {
+        RETURN_IF_ERROR(target_round->validate());
+    }
+    // Lock order: reset mutex -> map (resolve only), then one context at a time.
+    // The data path never takes the reset mutex and cannot change stage/watermarks.
+    std::lock_guard reset_lock(_reset_mutex);
+    std::map<int, GlobalMergeContext*> contexts;
+    {
+        SharedLockGuard map_lock(_filter_map_mutex);
+        for (int filter_id : filter_ids) {
+            auto it = _filter_map.find(filter_id);
+            // Resolve the whole batch before modifying any known filter. operator[]
+            // used to create an uninitialized context for an unknown ID.
+            if (it == _filter_map.end()) {
+                return Status::InvalidArgument("Unknown global runtime filter {}", filter_id);
+            }
+            contexts.emplace(filter_id, &it->second);
         }
-        RETURN_IF_ERROR(cnt_val->reset(query_ctx));
+    }
+    struct PreparedReset {
+        GlobalMergeContext* context;
+        std::shared_ptr<RuntimeFilterMerger> merger;
+        uint32_t* completed;
+    };
+    std::vector<PreparedReset> prepared;
+    prepared.reserve(contexts.size());
+    for (auto [filter_id, context] : contexts) {
+        std::lock_guard lock(context->mtx);
+        uint32_t* completed = nullptr;
+        if (target_round) {
+            auto [it, inserted] =
+                    context->completed_rounds.try_emplace(target_round->controller_node_id, 0);
+            completed = &it->second;
+            RETURN_IF_ERROR(target_round->check_after(*completed));
+            // Replayed A1 must preserve all of the active stage, including arrivals
+            // and callbacks, even when another controller has since applied B1.
+            if (target_round->round <= *completed) {
+                continue;
+            }
+        }
+        if (context->stage == std::numeric_limits<uint32_t>::max()) {
+            return Status::InvalidArgument("Recursive CTE runtime filter stage overflow");
+        }
+        prepared.push_back({context, {}, completed});
+    }
+    // Prepare every replacement before committing any reset. create() can write its
+    // output before returning an error, so never pass the live context's merger.
+    for (auto& reset : prepared) {
+        auto& context = *reset.context;
+        std::lock_guard lock(context.mtx);
+        DORIS_CHECK(context.merger);
+        RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &context.runtime_filter_desc,
+                                                    &reset.merger));
+        reset.merger->increase_expected_producer_num(context.merger->get_expected_producer_num());
+        reset.merger->set_stage(context.stage + 1);
+    }
+    for (auto& reset : prepared) {
+        auto& context = *reset.context;
+        std::lock_guard lock(context.mtx);
+        context.merger = std::move(reset.merger);
+        context.arrive_id.clear();
+        context.source_addrs.clear();
+        context.sync_size_callbacks.clear();
+        context.publish_callbacks.clear();
+        context.done = false;
+        ++context.stage;
+        if (target_round) {
+            *reset.completed = target_round->round;
+        }
     }
     return Status::OK();
 }

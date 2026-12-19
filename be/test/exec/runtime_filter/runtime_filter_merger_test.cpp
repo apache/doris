@@ -18,6 +18,7 @@
 #include "exec/runtime_filter/runtime_filter_merger.h"
 
 #include <glog/logging.h>
+#include <google/protobuf/repeated_field.h>
 #include <gtest/gtest.h>
 
 #include "core/data_type/data_type_number.h"
@@ -257,7 +258,9 @@ TEST_F(RuntimeFilterMergerTest, global_broadcast_keeps_first_input_and_resets_be
     EXPECT_EQ(context.merger->_wrapper, first);
     EXPECT_EQ(context.merger->_received_producer_num, 1);
 
-    ASSERT_TRUE(context.reset(_query_ctx.get()).ok());
+    google::protobuf::RepeatedField<int32_t> filter_ids;
+    filter_ids.Add(0);
+    ASSERT_TRUE(entity.reset_global_rf(_query_ctx.get(), filter_ids).ok());
     EXPECT_EQ(context.stage, 1);
     EXPECT_EQ(context.merger->stage(), 1);
     EXPECT_FALSE(context.merger->ready());
