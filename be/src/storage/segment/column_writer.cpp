@@ -1123,7 +1123,7 @@ Status ScalarColumnWriter::_append_dense(const IColumn* values, size_t row_pos,
                                      : (values ? n : 0);
             if (valid == n) {
                 // Prepare the chunk once and feed it across page seals without re-converting
-                // or re-padding unconsumed rows (e.g. CHAR after dictionary fallback).
+                // or re-padding unconsumed rows.
                 const uint8_t* source =
                         (_storage_type == FieldType::OLAP_FIELD_TYPE_CHAR)
                                 ? StorageLayout<FieldType::OLAP_FIELD_TYPE_CHAR>::column_to_storage(

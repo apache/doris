@@ -17,8 +17,9 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
+#include <new>
+#include <type_traits>
 
 #include "core/custom_allocator.h"
 #include "storage/segment/common.h"
@@ -32,17 +33,22 @@ class PageGatherScratch {
 public:
     T* prepare(const rowid_t* rowids, size_t count, ordinal_t first_ordinal, size_t page_rows,
                DorisVector<T>& overflow) {
-        // A compact read may include rows from later pages. All gather loops stop
-        // at the first out-of-page rowid, so test just the first slot beyond _local.
-        if (count <= _local.size() || rowids[_local.size()] - first_ordinal >= page_rows) {
-            return _local.data();
+        // Decoders stop at the first out-of-page rowid. Probe the first slot
+        // beyond the stack buffer before allocating for a multi-page request.
+        if (count <= kLocalCapacity || rowids[kLocalCapacity] - first_ordinal >= page_rows) {
+            return std::launder(reinterpret_cast<T*>(_local));
         }
         overflow.resize(count);
         return overflow.data();
     }
 
 private:
-    std::array<T, 1024 / sizeof(T)> _local;
+    static constexpr size_t kLocalBytes = 1024;
+    static constexpr size_t kLocalCapacity = kLocalBytes / sizeof(T);
+    // C++20 byte storage starts the lifetime of implicit-lifetime objects. Gather
+    // overwrites every used slot, so do not default-initialize an array of StringRefs.
+    static_assert(std::is_trivially_copy_constructible_v<T> && std::is_trivially_destructible_v<T>);
+    alignas(T) std::byte _local[kLocalBytes];
 };
 
 } // namespace doris::segment_v2

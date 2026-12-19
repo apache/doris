@@ -42,11 +42,13 @@ class EncodingInfo;
 // This struct can be reused, client should call reset first before reusing
 // this object
 struct ParsedPage {
+    // An adaptive column passes the bitmap prepared by PageIO for this read;
+    // create takes its reusable storage. Other columns must pass nullptr.
     static Status create(PageHandle handle, const Slice& body, const DataPageFooterPB& footer,
                          const EncodingInfo* encoding, const PagePointer& page_pointer,
                          uint32_t page_index, ParsedPage* result,
                          PageDecoderOptions opts = PageDecoderOptions(),
-                         bool is_adaptive_dense_column = false);
+                         DenseNullBitmapView* adaptive_bitmap = nullptr);
 
     ~ParsedPage() = default;
 

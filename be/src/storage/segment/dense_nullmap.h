@@ -21,7 +21,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <utility>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -113,18 +112,20 @@ void pack_dense_null_flags(const uint8_t* flags, size_t num_rows, uint8_t* dst);
 // otherwise a strictly smaller raw LZ4 block of B bytes.
 Status encode_dense_nullmap(const uint8_t* flags, size_t num_rows, OwnedSlice* result);
 
-// Validates a non-empty on-disk dense nullmap before PageCache admission: checks size
-// bounds, exact LZ4 decompressed size (when encoded.size < ceil(num_rows/8)), zeroed
-// trailing padding bits, and that at least one NULL bit is set.
-Status validate_dense_nullmap(Slice encoded, size_t num_rows);
-
 // Read-side view over a dense page's bit-packed nullmap inside ParsedPage.
 // Keeps PageCache compact (1 bit/row or LZ4-compressed): raw bit-packed maps
 // (encoded.size == ceil(num_rows/8)) are borrowed directly from the cached page with
 // zero allocation, while LZ4-compressed maps are decompressed once into a reusable buffer.
 class DenseNullBitmapView {
 public:
-    Status init(Slice encoded, size_t num_rows);
+    // Validate non-empty flags before cache admission, not on every cache hit.
+    Status init(Slice encoded, size_t num_rows, bool validate_flags);
+
+    // Invalidate the previous page while keeping its decompression capacity.
+    void reset() {
+        _packed = nullptr;
+        _num_rows = 0;
+    }
 
     bool has_null() const { return _packed != nullptr; }
 
@@ -140,17 +141,6 @@ public:
 
     // Returns true iff at least one bit in [offset, offset + count) is 1.
     bool has_null_in_range(size_t offset, size_t count) const;
-
-    DorisVector<uint8_t> release_buffer() {
-        _packed = nullptr;
-        _num_rows = 0;
-        return std::move(_decompressed);
-    }
-
-    void adopt_buffer(DorisVector<uint8_t>&& buf) {
-        _decompressed = std::move(buf);
-        _decompressed.clear();
-    }
 
 private:
     const uint8_t* _packed = nullptr;
