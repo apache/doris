@@ -906,8 +906,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_refreshes_adaptive_limit) {
     // 200MB budget with 100MB estimated blocks: max_count = 2, so instance 1 gets exactly one
     // adaptive slot. ins_idx = 1 keeps _available_pickup_scanner_count() away from the
     // arbitrator-driven limit adjustment, which would overwrite this deterministic setup.
-    limiter->update_open_tasks_count(1);
-    limiter->update_mem_limit(200LL * 1024 * 1024);
+    limiter->mem_limit = 200LL * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(100LL * 1024 * 1024);
 
     auto scanner_context = ScannerContext::create_shared(
@@ -964,8 +963,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_keeps_zero_adaptive_allocation)
                                              static_cast<int64_t>(query_mem_limit * 0.3));
     // 100MB budget with 100MB estimated blocks: max_count = 1 for two instances, so instance 1
     // is legitimately allocated zero scanners by the node-wide budget.
-    limiter->update_open_tasks_count(1);
-    limiter->update_mem_limit(100LL * 1024 * 1024);
+    limiter->mem_limit = 100LL * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(100LL * 1024 * 1024);
 
     auto scanner_context = ScannerContext::create_shared(
@@ -1023,8 +1021,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_follows_memory_ceiling) {
     // 1GB budget with 1MB estimated blocks: 1024 scanners across four instances, far more than the
     // four this Context may run. ins_idx = 1 keeps _available_pickup_scanner_count() away from the
     // arbitrator-driven limit adjustment, which would overwrite the budgets set below.
-    limiter->update_open_tasks_count(1);
-    limiter->update_mem_limit(1024LL * 1024 * 1024);
+    limiter->mem_limit = 1024LL * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(1024LL * 1024);
 
     auto scanner_context = ScannerContext::create_shared(
@@ -1051,14 +1048,14 @@ TEST_F(ScannerContextTest, thread_pool_admission_follows_memory_ceiling) {
 
     // A smaller budget lowers the ceiling at the next refresh: 8MB / 1MB = 8 scanners, two per
     // instance. With two of the four still in flight, nothing more is admitted.
-    limiter->update_mem_limit(8LL * 1024 * 1024);
+    limiter->mem_limit = 8LL * 1024 * 1024;
     scanner_context->_adaptive_processor->adjust_scanners_last_timestamp = 0;
     scanner_context->_in_flight_tasks_num = 2;
     EXPECT_EQ(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
     EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, 2);
 
     // The ceiling grows back with the budget.
-    limiter->update_mem_limit(1024LL * 1024 * 1024);
+    limiter->mem_limit = 1024LL * 1024 * 1024;
     scanner_context->_adaptive_processor->adjust_scanners_last_timestamp = 0;
     EXPECT_NE(scanner_context->try_get_next_scan_task(transfer_lock), nullptr);
     EXPECT_EQ(scanner_context->_adaptive_processor->expected_scanners, parallel_tasks);
@@ -1090,8 +1087,7 @@ TEST_F(ScannerContextTest, adaptive_margin_takes_memory_ceiling) {
     auto limiter = MemLimiter::create_shared(query_id, parallel_tasks, false,
                                              static_cast<int64_t>(query_mem_limit * 0.3));
     // Same budget as above: memory allows far more scanners than _max_scan_concurrency.
-    limiter->update_open_tasks_count(1);
-    limiter->update_mem_limit(1024LL * 1024 * 1024);
+    limiter->mem_limit = 1024LL * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(1024LL * 1024);
 
     auto scanner_context = ScannerContext::create_shared(
@@ -1147,8 +1143,7 @@ TEST_F(ScannerContextTest, task_executor_keeps_zero_adaptive_allocation) {
     // 1GB budget with 1MB estimated blocks: instance 1 may run both scanners this Context allows.
     // ins_idx = 1 keeps _available_pickup_scanner_count() away from the arbitrator-driven limit
     // adjustment, which would overwrite the budgets set below.
-    limiter->update_open_tasks_count(1);
-    limiter->update_mem_limit(1024LL * 1024 * 1024);
+    limiter->mem_limit = 1024LL * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(1024LL * 1024);
 
     auto scanner_context = ScannerContext::create_shared(
@@ -1174,7 +1169,7 @@ TEST_F(ScannerContextTest, task_executor_keeps_zero_adaptive_allocation) {
 
     // Larger blocks leave room for one scanner in the whole node: it goes to instance 0, and this
     // instance is allocated none.
-    limiter->update_mem_limit(1024LL * 1024);
+    limiter->mem_limit = 1024LL * 1024;
     scanner_context->_adaptive_processor->adjust_scanners_last_timestamp = 0;
 
     // The operator consumes one scanner's block while the other scanner is still in flight. The
@@ -1341,19 +1336,24 @@ TEST_F(ScannerContextTest, adaptive_cleanup_after_scan_operator_destroyed) {
             state.get(), local_state.get(), output_tuple_desc, false,
             std::list<std::shared_ptr<ScannerDelegate>> {}, -1, scan_dependency,
             &scan_operator->_shared_scan_limit, arbitrator, limiter, 0, true, 1);
-    limiter->update_open_tasks_count(1);
-    arbitrator->register_scan_node();
-    limiter->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
+    limiter->register_scan_node(*arbitrator);
+    scanner_context->_open_scan_mem_limiter();
 
-    // Enable the destructor's diagnostic path, and restore the module's previous log level.
-    const int old_vlog_level = google::SetVLOGLevel("scanner_context", 7);
-    Defer restore_vlog([&] { google::SetVLOGLevel("scanner_context", old_vlog_level); });
+    // Failed initialization can leave a context unregistered while another context is active.
+    auto unopened_context = ScannerContext::create_shared(
+            state.get(), local_state.get(), output_tuple_desc, false,
+            std::list<std::shared_ptr<ScannerDelegate>> {}, -1, scan_dependency,
+            &scan_operator->_shared_scan_limit, arbitrator, limiter, 0, true, 1);
+    unopened_context.reset();
+    EXPECT_EQ(limiter->open_tasks_count, 1);
+    EXPECT_EQ(arbitrator->total_mem_bytes.load(), DEFAULT_SCANNER_MEM_BYTES);
+
     local_state.reset();
     scan_operator.reset();
     scanner_context.reset();
 
-    EXPECT_EQ(limiter->update_open_tasks_count(0), 0);
-    EXPECT_EQ(limiter->get_arb_scanner_mem_bytes(), 0);
+    EXPECT_EQ(limiter->open_tasks_count, 0);
+    EXPECT_EQ(limiter->arb_mem_bytes, 0);
     EXPECT_EQ(arbitrator->total_mem_bytes.load(), 0);
 }
 
@@ -2318,8 +2318,8 @@ TEST_F(ScannerContextTest, terminal_eos_skips_context_submission) {
   - scanner_mem_limiter_available_scanner_count: Tests scanner count calculation based on memory limits
   - scanner_mem_limiter_serial_scan: Tests serial scan mode behavior
   - scanner_mem_limiter_update_running_tasks_count: Tests atomic counter updates
-  - scanner_mem_limiter_update_open_tasks_count: Tests context count tracking
-  - scanner_mem_limiter_update_arb_mem_bytes: Tests memory capping at query limit
+  - scanner_mem_limiter_preserves_contribution_on_late_open: Tests late open and final close
+  - scanner_mem_limiter_clamps_and_reregisters_contribution: Tests clamping and reopening
   - scanner_mem_limiter_available_count_distribution: Tests fair distribution across parallel instances
 
   ScannerContext with Memory Control Tests (4 tests)
@@ -2428,7 +2428,7 @@ TEST_F(ScannerContextTest, scanner_mem_limiter_basic) {
     auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
 
     ASSERT_EQ(limiter->get_estimated_block_mem_bytes(), 0);
-    ASSERT_EQ(limiter->get_arb_scanner_mem_bytes(), 0);
+    ASSERT_EQ(limiter->arb_mem_bytes, 0);
 }
 
 TEST_F(ScannerContextTest, scanner_mem_limiter_reestimated_block_mem_bytes) {
@@ -2478,7 +2478,7 @@ TEST_F(ScannerContextTest, scanner_mem_limiter_available_scanner_count) {
 
     auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
 
-    limiter->update_mem_limit(400 * 1024 * 1024);
+    limiter->mem_limit = 400 * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(100 * 1024 * 1024);
 
     int count = limiter->available_scanner_count(0);
@@ -2495,7 +2495,7 @@ TEST_F(ScannerContextTest, scanner_mem_limiter_serial_scan) {
 
     auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
 
-    limiter->update_mem_limit(400 * 1024 * 1024);
+    limiter->mem_limit = 400 * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(100 * 1024 * 1024);
 
     int count = limiter->available_scanner_count(0);
@@ -2517,37 +2517,61 @@ TEST_F(ScannerContextTest, scanner_mem_limiter_update_running_tasks_count) {
     ASSERT_EQ(limiter->update_running_tasks_count(1), 4);
 }
 
-TEST_F(ScannerContextTest, scanner_mem_limiter_update_open_tasks_count) {
+TEST_F(ScannerContextTest, scanner_mem_limiter_preserves_contribution_on_late_open) {
+    constexpr int64_t mib = 1024 * 1024;
     TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 2;
-    int64_t parallelism = 4;
-    bool serial_scan = false;
-    int64_t mem_limit = 512 * 1024 * 1024;
+    MemShareArbitrator arbitrator(query_id, 384 * mib, 1.0);
+    MemLimiter scan_a(query_id, 2, false, 384 * mib);
+    MemLimiter scan_b(query_id, 1, false, 384 * mib);
+    scan_a.register_scan_node(arbitrator);
+    scan_b.register_scan_node(arbitrator);
+    scan_b.open_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 128 * mib);
 
-    auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
+    scan_a.open_context(arbitrator);
+    scan_a.reestimated_block_mem_bytes(192 * mib);
+    scan_a.reestimated_block_mem_bytes(128 * mib);
+    scan_a.refresh_scan_mem_limit(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 192 * mib);
+    EXPECT_EQ(scan_a.mem_limit.load(), 256 * mib);
 
-    ASSERT_EQ(limiter->update_open_tasks_count(1), 0);
-    ASSERT_EQ(limiter->update_open_tasks_count(1), 1);
-    ASSERT_EQ(limiter->update_open_tasks_count(-1), 2);
-    ASSERT_EQ(limiter->update_open_tasks_count(-1), 1);
+    // A second context adds the default sample after A has reported 128 MiB.
+    scan_a.open_context(arbitrator);
+    EXPECT_EQ(scan_a.get_estimated_block_mem_bytes(), 112 * mib);
+    EXPECT_EQ(scan_a.arb_mem_bytes, 128 * mib);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 192 * mib);
+
+    scan_a.reestimated_block_mem_bytes(32 * mib);
+    scan_a.refresh_scan_mem_limit(arbitrator);
+    EXPECT_EQ(scan_a.arb_mem_bytes, 96 * mib);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 160 * mib);
+
+    scan_a.close_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 160 * mib);
+    scan_a.close_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 64 * mib);
+    scan_b.close_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 0);
 }
 
-TEST_F(ScannerContextTest, scanner_mem_limiter_update_arb_mem_bytes) {
+TEST_F(ScannerContextTest, scanner_mem_limiter_clamps_and_reregisters_contribution) {
+    constexpr int64_t mib = 1024 * 1024;
     TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 2;
-    int64_t parallelism = 4;
-    bool serial_scan = false;
-    int64_t mem_limit = 512 * 1024 * 1024;
+    MemShareArbitrator arbitrator(query_id, 512 * mib, 1.0);
+    MemLimiter limiter(query_id, 1, false, 32 * mib);
+    limiter.register_scan_node(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), DEFAULT_SCANNER_MEM_BYTES);
 
-    auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
+    limiter.open_context(arbitrator);
+    EXPECT_EQ(limiter.arb_mem_bytes, 32 * mib);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 32 * mib);
+    limiter.close_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 0);
 
-    limiter->update_arb_mem_bytes(100 * 1024 * 1024);
-    ASSERT_EQ(limiter->get_arb_scanner_mem_bytes(), 100 * 1024 * 1024);
-
-    limiter->update_arb_mem_bytes(1024 * 1024 * 1024);
-    ASSERT_EQ(limiter->get_arb_scanner_mem_bytes(), mem_limit);
+    limiter.open_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 32 * mib);
+    limiter.close_context(arbitrator);
+    EXPECT_EQ(arbitrator.total_mem_bytes.load(), 0);
 }
 
 TEST_F(ScannerContextTest, scanner_mem_limiter_available_count_distribution) {
@@ -2560,7 +2584,7 @@ TEST_F(ScannerContextTest, scanner_mem_limiter_available_count_distribution) {
 
     auto limiter = MemLimiter::create_shared(query_id, parallelism, serial_scan, mem_limit);
 
-    limiter->update_mem_limit(500 * 1024 * 1024);
+    limiter->mem_limit = 500 * 1024 * 1024;
     limiter->reestimated_block_mem_bytes(100 * 1024 * 1024);
 
     int count0 = limiter->available_scanner_count(0);
@@ -2607,7 +2631,6 @@ TEST_F(ScannerContextTest, scanner_context_with_adaptive_memory) {
             state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, limit,
             scan_dependency, &shared_limit, arbitrator, limiter, 0, true, parallel_tasks);
 
-    limiter->update_open_tasks_count(1);
     ASSERT_TRUE(scanner_context->_enable_adaptive_scanners);
     ASSERT_NE(scanner_context->_mem_share_arb, nullptr);
     ASSERT_NE(scanner_context->_scanner_mem_limiter, nullptr);
@@ -2647,12 +2670,13 @@ TEST_F(ScannerContextTest, scanner_context_adjust_scan_mem_limit) {
             state.get(), olap_scan_local_state.get(), output_tuple_desc, false, scanners, limit,
             scan_dependency, &shared_limit, arbitrator, limiter, 0, true, parallel_tasks);
 
-    int64_t old_mem = 100 * 1024 * 1024;
-    int64_t new_mem = 200 * 1024 * 1024;
-    scanner_context->_adjust_scan_mem_limit(old_mem, new_mem);
-
-    limiter->update_open_tasks_count(1);
-    ASSERT_GT(arbitrator->total_mem_bytes.load(), 0);
+    limiter->register_scan_node(*arbitrator);
+    scanner_context->_open_scan_mem_limiter();
+    scanner_context->reestimated_block_mem_bytes(192 * 1024 * 1024);
+    static_cast<void>(scanner_context->_available_pickup_scanner_count());
+    EXPECT_EQ(arbitrator->total_mem_bytes.load(), 128 * 1024 * 1024);
+    scanner_context.reset();
+    EXPECT_EQ(arbitrator->total_mem_bytes.load(), 0);
 }
 
 TEST_F(ScannerContextTest, scanner_context_reestimated_block_mem_bytes) {
@@ -2691,7 +2715,6 @@ TEST_F(ScannerContextTest, scanner_context_reestimated_block_mem_bytes) {
 
     scanner_context->reestimated_block_mem_bytes(150 * 1024 * 1024);
     ASSERT_GT(limiter->get_estimated_block_mem_bytes(), 0);
-    limiter->update_open_tasks_count(1);
 }
 
 TEST_F(ScannerContextTest, scanner_context_update_peak_running_scanner) {
@@ -2731,7 +2754,6 @@ TEST_F(ScannerContextTest, scanner_context_update_peak_running_scanner) {
 
     scanner_context->update_peak_running_scanner(3);
     ASSERT_EQ(limiter->update_running_tasks_count(0), 3);
-    limiter->update_open_tasks_count(1);
 }
 
 } // namespace doris
