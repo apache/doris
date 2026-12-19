@@ -16,6 +16,10 @@
 // under the License.
 
 #pragma once
+
+#include <string>
+#include <vector>
+
 #include "common/global_types.h"
 #include "vec/exprs/vexpr.h"
 #include "vec/functions/function.h"
@@ -25,7 +29,10 @@ class VLambdaFunctionExpr final : public VExpr {
     ENABLE_FACTORY_CREATOR(VLambdaFunctionExpr);
 
 public:
-    VLambdaFunctionExpr(const TExprNode& node) : VExpr(node) {}
+    VLambdaFunctionExpr(const TExprNode& node)
+            : VExpr(node),
+              _has_argument_names(node.__isset.lambda_argument_names),
+              _argument_names(node.lambda_argument_names) {}
     ~VLambdaFunctionExpr() override = default;
 
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override {
@@ -54,7 +61,13 @@ public:
 
     const std::string& expr_name() const override { return _expr_name; }
 
+    bool has_argument_names() const { return _has_argument_names; }
+
+    const std::vector<std::string>& argument_names() const { return _argument_names; }
+
 private:
     const std::string _expr_name = "vlambda_function_expr";
+    const bool _has_argument_names;
+    const std::vector<std::string> _argument_names;
 };
 } // namespace doris::vectorized

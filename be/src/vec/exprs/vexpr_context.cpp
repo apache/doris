@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
@@ -36,6 +38,7 @@
 #include "vec/core/column_with_type_and_name.h"
 #include "vec/core/columns_with_type_and_name.h"
 #include "vec/exprs/function_context.h"
+#include "vec/exprs/lambda_function/lambda_execution_context.h"
 #include "vec/exprs/vexpr.h"
 
 namespace doris {
@@ -44,6 +47,8 @@ class RowDescriptor;
 
 namespace doris::vectorized {
 #include "common/compile_check_begin.h"
+
+VExprContext::VExprContext(VExprSPtr expr) : _root(std::move(expr)) {}
 
 VExprContext::~VExprContext() {
     // In runtime filter, only create expr context to get expr root, will not call
@@ -57,6 +62,13 @@ VExprContext::~VExprContext() {
     } catch (const Exception& e) {
         LOG(WARNING) << "Exception occurs when expr context deconstruct: " << e.to_string();
     }
+}
+
+LambdaExecutionContext& VExprContext::lambda_execution_context() {
+    if (!_lambda_execution_context) {
+        _lambda_execution_context = std::make_unique<LambdaExecutionContext>();
+    }
+    return *_lambda_execution_context;
 }
 
 Status VExprContext::execute(vectorized::Block* block, int* result_column_id) {
