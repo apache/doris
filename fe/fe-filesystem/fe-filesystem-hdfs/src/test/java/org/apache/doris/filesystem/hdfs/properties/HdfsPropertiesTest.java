@@ -37,6 +37,54 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void selectsSupportedClientOptions() {
+        Map<String, String> resolved = resolve(Map.of("dfs.replication", "2", "dfs.fixture.option", "unused"));
+        Assertions.assertEquals("2", resolved.get("dfs.replication"));
+        Assertions.assertFalse(resolved.containsKey("dfs.fixture.option"));
+    }
+
+    @Test
+    void recognizesCompleteViewFsTableNameBeforeParsingLinkTypes() {
+        for (String table : new String[] {"team.linkRegex.prod", "team.linkNfly.prod"}) {
+            String prefix = "fs.viewfs.mounttable." + table + ".";
+            Map<String, String> resource = Map.of(
+                    "fs.defaultFS", "viewfs:///",
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "homedir", "/users",
+                    prefix + "link./warehouse", "hdfs://nn/data,2026",
+                    prefix + "linkRegex.^/dir.linkNfly.(.*)", "hdfs://nn/data/$1,2026");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                    "fs.viewfs.mounttable.default.name.key", table,
+                    prefix + "linkMerge./dir.linkRegex.test", "hdfs://one/data,relative")));
+        }
+    }
+
+    @Test
+    void sharedViewFsConfigurationPreservesOtherMountTables() {
+        String active = "fs.viewfs.mounttable.reporting.link./warehouse";
+        String archived = "fs.viewfs.mounttable.archive.linkNfly.prod.link./warehouse";
+        String home = "fs.viewfs.mounttable.archive.linkRegex.prod.homedir";
+        Map<String, String> resource = new HashMap<>(Map.of(
+                active, "hdfs://nn/reports", archived, "hdfs://nn/archive,2026", home, "/users"));
+        for (String root : new String[] {"viewfs://reporting/", "viewfs:///"}) {
+            resource.put("fs.defaultFS", root);
+            resource.put("fs.viewfs.mounttable.default.name.key", "reporting");
+            Map<String, String> resolved = resolve(resource);
+            resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+        }
+    }
+
+    @Test
+    void rejectsUnrecognizedViewFsImplementations() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of("fs.viewfs.overload.scheme.target.hdfs.impl", "test.Unconfigured")));
+    }
+
+    @Test
     void kerberosAuthParamsAreTranslatedToHadoopKeys() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");

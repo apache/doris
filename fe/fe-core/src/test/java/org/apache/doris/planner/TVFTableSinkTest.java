@@ -1,0 +1,128 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.planner;
+
+import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.UserException;
+import org.apache.doris.thrift.TTVFTableSink;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+class TVFTableSinkTest {
+    @ParameterizedTest
+    @CsvSource({
+            "viewfs:///data/out_, viewfs:///",
+            "viewfs://warehouse/data/out_, viewfs://warehouse",
+            "hdfs://nn:8020/data/out_, hdfs://nn:8020",
+            "jfs://volume/data/out_, jfs://volume"
+    })
+    void derivesDefaultFsForBothWriters(String path, String expected) throws AnalysisException {
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
+                Map.of("file_path", path, "format", "csv", "dfs.replication", "2"), List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(path, thrift.getFilePath());
+        Assertions.assertEquals(expected, thrift.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(expected, thrift.getHadoopConfig().get("fs.defaultFS"));
+        Assertions.assertEquals("2", thrift.getProperties().get("dfs.replication"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "hdfs://nn:8020, data/out_, hdfs://nn:8020",
+            "jfs://volume, data/out_, jfs://volume",
+            "jfs://volume, /data/out_, jfs://volume",
+            "jfs://volume/, /data/out_, jfs://volume/",
+            "viewfs:///, data/out_, viewfs:///",
+            "viewfs:///, /data/out_, viewfs:///",
+            "oss://bucket, data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com, data/report #1_%, "
+                    + "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket, /data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket, oss://bucket/data/out_, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com, /data/my report_, "
+                    + "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+            "oss://bucket, oss://bucket/data/report #1_%, oss://bucket.cn-shanghai.oss-dls.aliyuncs.com"
+    })
+    void writerPathMatchesResolvedFileSystem(String root, String path, String expectedRoot) throws AnalysisException {
+        Map<String, String> props = new HashMap<>(Map.of("file_path", path, "format", "csv"));
+        if (root.startsWith("oss:")) {
+            props.put("oss.hdfs.fs.defaultFS", root);
+            props.put("oss.hdfs.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
+            props.put("oss.hdfs.access_key", "ak");
+            props.put("oss.hdfs.secret_key", "sk");
+        } else {
+            props.put("fs.defaultFS", root);
+        }
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs", props, List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(expectedRoot, thrift.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(expectedRoot, thrift.getHadoopConfig().get("fs.defaultFS"));
+        // The native writer strips the filesystem root, then ensures a leading slash.
+        String prefix = expectedRoot.endsWith("/") ? expectedRoot : expectedRoot + "/";
+        String fileName = path.substring(path.lastIndexOf('/') + 1);
+        Assertions.assertEquals(prefix + "data/" + fileName, thrift.getFilePath());
+    }
+
+    @Test
+    void preservesColonInRelativeJfsDirectory() throws AnalysisException {
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
+                Map.of("fs.defaultFS", "jfs://volume", "file_path", "snapshot:2026-12-18/out_", "format", "csv"),
+                List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals("jfs://volume/snapshot:2026-12-18/out_", thrift.getFilePath());
+        Assertions.assertEquals("jfs://volume", thrift.getHadoopConfig().get("fs.defaultFS"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "'', Property 'uri' is required.",
+            "file:/data/out_, Unsupported schema: file",
+            "file:///data/out_, Unsupported schema: file"
+    })
+    void defaultFsDoesNotOverrideInvalidPaths(String path, String expectedError) {
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
+                Map.of("fs.defaultFS", "jfs://volume", "file_path", path, "format", "csv"), List.of());
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, sink::bindDataSink);
+        Assertions.assertTrue(error.getMessage().contains(expectedError), error::getMessage);
+    }
+
+    @Test
+    void outfileKeepsDefaultViewFsMountTable() throws UserException {
+        OutFileClause outfile = new OutFileClause("viewfs:///data/out_", "csv",
+                Map.of("hadoop.username", "doris", "dfs.replication", "2"));
+        outfile.analyze(List.of(), List.of(), false);
+
+        Map<String, String> backend = outfile.getBrokerDesc().getBackendConfigProperties();
+        Assertions.assertEquals("viewfs:///", backend.get("fs.defaultFS"));
+        Assertions.assertEquals("2", backend.get("dfs.replication"));
+    }
+}

@@ -149,10 +149,9 @@ suite("test_local_tvf_compression", "p0,external") {
         "compress_type" ="${compress_type}block");            
     """
 
-    // test fs.local.support
-    qt_fs_local_support """ 
-        select * from local(
-        "fs.local.support" = "true",
+    // file() selects local storage from file_path.
+    qt_fs_local_support """
+        select * from file(
         "file_path" = "${outFilePath}/${filename}.${compress_type}",
         "backend_id" = "${be_id}",
         "format" = "csv",
