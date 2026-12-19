@@ -22,6 +22,7 @@ import org.apache.doris.analysis.TableSample;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -48,6 +49,7 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 import org.apache.doris.statistics.analysis.BaseAnalysisTask.AnalyzeSampleAlgorithm;
 import org.apache.doris.statistics.repository.ResultRow;
+import org.apache.doris.statistics.repository.StatisticsRepository;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TStorageMedium;
 
@@ -1090,5 +1092,59 @@ public class OlapAnalysisTaskTest {
             task.db = databaseIf;
             task.doFull();
         }
+    }
+
+    @Test
+    public void testDeleteNotExistPartitionStatsEscapesColumnName() throws Exception {
+        String injectedCol = "x') OR ('1'='1";
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getId()).thenReturn(30001L);
+        Mockito.when(table.getName()).thenReturn("testTbl");
+        Mockito.when(table.getPartition(9001L)).thenReturn(null);
+
+        ColStatsMeta colStatsMeta = new ColStatsMeta(0L, AnalysisMethod.FULL, AnalysisInfo.AnalysisType.FUNDAMENTALS,
+                JobType.MANUAL, 0L, 0L, 0L, 0L, new HashMap<>());
+        colStatsMeta.partitionUpdateRows.put(9001L, 10L);
+        TableStatsMeta tableStatsMeta = Mockito.spy(new TableStatsMeta());
+        tableStatsMeta.partitionChanged.set(true);
+        tableStatsMeta.partitionUpdateRows.put(9001L, 10L);
+        Mockito.doReturn(colStatsMeta).when(tableStatsMeta).findColumnStatsMeta("testTbl", injectedCol);
+
+        Env env = Mockito.mock(Env.class);
+        AnalysisManager analysisManager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(env.getAnalysisManager()).thenReturn(analysisManager);
+        Mockito.when(analysisManager.findTableStatsStatus(30001L)).thenReturn(tableStatsMeta);
+
+        OlapAnalysisTask task = new OlapAnalysisTask();
+        task.tbl = table;
+        task.col = new Column(injectedCol, PrimitiveType.INT);
+        task.info = new AnalysisInfoBuilder()
+                .setCatalogId(0L)
+                .setDBId(10L)
+                .setTblId(30001L)
+                .setIndexId(-1L)
+                .setColName(injectedCol)
+                .build();
+        AnalysisInfo jobInfo = new AnalysisInfoBuilder().build();
+
+        List<String> capturedColConditions = new ArrayList<>();
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<StatisticsRepository> mockedRepo = Mockito.mockStatic(StatisticsRepository.class)) {
+            mockedEnv.when(Env::getServingEnv).thenReturn(env);
+            mockedRepo.when(() -> StatisticsRepository.dropPartitionsColumnStatistics(
+                    ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(), ArgumentMatchers.anyLong(),
+                    ArgumentMatchers.anyString(), ArgumentMatchers.anyString()))
+                    .thenAnswer(invocation -> {
+                        capturedColConditions.add(invocation.getArgument(3));
+                        return null;
+                    });
+
+            task.deleteNotExistPartitionStats(jobInfo);
+        }
+
+        Assertions.assertEquals(1, capturedColConditions.size());
+        Assertions.assertEquals(
+                "AND col_id = '" + StatisticsUtil.escapeSQL(injectedCol) + "'",
+                capturedColConditions.get(0));
     }
 }

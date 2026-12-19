@@ -113,15 +113,19 @@ public class StatisticsUtil {
     private static final String DATE_FORMAT = "yyyy-MM-dd HH:mm:ss";
     public static final int UPDATED_PARTITION_THRESHOLD = 3;
 
+    public static String replaceSqlTemplate(String template, Map<String, String> params) {
+        return new StringSubstitutor(params)
+                .setDisableSubstitutionInValues(true)
+                .replace(template);
+    }
+
     public static List<ResultRow> executeQuery(String template, Map<String, String> params) {
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        String sql = stringSubstitutor.replace(template);
+        String sql = replaceSqlTemplate(template, params);
         return execStatisticQuery(sql, true);
     }
 
     public static void execUpdate(String template, Map<String, String> params) throws Exception {
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        String sql = stringSubstitutor.replace(template);
+        String sql = replaceSqlTemplate(template, params);
         execUpdate(sql);
     }
 
