@@ -19,14 +19,18 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.logical.OutputPrunable;
 import org.apache.doris.qe.ConnectContext;
 
 import org.junit.jupiter.api.Assertions;
@@ -136,6 +140,19 @@ public class IvmIncrRefreshManagerTest {
         IvmIncrRefreshResult result = manager.doRefresh(manager.context);
         Assertions.assertTrue(result.isSuccess());
         Assertions.assertTrue(manager.executeCalled);
+    }
+
+    @Test
+    public void testGeneratedAggregateNamesUseVisibleColumnOrdinals() {
+        MTMV mtmv = mockMtmv();
+        Mockito.when(mtmv.getQuerySql()).thenReturn("select k, avg(v), sum(v) as total from t group by k");
+        Mockito.when(mtmv.getBaseSchema(false)).thenReturn(List.of(new Column("k", PrimitiveType.INT),
+                new Column("__avg_1", PrimitiveType.DOUBLE), new Column("total", PrimitiveType.BIGINT)));
+        IvmIncrRefreshManager manager = new IvmIncrRefreshManager();
+        List<NamedExpression> outputs = ((OutputPrunable) manager.buildQueryPlan(mtmv).child(0)).getOutputs();
+        Assertions.assertEquals("__avg_1", ((UnboundAlias) outputs.get(1)).getAlias().get());
+        Assertions.assertFalse(((UnboundAlias) outputs.get(1)).isNameFromChild());
+        Assertions.assertEquals("total", ((UnboundAlias) outputs.get(2)).getAlias().get());
     }
 
     @Test

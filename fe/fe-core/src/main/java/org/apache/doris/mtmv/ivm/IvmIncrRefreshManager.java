@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
@@ -26,14 +27,19 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Sink;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
+import org.apache.doris.nereids.trees.plans.logical.OutputPrunable;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 
@@ -42,6 +48,7 @@ import com.google.common.collect.ImmutableList;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -152,7 +159,36 @@ public class IvmIncrRefreshManager {
         if (plan instanceof Sink) {
             plan = plan.child(0);
         }
+        if (!mtmv.isIvmAppendOnlyDupTable()) {
+            plan = bindGeneratedOutputNames(plan, mtmv);
+        }
         return (LogicalPlan) plan;
     }
 
+    private Plan bindGeneratedOutputNames(Plan query, MTMV mtmv) {
+        if (query instanceof LogicalSelectHint || query instanceof LogicalCTE) {
+            return query.withChildren(child -> bindGeneratedOutputNames(child, mtmv));
+        }
+        if (!(query instanceof OutputPrunable)) {
+            return query;
+        }
+        OutputPrunable projection = (OutputPrunable) query;
+        List<NamedExpression> outputs = projection.getOutputs();
+        if (outputs.stream().noneMatch(IvmIncrRefreshManager::hasGeneratedName)) {
+            return query;
+        }
+        List<Column> visibleColumns = mtmv.getBaseSchema(false);
+        List<NamedExpression> renamed = new ArrayList<>(outputs);
+        for (int index = 0; index < outputs.size(); index++) {
+            NamedExpression output = outputs.get(index);
+            if (hasGeneratedName(output)) {
+                renamed.set(index, new UnboundAlias(output.child(0), visibleColumns.get(index).getName()));
+            }
+        }
+        return projection.pruneOutputs(renamed);
+    }
+
+    private static boolean hasGeneratedName(NamedExpression output) {
+        return output instanceof UnboundAlias && ((UnboundAlias) output).isNameFromChild();
+    }
 }
