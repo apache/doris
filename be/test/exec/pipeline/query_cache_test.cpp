@@ -325,13 +325,6 @@ DORIS_TEST_CONFIG(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
-static int64_t measure_processed_digest_bytes(const QuantileState& state) {
-    auto measure = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "measure");
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(measure);
-    auto compact = state.copy_for_result();
-    return measure->consumption();
-}
-
 TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
     auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
     const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
@@ -355,23 +348,9 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
             block_bytes += static_cast<int64_t>(block->allocated_bytes());
             input.emplace_back(std::move(block));
         }
-        // Measure the exact compact processed digest size on an independent copy while
-        // keeping the producer's input state untouched and pending.
+        // Only the unprocessed centroids have allocated storage in a compact copy.
         const auto producer_before_insert = producer->consumption();
-        {
-            auto measure =
-                    MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "measure");
-            QuantileState reference;
-            for (int i = 0; i < 4096; ++i) {
-                reference.add_value(i);
-            }
-            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(measure);
-            auto compact_ref = reference.copy_for_result();
-            digest_bytes = measure->consumption();
-            ASSERT_GT(digest_bytes, 0);
-            expected.resize(compact_ref.get_serialized_size());
-            ASSERT_EQ(expected.size(), compact_ref.serialize(expected.data()));
-        }
+        digest_bytes = 4096 * sizeof(Centroid);
 
         const auto charge = block_bytes + digest_bytes;
         ASSERT_TRUE(cache->insert("quantiles", 1, input, {0}, block_bytes, 0, charge - 1).ok());
@@ -392,6 +371,8 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
         EXPECT_NE(value._tdigest_ptr, get_row(0, 0)._tdigest_ptr);
         EXPECT_EQ(get_row(0, 0)._tdigest_ptr, get_row(1, 1)._tdigest_ptr);
         EXPECT_EQ(4, get_row(0, 0)._tdigest_ptr.use_count());
+        expected.resize(value.get_serialized_size());
+        ASSERT_EQ(expected.size(), value.serialize(expected.data()));
     }
     EXPECT_EQ(0, producer->consumption());
     EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
@@ -406,15 +387,13 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
             retained = assert_cast<const ColumnQuantileState&>(
                                *handle.get_cache_result()->front()->get_by_position(0).column)
                                .get_element(0);
-            // Cached snapshots are already processed: repeated reads and three-pass
-            // serialization allocate zero reader scratch and leave cache usage unchanged.
+            // Read the shared holder while it is still charged to the cache: scratch
+            // compression bills the reader and leaves the cached snapshot unchanged.
             EXPECT_EQ(4095, retained.get_value_by_percentile(1));
-            for (int pass = 0; pass < 3; ++pass) {
-                std::vector<uint8_t> serialized(retained.get_serialized_size());
-                EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
-                EXPECT_EQ(expected, serialized);
-            }
-            EXPECT_EQ(0, reader->peak_consumption());
+            std::vector<uint8_t> serialized(retained.get_serialized_size());
+            EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
+            EXPECT_EQ(expected, serialized);
+            EXPECT_GT(reader->peak_consumption(), 0);
             EXPECT_EQ(0, reader->consumption());
             EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
             EXPECT_EQ(block_bytes + digest_bytes, handle.get_cache_total_bytes());
@@ -446,54 +425,35 @@ TEST_F(QueryCacheTest, SkipUncacheableQuantilesBeforeAllocation) {
     const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
     const auto baseline = tracker->consumption();
     const auto writes_before = DorisMetrics::instance()->query_cache_write_back_total->value();
-
-    auto make_single = [](bool compress_first, int64_t* block_bytes, int64_t* compact_bytes) {
-        CacheResult input;
-        auto column = ColumnQuantileState::create();
-        auto& row = column->get_data().emplace_back();
-        for (int i = 0; i < 4096; ++i) {
-            row.add_value(i);
-        }
-        *compact_bytes = compress_first ? measure_processed_digest_bytes(row) : 0;
-        auto block = Block::create_unique();
-        block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
-        *block_bytes = static_cast<int64_t>(block->allocated_bytes());
-        input.emplace_back(std::move(block));
-        return input;
-    };
-
-    int64_t processed_bytes = 0;
-    int64_t processed_digest = 0;
-    auto processed_input = make_single(true, &processed_bytes, &processed_digest);
-    int64_t pending_bytes = 0;
-    int64_t pending_digest = 0;
-    auto pending_input = make_single(false, &pending_bytes, &pending_digest);
+    CacheResult input;
+    auto column = ColumnQuantileState::create();
+    auto& row = column->get_data().emplace_back();
+    for (int i = 0; i < 4096; ++i) {
+        row.add_value(i);
+    }
+    auto block = Block::create_unique();
+    block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    const auto bytes = static_cast<int64_t>(block->allocated_bytes());
+    input.emplace_back(std::move(block));
 
     const auto previous_limit = tracker->limit();
     Defer restore {[&] { tracker->set_limit(previous_limit); }};
-    // The column fits, but allocating even one digest snapshot would fail.
+    // The column fits, but allocating even one pending digest would fail.
     tracker->set_limit(baseline + 4096);
-    const int64_t charge = processed_bytes + processed_digest;
+    const int64_t charge = bytes + 4096 * sizeof(Centroid);
     std::thread writer([&] {
-        EXPECT_TRUE(
-                cache->insert("zero", 1, processed_input, {0}, processed_bytes, 0, processed_bytes)
-                        .ok());
-        EXPECT_TRUE(cache->insert("short", 1, processed_input, {0}, processed_bytes, 0, charge - 1)
-                            .ok());
-        EXPECT_TRUE(cache->insert("pending-zero", 1, pending_input, {0}, pending_bytes, 0,
-                                  pending_bytes)
-                            .ok());
+        EXPECT_TRUE(cache->insert("zero", 1, input, {0}, bytes, 0, bytes).ok());
+        EXPECT_TRUE(cache->insert("short", 1, input, {0}, bytes, 0, charge - 1).ok());
     });
     writer.join();
     EXPECT_EQ(0, cache->get_usage());
     cache.reset();
     auto disabled = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(0, 1));
     std::thread disabled_writer([&] {
-        EXPECT_TRUE(
-                disabled->insert("disabled", 1, pending_input, {0}, pending_bytes, 0, charge).ok());
+        EXPECT_TRUE(disabled->insert("disabled", 1, input, {0}, bytes, 0, charge).ok());
     });
     disabled_writer.join();
-    EXPECT_EQ(writes_before + 4, DorisMetrics::instance()->query_cache_write_back_total->value());
+    EXPECT_EQ(writes_before + 3, DorisMetrics::instance()->query_cache_write_back_total->value());
     EXPECT_EQ(baseline, tracker->consumption());
 }
 
@@ -506,7 +466,7 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
     const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
     const auto baseline = tracker->consumption();
 
-    auto make_multi_digest_input = [](size_t count, int64_t* block_bytes, int64_t* one_digest) {
+    auto make_multi_digest_input = [](size_t count, int64_t* block_bytes) {
         CacheResult input;
         auto column = ColumnQuantileState::create();
         auto& rows = column->get_data();
@@ -515,9 +475,7 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
             for (int i = 0; i < 4096; ++i) {
                 rows[r].add_value(i + static_cast<int>(r));
             }
-            EXPECT_GT(rows[r].get_serialized_size(), 0);
         }
-        *one_digest = measure_processed_digest_bytes(rows[0]);
         auto block = Block::create_unique();
         block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
         *block_bytes = static_cast<int64_t>(block->allocated_bytes());
@@ -525,11 +483,11 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
         return input;
     };
 
-    int64_t one_digest = 0;
+    const int64_t one_digest = 4096 * static_cast<int64_t>(sizeof(Centroid));
     int64_t two_bytes = 0;
-    auto two_input = make_multi_digest_input(2, &two_bytes, &one_digest);
+    auto two_input = make_multi_digest_input(2, &two_bytes);
     int64_t three_bytes = 0;
-    auto three_input = make_multi_digest_input(3, &three_bytes, &one_digest);
+    auto three_input = make_multi_digest_input(3, &three_bytes);
 
     const auto previous_limit = tracker->limit();
     Defer restore {[&] { tracker->set_limit(previous_limit); }};
@@ -558,6 +516,55 @@ DORIS_TEST_CONFIG(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
+TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = cache_tracker->consumption();
+
+    QuantileState group(2048);
+    for (int i = 0; i < 4096; ++i) {
+        group.add_value(static_cast<double>(i * 2));
+    }
+    QuantileState singleton(2048);
+    singleton.add_value(4095.0);
+
+    // Miss path merges the original pending state with the singleton before compression.
+    QuantileState miss_union = group;
+    miss_union.merge(singleton);
+    const double miss_median = miss_union.get_value_by_percentile(0.5);
+    std::vector<uint8_t> miss_bytes(miss_union.get_serialized_size());
+    ASSERT_EQ(miss_bytes.size(), miss_union.serialize(miss_bytes.data()));
+
+    CacheResult input;
+    auto column = ColumnQuantileState::create();
+    column->get_data().push_back(group);
+    auto block = Block::create_unique();
+    block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    const auto block_bytes = static_cast<int64_t>(block->allocated_bytes());
+    input.emplace_back(std::move(block));
+
+    ASSERT_TRUE(cache->insert("pending-union", 1, input, {0}, block_bytes).ok());
+    const auto stored = cache_tracker->consumption();
+    ASSERT_GT(stored, baseline);
+
+    QueryCacheHandle handle;
+    ASSERT_TRUE(cache->lookup("pending-union", 1, &handle));
+    const auto& cached_group =
+            assert_cast<const ColumnQuantileState&>(
+                    *handle.get_cache_result()->front()->get_by_position(0).column)
+                    .get_element(0);
+
+    // Hit path must preserve the pending representation so downstream native unions match.
+    QuantileState hit_union = cached_group;
+    hit_union.merge(singleton);
+    EXPECT_DOUBLE_EQ(miss_median, hit_union.get_value_by_percentile(0.5));
+    EXPECT_DOUBLE_EQ(4095.0, hit_union.get_value_by_percentile(0.5));
+    std::vector<uint8_t> hit_bytes(hit_union.get_serialized_size());
+    ASSERT_EQ(hit_bytes.size(), hit_union.serialize(hit_bytes.data()));
+    EXPECT_EQ(miss_bytes, hit_bytes);
+    EXPECT_EQ(stored, cache_tracker->consumption());
+}
+
 TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
     const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
@@ -576,13 +583,12 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     input.emplace_back(std::move(block));
     ASSERT_TRUE(cache->insert("replace", 1, input, {0}, bytes).ok());
     const auto stored = tracker->consumption();
-    const auto entry_digests = stored - baseline;
-    ASSERT_GT(entry_digests, 0);
+    ASSERT_GT(stored, baseline);
     {
-        // Leave room for one cached digest copy and its map node, but not the second copy.
+        // Leave room for one compact copy and its map node, but not the second copy.
         const auto previous_limit = tracker->limit();
         Defer restore {[&] { tracker->set_limit(previous_limit); }};
-        tracker->set_limit(stored + (entry_digests * 3) / 4);
+        tracker->set_limit(stored + 6144 * static_cast<int64_t>(sizeof(Centroid)));
         Status status;
         std::thread writer([&] { status = cache->insert("replace", 2, input, {0}, bytes); });
         writer.join();
@@ -617,7 +623,7 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
                                .get_element(0);
         }
         // Shrinking capacity releases the second digest, but the first survives.
-        const int64_t held = measure_processed_digest_bytes(retained);
+        const int64_t held = 4096 * sizeof(Centroid);
         EXPECT_EQ(1, cache->adjust_capacity_weighted(0));
         EXPECT_EQ(0, cache->get_usage());
         EXPECT_EQ(usage - held, cache->profile()->get_counter("FreedMemory")->value());

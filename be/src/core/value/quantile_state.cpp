@@ -85,8 +85,15 @@ struct QuantileState::TDigestHolder {
     auto read_processed(Read read) {
         std::shared_lock read_lock(mutex);
         if (digest.have_unprocessed()) {
-            // Cached snapshots are compressed before admission and stay read-only.
-            DCHECK(!cache_bytes);
+            // A cache hit can serialize the same holder that was charged to the
+            // LRU. Processing grows the index even after clearing pending samples.
+            // Keep that snapshot fixed and use the reader's allocator for scratch.
+            if (cache_bytes) {
+                TDigest copy(digest);
+                read_lock.unlock();
+                copy.compress();
+                return read(copy);
+            }
             read_lock.unlock();
             {
                 std::unique_lock write_lock(mutex);
@@ -157,37 +164,17 @@ struct QuantileState::DigestCopies {
             return true;
         }
 
-        std::shared_ptr<TDigestHolder> snapshot;
-        {
-            std::shared_lock lock(holder->mutex);
-            if (remaining) {
-                if (holder->digest.have_unprocessed()) {
-                    if (TDigest::min_processed_bytes() > *remaining) {
-                        return false;
-                    }
-                    // Compress once at cache write-back so every hit is strictly read-only
-                    // without repeated sorting or post-admission growth.
-                    TDigest processed(holder->digest);
-                    lock.unlock();
-                    processed.compress();
-                    if (processed.compact_bytes() > *remaining) {
-                        return false;
-                    }
-                    snapshot = std::make_shared<TDigestHolder>(processed);
-                } else {
-                    // With an exact-fit entry an alias is free, but even the map node for
-                    // the next distinct digest could fail before we reject the entry.
-                    if (holder->digest.compact_bytes() > *remaining) {
-                        return false;
-                    }
-                    snapshot = std::make_shared<TDigestHolder>(holder->digest);
-                }
-            } else {
-                snapshot = std::make_shared<TDigestHolder>(holder->digest);
-            }
+        std::shared_lock lock(holder->mutex);
+        // With an exact-fit entry an alias is free, but even the map node for
+        // the next distinct digest could fail before we reject the entry.
+        if (remaining && holder->digest.compact_bytes() > *remaining) {
+            return false;
         }
+        // Preserve pending samples verbatim so cache misses and hits feed identical
+        // inputs into downstream native quantile_union operators.
+        auto snapshot = std::make_shared<TDigestHolder>(holder->digest);
+        lock.unlock();
         if (remaining) {
-            DCHECK(!snapshot->digest.have_unprocessed());
             // Charge the allocator's actual capacity even if the copy has spare room.
             const auto allocated = snapshot->digest.allocated_bytes();
             if (allocated > *remaining) {
@@ -236,19 +223,16 @@ bool QuantileState::cache_digests_fit(const std::vector<std::unique_ptr<Block>>&
                 if (holder == first_holder || (!seen.empty() && seen.contains(holder))) {
                     return;
                 }
-                size_t min_bytes = 0;
+                size_t compact = 0;
                 {
                     std::shared_lock lock(holder->mutex);
-                    // Processed digests have an exact compact size; pending ones compress
-                    // on admission, so only their guaranteed post-compression lower bound applies.
-                    min_bytes = holder->digest.have_unprocessed() ? TDigest::min_processed_bytes()
-                                                                  : holder->digest.compact_bytes();
+                    compact = holder->digest.compact_bytes();
                 }
-                if (min_bytes > remaining) {
+                if (compact > remaining) {
                     fits = false;
                     return;
                 }
-                remaining -= min_bytes;
+                remaining -= compact;
                 if (first_holder == nullptr) {
                     first_holder = holder;
                 } else {

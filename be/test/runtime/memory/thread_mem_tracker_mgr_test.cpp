@@ -22,11 +22,15 @@
 
 #include "core/allocator.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "runtime/workload_management/resource_context.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
+#include "util/mem_info.h"
 
 namespace doris {
 
@@ -601,6 +605,59 @@ TEST_F(ThreadMemTrackerMgrTest, TaskLimitCheckExcludesActiveReservation) {
 
         mgr->shrink_reserved();
     });
+    worker.join();
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+}
+
+DORIS_TEST_CONFIG(ThreadMemTrackerMgrTest,
+                  ProcessLimitCheckUsesUncoveredBytesWithPartialReservation) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::thread_wait_gc_max_milliseconds = 0;
+}
+
+static void check_partial_reservation_process_limit(const std::shared_ptr<ResourceContext>& rc,
+                                                    int64_t reserve_bytes, int64_t headroom_bytes) {
+    const int64_t saved_mem_limit = MemInfo::mem_limit();
+    const int64_t saved_soft_limit = MemInfo::soft_mem_limit();
+    SCOPED_ATTACH_TASK(rc);
+    auto* mgr = thread_context()->thread_mem_tracker_mgr.get();
+    ASSERT_TRUE(mgr->try_reserve(reserve_bytes).ok());
+    Defer release_reserved {[&] { mgr->shrink_reserved(); }};
+    Defer restore_limits {[&] {
+        MemInfo::set_mem_limit_for_test(saved_mem_limit);
+        MemInfo::set_soft_mem_limit_for_test(saved_soft_limit);
+    }};
+
+    const int64_t tight_limit = GlobalMemoryArbitrator::process_memory_usage() + headroom_bytes;
+    MemInfo::set_mem_limit_for_test(tight_limit);
+    MemInfo::set_soft_mem_limit_for_test(tight_limit);
+
+    // 32 KiB allocation with 24 KiB active credit adds only 8 KiB net (< 16 KiB headroom).
+    EXPECT_FALSE(GlobalMemoryArbitrator::is_exceed_hard_mem_limit(32 * 1024));
+    EXPECT_FALSE(GlobalMemoryArbitrator::is_exceed_soft_mem_limit(32 * 1024));
+    // 48 KiB allocation adds 24 KiB net (> 16 KiB headroom) and must still exceed.
+    EXPECT_TRUE(GlobalMemoryArbitrator::is_exceed_hard_mem_limit(48 * 1024));
+    EXPECT_TRUE(GlobalMemoryArbitrator::is_exceed_soft_mem_limit(48 * 1024));
+
+    // Exercise the full Allocator::alloc() path (sys_memory_check + memory_tracker_check).
+    Allocator<false> alloc;
+    void* ptr = nullptr;
+    Status alloc_st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(ptr = alloc.alloc(32 * 1024), alloc_st);
+    EXPECT_TRUE(alloc_st.ok()) << alloc_st.to_string();
+    if (ptr != nullptr) {
+        alloc.free(ptr, 32 * 1024);
+    }
+}
+
+TEST_F(ThreadMemTrackerMgrTest, ProcessLimitCheckUsesUncoveredBytesWithPartialReservation) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD,
+                                                    "UT-ProcessPartialReservation");
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(tracker);
+
+    std::thread worker([&] { check_partial_reservation_process_limit(rc, 24 * 1024, 16 * 1024); });
     worker.join();
     EXPECT_EQ(tracker->consumption(), 0);
     EXPECT_EQ(tracker->reserved_consumption(), 0);
