@@ -72,15 +72,48 @@ int get_all_instances(TxnKv* txn_kv, std::vector<InstanceInfoPB>& res) {
     return 0;
 }
 
+// Returns 0 if instance exists with NORMAL status, 1 if missing or not NORMAL, -1 on error.
+static int check_instance_normal(Transaction* txn, const std::string& instance_id) {
+    std::string inst_key = instance_key({instance_id});
+    std::string inst_val;
+    TxnErrorCode err = txn->get(inst_key, &inst_val);
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        LOG(INFO) << "instance not found, instance_id=" << instance_id;
+        return 1;
+    }
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG(WARNING) << "failed to get instance, instance_id=" << instance_id << " err=" << err;
+        return -1;
+    }
+    InstanceInfoPB instance_info;
+    if (!instance_info.ParseFromString(inst_val)) {
+        LOG(WARNING) << "malformed instance info, key=" << hex(inst_key);
+        return -1;
+    }
+    if (instance_info.status() != InstanceInfoPB::NORMAL) {
+        LOG(INFO) << "instance is not NORMAL, instance_id=" << instance_id
+                  << " status=" << instance_info.status();
+        return 1;
+    }
+    return 0;
+}
+
+template <typename RecyclePB>
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
-                                 int64_t interval_ms) {
+                                 int64_t interval_ms, bool require_normal_instance) {
     std::string val;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to create txn";
         return -1;
+    }
+    if (require_normal_instance) {
+        int check_ret = check_instance_normal(txn.get(), instance_id);
+        if (check_ret != 0) {
+            return check_ret;
+        }
     }
     err = txn->get(key, &val);
     if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
@@ -89,16 +122,17 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     }
     using namespace std::chrono;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    JobRecyclePB job_info;
+    RecyclePB job_info;
 
     auto is_expired = [&]() {
         if (!job_info.ParseFromString(val)) {
-            LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
+            LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
+                         << ", key=" << hex(key);
             // if failed to parse, just recycle it.
             return true;
         }
         DCHECK(job_info.instance_id() == instance_id);
-        if (job_info.status() == JobRecyclePB::BUSY) {
+        if (job_info.status() == RecyclePB::BUSY) {
             if (now < job_info.expiration_time_ms()) {
                 LOG(INFO) << "job is busy. host=" << job_info.ip_port()
                           << " expiration=" << job_info.expiration_time_ms()
@@ -107,6 +141,8 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
             }
         }
 
+        // TODO:(wyxxxcat) If last_finish_time_ms - last_ctime_ms exceeds a threshold (slow task with high cost)
+        // allow acquiring the lock immediately without waiting for interval_ms.
         bool finish_expired = now - job_info.last_ctime_ms() > interval_ms;
         if (!finish_expired) {
             LOG(INFO) << "the time since last finished job is too short. host="
@@ -118,7 +154,7 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     };
 
     if (err == TxnErrorCode::TXN_KEY_NOT_FOUND || is_expired()) {
-        job_info.set_status(JobRecyclePB::BUSY);
+        job_info.set_status(RecyclePB::BUSY);
         job_info.set_instance_id(instance_id);
         job_info.set_ip_port(ip_port);
         job_info.set_expiration_time_ms(now + config::recycle_job_lease_expired_ms);
@@ -134,6 +170,7 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     return 1;
 }
 
+template <typename RecyclePB>
 void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  bool success, int64_t ctime_ms) {
@@ -154,9 +191,10 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
 
         using namespace std::chrono;
         auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-        JobRecyclePB job_info;
+        RecyclePB job_info;
         if (!job_info.ParseFromString(val)) {
-            LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
+            LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
+                         << ", key=" << hex(key);
             return;
         }
         DCHECK(job_info.instance_id() == instance_id);
@@ -165,11 +203,11 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                          << " key=" << hex(key);
             return;
         }
-        if (job_info.status() != JobRecyclePB::BUSY) {
+        if (job_info.status() != RecyclePB::BUSY) {
             LOG(WARNING) << "job is not busy, key=" << hex(key);
             return;
         }
-        job_info.set_status(JobRecyclePB::IDLE);
+        job_info.set_status(RecyclePB::IDLE);
         job_info.set_instance_id(instance_id);
         job_info.set_last_finish_time_ms(now);
         job_info.set_last_ctime_ms(ctime_ms);
@@ -190,14 +228,21 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     LOG(WARNING) << "finally failed to commit to finish recycle job, key=" << hex(key);
 }
 
+template <typename RecyclePB>
 int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::string& instance_id,
-                               const std::string& ip_port) {
+                               const std::string& ip_port, bool require_normal_instance) {
     std::string val;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG(WARNING) << "failed to create txn";
         return -1;
+    }
+    if (require_normal_instance) {
+        int check_ret = check_instance_normal(txn.get(), instance_id);
+        if (check_ret != 0) {
+            return check_ret;
+        }
     }
     err = txn->get(key, &val);
     if (err != TxnErrorCode::TXN_OK) {
@@ -207,9 +252,10 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
 
     using namespace std::chrono;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    JobRecyclePB job_info;
+    RecyclePB job_info;
     if (!job_info.ParseFromString(val)) {
-        LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
+        LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
+                     << ", key=" << hex(key);
         return 1;
     }
     DCHECK(job_info.instance_id() == instance_id);
@@ -218,7 +264,7 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
                      << " key=" << hex(key);
         return 1;
     }
-    if (job_info.status() != JobRecyclePB::BUSY) {
+    if (job_info.status() != RecyclePB::BUSY) {
         LOG(WARNING) << "job is not busy, key=" << hex(key);
         return 1;
     }
@@ -233,6 +279,25 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
     }
     return 0;
 }
+
+template int prepare_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view,
+                                                        const std::string&, const std::string&,
+                                                        int64_t, bool);
+template int prepare_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view,
+                                                         const std::string&, const std::string&,
+                                                         int64_t, bool);
+
+template void finish_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view,
+                                                        const std::string&, const std::string&,
+                                                        bool, int64_t);
+template void finish_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view,
+                                                         const std::string&, const std::string&,
+                                                         bool, int64_t);
+
+template int lease_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view, const std::string&,
+                                                      const std::string&, bool);
+template int lease_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view, const std::string&,
+                                                       const std::string&, bool);
 
 // ret: 0: success, 1: tablet not found, -1: failed
 int get_tablet_idx(TxnKv* txn_kv, const std::string& instance_id, int64_t tablet_id,
