@@ -477,6 +477,15 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexCountsRecoveryMockRowAtDenseThresh
     EXPECT_EQ(sink->get_asof_reserve_mem_size(recovered_dense, cutoff_minus_one),
               estimate_asof_index_bytes<uint64_t>(cutoff_minus_one, 1, true, cutoff_minus_one));
 
+    // Even when key range == rows (MAX_BUCKETS - 1), adding the mock row reaches both
+    // MIN_ROWS build slots and MAX_BUCKETS bucket slots, so dense mode still applies.
+    std::vector<int32_t> full_range_keys(cutoff_minus_one, 0);
+    full_range_keys.back() = static_cast<int32_t>(cutoff_minus_one - 1);
+    MutableBlock recovered_full_range(ColumnHelper::create_block<DataTypeInt32>(full_range_keys));
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(recovered_full_range, cutoff_minus_one),
+              estimate_asof_index_bytes<uint64_t>(cutoff_minus_one, cutoff_minus_one, true,
+                                                  cutoff_minus_one));
+
     // One row fewer stays below the dense cutoff even after adding the mock row.
     constexpr size_t cutoff_minus_two = (1U << 18) - 2;
     MutableBlock recovered_non_dense(
