@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
@@ -30,8 +31,10 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -39,12 +42,16 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
@@ -299,6 +306,38 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
         } finally {
             ConnectContext.remove();
         }
+    }
+
+    @Test
+    void testFinalizeQueryPreservesAdapterCastCoercion() {
+        Slot rowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, DateTimeType.INSTANCE, true);
+        Slot dtv1Slot = new SlotReference("dtv1", DateTimeType.INSTANCE, true);
+        Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, IntegerType.INSTANCE, false);
+        Slot seqSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(120),
+                ImmutableList.of(rowIdSlot, dtv1Slot, dmlFactorSlot, seqSlot));
+
+        Alias adapterRowId = new Alias(new Cast(rowIdSlot, DateTimeV2Type.SYSTEM_DEFAULT), Column.IVM_ROW_ID_COL);
+        Alias adapterDtv1 = new Alias(new Cast(dtv1Slot, DateTimeV2Type.SYSTEM_DEFAULT), "dtv1");
+        Alias adapterDeleteSign = new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN);
+        Alias adapterSeq = new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL);
+        LogicalProject<?> adapterProject = new LogicalProject<>(
+                ImmutableList.of(adapterRowId, adapterDtv1, adapterDeleteSign, adapterSeq), deltaPlan);
+
+        Slot mvRowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, DateTimeV2Type.SYSTEM_DEFAULT, true);
+        Slot mvDtv1Slot = new SlotReference("dtv1", DateTimeV2Type.SYSTEM_DEFAULT, true);
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(mvRowIdSlot, mvDtv1Slot));
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
+
+        Plan finalized = helper.finalizeQuery(Pair.of(deltaPlan, ImmutableList.of(adapterProject)),
+                new IvmDeltaRewriteResult(deltaPlan, dmlFactorSlot, seqSlot, 0), ctx);
+        LogicalProject<?> rewrittenAdapter = Assertions.assertInstanceOf(LogicalProject.class, finalized);
+        Expression rewrittenDtv1 = findAliasChild(rewrittenAdapter, "dtv1");
+        Expression rewrittenRowId = findAliasChild(rewrittenAdapter, Column.IVM_ROW_ID_COL);
+        Assertions.assertInstanceOf(Cast.class, rewrittenDtv1);
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenDtv1.getDataType());
+        Assertions.assertInstanceOf(Cast.class, rewrittenRowId);
+        Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, rewrittenRowId.getDataType());
     }
 
     private LogicalOlapScan buildScanWithHiddenColumns() {

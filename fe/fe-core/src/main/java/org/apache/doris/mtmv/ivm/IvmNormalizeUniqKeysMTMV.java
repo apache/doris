@@ -78,6 +78,7 @@ import com.google.common.collect.ImmutableSet;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -211,6 +212,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     private Long resolvedMinMaxTopK;
     private Set<TableNameInfo> excludedTriggerTables = ImmutableSet.of();
     private final IdentityHashMap<Plan, List<Slot>> identityKeysByNode = new IdentityHashMap<>();
+    // Projects created by BindSink directly under LogicalOlapTableSink; only these may unwrap
+    // storage-type coercion casts when matching identity keys or aggregate state slots.
+    private final Set<Plan> sinkAdapterProjects = Collections.newSetFromMap(new IdentityHashMap<>());
     private int sinkKeyCounter;
     private int unionIdxCounter;
     private int baseTableRowIdRenameCounter;
@@ -456,8 +460,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     public Plan visitLogicalProject(LogicalProject<? extends Plan> project, NormalizeContext context) {
         IvmNormalizeCommonChecker.checkProject(project);
         Plan newChild = project.child().accept(this, context);
+        boolean isSinkAdapter = sinkAdapterProjects.contains(project);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, project.getProjects(), context.isFirstNonSink));
+                rewriteOutputsWithIvmHiddenColumns(newChild, project.getProjects(), context.isFirstNonSink),
+                isSinkAdapter);
 
         List<Slot> childKeys = useFullKeys && !context.isInsideAggregate
                 ? identityKeysByNode.get(newChild) : null;
@@ -467,7 +473,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             List<NamedExpression> extendedOutputs = new ArrayList<>(baseOutputs);
             List<Slot> survivingKeys = new ArrayList<>();
             for (Slot keySlot : childKeys) {
-                NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
+                NamedExpression projected = findProjectedKey(baseOutputs, keySlot, isSinkAdapter);
                 if (projected != null) {
                     survivingKeys.add(projected.toSlot());
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
@@ -501,13 +507,17 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         return result;
     }
 
-    private NamedExpression findProjectedKey(List<NamedExpression> outputs, Slot keySlot) {
+    private NamedExpression findProjectedKey(List<NamedExpression> outputs, Slot keySlot, boolean unwrapSinkCast) {
         for (NamedExpression output : outputs) {
             if (output instanceof Slot && output.getExprId().equals(keySlot.getExprId())) {
                 return output;
             }
-            if (output instanceof Alias && ((Alias) output).child().equals(keySlot)) {
-                return output;
+            if (output instanceof Alias) {
+                Expression child = ((Alias) output).child();
+                if (child.equals(keySlot)
+                        || (unwrapSinkCast && child instanceof Cast && ((Cast) child).child().equals(keySlot))) {
+                    return output;
+                }
             }
         }
         return null;
@@ -1049,7 +1059,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
         Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink));
+                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink),
+                false);
 
         List<Slot> childKeys = useFullKeys ? identityKeysByNode.get(newChild) : null;
         List<Slot> sinkKeys = new ArrayList<>();
@@ -1059,7 +1070,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 String keyName = keySlot.getName();
                 if (IvmUtil.isIvmHiddenColumn(keyName)) {
                     sinkKeys.add(keySlot);
-                } else if (findProjectedKey(finalOutputs, keySlot) != null) {
+                } else if (findProjectedKey(finalOutputs, keySlot, false) != null) {
                     // The key is already materialized by an output that directly emits the
                     // key slot (bare slot or alias over it). Matching by slot identity -
                     // as the project layer does - instead of by name is required: a
@@ -1090,6 +1101,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     @Override
     public Plan visitLogicalOlapTableSink(LogicalOlapTableSink<? extends Plan> sink,
             NormalizeContext context) {
+        if (ivmRewriteContext != null && ivmRewriteContext.getMtmv() != null) {
+            sinkAdapterProjects.addAll(IvmDeltaRewriteHelper.INSTANCE.detachAdaptProjectChain(sink.child()).second);
+        }
         Plan newChild = sink.child().accept(this, context);
         Plan result;
         if (newChild == sink.child()) {
@@ -1186,7 +1200,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * column name. A slot an earlier layer already materialized, or that another target already
      * materialized for the same aggregate state, is reused instead of materializing a duplicate.
      */
-    private List<NamedExpression> materializeDroppedAggState(List<NamedExpression> outputs) {
+    private List<NamedExpression> materializeDroppedAggState(List<NamedExpression> outputs, boolean isSinkAdapter) {
         IvmAggMeta aggMeta = rewriteResult.getAggMeta();
         if (aggMeta == null) {
             // Below the aggregate no target is known yet, so no aggregate state can be dropped here.
@@ -1199,11 +1213,11 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // name), so normalize decides the layout itself; a refresh is bound by the MV's own schema.
         MTMV mtmv = ivmRewriteContext.getMtmv();
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
-            Slot valueStateSlot = valueStateSlotFor(target, mtmv, extendedOutputs, aggMeta);
+            Slot valueStateSlot = valueStateSlotFor(target, mtmv, extendedOutputs, aggMeta, isSinkAdapter);
             ImmutableMap.Builder<IvmAggStateKey, Slot> hiddenStateSlots = ImmutableMap.builder();
             for (Map.Entry<IvmAggStateKey, Slot> hiddenStateSlot : target.getHiddenStateSlots().entrySet()) {
                 hiddenStateSlots.put(hiddenStateSlot.getKey(),
-                        materializeAggStateSlot(extendedOutputs, hiddenStateSlot.getValue(), aggMeta));
+                        materializeAggStateSlot(extendedOutputs, hiddenStateSlot.getValue(), aggMeta, isSinkAdapter));
             }
             IvmAggTarget reboundTarget = target.withStateSlots(valueStateSlot, hiddenStateSlots.build());
             rebound |= reboundTarget != target;
@@ -1231,7 +1245,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * happens to be named like the aggregate's generated alias never becomes the state.
      */
     private Slot valueStateSlotFor(IvmAggTarget target, MTMV mtmv, List<NamedExpression> outputs,
-            IvmAggMeta aggMeta) {
+            IvmAggMeta aggMeta, boolean isSinkAdapter) {
         if (!aggFunctionRegistry.visibleColumnHoldsValueState(target)) {
             // AVG, BITMAP_UNION_COUNT and COUNT(*) merge hidden state or the group count instead.
             return target.getValueStateSlot();
@@ -1243,19 +1257,19 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (mtmv == null) {
             // Otherwise the projection decides: the state keeps the column the plan projects it as (the
             // aggregate output itself or a rename of it), and a state the projection drops gets a carrier.
-            return materializeAggStateSlot(outputs, stateSlot, aggMeta);
+            return materializeAggStateSlot(outputs, stateSlot, aggMeta, isSinkAdapter);
         }
         String carrierName = IvmUtil.ivmAggHiddenColumnName(target.getOrdinal(),
                 target.getFunctionKind().name());
         if (mtmv.getColumn(carrierName) != null) {
-            return materializeAggStateSlot(outputs, stateSlot, aggMeta);
+            return materializeAggStateSlot(outputs, stateSlot, aggMeta, isSinkAdapter);
         }
         // Without a carrier the MV keeps the state in the column the plan projected it as. That name is
         // only usable when the MV really has it: the binder renames a state column to the MV's own column
         // name for an unnamed aggregate (COUNT(*) becomes __count_0), while for a clamped key column it
         // renames the state to a project-local name and rebuilds the MV column by coercion, in which case
         // the MV's visible column carries the state.
-        NamedExpression projected = findProjectedKey(outputs, stateSlot);
+        NamedExpression projected = findProjectedKey(outputs, stateSlot, isSinkAdapter);
         return projected != null && mtmv.getColumn(projected.getName()) != null
                 ? projected.toSlot() : null;
     }
@@ -1268,12 +1282,20 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * is how the refresh sink maps the normalized hidden columns onto the MV's own slots. Only when the
      * state slot is really gone from the layer's output does it need a carrier.
      */
-    private Slot materializeAggStateSlot(List<NamedExpression> outputs, Slot stateSlot, IvmAggMeta aggMeta) {
-        NamedExpression projected = findProjectedKey(outputs, stateSlot);
+    private Slot materializeAggStateSlot(List<NamedExpression> outputs, Slot stateSlot,
+            IvmAggMeta aggMeta, boolean isSinkAdapter) {
+        NamedExpression projected = findProjectedKey(outputs, stateSlot, isSinkAdapter);
         if (projected != null) {
             // The projecting output's own slot is what carries the value: the column itself, a column it
             // projects through, or a carrier another target needed for this same state.
-            return projected.toSlot();
+            Slot projectedSlot = projected.toSlot();
+            if (isSinkAdapter && !projectedSlot.getDataType().equals(stateSlot.getDataType())) {
+                // Carry the sink adapter's ExprId and name through upper adapter layers while
+                // preserving the normalized delta type that downstream agg processors expect.
+                return new SlotReference(projectedSlot.getExprId(), projectedSlot.getName(),
+                        stateSlot.getDataType(), projectedSlot.nullable(), projectedSlot.getQualifier());
+            }
+            return projectedSlot;
         }
         return materializeStateCarrier(outputs, stateSlot, aggMeta);
     }
@@ -1379,7 +1401,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
-            return new Alias(alias.getExprId(), ImmutableList.of(ivmHiddenSlot), alias.getName(),
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
                     alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,

@@ -17,14 +17,19 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -33,6 +38,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
@@ -47,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -54,8 +61,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -914,6 +923,57 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testGroupedAggCoercesLegacyDateTimeJoinKeys() {
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("v", Type.INT, false, AggregateType.NONE, "0", ""),
+                new Column("dtv1", Type.DATETIME, false, AggregateType.NONE, true, null, ""));
+        OlapTable table = new OlapTable(901L, "t_dtv1_agg", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        addTestPartition(table);
+        table.setQualifiedDbName("test_db");
+        enableChangelog(table);
+        registerTestStreams(table);
+
+        LogicalOlapScan scan = new LogicalOlapScan(new RelationId(901), table, ImmutableList.of("test_db"));
+        Slot vSlot = scan.getOutput().get(1);
+        Slot dtv1Slot = scan.getOutput().get(2);
+        Alias sumV = new Alias(new Sum(vSlot), "s");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(dtv1Slot), ImmutableList.of(dtv1Slot, sumV), true, Optional.empty(), scan);
+
+        PlanBundle bundle = normalizeAggPlan(agg);
+        bundle.rewriteResult.setIdentityKeySlots(ImmutableList.of(dtv1Slot));
+        List<Slot> convertedOutputs = bundle.normalizedPlan.getOutput().stream()
+                .map(slot -> (Slot) new SlotReference(slot.getExprId(), slot.getName(),
+                        slot.getDataType().conversion(), slot.nullable(), slot.getQualifier()))
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(convertedOutputs);
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        AggRewriteResult result = new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+
+        LogicalJoin<?, ?> join = getJoin(result);
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size());
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            NullSafeEqual eq = Assertions.assertInstanceOf(NullSafeEqual.class, conjunct);
+            Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, eq.left().getDataType());
+            Assertions.assertEquals(DateTimeV2Type.SYSTEM_DEFAULT, eq.right().getDataType());
+            Assertions.assertInstanceOf(Cast.class, eq.right());
+        }
     }
 
     private static final class AggRewriteResult {

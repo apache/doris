@@ -46,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.SupportChangelog;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -259,8 +260,9 @@ public class IvmDeltaRewriteHelper {
                 Alias alias = (Alias) project;
                 Slot childSlot = childOutputByName.get(project.getName());
                 if (childSlot != null) {
+                    Expression coerced = TypeCoercionUtils.castIfNotSameType(childSlot, alias.getDataType());
                     rewrittenAdapterProjects.add(
-                            new Alias(alias.getExprId(), childSlot, alias.getName(), alias.isNameFromChild()));
+                            new Alias(alias.getExprId(), coerced, alias.getName(), alias.isNameFromChild()));
                     continue;
                 }
             }
@@ -279,8 +281,9 @@ public class IvmDeltaRewriteHelper {
                         "IVM adapter project output mismatch, missing slot="
                                 + alias.getName() + ", childOutputs=" + childOutputByName.keySet());
             }
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(childSlot, alias.getDataType());
             rewrittenAdapterProjects.add(
-                    new Alias(alias.getExprId(), childSlot, alias.getName(), alias.isNameFromChild()));
+                    new Alias(alias.getExprId(), coerced, alias.getName(), alias.isNameFromChild()));
         }
         return adapterProject.withProjectsAndChild(rewrittenAdapterProjects, finalProject);
     }
