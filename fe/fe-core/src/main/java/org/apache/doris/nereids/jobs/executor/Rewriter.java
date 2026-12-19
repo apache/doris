@@ -957,7 +957,7 @@ public class Rewriter extends AbstractBatchJobExecutor {
                         topic("rewrite cte sub-tree after sub path push down",
                                 custom(RuleType.CLEAR_CONTEXT_STATUS, ClearContextStatus::new),
                                 custom(RuleType.REWRITE_CTE_CHILDREN,
-                                        () -> new RewriteCteChildren(afterPushDownJobs, runCboRules)
+                                        () -> RewriteCteChildren.forFinalRewrite(afterPushDownJobs, runCboRules)
                                 )
                         ),
                         topic("whole plan check",

@@ -101,7 +101,6 @@ import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
@@ -1078,10 +1077,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression right = match.right().accept(this, context);
 
         // check child type
-        if (!left.getDataType().isStringLikeType()
-                && !(left.getDataType() instanceof ArrayType
-                && ((ArrayType) left.getDataType()).getItemType().isStringLikeType())
-                && !left.getDataType().isVariantType()) {
+        if (!Match.isTextOperand(left.getDataType()) && !left.getDataType().isVariantType()) {
             throw new AnalysisException(String.format(
                     "left operand '%s' part of predicate "
                             + "'%s' should return type 'STRING', 'ARRAY<STRING> or VARIANT' but "
