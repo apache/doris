@@ -21,9 +21,11 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <charconv>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,7 @@
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
+#include "storage/segment/encoding_info.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/binary_column_reader.h"
@@ -53,6 +56,7 @@
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
 #include "storage/segment/variant/variant_doc_snpashot_compact_iterator.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
 #include "util/debug_points.h"
 #include "util/json/path_in_data.h"
 #include "util/string_util.h"
@@ -244,6 +248,109 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
              _statistics->sparse_column_non_null_size.end()) &&
             _statistics->sparse_column_non_null_size.lower_bound(prefix)->first.starts_with(prefix);
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
+}
+
+bool VariantColumnReader::_has_literal_text_template(const PathInData& path) const {
+    const auto& name = path.get_path();
+    if (path.get_parts().size() != 1 || name.find_first_of("./") != std::string::npos) {
+        return false;
+    }
+    const auto& root = _tablet_schema->column_by_uid(_root_unique_id);
+    if (root.variant_enable_typed_paths_to_sparse() || root.variant_enable_doc_mode() ||
+        root.variant_enable_nested_group()) {
+        return false;
+    }
+    return std::ranges::any_of(root.get_sub_columns(), [&](const auto& field) {
+        const std::string_view pattern = field->name();
+        if (field->pattern_type() != PatternTypePB::MATCH_NAME_GLOB ||
+            !is_string_type(field->type()) || pattern.size() <= 1 || !pattern.ends_with('*')) {
+            return false;
+        }
+        const auto prefix = pattern.substr(0, pattern.size() - 1);
+        return prefix.find_first_of("*?[\\") == std::string_view::npos && name.starts_with(prefix);
+    });
+}
+
+Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
+                                                             const ColumnIteratorOptions& options,
+                                                             bool use_rowset_template) const {
+    const auto& name = path.get_path();
+    const auto prefix = name + ".";
+    const auto may_contain_path = [&](std::string_view key) {
+        return key.empty() || key == name || key.starts_with(prefix);
+    };
+    // A materialized leaf omitted from the path metadata is invisible to the sparse key scan.
+    if (std::ranges::any_of(_omitted_materialized_paths, may_contain_path)) {
+        return true;
+    }
+    if (!is_exceeded_sparse_column_limit()) {
+        return false;
+    }
+    if (!use_rowset_template || !_has_literal_text_template(path) || !_binary_column_reader ||
+        (_binary_column_reader->get_type() != BinaryColumnType::SINGLE_SPARSE &&
+         _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
+        return true;
+    }
+
+    // A slash-bearing descendant can miss the writer template and remain in sparse storage.
+    // Descendants hash independently, so check every bucket and read only key columns.
+    auto key_options = options;
+    key_options.is_predicate_column = false;
+    MutableColumnPtr batch = ColumnString::create();
+    for (uint32_t bucket = 0; bucket < _binary_column_reader->num_buckets(); ++bucket) {
+        const auto map = _binary_column_reader->select_reader(bucket);
+        if (!map || map->_sub_readers.empty()) {
+            return true;
+        }
+        const auto& keys = map->_sub_readers.front();
+        const auto num_keys = keys->num_rows();
+        if (num_keys == 0) {
+            continue;
+        }
+        FileColumnIterator iterator(keys);
+        RETURN_IF_ERROR_RESULT(iterator.init(key_options));
+        // A full dictionary covers the whole key column. In a mixed column find
+        // the first PLAIN page, so repeated keys in the DICT prefix are checked once.
+        ordinal_t first_plain = 0;
+        if (keys->encoding_info()->encoding() == DICT_ENCODING) {
+            ordinal_t upper = num_keys;
+            for (ordinal_t probe = num_keys - 1; first_plain < upper;
+                 probe = first_plain + (upper - first_plain) / 2) {
+                RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(probe));
+                const auto& page = *iterator.get_current_page();
+                if (page.is_dict_encoding) {
+                    first_plain = page.first_ordinal + page.num_rows;
+                } else {
+                    upper = page.first_ordinal;
+                }
+            }
+        }
+        if (first_plain != 0 && std::ranges::any_of(iterator.loaded_dictionary(), may_contain_path,
+                                                    &StringRef::to_string_view)) {
+            return true;
+        }
+        if (first_plain == num_keys) {
+            continue;
+        }
+        RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(first_plain));
+        for (auto remaining = num_keys - first_plain; remaining > 0;) {
+            size_t count = std::min<uint64_t>(remaining, 1024);
+            bool has_null = false;
+            batch->clear();
+            RETURN_IF_ERROR_RESULT(iterator.next_batch(&count, batch, &has_null));
+            if (count == 0) {
+                return ResultError(Status::Corruption("Unexpected end of VARIANT sparse keys"));
+            }
+            const auto& key_strings = assert_cast<const ColumnString&>(*batch);
+            for (size_t i = 0; i < count; ++i) {
+                if (may_contain_path(key_strings.get_data_at(i).to_string_view())) {
+                    return true;
+                }
+            }
+            remaining -= count;
+        }
+    }
+    return false;
 }
 
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
@@ -1274,7 +1381,10 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 1: single sparse column
         std::string rel_str = relative.get_path();
-        if (rel_str == SPARSE_COLUMN_PATH) {
+        // V3 can also embed ordinary TEXT leaves containing the sparse marker.
+        // Leave them unhandled so they remain evidence against a missing path.
+        const bool is_map = col.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP);
+        if (is_map && rel_str == SPARSE_COLUMN_PATH) {
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Always load sparse stats from the sparse column's own meta.
@@ -1298,9 +1408,13 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 2: bucketized sparse column
         std::string bucket_prefix = std::string(SPARSE_COLUMN_PATH) + ".b";
-        if (rel_str.starts_with(bucket_prefix)) {
-            uint32_t idx =
-                    static_cast<uint32_t>(atoi(rel_str.substr(bucket_prefix.size()).c_str()));
+        if (is_map && rel_str.starts_with(bucket_prefix)) {
+            uint32_t idx;
+            const char* end = rel_str.data() + rel_str.size();
+            const auto [ptr, ec] = std::from_chars(rel_str.data() + bucket_prefix.size(), end, idx);
+            if (ec != std::errc() || ptr != end) {
+                return Status::OK();
+            }
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Additively merge per-bucket sparse stats into the unified statistics.
@@ -1315,6 +1429,11 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 3: doc snapshot column
         if (rel_str.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
+            // Only a MAP is a physical snapshot. A TEXT leaf such as
+            // label_Key.__DORIS_VARIANT_DOC_VALUE__b0 still counts for SEARCH on label_Key.
+            if (!is_map) {
+                _omitted_materialized_paths.push_back(rel_str);
+            }
             size_t bucket = rel_str.rfind('b');
             uint32_t bucket_value = static_cast<uint32_t>(std::stoi(rel_str.substr(bucket + 1)));
             std::shared_ptr<ColumnReader> column_reader;
@@ -1336,6 +1455,13 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             const ColumnMetaPB& child_pb = self_column_pb.children_columns(i);
             bool handled = false;
             RETURN_IF_ERROR(handle_sparse_meta(child_pb, &handled));
+            // V3 embeds paths containing the sparse marker, even ordinary leaves such as
+            // label_Key.__DORIS_VARIANT_SPARSE__. They have no external path index entry.
+            if (!handled && child_pb.has_column_path_info()) {
+                PathInData path;
+                path.from_protobuf(child_pb.column_path_info());
+                _omitted_materialized_paths.push_back(path.copy_pop_front().get_path());
+            }
         }
     }
 
@@ -1384,6 +1510,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // They need special handling via NestedGroupWholeIterator, not regular subcolumns.
         const auto& leaf_path = relative_path.get_path();
         if (contains_nested_group_marker(leaf_path)) {
+            if (!_statistics->has_nested_group) {
+                _omitted_materialized_paths.push_back(leaf_path);
+            }
             VLOG_DEBUG << "Skipping NestedGroup subcolumn: " << leaf_path;
             continue;
         }

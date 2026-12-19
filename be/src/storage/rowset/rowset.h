@@ -372,6 +372,8 @@ protected:
     // init in constructor
     bool _is_pending;    // rowset is pending iff it's not in visible state
     bool _is_cumulative; // rowset is cumulative iff it's visible and start version < end version
+    // Capture the schema source before compaction can replace the metadata schema.
+    const bool _schema_from_rowset_meta = _rowset_meta->tablet_schema() != nullptr;
 
     // mutex lock for load/close api because it is costly
     std::mutex _lock;

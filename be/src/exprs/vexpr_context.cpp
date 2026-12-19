@@ -54,8 +54,8 @@ class RowDescriptor;
 namespace doris {
 
 Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
-                                                const PathInData& relative_path,
-                                                bool* absent) const {
+                                                const PathInData& relative_path, bool* absent,
+                                                bool use_rowset_template) const {
     DORIS_CHECK(_segment != nullptr);
     DORIS_CHECK_GE(read_ordinal, 0);
     DORIS_CHECK_LT(static_cast<size_t>(read_ordinal), _read_schema->num_read_columns());
@@ -99,10 +99,12 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
             (reader->path_encoding() == 0 &&
              reader->has_prefix_path(PathInData(relative_path.get_path()), _column_iter_opts.stats,
                                      &_column_iter_opts.io_ctx));
-    // Truncated sparse statistics cannot prove absence, nor can an existing unindexed path.
     *absent = reader->get_subcolumn_meta_by_path(relative_path) == nullptr && !has_prefix &&
-              !reader->exist_in_sparse_column(relative_path) &&
-              !reader->is_exceeded_sparse_column_limit() && !in_doc && !stats->has_nested_group;
+              !reader->exist_in_sparse_column(relative_path) && !in_doc &&
+              !stats->has_nested_group &&
+              !DORIS_TRY(reader->sparse_stats_may_hide_path(
+                      relative_path, _column_iter_opts,
+                      use_rowset_template && _segment->has_rowset_schema()));
     return Status::OK();
 }
 
