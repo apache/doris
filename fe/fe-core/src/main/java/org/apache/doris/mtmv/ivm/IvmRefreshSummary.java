@@ -72,6 +72,13 @@ public class IvmRefreshSummary {
     // keep up, and building it is not the incremental refresh falling back.
     @SerializedName("s")
     private boolean succeeded;
+    // Cumulative per-phase execution time (ms) and committed loaded rows across terminal tasks.
+    @SerializedName("tid")
+    private long totalIncrementalDurationMs;
+    @SerializedName("trd")
+    private long totalRebuildDurationMs;
+    @SerializedName("trw")
+    private long totalRefreshRows;
 
     /** Applies a terminal result under the owning MV's write lock. */
     public void update(MTMVTask task, boolean isReplay) {
@@ -96,7 +103,7 @@ public class IvmRefreshSummary {
         }
     }
 
-    private void applyResult(MTMVTask task, boolean countFailure) {
+    private void applyResult(MTMVTask task, boolean countCumulative) {
         switch (task.getStatus()) {
             case SUCCESS:
                 consecutiveFailures = 0;
@@ -105,7 +112,7 @@ public class IvmRefreshSummary {
                 break;
             case FAILED:
                 consecutiveFailures++;
-                if (countFailure) {
+                if (countCumulative) {
                     failedTaskCount++;
                 }
                 lastFailureTimeMs = task.getFinishTimeMs();
@@ -123,15 +130,22 @@ public class IvmRefreshSummary {
             lastFallbackReason = task.getIvmFallbackReason();
             lastFallbackTimeMs = task.getFinishTimeMs();
         }
+        if (countCumulative) {
+            totalIncrementalDurationMs += Math.max(0L, task.getIvmIncrementalDurationMs());
+            totalRebuildDurationMs += Math.max(0L, task.getIvmRebuildDurationMs());
+            totalRefreshRows += Math.max(0L, task.getIvmRefreshRows());
+        }
     }
 
     public record MetricValues(int consecutiveFailures, long failedTaskCount, long fallbackCount,
-            boolean hasCompletedRefresh, long lastRefreshDurationMs) {
+            boolean hasCompletedRefresh, long lastRefreshDurationMs,
+            long incrementalDurationMs, long rebuildDurationMs, long refreshRows) {
     }
 
     public MetricValues metricValues() {
         return new MetricValues(consecutiveFailures, failedTaskCount, fallbackCount,
-                lastSuccessTimeMs != 0 || lastFailureTimeMs != 0, lastRefreshDurationMs);
+                lastSuccessTimeMs != 0 || lastFailureTimeMs != 0, lastRefreshDurationMs,
+                totalIncrementalDurationMs, totalRebuildDurationMs, totalRefreshRows);
     }
 
     public int getConsecutiveFailures() {
@@ -176,5 +190,17 @@ public class IvmRefreshSummary {
 
     public boolean hasSucceeded() {
         return succeeded;
+    }
+
+    public long getTotalIncrementalDurationMs() {
+        return totalIncrementalDurationMs;
+    }
+
+    public long getTotalRebuildDurationMs() {
+        return totalRebuildDurationMs;
+    }
+
+    public long getTotalRefreshRows() {
+        return totalRefreshRows;
     }
 }
