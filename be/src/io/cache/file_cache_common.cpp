@@ -91,7 +91,11 @@ std::string FileCacheSettings::to_string() const {
        << ", index_queue_elements: " << index_queue_elements
        << ", ttl_queue_size: " << ttl_queue_size << ", ttl_queue_elements: " << ttl_queue_elements
        << ", query_queue_size: " << query_queue_size
-       << ", query_queue_elements: " << query_queue_elements << ", storage: " << storage;
+       << ", query_queue_elements: " << query_queue_elements
+       << ", normal_percent: " << normal_percent
+       << ", disposable_percent: " << disposable_percent
+       << ", index_percent: " << index_percent << ", ttl_percent: " << ttl_percent
+       << ", storage: " << storage;
     return ss.str();
 }
 
@@ -100,12 +104,17 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
                                           size_t index_percent, size_t ttl_percent,
                                           const std::string& storage) {
     io::FileCacheSettings settings;
+    settings.normal_percent = normal_percent;
+    settings.disposable_percent = disposable_percent;
+    settings.index_percent = index_percent;
+    settings.ttl_percent = ttl_percent;
+    settings.max_query_cache_size = max_query_cache_size;
+    settings.storage = storage;
+    settings.max_file_block_size = config::file_cache_each_block_size;
     if (capacity == 0) {
         return settings;
     }
     settings.capacity = capacity;
-    settings.max_file_block_size = config::file_cache_each_block_size;
-    settings.max_query_cache_size = max_query_cache_size;
     size_t per_size = settings.capacity / 100;
     settings.disposable_queue_size = per_size * disposable_percent;
     settings.disposable_queue_elements =
@@ -126,7 +135,6 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
     settings.query_queue_elements =
             std::max(settings.query_queue_size / settings.max_file_block_size,
                      REMOTE_FS_OBJECTS_CACHE_DEFAULT_ELEMENTS);
-    settings.storage = storage;
     return settings;
 }
 
