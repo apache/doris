@@ -20,6 +20,8 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.SetVar;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -2951,8 +2953,16 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = LOAD_STREAM_PER_NODE, checker = "checkLoadStreamPerNode")
     public int loadStreamPerNode = 2;
 
-    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VarAttrDef.StringCase.LOWER)
+    @VarAttrDef.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VarAttrDef.StringCase.LOWER,
+            setter = "setGroupCommit")
     public String groupCommit = "off_mode";
+
+    // Tracks whether group_commit was explicitly set on this session so that an explicit
+    // "SET group_commit = off_mode" overrides table property group_commit_mode, whereas the
+    // untouched default falls back to table property group_commit_mode.
+    private boolean groupCommitExplicitlySet = false;
+
+    private Boolean originGroupCommitExplicitlySet = null;
 
     @VarAttrDef.VarAttr(name = ENABLE_PREPARED_STMT_AUDIT_LOG, needForward = true)
     public boolean enablePreparedStmtAuditLog = false;
@@ -4296,6 +4306,22 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setGroupCommit(String groupCommit) {
         this.groupCommit = groupCommit == null ? null : groupCommit.toLowerCase(Locale.ROOT);
+        this.groupCommitExplicitlySet = true;
+    }
+
+    public boolean isGroupCommitExplicitlySet() {
+        return groupCommitExplicitlySet;
+    }
+
+    public void setGroupCommitExplicitlySet(boolean groupCommitExplicitlySet) {
+        this.groupCommitExplicitlySet = groupCommitExplicitlySet;
+    }
+
+    public void restoreOriginGroupCommitExplicitlySet() {
+        if (originGroupCommitExplicitlySet != null) {
+            this.groupCommitExplicitlySet = originGroupCommitExplicitlySet;
+            this.originGroupCommitExplicitlySet = null;
+        }
     }
 
     public void setRewriteOrToInPredicateThreshold(int threshold) {
@@ -5491,11 +5517,15 @@ public class SessionVariable implements Serializable, Writable {
             // If we already set the origin value, just skip the reset.
             return;
         }
+        if ("groupCommit".equals(key.getField().getName()) && originGroupCommitExplicitlySet == null) {
+            originGroupCommitExplicitlySet = groupCommitExplicitlySet;
+        }
         sessionOriginValue.put(key, value);
     }
 
     public void clearSessionOriginValue() {
         sessionOriginValue.clear();
+        originGroupCommitExplicitlySet = null;
     }
 
     public boolean isDeleteWithoutPartition() {
@@ -6433,6 +6463,10 @@ public class SessionVariable implements Serializable, Writable {
                         || varAttr.affectQueryResultInExecution())) {
                     continue;
                 }
+                if (GROUP_COMMIT.equals(varAttr.name()) && !groupCommitExplicitlySet
+                        && "off_mode".equalsIgnoreCase(groupCommit)) {
+                    continue;
+                }
                 map.put(varAttr.name(), String.valueOf(f.get(this)));
             }
         } catch (IllegalAccessException e) {
@@ -6480,6 +6514,9 @@ public class SessionVariable implements Serializable, Writable {
             throw new IllegalStateException("Cannot restore parsed session variables", e);
         }
         forceEagerAggHintMap = eagerAggHints;
+        if (variables.containsKey(GROUP_COMMIT)) {
+            this.groupCommitExplicitlySet = true;
+        }
     }
 
     private void refreshDerivedSessionVariables() {
@@ -6872,14 +6909,31 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public boolean isEnableInsertGroupCommit() {
-        return Config.wait_internal_group_commit_finish
-                || GroupCommitBlockSink.parseGroupCommit(groupCommit) == TGroupCommitMode.ASYNC_MODE
-                || GroupCommitBlockSink.parseGroupCommit(groupCommit) == TGroupCommitMode.SYNC_MODE;
+        return isEnableInsertGroupCommit(null);
+    }
+
+    public boolean isEnableInsertGroupCommit(TableIf table) {
+        TGroupCommitMode mode = GroupCommitBlockSink.parseGroupCommit(getGroupCommit(table));
+        return mode == TGroupCommitMode.ASYNC_MODE || mode == TGroupCommitMode.SYNC_MODE;
     }
 
     public String getGroupCommit() {
+        return getGroupCommit(null);
+    }
+
+    public String getGroupCommit(TableIf table) {
         if (Config.wait_internal_group_commit_finish) {
             return "sync_mode";
+        }
+        TGroupCommitMode sessionMode = GroupCommitBlockSink.parseGroupCommit(groupCommit);
+        if (sessionMode == TGroupCommitMode.ASYNC_MODE || sessionMode == TGroupCommitMode.SYNC_MODE) {
+            return groupCommit;
+        }
+        if (groupCommitExplicitlySet) {
+            return groupCommit;
+        }
+        if (table instanceof OlapTable) {
+            return ((OlapTable) table).getGroupCommitMode();
         }
         return groupCommit;
     }
