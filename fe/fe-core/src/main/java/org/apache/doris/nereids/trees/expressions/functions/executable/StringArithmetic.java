@@ -793,7 +793,8 @@ public class StringArithmetic {
     @ExecFunction(name = "split_by_string")
     public static Expression splitByString(StringLikeLiteral first, StringLikeLiteral second) {
         if (first.getValue().isEmpty()) {
-            return new ArrayLiteral(ImmutableList.of(), ArrayType.of(first.getDataType()));
+            return new ArrayLiteral(second.getValue().isEmpty() ? ImmutableList.of() : ImmutableList.of(first),
+                    ArrayType.of(first.getDataType()));
         }
         if (second.getValue().isEmpty()) {
             List<Literal> result = Lists.newArrayListWithExpectedSize(first.getValue().length());

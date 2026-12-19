@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.LtrimIn;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.RtrimIn;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TrimIn;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UrlDecode;
+import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -33,11 +34,38 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.types.ArrayType;
+
+import com.google.common.collect.ImmutableList;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class StringArithmeticTest {
+
+    @Test
+    void testSplitByStringEmptySource() {
+        StringLiteral empty = new StringLiteral("");
+        ArrayType expectedType = ArrayType.of(empty.getDataType());
+
+        ArrayLiteral nonEmptyDelimiter =
+                (ArrayLiteral) StringArithmetic.splitByString(empty, new StringLiteral(","));
+        Assertions.assertEquals(ImmutableList.of(empty), nonEmptyDelimiter.getValue());
+        Assertions.assertEquals(expectedType, nonEmptyDelimiter.getDataType());
+
+        ArrayLiteral emptyDelimiter =
+                (ArrayLiteral) StringArithmetic.splitByString(empty, new StringLiteral(""));
+        Assertions.assertTrue(emptyDelimiter.getValue().isEmpty());
+        Assertions.assertEquals(expectedType, emptyDelimiter.getDataType());
+
+        VarcharLiteral varchar = new VarcharLiteral("", 10);
+        ArrayLiteral varcharResult =
+                (ArrayLiteral) StringArithmetic.splitByString(varchar, new StringLiteral(","));
+        Assertions.assertEquals(ImmutableList.of(varchar), varcharResult.getValue());
+        Assertions.assertEquals(varchar.getDataType(), varcharResult.getValue().get(0).getDataType());
+        Assertions.assertEquals(ArrayType.of(varchar.getDataType()), varcharResult.getDataType());
+    }
 
     @Test
     void testSubstringIndexMinimumCount() {
