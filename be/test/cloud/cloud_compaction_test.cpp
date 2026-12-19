@@ -33,6 +33,7 @@
 #include "cloud/cloud_base_compaction.h"
 #include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_cumulative_compaction.h"
+#include "cloud/cloud_index_change_compaction.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
@@ -105,7 +106,7 @@ class CloudCompactionTest : public testing::Test {
         })";
         _cluster_info = std::make_shared<CloudClusterInfo>();
         _cluster_info->_is_in_standby = false;
-        ExecEnv::GetInstance()->_cluster_info = _cluster_info.get();
+        ExecEnv::GetInstance()->set_cluster_info(_cluster_info.get());
     }
     void TearDown() override { ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info); }
 
@@ -156,6 +157,7 @@ public:
 // The fixture's engine builds its size-based cumulative compaction policy when the fixture is
 // constructed, and the policy reads the promotion config then.
 DORIS_TEST_SUITE_CONFIG(CloudCompactionTest) {
+    config::enable_compaction_rw_separation = false;
     config::cloud_unique_id = "CloudCompactionTest";
     config::compaction_promotion_size_mbytes = 1024;
     config::compaction_promotion_ratio = 0.05;
@@ -663,6 +665,20 @@ public:
     Status test_modify_rowsets() { return modify_rowsets(); }
 };
 
+class TestableCloudIndexChangeCompaction : public CloudIndexChangeCompaction {
+public:
+    TestableCloudIndexChangeCompaction(CloudStorageEngine& engine, CloudTabletSPtr tablet,
+                                       std::vector<TOlapTableIndex>& index_list,
+                                       std::vector<TColumn>& columns)
+            : CloudIndexChangeCompaction(engine, std::move(tablet), 1, index_list, columns) {}
+
+    void set_request_input(RowsetSharedPtr rowset,
+                           cloud::TabletCompactionJobPB::CompactionType type) {
+        _input_rowsets = {std::move(rowset)};
+        _compact_type = type;
+    }
+};
+
 static TabletMetaSharedPtr create_cloud_compaction_test_tablet_meta(int64_t tablet_id) {
     return std::make_shared<TabletMeta>(1, 2, tablet_id, 15674, 4, 5, TTabletSchema(), 6,
                                         std::unordered_map<uint32_t, uint32_t> {{7, 8}},
@@ -782,6 +798,94 @@ TEST_F(CloudCompactionTest, RowTtlCompactionFetchesCurrentPolicy) {
         result->second = true;
     });
     EXPECT_FALSE(compaction.build_basic_info().ok());
+}
+
+// Meta-service checks the owner of a regular compaction, unless the tablet is near the
+// version-count limit.
+DORIS_TEST_CONFIG(CloudCompactionTest, cumulative_start_sets_skip_owner_check) {
+    config::enable_compaction_rw_separation = true;
+}
+
+TEST_F(CloudCompactionTest, cumulative_start_sets_skip_owner_check) {
+    auto tablet = create_cloud_tablet_with_rowsets(
+            _engine, create_cloud_compaction_test_tablet_meta(10009), 2, {2, 3});
+    tablet->set_last_active_cluster_info("cluster_a", 100);
+    auto compaction = create_inflight_cumu_compaction(_engine, tablet, 2, 3);
+
+    auto* sync_point = SyncPoint::get_instance();
+    Defer clear_sync_points([&] {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    });
+    bool expected_skip_owner_check = false;
+    int prepare_calls = 0;
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [&](auto&& outcome) {
+        ++prepare_calls;
+        auto job = try_any_cast<cloud::TabletJobInfoPB>(outcome[0]);
+        ASSERT_EQ(job.compaction_size(), 1);
+        EXPECT_EQ(job.compaction(0).skip_owner_check(), expected_skip_owner_check);
+
+        auto* result = try_any_cast_ret<Status>(outcome);
+        result->first = Status::OK();
+        result->second = true;
+        auto* response = try_any_cast<cloud::StartTabletJobResponse*>(outcome[1]);
+        response->mutable_status()->set_code(cloud::MetaServiceCode::OK);
+    });
+    sync_point->enable_processing();
+
+    _cluster_info->set_my_cluster_id("cluster_a");
+    EXPECT_TRUE(compaction->request_global_lock().ok());
+
+    int64_t cur = tablet->fetch_add_approximate_num_rowsets(0);
+    tablet->fetch_add_approximate_num_rowsets(1601 - cur);
+    expected_skip_owner_check = true;
+    EXPECT_TRUE(compaction->request_global_lock().ok());
+    EXPECT_EQ(prepare_calls, 2);
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, index_change_start_skips_owner_check) {
+    config::enable_compaction_rw_separation = true;
+}
+
+TEST_F(CloudCompactionTest, index_change_start_skips_owner_check) {
+    _cluster_info->set_my_cluster_id("cluster_a");
+
+    auto tablet = create_cloud_tablet_with_rowsets(
+            _engine, create_cloud_compaction_test_tablet_meta(10010), 2, {2});
+    std::vector<TOlapTableIndex> index_list;
+    std::vector<TColumn> columns;
+    TestableCloudIndexChangeCompaction compaction(_engine, tablet, index_list, columns);
+    compaction.set_request_input(create_rowset(Version(2, 2), 1, false, 1024),
+                                 cloud::TabletCompactionJobPB::CUMULATIVE);
+
+    auto* sync_point = SyncPoint::get_instance();
+    Defer clear_sync_points([&] {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    });
+    bool prepare_called = false;
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [&](auto&& outcome) {
+        prepare_called = true;
+        auto job = try_any_cast<cloud::TabletJobInfoPB>(outcome[0]);
+        const auto& request = job.compaction(0);
+        // BUILD INDEX is an explicit DDL, not subject to compaction read-write separation.
+        EXPECT_TRUE(request.skip_owner_check());
+
+        auto* result = try_any_cast_ret<Status>(outcome);
+        result->first = Status::OK();
+        result->second = true;
+        auto* response = try_any_cast<cloud::StartTabletJobResponse*>(outcome[1]);
+        response->mutable_status()->set_code(cloud::MetaServiceCode::OK);
+    });
+    sync_point->enable_processing();
+
+    // Another active compute group owns the tablet.
+    tablet->set_last_active_cluster_info("cluster_b", 100);
+    _cluster_info->set_cluster_status("cluster_b", cloud::ClusterStatus::NORMAL, 100);
+    bool should_skip_error = false;
+    EXPECT_TRUE(compaction.request_global_lock(should_skip_error).ok());
+    EXPECT_FALSE(should_skip_error);
+    EXPECT_TRUE(prepare_called);
 }
 
 TEST_F(CloudCompactionTest, changelog_ttl_snapshot_selects_expired_rowset) {
@@ -1109,6 +1213,8 @@ TEST_F(CloudCompactionTest, parallel_pick_keeps_mode_after_dynamic_config_change
         EXPECT_TRUE(compaction.check_input_versions_range());
         EXPECT_EQ(compaction.base_compaction_cnt(), 0);
         EXPECT_EQ(compaction.cumulative_compaction_cnt(), 0);
+        // With read-write separation disabled on this BE, meta-service must not check the owner.
+        EXPECT_TRUE(compaction.skip_owner_check());
 
         auto* result = try_any_cast_ret<Status>(outcome);
         result->first = Status::OK();

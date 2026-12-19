@@ -85,6 +85,18 @@ public:
     // Check if this cluster should skip compaction for the given tablet
     // Returns true if should skip (i.e., another cluster should do the compaction)
     bool should_skip_compaction(CloudTablet* tablet) const;
+
+    // Whether the tablet is so close to the version-count limit that any cluster may compact it.
+    static bool exceeds_version_threshold(CloudTablet* tablet);
+
+    // Whether meta-service should not check the compaction owner when this BE starts a compaction
+    // job: read-write separation is disabled on this BE, or the tablet is close to the
+    // version-count limit.
+    static bool skip_owner_check(CloudTablet* tablet);
+
+    // Whether the tablet owner cached by the last sync_rowsets is too old to steer compaction
+    // scheduling. Such a tablet is synced again before it is skipped.
+    static bool owner_cache_expired(const CloudTablet* tablet);
     const std::string& cloud_compute_group_id() const { return _cloud_compute_group_id; }
     void set_cloud_compute_group_id(const std::string& id) { _cloud_compute_group_id = id; }
 

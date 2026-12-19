@@ -242,6 +242,44 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCountSuspende
     EXPECT_FALSE(_cluster_info->should_skip_compaction(_tablet.get()));
 }
 
+// Meta-service checks the owner unless this BE disables read-write separation or the tablet is
+// near the version-count limit.
+TEST_F(CloudClusterInfoTest, SkipOwnerCheck) {
+    test::set_config(config::enable_compaction_rw_separation, true);
+    int64_t cur = _tablet->fetch_add_approximate_num_rowsets(0);
+    _tablet->fetch_add_approximate_num_rowsets(1600 - cur);
+    EXPECT_FALSE(CloudClusterInfo::exceeds_version_threshold(_tablet.get()));
+    EXPECT_FALSE(CloudClusterInfo::skip_owner_check(_tablet.get()));
+
+    _tablet->fetch_add_approximate_num_rowsets(1);
+    EXPECT_TRUE(CloudClusterInfo::exceeds_version_threshold(_tablet.get()));
+    EXPECT_TRUE(CloudClusterInfo::skip_owner_check(_tablet.get()));
+
+    _tablet->fetch_add_approximate_num_rowsets(-1);
+    test::set_config(config::enable_compaction_rw_separation, false);
+    EXPECT_TRUE(CloudClusterInfo::skip_owner_check(_tablet.get()));
+}
+
+// The owner cached by the last sync only steers scheduling while it is younger than the TTL.
+TEST_F(CloudClusterInfoTest, OwnerCacheExpired) {
+    test::set_config(config::enable_compaction_rw_separation, true);
+    test::set_config(config::compaction_rw_separation_owner_cache_ttl_s, 60);
+
+    // Never synced.
+    _tablet->last_sync_rowsets_time_s = 0;
+    EXPECT_TRUE(CloudClusterInfo::owner_cache_expired(_tablet.get()));
+
+    _tablet->last_sync_rowsets_time_s = UnixSeconds();
+    EXPECT_FALSE(CloudClusterInfo::owner_cache_expired(_tablet.get()));
+
+    _tablet->last_sync_rowsets_time_s = UnixSeconds() - 61;
+    EXPECT_TRUE(CloudClusterInfo::owner_cache_expired(_tablet.get()));
+
+    // Without read-write separation the owner does not matter.
+    test::set_config(config::enable_compaction_rw_separation, false);
+    EXPECT_FALSE(CloudClusterInfo::owner_cache_expired(_tablet.get()));
+}
+
 // Test start/stop bg worker lifecycle — covers start_bg_worker, stop_bg_worker,
 // _bg_worker_func, and _refresh_cluster_status (early return branch since no CloudStorageEngine)
 TEST_F(CloudClusterInfoTest, BgWorkerStartStop) {

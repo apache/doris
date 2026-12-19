@@ -1479,6 +1479,231 @@ TEST(MetaServiceJobVersionedReadTest, CompactionJobTest) {
     }
 }
 
+// GoogleTest assertions inflate this linear owner-check matrix's complexity metric.
+TEST(MetaServiceJobTest, // NOLINT(readability-function-cognitive-complexity)
+     CompactionOwnerCheckGuardsJobCreation) {
+    auto meta_service = get_meta_service();
+    const std::string test_instance_id = "compaction_owner_check_instance";
+    auto* sp = SyncPoint::get_instance();
+    const bool old_enable_rw_separation = config::enable_compaction_rw_separation;
+    DORIS_CLOUD_DEFER {
+        config::enable_compaction_rw_separation = old_enable_rw_separation;
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    config::enable_compaction_rw_separation = true;
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = test_instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+
+    constexpr int64_t table_id = 101;
+    constexpr int64_t index_id = 102;
+    constexpr int64_t partition_id = 103;
+    constexpr int64_t tablet_id = 104;
+    constexpr int num_tablets = 11;
+    for (int i = 0; i < num_tablets; ++i) {
+        create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id + i, false);
+    }
+
+    // Every tablet except the last one is owned by owner-a.
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (int i = 0; i < num_tablets - 1; ++i) {
+        std::string stats_key = stats_tablet_key(
+                {test_instance_id, table_id, index_id, partition_id, tablet_id + i});
+        std::string value;
+        ASSERT_EQ(txn->get(stats_key, &value), TxnErrorCode::TXN_OK);
+        TabletStatsPB stats;
+        ASSERT_TRUE(stats.ParseFromString(value));
+        stats.set_last_active_cluster_id("owner-a");
+        stats.set_last_active_time_ms(10);
+        txn->put(stats_key, stats.SerializeAsString());
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    const int64_t now_s = time(nullptr);
+    const int64_t expired_s = now_s - config::compaction_cluster_takeover_timeout_ms / 1000 - 60;
+    // owner_status_mtime_s < 0 leaves cluster_status_mtime unset, so mtime is used instead.
+    auto put_instance = [&](bool with_owner, ClusterStatus owner_status,
+                            int64_t owner_status_mtime_s, int64_t owner_mtime_s) {
+        InstanceInfoPB instance;
+        instance.set_instance_id(test_instance_id);
+        if (with_owner) {
+            auto* owner = instance.add_clusters();
+            owner->set_cluster_id("owner-a");
+            owner->set_type(ClusterPB::COMPUTE);
+            owner->set_cluster_status(owner_status);
+            if (owner_status_mtime_s >= 0) {
+                owner->set_cluster_status_mtime(owner_status_mtime_s);
+            }
+            owner->set_mtime(owner_mtime_s);
+            owner->add_nodes()->set_cloud_unique_id("owner-a-node");
+        }
+        auto* other = instance.add_clusters();
+        other->set_cluster_id("owner-b");
+        other->set_type(ClusterPB::COMPUTE);
+        other->set_cluster_status(ClusterStatus::NORMAL);
+        other->add_nodes()->set_cloud_unique_id("owner-b-node");
+        std::unique_ptr<Transaction> instance_txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&instance_txn), TxnErrorCode::TXN_OK);
+        instance_txn->put(instance_key({test_instance_id}), instance.SerializeAsString());
+        ASSERT_EQ(instance_txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    int tablet_offset = 0;
+    auto start = [&](std::string_view cloud_unique_id,
+                     TabletCompactionJobPB::CompactionType type = TabletCompactionJobPB::CUMULATIVE,
+                     bool skip_owner_check = false) {
+        EXPECT_LT(tablet_offset, num_tablets);
+        const int64_t target_tablet_id = tablet_id + tablet_offset++;
+        StartTabletJobRequest req;
+        req.set_cloud_unique_id(std::string(cloud_unique_id));
+        req.mutable_job()->mutable_idx()->set_tablet_id(target_tablet_id);
+        auto* compaction = req.mutable_job()->add_compaction();
+        compaction->set_id(fmt::format("job-{}", target_tablet_id));
+        compaction->set_initiator("be");
+        compaction->set_base_compaction_cnt(0);
+        compaction->set_cumulative_compaction_cnt(0);
+        compaction->set_type(type);
+        compaction->set_expiration(time(nullptr) + 30);
+        compaction->set_lease(time(nullptr) + 20);
+        if (skip_owner_check) {
+            compaction->set_skip_owner_check(true);
+        }
+        StartTabletJobResponse res;
+        brpc::Controller cntl;
+        meta_service->start_tablet_job(&cntl, &req, &res, nullptr);
+
+        // A rejected job must not leave a job key behind.
+        std::unique_ptr<Transaction> job_txn;
+        EXPECT_EQ(meta_service->txn_kv()->create_txn(&job_txn), TxnErrorCode::TXN_OK);
+        std::string job_value;
+        TxnErrorCode err = job_txn->get(job_tablet_key({test_instance_id, table_id, index_id,
+                                                        partition_id, target_tablet_id}),
+                                        &job_value);
+        EXPECT_EQ(err, res.status().code() == MetaServiceCode::OK ? TxnErrorCode::TXN_OK
+                                                                  : TxnErrorCode::TXN_KEY_NOT_FOUND)
+                << res.status().msg();
+        return res.status().code();
+    };
+
+    // The owner is NORMAL: only the owner may compact.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::NORMAL, now_s, now_s));
+    EXPECT_EQ(start("owner-a-node"), MetaServiceCode::OK);
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::STALE_TABLET_CACHE);
+    // A requester that belongs to no compute cluster is not the owner either.
+    EXPECT_EQ(start("unknown-node"), MetaServiceCode::STALE_TABLET_CACHE);
+    // Near the version-count limit, and for index change, the BE skips the owner check.
+    EXPECT_EQ(start("owner-b-node", TabletCompactionJobPB::CUMULATIVE, true), MetaServiceCode::OK);
+    // STOP_TOKEN is a schema-change lock marker, not a compaction.
+    EXPECT_EQ(start("owner-b-node", TabletCompactionJobPB::STOP_TOKEN), MetaServiceCode::OK);
+
+    // A suspended owner keeps its tablets until the takeover timeout has passed since its status
+    // changed, measured by cluster_status_mtime rather than by mtime.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, now_s, expired_s));
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::STALE_TABLET_CACHE);
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::SUSPENDED, expired_s, now_s));
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    // A cluster that never had its status change recorded falls back to mtime.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::MANUAL_SHUTDOWN, -1, expired_s));
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+
+    // A dropped owner is taken over at once.
+    ASSERT_NO_FATAL_FAILURE(put_instance(false, ClusterStatus::NORMAL, now_s, now_s));
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+
+    // With read-write separation disabled on meta-service, anyone may compact.
+    ASSERT_NO_FATAL_FAILURE(put_instance(true, ClusterStatus::NORMAL, now_s, now_s));
+    config::enable_compaction_rw_separation = false;
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+    config::enable_compaction_rw_separation = true;
+
+    // A tablet without an owner may be compacted by anyone.
+    ASSERT_EQ(tablet_offset, num_tablets - 1);
+    EXPECT_EQ(start("owner-b-node"), MetaServiceCode::OK);
+}
+
+// GoogleTest assertions inflate this linear test's complexity metric.
+TEST(MetaServiceJobVersionedReadTest, // NOLINT(readability-function-cognitive-complexity)
+     AggregateOwnerOverlaysVersionedOwnerForStart) {
+    auto meta_service = get_meta_service(false);
+    std::string test_instance_id = "versioned_owner_gate_instance";
+    MOCK_GET_INSTANCE_ID(test_instance_id);
+    create_and_refresh_instance(meta_service.get(), test_instance_id);
+
+    constexpr int64_t table_id = 201;
+    constexpr int64_t index_id = 202;
+    constexpr int64_t partition_id = 203;
+    constexpr int64_t tablet_id = 204;
+    create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id, true);
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    TabletStatsPB versioned_load;
+    versioned_load.set_last_active_cluster_id("stale-versioned-owner");
+    versioned_load.set_last_active_time_ms(1);
+    std::string load_key = versioned::tablet_load_stats_key({test_instance_id, tablet_id});
+    ASSERT_TRUE(versioned::document_put(txn.get(), load_key, std::move(versioned_load)));
+    TabletStatsPB aggregate;
+    aggregate.set_last_active_cluster_id("canonical-owner");
+    aggregate.set_last_active_time_ms(12345);
+    std::string aggregate_key =
+            stats_tablet_key({test_instance_id, table_id, index_id, partition_id, tablet_id});
+    txn->put(aggregate_key, aggregate.SerializeAsString());
+    InstanceInfoPB identity;
+    identity.set_instance_id(test_instance_id);
+    identity.set_multi_version_status(MULTI_VERSION_READ_WRITE);
+    auto* cluster = identity.add_clusters();
+    cluster->set_cluster_id("canonical-owner");
+    cluster->set_type(ClusterPB::COMPUTE);
+    cluster->set_cluster_status(ClusterStatus::NORMAL);
+    cluster->add_nodes()->set_cloud_unique_id("canonical-owner-node");
+    txn->put(instance_key({test_instance_id}), identity.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    StartTabletJobRequest req;
+    req.set_cloud_unique_id("canonical-owner-node");
+    req.mutable_job()->mutable_idx()->set_tablet_id(tablet_id);
+    auto* compaction = req.mutable_job()->add_compaction();
+    compaction->set_id("canonical-owner-job");
+    compaction->set_initiator("be");
+    compaction->set_base_compaction_cnt(0);
+    compaction->set_cumulative_compaction_cnt(0);
+    compaction->set_type(TabletCompactionJobPB::EMPTY_CUMULATIVE);
+    compaction->set_expiration(time(nullptr) + 30);
+    compaction->set_lease(time(nullptr) + 20);
+    StartTabletJobResponse res;
+    brpc::Controller cntl;
+    meta_service->start_tablet_job(&cntl, &req, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+
+    FinishTabletJobResponse finish_res;
+    finish_compaction_job(meta_service.get(), tablet_id, "canonical-owner-job", "be", 0, 0,
+                          TabletCompactionJobPB::EMPTY_CUMULATIVE, finish_res);
+    ASSERT_EQ(finish_res.status().code(), MetaServiceCode::OK) << finish_res.status().msg();
+    EXPECT_EQ(finish_res.stats().last_active_cluster_id(), "canonical-owner");
+    EXPECT_EQ(finish_res.stats().last_active_time_ms(), 12345);
+
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string aggregate_val;
+    ASSERT_EQ(txn->get(aggregate_key, &aggregate_val), TxnErrorCode::TXN_OK);
+    ASSERT_TRUE(aggregate.ParseFromString(aggregate_val));
+    EXPECT_EQ(aggregate.last_active_cluster_id(), "canonical-owner");
+    EXPECT_EQ(aggregate.last_active_time_ms(), 12345);
+
+    TabletStatsPB compact_stats;
+    Versionstamp versionstamp;
+    ASSERT_EQ(versioned::document_get(
+                      txn.get(), versioned::tablet_compact_stats_key({test_instance_id, tablet_id}),
+                      &compact_stats, &versionstamp),
+              TxnErrorCode::TXN_OK);
+    EXPECT_FALSE(compact_stats.has_last_active_cluster_id());
+    EXPECT_FALSE(compact_stats.has_last_active_time_ms());
+}
+
 TEST(MetaServiceJobVersionedReadTest, SchemaChangeJobTest) {
     auto meta_service = get_meta_service(false);
     std::string instance_id = "test_cloud_instance_id";
@@ -1500,6 +1725,43 @@ TEST(MetaServiceJobVersionedReadTest, SchemaChangeJobTest) {
         insert_rowset(meta_service.get(), 1, "commit_rowset_1", table_id, partition_id, tablet_id);
         insert_rowset(meta_service.get(), 1, "commit_rowset_2", table_id, partition_id, tablet_id);
         insert_rowset(meta_service.get(), 1, "commit_rowset_3", table_id, partition_id, tablet_id);
+    }
+
+    constexpr int64_t last_active_time_ms = 123456789;
+    constexpr int64_t last_active_status_mtime_ms = 987654321;
+    {
+        // Model a cloned instance whose old-tablet owner exists only in the ancestor's versioned
+        // load document. There is deliberately no current-instance aggregate or load document,
+        // so schema change must use CloneChainReader rather than a local fallback.
+        const std::string source_instance_id = "test_cloud_source_instance_id";
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        const auto stats_key =
+                stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
+        txn->remove(stats_key);
+        versioned_remove_all(txn.get(), versioned::tablet_load_stats_key({instance_id, tablet_id}));
+
+        TabletStatsPB source_load_stats;
+        source_load_stats.set_last_active_cluster_id("cluster_a");
+        source_load_stats.set_last_active_time_ms(last_active_time_ms);
+        source_load_stats.set_last_active_cluster_status(ClusterStatus::SUSPENDED);
+        source_load_stats.set_last_active_cluster_status_mtime_ms(last_active_status_mtime_ms);
+        ASSERT_TRUE(versioned::document_put(
+                txn.get(), versioned::tablet_load_stats_key({source_instance_id, tablet_id}),
+                std::move(source_load_stats)));
+
+        std::string current_instance_value;
+        ASSERT_EQ(txn->get(instance_key({instance_id}), &current_instance_value),
+                  TxnErrorCode::TXN_OK);
+        InstanceInfoPB current_instance;
+        ASSERT_TRUE(current_instance.ParseFromString(current_instance_value));
+        current_instance.set_source_instance_id(source_instance_id);
+        current_instance.set_source_snapshot_id(
+                SnapshotManager::serialize_snapshot_id(Versionstamp::max()));
+        txn->put(instance_key({instance_id}), current_instance.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
+                  MetaServiceCode::OK);
     }
 
     auto get_tablet_stats = [&](int64_t tid) -> TabletStatsPB {
@@ -1569,8 +1831,47 @@ TEST(MetaServiceJobVersionedReadTest, SchemaChangeJobTest) {
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
     }
 
+    {
+        // The rowset commits above materialize a current-instance load document. Remove it (and
+        // the aggregate key) after every input write so the schema-change finish below can obtain
+        // the old-tablet owner only by following the configured clone chain to the ancestor.
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        const std::string aggregate_key =
+                stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
+        const std::string child_load_key =
+                versioned::tablet_load_stats_key({instance_id, tablet_id});
+        txn->remove(aggregate_key);
+        versioned_remove_all(txn.get(), child_load_key);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string value;
+        EXPECT_EQ(txn->get(aggregate_key, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+        TabletStatsPB child_load_stats;
+        EXPECT_EQ(versioned::document_get(txn.get(), child_load_key, &child_load_stats, nullptr),
+                  TxnErrorCode::TXN_KEY_NOT_FOUND);
+    }
+
     auto old_tablet_stats_pb = get_tablet_stats(tablet_id);
     auto new_tablet_stats_pb = get_tablet_stats(new_tablet_id);
+    const std::string new_load_stats_key =
+            versioned::tablet_load_stats_key({instance_id, new_tablet_id});
+    auto count_new_load_stats_versions = [&]() {
+        std::unique_ptr<Transaction> txn;
+        EXPECT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::unique_ptr<RangeGetIterator> it;
+        EXPECT_EQ(txn->get(encode_versioned_key(new_load_stats_key, Versionstamp::min()),
+                           encode_versioned_key(new_load_stats_key, Versionstamp::max()), &it),
+                  TxnErrorCode::TXN_OK);
+        size_t count = 0;
+        while (it->has_next()) {
+            it->next();
+            ++count;
+        }
+        return count;
+    };
+    const size_t new_load_stats_versions = count_new_load_stats_versions();
 
     int64_t alter_version = output_rowsets.back().end_version();
     {
@@ -1633,6 +1934,42 @@ TEST(MetaServiceJobVersionedReadTest, SchemaChangeJobTest) {
                           req.job().schema_change().segment_size_output_rowsets());
         EXPECT_EQ(new_stats.cumulative_point(),
                   req.job().schema_change().output_cumulative_point());
+        // The new tablet inherits the old owner through the response and the aggregate key.
+        EXPECT_EQ(res.stats().last_active_cluster_id(), "cluster_a");
+        EXPECT_EQ(res.stats().last_active_time_ms(), last_active_time_ms);
+        EXPECT_EQ(res.stats().last_active_cluster_status(), ClusterStatus::SUSPENDED);
+        EXPECT_EQ(res.stats().last_active_cluster_status_mtime_ms(), last_active_status_mtime_ms);
+
+        // Schema change must not write a new load stats version: it would shadow the counters a
+        // pending lazy commit writes later at its older reserved versionstamp.
+        EXPECT_EQ(count_new_load_stats_versions(), new_load_stats_versions);
+
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+
+        TabletStatsPB versioned_compact_stats;
+        ASSERT_EQ(versioned::document_get(
+                          txn.get(),
+                          versioned::tablet_compact_stats_key({instance_id, new_tablet_id}),
+                          &versioned_compact_stats, nullptr),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_FALSE(versioned_compact_stats.has_last_active_cluster_id());
+        EXPECT_FALSE(versioned_compact_stats.has_last_active_time_ms());
+        EXPECT_FALSE(versioned_compact_stats.has_last_active_cluster_status());
+        EXPECT_FALSE(versioned_compact_stats.has_last_active_cluster_status_mtime_ms());
+
+        std::string aggregate_value;
+        ASSERT_EQ(txn->get(stats_tablet_key(
+                                   {instance_id, table_id, index_id, partition_id, new_tablet_id}),
+                           &aggregate_value),
+                  TxnErrorCode::TXN_OK);
+        TabletStatsPB aggregate_stats;
+        ASSERT_TRUE(aggregate_stats.ParseFromString(aggregate_value));
+        EXPECT_EQ(aggregate_stats.last_active_cluster_id(), "cluster_a");
+        EXPECT_EQ(aggregate_stats.last_active_time_ms(), last_active_time_ms);
+        EXPECT_EQ(aggregate_stats.last_active_cluster_status(), ClusterStatus::SUSPENDED);
+        EXPECT_EQ(aggregate_stats.last_active_cluster_status_mtime_ms(),
+                  last_active_status_mtime_ms);
     }
 
     {
@@ -3817,6 +4154,22 @@ TEST(MetaServiceJobTest, SchemaChangeJobTest) {
         ASSERT_EQ(res.status().code(), MetaServiceCode::JOB_ALREADY_SUCCESS);
     }
 
+    constexpr int64_t last_active_time_ms = 123456789;
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        auto stats_key =
+                stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
+        std::string stats_val;
+        ASSERT_EQ(txn->get(stats_key, &stats_val), TxnErrorCode::TXN_OK);
+        TabletStatsPB stats;
+        ASSERT_TRUE(stats.ParseFromString(stats_val));
+        stats.set_last_active_cluster_id("cluster_a");
+        stats.set_last_active_time_ms(last_active_time_ms);
+        txn->put(stats_key, stats.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
     // commit schema_change job with txn_ids
     {
         int64_t new_tablet_id = 24;
@@ -3856,6 +4209,8 @@ TEST(MetaServiceJobTest, SchemaChangeJobTest) {
         EXPECT_EQ(tablet_stats.data_size(), 50000);
         EXPECT_EQ(tablet_stats.index_size(), 25000);
         EXPECT_EQ(tablet_stats.segment_size(), 25000);
+        EXPECT_EQ(tablet_stats.last_active_cluster_id(), "cluster_a");
+        EXPECT_EQ(tablet_stats.last_active_time_ms(), last_active_time_ms);
 
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);

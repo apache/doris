@@ -447,9 +447,10 @@ public:
     // @return Status::OK() if successfully applied, error otherwise
     void apply_visible_pending_rowsets();
 
-    void try_make_committed_rs_visible(int64_t txn_id, int64_t visible_version,
+    // Returns whether this BE committed a rowset that changes the data of the tablet in the txn.
+    bool try_make_committed_rs_visible(int64_t txn_id, int64_t visible_version,
                                        int64_t version_update_time_ms);
-    void try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t visible_version,
+    bool try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t visible_version,
                                                int64_t version_update_time_ms);
 
     void clear_unused_visible_pending_rowsets();

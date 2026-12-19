@@ -37,6 +37,7 @@
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
 #include "meta-service/meta_service_helper.h"
+#include "meta-service/meta_service_tablet_stats.h"
 #include "meta-store/document_message.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
@@ -1233,6 +1234,244 @@ TEST(MetaServiceVersionedReadTest, GetRowsetMetas) {
     }
 
     LOG(INFO) << "GetRowsetMetas test completed successfully";
+}
+
+// Registers a compute cluster with one node in the instance, so that loads committed by that node
+// make the cluster the owner of the tablets they write.
+static void add_compute_cluster(MetaServiceProxy* service, const std::string& instance_id,
+                                const std::string& cluster_id, const std::string& cloud_unique_id) {
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    ASSERT_EQ(txn->get(instance_key(instance_id), &value), TxnErrorCode::TXN_OK);
+    InstanceInfoPB instance;
+    ASSERT_TRUE(instance.ParseFromString(value));
+    auto* cluster = instance.add_clusters();
+    cluster->set_cluster_id(cluster_id);
+    cluster->set_type(ClusterPB::COMPUTE);
+    cluster->add_nodes()->set_cloud_unique_id(cloud_unique_id);
+    txn->put(instance_key(instance_id), instance.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+}
+
+// Loads one rowset into the tablet from the BE with the given cloud_unique_id.
+static void load_rowset_from(MetaServiceProxy* service, int64_t db_id, int64_t table_id,
+                             int64_t partition_id, int64_t tablet_id,
+                             const std::string& cloud_unique_id) {
+    brpc::Controller cntl;
+    BeginTxnRequest begin_req;
+    BeginTxnResponse begin_res;
+    begin_req.set_cloud_unique_id(cloud_unique_id);
+    auto* txn_info = begin_req.mutable_txn_info();
+    txn_info->set_db_id(db_id);
+    txn_info->set_label(fmt::format("load_from_{}_{}", cloud_unique_id, tablet_id));
+    txn_info->add_table_ids(table_id);
+    txn_info->set_timeout_ms(36000);
+    service->begin_txn(&cntl, &begin_req, &begin_res, nullptr);
+    ASSERT_EQ(begin_res.status().code(), MetaServiceCode::OK) << begin_res.status().msg();
+
+    auto rowset = create_rowset(begin_res.txn_id(), tablet_id, partition_id, -1, 100);
+    for (bool prepare : {true, false}) {
+        brpc::Controller rowset_cntl;
+        CreateRowsetRequest req;
+        CreateRowsetResponse res;
+        req.set_cloud_unique_id(cloud_unique_id);
+        req.mutable_rowset_meta()->CopyFrom(rowset);
+        if (prepare) {
+            service->prepare_rowset(&rowset_cntl, &req, &res, nullptr);
+        } else {
+            service->commit_rowset(&rowset_cntl, &req, &res, nullptr);
+        }
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+    }
+
+    brpc::Controller commit_cntl;
+    CommitTxnRequest commit_req;
+    CommitTxnResponse commit_res;
+    commit_req.set_cloud_unique_id(cloud_unique_id);
+    commit_req.set_db_id(db_id);
+    commit_req.set_txn_id(begin_res.txn_id());
+    service->commit_txn(&commit_cntl, &commit_req, &commit_res, nullptr);
+    ASSERT_EQ(commit_res.status().code(), MetaServiceCode::OK) << commit_res.status().msg();
+}
+
+static GetRowsetResponse get_rowsets(MetaServiceProxy* service, int64_t db_id, int64_t table_id,
+                                     int64_t index_id, int64_t partition_id, int64_t tablet_id) {
+    brpc::Controller cntl;
+    GetRowsetRequest req;
+    GetRowsetResponse res;
+    req.set_cloud_unique_id("writer-node");
+    auto* idx = req.mutable_idx();
+    idx->set_db_id(db_id);
+    idx->set_table_id(table_id);
+    idx->set_index_id(index_id);
+    idx->set_partition_id(partition_id);
+    idx->set_tablet_id(tablet_id);
+    req.set_start_version(0);
+    req.set_end_version(-1);
+    req.set_base_compaction_cnt(0);
+    req.set_cumulative_compaction_cnt(0);
+    req.set_cumulative_point(2);
+    service->get_rowset(&cntl, &req, &res, nullptr);
+    return res;
+}
+
+// Rewrites the owner of a stats document: the aggregate stats key, or a versioned document.
+static void set_owner(MetaServiceProxy* service, const std::string& key, bool versioned,
+                      const std::string& owner, int64_t time_ms) {
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    TabletStatsPB stats;
+    if (versioned) {
+        ASSERT_EQ(versioned::document_get(txn.get(), key, &stats, nullptr), TxnErrorCode::TXN_OK);
+    } else {
+        std::string value;
+        ASSERT_EQ(txn->get(key, &value), TxnErrorCode::TXN_OK);
+        ASSERT_TRUE(stats.ParseFromString(value));
+    }
+    if (owner.empty()) {
+        stats.clear_last_active_cluster_id();
+        stats.clear_last_active_time_ms();
+    } else {
+        stats.set_last_active_cluster_id(owner);
+        stats.set_last_active_time_ms(time_ms);
+    }
+    if (versioned) {
+        ASSERT_TRUE(versioned::document_put(txn.get(), key, std::move(stats)));
+    } else {
+        txn->put(key, stats.SerializeAsString());
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+}
+
+// GoogleTest assertions inflate this linear test's complexity metric.
+TEST(MetaServiceVersionedReadTest, // NOLINT(readability-function-cognitive-complexity)
+     GetRowsetReturnsLastActiveCluster) {
+    auto service = get_meta_service(false);
+    std::string instance_id = "get_rowset_last_active_cluster_instance";
+    constexpr int64_t db_id = 1;
+    constexpr int64_t table_id = 2;
+    constexpr int64_t index_id = 3;
+    constexpr int64_t partition_id = 4;
+    constexpr int64_t tablet_id = 5;
+
+    MOCK_GET_INSTANCE_ID(instance_id);
+    create_and_refresh_instance(service.get(), instance_id);
+    ASSERT_NO_FATAL_FAILURE(
+            add_compute_cluster(service.get(), instance_id, "write_cluster_id", "writer-node"));
+    create_tablet(service.get(), table_id, index_id, partition_id, tablet_id);
+    ASSERT_NO_FATAL_FAILURE(load_rowset_from(service.get(), db_id, table_id, partition_id,
+                                             tablet_id, "writer-node"));
+
+    const std::string aggregate_key =
+            stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
+    const std::string load_key = versioned::tablet_load_stats_key({instance_id, tablet_id});
+    const std::string compact_key = versioned::tablet_compact_stats_key({instance_id, tablet_id});
+
+    // The load writes the owner into the versioned load stats and the aggregate stats.
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        TabletStatsPB load_stats;
+        ASSERT_EQ(versioned::document_get(txn.get(), load_key, &load_stats, nullptr),
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(load_stats.last_active_cluster_id(), "write_cluster_id");
+        EXPECT_GT(load_stats.last_active_time_ms(), 0);
+    }
+    auto response = get_rowsets(service.get(), db_id, table_id, index_id, partition_id, tablet_id);
+    ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+    EXPECT_EQ(response.stats().last_active_cluster_id(), "write_cluster_id");
+    EXPECT_GT(response.stats().last_active_time_ms(), 0);
+
+    // Heavy schema change records the owner only in the aggregate stats, which overlays the
+    // versioned owner.
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), aggregate_key, false, "aggregate-owner", 20));
+    response = get_rowsets(service.get(), db_id, table_id, index_id, partition_id, tablet_id);
+    ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+    EXPECT_EQ(response.stats().last_active_cluster_id(), "aggregate-owner");
+    EXPECT_EQ(response.stats().last_active_time_ms(), 20);
+
+    // Without an aggregate owner the versioned owner is used.
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), aggregate_key, false, "", 0));
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), load_key, true, "versioned-owner", 30));
+    response = get_rowsets(service.get(), db_id, table_id, index_id, partition_id, tablet_id);
+    ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+    EXPECT_EQ(response.stats().last_active_cluster_id(), "versioned-owner");
+    EXPECT_EQ(response.stats().last_active_time_ms(), 30);
+
+    // The owner is load metadata: an owner in the compact stats must not leak.
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), load_key, true, "", 0));
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), compact_key, true, "compact-owner", 40));
+    response = get_rowsets(service.get(), db_id, table_id, index_id, partition_id, tablet_id);
+    ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+    EXPECT_FALSE(response.stats().has_last_active_cluster_id());
+    EXPECT_FALSE(response.stats().has_last_active_time_ms());
+}
+
+// GoogleTest assertions inflate this linear test's complexity metric.
+TEST(MetaServiceVersionedReadTest, // NOLINT(readability-function-cognitive-complexity)
+     FixVersionedTabletStatsPreservesOwnerLayout) {
+    auto service = get_meta_service(false);
+    const std::string instance_id = "fix_versioned_tablet_stats_owner_layout";
+    constexpr int64_t db_id = 21;
+    constexpr int64_t table_id = 22;
+    constexpr int64_t index_id = 23;
+    constexpr int64_t partition_id = 24;
+    constexpr int64_t tablet_id = 25;
+
+    MOCK_GET_INSTANCE_ID(instance_id);
+    create_and_refresh_instance(service.get(), instance_id);
+    ASSERT_NO_FATAL_FAILURE(
+            add_compute_cluster(service.get(), instance_id, "initial-owner", "writer-node"));
+    create_tablet(service.get(), table_id, index_id, partition_id, tablet_id);
+    ASSERT_NO_FATAL_FAILURE(load_rowset_from(service.get(), db_id, table_id, partition_id,
+                                             tablet_id, "writer-node"));
+
+    const std::string aggregate_key =
+            stats_tablet_key({instance_id, table_id, index_id, partition_id, tablet_id});
+    const std::string compact_key = versioned::tablet_compact_stats_key({instance_id, tablet_id});
+    const std::string load_key = versioned::tablet_load_stats_key({instance_id, tablet_id});
+    ASSERT_NO_FATAL_FAILURE(
+            set_owner(service.get(), aggregate_key, false, "canonical-owner", 1234));
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), load_key, true, "stale-load-owner", 1));
+    ASSERT_NO_FATAL_FAILURE(set_owner(service.get(), compact_key, true, "stale-compact-owner", 2));
+
+    TabletIndexPB idx;
+    idx.set_table_id(table_id);
+    idx.set_index_id(index_id);
+    idx.set_partition_id(partition_id);
+    idx.set_tablet_id(tablet_id);
+    auto [code, msg] = fix_versioned_tablet_stats_internal(
+            service->txn_kv().get(), instance_id, idx, true, true, service->resource_mgr().get());
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+
+    // The repair keeps the effective owner in the load stats and never in the compact stats.
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    ASSERT_EQ(txn->get(aggregate_key, &value), TxnErrorCode::TXN_OK);
+    TabletStatsPB aggregate_stats;
+    ASSERT_TRUE(aggregate_stats.ParseFromString(value));
+    EXPECT_EQ(aggregate_stats.last_active_cluster_id(), "canonical-owner");
+    EXPECT_EQ(aggregate_stats.last_active_time_ms(), 1234);
+
+    TabletStatsPB compact_stats;
+    ASSERT_EQ(versioned::document_get(txn.get(), compact_key, &compact_stats, nullptr),
+              TxnErrorCode::TXN_OK);
+    EXPECT_FALSE(compact_stats.has_last_active_cluster_id());
+    EXPECT_FALSE(compact_stats.has_last_active_time_ms());
+
+    TabletStatsPB load_stats;
+    ASSERT_EQ(versioned::document_get(txn.get(), load_key, &load_stats, nullptr),
+              TxnErrorCode::TXN_OK);
+    EXPECT_EQ(load_stats.last_active_cluster_id(), "canonical-owner");
+    EXPECT_EQ(load_stats.last_active_time_ms(), 1234);
+    EXPECT_EQ(load_stats.data_size(), 0);
+    EXPECT_EQ(load_stats.num_rows(), 0);
+    EXPECT_EQ(load_stats.num_rowsets(), 0);
+    EXPECT_EQ(load_stats.num_segments(), 0);
+    EXPECT_EQ(load_stats.index_size(), 0);
+    EXPECT_EQ(load_stats.segment_size(), 0);
 }
 
 TEST(MetaServiceVersionedReadTest, UpdateTablet) {
