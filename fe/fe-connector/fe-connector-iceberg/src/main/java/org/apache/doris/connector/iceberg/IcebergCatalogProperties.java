@@ -111,6 +111,18 @@ public final class IcebergCatalogProperties {
         return supportsViewDialectMode() && IcebergViewProperties.dialectModeEnabled(raw);
     }
 
+    /**
+     * Whether this catalog writes SQL into Iceberg views ({@code ALTER VIEW ... ADD/MODIFY DIALECT}): an HMS catalog in
+     * dialect mode. Iceberg's HMS commit compares the view's metadata location, so a version validated by Doris cannot
+     * overwrite one that another writer committed meanwhile, as long as the comparison is atomic: under the metastore
+     * lock Iceberg takes by default, or, with that lock disabled, on a metastore that checks the expected location
+     * ({@link IcebergViewDialectWriter}). A REST commit asserts only the view's UUID, which every version of the view
+     * shares, so REST catalogs only read views.
+     */
+    boolean viewDialectWritesEnabled() {
+        return TYPE_HMS.equals(flavor) && viewDialectModeEnabled();
+    }
+
     /** Whether this Iceberg HMS catalog also lists and reads traditional Hive views. */
     boolean hiveViewsEnabled() {
         return TYPE_HMS.equals(flavor) && IcebergViewProperties.hiveViewsEnabled(raw);

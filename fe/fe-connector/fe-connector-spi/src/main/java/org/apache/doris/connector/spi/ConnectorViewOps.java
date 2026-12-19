@@ -34,6 +34,8 @@ import java.util.List;
  *     already include views. A metastore listing that returns views alongside tables needs nothing here; a
  *     catalog that keeps views in a separate namespace does.</li>
  * <li>{@link #dropView} — only for {@code DROP VIEW} support.</li>
+ * <li>{@link #alterViewDialect} — only for {@code ALTER VIEW ... ADD/MODIFY DIALECT}, which the engine runs only for
+ *     a connector declaring {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}.</li>
  * </ul>
  */
 public interface ConnectorViewOps {
@@ -103,5 +105,20 @@ public interface ConnectorViewOps {
     @ConnectorMustImplement(when = "the connector supports DROP VIEW")
     default void dropView(ConnectorSession session, String dbName, String viewName) {
         throw new DorisConnectorException("DROP VIEW not supported");
+    }
+
+    /**
+     * Writes one dialect's SQL into a new version of the named view, as {@link ConnectorViewDialectChange} describes.
+     * The engine calls it only for connectors declaring {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}, after
+     * it has validated the SQL against {@code change.base()}. It fails with a {@link DorisConnectorException} that
+     * says why when the view is no longer at that version, when another engine changed the view while the commit ran,
+     * or when the outcome of the commit is unknown; in none of these cases does it retry.
+     *
+     * @throws DorisConnectorException if the connector does not support it, or the view could not be changed
+     */
+    @ConnectorMustImplement(when = "the connector declares SUPPORTS_VIEW_DIALECT_WRITE")
+    default void alterViewDialect(ConnectorSession session, String dbName, String viewName,
+            ConnectorViewDialectChange change) {
+        throw new DorisConnectorException("ALTER VIEW ... DIALECT not supported");
     }
 }
