@@ -204,14 +204,12 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(
                     direct_heads_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
                 }
             }
-            if (stats->range < rows) {
-                const size_t null_group = keep_null_key ? 1 : 0;
-                max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
-                // An all-NULL prefix (range == 0) does not qualify for direct mapping.
-                // Recovered blocks lack mock row 0 until the inner sink prepends it.
-                const size_t build_slots = block.rows() + (1 - first_row);
-                dense = stats->range > 0 && use_dense_asof_grouping(build_slots, stats->range + 1);
-            }
+            const size_t null_group = keep_null_key ? 1 : 0;
+            max_groups = std::min(eligible_rows, pending_rows + stats->range + null_group);
+            // An all-NULL prefix (range == 0) does not qualify for direct mapping.
+            // Recovered blocks lack mock row 0 until the inner sink prepends it.
+            const size_t build_slots = block.rows() + (1 - first_row);
+            dense = stats->range > 0 && use_dense_asof_grouping(build_slots, stats->range + 1);
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();

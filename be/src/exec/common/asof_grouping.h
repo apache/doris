@@ -81,11 +81,16 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
     const auto last = static_cast<uint32_t>(buckets.size() - 1);
     if constexpr (DirectMapping) {
         if (use_dense_asof_grouping(buckets.size(), null_bucket)) {
-            // Reuse heads as counts before assigning one-based group IDs. Store
-            // count + 1 so a key with only NULL times still has an empty group.
-            for (uint32_t row = 1; row <= last; ++row) {
-                auto& count = heads[buckets[row]];
-                count += (count == 0) + (!time_nulls || !time_nulls[row]);
+            // Reuse heads as counts before assigning one-based group IDs.
+            // Rows with NULL ASOF times can never match, so omit them entirely.
+            if (time_nulls) {
+                for (uint32_t row = 1; row <= last; ++row) {
+                    heads[buckets[row]] += !time_nulls[row];
+                }
+            } else {
+                for (uint32_t row = 1; row <= last; ++row) {
+                    ++heads[buckets[row]];
+                }
             }
             if (!_keep_null_key) {
                 heads[null_bucket] = 0;
@@ -97,14 +102,26 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
             groups.reserve(num_groups);
             for (auto& head : heads) {
                 if (head != 0) {
-                    groups.emplace_back().entries.reserve(head - 1);
+                    groups.emplace_back().entries.reserve(head);
                     head = static_cast<uint32_t>(groups.size());
                 }
             }
-            for (uint32_t row = last; row != 0; --row) {
-                const auto id = heads[buckets[row]];
-                if (id != 0 && (!time_nulls || !time_nulls[row])) {
-                    groups[id - 1].add_row(read_value(row), row);
+            if (time_nulls) {
+                for (uint32_t row = last; row != 0; --row) {
+                    if (time_nulls[row]) {
+                        continue;
+                    }
+                    const auto id = heads[buckets[row]];
+                    if (id != 0) {
+                        groups[id - 1].add_row(read_value(row), row);
+                    }
+                }
+            } else {
+                for (uint32_t row = last; row != 0; --row) {
+                    const auto id = heads[buckets[row]];
+                    if (id != 0) {
+                        groups[id - 1].add_row(read_value(row), row);
+                    }
                 }
             }
             return;
@@ -116,6 +133,9 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
     // Append colliding keys at the tail so the first-encountered key stays at
     // the bucket head for subsequent build rows and probes.
     for (uint32_t row = last; row != 0; --row) {
+        if (time_nulls && time_nulls[row]) {
+            continue;
+        }
         const uint32_t bucket = buckets[row];
         if (!_keep_null_key && bucket == null_bucket) {
             continue;
@@ -146,14 +166,11 @@ void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const 
             groups.emplace_back();
             head = id = static_cast<uint32_t>(groups.size());
         }
-        if (!time_nulls || !time_nulls[row]) {
-            groups[id - 1].add_row(read_value(row), row);
-        }
+        groups[id - 1].add_row(read_value(row), row);
     }
 }
 
-// Account for retained capacity as we finalize each group. For example, a
-// group with only NULL times occupies a group slot but has no search arrays.
+// Account for retained capacity as we finalize each group.
 template <typename IntType>
 size_t finalize_asof_groups(AsofIndexGroups<IntType>& groups) {
     auto bytes = [](const auto& v) { return v.capacity() * sizeof(v[0]); };

@@ -183,7 +183,7 @@ TEST(AsofIndexReservationTest, HashedGroupsGrowPastCapacity) {
     EXPECT_GT(estimate_asof_index_bytes<int64_t>(200000000, 1, true), UINT32_MAX);
 }
 
-TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) {
+TEST(AsofDenseGroupingTest, MatchesChainOrderAndSkipsGroupsWithOnlyNullTimes) {
     // Pad to the counting threshold with NULL equality keys. Bucket 6 is
     // reserved for NULL, and 0 is the out-of-range probe bucket.
     constexpr size_t rows = 1U << 18;
@@ -202,9 +202,10 @@ TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) 
 
     EXPECT_EQ(table.get_byte_size(), bytes);
     EXPECT_TRUE(table.asof_key_links.empty());
-    EXPECT_EQ(table.get_first(), (DorisVector<uint32_t> {0, 1, 0, 2, 0, 3, 0, 0}));
-    ASSERT_EQ(groups.size(), 3);
-    EXPECT_EQ(groups.capacity(), 3U);
+    // Bucket 5 only has NULL timestamps, so it does not allocate a group slot.
+    EXPECT_EQ(table.get_first(), (DorisVector<uint32_t> {0, 1, 0, 2, 0, 0, 0, 0}));
+    ASSERT_EQ(groups.size(), 2);
+    EXPECT_EQ(groups.capacity(), 2U);
     ASSERT_EQ(groups[0].entries.size(), 1);
     EXPECT_EQ(groups[0].entries[0].row_index, 5);
     EXPECT_EQ(groups[0].entries[0].asof_value, 20);
@@ -215,7 +216,6 @@ TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) 
     EXPECT_EQ(groups[1].entries[0].asof_value, 50);
     EXPECT_EQ(groups[1].entries[1].asof_value, 40);
     EXPECT_EQ(groups[1].entries[2].asof_value, 40);
-    EXPECT_TRUE(groups[2].entries.empty());
 }
 
 TEST(AsofDenseGroupingTest, NonNullableTimesAndHighKeys) {
@@ -241,17 +241,17 @@ TEST(AsofDenseGroupingTest, NonNullableTimesAndHighKeys) {
     EXPECT_EQ(groups[1].row_indexes, (DorisVector<uint32_t> {2}));
 }
 
-TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndNullTimes) {
-    // Bucket zero is a real hash bucket. Even the representative row (5)
-    // can have a NULL time, while other rows for the same key are valid.
-    const std::array<uint32_t, 7> keys {0, 11, 21, 11, 21, 11, 0};
+TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndSkipNullTimes) {
+    // Bucket zero is a real hash bucket. NULL-time rows (row 5 for key 11 and
+    // row 6 for key 31) are skipped without allocating empty groups or links.
+    const std::array<uint32_t, 8> keys {0, 11, 21, 11, 21, 11, 31, 0};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
     table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
     table.init_asof_build(keys.data(), false);
     const auto null_bucket = table.get_bucket_size();
-    const std::array<uint32_t, 7> buckets {0, 0, 0, 0, 0, 0, null_bucket};
-    const std::array<uint8_t, 7> time_nulls {1, 0, 0, 0, 0, 1, 0};
-    const std::array<uint64_t, 7> values {0, 10, 11, 10, 12, 0, 13};
+    const std::array<uint32_t, 8> buckets {0, 0, 0, 0, 0, 0, 0, null_bucket};
+    const std::array<uint8_t, 8> time_nulls {1, 0, 0, 0, 0, 1, 1, 0};
+    const std::array<uint64_t, 8> values {0, 10, 11, 10, 12, 0, 99, 13};
     AsofIndexGroups<uint64_t> groups;
     const auto bytes = table.get_byte_size();
     table.asof_key_links.reserve(8); // Count spare capacity as well as the two live links.
@@ -265,15 +265,52 @@ TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndNullTimes) {
     table.pre_build_idxs(heads);
     EXPECT_EQ(heads[1], 0);
     EXPECT_EQ(heads[2], 0);
-    EXPECT_EQ(table.find_asof_group(heads[0], 11U), 1);
-    EXPECT_EQ(table.find_asof_group(heads[0], 21U), 2);
+    // Reverse scan encounters valid row 4 (key 21) first, then valid row 3 (key 11);
+    // key 31 only has a NULL timestamp so it is absent from both links and groups.
+    EXPECT_EQ(table.find_asof_group(heads[0], 21U), 1);
+    EXPECT_EQ(table.find_asof_group(heads[0], 11U), 2);
     EXPECT_EQ(table.find_asof_group(heads[0], 31U), 0);
-    ASSERT_EQ(groups[0].entries.size(), 2);
-    EXPECT_EQ(groups[0].entries[0].row_index, 3);
-    EXPECT_EQ(groups[0].entries[1].row_index, 1);
-    groups[1].sort_and_finalize();
-    EXPECT_EQ((groups[1].find_best_match<true, false>(11)), 2);
-    EXPECT_EQ((groups[1].find_best_match<false, true>(11)), 4);
+    ASSERT_EQ(groups[1].entries.size(), 2);
+    EXPECT_EQ(groups[1].entries[0].row_index, 3);
+    EXPECT_EQ(groups[1].entries[1].row_index, 1);
+    groups[0].sort_and_finalize();
+    EXPECT_EQ((groups[0].find_best_match<true, false>(11)), 2);
+    EXPECT_EQ((groups[0].find_best_match<false, true>(11)), 4);
+}
+
+TEST(AsofHashedGroupingTest, AllNullTimesProduceNoGroups) {
+    // Dense path: all rows have NULL timestamps -> zero groups, zero heads.
+    {
+        constexpr size_t rows = 1U << 18;
+        std::vector<uint32_t> buckets(rows, 1);
+        buckets[0] = 0;
+        std::vector<uint8_t> time_nulls(rows, 1);
+        AsofIndexGroups<uint64_t> groups;
+        JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
+        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(rows, 8, true, 4);
+        table.init_asof_build(nullptr, true);
+        table.build_asof_groups(
+                buckets, time_nulls.data(), [](uint32_t) -> uint64_t { return 0; }, groups);
+        EXPECT_TRUE(groups.empty());
+        EXPECT_EQ(groups.capacity(), 0U);
+        EXPECT_EQ(table.get_first(), (DorisVector<uint32_t>(table.get_first().size(), 0)));
+    }
+    // Hashed path with keep_null_key=true: all rows have NULL timestamps -> zero groups and links.
+    {
+        const std::array<uint32_t, 5> keys {0, 11, 21, 0, 11};
+        JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
+        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
+        table.init_asof_build(keys.data(), true);
+        const auto null_bucket = table.get_bucket_size();
+        const std::array<uint32_t, 5> buckets {0, 0, 0, null_bucket, 1};
+        const std::array<uint8_t, 5> time_nulls {1, 1, 1, 1, 1};
+        AsofIndexGroups<uint64_t> groups;
+        table.build_asof_groups(
+                buckets, time_nulls.data(), [](uint32_t) -> uint64_t { return 0; }, groups);
+        EXPECT_TRUE(groups.empty());
+        EXPECT_TRUE(table.asof_key_links.empty());
+        EXPECT_EQ(table.get_first(), (DorisVector<uint32_t>(table.get_first().size(), 0)));
+    }
 }
 
 TEST(AsofHashedGroupingTest, PreservesFirstEncounterOrderOnCollisions) {
