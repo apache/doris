@@ -32,6 +32,7 @@
 #include "testutil/column_helper.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/hash_util.hpp"
 
 namespace doris {
 
@@ -560,6 +561,40 @@ TEST_F(HybridSetTest, DynamicFloatingSetFindsDorisEqualNanPayload) {
     check_type.template operator()<TYPE_FLOAT>(uint32_t {0x7fc00001U}, uint32_t {0x7fc00002U});
     check_type.template operator()<TYPE_DOUBLE>(uint64_t {0x7ff8000000000001ULL},
                                                 uint64_t {0x7ff8000000000002ULL});
+}
+
+TEST_F(HybridSetTest, FloatingDigestWithNaN) {
+    const auto check_type = []<PrimitiveType Type>() {
+        using T = typename HybridSet<Type>::ElementType;
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        const std::array<T, 21> values = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, nan,
+                                          12, 13, 14, 15, 16, 17, 18, 19, 20, 0};
+        HybridSet<Type> forward(false);
+        HybridSet<Type> reverse(false);
+        HybridSet<Type> duplicate_ten(false);
+        for (size_t i = 0; i < values.size(); ++i) {
+            forward.insert(&values[i]);
+            reverse.insert(&values[values.size() - 1 - i]);
+            const T value = values[i] == 0 ? T {10} : values[i];
+            duplicate_ten.insert(&value);
+        }
+        EXPECT_EQ(21, forward.size());
+        EXPECT_EQ(20, duplicate_ten.size());
+
+        // Hash iteration order can differ from insertion order. Check the exact NaN-last sequence.
+        const T sorted[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                            12, 13, 14, 15, 16, 17, 18, 19, 20, nan};
+        const bool contains_null = false;
+        // With a zero CRC seed, the leading zero would leave the hash unchanged.
+        constexpr uint64_t seed = 42;
+        const auto values_hash = HashUtil::crc_hash64(sorted, sizeof(sorted), seed);
+        const auto digest = forward.get_digest(seed);
+        EXPECT_EQ(HashUtil::crc_hash64(&contains_null, sizeof(contains_null), values_hash), digest);
+        EXPECT_EQ(digest, reverse.get_digest(seed));
+        EXPECT_NE(digest, duplicate_ten.get_digest(seed));
+    };
+    check_type.template operator()<TYPE_FLOAT>();
+    check_type.template operator()<TYPE_DOUBLE>();
 }
 
 TEST_F(HybridSetTest, string) {

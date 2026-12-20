@@ -605,6 +605,7 @@ set(CMAKE_CXX_FLAGS "${CXX_COMMON_FLAGS} ${CMAKE_CXX_FLAGS} ${EXTRA_CXX_FLAGS}")
 set(CMAKE_C_FLAGS ${CMAKE_CXX_FLAGS})
 
 add_subdirectory(${CONTRIB_PATH}/h3-cmake ${PROJECT_BINARY_DIR}/h3)
+add_subdirectory(${CONTRIB_PATH}/ipnsort-cmake ${PROJECT_BINARY_DIR}/ipnsort)
 
 # Set include dirs
 include_directories(
@@ -626,6 +627,7 @@ include_directories(
 
 include_directories(
     SYSTEM
+    ${CONTRIB_PATH}/ipnsort
     ${COMMON_SRC_DIR}
     ${GENSRC_DIR}/
     ${THIRDPARTY_DIR}/include
@@ -777,6 +779,7 @@ set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} orc)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} clucene-core-static)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} clucene-shared-static)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} h3)
+set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ipnsort)
 
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ${WL_END_GROUP})
 

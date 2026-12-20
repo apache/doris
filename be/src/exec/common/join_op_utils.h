@@ -23,13 +23,13 @@
 // Everything here depends only on thrift enums and std containers.
 
 #include <gen_cpp/PlanNodes_types.h>
-#include <pdqsort.h>
 
 #include <cstdint>
 #include <variant>
 #include <vector>
 
 #include "common/compiler_util.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -85,8 +85,8 @@ struct AsofIndexGroup {
             return;
         }
         if (entries.size() > 1) {
-            pdqsort(entries.begin(), entries.end(),
-                    [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
+            doris::sort(entries.begin(), entries.end(),
+                        [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
         }
 
         asof_values.resize(entries.size());
