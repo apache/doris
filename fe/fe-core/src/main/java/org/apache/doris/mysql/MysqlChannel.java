@@ -21,6 +21,7 @@ import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
 
@@ -39,6 +40,9 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLException;
@@ -96,6 +100,49 @@ public class MysqlChannel implements BytesChannel {
 
     // mysql flag CLIENT_MULTI_STATEMENTS
     private boolean clientMultiStatements;
+
+    // MySQL compressed protocol (CLIENT_COMPRESS). Negotiated during the handshake, started right after the
+    // response that closes the authentication phase has been flushed: that response still travels plain,
+    // every packet after it is carried in compressed frames. A frame is zlib-compressed on its own: 3-byte
+    // compressed length, 1-byte compressed sequence id, 3-byte uncompressed length (0 = the payload
+    // travelled raw), then the payload, which may hold several packets or part of one. Compression sits
+    // below the packet layer and above TLS.
+    //
+    // Counting follows mysqld (net_serv.cc): while compressed, frames are what is counted. The frame
+    // counter advances with every frame sent or received; the packet counter follows it at every turn
+    // (after each inbound frame, as pkt_nr++ per frame header and pkt_nr = compress_pkt_nr after a flush
+    // do there), and the inner sequence id of an inbound packet is not verified, since a client numbers
+    // them from its own frame count. A reply's packets are numbered monotonically from the frame count,
+    // which is what libmysqlclient, Connector/J and go-sql-driver each expect.
+    protected static final int COMPRESSED_HEADER_LEN = 7;
+    // the MySQL server's threshold: a frame shorter than this is sent raw rather than compressed
+    protected static final int MIN_COMPRESS_LENGTH = 50;
+    // the size of the send buffer: an inbound scratch array larger than this is dropped once the packet it carried
+    // is complete and nothing is left to read, so an idle connection keeps none; an outbound one is dropped by a
+    // later frame that needs no more than this, so only the last frame sent can have left one behind
+    private static final int SCRATCH_RETAIN_BYTES = 2 * 1024 * 1024;
+    // the zlib level negotiated for this connection, or -1 while the client did not ask for compression
+    private int negotiatedCompressionLevel = -1;
+    private volatile boolean compressionActive;
+    // set by close(): a start that races a KILL between the OK flush and the switch becomes a no-op
+    private volatile boolean closed;
+    // guards the compressor and the inflater against a close() from another thread (KILL, idle reaper)
+    private final Object compressionLock = new Object();
+    // the compressed packet sequence id: the frame counter, reset with sequenceId at every command
+    // boundary and advanced by every compressed frame received or sent
+    private int compressedSequenceId;
+    private Deflater deflater;
+    private Inflater inflater;
+    // per-connection scratch, reused frame after frame: the deflate output, the outgoing frame, the
+    // inbound frame and its plain bytes
+    private byte[] deflateBuffer;
+    private ByteBuffer frameBuffer;
+    private byte[] inboundCompressed;
+    private byte[] inboundPlain;
+    // decompressed bytes received and not yet consumed by the packet reader: a view over inboundPlain,
+    // or over inboundCompressed for a frame that travelled raw
+    private ByteBuffer inflated;
+    private ByteBuffer compressedHeaderBuffer;
 
     private ConnectContext context;
 
@@ -170,6 +217,88 @@ public class MysqlChannel implements BytesChannel {
     public void setSequenceId(int sequenceId) {
         this.sequenceId = sequenceId;
         this.wireSequenceId = sequenceId;
+        this.compressedSequenceId = sequenceId;
+    }
+
+    /**
+     * Records that both sides agreed on CLIENT_COMPRESS during the handshake. Nothing changes on the wire
+     * until {@link #startCompressionIfNegotiated()} is called, right after the response that closes the
+     * authentication phase has been flushed: that response still travels plain, every packet after it is
+     * carried in compressed frames (MySQL protocol, Compression).
+     */
+    public void setCompressionNegotiated(int zlibLevel) {
+        this.negotiatedCompressionLevel = Math.max(Deflater.BEST_SPEED,
+                Math.min(Deflater.BEST_COMPRESSION, zlibLevel));
+    }
+
+    /**
+     * Switches to the compressed protocol if it was negotiated. Called once the OK that closes the
+     * authentication phase is on the wire; a login refused after the handshake never gets here, so a
+     * connection torn down at once is neither switched nor counted.
+     */
+    public void startCompressionIfNegotiated() {
+        if (negotiatedCompressionLevel < 0 || compressionActive) {
+            return;
+        }
+        synchronized (compressionLock) {
+            if (closed) {
+                return;
+            }
+            deflater = new Deflater(negotiatedCompressionLevel);
+            inflater = new Inflater();
+        }
+        compressedHeaderBuffer = ByteBuffer.allocate(COMPRESSED_HEADER_LEN);
+        compressionActive = true;
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_MYSQL_COMPRESSED_CONNECTIONS.increase(1L);
+        }
+    }
+
+    public boolean isCompressionActive() {
+        return compressionActive;
+    }
+
+    // Ends the native compressor and inflater. Safe from another thread: a frame in flight finishes
+    // under the lock first, and the owner's next frame then fails as a closed channel.
+    private void releaseCompression() {
+        synchronized (compressionLock) {
+            closed = true;
+            if (deflater != null) {
+                deflater.end();
+                deflater = null;
+            }
+            if (inflater != null) {
+                inflater.end();
+                inflater = null;
+            }
+        }
+    }
+
+    // Returns a scratch array of at least len bytes, reusing the current one when it fits and dropping
+    // an outsized one (kept from a large frame) once a normal-sized frame comes through again.
+    private static byte[] scratch(byte[] buf, int len) {
+        if (buf != null && buf.length > SCRATCH_RETAIN_BYTES && len <= SCRATCH_RETAIN_BYTES) {
+            buf = null;
+        }
+        if (buf == null || buf.length < len) {
+            buf = new byte[Math.max(len, 64 * 1024)];
+        }
+        return buf;
+    }
+
+    private static ByteBuffer scratchBuffer(ByteBuffer buf, int len) {
+        if (buf != null && buf.capacity() > SCRATCH_RETAIN_BYTES && len <= SCRATCH_RETAIN_BYTES) {
+            buf = null;
+        }
+        if (buf == null || buf.capacity() < len) {
+            buf = ByteBuffer.allocate(Math.max(len, 64 * 1024));
+        }
+        buf.clear();
+        return buf;
+    }
+
+    private void accCompressedSequenceId() {
+        compressedSequenceId = (compressedSequenceId + 1) & 0xFF;
     }
 
     public String getRemoteIp() {
@@ -237,11 +366,14 @@ public class MysqlChannel implements BytesChannel {
 
     // Close channel
     public void close() {
+        // the socket first, so a KILL from another thread takes effect at once; the compressor and the
+        // inflater are ended behind it, after any frame in flight has finished with them
         try {
             conn.close();
         } catch (IOException e) {
             LOG.warn("Close channel exception, ignore.");
         }
+        releaseCompression();
     }
 
     // all packet header is not encrypted, packet body is not sure.
@@ -269,6 +401,134 @@ public class MysqlChannel implements BytesChannel {
             return 0;
         }
         return readLen;
+    }
+
+    // Fills dstBuf from the decompressed stream, pulling compressed frames off the wire as it runs dry.
+    // Returns the bytes copied: short when the peer closed the connection mid-frame.
+    private int readAllInflated(ByteBuffer dstBuf) throws IOException {
+        int copied = 0;
+        while (dstBuf.hasRemaining()) {
+            if (inflated == null || !inflated.hasRemaining()) {
+                if (!readCompressedFrame()) {
+                    return copied;
+                }
+            }
+            int n = Math.min(dstBuf.remaining(), inflated.remaining());
+            int oldLimit = inflated.limit();
+            inflated.limit(inflated.position() + n);
+            dstBuf.put(inflated);
+            inflated.limit(oldLimit);
+            copied += n;
+        }
+        return copied;
+    }
+
+    // Reads one compressed frame into `inflated`. False when the peer closed the connection before a whole
+    // frame arrived; a frame out of sequence or that does not inflate to its declared length is an error.
+    private boolean readCompressedFrame() throws IOException {
+        compressedHeaderBuffer.clear();
+        if (readPlaintext(compressedHeaderBuffer) != COMPRESSED_HEADER_LEN) {
+            return false;
+        }
+        byte[] h = compressedHeaderBuffer.array();
+        int compressedLen = (h[0] & 0xFF) | ((h[1] & 0xFF) << 8) | ((h[2] & 0xFF) << 16);
+        int seq = h[3] & 0xFF;
+        int uncompressedLen = (h[4] & 0xFF) | ((h[5] & 0xFF) << 8) | ((h[6] & 0xFF) << 16);
+        if (seq != compressedSequenceId) {
+            LOG.warn("receive compressed packet sequence id[" + seq + "] want to get[" + compressedSequenceId
+                    + "] from " + remoteHostPortString);
+            throw new IOException("Bad compressed packet sequence.");
+        }
+        accCompressedSequenceId();
+        // the packet counter follows the frame counter at every turn (mysqld: pkt_nr++ per frame header),
+        // so the first packet of our reply is numbered from the frames we read
+        sequenceId = compressedSequenceId;
+        wireSequenceId = sequenceId;
+        // a frame is refused at its header, before an array is sized or a payload byte read, when it declares
+        // more than one packet of max_allowed_packet plus that packet's 4-byte header (a frame carrying a single
+        // packet of exactly the limit passes)
+        // with the default limit (16 MiB) no frame can exceed it, so this only bites when the limit was lowered
+        long frameLimit = (long) context.getSessionVariable().getMaxAllowedPacket() + PACKET_HEADER_LEN;
+        if (compressedLen > frameLimit || uncompressedLen > frameLimit) {
+            refusePacketTooLarge();
+        }
+        // the previous frame is used up (readAllInflated reads a frame only then): its view is let go before the
+        // arrays are sized, so its array is never held beside two new ones
+        inflated = null;
+        // both scratch arrays see every frame, so an outsized one is let go even when the next frames
+        // only use the other array
+        inboundCompressed = scratch(inboundCompressed, compressedLen);
+        inboundPlain = scratch(inboundPlain, uncompressedLen);
+        ByteBuffer payload = ByteBuffer.wrap(inboundCompressed, 0, compressedLen);
+        if (readPlaintext(payload) != compressedLen) {
+            return false;
+        }
+        payload.flip();
+        if (uncompressedLen == 0) {
+            inflated = payload;
+        } else {
+            inflate(payload, inboundPlain, uncompressedLen);
+            inflated = ByteBuffer.wrap(inboundPlain, 0, uncompressedLen);
+        }
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_MYSQL_COMPRESSED_RECV_BYTES.increase((long) COMPRESSED_HEADER_LEN + compressedLen);
+        }
+        return true;
+    }
+
+    // Called when a packet is complete: once the frames read hold nothing more, the connection waits for its next
+    // command without an outsized inbound array (the next frame sizes them again).
+    private void releaseInboundScratch() {
+        if (inflated != null && inflated.hasRemaining()) {
+            return;
+        }
+        inflated = null;
+        if (inboundCompressed != null && inboundCompressed.length > SCRATCH_RETAIN_BYTES) {
+            inboundCompressed = null;
+        }
+        if (inboundPlain != null && inboundPlain.length > SCRATCH_RETAIN_BYTES) {
+            inboundPlain = null;
+        }
+    }
+
+    // the bytes the inbound scratch arrays hold on to between packets, for tests
+    int inboundScratchBytes() {
+        return (inboundCompressed == null ? 0 : inboundCompressed.length)
+                + (inboundPlain == null ? 0 : inboundPlain.length);
+    }
+
+    private void inflate(ByteBuffer payload, byte[] out, int uncompressedLen) throws IOException {
+        synchronized (compressionLock) {
+            if (inflater == null) {
+                throw new ConnectionException("Channel closed while reading a compressed packet.");
+            }
+            inflater.reset();
+            inflater.setInput(payload.array(), payload.position(), payload.remaining());
+            int produced = 0;
+            try {
+                while (produced < uncompressedLen) {
+                    int n = inflater.inflate(out, produced, uncompressedLen - produced);
+                    if (n == 0 && (inflater.finished() || inflater.needsInput() || inflater.needsDictionary())) {
+                        break;
+                    }
+                    produced += n;
+                }
+                // the output may fill exactly at the last byte before zlib has seen the trailer: give it
+                // one more call, which must produce nothing and leave the stream finished (adler32 checked)
+                if (produced == uncompressedLen && !inflater.finished() && inflater.inflate(new byte[1]) != 0) {
+                    produced++;
+                }
+            } catch (DataFormatException e) {
+                throw new IOException("Corrupt compressed packet: " + e.getMessage(), e);
+            }
+            if (produced != uncompressedLen) {
+                throw new IOException("Compressed packet inflated to " + produced + " bytes, header declared "
+                        + uncompressedLen);
+            }
+            if (!inflater.finished()) {
+                throw new IOException("Compressed packet ends before its zlib trailer.");
+            }
+        }
     }
 
     @Override
@@ -352,7 +612,9 @@ public class MysqlChannel implements BytesChannel {
             if (readMysqlData(headerByteBuffer) != PACKET_HEADER_LEN) {
                 return null;
             }
-            if (packetId() != sequenceId) {
+            // in compressed mode the counters follow the frames and the inner id is not verified
+            // (see readCompressedFrame), as mysqld does
+            if (!compressionActive && packetId() != sequenceId) {
                 LOG.warn("receive packet sequence id[" + packetId() + "] want to get[" + sequenceId + "]");
                 throw new IOException("Bad packet sequence.");
             }
@@ -361,17 +623,33 @@ public class MysqlChannel implements BytesChannel {
             if (readMysqlData(result) != packetLen) {
                 return null;
             }
-            accSequenceId();
-            wireSequenceId = sequenceId;
+            if (!compressionActive) {
+                accSequenceId();
+                wireSequenceId = sequenceId;
+            }
             if (packetLen != MAX_PHYSICAL_PACKET_LENGTH) {
                 result.flip();
+                if (compressionActive) {
+                    releaseInboundScratch();
+                }
                 return result;
             }
         }
     }
 
-    // TLS records may split a MySQL header or body, or contain several MySQL packets.
+    // The bytes of the packet stream: out of the compressed frames once the compressed protocol is on (frames
+    // come first: over TLS the leftover plaintext of a record belongs to the frame stream), the connection's
+    // plain application bytes otherwise.
     private int readMysqlData(ByteBuffer dst) throws IOException {
+        if (compressionActive) {
+            return readAllInflated(dst);
+        }
+        return readPlaintext(dst);
+    }
+
+    // TLS records may split a MySQL header or body, or contain several MySQL packets.
+    // Compression sits above TLS, so compressed frames are read through this too.
+    private int readPlaintext(ByteBuffer dst) throws IOException {
         if (!isSslMode) {
             return readAll(dst, false);
         }
@@ -423,18 +701,7 @@ public class MysqlChannel implements BytesChannel {
         long required = (long) result.position() + packetLen;
         int maxPacketSize = context.getSessionVariable().getMaxAllowedPacket();
         if (required > maxPacketSize) {
-            String message = ErrorCode.ERR_NET_PACKET_TOO_LARGE.formatErrorMsg();
-            int errorSequenceId = (sequenceId + 1) & 0xff;
-            reset();
-            setSequenceId(errorSequenceId);
-            context.getState().setError(ErrorCode.ERR_NET_PACKET_TOO_LARGE, message);
-            try {
-                MysqlProto.sendResponsePacket(context);
-            } finally {
-                context.setKilled();
-                close();
-            }
-            throw new IOException(message);
+            refusePacketTooLarge();
         }
         if ((result.capacity() - result.position()) < packetLen) {
             long capacity = packetLen < MAX_PHYSICAL_PACKET_LENGTH ? required : required + packetLen;
@@ -446,11 +713,37 @@ public class MysqlChannel implements BytesChannel {
         return result;
     }
 
+    // Answers a packet, or a compressed frame, larger than max_allowed_packet with ER_NET_PACKET_TOO_LARGE and
+    // ends the connection, so the rest of it is never read. Always throws.
+    private void refusePacketTooLarge() throws IOException {
+        String message = ErrorCode.ERR_NET_PACKET_TOO_LARGE.formatErrorMsg();
+        // while compressed, sequenceId already follows the frames read (readCompressedFrame): the reply
+        // starts at it, as every other reply of a compressed session does
+        int errorSequenceId = compressionActive ? sequenceId : (sequenceId + 1) & 0xff;
+        reset();
+        setSequenceId(errorSequenceId);
+        context.getState().setError(ErrorCode.ERR_NET_PACKET_TOO_LARGE, message);
+        try {
+            MysqlProto.sendResponsePacket(context);
+        } finally {
+            context.setKilled();
+            close();
+        }
+        throw new IOException(message);
+    }
+
     protected void realNetSend(ByteBuffer buffer) throws IOException {
         if (writeFailure != null) {
             throw writeFailure;
         }
-        buffer = encryptData(buffer);
+        if (compressionActive) {
+            sendCompressed(buffer);
+        } else {
+            writeRaw(encryptData(buffer));
+        }
+    }
+
+    private void writeRaw(ByteBuffer buffer) throws IOException {
         long bufLen = buffer.remaining();
         long start = System.currentTimeMillis();
         StreamSinkChannel sink = conn.getSinkChannel();
@@ -492,6 +785,82 @@ public class MysqlChannel implements BytesChannel {
         context.setKilled();
         close();
         return writeFailure;
+    }
+
+    // Wraps the outgoing bytes in compressed frames: a flush hands the send buffer (many small packets),
+    // the direct path of writeBuffer hands one physical packet of at most MAX_PHYSICAL_PACKET_LENGTH
+    // bytes, so each call produces one frame and the loop is the guard that keeps a frame within its
+    // 3-byte lengths whatever a future caller hands in. A frame too short to be worth it, or one zlib
+    // cannot shrink, travels raw with uncompressed length 0. Compression precedes encryption, as the
+    // protocol layers them.
+    private void sendCompressed(ByteBuffer buffer) throws IOException {
+        while (buffer.hasRemaining()) {
+            int chunkLen = Math.min(buffer.remaining(), MAX_PHYSICAL_PACKET_LENGTH);
+            ByteBuffer frame = compressFrame(buffer, chunkLen);
+            writeRaw(encryptData(frame));
+        }
+    }
+
+    private ByteBuffer compressFrame(ByteBuffer src, int chunkLen) throws IOException {
+        byte[] plain;
+        int plainOffset;
+        if (src.hasArray()) {
+            plain = src.array();
+            plainOffset = src.arrayOffset() + src.position();
+        } else {
+            plain = new byte[chunkLen];
+            plainOffset = 0;
+            src.duplicate().get(plain);
+        }
+        // an outsized deflate buffer kept from a large frame is let go on the next normal-sized frame,
+        // whether or not that frame is worth deflating
+        if (deflateBuffer != null && deflateBuffer.length > SCRATCH_RETAIN_BYTES && chunkLen <= SCRATCH_RETAIN_BYTES) {
+            deflateBuffer = null;
+        }
+        int compressedLen = chunkLen >= MIN_COMPRESS_LENGTH ? deflate(plain, plainOffset, chunkLen) : -1;
+        int payloadLen = compressedLen < 0 ? chunkLen : compressedLen;
+        int declaredUncompressed = compressedLen < 0 ? 0 : chunkLen;
+        frameBuffer = scratchBuffer(frameBuffer, COMPRESSED_HEADER_LEN + payloadLen);
+        ByteBuffer frame = frameBuffer;
+        frame.put((byte) payloadLen).put((byte) (payloadLen >> 8)).put((byte) (payloadLen >> 16));
+        frame.put((byte) compressedSequenceId);
+        frame.put((byte) declaredUncompressed).put((byte) (declaredUncompressed >> 8))
+                .put((byte) (declaredUncompressed >> 16));
+        if (compressedLen < 0) {
+            frame.put(plain, plainOffset, chunkLen);
+        } else {
+            frame.put(deflateBuffer, 0, compressedLen);
+        }
+        frame.flip();
+        src.position(src.position() + chunkLen);
+        accCompressedSequenceId();
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_MYSQL_COMPRESSED_SEND_RAW_BYTES.increase((long) chunkLen);
+            MetricRepo.COUNTER_MYSQL_COMPRESSED_SEND_BYTES.increase((long) frame.remaining());
+        }
+        return frame;
+    }
+
+    // zlib-compresses len bytes of in[off..] into deflateBuffer and returns the compressed length, or -1 as
+    // soon as the output reaches the input length (the frame then travels raw, no point finishing)
+    private int deflate(byte[] in, int off, int len) throws IOException {
+        synchronized (compressionLock) {
+            if (deflater == null) {
+                throw new ConnectionException("Channel closed while compressing a packet.");
+            }
+            deflateBuffer = scratch(deflateBuffer, len);
+            deflater.reset();
+            deflater.setInput(in, off, len);
+            deflater.finish();
+            int produced = 0;
+            while (!deflater.finished()) {
+                if (produced >= len) {
+                    return -1;
+                }
+                produced += deflater.deflate(deflateBuffer, produced, len - produced);
+            }
+            return produced < len ? produced : -1;
+        }
     }
 
     protected ByteBuffer encryptData(ByteBuffer dstBuf) throws SSLException {
