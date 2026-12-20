@@ -74,6 +74,7 @@ import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
@@ -1102,27 +1103,49 @@ public class IcebergScanNodeTest {
         }
     }
 
+    private static ThreadPoolExecutor planningPool(int threads) {
+        ThreadPoolExecutor executor = Mockito.mock(ThreadPoolExecutor.class);
+        Mockito.when(executor.getCorePoolSize()).thenReturn(threads);
+        return executor;
+    }
+
     private static final class RecordingScan extends TestIcebergScanNode {
         final List<String> events;
         final String label;
-        boolean failOnAdmission;
-        int width = 1;
         boolean reportsProfile;
         boolean failOnStart;
         boolean failOnFinish;
+        boolean cold;
 
-        RecordingScan(List<String> events, String label) {
-            super(new SessionVariable());
+        RecordingScan(List<String> events, String label) throws Exception {
+            this(events, label, 1, planningPool(8));
+        }
+
+        RecordingScan(List<String> events, String label, int width, ThreadPoolExecutor executor) throws Exception {
+            super(new SessionVariable(), false, false, width > 0);
             this.events = events;
             this.label = label;
+            sessionVariable.enableExternalTableBatchMode = true;
+            setPrivateField(this, "uniqueStatementScan", true);
+            setPrivateField(this, "isBatchMode", width > 0);
+            setPrivateField(this, "manifestWidth", width);
+            setBackendPolicy(this, Collections.emptyList());
+            IcebergRuntimeContext runtime = Mockito.mock(IcebergRuntimeContext.class);
+            Mockito.when(runtime.getPlanningExecutor()).thenReturn(executor);
+            setPrivateField(this, "runtimeContext", runtime);
+        }
+
+        void setSplitSize(long size) {
+            sessionVariable.setFileSplitSize(size);
         }
 
         @Override
-        int overlapWidth() {
-            if (failOnAdmission) {
-                throw new IllegalStateException("admission failed");
+        public boolean isBatchMode() {
+            if (cold) {
+                events.add("load" + label);
+                cold = false;
             }
-            return width;
+            return super.isBatchMode();
         }
 
         @Override
@@ -1142,6 +1165,7 @@ public class IcebergScanNodeTest {
 
         @Override
         public void finalizeForNereids() throws UserException {
+            isBatchMode();
             events.add("serial" + label);
             if (failOnFinish) {
                 throw new UserException("finish failed");
@@ -1183,10 +1207,8 @@ public class IcebergScanNodeTest {
     public void testFirstSplitReservesFullManifestWindows() throws Exception {
         for (int workers : new int[] {2, 3, 4}) {
             List<String> events = new ArrayList<>();
-            RecordingScan a = new RecordingScan(events, "a");
-            RecordingScan b = new RecordingScan(events, "b");
-            a.width = 2;
-            b.width = 2;
+            RecordingScan a = new RecordingScan(events, "a", 2, planningPool(4));
+            RecordingScan b = new RecordingScan(events, "b", 2, planningPool(4));
             IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, workers, 128);
             Assert.assertEquals(workers == 4
                     ? Arrays.asList("starta", "startb", "finisha", "finishb")
@@ -1195,16 +1217,122 @@ public class IcebergScanNodeTest {
     }
 
     @Test
-    public void testLaterSnapshotFailureDoesNotMaskEarlierPlanningFailure() {
+    public void testCountFallbackReusesBatchDecisionFromInitialization() throws Exception {
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext();
+        context.setStatementContext(statement);
+        context.setThreadLocalInfo();
+        try {
+            List<String> events = new ArrayList<>();
+            List<ScanNode> scans = new ArrayList<>();
+            ThreadPoolExecutor pool = planningPool(2);
+            for (String label : Arrays.asList("a", "b")) {
+                Table table = Mockito.mock(Table.class);
+                TableScan scan = Mockito.mock(TableScan.class);
+                Snapshot snapshot = Mockito.mock(Snapshot.class);
+                ManifestFile manifest = Mockito.mock(ManifestFile.class);
+                FileIO io = Mockito.mock(FileIO.class);
+                Mockito.when(table.io()).thenReturn(io);
+                Mockito.when(table.specs()).thenReturn(Collections.singletonMap(0, PartitionSpec.unpartitioned()));
+                Mockito.when(scan.table()).thenReturn(table);
+                Mockito.when(scan.snapshot()).thenReturn(snapshot);
+                Mockito.when(scan.filter()).thenReturn(Expressions.alwaysTrue());
+                Mockito.when(scan.schema()).thenReturn(PartitionSpec.unpartitioned().schema());
+                Mockito.when(snapshot.dataManifests(io)).thenReturn(Collections.singletonList(manifest));
+                Mockito.when(manifest.hasAddedFiles()).thenReturn(true);
+                Mockito.when(manifest.addedFilesCount()).thenReturn(1);
+                SessionVariable sv = new SessionVariable();
+                sv.enableExternalTableBatchMode = true;
+                sv.numFilesInBatchMode = 1;
+                // A metadata count is unavailable. The initialization gate must determine
+                // batch mode without the test injecting a cached decision or manifest width.
+                IcebergScanNode node = new CountPlanningIcebergScanNode(sv, scan, -1) {
+                    @Override
+                    protected boolean isBatchModeEnabled() {
+                        return true;
+                    }
+
+                    @Override
+                    ScanRangeCompletion startFinalization(boolean reportProfile) {
+                        events.add("start" + label);
+                        return () -> events.add("finish" + label);
+                    }
+
+                    @Override
+                    public void finalizeForNereids() {
+                        events.add("serial" + label);
+                    }
+                };
+                node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+                node.setPushDownCountSlotIds(Collections.emptyList());
+                setIcebergTable(node, table);
+                setPreExecutionAuthenticator(node, new ExecutionAuthenticator() {});
+                setBackendPolicy(node, Collections.emptyList());
+                IcebergRuntimeContext runtime = Mockito.mock(IcebergRuntimeContext.class);
+                Mockito.when(runtime.getPlanningExecutor()).thenReturn(pool);
+                setPrivateField(node, "runtimeContext", runtime);
+                node.checkVariantBackendCompatibilityForCurrentScan(Collections.emptyList());
+                setPrivateField(node, "uniqueStatementScan", true);
+                scans.add(node);
+            }
+            IcebergScanNode.finalizeScans(scans, 2, 2, 128);
+            Assert.assertEquals(Arrays.asList("starta", "startb", "finisha", "finishb"), events);
+        } finally {
+            statement.close();
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testSerialFallbackDoesNotProbeLaterManifestLists() throws Exception {
+        for (boolean failFirst : new boolean[] {false, true}) {
+            List<String> events = new ArrayList<>();
+            RecordingScan a = new RecordingScan(events, "a", 2, planningPool(4));
+            RecordingScan b = new RecordingScan(events, "b", 3, planningPool(4));
+            a.failOnFinish = failFirst;
+            b.cold = true;
+            setPrivateField(b, "isBatchMode", null);
+            if (failFirst) {
+                Assert.assertThrows(UserException.class,
+                        () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 3, 128));
+                Assert.assertEquals(Collections.singletonList("seriala"), events);
+            } else {
+                IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 3, 128);
+                Assert.assertEquals(Arrays.asList("seriala", "loadb", "serialb"), events);
+            }
+        }
+    }
+
+    @Test
+    public void testOverlapAccountsForSharedSdkExecutor() throws Exception {
+        // Even the default split size can fall back to the SDK after a cache failure.
+        for (long size : new long[] {0L, 64 * MB}) {
+            for (boolean shared : new boolean[] {true, false}) {
+                List<String> events = new ArrayList<>();
+                ThreadPoolExecutor pool = planningPool(2);
+                RecordingScan a = new RecordingScan(events, "a", 2, pool);
+                RecordingScan b = new RecordingScan(events, "b", 2, shared ? pool : planningPool(2));
+                a.setSplitSize(size);
+                b.setSplitSize(size);
+                IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 4, 128);
+                Assert.assertEquals(shared ? Arrays.asList("seriala", "serialb")
+                        : Arrays.asList("starta", "startb", "finisha", "finishb"), events);
+            }
+        }
+    }
+
+    @Test
+    public void testUnknownPlanningPoolKeepsSerialOrder() throws Exception {
         List<String> events = new ArrayList<>();
         RecordingScan a = new RecordingScan(events, "a");
-        RecordingScan b = new RecordingScan(events, "b");
-        a.failOnFinish = true;
-        b.failOnAdmission = true;
-        UserException failure = Assert.assertThrows(UserException.class,
-                () -> IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 2, 128));
-        Assert.assertTrue(failure.getMessage().contains("finish failed"));
-        Assert.assertEquals(Arrays.asList("seriala"), events);
+        ThreadPoolExecutor closed = planningPool(4);
+        Mockito.when(closed.isShutdown()).thenReturn(true);
+        for (ThreadPoolExecutor pool : Arrays.asList(null, closed)) {
+            events.clear();
+            RecordingScan b = new RecordingScan(events, "b", 1, pool);
+            IcebergScanNode.finalizeScans(Arrays.asList(a, b), 2, 4, 128);
+            Assert.assertEquals(Arrays.asList("seriala", "serialb"), events);
+        }
     }
 
     @Test
@@ -1212,12 +1340,10 @@ public class IcebergScanNodeTest {
         // A and B can each return a full batch while their second manifest is still loading.
         for (int workers : new int[] {4, 7}) {
             List<String> events = new ArrayList<>();
-            RecordingScan a = new RecordingScan(events, "a");
-            RecordingScan b = new RecordingScan(events, "b");
-            RecordingScan c = new RecordingScan(events, "c");
-            a.width = 2;
-            b.width = 2;
-            c.width = 3;
+            ThreadPoolExecutor pool = planningPool(7);
+            RecordingScan a = new RecordingScan(events, "a", 2, pool);
+            RecordingScan b = new RecordingScan(events, "b", 2, pool);
+            RecordingScan c = new RecordingScan(events, "c", 3, pool);
             IcebergScanNode.finalizeScans(Arrays.asList(a, b, c), 4, workers, 128);
             Assert.assertEquals(workers == 4
                     ? Arrays.asList("seriala", "serialb", "serialc")
@@ -1228,14 +1354,13 @@ public class IcebergScanNodeTest {
     @Test
     public void testSynchronousScanPreventsSpeculativeStarts() throws Exception {
         List<String> events = new ArrayList<>();
-        RecordingScan b = new RecordingScan(events, "b");
-        b.width = 0;
+        RecordingScan b = new RecordingScan(events, "b", 0, planningPool(2));
         IcebergScanNode.finalizeScans(Arrays.asList(new RecordingScan(events, "a"), b), 2, 2, 128);
         Assert.assertEquals(Arrays.asList("seriala", "serialb"), events);
     }
 
     @Test
-    public void testEarlierPlanningErrorPrecedesLaterStartupFailure() {
+    public void testEarlierPlanningErrorPrecedesLaterStartupFailure() throws Exception {
         List<String> events = new ArrayList<>();
         RecordingScan a = new RecordingScan(events, "a");
         RecordingScan b = new RecordingScan(events, "b");
@@ -1248,7 +1373,7 @@ public class IcebergScanNodeTest {
     }
 
     @Test
-    public void testPlanningFailureStopsStartedScansOnly() {
+    public void testPlanningFailureStopsStartedScansOnly() throws Exception {
         List<String> events = new ArrayList<>();
         RecordingScan a = new RecordingScan(events, "a");
         RecordingScan b = new RecordingScan(events, "b");

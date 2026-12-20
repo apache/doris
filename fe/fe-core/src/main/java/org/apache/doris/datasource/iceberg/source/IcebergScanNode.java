@@ -169,6 +169,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -2340,15 +2341,6 @@ public class IcebergScanNode extends FileQueryScanNode {
     // controls producer admission and per-scan backpressure. No planner state changes threads.
     private static final int MAX_PENDING_SCANS = 4;
 
-    int overlapWidth() {
-        // A compatibility fallback may enumerate tasks synchronously, before split production.
-        if (!uniqueStatementScan || isSystemTable || !isBatchModeEnabled()
-                || hasSmoothUpgradeSourceBackend(backendPolicy.getBackends()) || !isBatchMode()) {
-            return 0;
-        }
-        return manifestWidth;
-    }
-
     ScanRangeCompletion startFinalization(boolean reportProfile) throws UserException {
         beginScanFinalization(reportProfile);
         ScanRangeCompletion ranges = startIcebergRanges(reportProfile, true);
@@ -2415,30 +2407,37 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
     }
 
-    private static boolean canOverlap(List<ScanNode> scans, int splitThreads, int metadataThreads, int queueCapacity)
-            throws UserException {
+    private static boolean canOverlap(List<ScanNode> scans, int splitThreads, int metadataThreads, int queueCapacity) {
         int slots = Math.min(metadataThreads, queueCapacity);
         if (scans.size() < 2 || scans.size() > splitThreads || scans.size() > slots) {
             return false;
         }
-        for (int i = 0; i < scans.size(); ++i) {
-            if (!(scans.get(i) instanceof IcebergScanNode)) {
+        Map<ThreadPoolExecutor, Integer> remaining = new IdentityHashMap<>();
+        for (ScanNode node : scans) {
+            if (!(node instanceof IcebergScanNode)) {
                 return false;
             }
-            int width;
-            try {
-                width = ((IcebergScanNode) scans.get(i)).overlapWidth();
-            } catch (RuntimeException failure) {
-                // Inspecting the snapshot of a later scan must not mask an earlier error.
-                for (int j = 0; j < i; ++j) {
-                    scans.get(j).finalizeForNereids();
-                }
-                throw failure;
-            }
-            if (width <= 0 || width > slots) {
+            IcebergScanNode scan = (IcebergScanNode) node;
+            // Never call isBatchMode() here. Loading a later scan's manifest list
+            // would move I/O ahead of earlier scans even if we fall back to serial.
+            if (!scan.uniqueStatementScan || scan.isSystemTable || !Boolean.TRUE.equals(scan.isBatchMode)
+                    || scan.manifestWidth <= 0 || scan.manifestWidth > slots
+                    || scan.runtimeContext == null
+                    || hasSmoothUpgradeSourceBackend(scan.backendPolicy.getBackends())) {
                 return false;
             }
-            slots -= width;
+            // planFiles() can use the SDK even after a native cache failure. Budget
+            // the pinned executor by identity as several tables may share it.
+            ThreadPoolExecutor pool = scan.runtimeContext.getPlanningExecutor();
+            if (pool == null || pool.isShutdown()) {
+                return false;
+            }
+            int available = remaining.getOrDefault(pool, pool.getCorePoolSize());
+            if (scan.manifestWidth > available) {
+                return false;
+            }
+            remaining.put(pool, available - scan.manifestWidth);
+            slots -= scan.manifestWidth;
         }
         return true;
     }
