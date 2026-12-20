@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-
 // FOR VERSION AS OF and FOR TIME AS OF on an internal table fail during analysis instead of being ignored,
 // which returned the table's current data (#72124).
 suite("test_internal_table_time_travel") {
