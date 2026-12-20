@@ -361,6 +361,15 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
             LOG(WARNING) << "load channel open failed, message=" << st << ", id=" << request->id()
                          << ", index_id=" << request->index_id()
                          << ", txn_id=" << request->txn_id();
+        } else if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure) {
+            auto channel = _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
+            if (channel != nullptr && channel->is_unique_mow()) {
+                const int64_t backoff_ms =
+                        _exec_env->memtable_memory_limiter()->calc_delete_bitmap_backoff_ms();
+                if (backoff_ms > 0) {
+                    response->set_delete_bitmap_backoff_ms(backoff_ms);
+                }
+            }
         }
         st.to_protobuf(response->mutable_status());
     });
@@ -544,43 +553,6 @@ void PInternalService::tablet_writer_add_block(google::protobuf::RpcController* 
                                                const PTabletWriterAddBlockRequest* request,
                                                PTabletWriterAddBlockResult* response,
                                                google::protobuf::Closure* done) {
-    if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure &&
-        request->has_block()) {
-        auto channel = _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
-        if (channel != nullptr && channel->is_unique_mow()) {
-            if (channel->is_cancelled()) {
-                brpc::ClosureGuard closure_guard(done);
-                channel->cancel_status().to_protobuf(response->mutable_status());
-                return;
-            }
-            if (controller != nullptr && controller->IsCanceled()) {
-                brpc::ClosureGuard closure_guard(done);
-                Status::Cancelled(
-                        "tablet_writer_add_block rpc cancelled before delete bitmap backpressure")
-                        .to_protobuf(response->mutable_status());
-                return;
-            }
-            // Wait in brpc bthread before submitting to _heavy_work_pool so delete bitmap
-            // backpressure yields the bthread worker and never occupies heavy pool pthreads.
-            _exec_env->memtable_memory_limiter()->handle_delete_bitmap_backpressure(
-                    [channel, controller]() {
-                        return channel->is_cancelled() ||
-                               (controller != nullptr && controller->IsCanceled());
-                    });
-            if (channel->is_cancelled()) {
-                brpc::ClosureGuard closure_guard(done);
-                channel->cancel_status().to_protobuf(response->mutable_status());
-                return;
-            }
-            if (controller != nullptr && controller->IsCanceled()) {
-                brpc::ClosureGuard closure_guard(done);
-                Status::Cancelled(
-                        "tablet_writer_add_block rpc cancelled during delete bitmap backpressure")
-                        .to_protobuf(response->mutable_status());
-                return;
-            }
-        }
-    }
     int64_t submit_task_time_ns = MonotonicNanos();
     bool ret = _heavy_work_pool.try_offer([request, response, done, submit_task_time_ns, this]() {
         int64_t wait_execution_time_ns = MonotonicNanos() - submit_task_time_ns;
@@ -596,6 +568,17 @@ void PInternalService::tablet_writer_add_block(google::protobuf::RpcController* 
                              << ", id=" << request->id() << ", index_id=" << request->index_id()
                              << ", sender_id=" << request->sender_id()
                              << ", backend id=" << request->backend_id();
+            } else if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure &&
+                       !(request->has_eos() && request->eos())) {
+                auto channel =
+                        _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
+                if (channel != nullptr && channel->is_unique_mow()) {
+                    const int64_t backoff_ms =
+                            _exec_env->memtable_memory_limiter()->calc_delete_bitmap_backoff_ms();
+                    if (backoff_ms > 0) {
+                        response->set_delete_bitmap_backoff_ms(backoff_ms);
+                    }
+                }
             }
             st.to_protobuf(response->mutable_status());
         }

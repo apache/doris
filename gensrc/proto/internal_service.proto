@@ -162,6 +162,9 @@ message PTabletWriterOpenRequest {
 message PTabletWriterOpenResult {
     required PStatus status = 1;
     repeated PTabletLoadRowsetInfo tablet_load_rowset_num_infos = 2;
+
+    // For cloud
+    optional int64 delete_bitmap_backoff_ms = 1000;
 };
 
 message PTabletWriterAddBlockRequest {
@@ -229,6 +232,7 @@ message PTabletWriterAddBlockResult {
     optional int64 build_rowset_latency_ms = 1000;
     optional int64 commit_rowset_latency_ms = 1001;
     repeated PTabletLoadRowsetInfo tablet_load_rowset_num_infos = 1002;
+    optional int64 delete_bitmap_backoff_ms = 1003;
 };
 
 // tablet writer cancel

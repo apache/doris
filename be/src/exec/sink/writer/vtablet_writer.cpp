@@ -865,6 +865,10 @@ Status VNodeChannel::open_wait() {
             _cancelled = true;
             return status;
         }
+        if (open_callback->response_->has_delete_bitmap_backoff_ms()) {
+            _apply_delete_bitmap_backoff(open_callback->response_->delete_bitmap_backoff_ms());
+            open_callback->response_->clear_delete_bitmap_backoff_ms();
+        }
     }
 
     return status;
@@ -1002,6 +1006,29 @@ int VNodeChannel::try_send_and_fetch_status(RuntimeState* state,
         _load_back_pressure_version_wait_time_ms = 0;
     }
 
+    // Apply receiver-signaled delete bitmap backoff without blocking the sender thread.
+    if (_pending_batches_num > 0) {
+        const int64_t pending_backoff_ms =
+                _delete_bitmap_backoff_ms.exchange(0, std::memory_order_relaxed);
+        if (UNLIKELY(pending_backoff_ms > 0)) {
+            const int64_t deadline_ns = MonotonicNanos() + pending_backoff_ms * NANOS_PER_MILLIS;
+            int64_t prev_deadline_ns =
+                    _delete_bitmap_backoff_until_ns.load(std::memory_order_relaxed);
+            while (deadline_ns > prev_deadline_ns &&
+                   !_delete_bitmap_backoff_until_ns.compare_exchange_weak(
+                           prev_deadline_ns, deadline_ns, std::memory_order_relaxed)) {
+            }
+        }
+        const int64_t backoff_until_ns =
+                _delete_bitmap_backoff_until_ns.load(std::memory_order_relaxed);
+        if (UNLIKELY(backoff_until_ns > 0)) {
+            if (MonotonicNanos() < backoff_until_ns) {
+                return 1;
+            }
+            _delete_bitmap_backoff_until_ns.store(0, std::memory_order_relaxed);
+        }
+    }
+
     // set closure for sending block.
     if (!_send_block_callback->try_set_in_flight()) {
         // There is packet in flight, skip.
@@ -1072,6 +1099,29 @@ void VNodeChannel::_refresh_back_pressure_version_wait_time(
                   << _load_back_pressure_version_wait_time_ms
                   << ", load id: " << print_id(_parent->_load_id)
                   << ", max_rowset_num_gap: " << max_rowset_num_gap;
+    }
+}
+
+void VNodeChannel::_apply_delete_bitmap_backoff(int64_t backoff_ms) {
+    if (backoff_ms <= 0 || _cancelled) {
+        return;
+    }
+    int64_t capped_ms =
+            std::min<int64_t>(backoff_ms, MemTableMemoryLimiter::kMaxDeleteBitmapBackoffMs);
+    const int64_t remain_ms = _rpc_timeout_ms - _timeout_watch.elapsed_time() / NANOS_PER_MILLIS;
+    if (remain_ms <= config::min_load_rpc_timeout_ms) {
+        return;
+    }
+    capped_ms = std::min<int64_t>(capped_ms, remain_ms / 4);
+    if (capped_ms <= 0) {
+        return;
+    }
+    int64_t prev_ms = _delete_bitmap_backoff_ms.load(std::memory_order_relaxed);
+    while (capped_ms > prev_ms && !_delete_bitmap_backoff_ms.compare_exchange_weak(
+                                          prev_ms, capped_ms, std::memory_order_relaxed)) {
+    }
+    if (auto* limiter = ExecEnv::GetInstance()->memtable_memory_limiter()) {
+        limiter->record_delete_bitmap_backoff_ms(capped_ms);
     }
 }
 
@@ -1240,6 +1290,9 @@ void VNodeChannel::_add_block_success_callback(const PTabletWriterAddBlockResult
     Status status(Status::create(result.status()));
     if (status.ok()) {
         _refresh_back_pressure_version_wait_time(result.tablet_load_rowset_num_infos());
+        if (!ctx._is_last_rpc && result.has_delete_bitmap_backoff_ms()) {
+            _apply_delete_bitmap_backoff(result.delete_bitmap_backoff_ms());
+        }
         // if has error tablet, handle them first
         for (const auto& error : result.tablet_errors()) {
             _index_channel->mark_as_failed(this, "tablet error: " + error.msg(), error.tablet_id());

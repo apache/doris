@@ -20,6 +20,9 @@
 #include <bthread/bthread.h>
 #include <bvar/bvar.h>
 
+#include <algorithm>
+#include <random>
+
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
 #include "common/config.h"
@@ -230,6 +233,44 @@ bool MemTableMemoryLimiter::is_delete_bitmap_backpressure_active() const {
         return true;
     }
     return sample_cloud_delete_bitmap_queues().has_queued_tasks();
+}
+
+int64_t MemTableMemoryLimiter::calc_delete_bitmap_backoff_ms() const {
+    if (!config::is_cloud_mode() || !config::enable_delete_bitmap_backpressure) {
+        return 0;
+    }
+    const auto snap = sample_cloud_delete_bitmap_queues();
+    g_delete_bitmap_backpressure_load_queue_size.set_value(snap.load_queued);
+    g_delete_bitmap_backpressure_commit_seg_queue_size.set_value(snap.commit_seg_queued);
+    g_delete_bitmap_backpressure_commit_tablet_queue_size.set_value(snap.commit_tablet_queued);
+
+    const int64_t total_queued = snap.total_queued();
+    if (total_queued <= 0) {
+        return 0;
+    }
+
+    constexpr int64_t kMinBackoffMs = 50;
+    constexpr int64_t kFullBackoffQueueSize = 5000;
+    const int64_t base_ms = kMinBackoffMs + std::min<int64_t>(total_queued, kFullBackoffQueueSize) *
+                                                    (kMaxDeleteBitmapBackoffMs - kMinBackoffMs) /
+                                                    kFullBackoffQueueSize;
+    // Apply downward jitter [80%, 100%] so senders desynchronize without exceeding the 1s cap.
+    thread_local std::mt19937_64 rng(std::random_device {}());
+    const int64_t jitter_pct = 80 + static_cast<int64_t>(rng() % 21);
+    const int64_t backoff_ms =
+            std::clamp<int64_t>(base_ms * jitter_pct / 100, 10, kMaxDeleteBitmapBackoffMs);
+
+    LOG_EVERY_T(INFO, 1) << "delete bitmap backoff signal: backoff_ms=" << backoff_ms
+                         << ", load_queue=" << snap.load_queued
+                         << ", commit_seg_queue=" << snap.commit_seg_queued
+                         << ", commit_tablet_queue=" << snap.commit_tablet_queued;
+    return backoff_ms;
+}
+
+void MemTableMemoryLimiter::record_delete_bitmap_backoff_ms(int64_t backoff_ms) const {
+    if (backoff_ms > 0) {
+        g_delete_bitmap_backpressure_latency_ms << backoff_ms;
+    }
 }
 
 void MemTableMemoryLimiter::handle_delete_bitmap_backpressure(std::function<bool()> cancel_check) {

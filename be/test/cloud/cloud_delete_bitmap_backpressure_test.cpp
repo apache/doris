@@ -564,17 +564,32 @@ TEST_F(CloudDeleteBitmapBackpressureTest, CloudDeltaWriterPoolIsolationAndNonBlo
     const int64_t baseline_count = g_delete_bitmap_backpressure_latency_ms.count();
 
     // CloudDeltaWriter::write() runs inside brpc_heavy_work_pool and must not block on
-    // delete bitmap backpressure; backpressure now runs in brpc bthread before try_offer().
+    // delete bitmap backpressure; backpressure is signaled via Sink-side backoff responses.
     ASSERT_TRUE(dup_normal->write(&dup_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
     ASSERT_TRUE(mow_high_prio->write(&mow_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
     ASSERT_TRUE(mow_normal->write(&mow_block, TabletAddRowsPayload {.row_idxs = {0}}).ok());
     EXPECT_EQ(g_delete_bitmap_backpressure_waiting_threads.get_value(), baseline_waiters);
 
+    // calc_delete_bitmap_backoff_ms() must return a jittered backoff strictly capped at 1000ms.
+    const int64_t backoff_ms = _limiter->calc_delete_bitmap_backoff_ms();
+    EXPECT_GE(backoff_ms, 10);
+    EXPECT_LE(backoff_ms, MemTableMemoryLimiter::kMaxDeleteBitmapBackoffMs);
+    EXPECT_LE(backoff_ms, 1000);
+
+    // Toggling enable_delete_bitmap_backpressure off disables backoff signaling immediately.
+    test::set_config(config::enable_delete_bitmap_backpressure, false);
+    EXPECT_EQ(_limiter->calc_delete_bitmap_backoff_ms(), 0);
+    test::set_config(config::enable_delete_bitmap_backpressure, true);
+
+    // record_delete_bitmap_backoff_ms() tracks Sink-side backoff in the latency bvar.
+    _limiter->record_delete_bitmap_backoff_ms(backoff_ms);
+    EXPECT_EQ(g_delete_bitmap_backpressure_latency_ms.count(), baseline_count + 1);
+
     // An already-cancelled caller must fast-return before entering backpressure or recording
     // latency/logs.
     _limiter->handle_delete_bitmap_backpressure([] { return true; });
     EXPECT_EQ(g_delete_bitmap_backpressure_waiting_threads.get_value(), baseline_waiters);
-    EXPECT_EQ(g_delete_bitmap_backpressure_latency_ms.count(), baseline_count);
+    EXPECT_EQ(g_delete_bitmap_backpressure_latency_ms.count(), baseline_count + 1);
 }
 
 TEST_F(CloudDeleteBitmapBackpressureTest, CloudEngineCalcDeleteBitmapTaskDropsExpiredQueuedTask) {
