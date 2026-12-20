@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +26,8 @@
 #include <string>
 
 namespace doris {
+
+class TUniqueId;
 
 enum class ReaderType : uint8_t {
     READER_QUERY = 0,

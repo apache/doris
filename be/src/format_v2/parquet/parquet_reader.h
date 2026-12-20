@@ -59,8 +59,7 @@ public:
 
     Status init(RuntimeState* state) override;
 
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override;
+    Result<PhysicalSplitPlan> build_physical_splits() const override;
 
     void set_batch_size(size_t batch_size) override;
 
@@ -72,10 +71,7 @@ public:
 
     Status open(std::shared_ptr<format::FileScanRequest> request) override;
 
-    bool supports_scan_request_refresh() const override { return true; }
-    bool uses_predicate_snapshot_digest() const override { return true; }
-
-    Status queue_scan_request(std::shared_ptr<format::FileScanRequest> request) override;
+    RuntimeFilterUpdater runtime_filter_updater() override;
 
     Status get_block(Block* file_block, size_t* rows, bool* eof) override;
 

@@ -437,9 +437,9 @@ VExprSPtr runtime_filter_wrapper_expr(VExprSPtr impl) {
 class RecordingDigestPredicate final : public VExpr {
 public:
     RecordingDigestPredicate(size_t* calls, uint64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _calls(calls), _value(value) {
-        set_node_type(TExprNodeType::FUNCTION_CALL);
-    }
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _calls(calls),
+              _value(value) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
                                ColumnPtr& result_column) const override {
@@ -466,10 +466,8 @@ private:
 class NonDeterministicPartitionPredicate final : public VExpr {
 public:
     explicit NonDeterministicPartitionPredicate(bool* executed)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _executed(executed) {
-        // Dependency collection must not mistake this synthetic predicate for a slot reference.
-        set_node_type(TExprNodeType::FUNCTION_CALL);
-    }
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _executed(executed) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t count,
                                ColumnPtr& result_column) const override {
@@ -498,7 +496,8 @@ private:
 class NonLocalizableInt32Predicate final : public VExpr {
 public:
     explicit NonLocalizableInt32Predicate(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _column_id(column_id) {
         // The production dependency collector walks slot children. Keep the input in the tree so
         // a rejected file-local rewrite still marks its value as required by the residual filter.
         add_child(table_int32_slot_ref(column_id, column_id, "non_localizable_input"));
@@ -1519,7 +1518,8 @@ struct FakeFileReaderState {
     bool stop_during_read = false;
     bool not_found_during_init = false;
     bool physical_split_error = false;
-    bool uses_predicate_snapshot_digest = false;
+    bool accept_runtime_filters = true;
+    int scan_request_count = 0;
     int physical_split_count = -1;
     std::vector<int64_t> physical_split_sizes;
     std::vector<int64_t> physical_split_ids;
@@ -1582,15 +1582,15 @@ public:
         return Status::OK();
     }
 
-    bool supports_scan_request_refresh() const override { return true; }
-    bool uses_predicate_snapshot_digest() const override {
-        return _state->uses_predicate_snapshot_digest;
-    }
-
-    Status queue_scan_request(std::shared_ptr<FileScanRequest> request) override {
-        _state->pending_request = std::move(request);
-        ++_state->refresh_count;
-        return Status::OK();
+    RuntimeFilterUpdater runtime_filter_updater() override {
+        if (!_state->accept_runtime_filters) {
+            return FileReader::runtime_filter_updater();
+        }
+        return [this](std::shared_ptr<FileScanRequest> request) {
+            _state->pending_request = std::move(request);
+            ++_state->refresh_count;
+            return Status::OK();
+        };
     }
 
     Status get_block(Block* file_block, size_t* rows, bool* eof) override {
@@ -1718,10 +1718,9 @@ public:
 
     int64_t get_total_rows() const override { return _state->total_rows; }
 
-    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
-                                 bool* was_split) const override {
+    Result<PhysicalSplitPlan> build_physical_splits() const override {
         if (_state->physical_split_count < 0) {
-            return FileReader::build_physical_splits(splits, was_split);
+            return FileReader::build_physical_splits();
         }
         if (_state->lifecycle_delay.count() > 0) {
             std::this_thread::sleep_for(_state->lifecycle_delay);
@@ -1729,9 +1728,9 @@ public:
         ++_state->build_physical_splits_count;
         _state->physical_split_saw_open_request = _request != nullptr;
         if (_state->physical_split_error) {
-            return Status::InternalError("injected physical split planning failure");
+            return ResultError(Status::InternalError("injected physical split planning failure"));
         }
-        splits->clear();
+        std::vector<PhysicalFileSplit> splits;
         DORIS_CHECK(_state->physical_split_sizes.empty() ||
                     _state->physical_split_sizes.size() ==
                             cast_set<size_t>(_state->physical_split_count));
@@ -1749,10 +1748,9 @@ public:
                                             ? index
                                             : _state->physical_split_ids[cast_set<size_t>(index)];
             next_start_offset += child.size;
-            splits->push_back(std::move(child));
+            splits.push_back(std::move(child));
         }
-        *was_split = true;
-        return Status::OK();
+        return splits;
     }
 
     Status close() override {
@@ -1800,6 +1798,7 @@ protected:
     }
 
     Status customize_file_scan_request(FileScanRequest* file_request) override {
+        ++_state->scan_request_count;
         RETURN_IF_ERROR(NativeTableReader::customize_file_scan_request(file_request));
         if (_state->inject_delete_conjunct) {
             // Table-format delete handling is represented in v2 by NativeTableReader injecting
@@ -1935,8 +1934,7 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     pruned_split.partition_values.emplace("part", Field::create_field<TYPE_INT>(7));
     pruned_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
-    ASSERT_TRUE(reader.prepare_split(pruned_split).ok());
-    EXPECT_TRUE(reader.current_split_pruned());
+    EXPECT_TRUE(reader.prepare_split(pruned_split).is<ErrorCode::SPLIT_PRUNED>());
     ASSERT_NE(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum"), nullptr);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
 
@@ -1946,7 +1944,7 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     retained_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
     ASSERT_TRUE(reader.prepare_split(retained_split).ok());
-    EXPECT_FALSE(reader.current_split_pruned());
+    EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
 }
 
 TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredicate) {
@@ -1983,7 +1981,6 @@ TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartition
 
     ASSERT_TRUE(reader.prepare_split(split).ok());
     EXPECT_FALSE(predicate_executed);
-    EXPECT_FALSE(reader.current_split_pruned());
     ASSERT_NE(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum"), nullptr);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 0);
 }
@@ -2285,6 +2282,8 @@ TEST(NativeTableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
     EXPECT_TRUE(eos);
 }
 
+// Keep one snapshot across splits and refreshes. GTest expands each digest assertion into branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAndRefresh) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     std::vector<ColumnDefinition> file_schema {
@@ -2317,7 +2316,6 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
     // Nonconsuming readers must not hash even the first payload. Changing the executable clones
     // at each split must not invalidate the scanner's unchanged semantic snapshot.
     for (auto format : {FileFormat::CSV, FileFormat::ORC, FileFormat::PARQUET}) {
-        fake_state->uses_predicate_snapshot_digest = format == FileFormat::PARQUET;
         for (int split = 0; split < 3; ++split) {
             SplitReadOptions options;
             options.current_range.__set_path("fake-table-reader-input");
@@ -2328,15 +2326,23 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
             Block block = build_table_block(projected_columns);
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+            ASSERT_EQ(fake_state->last_request->predicate_snapshot, snapshot);
+            if (format == FileFormat::PARQUET) {
+                // Even the first Parquet request leaves hashing to its adaptive consumer.
+                EXPECT_EQ(first_calls, split == 0 ? 0 : 1);
+                EXPECT_TRUE(fake_state->last_request->predicate_snapshot->digest().has_value());
+            }
             EXPECT_EQ(first_calls, format == FileFormat::PARQUET ? 1 : 0);
         }
     }
-    const auto first_digest = fake_state->last_request->predicate_snapshot_digest;
+    const auto first_digest = snapshot->digest();
     ASSERT_TRUE(first_digest.has_value());
     size_t refreshed_calls = 0;
     auto refreshed_snapshot =
             std::make_shared<PredicateSnapshot>(VExprContextSPtrs {VExprContext::create_shared(
                     std::make_shared<RecordingDigestPredicate>(&refreshed_calls, 19))});
+    // Keep the last split open so the second refresh reaches the physical reader.
+    fake_state->eof_with_first_batch = false;
     SplitReadOptions options;
     options.current_range.__set_path("fake-table-reader-input");
     ASSERT_TRUE(reader.prepare_split(options).ok());
@@ -2348,12 +2354,19 @@ TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAn
     Block block = build_table_block(projected_columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_FALSE(eos);
+    EXPECT_EQ(refreshed_calls, 0);
+    ASSERT_EQ(fake_state->last_request->predicate_snapshot, refreshed_snapshot);
+    EXPECT_NE(refreshed_snapshot->digest(), first_digest);
     EXPECT_EQ(refreshed_calls, 1);
-    EXPECT_NE(fake_state->last_request->predicate_snapshot_digest, first_digest);
     ASSERT_TRUE(reader.refresh_conjuncts(
                               {prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 1))},
                               std::nullopt, true, refreshed_snapshot)
                         .ok());
+    ASSERT_NE(fake_state->pending_request, nullptr);
+    ASSERT_EQ(fake_state->pending_request->predicate_snapshot, refreshed_snapshot);
+    EXPECT_EQ(fake_state->pending_request->predicate_snapshot->digest(),
+              refreshed_snapshot->digest());
     EXPECT_EQ(refreshed_calls, 1);
     EXPECT_EQ(first_calls, 1);
     ASSERT_TRUE(reader.close().ok());
@@ -2400,12 +2413,8 @@ TEST(NativeTableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     EXPECT_EQ(fake_state->init_count, 1);
     EXPECT_EQ(fake_state->close_count, 0);
     for (const auto* counter_name :
@@ -2455,13 +2464,11 @@ TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGenerat
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(children.empty());
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     EXPECT_EQ(fake_state->build_physical_splits_count, 0);
     EXPECT_EQ(fake_state->close_count, 0);
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = build_table_block(projected_columns);
     bool eos = false;
@@ -2469,6 +2476,66 @@ TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGenerat
     EXPECT_EQ(block.rows(), 7);
     EXPECT_EQ(fake_state->close_count, 1);
 }
+
+enum class NativeCachedAggregateTransition { REFRESH, ABORT, CLOSE };
+
+class NativeCachedAggregateTest : public testing::TestWithParam<NativeCachedAggregateTransition> {
+protected:
+    void SetUp() override {
+        auto type = std::make_shared<DataTypeInt32>();
+        _projection = {make_table_column(0, "id", type)};
+        set_name_identifiers(&_projection);
+        auto fake_state = std::make_shared<FakeFileReaderState>();
+        fake_state->metadata_aggregate_count = 7;
+        _reader = std::make_unique<FakeTableReader>(
+                std::vector<ColumnDefinition> {make_file_column(0, "id", type)}, fake_state);
+        ASSERT_TRUE(_reader->init({.projected_columns = _projection,
+                                   .conjuncts = {},
+                                   .format = FileFormat::PARQUET,
+                                   .scan_params = nullptr,
+                                   .io_ctx = nullptr,
+                                   .runtime_state = &_state,
+                                   .scanner_profile = nullptr,
+                                   .push_down_agg_type = TPushAggOp::type::COUNT,
+                                   .push_down_count_columns = std::vector<GlobalIndex> {}})
+                            .ok());
+        SplitReadOptions options;
+        options.current_range.__set_path("fake-table-reader-input");
+        ASSERT_TRUE(_reader->prepare_split(options).ok());
+        FileScanSplit source;
+        source.range = options.current_range;
+        const auto plan = TEST_TRY(_reader->build_physical_splits(source));
+        EXPECT_FALSE(plan.has_value());
+        EXPECT_TRUE(_reader->current_split_uses_aggregate_pushdown());
+    }
+
+    void TearDown() override { EXPECT_TRUE(_reader->close().ok()); }
+
+    RuntimeState _state {TQueryOptions(), TQueryGlobals()};
+    std::vector<ColumnDefinition> _projection;
+    std::unique_ptr<FakeTableReader> _reader;
+};
+
+TEST_P(NativeCachedAggregateTest, ClearsModeOnTransition) {
+    // Cached footer results cannot keep an invalidated or retired session in aggregate mode.
+    if (GetParam() == NativeCachedAggregateTransition::REFRESH) {
+        ASSERT_TRUE(_reader->refresh_conjuncts({}).ok());
+        Block block = build_table_block(_projection);
+        bool eos = false;
+        ASSERT_TRUE(_reader->get_block(&block, &eos).ok());
+        EXPECT_EQ(block.rows(), 2);
+    } else if (GetParam() == NativeCachedAggregateTransition::ABORT) {
+        ASSERT_TRUE(_reader->abort_split().ok());
+    } else {
+        ASSERT_TRUE(_reader->close().ok());
+    }
+    EXPECT_FALSE(_reader->current_split_uses_aggregate_pushdown());
+}
+
+INSTANTIATE_TEST_SUITE_P(RefreshAbortAndClose, NativeCachedAggregateTest,
+                         testing::Values(NativeCachedAggregateTransition::REFRESH,
+                                         NativeCachedAggregateTransition::ABORT,
+                                         NativeCachedAggregateTransition::CLOSE));
 
 TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
     for (const int child_count : {0, 2}) {
@@ -2508,10 +2575,9 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
         FileScanSplit source_split;
         source_split.range = split_options.current_range;
         source_split.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-        EXPECT_TRUE(was_split);
+        const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+        ASSERT_TRUE(plan.has_value());
+        const auto& children = *plan;
         EXPECT_EQ(children.size(), child_count);
         if (child_count > 1) {
             ASSERT_NE(children[0].source_range, nullptr);
@@ -2573,10 +2639,9 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].start_offset, 0);
     EXPECT_EQ(children[0].size, 200);
@@ -2593,12 +2658,13 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     split_options.current_range.__set_file_size(350);
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     source_split.range = split_options.current_range;
-    children.clear();
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+    const auto oversized_plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(oversized_plan.has_value());
+    const auto& oversized_children = *oversized_plan;
     // A row group is indivisible; exceeding the target must not pull the following group into it.
-    ASSERT_EQ(children.size(), 2);
-    EXPECT_EQ(children[0].size, 300);
-    EXPECT_EQ(children[1].size, 50);
+    ASSERT_EQ(oversized_children.size(), 2);
+    EXPECT_EQ(oversized_children[0].size, 300);
+    EXPECT_EQ(oversized_children[1].size, 50);
 
     fake_state->physical_split_sizes = {100, 100};
     fake_state->physical_split_ids = {0, 2};
@@ -2606,12 +2672,13 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     split_options.current_range.__set_file_size(200);
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     source_split.range = split_options.current_range;
-    children.clear();
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+    const auto gap_plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(gap_plan.has_value());
+    const auto& gap_children = *gap_plan;
     // Non-consecutive ids represent a pruned row-group gap and must remain separate ownership.
-    ASSERT_EQ(children.size(), 2);
-    EXPECT_EQ(children[0].format_split_id, 0);
-    EXPECT_EQ(children[1].format_split_id, 2);
+    ASSERT_EQ(gap_children.size(), 2);
+    EXPECT_EQ(gap_children[0].format_split_id, 0);
+    EXPECT_EQ(gap_children[1].format_split_id, 2);
 }
 
 TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
@@ -2647,10 +2714,9 @@ TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
     EXPECT_EQ(children[0].start_offset, 0);
     EXPECT_EQ(children[0].size, 200);
@@ -2732,9 +2798,9 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders)
         FileScanSplit source_split;
         source_split.range = split_options.current_range;
         source_split.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        EXPECT_FALSE(reader.build_physical_splits(source_split, &children, &was_split).ok());
+        const auto error = TEST_RESULT_ERROR(reader.build_physical_splits(source_split));
+        EXPECT_EQ(error.code(),
+                  fail_during_init ? ErrorCode::NOT_FOUND : ErrorCode::INTERNAL_ERROR);
         EXPECT_EQ(fake_state->close_count, 1);
         for (const auto* counter_name : {"TableReader", "CreateReaderTime", "FileReader",
                                          "FileReaderInitTime", "FileReaderCloseTime"}) {
@@ -2817,9 +2883,19 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     ASSERT_FALSE(eos);
 
+    // A reader with no updater leaves filtering to the scanner without rebuilding the request.
+    fake_state->accept_runtime_filters = false;
+    ASSERT_TRUE(reader.refresh_conjuncts({VExprContext::create_shared(runtime_filter_wrapper_expr(
+                                                 table_int32_greater_than_expr(0, 0, 0)))})
+                        .ok());
+    EXPECT_EQ(fake_state->scan_request_count, 1);
+    EXPECT_EQ(fake_state->refresh_count, 0);
+
+    fake_state->accept_runtime_filters = true;
     VExprContextSPtrs refreshed {VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 1)))};
     ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed)).ok());
+    EXPECT_EQ(fake_state->scan_request_count, 2);
     ASSERT_EQ(fake_state->refresh_count, 1);
     ASSERT_NE(fake_state->pending_request, nullptr);
     EXPECT_EQ(fake_state->pending_request->local_positions,
@@ -3156,10 +3232,8 @@ TEST(NativeTableReaderTest, SinglePhysicalSplitUsesFinalRuntimeFilterPlaceholder
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
-    std::vector<FileScanSplit> children;
-    bool was_split = false;
-    ASSERT_TRUE(reader.build_physical_splits(source_split, &children, &was_split).ok());
-    EXPECT_FALSE(was_split);
+    const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
+    EXPECT_FALSE(plan.has_value());
     ASSERT_NE(fake_state->last_request, nullptr);
     EXPECT_TRUE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(0)));
     EXPECT_FALSE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(1)));
@@ -3352,7 +3426,7 @@ TEST(NativeTableReaderTest, PushDownCountRecordsReaderRowsBeforeClosingReader) {
     ASSERT_TRUE(block.check_type_and_column().ok()) << block.dump_structure();
     EXPECT_EQ(file_reader_stats.read_rows, 3);
     EXPECT_EQ(fake_state->close_count, 1);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
     ASSERT_TRUE(fake_state->last_request != nullptr);
     EXPECT_TRUE(fake_state->last_request->count_star_placeholder_columns.empty());
     ASSERT_TRUE(fake_state->last_aggregate_request.has_value());
@@ -3409,7 +3483,7 @@ TEST(NativeTableReaderTest, PushDownCountEmitsAtMostOneRuntimeBatch) {
     EXPECT_EQ(block.rows(), 0);
     EXPECT_EQ(fake_state->open_count, 1);
     EXPECT_EQ(fake_state->close_count, 1);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -3500,7 +3574,7 @@ TEST(NativeTableReaderTest, PushDownCountFallsBackWhenSemanticArgumentsAreAbsent
     EXPECT_EQ(block.rows(), 2);
     // The explicit aggregate_count=3 would be returned if absence were confused with COUNT(*).
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 }
 
 TEST(NativeTableReaderTest, PushDownCountFallsBackForMultipleArguments) {
@@ -3544,7 +3618,7 @@ TEST(NativeTableReaderTest, PushDownCountFallsBackForMultipleArguments) {
     EXPECT_FALSE(eos);
     EXPECT_EQ(block.rows(), 2);
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 }
 
 TEST(NativeTableReaderTest, PushDownCountFallsBackForNullableToRequiredMapping) {
@@ -5786,6 +5860,7 @@ TEST(NativeTableReaderTest, PushDownMinMaxFromNewParquetReader) {
                             })
                         .ok());
     ASSERT_TRUE(reader.prepare_split(build_split_options(file_path)).ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = build_table_block(projected_columns);
     bool eos = false;
@@ -5799,8 +5874,20 @@ TEST(NativeTableReaderTest, PushDownMinMaxFromNewParquetReader) {
     EXPECT_EQ(id_column.get_element(1), 5);
     EXPECT_EQ(score_column.get_element(0), 10);
     EXPECT_EQ(score_column.get_element(1), 50);
+    // Extrema are aggregate candidates, not samples of physical row width.
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
+
+    block = build_table_block(projected_columns);
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
+    ASSERT_TRUE(reader.prepare_split(build_split_options(file_path)).ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     ASSERT_TRUE(reader.close().ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
     std::filesystem::remove_all(test_dir);
 }
 
@@ -5839,6 +5926,7 @@ TEST(NativeTableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_FALSE(eos);
     ASSERT_EQ(block.rows(), 2);
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
     const auto& id_column = assert_cast<const ColumnInt64&>(expect_not_null_table_column(block, 0));
     EXPECT_EQ(id_column.get_element(0), 3);
     EXPECT_EQ(id_column.get_element(1), 1);

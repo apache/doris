@@ -47,7 +47,7 @@ public class Frontend implements Writable {
     @SerializedName("editLogPort")
     private int editLogPort;
     @SerializedName("cloudUniqueId")
-    private String cloudUniqueId;
+    private volatile String cloudUniqueId;
 
     // Set on the first FE record only. Sharing OP_ADD_FIRST_FRONTEND makes membership and the
     // authentication policy one durable bootstrap operation without introducing a journal opcode.

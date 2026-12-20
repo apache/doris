@@ -1243,6 +1243,12 @@ public class Config extends ConfigBase {
      */
     @ConfField public static boolean enable_metric_calculator = true;
 
+    @ConfField(description = "Comma-separated Kafka property names blocked on CREATE and ALTER ROUTINE LOAD, "
+            + "without the property. prefix. An explicit nonempty list replaces the defaults.")
+    public static String[] routine_load_kafka_property_blacklist = {
+            "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location"
+    };
+
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
      */
@@ -1675,6 +1681,11 @@ public class Config extends ConfigBase {
      */
     @ConfField(description = "The time without GRPC read activity before sending a keepalive ping")
     public static int grpc_keep_alive_second = 10;
+
+    @ConfField(mutable = true, minValue = "1", description = "FE to BE gRPC TCP connect timeout in milliseconds "
+            + "(positive). An address nobody answers, such as the old IP of a recreated BE Pod, otherwise holds "
+            + "every RPC on the channel for Netty's default of 30 seconds. Applies to channels created afterwards.")
+    public static volatile int grpc_connect_timeout_ms = 5000;
 
     /**
      * Whether to use gRPC directExecutor() for BackendServiceClient.

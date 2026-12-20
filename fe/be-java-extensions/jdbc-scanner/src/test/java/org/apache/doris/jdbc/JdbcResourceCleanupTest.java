@@ -232,6 +232,31 @@ class JdbcResourceCleanupTest {
     }
 
     @Test
+    void mariaDbFetchSizeFailureClosesStatementBeforeOwnershipTransfer() throws Exception {
+        Resources resources = new Resources();
+        resources.driverName = "MariaDB Connector/J";
+        resources.failureAt = "fetchSize";
+        SQLException error = Assertions.assertThrows(SQLException.class,
+                () -> JdbcTypeHandlerFactory.create("MYSQL")
+                        .initializeStatement(resources.connection, "select 1", 17));
+        Assertions.assertSame(resources.failure, error);
+        Assertions.assertEquals(17, resources.fetchSize);
+        Assertions.assertEquals(1, resources.statementCloses);
+    }
+
+    @Test
+    void mysqlDriverMetadataFailureDoesNotAllocateAStatement() throws Exception {
+        Resources resources = new Resources();
+        resources.failureAt = "driverMetadata";
+        SQLException error = Assertions.assertThrows(SQLException.class,
+                () -> JdbcTypeHandlerFactory.create("MYSQL")
+                        .initializeStatement(resources.connection, "select 1", 17));
+        Assertions.assertSame(resources.failure, error);
+        Assertions.assertEquals(0, resources.prepares);
+        Assertions.assertEquals(0, resources.statementCloses);
+    }
+
+    @Test
     void mysqlStreamingFetchSizeRemainsUnchanged() throws Exception {
         Resources resources = new Resources();
         Assertions.assertSame(resources.statement,
@@ -626,6 +651,8 @@ class JdbcResourceCleanupTest {
         private int evictions;
         private int aborts;
         private int fetchSize;
+        private int prepares;
+        private String driverName = "MySQL Connector/J";
         private boolean failRollback;
         private int resultSetCloses;
         private int statementCloses;
@@ -675,7 +702,16 @@ class JdbcResourceCleanupTest {
                             default: throw new UnsupportedOperationException(operation.getName());
                         }
                     });
+                case "getMetaData":
+                    fail("driverMetadata");
+                    return proxy(java.sql.DatabaseMetaData.class, (metadata, operation, values) -> {
+                        if (operation.getName().equals("getDriverName")) {
+                            return driverName;
+                        }
+                        throw new UnsupportedOperationException(operation.getName());
+                    });
                 case "prepareStatement":
+                    prepares++;
                     fail("prepare");
                     return statement;
                 case "abort":

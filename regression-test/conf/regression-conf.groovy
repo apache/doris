@@ -378,6 +378,9 @@ objectStorageIamGcpAnonymousExpectedRows=""
 // To enable hudi test, you need first start hudi container.
 // See `docker/thirdparties/run-thirdparties-docker.sh -c hudi`
 enableHudiTest=true
+// For test_hudi_uuid, set hudiSparkContainer to the writable Spark container from the
+// same Docker stack as hudiHmsPort and hudiMinioPort. Use the Docker CLI on that host.
+// hudiSparkContainer="local-hudi-spark"
 // hudi catalog config
 hudiHmsPort=19083
 hudiMinioPort=19100

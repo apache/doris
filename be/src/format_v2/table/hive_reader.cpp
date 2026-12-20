@@ -25,6 +25,7 @@
 #include <string_view>
 
 #include "common/consts.h"
+#include "common/logging.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
@@ -434,21 +435,20 @@ Status HiveReader::annotate_projected_column(const TFileScanSlotInfo& slot_info,
     return Status::OK();
 }
 
-Status HiveReader::validate_projected_columns(
+#ifndef NDEBUG
+void HiveReader::validate_projected_columns(
         const format::ProjectedColumnBuildContext& context) const {
     if (!use_column_position_mapping(context)) {
-        return Status::OK();
+        return;
     }
-    DORIS_CHECK(context.scan_params != nullptr);
-    if (context.scan_params->__isset.column_idxs &&
-        context.next_file_column_idx != context.scan_params->column_idxs.size()) {
-        return Status::InvalidArgument(
-                "Hive positional column mapping has unused file indexes: consumed={}, "
-                "column_idxs_size={}",
-                context.next_file_column_idx, context.scan_params->column_idxs.size());
-    }
-    return Status::OK();
+    DCHECK(context.scan_params != nullptr);
+    DCHECK(!context.scan_params->__isset.column_idxs ||
+           context.next_file_column_idx == context.scan_params->column_idxs.size())
+            << "Hive positional column mapping has unused file indexes: consumed="
+            << context.next_file_column_idx
+            << ", column_idxs_size=" << context.scan_params->column_idxs.size();
 }
+#endif
 
 Status HiveReader::validate_avro_reader_schema() const {
     // COUNT(*) retains a tuple carrier without interpreting its value. Keep the mapper's
@@ -477,17 +477,17 @@ Status HiveReader::validate_avro_reader_schema() const {
     if (_scan_params->__isset.properties) {
         const auto literal = _scan_params->properties.find("avro.schema.literal");
         if (literal != _scan_params->properties.end()) {
-            return _data_reader.reader->validate_read_schema(literal->second, implicit_schema);
+            return _data_reader.reader->validate_reader_schema(literal->second, implicit_schema);
         }
     }
     if (_scan_params->__isset.hdfs_params) {
         for (const auto& conf : _scan_params->hdfs_params.hdfs_conf) {
             if (conf.key == "avro.schema.literal") {
-                return _data_reader.reader->validate_read_schema(conf.value, implicit_schema);
+                return _data_reader.reader->validate_reader_schema(conf.value, implicit_schema);
             }
         }
     }
-    return _data_reader.reader->validate_read_schema(implicit_schema);
+    return _data_reader.reader->validate_reader_schema(implicit_schema);
 }
 
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
