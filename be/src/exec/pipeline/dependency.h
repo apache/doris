@@ -72,13 +72,76 @@ using AggregateDataPtr = char*;
 namespace doris {
 class Dependency;
 class PipelineTask;
-struct BasicSharedState;
 using DependencySPtr = std::shared_ptr<Dependency>;
 class LocalExchangeSourceLocalState;
 
 static constexpr auto SLOW_DEPENDENCY_THRESHOLD = 60 * 1000L * 1000L * 1000L;
 static constexpr auto TIME_UNIT_DEPENDENCY_LOG = 30 * 1000L * 1000L * 1000L;
 static_assert(TIME_UNIT_DEPENDENCY_LOG < SLOW_DEPENDENCY_THRESHOLD);
+
+class Dependency : public std::enable_shared_from_this<Dependency> {
+public:
+    ENABLE_FACTORY_CREATOR(Dependency);
+    Dependency(int id, int node_id, std::string name, bool ready = false)
+            : _id(id), _node_id(node_id), _name(std::move(name)), _ready(ready) {}
+    virtual ~Dependency() = default;
+
+    [[nodiscard]] int id() const { return _id; }
+    [[nodiscard]] virtual std::string name() const { return _name; }
+    virtual std::string debug_string(int indentation_level = 0);
+    bool ready() const { return _ready; }
+    virtual bool must_finish_after_downstream_closes() const { return false; }
+
+    // Start the watcher. We use it to count how long this dependency block the current pipeline task.
+    void start_watcher() { _watcher.start(); }
+    [[nodiscard]] int64_t watcher_elapse_time() { return _watcher.elapsed_time(); }
+
+    // Which dependency current pipeline task is blocked by. `nullptr` if this dependency is ready.
+    [[nodiscard]] Dependency* is_blocked_by(std::shared_ptr<PipelineTask> task = nullptr);
+    // Notify downstream pipeline tasks this dependency is ready.
+    void set_ready();
+
+    // Notify downstream pipeline tasks this dependency is blocked.
+    void block() {
+        if (_always_ready) {
+            return;
+        }
+        std::unique_lock<std::mutex> lc(_always_ready_lock);
+        if (_always_ready) {
+            return;
+        }
+        _ready = false;
+    }
+
+    void set_always_ready() {
+        if (_always_ready) {
+            return;
+        }
+        std::unique_lock<std::mutex> lc(_always_ready_lock);
+        if (_always_ready) {
+            return;
+        }
+        _always_ready = true;
+        set_ready();
+    }
+
+protected:
+    void _add_block_task(std::shared_ptr<PipelineTask> task);
+
+    const int _id;
+    const int _node_id;
+    const std::string _name;
+    std::atomic<bool> _ready;
+
+    MonotonicStopWatch _watcher;
+
+    std::mutex _task_lock;
+    std::vector<std::weak_ptr<PipelineTask>> _blocked_task;
+
+    // If `_always_ready` is true, `block()` will never block tasks.
+    std::atomic<bool> _always_ready = false;
+    std::mutex _always_ready_lock;
+};
 
 struct BasicSharedState {
     ENABLE_FACTORY_CREATOR(BasicSharedState)
@@ -113,81 +176,18 @@ struct BasicSharedState {
         DCHECK_LT(channel_id, source_deps.size());
         return {source_deps[channel_id]};
     }
-};
 
-class Dependency : public std::enable_shared_from_this<Dependency> {
-public:
-    ENABLE_FACTORY_CREATOR(Dependency);
-    Dependency(int id, int node_id, std::string name, bool ready = false)
-            : _id(id), _node_id(node_id), _name(std::move(name)), _ready(ready) {}
-    virtual ~Dependency() = default;
-
-    [[nodiscard]] int id() const { return _id; }
-    [[nodiscard]] virtual std::string name() const { return _name; }
-    BasicSharedState* shared_state() { return _shared_state; }
-    void set_shared_state(BasicSharedState* shared_state) { _shared_state = shared_state; }
-    virtual std::string debug_string(int indentation_level = 0);
-    bool ready() const { return _ready; }
-    virtual bool must_finish_after_downstream_closes() const { return false; }
-
-    // Start the watcher. We use it to count how long this dependency block the current pipeline task.
-    void start_watcher() { _watcher.start(); }
-    [[nodiscard]] int64_t watcher_elapse_time() { return _watcher.elapsed_time(); }
-
-    // Which dependency current pipeline task is blocked by. `nullptr` if this dependency is ready.
-    [[nodiscard]] Dependency* is_blocked_by(std::shared_ptr<PipelineTask> task = nullptr);
-    // Notify downstream pipeline tasks this dependency is ready.
-    void set_ready();
     void set_ready_to_read(int channel_id = 0) {
-        DCHECK_LT(channel_id, _shared_state->source_deps.size()) << debug_string();
-        _shared_state->source_deps[channel_id]->set_ready();
+        DCHECK_LT(channel_id, source_deps.size()) << id;
+        const auto& dep = source_deps[channel_id];
+        DCHECK(dep) << channel_id;
+        dep->set_ready();
     }
+
     void set_ready_to_write() {
-        DCHECK_EQ(_shared_state->sink_deps.size(), 1) << debug_string();
-        _shared_state->sink_deps.front()->set_ready();
+        DCHECK_EQ(sink_deps.size(), 1) << id;
+        sink_deps.front()->set_ready();
     }
-
-    // Notify downstream pipeline tasks this dependency is blocked.
-    void block() {
-        if (_always_ready) {
-            return;
-        }
-        std::unique_lock<std::mutex> lc(_always_ready_lock);
-        if (_always_ready) {
-            return;
-        }
-        _ready = false;
-    }
-
-    void set_always_ready() {
-        if (_always_ready) {
-            return;
-        }
-        std::unique_lock<std::mutex> lc(_always_ready_lock);
-        if (_always_ready) {
-            return;
-        }
-        _always_ready = true;
-        set_ready();
-    }
-
-protected:
-    void _add_block_task(std::shared_ptr<PipelineTask> task);
-
-    const int _id;
-    const int _node_id;
-    const std::string _name;
-    std::atomic<bool> _ready;
-
-    BasicSharedState* _shared_state = nullptr;
-    MonotonicStopWatch _watcher;
-
-    std::mutex _task_lock;
-    std::vector<std::weak_ptr<PipelineTask>> _blocked_task;
-
-    // If `_always_ready` is true, `block()` will never block tasks.
-    std::atomic<bool> _always_ready = false;
-    std::mutex _always_ready_lock;
 };
 
 struct FakeSharedState final : public BasicSharedState {
@@ -196,7 +196,6 @@ struct FakeSharedState final : public BasicSharedState {
 
 class CountedFinishDependency final : public Dependency {
 public:
-    using SharedState = FakeSharedState;
     CountedFinishDependency(int id, int node_id, std::string name)
             : Dependency(id, node_id, std::move(name), true) {}
 
@@ -854,12 +853,6 @@ public:
     }
 
     Dependency* get_sink_dep_by_channel_id(int channel_id) { return nullptr; }
-
-    void set_ready_to_read(int channel_id) {
-        auto& dep = source_deps[channel_id];
-        DCHECK(dep) << channel_id;
-        dep->set_ready();
-    }
 
     void add_mem_usage(int channel_id, size_t delta) { mem_counters[channel_id]->update(delta); }
 

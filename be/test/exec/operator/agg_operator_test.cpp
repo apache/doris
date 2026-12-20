@@ -271,7 +271,6 @@ struct BucketedAggOperatorTest : public testing::Test {
         for (int i = 0; i < NUM_INSTANCES; ++i) {
             auto sink_dep = std::make_shared<Dependency>(SOURCE_OPERATOR_ID, 0,
                                                          "BUCKETED_AGG_SINK_DEPENDENCY");
-            sink_dep->set_shared_state(shared_state.get());
             shared_state->sink_deps.push_back(sink_dep);
         }
         shared_state->create_source_dependencies(NUM_INSTANCES, SOURCE_OPERATOR_ID, 0,

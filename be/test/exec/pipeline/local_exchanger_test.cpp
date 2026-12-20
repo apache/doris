@@ -98,7 +98,6 @@ TEST_F(LocalExchangerTest, ShuffleExchanger) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -350,7 +349,6 @@ TEST_F(LocalExchangerTest, PassthroughExchanger) {
     shared_state->exchanger =
             PassthroughExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -606,7 +604,6 @@ TEST_P(LocalExchangerTest, PassToOneExchanger) {
     shared_state->exchanger =
             PassToOneExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -822,7 +819,6 @@ TEST_F(LocalExchangerTest, BroadcastExchanger) {
     shared_state->exchanger =
             BroadcastExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1034,7 +1030,6 @@ TEST_F(LocalExchangerTest, AdaptivePassthroughExchanger) {
     shared_state->exchanger =
             AdaptivePassthroughExchanger::create_unique(num_sink, num_sources, free_block_limit);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1250,7 +1245,6 @@ TEST_F(LocalExchangerTest, TestShuffleExchangerWrongMap) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 
@@ -1393,7 +1387,6 @@ TEST_F(LocalExchangerTest, ShuffleExchangerRestoreOutputBlockOnAddRowsError) {
             ShuffleExchanger::create_unique(num_sink, num_sources, num_partitions, free_block_limit,
                                             TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE);
     auto sink_dep = std::make_shared<Dependency>(0, 0, "LOCAL_EXCHANGE_SINK_DEPENDENCY", true);
-    sink_dep->set_shared_state(shared_state.get());
     shared_state->sink_deps.push_back(sink_dep);
     shared_state->create_source_dependencies(num_sources, 0, 0, "TEST");
 

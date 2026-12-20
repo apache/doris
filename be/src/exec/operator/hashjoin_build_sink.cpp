@@ -957,8 +957,8 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // If a shared hash table is used, states are shared by all tasks.
         // Sink and source has n-n relationship If a shared hash table is used otherwise 1-1 relationship.
         // So we should notify the `_task_idx` source task if a shared hash table is used.
-        local_state._dependency->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
-                                                                          : 0);
+        local_state._shared_state->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
+                                                                            : 0);
     }
 
     return Status::OK();
