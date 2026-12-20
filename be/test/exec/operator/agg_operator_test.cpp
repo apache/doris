@@ -38,6 +38,7 @@
 #include "exec/operator/operator_helper.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/shared_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
 #include "testutil/mock/mock_descriptors.h"

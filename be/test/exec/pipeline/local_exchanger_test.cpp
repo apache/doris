@@ -30,6 +30,7 @@
 #include "exec/exchange/local_exchange_source_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptor_helper.h"

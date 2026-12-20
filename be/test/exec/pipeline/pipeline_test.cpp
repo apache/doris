@@ -34,6 +34,7 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exprs/bloom_filter_func.h"
