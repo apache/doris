@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <orc/OrcFile.hh>
+#include <thread>
 
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -48,7 +49,9 @@
 #include "format_v2/orc/orc_file_input_stream.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "util/slice.h"
 #include "util/timezone_utils.h"
@@ -70,6 +73,83 @@ protected:
     std::string _file_path;
     std::shared_ptr<io::FileSystem> _fs;
 };
+
+TEST_F(VOrcTransformerTest, ZlibWorkspaceRespectsQueryMemoryLimit) {
+    auto type = std::make_shared<DataTypeInt32>();
+    auto expressions = MockSlotRef::create_mock_contexts(DataTypes {type});
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(_fs->create_file(_file_path, &file_writer).ok());
+    RuntimeState state;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "orc-zlib-limit", 7 * 1024 * 1024);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    VOrcTransformer writer(&state, file_writer.get(), expressions, "", {"field"}, false,
+                           TFileCompressType::ZLIB);
+
+    // The limit admits the ORC buffers, but not the extra workspaces for the zlib streams.
+    const auto status = writer.open();
+    EXPECT_EQ(status.code(), ErrorCode::MEM_LIMIT_EXCEEDED) << status;
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST_F(VOrcTransformerTest, ZlibWriterReturnsMemoryToTheOpeningTracker) {
+    auto type = std::make_shared<DataTypeInt32>();
+    auto expressions = MockSlotRef::create_mock_contexts(DataTypes {type});
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(_fs->create_file(_file_path, &file_writer).ok());
+    RuntimeState state;
+    auto opening_tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "orc-zlib-opening");
+    auto cleanup_tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "orc-zlib-cleanup");
+    auto writer = std::make_unique<VOrcTransformer>(&state, file_writer.get(), expressions, "",
+                                                    std::vector<std::string> {"field"}, false,
+                                                    TFileCompressType::ZLIB);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(opening_tracker);
+        const auto status = writer->open();
+        ASSERT_TRUE(status.ok()) << status;
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_GT(opening_tracker->consumption(), 7 * 1024 * 1024);
+    }
+
+    // Cancellation can drop the writer without closing it on the opening thread.
+    std::thread cleanup([&] {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(cleanup_tracker);
+        writer.reset();
+    });
+    cleanup.join();
+    EXPECT_EQ(opening_tracker->consumption(), 0);
+    EXPECT_EQ(cleanup_tracker->consumption(), 0);
+}
+
+TEST_F(VOrcTransformerTest, ZlibWorkspaceConsumesExistingQueryReservation) {
+    auto type = std::make_shared<DataTypeInt32>();
+    auto expressions = MockSlotRef::create_mock_contexts(DataTypes {type});
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(_fs->create_file(_file_path, &file_writer).ok());
+    RuntimeState state;
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "orc-zlib-reserved");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& manager = *thread_context()->thread_mem_tracker_mgr;
+    constexpr int64_t reservation = 16 * 1024 * 1024;
+    ASSERT_TRUE(manager.try_reserve(reservation).ok());
+    {
+        VOrcTransformer writer(&state, file_writer.get(), expressions, "", {"field"}, false,
+                               TFileCompressType::ZLIB);
+        const auto status = writer.open();
+        ASSERT_TRUE(status.ok()) << status;
+        manager.flush_untracked_mem();
+        // The workspace consumes the reservation without charging the query a second time.
+        EXPECT_EQ(tracker->consumption(), reservation);
+        EXPECT_LT(manager.reserved_mem(), reservation - 7 * 1024 * 1024);
+    }
+    manager.shrink_reserved();
+    manager.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
 
 TEST_F(VOrcTransformerTest, RejectsLossyPreEpochFractions) {
     for (const auto& type : DataTypes {std::make_shared<DataTypeDateTimeV2>(6),
