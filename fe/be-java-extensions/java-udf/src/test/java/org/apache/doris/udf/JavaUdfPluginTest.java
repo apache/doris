@@ -23,6 +23,7 @@ import org.apache.doris.thrift.TFunction;
 import org.apache.doris.thrift.TFunctionBinaryType;
 import org.apache.doris.thrift.TFunctionName;
 import org.apache.doris.thrift.TJavaUdfExecutorCtorParams;
+import org.apache.doris.thrift.TJavaUdfPrepareParams;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TScalarFunction;
 import org.apache.doris.thrift.TScalarType;
@@ -39,13 +40,16 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
@@ -116,6 +120,7 @@ public class JavaUdfPluginTest {
         Assertions.assertSame(org.joda.time.LocalDate.class,
                 loader.loadClass("org.joda.time.LocalDate"));
         Assertions.assertNotNull(loader.loadClass("org.apache.hadoop.hive.ql.exec.UDF"));
+        assertNotVisible(loader, TJavaUdfExecutorCtorParams.class.getName());
         // Everything else this plugin happens to ship stays out of reach - that a user function
         // could reach guava at all was an accident of BE's old shared classpath, and code written
         // against it broke whenever an unrelated dependency moved.
@@ -178,6 +183,82 @@ public class JavaUdfPluginTest {
                 () -> loader.loadClass(className), className + " must not be visible to a user function");
         Assertions.assertTrue(thrown.getMessage().contains("Bundle this class into that jar"),
                 "the failure should say what to do about it, was: " + thrown.getMessage());
+    }
+
+    public static class PreparedBase {
+        public String model;
+
+        public void prepare() {
+            model = "ordinary";
+        }
+
+        public void prepare(Map<String, Object> params) {
+            model = (String) params.get("model_name");
+            if ("fail".equals(model)) {
+                throw new IllegalArgumentException("HTTP 400 InvalidParameter");
+            }
+        }
+    }
+
+    public static class PreparedFunction extends PreparedBase {
+        public String evaluate(String resource) {
+            return model;
+        }
+    }
+
+    @Test
+    public void preparesEachInstanceWithOnlyItsOwnResource(@TempDir Path tmp) throws Exception {
+        Path jar = jarOf(tmp.resolve("prepared.jar"), PreparedBase.class, PreparedFunction.class);
+        TFunction fn = function(PreparedFunction.class.getName(), "prepared(STRING)", false);
+        fn.setArgTypes(Collections.singletonList(scalarType(TPrimitiveType.STRING)));
+        fn.setRetType(scalarType(TPrimitiveType.STRING));
+        fn.setIsStaticLoad(true);
+        fn.setId(7523);
+        UdfExecutor ordinary = new UdfExecutor(serialize(fn, jar));
+        Assertions.assertEquals("ordinary", ordinary.udf.getClass().getField("model").get(ordinary.udf));
+        ordinary.close();
+
+        UdfExecutor first = preparedExecutor(fn, jar, "one");
+        UdfExecutor second = preparedExecutor(fn, jar, "two");
+        Object instance = first.udf;
+        try {
+            Assertions.assertSame(ordinary.objCache, first.objCache);
+            Assertions.assertSame(first.objCache.udfClass, second.objCache.udfClass);
+            Assertions.assertEquals("one", instance.getClass().getField("model").get(instance));
+            Assertions.assertEquals("two", second.udf.getClass().getField("model").get(second.udf));
+        } finally {
+            first.close();
+            second.close();
+            new ScalarUdfExecutorFactory().invalidate(fn.getId(), fn.getSignature());
+        }
+    }
+
+    @Test
+    public void prepareErrorPreservesCause(@TempDir Path tmp) throws Exception {
+        Path jar = jarOf(tmp.resolve("prepared.jar"), PreparedBase.class, PreparedFunction.class);
+        TFunction fn = function(PreparedFunction.class.getName(), "prepared(STRING)", false);
+        fn.setArgTypes(Collections.singletonList(scalarType(TPrimitiveType.STRING)));
+        fn.setRetType(scalarType(TPrimitiveType.STRING));
+        UdfRuntimeException error = Assertions.assertThrows(UdfRuntimeException.class,
+                () -> preparedExecutor(fn, jar, "fail"));
+        Assertions.assertEquals("Unable to call UDF prepare function.", error.getMessage());
+        Assertions.assertTrue(error.getCause() instanceof InvocationTargetException);
+        Throwable cause = error.getCause().getCause();
+        Assertions.assertTrue(cause instanceof IllegalArgumentException);
+        Assertions.assertEquals("HTTP 400 InvalidParameter", cause.getMessage());
+    }
+
+    private static UdfExecutor preparedExecutor(TFunction fn, Path jar, String model) throws Exception {
+        TJavaUdfExecutorCtorParams params = new TJavaUdfExecutorCtorParams();
+        params.setFn(fn);
+        params.setLocation(jar.toString());
+        Map<String, String> resource = new HashMap<>();
+        resource.put("model_name", model);
+        resource.put("api_key", "test-credential");
+        TJavaUdfPrepareParams prepareParams = new TJavaUdfPrepareParams();
+        prepareParams.setAiResource(resource);
+        params.setPrepareParams(prepareParams);
+        return new UdfExecutor(new TSerializer(new TBinaryProtocol.Factory()).serialize(params));
     }
 
     /** A user function, deliberately depending on nothing. */

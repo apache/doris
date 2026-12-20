@@ -528,6 +528,10 @@ bool VectorizedFnCall::can_push_down_to_index() const {
 }
 
 bool VectorizedFnCall::is_deterministic() const {
+    // A file-local predicate would repeat the external call when Scanner filters the row.
+    if (_fn.use_ai_resource) {
+        return false;
+    }
     // array_shuffle gives the rows of a block different orders, even with a seed.
     static const std::set<std::string> NON_DETERMINISTIC_FUNCTIONS = {
             "random", "rand", "random_bytes", "uuid", "uuid_numeric", "array_shuffle", "shuffle"};

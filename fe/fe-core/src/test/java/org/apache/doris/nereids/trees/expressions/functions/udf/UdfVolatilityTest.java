@@ -121,7 +121,7 @@ class UdfVolatilityTest {
     private JavaUdf javaUdf(FunctionVolatility volatility, VolatileIdentity volatileIdentity) {
         return new JavaUdf("java_fn", 1, "db1", Function.BinaryType.JAVA_UDF, signature(),
                 NullableMode.ALWAYS_NULLABLE, volatility, volatileIdentity,
-                null, "evaluate", null, null, "", false, 360, new IntegerLiteral(1));
+                null, "evaluate", null, null, "", false, 360, false, new IntegerLiteral(1));
     }
 
     private PythonUdaf pythonUdaf(FunctionVolatility volatility) {

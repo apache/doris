@@ -51,6 +51,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Sleep;
+import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdf;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -259,10 +260,14 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             return true;
         }
 
+        // The fold RPC has no query AI resources, even when a Java UDF is declared IMMUTABLE.
+        if (expr instanceof AIFunction || (expr instanceof JavaUdf && ((JavaUdf) expr).usesAiResource())) {
+            return true;
+        }
+
         // Skip those function to avoid incorrect binary data processing during constant folding
         if (expr instanceof FromBase64 || expr instanceof Ipv6StringToNumOrNull
-                || expr instanceof Ipv6StringToNumOrDefault || expr instanceof AIFunction
-                || expr instanceof DataSketchesHllDownsample) {
+                || expr instanceof Ipv6StringToNumOrDefault || expr instanceof DataSketchesHllDownsample) {
             return true;
         }
 

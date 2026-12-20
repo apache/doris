@@ -76,7 +76,7 @@ class CacheExpressionTest {
             VolatileIdentity identity = Udf.createVolatileIdentity(volatility);
             Expression javaUdf = new JavaUdf("f", 1, "db", Function.BinaryType.JAVA_UDF, signature,
                     Function.NullableMode.DEPEND_ON_ARGUMENT, volatility, identity,
-                    "file:///udf.jar", "F", "", "", "", false, 360, slot);
+                    "file:///udf.jar", "F", "", "", "", false, 360, false, slot);
             Expression pythonUdf = new PythonUdf("f", 2, "db", Function.BinaryType.PYTHON_UDF, signature,
                     Function.NullableMode.DEPEND_ON_ARGUMENT, volatility, identity,
                     "", "f", "", "", "", false, 360, "3.12", "", slot);

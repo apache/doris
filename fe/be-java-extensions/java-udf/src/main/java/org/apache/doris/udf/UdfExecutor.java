@@ -22,6 +22,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.jni.spi.ThreadContextClassLoader;
 import org.apache.doris.jni.spi.vec.VectorTable;
 import org.apache.doris.thrift.TJavaUdfExecutorCtorParams;
+import org.apache.doris.thrift.TJavaUdfPrepareParams;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
@@ -29,14 +30,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Array;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 
 public class UdfExecutor extends BaseExecutor {
     public static final Logger LOG = LoggerFactory.getLogger(UdfExecutor.class);
     private static final String UDF_PREPARE_FUNCTION_NAME = "prepare";
+    private static final String UDF_PREPARE_WITH_PARAMS = "prepare(Map)";
     private static final String UDF_FUNCTION_NAME = "evaluate";
 
     /**
@@ -90,10 +95,19 @@ public class UdfExecutor extends BaseExecutor {
         }
     }
 
-    private Method findPrepareMethod(Method[] methods) {
+    private static Map<String, Object> fromThrift(TJavaUdfPrepareParams params) {
+        Map<String, Object> result = new HashMap<>();
+        if (params.isSetAiResource()) {
+            result.putAll(params.getAiResource());
+        }
+        return Collections.unmodifiableMap(result);
+    }
+
+    private Method findPrepareMethod(Method[] methods, Class<?>... parameterTypes) {
         for (Method method : methods) {
             if (method.getName().equals(UDF_PREPARE_FUNCTION_NAME) && method.getReturnType().equals(void.class)
-                    && method.getParameterCount() == 0) {
+                    && Arrays.equals(method.getParameterTypes(), parameterTypes)
+                    && (parameterTypes.length == 0 || !Modifier.isStatic(method.getModifiers()))) {
                 return method;
             }
         }
@@ -107,11 +121,19 @@ public class UdfExecutor extends BaseExecutor {
             Type... parameterTypes) throws UdfRuntimeException {
         className = fn.scalar_fn.symbol;
         super.init(request, jarPath, funcRetType, parameterTypes);
-        Method prepareMethod = objCache.allMethods.get(UDF_PREPARE_FUNCTION_NAME);
-        if (prepareMethod != null) {
+        boolean hasParams = request.isSetPrepareParams();
+        Method prepareMethod = objCache.allMethods.get(hasParams ? UDF_PREPARE_WITH_PARAMS : UDF_PREPARE_FUNCTION_NAME);
+        if (hasParams || prepareMethod != null) {
             try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(udfClassLoader())) {
-                prepareMethod.invoke(udf);
-            } catch (IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
+                if (hasParams) {
+                    if (prepareMethod == null) {
+                        throw new NoSuchMethodException("Expected public void prepare(Map)");
+                    }
+                    prepareMethod.invoke(udf, fromThrift(request.getPrepareParams()));
+                } else {
+                    prepareMethod.invoke(udf);
+                }
+            } catch (ReflectiveOperationException | IllegalArgumentException e) {
                 closeOnInitializationFailure();
                 throw new UdfRuntimeException("Unable to call UDF prepare function.", e);
             }
@@ -124,10 +146,8 @@ public class UdfExecutor extends BaseExecutor {
         ArrayList<String> signatures = Lists.newArrayList();
         Class<?> c = cache.udfClass;
         Method[] methods = c.getMethods();
-        Method prepareMethod = findPrepareMethod(methods);
-        if (prepareMethod != null) {
-            cache.allMethods.put(UDF_PREPARE_FUNCTION_NAME, prepareMethod);
-        }
+        cache.allMethods.put(UDF_PREPARE_FUNCTION_NAME, findPrepareMethod(methods));
+        cache.allMethods.put(UDF_PREPARE_WITH_PARAMS, findPrepareMethod(methods, Map.class));
         for (Method m : methods) {
             // By convention, the udf must contain the function "evaluate"
             if (!m.getName().equals(UDF_FUNCTION_NAME)) {

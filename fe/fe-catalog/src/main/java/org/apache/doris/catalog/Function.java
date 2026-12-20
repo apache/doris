@@ -108,6 +108,8 @@ public class Function implements Writable {
     // iff true, this udf function is static load, and BE need cache class load.
     @SerializedName("isS")
     protected boolean isStaticLoad = false;
+    @SerializedName("useAiResource")
+    private boolean useAiResource;
     @SerializedName("eT")
     protected long expirationTime = 360; // default 6 hours;
     @SerializedName("rv")
@@ -173,6 +175,7 @@ public class Function implements Writable {
         this.isGlobal = other.isGlobal;
         this.isUDTFunction = other.isUDTFunction;
         this.isStaticLoad = other.isStaticLoad;
+        this.useAiResource = other.useAiResource;
         this.expirationTime = other.expirationTime;
         this.runtimeVersion = other.runtimeVersion;
         this.functionCode = other.functionCode;
@@ -380,6 +383,14 @@ public class Function implements Writable {
 
     public boolean isStaticLoad() {
         return this.isStaticLoad;
+    }
+
+    public boolean usesAiResource() {
+        return useAiResource;
+    }
+
+    public void setUseAiResource(boolean useAiResource) {
+        this.useAiResource = useAiResource;
     }
 
     public void setExpirationTime(long expirationTime) {
