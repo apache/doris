@@ -57,8 +57,7 @@ public:
     }
 
     std::pair<MetaServiceCode, std::string> refresh_instance_with_state(
-            const std::string& instance_id, std::string* raw_val,
-            uint64_t* refresh_seq) override {
+            const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq) override {
         return refresh_instance(instance_id);
     }
 
