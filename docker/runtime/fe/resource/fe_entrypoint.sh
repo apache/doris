@@ -400,15 +400,34 @@ probe_master()
     fi
 }
 
+# FE identifies itself by its hostname (FQDN mode), because a Pod gets a new IP when it is
+# recreated. Only enable_fqdn_mode = false keeps IP mode, the deprecated choice of clusters
+# whose Pod IPs never change (https://github.com/apache/doris-operator/issues/138), as in
+# the disaggregated FE.
 function add_fqdn_config()
 {
     echo "" >>${DORIS_HOME}/conf/fe.conf
-    # TODO(user):since selectdb/doris.fe-ubuntu:2.0.2 , `enable_fqdn_mode` is forced to set `true` for starting doris. (enable_fqdn_mode = true).
     local enable_fqdn=`parse_confval_from_fe_conf "enable_fqdn_mode"`
     log_stderr "enable_fqdn is : $enable_fqdn"
+    if [[ "x$enable_fqdn" == "xfalse" ]] ; then
+        log_stderr "[warn] fe.conf sets enable_fqdn_mode = false, so FE identifies itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
+        return 0
+    fi
     if [[ "x$enable_fqdn" != "xtrue" ]] ; then
         log_stderr "add enable_fqdn_mode = true to ${DORIS_HOME}/conf/fe.conf"
         echo "enable_fqdn_mode = true" >>${DORIS_HOME}/conf/fe.conf
+        if [[ "x$enable_fqdn" == "x" ]] ; then
+            FQDN_MODE_DEFAULTED=true
+        fi
+    fi
+}
+
+# Earlier images used a fe.conf from a ConfigMap as is, so one without enable_fqdn_mode
+# started FE in IP mode. In FQDN mode, such an FE cannot find itself in its metadata.
+warn_fqdn_mode_defaulted_for_meta()
+{
+    if [[ "x${FQDN_MODE_DEFAULTED:-}" == "xtrue" && -e "${CONFIGMAP_MOUNT_PATH:-}/fe.conf" ]] ; then
+        log_stderr "[warn] the fe.conf in ${CONFIGMAP_MOUNT_PATH} does not set enable_fqdn_mode, so FE starts in FQDN mode. Earlier images started FE in IP mode for such a fe.conf. If this cluster runs in IP mode, FE cannot find itself in its metadata and exits: set enable_fqdn_mode = false in that fe.conf to keep IP mode, or migrate the cluster to FQDN mode."
     fi
 }
 
@@ -651,6 +670,7 @@ parse_tls_connection_variables
 doris_meta_dir=$(eval "echo \"$DORIS_META_DIR\"")
 if [[ -f "$doris_meta_dir/image/ROLE" ]]; then
     log_stderr "start fe with exist meta."
+    warn_fqdn_mode_defaulted_for_meta
     ./doris-debug --component fe
     print_vlsn
     start_fe_with_meta

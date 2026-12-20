@@ -404,6 +404,7 @@ function check_and_modify_fqdn_config()
     local enable_fqdn=`parse_confval_from_fe_conf "enable_fqdn_mode"`
     log_stderr "enable_fqdn is : $enable_fqdn"
     if [[ "x$enable_fqdn" == "xfalse" ]] ; then
+        log_stderr "[warn] fe.conf sets enable_fqdn_mode = false, so FE identifies itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
         return 0
     fi
     if [[ "x$enable_fqdn" != "xtrue" ]] ; then
