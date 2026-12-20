@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -77,7 +78,7 @@ Status fetch_metadata_without_master(const TMetaScanRange& meta_scan_range) {
     user_identity.__set_username("lance_user");
     user_identity.__set_host("%");
     MetaScanner scanner(&state, local_state.get(), /*tuple_id=*/0, scan_range_params,
-                        /*limit=*/-1, &profile, user_identity);
+                        /*limit=*/-1, &profile, user_identity, /*current_roles=*/ {});
 
     // Zero slots: the filter-columns loop after the dispatch is a no-op.
     TupleDescriptor tuple_desc;
@@ -108,7 +109,7 @@ TEST(MetaScannerTest, BuildConnectorTableFunctionMetadataRequest) {
 
     TFetchSchemaTableDataRequest request;
     Status status = MetaScanner::_build_connector_table_function_metadata_request(
-            meta_scan_range, user_identity, &request);
+            meta_scan_range, user_identity, /*current_roles=*/ {}, &request);
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     EXPECT_EQ(request.schema_table_name, TSchemaTableName::METADATA_TABLE);
@@ -128,7 +129,7 @@ TEST(MetaScannerTest, BuildConnectorTableFunctionMetadataRequestMissingParams) {
 
     TFetchSchemaTableDataRequest request;
     Status status = MetaScanner::_build_connector_table_function_metadata_request(
-            meta_scan_range, TUserIdentity(), &request);
+            meta_scan_range, TUserIdentity(), /*current_roles=*/ {}, &request);
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("TConnectorTableFunctionParams"), std::string::npos)
             << status.to_string();
@@ -164,7 +165,7 @@ TEST(MetaScannerTest, BuildLanceIndexEntriesMetadataRequest) {
 
     TFetchSchemaTableDataRequest request;
     Status status = MetaScanner::_build_lance_index_entries_metadata_request(
-            meta_scan_range, user_identity, &request);
+            meta_scan_range, user_identity, /*current_roles=*/ {}, &request);
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     EXPECT_EQ(request.cluster_name, "");
@@ -187,7 +188,7 @@ TEST(MetaScannerTest, BuildLanceIndexEntriesMetadataRequestMissingParams) {
 
     TFetchSchemaTableDataRequest request;
     Status status = MetaScanner::_build_lance_index_entries_metadata_request(
-            meta_scan_range, TUserIdentity(), &request);
+            meta_scan_range, TUserIdentity(), /*current_roles=*/ {}, &request);
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("TLanceIndexMetadataParams"), std::string::npos)
             << status.to_string();
@@ -205,6 +206,121 @@ TEST(MetaScannerTest, FetchMetadataLanceIndexEntriesDispatch) {
 
     Status status = fetch_metadata_without_master(meta_scan_range);
     EXPECT_FALSE(status.ok()) << status.to_string();
+}
+
+// Every metadata request a scanner builds names who is asking and, for a session-narrowed (SU) session, the role
+// subset the session runs under, which the FE authorizes the request against. A metadata type added to
+// TMetadataType fails here until it is listed with its request builder.
+TEST(MetaScannerTest, EveryMetadataRequestCarriesTheSessionIdentityAndRoles) {
+    ObjectPool pool;
+    auto data_type = std::make_shared<DataTypeInt32>();
+    auto row_descriptor = MockRowDescriptor({data_type}, &pool);
+    MockRuntimeState state;
+    auto op = std::make_shared<MockScanOperatorX>();
+    op->_row_descriptor = row_descriptor;
+    auto& projection = op->set_projection_for_test(
+            MockRowDescriptor(std::vector<DataTypePtr> {data_type}, &pool));
+    op->_output_tuple_desc = projection.output_row_descriptor.tuple_descriptors()[0];
+    auto local_state = std::make_shared<MockScanLocalState>(&state, op.get());
+    RuntimeProfile profile("meta_scanner");
+    TScanRangeParams scan_range_params;
+    TUserIdentity user_identity;
+    user_identity.__set_username("switched_user");
+    user_identity.__set_host("%");
+    const std::set<std::string> roles = {"tenant_role"};
+    MetaScanner scanner(&state, local_state.get(), /*tuple_id=*/0, scan_range_params,
+                        /*limit=*/-1, &profile, user_identity, roles);
+
+    // Every builder finds the parameters it requires.
+    TMetaScanRange range;
+    range.__set_backends_params(TBackendsMetadataParams());
+    range.__set_frontends_params(TFrontendsMetadataParams());
+    range.__set_materialized_views_params(TMaterializedViewsMetadataParams());
+    range.__set_partitions_params(TPartitionsMetadataParams());
+    range.__set_jobs_params(TJobsMetadataParams());
+    range.__set_tasks_params(TTasksMetadataParams());
+    range.__set_partition_values_params(TPartitionValuesMetadataParams());
+    range.__set_connector_table_function_params(connector_table_function_params());
+    range.__set_lance_index_params(TLanceIndexMetadataParams());
+
+    int built = 0;
+    for (const auto& [value, name] : _TMetadataType_VALUES_TO_NAMES) {
+        const auto type = static_cast<TMetadataType::type>(value);
+        TFetchSchemaTableDataRequest request;
+        Status status;
+        switch (type) {
+        case TMetadataType::BACKENDS:
+            status = scanner._build_backends_metadata_request(range, &request);
+            break;
+        case TMetadataType::FRONTENDS:
+            status = scanner._build_frontends_metadata_request(range, &request);
+            break;
+        case TMetadataType::FRONTENDS_DISKS:
+            status = scanner._build_frontends_disks_metadata_request(range, &request);
+            break;
+        case TMetadataType::WORKLOAD_SCHED_POLICY:
+            status = scanner._build_workload_sched_policy_metadata_request(range, &request);
+            break;
+        case TMetadataType::CATALOGS:
+            status = scanner._build_catalogs_metadata_request(range, &request);
+            break;
+        case TMetadataType::MATERIALIZED_VIEWS:
+            status = scanner._build_materialized_views_metadata_request(range, &request);
+            break;
+        case TMetadataType::PARTITIONS:
+            status = scanner._build_partitions_metadata_request(range, &request);
+            break;
+        case TMetadataType::JOBS:
+            status = scanner._build_jobs_metadata_request(range, &request);
+            break;
+        case TMetadataType::TASKS:
+            status = scanner._build_tasks_metadata_request(range, &request);
+            break;
+        case TMetadataType::PARTITION_VALUES:
+            status = scanner._build_partition_values_metadata_request(range, &request);
+            break;
+        case TMetadataType::CONNECTOR_TABLE_FUNCTION:
+            status = MetaScanner::_build_connector_table_function_metadata_request(
+                    range, user_identity, roles, &request);
+            break;
+        case TMetadataType::LANCE_INDEX_ENTRIES:
+            status = MetaScanner::_build_lance_index_entries_metadata_request(range, user_identity,
+                                                                              roles, &request);
+            break;
+        case TMetadataType::PARQUET:
+        case TMetadataType::INDEX_DISK_USAGE:
+            // Read by the BE itself: no request is sent to the FE.
+            continue;
+        case TMetadataType::ICEBERG:
+        case TMetadataType::HUDI:
+        case TMetadataType::PAIMON:
+        case TMetadataType::STREAMS:
+            // _fetch_metadata has no case for these: the scan ends without a request to the FE.
+            continue;
+        default:
+            ADD_FAILURE() << "metadata type " << name
+                          << " is not listed here with its request builder";
+            continue;
+        }
+        ASSERT_TRUE(status.ok()) << name << ": " << status.to_string();
+        ASSERT_TRUE(request.__isset.metada_table_params) << name;
+        const TMetadataTableRequestParams& params = request.metada_table_params;
+        EXPECT_EQ(params.metadata_type, type) << name;
+        ASSERT_TRUE(params.__isset.current_user_ident) << name;
+        EXPECT_EQ(params.current_user_ident.username, "switched_user") << name;
+        ASSERT_TRUE(params.__isset.current_roles) << name;
+        EXPECT_EQ(params.current_roles, roles) << name;
+        ++built;
+    }
+    EXPECT_EQ(built, 12);
+
+    // A session that is not narrowed names no role subset.
+    TFetchSchemaTableDataRequest plain;
+    Status plain_status = MetaScanner::_build_connector_table_function_metadata_request(
+            range, user_identity, /*current_roles=*/ {}, &plain);
+    ASSERT_TRUE(plain_status.ok()) << plain_status.to_string();
+    EXPECT_TRUE(plain.metada_table_params.__isset.current_user_ident);
+    EXPECT_FALSE(plain.metada_table_params.__isset.current_roles);
 }
 
 } // namespace doris

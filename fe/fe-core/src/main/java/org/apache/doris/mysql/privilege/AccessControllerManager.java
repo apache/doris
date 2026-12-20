@@ -106,6 +106,11 @@ import java.util.function.Supplier;
  *       {@code LogicalCheckPolicy#findPolicy}. That one is the engine's own and is not offered to a source
  *       to decide.</li>
  * </ul>
+ *
+ * <p><b>A session narrowed by SU.</b> Its role narrowing is applied by the built-in privilege model only. A check
+ * of such a session - a privilege, a row filter or a column mask - that the routing sends to any other source is
+ * refused here, without asking that source. This grants nothing; a check of a session that is not narrowed is
+ * routed and answered as above.
  */
 public class AccessControllerManager {
     private static final Logger LOG = LogManager.getLogger(AccessControllerManager.class);
@@ -956,7 +961,8 @@ public class AccessControllerManager {
      * system-wide objects and catalog-level grants go to the source {@code access_controller_type}
      * installs, everything inside a catalog goes to the source that catalog is bound to - and whatever it
      * answers is the answer. Combining two sources, or granting anything before asking, would have to
-     * happen here, and deliberately does not.
+     * happen here, and deliberately does not. A check of a session narrowed by SU that routes to a source other
+     * than the built-in model is refused without asking it (see the class comment).
      *
      * <p>Columns are not decided here: see {@link #decideColumns}.
      */
@@ -1019,6 +1025,9 @@ public class AccessControllerManager {
     private void ask(UserIdentity subject, AuthorizedResource resource, AccessRequirement requirement,
             AccessContext context) throws AccessDeniedException {
         AuthorizationPlugin controller = controllerOf(resource);
+        if (refusesNarrowedSession(controller, subject)) {
+            throw AccessDeniedException.withMessage(NARROWED_SESSION_REFUSAL, resource, null);
+        }
         AccessContext identityContext = UserIdentityAccessContext.of(subject, context);
         AccessContext outer = enterCheck(identityContext);
         try {
@@ -1098,6 +1107,33 @@ public class AccessControllerManager {
         }
     }
 
+    /** The refusal of a check of a narrowed session at another source. One constant: a refusal stays cheap. */
+    private static final String NARROWED_SESSION_REFUSAL = "Access denied: a session narrowed by SU is decided"
+            + " only by the built-in authorization source, and this object is governed by another source";
+
+    /**
+     * The routing rule for a session narrowed by SU: whether a check of {@code subject} that {@link #controllerOf}
+     * routes to {@code controller} is refused without asking it. It is when the session is narrowed and the
+     * source is not the built-in model, which is the one that applies the narrowing. The source is tested
+     * first, so a check routed to the built-in model reads nothing else.
+     */
+    private static boolean refusesNarrowedSession(AuthorizationPlugin controller, UserIdentity subject) {
+        return !(controller instanceof InternalAuthorizationPlugin) && Auth.isSessionNarrowed(subject);
+    }
+
+    /**
+     * The source answering for the row filters and column masks of {@code table}, with the refusal
+     * {@link #refusesNarrowedSession} gives a privilege check: a narrowed session's question at another source
+     * fails the statement rather than being answered "no policy".
+     */
+    private AuthorizationPlugin dataPolicyControllerOf(UserIdentity subject, AuthorizedResource.Table table) {
+        AuthorizationPlugin controller = controllerOf(table);
+        if (refusesNarrowedSession(controller, subject)) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(NARROWED_SESSION_REFUSAL);
+        }
+        return controller;
+    }
+
     /**
      * The source governing everything that is not inside a catalog: global privileges, resources,
      * workload groups, cloud objects, storage vaults - and catalog level grants, which only it stores.
@@ -1115,6 +1151,15 @@ public class AccessControllerManager {
      */
     boolean isGlobalScopeAuthority(AuthorizationPlugin candidate) {
         return systemScopeController() == candidate;
+    }
+
+    /**
+     * Whether the source governing instance scope - the one {@code access_controller_type} installs - is the
+     * built-in privilege model. SU asks this before it switches a session: the role narrowing it installs is
+     * applied by the built-in model.
+     */
+    public boolean isInstanceScopeBuiltIn() {
+        return systemScopeController() instanceof InternalAuthorizationPlugin;
     }
 
     // ==== Global ====
@@ -1324,7 +1369,7 @@ public class AccessControllerManager {
             columns.add(col.toLowerCase(Locale.ROOT));
         }
         AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
-        AuthorizationPlugin controller = controllerOf(table);
+        AuthorizationPlugin controller = dataPolicyControllerOf(currentUser, table);
         AccessContext context = UserIdentityAccessContext.of(currentUser, ConnectionAccessContext.current());
         AccessContext outer = enterCheck(context);
         try {
@@ -1343,7 +1388,7 @@ public class AccessControllerManager {
         Objects.requireNonNull(db, "require db object");
         Objects.requireNonNull(tbl, "require tbl object");
         AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
-        AuthorizationPlugin controller = controllerOf(table);
+        AuthorizationPlugin controller = dataPolicyControllerOf(currentUser, table);
         AccessContext context = UserIdentityAccessContext.of(currentUser, ConnectionAccessContext.current());
         AccessContext outer = enterCheck(context);
         try {
@@ -1362,7 +1407,7 @@ public class AccessControllerManager {
             columns.add(column.toLowerCase(Locale.ROOT));
         }
         AuthorizedResource.Table table = AuthorizedResource.table(ctl, db, tbl);
-        return new DataPolicyContext(controllerOf(table), AccessTranslation.subjectOf(user), table,
+        return new DataPolicyContext(dataPolicyControllerOf(user, table), AccessTranslation.subjectOf(user), table,
                 columns, UserIdentityAccessContext.of(user,
                         ConnectionAccessContext.of(statement.getConnectContext())));
     }
