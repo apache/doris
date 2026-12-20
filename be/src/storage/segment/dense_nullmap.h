@@ -35,7 +35,7 @@ namespace doris::segment_v2 {
 // At 65536 rows, the uncompressed bit-packed nullmap is at most 8 KiB.
 inline constexpr size_t kMaxDensePageRows = 65536;
 
-// Value encodings supported underneath ADAPTIVE_DENSE_NULLS. All six implement
+// Value encodings supported by dense pages. All six implement
 // next_batch(), read_by_rowids(), and seek_to_position_in_page(). FOR_ENCODING and
 // PREFIX_ENCODING are excluded because their decoders do not implement read_by_rowids().
 constexpr bool is_supported_adaptive_dense_value_encoding(EncodingTypePB encoding) {
@@ -43,7 +43,7 @@ constexpr bool is_supported_adaptive_dense_value_encoding(EncodingTypePB encodin
            encoding == PLAIN_ENCODING_V3 || encoding == DICT_ENCODING || encoding == RLE;
 }
 
-// Scalar FieldTypes supported by ADAPTIVE_DENSE_NULLS: all 24 fixed-width storage
+// Scalar FieldTypes supported by dense pages: all 24 fixed-width storage
 // layouts and all 4 string/JSONB slice layouts. Complex/object/aggregate types
 // (BITMAP, HLL, QUANTILE_STATE, AGG_STATE, VARIANT, ARRAY, MAP, STRUCT) are excluded
 // because their decoders or columns assume non-empty / fixed-stride binary payloads
@@ -85,11 +85,11 @@ constexpr bool is_supported_adaptive_dense_field_type(FieldType type) {
     }
 }
 
-constexpr bool can_write_adaptive_dense_nulls(FieldType type, EncodingTypePB encoding) {
+constexpr bool supports_dense_nulls(FieldType type, EncodingTypePB encoding) {
     // CHAR decoding stops at the first NUL. A dense NULL placeholder and a real
     // CHAR(4) value 00 58 00 00 can both decode to '' with different dictionary
     // codes, so a single-code predicate may miss the real row. Keep these writes
-    // compact without restricting reads of existing adaptive segments.
+    // compact.
     return !(type == FieldType::OLAP_FIELD_TYPE_CHAR && encoding == DICT_ENCODING) &&
            is_supported_adaptive_dense_field_type(type) &&
            is_supported_adaptive_dense_value_encoding(encoding);

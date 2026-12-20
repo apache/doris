@@ -272,11 +272,9 @@ TEST(ColumnWriterStorageTest, DenseNullMapBatchesAndIndexOrder) {
     for (bool dense : {false, true}) {
         const auto type = FieldType::OLAP_FIELD_TYPE_INT;
         ColumnMetaPB meta;
-        set_meta(&meta, type, 4, true, dense ? ADAPTIVE_DENSE_NULLS : BIT_SHUFFLE);
-        if (dense) {
-            meta.set_value_encoding(BIT_SHUFFLE);
-        }
+        set_meta(&meta, type, 4, true, BIT_SHUFFLE);
         ColumnWriterOptions opts;
+        opts.enable_dense_nullmap = dense;
         opts.meta = &meta;
         opts.data_page_size = 8 * sizeof(int32_t);
         auto column = std::make_shared<TabletColumn>(
@@ -350,9 +348,9 @@ TEST(ColumnWriterStorageTest, DenseNullMapZoneMapAndBloomWithoutInvertedIndex) {
         }
         auto input = ColumnNullable::create(std::move(values), std::move(flags));
         ColumnMetaPB meta;
-        set_meta(&meta, type, sizeof(T), true, ADAPTIVE_DENSE_NULLS);
-        meta.set_value_encoding(BIT_SHUFFLE);
+        set_meta(&meta, type, sizeof(T), true, BIT_SHUFFLE);
         ColumnWriterOptions opts;
+        opts.enable_dense_nullmap = true;
         opts.meta = &meta;
         opts.data_page_size = rows.size() * sizeof(T);
         opts.need_zone_map = true;

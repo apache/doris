@@ -338,6 +338,8 @@ rows. Keys and values use the same element range. Their printed indices are elem
 not parent row numbers.
 
 Use `--rows=0 --scan_segment_pages=true` to inspect physical streams without formatting values.
+The column header reports the value encoding. The scan summary reports `dense_null_pages`,
+the number of valid data pages with row-aligned values and a dense NULL layout.
 For instance, a scalar AGG_STATE has an ordinal index on the state itself; its argument types do
 not describe additional stored columns. The scan includes dictionaries of empty element streams
 and the root pages of VARIANT columns with embedded children.

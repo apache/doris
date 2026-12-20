@@ -175,7 +175,7 @@ public:
 
     bool is_nullable() const { return _meta_is_nullable; }
 
-    bool is_adaptive_dense_nulls() const { return _adaptive_dense_nulls; }
+    bool can_read_dense_nulls() const { return _can_read_dense_nulls; }
 
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
@@ -303,7 +303,7 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
-    bool _adaptive_dense_nulls = false;
+    bool _can_read_dense_nulls = false;
     bool _use_index_page_cache;
     int _be_exec_version = -1;
 

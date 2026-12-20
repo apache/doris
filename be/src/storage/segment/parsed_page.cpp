@@ -64,16 +64,16 @@ Status decode_non_null_values(MutableColumnPtr& dst, const Decode& decode) {
 Status ParsedPage::create(PageHandle handle, const Slice& body, const DataPageFooterPB& footer,
                           const EncodingInfo* encoding, const PagePointer& page_pointer,
                           uint32_t page_index, ParsedPage* result, PageDecoderOptions opts,
-                          DenseNullBitmapView* adaptive_bitmap) {
+                          DenseNullBitmapView* prepared_bitmap) {
     result->~ParsedPage();
     ParsedPage* page = new (result)(ParsedPage);
-    if (adaptive_bitmap) {
-        page->dense_null_view = std::move(*adaptive_bitmap);
+    if (prepared_bitmap) {
+        page->dense_null_view = std::move(*prepared_bitmap);
     }
     page->page_handle = std::move(handle);
 
-    if (footer.is_dense_null() && !adaptive_bitmap) {
-        return Status::Corruption("Dense NULL page flag set on non-adaptive column encoding {}",
+    if (footer.is_dense_null() && !prepared_bitmap) {
+        return Status::Corruption("Dense NULL page flag set on ineligible column encoding {}",
                                   EncodingTypePB_Name(encoding->encoding()));
     }
     page->dense_nulls = footer.is_dense_null();

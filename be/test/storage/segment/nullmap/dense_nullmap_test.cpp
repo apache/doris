@@ -141,20 +141,37 @@ struct ColumnFile {
     size_t scratch = 0;
     std::string time;
 
+    static Status append_batches(ColumnWriter& writer, const ColumnNullable& source,
+                                 bool benchmark) {
+        const size_t block = benchmark ? 4096 : 137;
+        for (size_t pos = 1; pos < source.size(); pos += block) {
+            size_t rows = std::min(block, source.size() - pos);
+            const auto* map = source.get_null_map_data().data() + pos;
+            if (!benchmark && std::all_of(map, map + rows, [](uint8_t f) { return f == 1; })) {
+                RETURN_IF_ERROR(writer.append_nulls(rows));
+            } else if (!benchmark &&
+                       std::all_of(map, map + rows, [](uint8_t f) { return f == 0; })) {
+                RETURN_IF_ERROR(writer.append(source.get_nested_column(), pos, rows));
+            } else {
+                RETURN_IF_ERROR(writer.append(source, pos, rows));
+            }
+            if (!benchmark && pos == 1) {
+                RETURN_IF_ERROR(writer.finish_current_page());
+            }
+        }
+        return Status::OK();
+    }
+
     template <typename T>
-    Status write(const ColumnNullable& source, EncodingTypePB encoding,
-                 CompressionTypePB compression, bool indexes, size_t page_bytes,
-                 bool benchmark = false, EncodingTypePB value_encoding = BIT_SHUFFLE) {
+    Status write(const ColumnNullable& source, bool dense, CompressionTypePB compression,
+                 bool indexes, size_t page_bytes, bool benchmark = false) {
         constexpr auto type =
                 sizeof(T) == 4 ? FieldType::OLAP_FIELD_TYPE_INT : FieldType::OLAP_FIELD_TYPE_BIGINT;
         meta.set_column_id(0);
         meta.set_unique_id(0);
         meta.set_type(static_cast<int32_t>(type));
         meta.set_length(sizeof(T));
-        meta.set_encoding(encoding);
-        if (encoding == ADAPTIVE_DENSE_NULLS) {
-            meta.set_value_encoding(value_encoding);
-        }
+        meta.set_encoding(BIT_SHUFFLE);
         meta.set_compression(compression);
         meta.set_is_nullable(true);
         const auto path = dir.path() / "data";
@@ -162,6 +179,7 @@ struct ColumnFile {
         auto fs = io::global_local_filesystem();
         RETURN_IF_ERROR(fs->create_file(path, &out));
         ColumnWriterOptions options;
+        options.enable_dense_nullmap = dense;
         options.meta = &meta;
         options.data_page_size = page_bytes;
         options.need_zone_map = indexes;
@@ -171,25 +189,10 @@ struct ColumnFile {
         RETURN_IF_ERROR(ColumnWriter::create(options, &column, out.get(), &writer));
         RETURN_IF_ERROR(writer->init());
         RETURN_IF_ERROR(writer->finish_current_page());
-        const size_t block = benchmark ? 4096 : 137;
         Timer timer;
-        for (size_t pos = 1; pos < source.size(); pos += block) {
-            size_t rows = std::min(block, source.size() - pos);
-            const auto* map = source.get_null_map_data().data() + pos;
-            if (!benchmark && std::all_of(map, map + rows, [](uint8_t f) { return f == 1; })) {
-                RETURN_IF_ERROR(writer->append_nulls(rows));
-            } else if (!benchmark &&
-                       std::all_of(map, map + rows, [](uint8_t f) { return f == 0; })) {
-                RETURN_IF_ERROR(writer->append(source.get_nested_column(), pos, rows));
-            } else {
-                RETURN_IF_ERROR(writer->append(source, pos, rows));
-            }
-            if (!benchmark && pos == 1) {
-                RETURN_IF_ERROR(writer->finish_current_page());
-            }
-        }
+        RETURN_IF_ERROR(append_batches(*writer, source, benchmark));
         RETURN_IF_ERROR(writer->finish());
-        if (encoding == ADAPTIVE_DENSE_NULLS) {
+        if (dense) {
             scratch = static_cast<ScalarColumnWriter*>(writer.get())->_dense_buffer_size();
         }
         RETURN_IF_ERROR(writer->write_data());
@@ -235,7 +238,7 @@ struct Layout {
         opts.file_reader = col.file.get();
         opts.type = DATA_PAGE;
         opts.pre_decode = false;
-        opts.is_adaptive_dense_column = (col.meta.encoding() == ADAPTIVE_DENSE_NULLS);
+        opts.allow_dense_nulls = col.reader->can_read_dense_nulls();
         ASSERT_TRUE(get_block_compression_codec(col.meta.compression(), &opts.codec).ok());
         size_t pos = 0;
         for (auto it = index->begin(); it.valid(); it.next()) {
@@ -257,10 +260,7 @@ struct Layout {
             const size_t m = page.nullmap_size();
             ASSERT_LE(m, body.size);
             const size_t rows = page.num_values();
-            const EncodingTypePB effective_value_enc = col.meta.encoding() == ADAPTIVE_DENSE_NULLS
-                                                               ? col.meta.value_encoding()
-                                                               : col.meta.encoding();
-            const bool is_bitshuffle = (effective_value_enc == BIT_SHUFFLE);
+            const bool is_bitshuffle = col.meta.encoding() == BIT_SHUFFLE;
             size_t slots = 0;
             if (is_bitshuffle) {
                 ASSERT_GE(body.size - m, BITSHUFFLE_PAGE_HEADER_SIZE);
@@ -273,7 +273,7 @@ struct Layout {
             page_is_dense.push_back(is_dense_page);
             page_rows.push_back(rows);
             row_is_dense.insert(row_is_dense.end(), rows, is_dense_page ? 1 : 0);
-            if (col.meta.encoding() == ADAPTIVE_DENSE_NULLS && is_dense_page) {
+            if (is_dense_page) {
                 ++dense_pages;
                 if (is_bitshuffle) {
                     ASSERT_EQ(slots, rows);
@@ -307,9 +307,6 @@ struct Layout {
                     }
                 }
             } else {
-                if (col.meta.encoding() != ADAPTIVE_DENSE_NULLS) {
-                    ASSERT_FALSE(is_dense_page);
-                }
                 ++compact_pages;
                 if (is_bitshuffle) {
                     ASSERT_EQ(slots, valid);
@@ -438,17 +435,17 @@ void round_trip() {
         auto flags = make_flags(pattern, rows);
         auto source = input<T>(flags, false);
         for (auto compression : {NO_COMPRESSION, LZ4F}) {
-            for (auto encoding : {BIT_SHUFFLE, ADAPTIVE_DENSE_NULLS}) {
-                SCOPED_TRACE(fmt::format("width={} pattern={} codec={} encoding={}", sizeof(T),
-                                         int(pattern), int(compression), int(encoding)));
+            for (bool dense : {false, true}) {
+                SCOPED_TRACE(fmt::format("width={} pattern={} codec={} dense={}", sizeof(T),
+                                         int(pattern), int(compression), int(dense)));
                 ColumnFile col;
-                auto st = col.write<T>(*source, encoding, compression, true, 128 * sizeof(T));
+                auto st = col.write<T>(*source, dense, compression, true, 128 * sizeof(T));
                 ASSERT_TRUE(st.ok()) << st;
                 const size_t valid = std::count(flags.begin(), flags.end(), 0);
                 EXPECT_EQ(col.raw_bytes, valid * sizeof(T));
                 Layout layout;
                 ASSERT_NO_FATAL_FAILURE(layout.measure(col, flags));
-                if (encoding == ADAPTIVE_DENSE_NULLS) {
+                if (dense) {
                     if (pattern == ALL_NULL) {
                         // Page 0 (128 NULLs) is dense -> triggers compact fallback for page 1
                         // (9 rows at forced flush) and page 2 (remaining 1963 NULLs in 1 page).
@@ -476,6 +473,8 @@ void round_trip() {
                         EXPECT_GE(layout.compact_pages, 2);
                         EXPECT_GE(layout.dense_pages, 2);
                     }
+                } else {
+                    EXPECT_EQ(layout.dense_pages, 0);
                 }
                 const auto& nested = assert_cast<const Numbers<T>&>(source->get_nested_column());
                 for (size_t i = 0; i < rows; ++i) {
@@ -504,8 +503,7 @@ TEST(DenseNullMapTest, AdaptiveFallbackAndRecovery) {
         col->meta.set_unique_id(0);
         col->meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_INT));
         col->meta.set_length(sizeof(int32_t));
-        col->meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col->meta.set_value_encoding(BIT_SHUFFLE);
+        col->meta.set_encoding(BIT_SHUFFLE);
         col->meta.set_compression(NO_COMPRESSION);
         col->meta.set_is_nullable(true);
         const auto path = col->dir.path() / "data";
@@ -513,6 +511,7 @@ TEST(DenseNullMapTest, AdaptiveFallbackAndRecovery) {
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->create_file(path, &out).ok());
         ColumnWriterOptions options;
+        options.enable_dense_nullmap = true;
         options.meta = &col->meta;
         options.data_page_size = page_bytes;
         options.need_zone_map = true;
@@ -645,8 +644,7 @@ TEST(DenseNullMapTest, AdaptiveFallbackAndRecovery) {
         col.meta.set_unique_id(0);
         col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_INT));
         col.meta.set_length(sizeof(int32_t));
-        col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col.meta.set_value_encoding(BIT_SHUFFLE);
+        col.meta.set_encoding(BIT_SHUFFLE);
         col.meta.set_compression(NO_COMPRESSION);
         col.meta.set_is_nullable(true);
         const auto path = col.dir.path() / "data";
@@ -654,6 +652,7 @@ TEST(DenseNullMapTest, AdaptiveFallbackAndRecovery) {
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->create_file(path, &out).ok());
         ColumnWriterOptions options;
+        options.enable_dense_nullmap = true;
         options.meta = &col.meta;
         options.data_page_size = page_bytes;
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
@@ -688,8 +687,7 @@ TEST(DenseNullMapTest, AllValidDensePageSkipsFlagAllocation) {
     col.meta.set_unique_id(0);
     col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_INT));
     col.meta.set_length(sizeof(int32_t));
-    col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-    col.meta.set_value_encoding(BIT_SHUFFLE);
+    col.meta.set_encoding(BIT_SHUFFLE);
     col.meta.set_compression(NO_COMPRESSION);
     col.meta.set_is_nullable(true);
     const auto path = col.dir.path() / "data";
@@ -697,6 +695,7 @@ TEST(DenseNullMapTest, AllValidDensePageSkipsFlagAllocation) {
     auto fs = io::global_local_filesystem();
     ASSERT_TRUE(fs->create_file(path, &out).ok());
     ColumnWriterOptions options;
+    options.enable_dense_nullmap = true;
     options.meta = &col.meta;
     options.data_page_size = page_rows * sizeof(int32_t);
     TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
@@ -739,8 +738,8 @@ TEST(DenseNullMapTest, SeekBatchGatherAndMetaOnly) {
     // The last gather in the first page leaves the cursor one before its end.
     const std::vector<uint8_t> flags {0, 1, 0, 1, 0, 0, 0, 0, 0, 0};
     ColumnFile col;
-    ASSERT_TRUE(col.write<int32_t>(*input<int32_t>(flags, false), ADAPTIVE_DENSE_NULLS,
-                                   NO_COMPRESSION, true, 5 * sizeof(int32_t))
+    ASSERT_TRUE(col.write<int32_t>(*input<int32_t>(flags, false), /*dense=*/true, NO_COMPRESSION,
+                                   true, 5 * sizeof(int32_t))
                         .ok());
     ASSERT_NE(col.reader->_segment_zone_map, nullptr);
     ZoneMap zone;
@@ -810,8 +809,8 @@ TEST(DenseNullMapTest, SparseNullGatherAccounting) {
     // Use one uninterrupted write: the normal fixture seals a short first page.
     auto flags = make_flags(ALTERNATING, rows);
     ColumnFile col;
-    ASSERT_TRUE(col.write<int64_t>(*input<int64_t>(flags, false), ADAPTIVE_DENSE_NULLS,
-                                   NO_COMPRESSION, false, rows * sizeof(int64_t),
+    ASSERT_TRUE(col.write<int64_t>(*input<int64_t>(flags, false), /*dense=*/true, NO_COMPRESSION,
+                                   false, rows * sizeof(int64_t),
                                    /*benchmark=*/true)
                         .ok());
     std::vector<rowid_t> ids;
@@ -988,7 +987,7 @@ TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
     for (size_t rows : {8, 16384}) {
         auto flags = make_flags(ALTERNATING, rows);
         ColumnFile col;
-        ASSERT_TRUE(col.write<int32_t>(*input<int32_t>(flags, false), ADAPTIVE_DENSE_NULLS,
+        ASSERT_TRUE(col.write<int32_t>(*input<int32_t>(flags, false), /*dense=*/true,
                                        NO_COMPRESSION, false, 65536, true)
                             .ok());
         OlapReaderStatistics stats;
@@ -1041,7 +1040,7 @@ TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
 TEST(DenseNullMapTest, FormatContract) {
     ColumnFile col;
     auto source = input<int32_t>({255}, false);
-    ASSERT_TRUE(col.write<int32_t>(*source, ADAPTIVE_DENSE_NULLS, NO_COMPRESSION, false, 512).ok());
+    ASSERT_TRUE(col.write<int32_t>(*source, /*dense=*/true, NO_COMPRESSION, false, 512).ok());
     ASSERT_EQ(source->get_null_map_data()[1], 255);
     OlapReaderStatistics stats;
     ColumnIteratorOptions opts;
@@ -1059,10 +1058,10 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_EQ(meta.nullmap_size(), 1);
     ASSERT_EQ(body.data[body.size - 1], 1);
     ParsedPage page;
-    auto parse = [&](const Slice& data, const DataPageFooterPB& f, bool adaptive = true) {
+    auto parse = [&](const Slice& data, const DataPageFooterPB& f, bool eligible = true) {
         DenseNullBitmapView bitmap;
         return ParsedPage::create(PageHandle(), data, f, col.reader->encoding_info(), pages.page(),
-                                  0, &page, PageDecoderOptions(), adaptive ? &bitmap : nullptr);
+                                  0, &page, PageDecoderOptions(), eligible ? &bitmap : nullptr);
     };
     ASSERT_TRUE(parse(body, meta).ok());
     ASSERT_TRUE(page.dense_nulls);
@@ -1083,7 +1082,7 @@ TEST(DenseNullMapTest, FormatContract) {
         read.file_reader = file.file.get();
         read.page_pointer = pages.page();
         read.pre_decode = false;
-        read.is_adaptive_dense_column = true;
+        read.allow_dense_nulls = true;
         PageHandle raw;
         Slice values;
         PageFooterPB disk;
@@ -1106,7 +1105,7 @@ TEST(DenseNullMapTest, FormatContract) {
         read.pre_decode = true;
         read.use_page_cache = true;
         read.encoding_info = file.reader->encoding_info();
-        read.is_adaptive_dense_column = true;
+        read.allow_dense_nulls = true;
         PageHandle rejected;
         Slice unused;
         PageFooterPB read_footer;
@@ -1145,7 +1144,7 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_LT(block.size(), 64);
     ColumnFile all_null;
     ASSERT_TRUE(all_null.write<int32_t>(*input<int32_t>(make_flags(ALL_NULL, 512), false),
-                                        ADAPTIVE_DENSE_NULLS, NO_COMPRESSION, false,
+                                        /*dense=*/true, NO_COMPRESSION, false,
                                         512 * sizeof(int32_t), /*benchmark=*/true)
                         .ok());
     opts.file_reader = all_null.file.get();
@@ -1169,14 +1168,14 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_LT(block.size(), 64);
     ASSERT_NO_FATAL_FAILURE(check_invalid_map(all_null, Slice(block.data(), block.size()), 512));
 
-    // is_dense_null = true on a legacy non-adaptive column must be rejected by both PageIO
+    // is_dense_null = true on an ineligible column must be rejected by both PageIO
     // and ParsedPage::create.
     {
-        const EncodingInfo* legacy_encoding = nullptr;
-        ASSERT_TRUE(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_INT, BIT_SHUFFLE, &legacy_encoding)
+        const EncodingInfo* value_encoding = nullptr;
+        ASSERT_TRUE(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_INT, BIT_SHUFFLE, &value_encoding)
                             .ok());
         ParsedPage bad_page;
-        auto st = ParsedPage::create(PageHandle(), body, footer.data_page_footer(), legacy_encoding,
+        auto st = ParsedPage::create(PageHandle(), body, footer.data_page_footer(), value_encoding,
                                      pages.page(), 0, &bad_page);
         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
 
@@ -1186,8 +1185,8 @@ TEST(DenseNullMapTest, FormatContract) {
         read.file_reader = all_null.file.get();
         read.page_pointer = pages.page();
         read.pre_decode = true;
-        read.encoding_info = legacy_encoding;
-        read.is_adaptive_dense_column = false;
+        read.encoding_info = value_encoding;
+        read.allow_dense_nulls = false;
         PageHandle rejected;
         Slice unused;
         PageFooterPB read_footer;
@@ -1195,39 +1194,17 @@ TEST(DenseNullMapTest, FormatContract) {
         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
     }
 
-    // Reject invalid ADAPTIVE_DENSE_NULLS ColumnMetaPB combinations in ColumnReader::create:
-    // non-nullable, missing value_encoding, FOR_ENCODING, nested ADAPTIVE_DENSE_NULLS, BITMAP.
-    {
-        std::shared_ptr<ColumnReader> reader;
-        auto bad_non_null = col.meta;
-        bad_non_null.set_is_nullable(false);
-        EXPECT_TRUE(ColumnReader::create(ColumnReaderOptions(), bad_non_null, 1, col.file, &reader)
-                            .is<ErrorCode::CORRUPTION>());
-
-        auto bad_no_val_enc = col.meta;
-        bad_no_val_enc.clear_value_encoding();
-        EXPECT_TRUE(
-                ColumnReader::create(ColumnReaderOptions(), bad_no_val_enc, 1, col.file, &reader)
-                        .is<ErrorCode::CORRUPTION>());
-
-        auto bad_for_enc = col.meta;
-        bad_for_enc.set_value_encoding(FOR_ENCODING);
-        EXPECT_TRUE(ColumnReader::create(ColumnReaderOptions(), bad_for_enc, 1, col.file, &reader)
-                            .is<ErrorCode::CORRUPTION>());
-
-        auto bad_nested_enc = col.meta;
-        bad_nested_enc.set_value_encoding(ADAPTIVE_DENSE_NULLS);
-        EXPECT_TRUE(
-                ColumnReader::create(ColumnReaderOptions(), bad_nested_enc, 1, col.file, &reader)
-                        .is<ErrorCode::CORRUPTION>());
-
-        auto bad_bitmap_type = col.meta;
-        bad_bitmap_type.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_BITMAP));
-        bad_bitmap_type.set_value_encoding(PLAIN_ENCODING);
-        EXPECT_TRUE(
-                ColumnReader::create(ColumnReaderOptions(), bad_bitmap_type, 1, col.file, &reader)
-                        .is<ErrorCode::CORRUPTION>());
-    }
+    // A non-nullable column has a valid value encoding. The mismatch is only visible
+    // when the reader encounters the dense page, not at column initialization.
+    auto non_nullable = all_null.meta;
+    non_nullable.set_is_nullable(false);
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(
+            ColumnReader::create(ColumnReaderOptions(), non_nullable, 512, all_null.file, &reader)
+                    .ok());
+    opts.use_page_cache = false;
+    auto st = reader->read_page(opts, pages.page(), &handle, &body, &footer, nullptr);
+    EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
 }
 
 namespace {
@@ -1246,7 +1223,7 @@ void check_null_gather_scratch(const ColumnFile& col, const ColumnNullable& sour
     ASSERT_TRUE(it.seek_to_ordinal(0).ok());
     auto* page = it.get_current_page();
     size_t bytes_per_row = sizeof(int64_t);
-    if (col.meta.value_encoding() == DICT_ENCODING) {
+    if (col.meta.encoding() == DICT_ENCODING) {
         ASSERT_TRUE(page->is_dict_encoding);
         bytes_per_row = sizeof(int32_t);
         if (fallback) {
@@ -1290,8 +1267,8 @@ void check_null_gather_scratch(const ColumnFile& col, const ColumnNullable& sour
     EXPECT_EQ(tracker->consumption(), 0);
 }
 
-// Generic round-trip verifier comparing ADAPTIVE_DENSE_NULLS(<value_encoding>) against
-// legacy <value_encoding> across sequential scan, seek, sparse read_by_rowids,
+// Generic round-trip verifier comparing dense and compact pages with the same value
+// encoding across sequential scan, seek, sparse read_by_rowids,
 // NULL_MAP_ONLY, PageCache on/off, raw_data_bytes, and optional ZoneMap equality.
 void verify_generic_column(FieldType type, int32_t length, int32_t precision, int32_t frac,
                            EncodingTypePB value_encoding, TabletStorageFormatPB storage_format,
@@ -1310,10 +1287,7 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         out_col->meta.set_length(length);
         out_col->meta.set_precision(precision);
         out_col->meta.set_frac(frac);
-        out_col->meta.set_encoding(dense ? ADAPTIVE_DENSE_NULLS : value_encoding);
-        if (dense) {
-            out_col->meta.set_value_encoding(value_encoding);
-        }
+        out_col->meta.set_encoding(value_encoding);
         out_col->meta.set_compression(NO_COMPRESSION);
         out_col->meta.set_is_nullable(true);
         const auto path = out_col->dir.path() / "data";
@@ -1321,6 +1295,7 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->create_file(path, &out).ok());
         ColumnWriterOptions wopts;
+        wopts.enable_dense_nullmap = dense;
         wopts.meta = &out_col->meta;
         wopts.data_page_size = page_bytes;
         wopts.dict_page_size = dict_bytes;
@@ -1359,7 +1334,7 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         popts.file_reader = out_col->file.get();
         popts.type = DATA_PAGE;
         popts.pre_decode = false;
-        popts.is_adaptive_dense_column = dense;
+        popts.allow_dense_nulls = out_col->reader->can_read_dense_nulls();
         *dense_page_cnt = 0;
         *compact_page_cnt = 0;
         for (auto it = idx->begin(); it.valid(); it.next()) {
@@ -1993,8 +1968,7 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
     col.meta.set_unique_id(0);
     col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_BOOL));
     col.meta.set_length(1);
-    col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-    col.meta.set_value_encoding(RLE);
+    col.meta.set_encoding(RLE);
     col.meta.set_compression(NO_COMPRESSION);
     col.meta.set_is_nullable(true);
     const auto path = col.dir.path() / "bool_rle";
@@ -2002,6 +1976,7 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
     auto fs = io::global_local_filesystem();
     ASSERT_TRUE(fs->create_file(path, &out).ok());
     ColumnWriterOptions wopts;
+    wopts.enable_dense_nullmap = true;
     wopts.meta = &col.meta;
     wopts.data_page_size = 65536;
     TabletColumn schema_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
@@ -2073,6 +2048,7 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
         io::FileWriterPtr nout;
         ASSERT_TRUE(fs->create_file(npath, &nout).ok());
         ColumnWriterOptions nwopts;
+        nwopts.enable_dense_nullmap = true;
         nwopts.meta = &null_col.meta;
         nwopts.data_page_size = 65536;
         std::unique_ptr<ColumnWriter> nwriter;
@@ -2107,13 +2083,13 @@ TEST(DenseNullMapTest, RowCappedPagesDoNotRetainLargeValueBuffers) {
         col.meta.set_unique_id(0);
         col.meta.set_type(static_cast<int32_t>(type));
         col.meta.set_length(dict ? 32 : 1);
-        col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col.meta.set_value_encoding(dict ? DICT_ENCODING : PLAIN_ENCODING);
+        col.meta.set_encoding(dict ? DICT_ENCODING : PLAIN_ENCODING);
         col.meta.set_compression(NO_COMPRESSION);
         col.meta.set_is_nullable(true);
         io::FileWriterPtr out;
         ASSERT_TRUE(io::global_local_filesystem()->create_file(col.dir.path() / "data", &out).ok());
         ColumnWriterOptions opts;
+        opts.enable_dense_nullmap = true;
         opts.meta = &col.meta;
         opts.data_page_size = 1024 * 1024;
         TabletColumn schema(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type, true);
@@ -2193,8 +2169,7 @@ TEST(DenseNullMapTest, AdaptiveCompactReentryDoesNotOverReserve) {
     col.meta.set_unique_id(0);
     col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_INT));
     col.meta.set_length(sizeof(int32_t));
-    col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-    col.meta.set_value_encoding(BIT_SHUFFLE);
+    col.meta.set_encoding(BIT_SHUFFLE);
     col.meta.set_compression(NO_COMPRESSION);
     col.meta.set_is_nullable(true);
 
@@ -2203,6 +2178,7 @@ TEST(DenseNullMapTest, AdaptiveCompactReentryDoesNotOverReserve) {
     auto fs = io::global_local_filesystem();
     ASSERT_TRUE(fs->create_file(path, &out).ok());
     ColumnWriterOptions wopts;
+    wopts.enable_dense_nullmap = true;
     wopts.meta = &col.meta;
     wopts.data_page_size = 4096;
     TabletColumn schema_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
@@ -2304,8 +2280,7 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         col.meta.set_unique_id(0);
         col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_CHAR));
         col.meta.set_length(kCharLen);
-        col.meta.set_encoding(ADAPTIVE_DENSE_NULLS);
-        col.meta.set_value_encoding(encoding);
+        col.meta.set_encoding(encoding);
         col.meta.set_compression(LZ4F);
         col.meta.set_is_nullable(true);
 
@@ -2314,6 +2289,7 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->create_file(path, &out).ok());
         ColumnWriterOptions wopts;
+        wopts.enable_dense_nullmap = true;
         wopts.meta = &col.meta;
         wopts.data_page_size = 4096;
         wopts.need_zone_map = true;
@@ -2445,14 +2421,13 @@ void benchmark() {
                     for (int sample = -2; sample < 7; ++sample) {
                         // Two warmups, then seven interleaved AB/BA samples.
                         for (int order = 0; order < 2; ++order) {
-                            const auto encoding =
-                                    (sample + order + 2) % 2 ? ADAPTIVE_DENSE_NULLS : BIT_SHUFFLE;
+                            const bool dense = (sample + order + 2) % 2 != 0;
                             auto label = fmt::format("{},{},{},{},{},{},{}", sizeof(T),
                                                      int(pattern), int(hashed), int(indexes),
-                                                     int(compression), sample, int(encoding));
+                                                     int(compression), sample, int(dense));
                             ColumnFile col;
-                            auto st = col.write<T>(*source, encoding, compression, indexes, 65536,
-                                                   true);
+                            auto st =
+                                    col.write<T>(*source, dense, compression, indexes, 65536, true);
                             ASSERT_TRUE(st.ok()) << st;
                             Layout layout;
                             ASSERT_NO_FATAL_FAILURE(layout.measure(col, flags));
@@ -2509,10 +2484,7 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
                     col.meta.set_unique_id(0);
                     col.meta.set_type(static_cast<int32_t>(ft));
                     col.meta.set_length(length);
-                    col.meta.set_encoding(dense ? ADAPTIVE_DENSE_NULLS : value_enc);
-                    if (dense) {
-                        col.meta.set_value_encoding(value_enc);
-                    }
+                    col.meta.set_encoding(value_enc);
                     col.meta.set_compression(LZ4F);
                     col.meta.set_is_nullable(true);
                     const auto path = col.dir.path() / "data";
@@ -2520,6 +2492,7 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
                     auto fs = io::global_local_filesystem();
                     ASSERT_TRUE(fs->create_file(path, &out).ok());
                     ColumnWriterOptions wopts;
+                    wopts.enable_dense_nullmap = dense;
                     wopts.meta = &col.meta;
                     wopts.data_page_size = 65536;
                     wopts.need_zone_map = true;
@@ -2554,6 +2527,13 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
                     auto label = fmt::format("{},{},{},{}", name, int(pattern), sample, int(dense));
                     fmt::print("EXT_WRITE,{},{},{}\n", label, wtime, col.file->size());
 
+                    if (sample == -2) {
+                        Layout layout;
+                        ASSERT_NO_FATAL_FAILURE(layout.measure(col, flags));
+                        ASSERT_EQ(layout.dense_pages > 0, dense);
+                        fmt::print("EXT_LAYOUT,{},{},{},{}\n", label, layout.pages,
+                                   layout.dense_pages, layout.flags);
+                    }
                     for (int mode : {0, 1, 2}) {
                         for (int pass = 0; pass < 4; ++pass) {
                             OlapReaderStatistics stats;
@@ -2584,6 +2564,19 @@ TEST(DenseNullMapPerfTest, CompareExtendedTypes) {
                             }
                             auto rtime = rtimer.elapsed();
                             ASSERT_EQ(dst->size(), mode == 2 ? sparse.size() : rows);
+                            // Check the first warmup outside the timed region for both cache paths.
+                            if (sample == -2 && (pass == 0 || pass == 3)) {
+                                const auto& result = assert_cast<const ColumnNullable&>(*dst);
+                                for (size_t i = 0; i < result.size(); ++i) {
+                                    const auto row = mode == 2 ? sparse[i] : i;
+                                    ASSERT_EQ(result.is_null_at(i), flags[row] != 0) << row;
+                                    if (mode != 1 && !flags[row]) {
+                                        ASSERT_EQ(result.get_nested_column().get_data_at(i),
+                                                  source->get_nested_column().get_data_at(row))
+                                                << row;
+                                    }
+                                }
+                            }
                             if (pass == 0 || pass == 3) {
                                 fmt::print("EXT_READ,{},{},{},{}\n", label, mode, int(pass != 0),
                                            rtime);

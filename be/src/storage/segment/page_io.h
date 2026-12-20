@@ -72,8 +72,8 @@ struct PageReadOptions {
     OlapReaderStatistics* stats = nullptr;
 
     const EncodingInfo* encoding_info = nullptr;
-    // True when the owning column uses ColumnMetaPB.encoding == ADAPTIVE_DENSE_NULLS.
-    bool is_adaptive_dense_column = false;
+    // Whether the owning column is nullable and its value encoding supports dense pages.
+    bool allow_dense_nulls = false;
     // Optional iterator-owned output for an LZ4 bitmap decoded during validation.
     DenseNullBitmapView* dense_null_view = nullptr;
 

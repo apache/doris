@@ -649,23 +649,8 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
     if (_type == FieldType::OLAP_FIELD_TYPE_NONE || _type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
         return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
     }
-    _adaptive_dense_nulls = (meta->encoding() == ADAPTIVE_DENSE_NULLS);
-    EncodingTypePB value_encoding = meta->encoding();
-    if (_adaptive_dense_nulls) {
-        if (!meta->is_nullable()) {
-            return Status::Corruption("ADAPTIVE_DENSE_NULLS requires a nullable column");
-        }
-        if (!meta->has_value_encoding() || !is_supported_adaptive_dense_field_type(_type) ||
-            !is_supported_adaptive_dense_value_encoding(meta->value_encoding())) {
-            return Status::Corruption(
-                    "Invalid ADAPTIVE_DENSE_NULLS metadata: type={}, value_encoding={}",
-                    static_cast<int>(_type),
-                    meta->has_value_encoding() ? EncodingTypePB_Name(meta->value_encoding())
-                                               : "UNSET");
-        }
-        value_encoding = meta->value_encoding();
-    }
-    RETURN_IF_ERROR(EncodingInfo::get(_type, value_encoding, &_encoding_info));
+    _can_read_dense_nulls = meta->is_nullable() && supports_dense_nulls(_type, meta->encoding());
+    RETURN_IF_ERROR(EncodingInfo::get(_type, meta->encoding(), &_encoding_info));
 
     for (int i = 0; i < meta->indexes_size(); i++) {
         const auto& index_meta = meta->indexes(i);
@@ -767,7 +752,7 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.codec = codec;
     opts.stats = iter_opts.stats;
     opts.encoding_info = _encoding_info;
-    opts.is_adaptive_dense_column = _adaptive_dense_nulls;
+    opts.allow_dense_nulls = _can_read_dense_nulls;
     opts.dense_null_view = dense_null_view;
     opts.read_ahead = read_ahead;
 
@@ -3140,7 +3125,7 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     PageDecoderOptions decoder_opts;
     decoder_opts.only_read_offsets = _opts.only_read_offsets;
     DenseNullBitmapView bitmap;
-    auto* prepared = _reader->is_adaptive_dense_nulls() ? &bitmap : nullptr;
+    auto* prepared = _reader->can_read_dense_nulls() ? &bitmap : nullptr;
     auto read_page = [&](const ColumnIteratorOptions& options, io::ReadAheadRangeBuffer* source) {
         if (prepared) {
             // Retire the old page before reusing its decompression buffer.

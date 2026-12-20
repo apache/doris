@@ -224,41 +224,52 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             manifest.append(segments.collect { it.canonicalPath }.sort().join("\n") + "\n")
             return segments
         }
-        def inspectTable = { String tableName, List<String> expectedEncodings ->
+        def scan = ["--rows=0", "--scan_segment_pages=true"]
+        def inspectTable = { String tableName, List<String> expectedLayouts ->
             def segments = segmentFiles(tableName)
             segments.each { segment ->
-                def output = dump(segment, ["--rows=0"])
-                def encodings = output.findAll(/encoding=([A-Z0-9_()]+)/) { match, name -> name }
-                logger.info("${phase} ${tableName}: ${segment} ${encodings}")
-                assertEquals(expectedEncodings, encodings)
+                def output = dump(segment, scan)
+                // A container can have no physical pages of its own. Match each summary
+                // to the immediately preceding column header, not to its parent.
+                def layouts = output.split(/(?m)^ *=== /).findResults { section ->
+                    def encoding = section =~ /encoding=([A-Z0-9_]+)/
+                    if (!encoding.find()) {
+                        return null
+                    }
+                    def dense = section =~ /dense_null_pages=([0-9]+)/
+                    def prefix = dense.find() && dense.group(1).toInteger() > 0 ? "dense:" : ""
+                    return prefix + encoding.group(1)
+                }
+                logger.info("${phase} ${tableName}: ${segment} ${layouts}")
+                assertEquals(expectedLayouts, layouts)
             }
             return segments
         }
         inspectTable("test_dense_nullmap", [
             "BIT_SHUFFLE",
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
-            "ADAPTIVE_DENSE_NULLS(RLE)",
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)",
+            "dense:BIT_SHUFFLE",
+            "dense:BIT_SHUFFLE",
+            "dense:RLE",
+            "dense:BIT_SHUFFLE",
+            "dense:BIT_SHUFFLE",
+            "dense:BIT_SHUFFLE",
             "DICT_ENCODING", // CHAR keeps compact NULLs
-            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
-            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
+            "dense:DICT_ENCODING",
+            "dense:DICT_ENCODING",
             "UNKNOWN", // ARRAY outer meta uses DEFAULT_ENCODING
-            "ADAPTIVE_DENSE_NULLS(BIT_SHUFFLE)", // ARRAY item INT
+            "dense:BIT_SHUFFLE", // ARRAY item INT
             "BIT_SHUFFLE", // ARRAY length UNSIGNED_BIGINT
             "BIT_SHUFFLE" // ARRAY outer nullmap TINYINT
         ])
         inspectTable("test_dense_nullmap_v3", [
             "PLAIN",
-            "ADAPTIVE_DENSE_NULLS(PLAIN)",
-            "ADAPTIVE_DENSE_NULLS(DICT_ENCODING)",
-            "ADAPTIVE_DENSE_NULLS(RLE)"
+            "dense:PLAIN",
+            "dense:DICT_ENCODING",
+            "dense:RLE"
         ])
         for (def format in ["V2", "V3"]) {
             def plain = format == "V2" ? "BIT_SHUFFLE" : "PLAIN"
-            def dense = "ADAPTIVE_DENSE_NULLS(" + plain + ")"
+            def dense = "dense:" + plain
             def files = inspectTable("test_dense_nullmap_char_${format}", [
                 plain, "DICT_ENCODING", "DICT_ENCODING",
                 "UNKNOWN", dense, "BIT_SHUFFLE", plain,
@@ -274,9 +285,8 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             assertEquals([11, 22, 33, 51, 52, 61, 62], elements(["--row_start=1", "--rows=1"]))
             assertEquals([42, 53, 63], elements(["--row_start=2", "--rows=1"]))
         }
-        inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "ADAPTIVE_DENSE_NULLS(PLAIN)"])
+        inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "dense:PLAIN"])
 
-        def scan = ["--rows=0", "--scan_segment_pages=true"]
         def files = segmentFiles("test_dense_nullmap_pages")
         assertEquals(1, files.size())
         def report = dump(files[0], scan)

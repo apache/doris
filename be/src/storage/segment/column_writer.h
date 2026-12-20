@@ -76,6 +76,7 @@ struct ColumnWriterOptions {
     // store compressed page only when space saving is above the threshold.
     // space saving = 1 - compressed_size / uncompressed_size
     double compression_min_space_saving = 0.1;
+    bool enable_dense_nullmap = false;
     bool need_zone_map = false;
     bool need_bloom_filter = false;
     bool is_ngram_bf_index = false;
@@ -171,7 +172,7 @@ public:
 
     virtual Status finish_current_page() = 0;
 
-    // Seal any open ADAPTIVE_DENSE_NULLS page in memory before final disk admission
+    // Seal any open adaptive page in memory before final disk admission
     // checks. Unlike finish(), this never writes child columns or metadata to disk.
     virtual Status seal_dense_pages() { return Status::OK(); }
 
@@ -322,7 +323,7 @@ private:
 
     std::unique_ptr<NullBitmapBuilder> _null_bitmap_builder;
     std::unique_ptr<DenseNullMapBuilder> _dense_nulls;
-    // Current page mode for an ADAPTIVE_DENSE_NULLS column: starts true,
+    // Current page mode for an adaptive column: starts true,
     // falls back to compact RLE after a page with >80% NULLs, and recovers at <=60%.
     bool _use_dense_page = false;
 
@@ -344,7 +345,7 @@ private:
 
     // Estimate of the page footer, footer size and checksum.
     static constexpr size_t kEstimatedPageOverhead = 20;
-    // Adaptive per-page fallback hysteresis for ADAPTIVE_DENSE_NULLS:
+    // Adaptive per-page fallback hysteresis:
     // switch dense -> compact when NULLs > 80% (4/5), recover compact -> dense at <= 60% (3/5).
     static constexpr size_t kDenseToCompactNullNumerator = 4;
     static constexpr size_t kCompactToDenseNullNumerator = 3;

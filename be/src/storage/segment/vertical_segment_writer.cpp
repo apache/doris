@@ -65,7 +65,6 @@
 #include "storage/rowset/segment_creator.h"
 #include "storage/segment/column_writer.h" // ColumnWriter
 #include "storage/segment/common.h"        // k_segment_magic
-#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/page_io.h"
@@ -153,29 +152,6 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     }
 }
 
-namespace {
-
-// Recursively opt eligible nullable scalar columns (and nullable scalar children inside
-// ARRAY/MAP/STRUCT) into ADAPTIVE_DENSE_NULLS while preserving their resolved value encoding
-// in ColumnMetaPB.value_encoding.
-void enable_adaptive_dense_nulls(ColumnMetaPB* meta, const TabletColumn& column) {
-    if (column.is_nullable() && can_write_adaptive_dense_nulls(column.type(), meta->encoding())) {
-        meta->set_value_encoding(meta->encoding());
-        meta->set_encoding(ADAPTIVE_DENSE_NULLS);
-        return;
-    }
-    if (column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY ||
-        column.type() == FieldType::OLAP_FIELD_TYPE_MAP ||
-        column.type() == FieldType::OLAP_FIELD_TYPE_STRUCT) {
-        for (uint32_t i = 0; i < column.get_subtype_count(); ++i) {
-            enable_adaptive_dense_nulls(meta->mutable_children_columns(i),
-                                        column.get_sub_column(i));
-        }
-    }
-}
-
-} // namespace
-
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
                                                     const TabletSchemaSPtr& tablet_schema) {
     const TabletColumn& column = tablet_schema->column(cid);
@@ -197,7 +173,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
         !tablet_schema->seq_col_idx_to_value_cols_idx().contains(cid) &&
         std::find(cluster_keys.begin(), cluster_keys.end(), column.unique_id()) ==
                 cluster_keys.end()) {
-        enable_adaptive_dense_nulls(opts.meta, column);
+        opts.enable_dense_nullmap = true;
     }
 
     // now we create zone map for key columns in AGG_KEYS or all column in UNIQUE_KEYS or DUP_KEYS

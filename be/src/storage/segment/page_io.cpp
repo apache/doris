@@ -287,9 +287,9 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
     const bool footer_is_dense =
             footer->has_data_page_footer() && footer->data_page_footer().is_dense_null();
     if (footer_is_dense) {
-        if (footer->type() != DATA_PAGE || !opts.is_adaptive_dense_column) {
+        if (footer->type() != DATA_PAGE || !opts.allow_dense_nulls) {
             return Status::Corruption(
-                    "Dense NULL page flag set on non-adaptive page (type={}, file={})",
+                    "Dense NULL page flag set on ineligible page (type={}, file={})",
                     footer->type(), opts.file_reader->path().native());
         }
         RETURN_IF_ERROR(

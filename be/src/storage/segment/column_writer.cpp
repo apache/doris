@@ -343,6 +343,19 @@ inline NullMapColumnWriter* get_null_writer(const ColumnWriterOptions& opts,
 ColumnWriter::ColumnWriter(TabletColumnPtr column, bool is_nullable, ColumnMetaPB* meta)
         : _column(std::move(column)), _is_nullable(is_nullable), _column_meta(meta) {}
 
+// Only logical ARRAY/MAP/STRUCT children inherit the dense write policy. Offset and
+// NULL streams, and the internal representation of VARIANT and AGG_STATE, do not.
+static ColumnWriterOptions child_writer_options(const ColumnWriterOptions& parent,
+                                                const TabletColumn& child, int index) {
+    ColumnWriterOptions opts {};
+    opts.meta = parent.meta->mutable_children_columns(index);
+    opts.need_bloom_filter = child.is_bf_column();
+    opts.storage_format = parent.storage_format;
+    opts.enable_dense_nullmap = parent.enable_dense_nullmap && !child.is_variant_type() &&
+                                child.type() != FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    return opts;
+}
+
 Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
                                           const TabletColumn* column, io::FileWriter* file_writer,
                                           std::unique_ptr<ColumnWriter>* writer) {
@@ -355,11 +368,7 @@ Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
         RETURN_IF_ERROR(sub_column.check_valid());
 
         // create sub writer
-        ColumnWriterOptions column_options;
-        column_options.meta = opts.meta->mutable_children_columns(i);
-        column_options.need_zone_map = false;
-        column_options.need_bloom_filter = sub_column.is_bf_column();
-        column_options.storage_format = opts.storage_format;
+        auto column_options = child_writer_options(opts, sub_column, i);
         std::unique_ptr<ColumnWriter> sub_column_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(column_options, &sub_column, file_writer, &sub_column_writer));
@@ -382,11 +391,7 @@ Status ColumnWriter::create_array_writer(const ColumnWriterOptions& opts,
     RETURN_IF_ERROR(item_column.check_valid());
 
     // create item writer
-    ColumnWriterOptions item_options;
-    item_options.meta = opts.meta->mutable_children_columns(0);
-    item_options.need_zone_map = false;
-    item_options.need_bloom_filter = item_column.is_bf_column();
-    item_options.storage_format = opts.storage_format;
+    auto item_options = child_writer_options(opts, item_column, 0);
     std::unique_ptr<ColumnWriter> item_writer;
     RETURN_IF_ERROR(ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
 
@@ -442,11 +447,7 @@ Status ColumnWriter::create_map_writer(const ColumnWriterOptions& opts, const Ta
         RETURN_IF_ERROR(item_column.check_valid());
 
         // create item writer
-        ColumnWriterOptions item_options;
-        item_options.meta = opts.meta->mutable_children_columns(i);
-        item_options.need_zone_map = false;
-        item_options.need_bloom_filter = item_column.is_bf_column();
-        item_options.storage_format = opts.storage_format;
+        auto item_options = child_writer_options(opts, item_column, i);
         std::unique_ptr<ColumnWriter> item_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
@@ -632,21 +633,9 @@ Status ScalarColumnWriter::init() {
                 "resolve to a concrete encoding before ScalarColumnWriter::init",
                 _opts.meta->column_id(), get_column()->type());
     }
-    const bool adaptive_dense = (_opts.meta->encoding() == ADAPTIVE_DENSE_NULLS);
-    EncodingTypePB value_encoding = _opts.meta->encoding();
-    if (adaptive_dense) {
-        if (!is_nullable() || !_opts.meta->has_value_encoding() ||
-            !can_write_adaptive_dense_nulls(_storage_type, _opts.meta->value_encoding())) {
-            return Status::InvalidArgument(
-                    "Invalid ADAPTIVE_DENSE_NULLS config for column_id={}, type={}, nullable={}, "
-                    "value_encoding={}",
-                    _opts.meta->column_id(), static_cast<int>(_storage_type), is_nullable(),
-                    _opts.meta->has_value_encoding()
-                            ? EncodingTypePB_Name(_opts.meta->value_encoding())
-                            : "UNSET");
-        }
-        value_encoding = _opts.meta->value_encoding();
-    }
+    const auto value_encoding = _opts.meta->encoding();
+    const bool adaptive_dense = _opts.enable_dense_nullmap && is_nullable() &&
+                                supports_dense_nulls(_storage_type, value_encoding);
     RETURN_IF_ERROR(EncodingInfo::get(get_column()->type(), value_encoding, &_encoding_info));
     // create page builder
     PageBuilderOptions opts;
@@ -668,9 +657,8 @@ Status ScalarColumnWriter::init() {
     }
     VLOG_DEBUG << fmt::format(
             "[verbose] scalar column writer init, column_id={}, type={}, encoding={}, "
-            "value_encoding={}, is_nullable={}",
-            _opts.meta->column_id(), get_column()->type(),
-            EncodingTypePB_Name(_opts.meta->encoding()), EncodingTypePB_Name(value_encoding),
+            "is_nullable={}",
+            _opts.meta->column_id(), get_column()->type(), EncodingTypePB_Name(value_encoding),
             _opts.meta->is_nullable());
     _page_builder.reset(page_builder);
     // create ordinal builder

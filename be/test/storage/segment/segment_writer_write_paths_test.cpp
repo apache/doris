@@ -52,6 +52,7 @@
 #include "runtime/thread_context.h"
 #include "storage/data_dir.h"
 #include "storage/index/indexed_column_reader.h"
+#include "storage/index/ordinal_page_index.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/index/short_key_index.h"
 #include "storage/iterators.h"
@@ -60,6 +61,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/page_handle.h"
 #include "storage/segment/page_io.h"
@@ -724,8 +726,8 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapWriterBuffers) {
         segment._data_dir = &dir;
         ASSERT_TRUE(segment.init({1}, false).ok());
         auto& column = static_cast<ScalarColumnWriter&>(*segment._column_writers.front());
-        ASSERT_EQ(column.get_column_meta()->encoding(), ADAPTIVE_DENSE_NULLS);
-        ASSERT_EQ(column.get_column_meta()->value_encoding(), BIT_SHUFFLE);
+        ASSERT_NE(column._dense_nulls, nullptr);
+        ASSERT_EQ(column.get_column_meta()->encoding(), BIT_SHUFFLE);
         auto half = make_half_null(rows);
         ASSERT_TRUE(column.append(*half, 0, rows).ok());
         const size_t scratch = column._dense_buffer_size();
@@ -1014,6 +1016,11 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapStreamAllocationFailure)
     }
 }
 
+static bool dense_enabled(const VerticalSegmentWriter& writer, size_t pos) {
+    return static_cast<const ScalarColumnWriter&>(*writer._column_writers[pos])._dense_nulls !=
+           nullptr;
+}
+
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapVisibleSequenceSource) {
     test::set_config(config::enable_experimental_dense_nullmap, true);
     // The visible source of function_column.sequence_col is an ordinary value
@@ -1025,8 +1032,9 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapVisibleSequenceSource) {
     auto holder = make_writer(schema, true, UniqueId::gen_uid().to_string());
     ASSERT_TRUE(holder->writer->init({1, 3}, false).ok());
     ASSERT_EQ(holder->writer->_footer.columns_size(), 2);
-    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(0).value_encoding(), BIT_SHUFFLE);
+    EXPECT_TRUE(dense_enabled(*holder->writer, 0));
+    EXPECT_FALSE(dense_enabled(*holder->writer, 1));
+    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
 }
 
@@ -1038,9 +1046,10 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapSequenceMapping) {
     auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
     ASSERT_TRUE(holder->writer->init({1, 2}, false).ok());
     ASSERT_EQ(holder->writer->_footer.columns_size(), 2);
+    EXPECT_FALSE(dense_enabled(*holder->writer, 0));
+    EXPECT_TRUE(dense_enabled(*holder->writer, 1));
     EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
-    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(1).value_encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
 }
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
@@ -1100,53 +1109,49 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
                     ASSERT_EQ(metas.size(), schema->num_columns());
                     const bool v2 = format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2;
                     const EncodingTypePB base_int_enc = v2 ? BIT_SHUFFLE : PLAIN_ENCODING;
+                    io::FileReaderSPtr file;
+                    ASSERT_TRUE(io::global_local_filesystem()
+                                        ->open_file(fmt::format("{}/{}.dat", kSegmentDir, names[i]),
+                                                    &file)
+                                        .ok());
+                    // Eligibility is observable on disk only in the data page footer.
+                    auto check_leaf = [&](const ColumnMetaPB& leaf, EncodingTypePB encoding,
+                                          bool eligible) {
+                        ASSERT_EQ(leaf.encoding(), encoding);
+                        std::shared_ptr<ColumnReader> reader;
+                        ASSERT_TRUE(ColumnReader::create(ColumnReaderOptions(), leaf,
+                                                         leaf.num_rows(), file, &reader)
+                                            .ok());
+                        OlapReaderStatistics stats;
+                        ColumnIteratorOptions opts;
+                        opts.file_reader = file.get();
+                        opts.stats = &stats;
+                        opts.type = DATA_PAGE;
+                        OrdinalPageIndexIterator it;
+                        ASSERT_TRUE(reader->seek_at_or_before(0, &it, opts).ok());
+                        PageHandle handle;
+                        Slice body;
+                        PageFooterPB footer;
+                        ASSERT_TRUE(
+                                reader->read_page(opts, it.page(), &handle, &body, &footer, nullptr)
+                                        .ok());
+                        EXPECT_EQ(footer.data_page_footer().is_dense_null(), eligible && i == 1);
+                    };
                     for (const auto& meta : metas) {
                         const auto uid = meta.unique_id();
-                        if (uid == 4) {
-                            ASSERT_GE(meta.children_columns_size(), 1);
-                            const auto& child = meta.children_columns(0);
-                            if (i == 1) {
-                                EXPECT_EQ(child.encoding(), ADAPTIVE_DENSE_NULLS);
-                                EXPECT_EQ(child.value_encoding(), base_int_enc);
-                            } else {
-                                EXPECT_EQ(child.encoding(), base_int_enc);
-                            }
-                        } else if (uid == 5) {
-                            ASSERT_GE(meta.children_columns_size(), 2);
-                            for (int c = 0; c < 2; ++c) {
-                                const auto& child = meta.children_columns(c);
-                                EXPECT_EQ(child.encoding(),
-                                          i == 1 ? ADAPTIVE_DENSE_NULLS : base_int_enc);
-                                if (i == 1) {
-                                    EXPECT_EQ(child.value_encoding(), base_int_enc);
-                                }
-                            }
-                        } else if (uid == 6) {
-                            ASSERT_GE(meta.children_columns_size(), 2);
-                            // STRUCT<CHAR(4), INT>
-                            EXPECT_EQ(meta.children_columns(0).encoding(), DICT_ENCODING);
-                            EXPECT_FALSE(meta.children_columns(0).has_value_encoding());
-                            EXPECT_EQ(meta.children_columns(1).encoding(),
-                                      i == 1 ? ADAPTIVE_DENSE_NULLS : base_int_enc);
-                            if (i == 1) {
-                                EXPECT_EQ(meta.children_columns(1).value_encoding(), base_int_enc);
-                            }
-                        } else if (uid == 7) {
-                            ASSERT_GE(meta.children_columns_size(), 1);
-                            // ARRAY<CHAR(4)>
-                            EXPECT_EQ(meta.children_columns(0).encoding(), DICT_ENCODING);
-                            EXPECT_FALSE(meta.children_columns(0).has_value_encoding());
-                        }
+                        SCOPED_TRACE(uid);
                         if (uid >= 4 && uid < 8) {
+                            // ARRAY<INT>, MAP<INT, INT>, STRUCT<CHAR, INT>, ARRAY<CHAR>
+                            const int fields = (uid == 5 || uid == 6) ? 2 : 1;
+                            ASSERT_GE(meta.children_columns_size(), fields);
+                            for (int c = 0; c < fields; ++c) {
+                                bool is_char = (uid == 6 || uid == 7) && c == 0;
+                                check_leaf(meta.children_columns(c),
+                                           is_char ? DICT_ENCODING : base_int_enc, !is_char);
+                            }
                             continue;
                         }
-                        const bool eligible = uid == 2 || uid == 8 || (uid == 1 && !mow);
-                        const auto expected =
-                                (eligible && i == 1) ? ADAPTIVE_DENSE_NULLS : base_int_enc;
-                        EXPECT_EQ(meta.encoding(), expected) << uid;
-                        if (eligible && i == 1) {
-                            EXPECT_EQ(meta.value_encoding(), base_int_enc) << uid;
-                        }
+                        check_leaf(meta, base_int_enc, uid == 2 || uid == 8 || (uid == 1 && !mow));
                         if (uid == 8 || uid == 2) {
                             EXPECT_EQ(meta.raw_data_bytes(), kNumRows * 4);
                         }
@@ -1179,17 +1184,16 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptInExcludesOtherValues
     EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(2).encoding(), BIT_SHUFFLE);
-    EXPECT_EQ(holder->writer->_footer.columns(3).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(3).value_encoding(), BIT_SHUFFLE);
-    EXPECT_EQ(holder->writer->_footer.columns(4).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(4).value_encoding(), RLE);
-    EXPECT_EQ(holder->writer->_footer.columns(5).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(5).value_encoding(), DICT_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(3).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(4).encoding(), RLE);
+    EXPECT_EQ(holder->writer->_footer.columns(5).encoding(), DICT_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(6).encoding(), PLAIN_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(7).encoding(), PLAIN_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(8).encoding(), PLAIN_ENCODING);
     EXPECT_EQ(holder->writer->_footer.columns(9).encoding(), DICT_ENCODING);
-    EXPECT_FALSE(holder->writer->_footer.columns(9).has_value_encoding());
+    for (size_t pos = 0; pos < 10; ++pos) {
+        EXPECT_EQ(dense_enabled(*holder->writer, pos), pos >= 3 && pos <= 5) << pos;
+    }
 }
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistentAcrossGroups) {
@@ -1203,15 +1207,16 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistent
     auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
     ASSERT_TRUE(config::set_config("enable_experimental_dense_nullmap", "false").ok());
     ASSERT_TRUE(holder->writer->init({0, 1}, true).ok());
+    EXPECT_FALSE(dense_enabled(*holder->writer, 0));
+    EXPECT_TRUE(dense_enabled(*holder->writer, 1));
     holder->writer->clear();
     ASSERT_TRUE(holder->writer->init({2}, false).ok());
     ASSERT_EQ(holder->writer->_footer.columns_size(), 3);
     EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
-    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), ADAPTIVE_DENSE_NULLS);
-    EXPECT_EQ(holder->writer->_footer.columns(2).encoding(), ADAPTIVE_DENSE_NULLS);
+    EXPECT_TRUE(dense_enabled(*holder->writer, 0));
 
     // Concurrent config::set_config updates must not race with writer construction and every
-    // segment writer must give all its eligible columns a consistent encoding.
+    // segment writer must give all its eligible columns a consistent write policy.
     std::atomic<bool> stop {false};
     std::thread toggler([&] {
         bool v = false;
@@ -1230,11 +1235,11 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistent
     for (int iter = 0; iter < 64; ++iter) {
         auto w = make_writer(schema, false, UniqueId::gen_uid().to_string());
         ASSERT_TRUE(w->writer->init({0, 1}, true).ok());
+        const bool first_group = dense_enabled(*w->writer, 1);
         w->writer->clear();
         ASSERT_TRUE(w->writer->init({2}, false).ok());
         ASSERT_EQ(w->writer->_footer.columns_size(), 3);
-        EXPECT_EQ(w->writer->_footer.columns(1).encoding(),
-                  w->writer->_footer.columns(2).encoding());
+        EXPECT_EQ(first_group, dense_enabled(*w->writer, 0));
     }
 }
 
@@ -1287,8 +1292,8 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapDictFinalAdmission) {
             segment._data_dir = &dir;
             ASSERT_TRUE(segment.init({3}, false).ok());
             auto& column = static_cast<ScalarColumnWriter&>(*segment._column_writers.front());
-            ASSERT_EQ(column.get_column_meta()->encoding(), ADAPTIVE_DENSE_NULLS);
-            ASSERT_EQ(column.get_column_meta()->value_encoding(), DICT_ENCODING);
+            ASSERT_NE(column._dense_nulls, nullptr);
+            ASSERT_EQ(column.get_column_meta()->encoding(), DICT_ENCODING);
             ASSERT_TRUE(column.append(*col_data, 0, kRows).ok());
             ASSERT_TRUE(column.seal_dense_pages().ok());
             const auto est_after_seal = column.estimate_buffer_size();

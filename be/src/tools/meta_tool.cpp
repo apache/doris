@@ -468,8 +468,6 @@ std::string get_encoding_string(doris::segment_v2::EncodingTypePB encoding) {
         return "PLAIN_ENCODING_V2";
     case doris::segment_v2::PLAIN_ENCODING_V3:
         return "PLAIN_ENCODING_V3";
-    case doris::segment_v2::ADAPTIVE_DENSE_NULLS:
-        return "ADAPTIVE_DENSE_NULLS";
     default:
         return "UNKNOWN";
     }
@@ -637,6 +635,7 @@ struct PageChecksumScanResult {
     bool checksum_ok = false;
     bool footer_size_ok = false;
     bool footer_ok = false;
+    bool dense_null = false;
     uint32_t actual_checksum = 0;
     uint32_t expected_checksum = 0;
     uint32_t footer_size = 0;
@@ -757,6 +756,7 @@ PageChecksumScanResult check_page_checksum(const FileReaderSPtr& file_reader, ui
                                footer.has_type() && footer.has_uncompressed_size();
             if (result.footer_ok) {
                 result.page_type = footer.type();
+                result.dense_null = footer.data_page_footer().is_dense_null();
             }
         }
     }
@@ -1096,6 +1096,7 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
     int valid_pages = 0;
     int bad_pages = 0;
     int unreadable_pages = 0;
+    int dense_null_pages = 0;
     int noncontiguous_pages = 0;
     int multipart_crossing_pages = 0;
     bool dict_bad = false;
@@ -1129,6 +1130,7 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
             ++unreadable_pages;
         } else if (page.ok()) {
             ++valid_pages;
+            dense_null_pages += page.dense_null;
         } else {
             ++bad_pages;
         }
@@ -1168,7 +1170,8 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
     std::cout << indent << "  summary pages=" << num_pages << " valid=" << valid_pages
               << " bad=" << bad_pages << " unreadable=" << unreadable_pages << " span=["
               << span_begin << "," << span_end << ") noncontiguous=" << noncontiguous_pages
-              << " crosses_s3_part=" << multipart_crossing_pages << std::endl;
+              << " crosses_s3_part=" << multipart_crossing_pages
+              << " dense_null_pages=" << dense_null_pages << std::endl;
 
     if (bad_pages > 0 || unreadable_pages > 0 || dict_bad || dict_unreadable) {
         return Status::Corruption(
@@ -1423,12 +1426,8 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
     auto field_type = static_cast<doris::FieldType>(column_meta.type());
     std::cout << indent << "=== " << column_name << ": type=" << get_field_type_string(field_type)
               << ", nullable=" << (column_meta.is_nullable() ? "true" : "false")
-              << ", encoding=" << get_encoding_string(column_meta.encoding());
-    if (column_meta.encoding() == doris::segment_v2::ADAPTIVE_DENSE_NULLS &&
-        column_meta.has_value_encoding()) {
-        std::cout << "(" << get_encoding_string(column_meta.value_encoding()) << ")";
-    }
-    std::cout << " ===" << std::endl;
+              << ", encoding=" << get_encoding_string(column_meta.encoding())
+              << " ===" << std::endl;
 
     // Print size info
     if (column_meta.has_compressed_data_bytes()) {
