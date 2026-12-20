@@ -21,7 +21,6 @@
 
 #include <fmt/format.h>
 #include <glog/logging.h>
-#include <pdqsort.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -51,6 +50,7 @@
 #include "core/types.h"
 #include "exprs/function/function.h"
 #include "util/simd/bits.h"
+#include "util/sort.h"
 
 namespace doris {
 class FunctionContext;
@@ -164,13 +164,13 @@ private:
             using T = typename ColumnType::value_type;
             if constexpr (std::is_floating_point_v<T>) {
                 // Compare orders NaN above every non-NaN value, as in ColumnVector::compare_at.
-                pdqsort(data + begin, data + end, [](T lhs, T rhs) {
+                doris::sort(data + begin, data + end, [](T lhs, T rhs) {
                     return Positive ? Compare::less(lhs, rhs) : Compare::greater(lhs, rhs);
                 });
             } else if constexpr (Positive) {
-                pdqsort(data + begin, data + end);
+                doris::sort(data + begin, data + end);
             } else {
-                pdqsort(data + begin, data + end, std::greater<T>());
+                doris::sort(data + begin, data + end, std::greater<T>());
             }
         }
         return ColumnArray::create(std::move(result), array.get_offsets_ptr());

@@ -18,7 +18,6 @@
 #pragma once
 
 #include <gen_cpp/internal_service.pb.h>
-#include <pdqsort.h>
 
 #include <algorithm>
 #include <array>
@@ -42,6 +41,7 @@
 #include "exec/runtime_filter/utils.h"
 #include "exprs/bitset_container.h"
 #include "exprs/filter_base.h"
+#include "util/sort.h"
 
 namespace doris {
 constexpr int FIXED_CONTAINER_MAX_SIZE = 8;
@@ -697,7 +697,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<ElementType> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end());
         if constexpr (std::is_same_v<ElementType, bool>) {
             for (bool v : elems) {
                 seed = HashUtil::crc_hash64(&v, sizeof(v), seed);
@@ -952,7 +952,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<StringRef> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end());
 
         for (const auto& v : elems) {
             seed = HashUtil::crc_hash64(v.data, (uint32_t)v.size, seed);
@@ -1198,7 +1198,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<StringRef> elems(_set.begin(), _set.end());
-        pdqsort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end());
 
         for (const auto& v : elems) {
             seed = HashUtil::crc_hash64(v.data, (uint32_t)v.size, seed);

@@ -24,13 +24,13 @@
 // Licensed under the Apache License, Version 2.0
 
 #pragma once
-#include <pdqsort.h>
 
 #include <gfx/timsort.hpp>
 #include <iterator>
 
 #include "common/compiler_util.h"
 #include "common/logging.h"
+#include "util/sort.h"
 namespace doris {
 
 // HybridSorter samples during runtime and selects an appropriate sort algorithm.
@@ -51,7 +51,7 @@ public:
     void sort(Iter first, Iter last, Compare cmp) {
         // If hybrid sorting is disabled, directly use PdqSort
         if (!_enable_use_hybrid_sort) {
-            pdqsort(first, last, cmp);
+            doris::sort(first, last, cmp);
             return;
         }
 
@@ -66,7 +66,7 @@ public:
         // If algo has been determined, or very small batch, no need to probe
         if (algo == SortAlgo::PdqSort ||
             (rec_cnt < SMALL_BATCH_THRESHOLD && algo == SortAlgo::Auto)) {
-            pdqsort(first, last, cmp);
+            doris::sort(first, last, cmp);
         } else if (algo == SortAlgo::TimSort) {
             gfx::timsort(first, last, cmp);
         } else {
@@ -80,7 +80,7 @@ public:
             };
 
             if (is_pdq_sort_turn()) {
-                pdqsort(first, last, cmpWithCnt);
+                doris::sort(first, last, cmpWithCnt);
             } else {
                 gfx::timsort(first, last, cmpWithCnt);
             }
