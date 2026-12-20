@@ -1117,6 +1117,22 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testExplodeRowCountReadsOnlyArrayOffsets() throws Exception {
+        // The filter reads a different column. Each array position contributes one row,
+        // including NULL elements, so the scan only needs the outer array boundaries.
+        assertColumn("select count(*) from nested_array_tbl t, unnest(t.a) u(x) where id > 1",
+                "array<array<int>>", ImmutableList.of(metaPath("a", "OFFSET")), ImmutableList.of());
+
+        // COUNT(x) inspects the element null map. A filter on x needs actual values even
+        // though the aggregate itself still counts rows. Neither may use placeholder items.
+        String from = " from nested_array_tbl lateral view explode(indexes) v as x";
+        assertColumn("select count(x)" + from, "array<bigint>",
+                ImmutableList.of(path("indexes", "*")), ImmutableList.of());
+        assertColumn("select count(*)" + from + " where x = 7", "array<bigint>",
+                ImmutableList.of(path("indexes", "*")), ImmutableList.of());
+    }
+
+    @Test
     public void testExplode() throws Exception {
         assertColumn("select 100 from tbl lateral view explode(s.data) t as item",
                 "struct<data:array<map<int,struct<a:int,b:double>>>>",

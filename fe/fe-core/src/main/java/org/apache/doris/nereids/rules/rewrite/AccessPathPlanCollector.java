@@ -301,7 +301,34 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 exprCollector.collect(output);
             }
         }
+        // Column pruning leaves Project(1) above Generate for COUNT(*). This direct parent
+        // proves that no generated value is consumed. An empty access-path list alone does
+        // not prove that: an ordinary scalar slot can be used without a nested access path.
+        if (!skipMetaPath && project.child() instanceof LogicalGenerate && project.getInputSlots().isEmpty()) {
+            LogicalGenerate<?> generate = (LogicalGenerate<?>) project.child();
+            if (canReadArrayOffsets(generate)) {
+                // Like CARDINALITY(a), EXPLODE([7, NULL]) needs the length (2) even when an
+                // element is NULL. Use the normal collector below Generate so a predicate
+                // such as array_contains(a, 7) can still request the actual elements.
+                CollectorContext offsets = new CollectorContext(context, false);
+                offsets.setType(ColumnAccessPathType.META);
+                offsets.getAccessPathBuilder().addSuffix(AccessPathInfo.ACCESS_OFFSET);
+                generate.getGenerators().get(0).child(0).accept(exprCollector, offsets);
+                return generate.child().accept(this, context);
+            }
+        }
         return project.child().accept(this, context);
+    }
+
+    private static boolean canReadArrayOffsets(LogicalGenerate<?> generate) {
+        // A local predicate can read the generated value even if the parent drops it.
+        // Computing the array (e.g. array_distinct(a)) can also require element data.
+        if (!generate.getConjuncts().isEmpty() || generate.getGenerators().size() != 1) {
+            return false;
+        }
+        Function function = generate.getGenerators().get(0);
+        return function instanceof Explode && function.arity() == 1
+                && function.child(0) instanceof SlotReference && function.child(0).getDataType().isArrayType();
     }
 
     @Override
