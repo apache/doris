@@ -23,11 +23,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p bin juicefs/lib docker-compose/hive/scripts/{bootstrap,auxlib}
-touch juicefs/lib/juicefs-hadoop-1.3.1.jar
 cp "$root"/{run-thirdparties-docker.sh,docker-command.sh,docker-health.sh,custom_settings.env,juicefs-helpers.sh} .
 cp "$root"/docker-compose/hive/{*.tpl,*_settings.env} docker-compose/hive/
 cp "$root"/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh docker-compose/hive/scripts/bootstrap/
-echo 'exit 0' >docker-compose/hive/scripts/prepare-hive-runtime.sh
+echo 'echo ./cache' >docker-compose/hive/scripts/prepare-hive-runtime.sh
 echo 'echo "prepare workers=$LOAD_PARALLEL" >>"$CALLS"' >docker-compose/hive/scripts/prepare-hive-data.sh
 mkdir -p docker-compose/minio
 touch docker-compose/minio/minio-RELEASE.2024-11-07.yaml.tpl
@@ -120,3 +119,52 @@ fi
 grep -q '^volume rm .*isolated-hive3-pgdata' "$CALLS"
 if grep -q ' up ' "$CALLS"; then exit 1; fi
 echo "PASS: UID rendering, Compose exec, PostgreSQL, health checks and volume reset"
+
+# Make Hive preparation depend on an unrelated component starting. Serial
+# preparation would time out here. Neither Hive worker may start early.
+cat >docker-compose/hive/scripts/prepare-hive-data.sh <<'EOF'
+echo "groups=$HIVE_BOOTSTRAP_GROUPS" >>"$CALLS"
+if [[ -n ${CHECK_PARALLEL:-} ]]; then
+    for i in {1..60}; do
+        if grep -q '/minio/.* up ' "$CALLS"; then
+            echo prepared >>"$CALLS"
+            exit 0
+        fi
+        sleep 0.1
+    done
+    exit 42
+fi
+EOF
+: >"$CALLS"
+CHECK_PARALLEL=1 launch shell -c hive2,hive3,minio --hive-mode rebuild
+[[ $(grep -c '^groups=' "$CALLS") -eq 1 ]]
+grep -Fxq groups=common,hive2_only,hive3_only "$CALLS"
+awk '/^prepared$/ {ready=1} /^compose -p test-hive.* up / {if (!ready) exit 1; count++}
+    END {if (count != 2) exit 1}' "$CALLS"
+
+echo 'exit 22' >docker-compose/hive/scripts/prepare-hive-baseline.sh
+: >"$CALLS"
+launch shell -c hive3 --hive-mode refresh
+grep -q 'init-hive-baseline.sh' "$CALLS"
+grep -q 'refresh-hive-modules.sh' "$CALLS"
+echo 'exit 0' >docker-compose/hive/scripts/prepare-hive-baseline.sh
+: >"$CALLS"
+BROKEN_COPY=1 launch shell -c hive3 --hive-mode refresh
+[[ $(grep -c '^volume rm .*isolated-hive3-pgdata' "$CALLS") -eq 2 ]]
+grep -q 'init-hive-baseline.sh' "$CALLS"
+: >"$CALLS"
+launch shell -c hive3 --hive-mode refresh
+if grep -q 'init-hive-baseline.sh' "$CALLS"; then exit 1; fi
+grep -q 'refresh-hive-modules.sh' "$CALLS"
+# A fast start must neither run initialization nor wipe partial volumes.
+echo 'exit 22' >docker-compose/hive/scripts/prepare-hive-baseline.sh
+for rc in 2 3; do
+    : >"$CALLS"
+    if VOLUME_STATUS=$rc launch shell -c hive3 --hive-mode fast; then exit 1; fi
+    if grep -Eq 'init-hive-baseline|volume rm| up ' "$CALLS"; then exit 1; fi
+done
+: >"$CALLS"
+echo 'exit 31' >docker-compose/hive/scripts/prepare-hive-data.sh
+if launch shell -c hive2,hive3 --hive-mode rebuild; then exit 1; fi
+if grep -q ' up ' "$CALLS"; then exit 1; fi
+echo "PASS: concurrent preparation, cold fallback, partial cleanup and fast preservation"

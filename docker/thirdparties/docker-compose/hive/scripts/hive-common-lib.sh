@@ -32,13 +32,8 @@ ensure_hive_state_layout() {
 }
 
 prepare_hive_aux_lib() {
-    local aux_lib="${HIVE_SCRIPTS_ROOT}/auxlib"
+    local aux_lib="/mnt/hive-auxlib"
     local file target
-
-    for file in "${aux_lib}"/*.tar.gz; do
-        [[ -e "$file" ]] || continue
-        tar -xzf "$file" -C "$aux_lib"
-    done
 
     # The Hadoop 3 GCS and OBS providers are auto-discovered even on HDFS
     # reads. Neither can be loaded by Hive 2's Hadoop 2.7 FileSystem.
@@ -53,7 +48,6 @@ prepare_hive_aux_lib() {
         cp -f "$file" /opt/hive/lib/
     done
 
-    [[ -n $(compgen -G "$aux_lib/juicefs-hadoop-*.jar") ]] || return 0
     for target in /opt/hadoop-3.2.1/share/hadoop/common/lib /opt/hadoop/share/hadoop/common/lib; do
         if [[ -d "${target}" ]]; then
             cp -f "${aux_lib}"/juicefs-hadoop-*.jar "${target}"/
