@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
@@ -55,6 +56,7 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "runtime/runtime_state.h"
+#include "storage/cache/page_cache.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -3027,7 +3029,9 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     // On a cached selection, whole-chunk prefetch can fetch bytes that the page
     // cache already serves. Keep misses on the normal, accounted demand path.
     const bool cached_selection = file_context.native_page_cache_enabled && _condition_cache_ctx &&
-                                  _condition_cache_ctx->is_hit;
+                                  _condition_cache_ctx->is_hit &&
+                                  !config::disable_storage_page_cache &&
+                                  StoragePageCache::instance() != nullptr;
     if (request.row_ids.has_value() || cached_selection || _current_merge_range_active ||
         *prefetched || scan_columns.empty() || _current_row_group_id < 0 ||
         file_context.native_metadata == nullptr) {

@@ -97,6 +97,7 @@
 #include "storage/utils.h"
 #include "testutil/benchmark_control.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/scoped_storage_page_cache.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -2209,7 +2210,8 @@ protected:
 
     void TearDown() override { std::filesystem::remove_all(_test_dir); }
 
-    void check_remote_demand_read(bool cached_selection);
+    enum class RemoteRead { ROW_ID, COLD_SELECTION, WARM_SELECTION };
+    void check_remote_demand_read(RemoteRead mode);
 
     std::unique_ptr<format::parquet::ParquetReader> create_reader(
             int64_t range_start_offset = 0, int64_t range_size = -1,
@@ -3490,43 +3492,57 @@ TEST_F(ParquetScanTest, PrefetchNeedsBothCachesToSkipWholeChunk) {
     scheduler._current_row_group_id = 0;
     format::FileScanRequest request;
     auto condition = std::make_shared<ConditionCacheContext>();
-    for (bool page_cache : {false, true}) {
+    ScopedStoragePageCache cache;
+    auto check = [&](bool page_cache, bool hit, bool expect_prefetch) {
         context.native_page_cache_enabled = page_cache;
-        for (bool hit : {false, true}) {
-            condition->is_hit = hit;
-            scheduler.set_condition_cache_context(condition);
-            bool prefetched = false;
-            ASSERT_TRUE(scheduler
-                                .prefetch_current_row_group_columns(context, schema, request,
-                                                                    {field_projection(0)},
-                                                                    &prefetched)
-                                .ok());
-            EXPECT_EQ(prefetched, !(page_cache && hit));
-        }
-    }
+        condition->is_hit = hit;
+        scheduler.set_condition_cache_context(condition);
+        bool prefetched = false;
+        ASSERT_TRUE(scheduler
+                            .prefetch_current_row_group_columns(context, schema, request,
+                                                                {field_projection(0)}, &prefetched)
+                            .ok());
+        EXPECT_EQ(prefetched, expect_prefetch);
+    };
+    check(false, false, true);
+    check(false, true, true);
+    check(true, false, true);
+    check(true, true, false);
+    config::disable_storage_page_cache = true;
+    check(true, true, true);
+    config::disable_storage_page_cache = false;
+    ExecEnv::GetInstance()->set_storage_page_cache(nullptr);
+    check(true, true, true);
 }
 
 TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
-    check_remote_demand_read(false);
+    check_remote_demand_read(RemoteRead::ROW_ID);
 }
 
 TEST_F(ParquetScanTest, CachedSelectionReadsMissingPageOnDemand) {
-    check_remote_demand_read(true);
+    ScopedStoragePageCache cache;
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::COLD_SELECTION));
+    // Keep the selected page but reopen the same file with an empty disk FileCache.
+    check_remote_demand_read(RemoteRead::WARM_SELECTION);
 }
 
-void ParquetScanTest::check_remote_demand_read(bool cached_selection) {
+void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     using namespace format::parquet;
-    // Use multiple cache blocks so an eager chunk read cannot hide inside one demand read.
-    std::vector<int32_t> ids(1024 * 1024);
-    std::iota(ids.begin(), ids.end(), 0);
-    auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
-                                    {build_int32_array(ids)});
-    write_table(_file_path, table, ids.size());
+    const bool cached_selection = mode != RemoteRead::ROW_ID;
+    const bool warm = mode == RemoteRead::WARM_SELECTION;
+    constexpr size_t row_count = 1024 * 1024;
+    if (!warm) {
+        std::vector<int32_t> ids(row_count);
+        std::iota(ids.begin(), ids.end(), 0);
+        auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
+                                        {build_int32_array(ids)});
+        write_table(_file_path, table, ids.size());
+    }
 
     auto* env = ExecEnv::GetInstance();
     auto* old_factory = env->file_cache_factory();
     auto factory = std::make_unique<io::FileCacheFactory>();
-    const auto cache_path = (_test_dir / "cache").string();
+    const auto cache_path = (_test_dir / (warm ? "second_cache" : "cache")).string();
     io::FileCacheSettings settings;
     settings.storage = "disk";
     settings.capacity = 16 * 1024 * 1024;
@@ -3597,17 +3613,21 @@ void ParquetScanTest::check_remote_demand_read(bool cached_selection) {
     ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
                                         &plan, &state.timezone_obj(), &state, &context)
                         .ok());
+    RuntimeProfile::Counter hits(TUnit::UNIT);
+    ParquetScanProfile profile;
+    profile.column_reader_profile.page_cache_hit_count = &hits;
     ParquetScanScheduler scheduler;
+    scheduler.set_scan_profile(profile);
     scheduler.set_plan(std::make_shared<RowGroupScanPlan>(std::move(plan)));
     scheduler.set_scan_request(request);
     scheduler.set_runtime_state(&state);
     scheduler.set_timezone(&state.timezone_obj());
     if (cached_selection) {
-        // Only the first granule is selected. The page itself has never been read.
+        // Only the first granule is selected.
         auto hit = std::make_shared<ConditionCacheContext>();
         hit->is_hit = true;
         hit->filter_result = std::make_shared<std::vector<bool>>(
-                ids.size() / ConditionCacheContext::GRANULE_SIZE, false);
+                row_count / ConditionCacheContext::GRANULE_SIZE, false);
         hit->filter_result->front() = true;
         scheduler.set_condition_cache_context(hit);
         scheduler.set_batch_size(ConditionCacheContext::GRANULE_SIZE);
@@ -3627,12 +3647,22 @@ void ParquetScanTest::check_remote_demand_read(bool cached_selection) {
     }
     EXPECT_FALSE(scheduler._current_merge_range_active);
     EXPECT_FALSE(scheduler._current_non_predicate_prefetched);
-    if (!cached_selection) {
+    block.clear_column_data();
+    ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(rows, 0);
+    env->segment_prefetch_thread_pool()->wait();
+    if (!cached_selection || warm) {
         EXPECT_LT(remote->remote_bytes.load(), local->size() / 2);
     }
     EXPECT_EQ(remote->dryrun_bytes.load(), 0);
     // Source counters measure copied bytes; downloads can include cache-block alignment padding.
-    EXPECT_GT(cache_stats.bytes_read_from_remote, bytes_before);
+    if (warm) {
+        EXPECT_GT(hits.value(), 0);
+        EXPECT_EQ(cache_stats.bytes_read_from_remote, bytes_before);
+    } else {
+        EXPECT_GT(cache_stats.bytes_read_from_remote, bytes_before);
+    }
     EXPECT_LE(cache_stats.bytes_read_from_remote, remote->remote_bytes.load());
 }
 
