@@ -175,6 +175,49 @@ class DeltaLakeCdfTest {
         commit(2, actions.toArray(String[]::new));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void appliedCdfViewsReuseEqualRangesWithoutMixingLiveAndFixedEnds(boolean historicalFirst) throws Exception {
+        commitFileRewrite();
+        var session = new TestingConnectorSession("cdf-view-reuse");
+        try {
+            var base = metadata.getTableHandle(session, "db", "events").orElseThrow();
+            var changes = metadata.getSysTableHandle(session, base, "changes").orElseThrow();
+            var closedPin = metadata.resolveTimeTravel(session, base, ConnectorTimeTravelSpec.incremental(
+                    Map.of("start_version", "1", "end_version", "2"))).orElseThrow();
+            var livePin = metadata.resolveTimeTravel(session, base,
+                    ConnectorTimeTravelSpec.incremental(Map.of("start_version", "1"))).orElseThrow();
+            var firstPin = historicalFirst ? closedPin : livePin;
+            var secondPin = historicalFirst ? livePin : closedPin;
+            var first = (DeltaLakeTableHandle) metadata.applySnapshot(session, changes, firstPin);
+            var second = (DeltaLakeTableHandle) metadata.applySnapshot(session, changes, secondPin);
+            Assertions.assertNotSame(first, second);
+            Assertions.assertEquals(historicalFirst, first.isTimeTravel());
+            Assertions.assertEquals(!historicalFirst, second.isTimeTravel());
+            Assertions.assertEquals(new DeltaLakeCdfRange(1, 2, 2), first.cdf());
+            Assertions.assertEquals(first.cdf(), second.cdf());
+            Assertions.assertSame(first, metadata.applySnapshot(session, changes, firstPin));
+            Assertions.assertSame(second, metadata.applySnapshot(session, changes, secondPin));
+            Assertions.assertSame(first, metadata.applySnapshot(session, first, firstPin));
+            var anotherPin = metadata.resolveTimeTravel(session, base, ConnectorTimeTravelSpec.incremental(
+                    Map.of("start_version", "2", "end_version", "2"))).orElseThrow();
+            var another = (DeltaLakeTableHandle) metadata.applySnapshot(session, changes, anotherPin);
+            Assertions.assertEquals(new DeltaLakeCdfRange(2, 2, 2), another.cdf());
+            Assertions.assertNotSame(first, another);
+            Assertions.assertNotSame(second, another);
+            Assertions.assertSame(another, metadata.applySnapshot(session, changes, anotherPin));
+            var future = metadata.resolveTimeTravel(session, base, ConnectorTimeTravelSpec.incremental(
+                    Map.of("start_version", "1", "end_version", "99"))).orElseThrow();
+            Assertions.assertSame(historicalFirst ? second : first, metadata.applySnapshot(session, changes, future));
+            Assertions.assertSame(first.snapshot(null, null), second.snapshot(null, null));
+            Assertions.assertSame(first.snapshot(null, null), another.snapshot(null, null));
+            Assertions.assertEquals(DeltaLakeTableKind.CHANGES, first.kind());
+            Assertions.assertFalse(((DeltaLakeTableHandle) changes).isTimeTravel());
+        } finally {
+            session.getStatementScope().closeAll();
+        }
+    }
+
     @Test
     void skipsInferredSplitsForAZeroRowMerge() throws Exception {
         commitFileRewrite(commitInfo("MERGE", ZERO_MERGE_METRICS));
@@ -378,6 +421,28 @@ class DeltaLakeCdfTest {
         String gap = Instant.ofEpochMilli(ict + 10).toString();
         var empty = pin(base, Map.of("start_timestamp", gap, "end_timestamp", gap));
         Assertions.assertEquals(new DeltaLakeCdfRange(3, 2, 2), DeltaLakeCdfRange.fromPin(empty));
+        Assertions.assertEquals("time-travel", both.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        Assertions.assertEquals("time-travel", empty.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        var closedAtLatest = pin(base, Map.of("start_version", "1", "end_version", "3"));
+        Assertions.assertEquals("time-travel",
+                closedAtLatest.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        var changes = metadata.getSysTableHandle(null, base, "changes").orElseThrow();
+        var closed = (DeltaLakeTableHandle) metadata.applySnapshot(null, changes, both);
+        Assertions.assertTrue(closed.isTimeTravel());
+        Assertions.assertEquals(DeltaLakeCdfRange.fromPin(both), closed.cdf());
+        for (var bounds : List.of(Map.of("start_version", "1"),
+                Map.of("start_version", "1", "end_version", "99"))) {
+            var live = pin(base, bounds);
+            Assertions.assertEquals(3, live.getSnapshotId());
+            Assertions.assertEquals("ordinary", live.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+            var liveHandle = (DeltaLakeTableHandle) metadata.applySnapshot(null, changes, live);
+            Assertions.assertFalse(liveHandle.isTimeTravel());
+            Assertions.assertEquals(DeltaLakeCdfRange.fromPin(live), liveHandle.cdf());
+        }
+        Assertions.assertEquals("time-travel", pin(base, Map.of("start_version", "1", "end_timestamp",
+                Instant.ofEpochMilli(ict + 200).toString())).getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        Assertions.assertThrows(DorisConnectorException.class, () -> pin(base, Map.of("start_version", "1",
+                "end_timestamp", Instant.ofEpochMilli(ict + 999).toString())));
         Assertions.assertEquals(3, pin(base, Map.of("start_timestamp", gap, "end_version", "3")).getSnapshotId());
         Assertions.assertThrows(RuntimeException.class, () -> pin(base, Map.of("start_version", "0",
                 "end_timestamp", Instant.ofEpochMilli(999).toString())));

@@ -70,6 +70,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionLikeOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterMultiPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropBranchOp;
@@ -451,6 +452,17 @@ public class Alter {
         }
     }
 
+    private static Column externalColumn(Column column, ColumnDefinition definition) {
+        String explicitNull = definition.getExplicitNullDefaultSql();
+        if (explicitNull == null) {
+            return column;
+        }
+        // The connector needs the explicit NULL only for this request. The analyzed column can be reused.
+        Column copy = new Column(column);
+        copy.setConnectorDefaultValueSql(explicitNull);
+        return copy;
+    }
+
     private void processAlterTableForExternalTable(
             ExternalTable table, List<AlterOp> alterOps) throws UserException {
         for (AlterOp alterOp : alterOps) {
@@ -480,10 +492,16 @@ public class Alter {
             } else if (alterOp instanceof AddColumnOp) {
                 AddColumnOp addColumn = (AddColumnOp) alterOp;
                 table.getCatalog().addColumn(
-                        table, addColumn.getColumnPath(), addColumn.getColumn(), addColumn.getColPos());
+                        table, addColumn.getColumnPath(),
+                        externalColumn(addColumn.getColumn(), addColumn.getColumnDef()), addColumn.getColPos());
             } else if (alterOp instanceof AddColumnsOp) {
                 AddColumnsOp addColumns = (AddColumnsOp) alterOp;
-                table.getCatalog().addColumns(table, addColumns.getColumns());
+                List<Column> columns = new ArrayList<>(addColumns.getColumns());
+                List<ColumnDefinition> definitions = addColumns.getColumnDefinitions();
+                for (int i = 0; i < definitions.size(); i++) {
+                    columns.set(i, externalColumn(columns.get(i), definitions.get(i)));
+                }
+                table.getCatalog().addColumns(table, columns);
             } else if (alterOp instanceof DropColumnOp) {
                 DropColumnOp dropColumn = (DropColumnOp) alterOp;
                 table.getCatalog().dropColumn(table, dropColumn.getColumnPath());
@@ -494,7 +512,9 @@ public class Alter {
             } else if (alterOp instanceof ModifyColumnOp) {
                 ModifyColumnOp modifyColumn = (ModifyColumnOp) alterOp;
                 table.getCatalog().modifyColumn(
-                        table, modifyColumn.getColumnPath(), modifyColumn.getColumn(), modifyColumn.getColPos());
+                        table, modifyColumn.getColumnPath(),
+                        externalColumn(modifyColumn.getColumn(), modifyColumn.getColumnDef()),
+                        modifyColumn.getColPos());
             } else if (alterOp instanceof ModifyColumnCommentOp) {
                 ModifyColumnCommentOp modifyColumnComment = (ModifyColumnCommentOp) alterOp;
                 table.getCatalog().modifyColumnComment(

@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands.insert;
 
 import org.apache.doris.analysis.StmtType;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
@@ -60,6 +61,8 @@ import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTableSink;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.PluginDrivenTableSink;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
@@ -594,17 +597,8 @@ public class InsertOverwriteTableCommand extends Command
                     sink.getDMLCommandType(),
                     (LogicalPlan) (sink.child(0)),
                     sink.getStaticPartitionKeyValues());
-            PluginDrivenInsertCommandContext pluginCtx = new PluginDrivenInsertCommandContext();
-            pluginCtx.setOverwrite(true);
-            // Thread the @branch target onto the generic write context (the inner InsertIntoTableCommand
-            // reuses this ctx) so the connector points the overwrite commit at the branch. The guard above
-            // already rejected @branch for connectors without supportsWriteBranch().
-            branchName.ifPresent(notUsed -> pluginCtx.setBranchName(branchName));
             TableIf targetTable = InsertUtils.getTargetTable(logicalQuery, ctx);
-            if (sink.hasStaticPartition()) {
-                pluginCtx.setStaticPartitionSpecFromExpressions(sink.getStaticPartitionKeyValues(),
-                        InsertUtils.connectorWriteSchema(targetTable, true));
-            }
+            PluginDrivenInsertCommandContext pluginCtx = connectorOverwriteContext(sink, targetTable);
             // The child of the copied sink was normalized against the writer schema pinned in run(); the inner
             // insert does not normalize it again, so it checks that it pins the same generation.
             InsertUtils.recordNormalizedWriteGeneration(ctx.getStatementContext(), targetTable, pluginCtx);
@@ -639,6 +633,30 @@ public class InsertOverwriteTableCommand extends Command
         }
         runInsertCommand(logicalQuery, insertCtx, ctx, executor);
         return insertCtx;
+    }
+
+    private PluginDrivenInsertCommandContext connectorOverwriteContext(UnboundConnectorTableSink<?> sink,
+            TableIf targetTable) {
+        PluginDrivenInsertCommandContext context = new PluginDrivenInsertCommandContext();
+        context.setOverwrite(true);
+        context.setBranchName(branchName);
+        if (sink.hasStaticPartition()) {
+            List<Column> schema = InsertUtils.connectorWriteSchema(targetTable, true);
+            context.setStaticPartitionSpecFromExpressions(sink.getStaticPartitionKeyValues(), schema);
+            context.setBoundTargetSchema(schema);
+        }
+        return context;
+    }
+
+    /** EXPLAIN translates the sink without calling bindDataSink or starting a write transaction. */
+    public void configureExplainSinks(NereidsPlanner planner) {
+        if (getLogicalQuery() instanceof UnboundConnectorTableSink<?> sink) {
+            for (PlanFragment fragment : planner.getFragments()) {
+                if (fragment.getSink() instanceof PluginDrivenTableSink pluginSink) {
+                    pluginSink.setExplainWriteContext(connectorOverwriteContext(sink, pluginSink.getTargetTable()));
+                }
+            }
+        }
     }
 
     @Override

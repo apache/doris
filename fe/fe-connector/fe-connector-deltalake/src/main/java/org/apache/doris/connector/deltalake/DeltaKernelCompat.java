@@ -19,36 +19,91 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.hash.Hashing;
+import io.delta.kernel.CommitRange;
+import io.delta.kernel.CommitRangeBuilder.CommitBoundary;
+import io.delta.kernel.DataWriteContext;
+import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.Transaction;
+import io.delta.kernel.TransactionCommitResult;
+import io.delta.kernel.commit.CommitFailedException;
+import io.delta.kernel.commit.CommitMetadata;
+import io.delta.kernel.commit.Committer;
 import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.data.ColumnarBatch;
+import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.MapValue;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.defaults.internal.data.vector.DefaultGenericVector;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
+import io.delta.kernel.exceptions.ConcurrentWriteException;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
+import io.delta.kernel.expressions.Column;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.expressions.PredicateEvaluator;
+import io.delta.kernel.hook.PostCommitHook;
+import io.delta.kernel.internal.CreateTableTransactionBuilderImpl;
 import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.InternalScanFileUtils;
+import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.TableConfig;
+import io.delta.kernel.internal.TransactionImpl;
+import io.delta.kernel.internal.actions.AddFile;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
+import io.delta.kernel.internal.actions.DomainMetadata;
+import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
+import io.delta.kernel.internal.actions.RemoveFile;
+import io.delta.kernel.internal.actions.SingleAction;
+import io.delta.kernel.internal.checksum.CRCInfo;
+import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter;
+import io.delta.kernel.internal.data.DelegateRow;
 import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
+import io.delta.kernel.internal.hook.CheckpointHook;
+import io.delta.kernel.internal.hook.ChecksumFullHook;
+import io.delta.kernel.internal.lang.Lazy;
+import io.delta.kernel.internal.metrics.SnapshotQueryContext;
+import io.delta.kernel.internal.replay.ActionWrapper;
+import io.delta.kernel.internal.replay.ActionsIterator;
+import io.delta.kernel.internal.replay.CreateCheckpointIterator;
+import io.delta.kernel.internal.replay.LogReplay;
+import io.delta.kernel.internal.replay.LogReplayUtils;
+import io.delta.kernel.internal.replay.LogReplayUtils.UniqueFileActionTuple;
+import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
+import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.util.ColumnMapping;
+import io.delta.kernel.internal.util.ColumnMapping.ColumnMappingMode;
 import io.delta.kernel.internal.util.FileNames;
 import io.delta.kernel.internal.util.IntervalParserUtils;
 import io.delta.kernel.internal.util.PartitionUtils;
+import io.delta.kernel.internal.util.SchemaIterable;
+import io.delta.kernel.internal.util.SchemaUtils;
+import io.delta.kernel.internal.util.TimestampUtils;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
 import io.delta.kernel.statistics.DataFileStatistics;
+import io.delta.kernel.transaction.CreateTableTransactionBuilder;
+import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
+import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.MapType;
@@ -56,20 +111,38 @@ import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
+import io.delta.kernel.types.TimestampType;
+import io.delta.kernel.types.VariantType;
+import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
+import io.delta.kernel.utils.DataFileStatus;
 import io.delta.kernel.utils.FileStatus;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -79,7 +152,869 @@ final class DeltaKernelCompat {
     private static final Pattern CALENDAR_TERM = Pattern.compile(
             "(?<=\\p{javaWhitespace})((?:[+-]\\p{javaWhitespace}*)?)([0-9]+)(\\p{javaWhitespace}+)(year|month)s?\\b");
 
+    private static final StructType OVERWRITE_CHANGES = new StructType()
+            .add("add", AddFile.FULL_SCHEMA).add("remove", RemoveFile.FULL_SCHEMA)
+            .add("protocol", Protocol.FULL_SCHEMA).add("metaData", Metadata.FULL_SCHEMA);
+    private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
+    static final String ENGINE_INFO = "Apache Doris";
+    private static final int MAX_ALTER_RETRIES = 3;
+    private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
+
+    record CreateResult(String id, String writeFingerprint) {
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
+            Map<String, String> properties, String description) {
+        return createTable(engine, tablePath, TableManager.buildCreateTableTransaction(tablePath, schema, ENGINE_INFO),
+                layout, properties, description, DeltaLakeCatalogType.FILESYSTEM);
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
+            DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog) {
+        return createTable(engine, tablePath, builder, layout, properties, description, catalog,
+                filesystemCommitSource(tablePath));
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
+            DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog,
+            DeltaLakeCommitReceipt.Source source) {
+        var guard = new DeltaLakeCommitReceipt.Guard(source, true);
+        Committer delegate = ((CreateTableTransactionBuilderImpl) builder).getCommitterOpt()
+                .orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE);
+        builder.withCommitter(guard.wrap(delegate));
+        TransactionImpl transaction = (TransactionImpl) builder.withDataLayoutSpec(layout)
+                .withTableProperties(properties).withMaxRetries(0).build(engine);
+        Metadata metadata = preparedMetadata(transaction, description);
+        validateDdl(tablePath, transaction.getProtocol(), metadata, catalog);
+        try {
+            commitDdl(engine, transaction, guard);
+            Metadata committed = preparedMetadata(transaction, null);
+            return new CreateResult(committed.getId(), writeFingerprint(committed, transaction.getProtocol()));
+        } catch (MaxCommitRetryLimitReachedException e) {
+            if (!versionConflict(e)) {
+                throw e;
+            }
+            TableAlreadyExistsException exists = new TableAlreadyExistsException(tablePath);
+            exists.initCause(e);
+            throw exists;
+        }
+    }
+
+    record AlterTarget(Engine engine, String path, String id, SnapshotLoader load,
+            DeltaLakeCatalogType catalog, boolean managed, DeltaLakeCommitReceipt.Source source) {
+        AlterTarget(Engine engine, String path, String id, SnapshotLoader load,
+                DeltaLakeCatalogType catalog, boolean managed) {
+            this(engine, path, id, load, catalog, managed, managed ? (e, v) -> {
+                throw new IOException("A managed Delta commit needs a ratified receipt source");
+            } : filesystemCommitSource(path));
+        }
+
+        static AlterTarget filesystem(Engine engine, String path, String id) {
+            return new AlterTarget(engine, path, id, () -> TableManager.loadSnapshot(path).build(engine),
+                    DeltaLakeCatalogType.FILESYSTEM, false);
+        }
+    }
+
+    @FunctionalInterface
+    interface SnapshotLoader {
+        Snapshot load() throws IOException;
+    }
+
+    static void updateSchema(Engine engine, String path, String id, Function<Snapshot, StructType> evolve) {
+        updateSchema(AlterTarget.filesystem(engine, path, id), evolve);
+    }
+
+    static void updateSchema(AlterTarget target, Function<Snapshot, StructType> evolve) {
+        alterTable(target, snapshot -> {
+            StructType updated = evolve.apply(snapshot);
+            if (ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) == ColumnMappingMode.NONE) {
+                return updateUnmappedSchema((SnapshotImpl) snapshot, updated);
+            }
+            // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
+            // After a rename or drop that name can still identify a different column in older Parquet files.
+            Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
+            StructType mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true)
+                    .orElse(proposed).getSchema();
+            return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                    .withUpdatedSchema(mapped).withMaxRetries(0).build(target.engine());
+        });
+    }
+
+    static void updateProperties(Engine engine, String path, String id, Map<String, String> properties) {
+        updateProperties(AlterTarget.filesystem(engine, path, id), properties);
+    }
+
+    static void updateProperties(AlterTarget target, Map<String, String> properties) {
+        alterTable(target, snapshot -> (TransactionImpl) snapshot
+                .buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                .withTablePropertiesAdded(properties).withMaxRetries(0).build(target.engine()));
+    }
+
+    private static void alterTable(AlterTarget target, Function<Snapshot, TransactionImpl> prepare) {
+        String tablePath = target.path();
+        Engine engine = target.engine();
+        for (int retries = 0; ; retries++) {
+            Snapshot snapshot;
+            try {
+                snapshot = target.load().load();
+            } catch (IOException e) {
+                throw new DorisConnectorException("Could not reload Delta ALTER TABLE target", e);
+            }
+            if (!target.id().equals(tableId(snapshot))) {
+                throw new DorisConnectorException("Delta table was replaced during ALTER TABLE: " + tablePath);
+            }
+            validateAppend(snapshot, target.catalog());
+            var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
+            Snapshot wrapped = withCommitter(engine, snapshot, guard.wrap(snapshot.getCommitter()));
+            TransactionImpl transaction = prepare.apply(wrapped);
+            validateDdl(tablePath, transaction.getProtocol(), preparedMetadata(transaction, null), target.catalog());
+            try {
+                TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
+                if (!target.managed() || publishAlter(target, result.getVersion())) {
+                    runCommitHooks(engine, tablePath, result);
+                }
+                return;
+            } catch (Throwable problem) {
+                if (guard.confirmedWinner >= 0) {
+                    try {
+                        recoveredDdl(engine, transaction, guard.confirmedWinner,
+                                !target.managed() || publishAlter(target, guard.confirmedWinner));
+                    } catch (Throwable hook) {
+                        LOG.warn("Failed publication after recovered Delta ALTER version {}",
+                                guard.confirmedWinner, hook);
+                    }
+                    return;
+                }
+                if (guard.unknown != null) {
+                    throw ddlUnknown(tablePath, guard.unknown, problem);
+                }
+                // Once the delegate failure is known, reporting must not change its classification.
+                if (guard.otherFailure != null) {
+                    if (!guard.other) {
+                        throw ddlFailure("Delta ALTER TABLE failed for " + tablePath, guard.otherFailure, problem);
+                    }
+                } else {
+                    if (problem instanceof Error error) {
+                        throw error;
+                    }
+                    if (problem instanceof CommitStateUnknownException) {
+                        throw ddlUnknown(tablePath, problem, problem);
+                    }
+                    if (!(problem instanceof ConcurrentWriteException)
+                            && !(problem instanceof MaxCommitRetryLimitReachedException limit
+                                    && versionConflict(limit))) {
+                        throw (RuntimeException) problem;
+                    }
+                }
+                if (retries == MAX_ALTER_RETRIES) {
+                    throw ddlFailure("Concurrent Delta ALTER TABLE failed after " + retries
+                            + " retries for " + tablePath,
+                            guard.otherFailure == null ? problem : guard.otherFailure, problem);
+                }
+                // The next attempt must re-run the caller's validation and changes on the winning metadata.
+            }
+        }
+    }
+
+    private static boolean publishAlter(AlterTarget target, long version) {
+        try {
+            return publishIfNeeded(target.engine(), target.load().load(), version);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Could not reload committed Unity Catalog ALTER version {} ({})",
+                    version, e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    static boolean versionConflict(MaxCommitRetryLimitReachedException e) {
+        return e.getCause() instanceof CommitFailedException && ((CommitFailedException) e.getCause()).isConflict();
+    }
+
+    private static void validateDdl(String tablePath, Protocol protocol, Metadata metadata,
+            DeltaLakeCatalogType catalogType) {
+        checkWriterFeatures(protocol, metadata, catalogType);
+        Set<String> features = new HashSet<>(readerFeatures(protocol));
+        if (catalogType == DeltaLakeCatalogType.UC) {
+            features.remove("catalogManaged");
+        }
+        DeltaLakeFeatureCheck.check(tablePath, features);
+        DeltaLakeFeatureCheck.checkWidening(metadata.getSchema(), tablePath);
+    }
+
+    private static Metadata preparedMetadata(TransactionImpl transaction, String description) {
+        // 4.4.1 exposes neither the prepared Metadata action nor a CREATE description setter. Keep the
+        // builder's UUID, mapping assignments, clustering domains and tracking state in the same transaction.
+        try {
+            Field field = TransactionImpl.class.getDeclaredField("metadata");
+            field.setAccessible(true);
+            Metadata metadata = (Metadata) field.get(transaction);
+            if (description != null && !description.isEmpty()) {
+                metadata = new Metadata(metadata.getId(), metadata.getName(), Optional.of(description),
+                        metadata.getFormat(), metadata.getSchemaString(), metadata.getSchema(),
+                        metadata.getPartitionColumns(), metadata.getCreatedTime(), metadata.getConfigurationMapValue());
+                field.set(transaction, metadata); // CREATE already emits this action, including in the v0 checksum.
+            }
+            return metadata;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot access Delta Kernel 4.4.1 transaction metadata", e);
+        }
+    }
+
+    private static TransactionImpl updateUnmappedSchema(SnapshotImpl snapshot, StructType updated) {
+        // Kernel's withUpdatedSchema requires field IDs. On an unmapped table we only allow insertion of
+        // nullable fields or a top-level comment edit, which can be validated by exact logical identity.
+        validateUnmappedChange(snapshot.getSchema(), updated);
+        Metadata metadata = snapshot.getMetadata().withNewSchema(updated);
+        // Kernel matches whole flattened paths using dots that cannot span multiple line breaks.
+        new SchemaIterable(updated).stream().map(element -> element.getField().getName())
+                .filter(name -> INVALID_UNMAPPED_NAME.matcher(name).find()).findFirst().ifPresent(name -> {
+                    throw new DorisConnectorException("Invalid Delta column name without column mapping: " + name);
+                });
+        SchemaUtils.validateSchema(updated, false, false, false);
+        MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
+        Optional<Protocol> upgrade = TableFeatures.autoUpgradeProtocolBasedOnMetadata(metadata,
+                Set.of(), snapshot.getProtocol()).map(result -> result._1);
+        TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
+                snapshot.getPath());
+        return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
+                Operation.MANUAL_UPDATE, upgrade, Optional.of(metadata), snapshot.getCommitter(), Optional.empty(),
+                Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
+    }
+
+    private static void validateUnmappedChange(StructType previous, StructType updated) {
+        boolean adding = updated.length() > previous.length();
+        int matched = 0;
+        int comments = 0;
+        for (StructField field : updated.fields()) {
+            if (matched < previous.length() && previous.at(matched).getName().equals(field.getName())) {
+                StructField old = previous.at(matched++);
+                if (old.equals(field)) {
+                    continue;
+                }
+                if (!adding && ++comments == 1 && old.equals(field.withNewMetadata(old.getMetadata()))
+                        && old.getMetadata().equalsIgnoreKeys(field.getMetadata(), Set.of("comment"))) {
+                    continue;
+                }
+            } else if (adding && field.isNullable()) {
+                continue;
+            }
+            throw new DorisConnectorException("Unsupported unmapped Delta schema change at " + field.getName()
+                    + ": only nullable columns may be added or one column comment changed");
+        }
+        if (matched != previous.length()) {
+            throw new DorisConnectorException("Unmapped Delta schema changes must preserve existing columns and order");
+        }
+    }
+
+    private static void commitDdl(Engine engine, TransactionImpl transaction, DeltaLakeCommitReceipt.Guard guard) {
+        try {
+            TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
+            runCommitHooks(engine, transaction.getDataPath().toString(), result);
+        } catch (Throwable problem) {
+            if (guard.confirmedWinner >= 0) {
+                // UC CREATE has been ratified by the receipt source; publish/checksum remain post-commit work.
+                recoveredDdl(engine, transaction, guard.confirmedWinner, true);
+                return;
+            }
+            if (guard.unknown != null) {
+                throw ddlUnknown(transaction.getDataPath().toString(), guard.unknown, problem);
+            }
+            if (guard.otherFailure != null) {
+                if (!guard.other) {
+                    throw ddlFailure("Delta CREATE TABLE failed for " + transaction.getDataPath(),
+                            guard.otherFailure, problem);
+                }
+                TableAlreadyExistsException exists =
+                        new TableAlreadyExistsException(transaction.getDataPath().toString());
+                exists.initCause(guard.otherFailure);
+                if (problem != guard.otherFailure) {
+                    exists.addSuppressed(problem);
+                }
+                throw exists;
+            }
+            if (problem instanceof Error error) {
+                throw error;
+            }
+            throw (RuntimeException) problem;
+        }
+    }
+
+    private static DorisConnectorException ddlUnknown(String path, Throwable cause, Throwable observed) {
+        String message = "Delta DDL commit state is unknown for " + path + "; verify $history before retrying";
+        var evidence = new java.sql.SQLException(message, "08007", cause);
+        if (observed != cause) {
+            evidence.addSuppressed(observed);
+        }
+        return new DorisConnectorException(message, evidence);
+    }
+
+    private static DorisConnectorException ddlFailure(String message, Throwable original, Throwable observed) {
+        // Attach the wrapper to a fresh root, never back onto its own cause (which would create a cycle).
+        var evidence = new DorisConnectorException(message, original);
+        if (observed != original) {
+            evidence.addSuppressed(observed);
+        }
+        return evidence;
+    }
+
+    private static void recoveredDdl(Engine engine, TransactionImpl transaction, long version, boolean published) {
+        try {
+            if (published) {
+                recoveredCommitHooks(engine, transaction.getDataPath().toString(),
+                        preparedMetadata(transaction, null), version);
+            }
+        } catch (Throwable hook) {
+            LOG.warn("Failed post-commit work for recovered Delta DDL version {}", version, hook);
+        }
+    }
+
+    private static Snapshot withCommitter(Engine engine, Snapshot snapshot, Committer committer) {
+        SnapshotImpl source = (SnapshotImpl) snapshot;
+        // Pure in-memory DDL view. Reuse the original lazy state, including ratified UC log segments.
+        return new SnapshotImpl(source.getDataPath(), source.getVersion(), source.getLazyLogSegment(),
+                new LogReplay(engine, source.getDataPath(), source.getLazyLogSegment(),
+                        new Lazy<>(source::getCurrentCrcInfo)), source.getProtocol(), source.getMetadata(), committer,
+                SnapshotQueryContext.forVersionSnapshot(source.getPath(), source.getVersion()), Optional.empty()) {
+            @Override
+            public Optional<CRCInfo> getCurrentCrcInfo() {
+                return source.getCurrentCrcInfo();
+            }
+
+            @Override
+            public Map<String, DomainMetadata> getActiveDomainMetadataMap() {
+                return source.getActiveDomainMetadataMap();
+            }
+
+            @Override
+            public Optional<List<Column>> getPhysicalClusteringColumns() {
+                return source.getPhysicalClusteringColumns();
+            }
+
+            @Override
+            public Optional<List<io.delta.kernel.clustering.ClusteringColumnInfo>> getClusteringColumnInfos() {
+                return source.getClusteringColumnInfos();
+            }
+
+            @Override
+            public long getTimestamp(Engine caller) {
+                return source.getTimestamp(caller);
+            }
+
+            @Override
+            public boolean wasBuiltAsLatest() {
+                return source.wasBuiltAsLatest();
+            }
+
+            @Override
+            public io.delta.kernel.metrics.SnapshotReport getSnapshotReport() {
+                return source.getSnapshotReport();
+            }
+
+            @Override
+            public io.delta.kernel.statistics.SnapshotStatistics getStatistics() {
+                return source.getStatistics();
+            }
+
+            @Override
+            public Optional<String> getDomainMetadata(String domain) {
+                return source.getDomainMetadata(domain);
+            }
+
+            @Override
+            public Optional<Long> getLatestTransactionVersion(Engine caller, String application) {
+                return source.getLatestTransactionVersion(caller, application);
+            }
+        };
+    }
+
+    private static final ObjectMapper WRITE_METADATA_JSON = new ObjectMapper();
+
+    static void validateAppend(Snapshot snapshot) {
+        validateAppend(snapshot, DeltaLakeCatalogType.FILESYSTEM);
+    }
+
+    static void validateAppend(Snapshot snapshot, DeltaLakeCatalogType type) {
+        validateDdl(snapshot.getPath(), snapshot.getProtocol(), snapshot.getMetadata(), type);
+    }
+
+    static String writeFingerprint(Snapshot snapshot) {
+        return writeFingerprint(snapshot.getMetadata(), snapshot.getProtocol());
+    }
+
+    private static String writeFingerprint(Metadata metadata, Protocol protocol) {
+        try {
+            byte[] contract = WRITE_METADATA_JSON.writeValueAsBytes(List.of(metadata.getId(),
+                    metadata.getSchemaString(), VectorUtils.toJavaList(metadata.getPartitionColumns()),
+                    new TreeMap<>(metadata.getConfiguration()), protocol.getMinReaderVersion(),
+                    protocol.getMinWriterVersion(), new TreeSet<>(protocol.getReaderFeatures()),
+                    new TreeSet<>(protocol.getWriterFeatures())));
+            return Hashing.sha256().hashBytes(contract).toString();
+        } catch (JsonProcessingException e) {
+            throw new DorisConnectorException("Cannot identify Delta Lake write metadata", e);
+        }
+    }
+
+    static boolean materializesPartitionColumns(Snapshot snapshot) {
+        return snapshot.getProtocol().supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE);
+    }
+
+    static boolean hasColumnMapping(Snapshot snapshot) {
+        return ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) != ColumnMappingMode.NONE;
+    }
+
+    static String appendPath(String relative) {
+        // BE reports a filesystem name. A literal Hive %2F directory contains the three characters
+        // '%', '2', 'F'. Encode that name exactly once for the log's URI path.
+        return new Path(relative).toUri().toString();
+    }
+
+    /** File removals and path membership reflect exactly one snapshot. Rebuild both after a disjoint commit. */
+    static final class OverwriteFiles {
+        private final Path root;
+        private final boolean wholeTable;
+        private final java.util.function.Predicate<Map<String, String>> target;
+        private final long timestamp = System.currentTimeMillis();
+        private final List<Row> actions = new ArrayList<>();
+        private final Set<URI> replaced = new HashSet<>();
+        private final Set<URI> retained = new HashSet<>();
+
+        OverwriteFiles(Snapshot snapshot, boolean wholeTable,
+                java.util.function.Predicate<Map<String, String>> target) {
+            this.root = new Path(snapshot.getPath());
+            this.wholeTable = wholeTable;
+            this.target = target;
+        }
+
+        void collect(Engine engine, Snapshot snapshot, Set<URI> newFiles) throws IOException {
+            // CHECKPOINT_SCHEMA projects AddFile.FULL_SCHEMA. getRows() respects the replay selection vector,
+            // including which logical (path, deletionVector) is active.
+            Map<UniqueFileActionTuple, Integer> missingStats = new HashMap<>();
+            try (CreateCheckpointIterator batches = new CreateCheckpointIterator(
+                    engine, snapshot.getLogSegment(), Long.MIN_VALUE)) {
+                while (batches.hasNext()) {
+                    FilteredColumnarBatch batch = batches.next();
+                    int add = batch.getData().getSchema().indexOf("add");
+                    try (CloseableIterator<Row> rows = batch.getRows()) {
+                        while (rows.hasNext()) {
+                            Row row = rows.next();
+                            if (!row.isNullAt(add)) {
+                                collect(new AddFile(row.getStruct(add)), newFiles, missingStats);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!missingStats.isEmpty() && snapshot.getLogSegment().getCheckpointVersionOpt().isPresent()) {
+                fillCheckpointStats(engine, snapshot, missingStats);
+            }
+        }
+
+        private void collect(AddFile add, Set<URI> newFiles, Map<UniqueFileActionTuple, Integer> missingStats) {
+            URI path = fileUri(add.getPath());
+            if (newFiles.contains(path)) {
+                throw new DorisConnectorException("Delta OVERWRITE output already belongs to an active file: " + path);
+            }
+            if (wholeTable || target.test(stringMap(add.getPartitionValues()))) {
+                if (add.getStatsJson().isEmpty()) {
+                    missingStats.put(LogReplayUtils.getUniqueFileAction(add), actions.size());
+                }
+                actions.add(SingleAction.createRemoveFileSingleAction(
+                        copyFileStruct(add.toRemoveFileRow(true, Optional.of(timestamp)))));
+                if (!wholeTable) {
+                    replaced.add(path);
+                }
+            } else {
+                retained.add(path);
+            }
+        }
+
+        /**
+         * Spark can store only add.stats_parsed in a checkpoint. FULL_SCHEMA projects the JSON string
+         * and cannot see that struct. Recover it only for selected additions with missing JSON. Walk
+         * newest first so a later re-add with genuinely absent stats never inherits an older file's bounds.
+         */
+        private void fillCheckpointStats(Engine engine, Snapshot snapshot, Map<UniqueFileActionTuple, Integer> missing)
+                throws IOException {
+            LogSegment segment = snapshot.getLogSegment();
+            long version = segment.getCheckpointVersionOpt().get();
+            StructType schema = version == snapshot.getVersion() ? snapshot.getSchema()
+                    : checkpointSchema(engine, segment);
+            StructType file = new StructType().add("path", StringType.STRING)
+                    .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
+            StructType parsed = checkpointStatsSchema(schema);
+            StructType projection = new StructType().add("add", file.add("stats_parsed", parsed));
+            // Kernel 4.4.1 uses the delta projection for multipart checkpoint and V2 sidecar
+            // Parquet files. Use one projection so the stats field is present in every batch.
+            try (ActionsIterator batches = new ActionsIterator(engine, segment.allLogFilesReversed(),
+                    projection, Optional.empty())) {
+                while (!missing.isEmpty() && batches.hasNext()) {
+                    ActionWrapper batch = batches.next();
+                    ColumnVector add = batch.getColumnarBatch().getColumnVector(0);
+                    for (int i = 0; i < add.getSize(); i++) {
+                        if (add.isNullAt(i)) {
+                            continue;
+                        }
+                        Integer index = missing.remove(LogReplayUtils.getUniqueFileAction(
+                                add.getChild(0), add.getChild(1), i));
+                        if (index != null && batch.isFromCheckpoint() && !add.getChild(2).isNullAt(i)) {
+                            String json = WRITE_METADATA_JSON.writeValueAsString(statsObject(add.getChild(2), i));
+                            Row remove = actions.get(index).getStruct(SingleAction.REMOVE_FILE_ORDINAL);
+                            actions.set(index, SingleAction.createRemoveFileSingleAction(new DelegateRow(remove,
+                                    Map.of(RemoveFile.FULL_SCHEMA.indexOf("stats"), json))));
+                        }
+                    }
+                }
+            }
+        }
+
+        private static StructType checkpointSchema(Engine engine, LogSegment segment) throws IOException {
+            StructType projection = new StructType().add("metaData", Metadata.FULL_SCHEMA);
+            // The segment already identifies the ratified checkpoint. Loading a new snapshot here loses
+            // UC's maxCatalogVersion. Metadata-only reads also avoid opening V2 data sidecars.
+            try (ActionsIterator batches = new ActionsIterator(engine, segment.getCheckpoints(),
+                    projection, Optional.empty())) {
+                while (batches.hasNext()) {
+                    ActionWrapper batch = batches.next();
+                    if (!batch.isFromCheckpoint()) {
+                        continue;
+                    }
+                    try (CloseableIterator<Row> rows = batch.getColumnarBatch().getRows()) {
+                        while (rows.hasNext()) {
+                            Row row = rows.next();
+                            if (!row.isNullAt(0)) {
+                                return Metadata.fromRow(row.getStruct(0)).getSchema();
+                            }
+                        }
+                    }
+                }
+            }
+            throw new DorisConnectorException("Delta checkpoint " + segment.getCheckpointVersionOpt().orElse(-1L)
+                    + " has no metadata schema");
+        }
+
+        boolean isEmpty() {
+            return actions.isEmpty();
+        }
+
+        private URI fileUri(String path) {
+            return new Path(root, new Path(URI.create(path))).toUri();
+        }
+
+        void checkInterveningCommits(Engine engine, CommitRange range) throws IOException {
+            // Kernel validates that both endpoints and all intermediate versions exist. Read every
+            // action, including dataChange=false rewrites that move files without changing rows.
+            for (FileStatus file : range.getDeltaFiles()) {
+                boolean nonempty = false;
+                try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler().readJsonFiles(
+                        singleLogFile(file), OVERWRITE_CHANGES, Optional.empty())) {
+                    while (batches.hasNext()) {
+                        try (CloseableIterator<Row> rows = batches.next().getRows()) {
+                            while (rows.hasNext()) {
+                                nonempty = true;
+                                if (intersects(rows.next())) {
+                                    throw new DorisConnectorException(
+                                            "Concurrent Delta commit conflicts with OVERWRITE: " + file.getPath());
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!nonempty) {
+                    throw new IOException("Empty Delta commit in overwrite conflict check: " + file.getPath());
+                }
+            }
+        }
+
+        private boolean intersects(Row row) {
+            if (!row.isNullAt(OVERWRITE_CHANGES.indexOf("protocol"))
+                    || !row.isNullAt(OVERWRITE_CHANGES.indexOf("metaData"))) {
+                return true; // even if a later commit changes the metadata back
+            }
+            int add = OVERWRITE_CHANGES.indexOf("add");
+            if (!row.isNullAt(add)) {
+                return wholeTable || target.test(stringMap(new AddFile(row.getStruct(add)).getPartitionValues()));
+            }
+            int index = OVERWRITE_CHANGES.indexOf("remove");
+            if (row.isNullAt(index)) {
+                return false;
+            }
+            RemoveFile remove = new RemoveFile(row.getStruct(index));
+            URI path = fileUri(remove.getPath());
+            if (wholeTable || replaced.contains(path)) {
+                return true;
+            }
+            Optional<MapValue> values = remove.getPartitionValues();
+            if (values.isPresent() && values.get().getSize() > 0) {
+                return target.test(stringMap(values.get()));
+            }
+            // A non-extended remove is disjoint only if the attempt snapshot proves it.
+            return !retained.contains(path);
+        }
+
+        String probePath() {
+            Row remove = actions.get(0).getStruct(SingleAction.REMOVE_FILE_ORDINAL);
+            return new RemoveFile(remove).getPath();
+        }
+    }
+
+    private static StructType checkpointStatsSchema(StructType schema) {
+        StructType bounds = checkpointStatsFields(schema, false);
+        StructType stats = new StructType().add("numRecords", LongType.LONG);
+        if (bounds.length() > 0) {
+            stats = stats.add("minValues", bounds).add("maxValues", bounds);
+        }
+        return stats.add("nullCount", checkpointStatsFields(schema, true)).add("tightBounds", BooleanType.BOOLEAN);
+    }
+
+    private static StructType checkpointStatsFields(StructType schema, boolean nullCounts) {
+        StructType fields = new StructType();
+        for (StructField field : schema.fields()) {
+            DataType type = field.getDataType();
+            if (type instanceof StructType nested) {
+                type = checkpointStatsFields(nested, nullCounts);
+                if (((StructType) type).length() == 0) {
+                    continue;
+                }
+            } else if (nullCounts) {
+                type = LongType.LONG;
+            } else if (type instanceof ArrayType || type instanceof MapType || type instanceof BinaryType
+                    || type instanceof VariantType) {
+                continue;
+            }
+            fields = fields.add(ColumnMapping.getPhysicalName(field), type);
+        }
+        return fields;
+    }
+
+    private static Map<String, Object> statsObject(ColumnVector vector, int row) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        StructType schema = (StructType) vector.getDataType();
+        for (int i = 0; i < schema.length(); i++) {
+            ColumnVector child = vector.getChild(i);
+            if (child.isNullAt(row)) {
+                continue;
+            }
+            DataType type = child.getDataType();
+            Object value;
+            if (type instanceof StructType) {
+                value = statsObject(child, row);
+            } else if (type instanceof DateType) {
+                value = LocalDate.ofEpochDay(child.getInt(row)).toString();
+            } else if (type instanceof TimestampType) {
+                value = TimestampUtils.instantFromEpochMicros(child.getLong(row)).toString();
+            } else if (type instanceof TimestampNTZType) {
+                value = LocalDateTime.ofInstant(TimestampUtils.instantFromEpochMicros(child.getLong(row)),
+                        ZoneOffset.UTC).format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            } else if (type instanceof DecimalType) {
+                value = child.getDecimal(row);
+            } else {
+                value = VectorUtils.getValueAsObject(child, type, row);
+            }
+            values.put(schema.at(i).getName(), value);
+        }
+        return values;
+    }
+
+    /**
+     * Kernel 4.4.1 rejects mixed data-changing Add/Remove actions on CDF tables because it cannot
+     * infer row updates. A filesystem overwrite replaces whole logical files with distinct new
+     * files: their visible old rows are deletes and their new rows are inserts, as in Spark.
+     * Project the remove flag only for Kernel's validation. Kernel still sees every file for its
+     * metrics/CRC, assigns the new row IDs, and checks protocol and metadata. The committer must
+     * publish the original extended removal; an unexpected action representation fails closed.
+     */
+    private static final class CdfOverwriteRemoval extends DelegateRow {
+        private final Row original;
+
+        CdfOverwriteRemoval(Row original) {
+            super(original, Map.of(SingleAction.REMOVE_FILE_ORDINAL,
+                    new DelegateRow(original.getStruct(SingleAction.REMOVE_FILE_ORDINAL),
+                            Map.of(RemoveFile.FULL_SCHEMA.indexOf("dataChange"), false))));
+            this.original = original;
+        }
+
+        static Row forPublication(Row action) {
+            if (action.isNullAt(SingleAction.REMOVE_FILE_ORDINAL)) {
+                return action;
+            }
+            if (action instanceof CdfOverwriteRemoval removal) {
+                return removal.original;
+            }
+            throw new IllegalStateException("Unrecognized Delta Kernel CDF overwrite removal");
+        }
+    }
+
+    static CommitRange filesystemCommitRange(Engine engine, String path, long from, long through) {
+        return TableManager.loadCommitRange(path, CommitBoundary.atVersion(from))
+                .withEndBoundary(CommitBoundary.atVersion(through)).build(engine);
+    }
+
+    static WriteAttempt prepareWrite(Engine engine, Snapshot base, Committer committer,
+            Collection<TDeltaLakeCommitData> files, OverwriteFiles removals,
+            DeltaLakeUnityCatalog catalog, DeltaLakeTableHandle table) {
+        boolean mixedCdf = removals != null && !removals.isEmpty() && !files.isEmpty()
+                && TableConfig.CHANGE_DATA_FEED_ENABLED.fromMetadata(base.getMetadata());
+        Committer publisher = mixedCdf ? (e, actions, metadata) ->
+                committer.commit(e, actions.map(CdfOverwriteRemoval::forPublication), metadata) : committer;
+        Snapshot pinned;
+        if (catalog != null) {
+            pinned = catalog.managedWriteSnapshot(engine, table.getDatabase(), table.getTable(), table.reference(),
+                    Optional.empty(), ignored -> publisher);
+        } else {
+            // The latest head prevents an overwrite from recreating a version lost to retention.
+            var builder = TableManager.loadSnapshot(base.getPath()).withCommitter(publisher);
+            pinned = removals == null ? builder.atVersion(base.getVersion()).build(engine) : builder.build(engine);
+        }
+        if (!tableId(base).equals(tableId(pinned))) {
+            throw new DorisConnectorException("Delta table was replaced before INSERT: " + base.getPath());
+        }
+        return new WriteAttempt(pinned, mixedCdf, catalog != null);
+    }
+
+    record WriteAttempt(Snapshot snapshot, boolean mixedCdf, boolean managed) {
+        TransactionCommitResult commit(Engine engine, DeltaLakeWriteSchema schema,
+                Collection<TDeltaLakeCommitData> files, OverwriteFiles removals, boolean selfRead) throws IOException {
+            if (removals != null) {
+                checkAppendOnly(snapshot.getMetadata(), true);
+            }
+            Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
+                    .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
+            Row state = txn.getTransactionState(engine);
+            List<Row> actions = new ArrayList<>(files.size() + (removals == null ? 0 : removals.actions.size()));
+            if (removals != null) {
+                for (Row remove : removals.actions) {
+                    actions.add(mixedCdf ? new CdfOverwriteRemoval(remove) : remove);
+                }
+            }
+            for (TDeltaLakeCommitData file : files) {
+                DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
+                        file.getModificationTime(), Optional.of(schema.statistics(file)));
+                DataWriteContext context = Transaction.getWriteContext(engine, state, schema.partitionValues(file));
+                try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
+                        Utils.singletonCloseableIterator(status), context)) {
+                    actions.add(rows.next());
+                }
+            }
+            try (CloseableIterable<Row> pending = CloseableIterable.inMemoryIterable(
+                    Utils.toCloseableIterator(actions.iterator()))) {
+                return txn.commit(engine, pending);
+            }
+        }
+    }
+
+    static DeltaLakeCommitReceipt.Probe commitProbe(String addPath, OverwriteFiles removals, Set<String> outputs) {
+        return addPath != null ? new DeltaLakeCommitReceipt.Probe(addPath, null, -1, false,
+                () -> outputs.stream().map(DeltaKernelCompat::appendPath).collect(Collectors.toUnmodifiableSet()))
+                : removals != null && !removals.isEmpty()
+                ? new DeltaLakeCommitReceipt.Probe(null, removals.probePath(), removals.timestamp, false)
+                : DeltaLakeCommitReceipt.Probe.metadata(false);
+    }
+
+    static DeltaLakeCommitReceipt.Source filesystemCommitSource(String path) {
+        return (engine, version) -> {
+            Snapshot latest = TableManager.loadSnapshot(path).build(engine);
+            Snapshot target = latest.getVersion() == version ? latest
+                    : TableManager.loadSnapshot(path).atVersion(version).build(engine);
+            if (!tableId(latest).equals(tableId(target))) {
+                throw new IOException("Delta table incarnation changed during commit receipt lookup");
+            }
+            return new DeltaLakeCommitReceipt.Located(publishedCommit(engine, path, version), tableId(target));
+        };
+    }
+
+    static FileStatus exactCommit(CommitRange range, long version) throws IOException {
+        List<FileStatus> files = range.getDeltaFiles();
+        if (files.size() != 1
+                || !new Path(files.get(0).getPath()).getName().startsWith(String.format("%020d", version))) {
+            throw new IOException("Cannot locate the exact ratified Delta commit version " + version);
+        }
+        return files.get(0);
+    }
+
+    static void excludeReferencedFiles(Engine engine, Snapshot snapshot, Set<URI> candidates) throws IOException {
+        Path table = new Path(snapshot.getPath());
+        // The checkpoint replay includes active files and tombstones. Keep every remove still
+        // available in the log segment, even if its deletion timestamp would normally age it out.
+        try (CreateCheckpointIterator batches = new CreateCheckpointIterator(
+                engine, snapshot.getLogSegment(), Long.MIN_VALUE)) {
+            while (!candidates.isEmpty() && batches.hasNext()) {
+                FilteredColumnarBatch batch = batches.next();
+                StructType schema = batch.getData().getSchema();
+                int add = schema.indexOf("add");
+                int remove = schema.indexOf("remove");
+                try (CloseableIterator<Row> rows = batch.getRows()) {
+                    while (!candidates.isEmpty() && rows.hasNext()) {
+                        Row row = rows.next();
+                        int ordinal = row.isNullAt(add) ? remove : add;
+                        if (!row.isNullAt(ordinal)) {
+                            Row action = row.getStruct(ordinal);
+                            URI stored = URI.create(action.getString(action.getSchema().indexOf("path")));
+                            candidates.remove(new Path(table, new Path(stored)).toUri());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static FileStatus publishedCommit(Engine engine, String table, long version) throws IOException {
+        return engine.getFileSystemClient().getFileStatus(FileNames.deltaFile(new Path(table, "_delta_log"), version));
+    }
+
+    static boolean publishIfNeeded(Engine engine, Snapshot snapshot, long version) {
+        try {
+            var staged = snapshot.getLogSegment().getAllCatalogCommits();
+            if (staged.isEmpty()) {
+                return true;
+            }
+            int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(snapshot.getMetadata());
+            if (staged.size() >= 4 || (version > 0 && version % interval == 0)) {
+                snapshot.publish(engine);
+                return true;
+            }
+        } catch (Exception e) {
+            LOG.warn("Could not publish Delta version {} of {} ({})",
+                    version, snapshot.getPath(), e.getClass().getSimpleName());
+        }
+        return false;
+    }
+
+    static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {
+        recoveredCommitHooks(engine, base.getPath(), base.getMetadata(), version);
+    }
+
+    private static void recoveredCommitHooks(Engine engine, String path, Metadata metadata, long version) {
+        Path tablePath = new Path(path);
+        int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(metadata);
+        if (version > 0 && version % interval == 0) {
+            runHook(engine, new CheckpointHook(tablePath, version), version, tablePath);
+        }
+        runHook(engine, new ChecksumFullHook(tablePath, version), version, tablePath);
+    }
+
+    static void runCommitHooks(Engine engine, String path, TransactionCommitResult result) {
+        for (PostCommitHook hook : result.getPostCommitHooks()) {
+            runHook(engine, hook, result.getVersion(), new Path(path));
+        }
+    }
+
+    private static void runHook(Engine engine, PostCommitHook hook, long version, Path path) {
+        try {
+            hook.threadSafeInvoke(engine);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(), version, path, e);
+        }
+    }
+
     private DeltaKernelCompat() {
+    }
+
+    static String effectiveTableId(CommitMetadata metadata) {
+        return metadata.getEffectiveMetadata().getId();
+    }
+
+    static String transactionId(CommitMetadata metadata) {
+        return metadata.getCommitInfo().getTxnId().orElse(null);
     }
 
     static String tableId(Snapshot snapshot) {
@@ -416,6 +1351,18 @@ final class DeltaKernelCompat {
             result.setOffset(dv.getOffset().orElse(0));
         }
         return Optional.of(result);
+    }
+
+    static void checkWriterFeatures(Protocol protocol, Metadata metadata, DeltaLakeCatalogType catalogType) {
+        // Read raw feature names so future features reach the connector's fail-closed diagnostic.
+        DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
+                protocol.getWriterFeatures(), TableFeatures.hasCheckConstraints(metadata),
+                new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
+    }
+
+    static void checkAppendOnly(Metadata metadata, boolean isOverwrite) {
+        DeltaLakeWriterFeatureCheck.checkAppendOnly(metadata.getId(),
+                TableConfig.APPEND_ONLY_ENABLED.fromMetadata(metadata), isOverwrite);
     }
 
     static Set<String> readerFeatures(Snapshot snapshot) {

@@ -68,6 +68,31 @@ public class InsertUtilsTest {
     private static final int MAX_TOTAL_BYTES = 512;
     private static final NereidsParser PARSER = new NereidsParser();
 
+    @Test
+    void expectedCreationIdentityRequiresAnExactBindingAndSurvivesScopeReset() {
+        var statement = new StatementContext(0);
+        var table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getId()).thenReturn(42L);
+        Mockito.when(table.getName()).thenReturn("target");
+        var context = new PluginDrivenInsertCommandContext();
+        context.setExpectedWriteMetadataIdentity("created:0:fingerprint:location");
+        statement.setConnectorWriteMetadataIdentity(42L, "created:0:fingerprint:location");
+        InsertUtils.checkExpectedWriteMetadataIdentity(statement, table, Optional.of(context));
+        statement.resetConnectorStatementScope();
+        var missing = Assertions.assertThrows(AnalysisException.class,
+                () -> InsertUtils.checkExpectedWriteMetadataIdentity(statement, table, Optional.of(context)));
+        Assertions.assertTrue(missing.getMessage().contains("CTAS target table target"));
+        statement.setConnectorWriteMetadataIdentity(42L, "replacement:0:fingerprint:location");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> InsertUtils.checkExpectedWriteMetadataIdentity(statement, table, Optional.of(context)));
+        statement.setConnectorWriteMetadataIdentity(42L, "created:1:fingerprint:location");
+        Assertions.assertThrows(AnalysisException.class,
+                () -> InsertUtils.checkExpectedWriteMetadataIdentity(statement, table, Optional.of(context)));
+        InsertUtils.checkExpectedWriteMetadataIdentity(statement, table, Optional.empty());
+        InsertUtils.checkExpectedWriteMetadataIdentity(statement, table,
+                Optional.of(new PluginDrivenInsertCommandContext()));
+    }
+
     private String generateString(int length) {
         return generateString(length, "X");
     }

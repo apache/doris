@@ -65,6 +65,23 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testDeltaLakePartitionOverwriteMode() {
+        SessionVariable variables = new SessionVariable();
+        String key = SessionVariable.DELTALAKE_PARTITION_OVERWRITE_MODE;
+        Assertions.assertEquals("static", variables.getForwardVariables().get(key));
+        variables.checkDeltaLakePartitionOverwriteMode("DyNaMiC");
+        variables.setDeltaLakePartitionOverwriteMode("DyNaMiC");
+        Assertions.assertEquals("dynamic", variables.getForwardVariables().get(key));
+        variables.setDeltaLakePartitionOverwriteMode("STATIC");
+        Assertions.assertEquals("static", variables.deltaLakePartitionOverwriteMode);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> variables.checkDeltaLakePartitionOverwriteMode(""));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> variables.setDeltaLakePartitionOverwriteMode("all"));
+        Assertions.assertEquals("static", variables.deltaLakePartitionOverwriteMode);
+    }
+
+    @Test
     public void testForwardSessionVariables() {
         Map<String, String> vars = sessionVariable.getForwardVariables();
         Assertions.assertTrue(numOfForwardVars >= 6);

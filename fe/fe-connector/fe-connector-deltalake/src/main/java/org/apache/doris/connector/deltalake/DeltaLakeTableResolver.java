@@ -18,6 +18,9 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
+
 import io.delta.kernel.CommitRange;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.engine.Engine;
@@ -35,6 +38,45 @@ interface DeltaLakeTableResolver extends Closeable {
     List<String> listTables(String database) throws IOException;
 
     Optional<DeltaLakeTableReference> tableLocation(String database, String table) throws IOException;
+
+    default void createDatabase(String database, Map<String, String> properties) throws IOException {
+        throw filesystemOnly("CREATE DATABASE");
+    }
+
+    default void dropDatabase(String database, boolean ifExists, boolean force) throws IOException {
+        throw filesystemOnly("DROP DATABASE");
+    }
+
+    default Optional<? extends DeltaLakeCreation> createTable(Engine engine, ConnectorCreateTableRequest request)
+            throws IOException {
+        throw filesystemOnly("CREATE TABLE");
+    }
+
+    default void dropTable(Engine engine, DeltaLakeTableHandle handle) throws IOException {
+        throw filesystemOnly("DROP TABLE");
+    }
+
+    default void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
+        throw new DorisConnectorException("Automatic cleanup of failed CTAS " + receipt.database() + "."
+                + receipt.table() + " was skipped because this catalog cannot verify creation ownership."
+                + " Inspect the current table identity and storage before manual cleanup.");
+    }
+
+    default String writableTablePath(DeltaLakeTableHandle handle) throws IOException {
+        throw filesystemOnly("ALTER TABLE");
+    }
+
+    private static DorisConnectorException filesystemOnly(String operation) {
+        return new DorisConnectorException(operation + " is supported only for Delta Lake filesystem catalogs");
+    }
+
+    default DeltaLakeCommitReceipt.Source commitSource(String database, String table,
+            DeltaLakeTableReference reference) {
+        return DeltaKernelCompat.filesystemCommitSource(reference.path);
+    }
+
+    default void afterAlter(Engine engine, DeltaLakeTableHandle handle) {
+    }
 
     default Engine engine(DeltaLakeTableReference reference, Engine defaultEngine) {
         return defaultEngine;

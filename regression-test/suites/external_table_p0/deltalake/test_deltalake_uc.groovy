@@ -28,10 +28,6 @@ suite("test_deltalake_uc", "p0,external,deltalake,external_docker") {
     qt_schema "show databases from test_deltalake_uc like 'm1'"
     qt_table "show tables from test_deltalake_uc.m1 like 'uc_managed'"
     qt_columns "desc test_deltalake_uc.m1.uc_managed"
-    test {
-        sql "insert into test_deltalake_uc.m1.uc_managed values (7, 'forbidden')"
-        exception "Connector does not provide a write plan for target uc_managed"
-    }
     for (boolean streaming : [false, true]) {
         sql "set enable_external_table_batch_mode=${streaming}"
         "qt_rows_${streaming}"("select id, label from test_deltalake_uc.m1.uc_managed order by id")

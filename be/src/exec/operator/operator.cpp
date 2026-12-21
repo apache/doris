@@ -34,6 +34,7 @@
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
 #include "exec/operator/datagen_operator.h"
+#include "exec/operator/deltalake_table_sink_operator.h"
 #include "exec/operator/dict_sink_operator.h"
 #include "exec/operator/distinct_streaming_aggregation_operator.h"
 #include "exec/operator/empty_set_operator.h"
@@ -835,6 +836,7 @@ Status AsyncWriterSink<Writer, Parent>::close(RuntimeState* state, Status exec_s
 // build-support/check-extern-template-pairing.py). Instantiations expanded
 // through DECLARE_OPERATOR are invisible to that check -- macro bodies are
 // skipped -- so their extern pairing has to be kept in sync by hand.
+template class DataSinkOperatorX<DeltaLakeTableSinkLocalState>;
 #define DECLARE_OPERATOR(LOCAL_STATE) template class DataSinkOperatorX<LOCAL_STATE>;
 DECLARE_OPERATOR(HashJoinBuildSinkLocalState)
 DECLARE_OPERATOR(ResultSinkLocalState)

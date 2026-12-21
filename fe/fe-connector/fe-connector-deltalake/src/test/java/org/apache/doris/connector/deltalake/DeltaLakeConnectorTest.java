@@ -140,8 +140,8 @@ class DeltaLakeConnectorTest {
             DeltaLakeTableHandle pinnedHistory = (DeltaLakeTableHandle) metadata.applySnapshot(next, history, pin);
             Assertions.assertEquals(DeltaLakeTableKind.HISTORY, pinnedHistory.kind());
             Assertions.assertEquals(DeltaLakeTableKind.DATA, ((DeltaLakeTableHandle) pinned).kind());
-            Assertions.assertSame(pinnedHistory, metadata.applySnapshot(next, history, pin));
-            Assertions.assertSame(pinned, metadata.applySnapshot(next, latest, pin));
+            assertReusesSnapshot(pinnedHistory, metadata.applySnapshot(next, history, pin));
+            assertReusesSnapshot(pinned, metadata.applySnapshot(next, latest, pin));
             Assertions.assertEquals(0, pinnedHistory.getVersion());
             Assertions.assertTrue(metadata.getColumnHandles(next, history, pin).containsKey("operation"));
             DeltaLakeTestTables.commit(warehouse.resolve("db/other"), 0, "other", original);
@@ -167,7 +167,7 @@ class DeltaLakeConnectorTest {
                     .getColumns().get(0).getName());
             Assertions.assertTrue(metadata.supportsColumnHandleSnapshotPin(session));
             Assertions.assertEquals(Set.of("old_name"), metadata.getColumnHandles(session, latest, old).keySet());
-            Assertions.assertSame(metadata.applySnapshot(session, latest, old),
+            assertReusesSnapshot(metadata.applySnapshot(session, latest, old),
                     metadata.applySnapshot(session, latest, old));
             Assertions.assertEquals(Set.of("new_name"), metadata.getColumnHandles(session, latest).keySet());
 
@@ -274,7 +274,7 @@ class DeltaLakeConnectorTest {
                     ConnectorTimeTravelSpec.timestamp(day + "T01:00:00Z", false)).orElseThrow();
             Assertions.assertEquals(1, atT1.getSnapshotId());
             Assertions.assertEquals(Set.of("mid_name"), metadata.getColumnHandles(session, latest, atT1).keySet());
-            Assertions.assertSame(metadata.applySnapshot(session, latest, atT1),
+            assertReusesSnapshot(metadata.applySnapshot(session, latest, atT1),
                     metadata.applySnapshot(session, latest, atT1));
 
             // Commits added after the statement's latest handle was opened are visible to FOR TIME AS OF.
@@ -451,6 +451,24 @@ class DeltaLakeConnectorTest {
     }
 
     @Test
+    void creationReceiptsRemainDistinctFromReadHandlesAndCloseRejectsMetadata() throws Exception {
+        Files.createDirectories(warehouse.resolve("db"));
+        try (Connector connector = connector()) {
+            try (ConnectorMetadata metadata = connector.getMetadata(null)) {
+                metadata.createTable(null, DeltaLakeDdlTest.table("table").build());
+                var receipt = metadata.getTableHandleForDdl(null, "db", "table").orElseThrow();
+                var handle = metadata.getTableHandle(null, "db", "table").orElseThrow();
+                Assertions.assertInstanceOf(DeltaLakeCreation.class, receipt);
+                Assertions.assertFalse(connector.ownsHandle(receipt));
+                Assertions.assertTrue(connector.ownsHandle(handle));
+            }
+            connector.close();
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> connector.getMetadata(null));
+            Assertions.assertTrue(failure.getMessage().contains("closed"));
+        }
+    }
+
+    @Test
     void closedUnusedConnectorCannotAllocateResources() throws Exception {
         Connector connector = connector();
         connector.close();
@@ -471,6 +489,17 @@ class DeltaLakeConnectorTest {
             }
         }
         Assertions.assertTrue(checked > 0);
+    }
+
+    private void assertReusesSnapshot(ConnectorTableHandle first, ConnectorTableHandle second) {
+        var left = (DeltaLakeTableHandle) first;
+        var right = (DeltaLakeTableHandle) second;
+        // The reference wrapper is copied to carry read mode; its Kernel snapshot and engine/reference are reused.
+        Assertions.assertSame(left.snapshot(null, null), right.snapshot(null, null));
+        Assertions.assertSame(left.reference(), right.reference());
+        Assertions.assertEquals(left.getVersion(), right.getVersion());
+        Assertions.assertEquals(left.kind(), right.kind());
+        Assertions.assertEquals(left.isTimeTravel(), right.isTimeTravel());
     }
 
     private Connector connector() {

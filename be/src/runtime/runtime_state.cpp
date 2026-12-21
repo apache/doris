@@ -80,11 +80,13 @@ ExternalFileReportReservation::~ExternalFileReportReservation() {
 
 using namespace ErrorCode;
 
-Status RuntimeState::add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_data) {
+template <typename T>
+Status RuntimeState::add_file_commit_data(T&& commit_data, std::vector<T>& entries,
+                                          std::mutex& mutex, const char* format) {
     ThriftSerializer serializer(false, 256);
     uint32_t serialized_size = 0;
     uint8_t* buffer = nullptr;
-    RETURN_IF_ERROR(serializer.serialize(&iceberg_commit_data, &serialized_size, &buffer));
+    RETURN_IF_ERROR(serializer.serialize(&commit_data, &serialized_size, &buffer));
 
     // This is an early per-vector guard only; the assembled RPC is measured again before send.
     constexpr size_t report_envelope_headroom = 1024 * 1024;
@@ -96,13 +98,28 @@ Status RuntimeState::add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_
     if (_external_file_report_state->serialized_commit_bytes + serialized_size + sizeof(uint32_t) >
         commit_data_limit) {
         return Status::InternalError(
-                "Iceberg commit metadata exceeds the Thrift report limit; reduce output file "
-                "count");
+                "{} commit metadata exceeds the Thrift report limit; reduce output file count",
+                format);
     }
-    std::lock_guard<std::mutex> data_lock(_iceberg_commit_datas_mutex);
+    std::lock_guard<std::mutex> data_lock(mutex);
+    entries.emplace_back(std::move(commit_data));
     _external_file_report_state->serialized_commit_bytes += serialized_size + sizeof(uint32_t);
-    _iceberg_commit_datas.emplace_back(std::move(iceberg_commit_data));
     return Status::OK();
+}
+
+Status RuntimeState::add_iceberg_commit_datas(TIcebergCommitData iceberg_commit_data) {
+    return add_file_commit_data(std::move(iceberg_commit_data), _iceberg_commit_datas,
+                                _iceberg_commit_datas_mutex, "Iceberg");
+}
+
+Status RuntimeState::add_deltalake_commit_datas(TDeltaLakeCommitData commit_data) {
+    return add_file_commit_data(std::move(commit_data), _deltalake_commit_datas,
+                                _deltalake_commit_datas_mutex, "Delta Lake");
+}
+
+void RuntimeState::append_deltalake_commit_datas(std::vector<TDeltaLakeCommitData>* output) const {
+    std::lock_guard<std::mutex> lock(_deltalake_commit_datas_mutex);
+    output->insert(output->end(), _deltalake_commit_datas.begin(), _deltalake_commit_datas.end());
 }
 
 Status RuntimeState::reserve_paimon_commit_messages(
@@ -180,6 +197,10 @@ void RuntimeState::append_external_file_commit_data(TReportExecStatusParams* par
     append_iceberg_commit_datas(&params->iceberg_commit_datas);
     if (!params->iceberg_commit_datas.empty()) {
         params->__isset.iceberg_commit_datas = true;
+    }
+    append_deltalake_commit_datas(&params->deltalake_commit_datas);
+    if (!params->deltalake_commit_datas.empty()) {
+        params->__isset.deltalake_commit_datas = true;
     }
     if (auto commit_datas = mc_commit_datas(); !commit_datas.empty()) {
         params->__isset.mc_commit_datas = true;

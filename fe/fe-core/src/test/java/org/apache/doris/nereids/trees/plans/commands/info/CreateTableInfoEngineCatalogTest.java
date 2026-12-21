@@ -22,14 +22,25 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -204,6 +215,54 @@ public class CreateTableInfoEngineCatalogTest {
             // "use X instead" message rather than the generic mismatch.
             Assertions.assertTrue(ex.getMessage().contains("no longer supported"),
                     "a retired internal engine must keep its own message, got: " + ex.getMessage());
+        }
+    }
+
+    @Test
+    public void varbinaryIsAcceptedOnlyForExternalCreateAndCtas() {
+        registerExternalCatalog("lake", "iceberg");
+        registerInternalCatalog("internal");
+        ConnectContext ctx = new ConnectContext();
+        ctx.getSessionVariable().setEnableSqlCache(false);
+        ctx.setStatementContext(new StatementContext(ctx, null));
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(Env.getCurrentEnv().getAccessManager()).thenReturn(access);
+        Mockito.when(access.checkTblPriv(Mockito.same(ctx), Mockito.anyString(), Mockito.anyString(),
+                Mockito.anyString(), Mockito.eq(PrivPredicate.CREATE))).thenReturn(true);
+        Plan plan = Mockito.mock(Plan.class);
+        Mockito.when(plan.getOutput()).thenReturn(ImmutableList.of(new SlotReference("b", VarBinaryType.INSTANCE)));
+        ConnectContext previous = ConnectContext.get();
+        ctx.setThreadLocalInfo();
+        try (MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, mock) -> Mockito.when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
+                        .thenReturn(plan))) {
+            NereidsParser parser = new NereidsParser();
+            CreateTableCommand external = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE lake.db.t AS SELECT CAST('a' AS VARBINARY) AS b");
+            external.validateCreateTableAsSelect(ctx, external.getCtasQuery().orElseThrow());
+            Assertions.assertTrue(external.getCreateTableInfo().getColumnDefinitions().get(0).getType()
+                    .isVarBinaryType());
+            CreateTableCommand internal = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE internal.db.t AS SELECT CAST('a' AS VARBINARY) AS b");
+            AnalysisException internalError = Assertions.assertThrows(AnalysisException.class,
+                    () -> internal.validateCreateTableAsSelect(ctx, internal.getCtasQuery().orElseThrow()));
+            CreateTableCommand externalExplicit = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE lake.db.t (b VARBINARY)");
+            externalExplicit.getCreateTableInfo().validate(ctx);
+            Assertions.assertTrue(externalExplicit.getCreateTableInfo().getColumnDefinitions().get(0).getType()
+                    .isVarBinaryType());
+            CreateTableCommand internalExplicit = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE internal.db.t (b VARBINARY)");
+            AnalysisException explicitError = Assertions.assertThrows(AnalysisException.class,
+                    () -> internalExplicit.getCreateTableInfo().validate(ctx));
+            String expected = "doris do not support varbinary create table, could use it by catalog";
+            Assertions.assertEquals(expected, internalError.getMessage());
+            Assertions.assertEquals(expected, explicitError.getMessage());
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
         }
     }
 

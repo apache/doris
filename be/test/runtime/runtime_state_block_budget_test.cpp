@@ -25,6 +25,37 @@
 
 namespace doris {
 
+TEST(RuntimeStateDeltaCommitDataTest, SharesTheFinalReportBudgetAndOmitsPeriodicCommitData) {
+    RuntimeState delta;
+    RuntimeState iceberg;
+    auto budget = std::make_shared<ExternalFileReportState>();
+    delta.set_external_file_report_state(budget);
+    iceberg.set_external_file_report_state(budget);
+    // Leave space for one file, but not for the pair from separate task states.
+    delta._query_options.__set_coordinator_thrift_max_message_size(1024 * 1024 + 512);
+    iceberg._query_options.__set_coordinator_thrift_max_message_size(1024 * 1024 + 512);
+    TDeltaLakeCommitData file;
+    file.__set_file_path(std::string(300, 'd'));
+    file.__set_row_count(7);
+    ASSERT_TRUE(delta.add_deltalake_commit_datas(file).ok());
+    TIcebergCommitData other;
+    other.__set_file_path(std::string(300, 'i'));
+    EXPECT_FALSE(iceberg.add_iceberg_commit_datas(other).ok());
+    EXPECT_FALSE(delta.add_deltalake_commit_datas(file).ok());
+
+    TReportExecStatusParams periodic;
+    delta.append_external_file_commit_data(&periodic, false);
+    EXPECT_FALSE(periodic.__isset.deltalake_commit_datas);
+    EXPECT_TRUE(periodic.deltalake_commit_datas.empty());
+    TReportExecStatusParams final_report;
+    delta.append_external_file_commit_data(&final_report, true);
+    iceberg.append_external_file_commit_data(&final_report, true);
+    ASSERT_TRUE(final_report.__isset.deltalake_commit_datas);
+    ASSERT_EQ(1, final_report.deltalake_commit_datas.size());
+    EXPECT_EQ(file, final_report.deltalake_commit_datas.front());
+    EXPECT_FALSE(final_report.__isset.iceberg_commit_datas);
+}
+
 TEST(RuntimeStateIcebergCommitDataTest, RejectsMetadataBeforeItCanExceedTheThriftLimit) {
     RuntimeState state;
     const int32_t saved_limit = config::thrift_max_message_size;

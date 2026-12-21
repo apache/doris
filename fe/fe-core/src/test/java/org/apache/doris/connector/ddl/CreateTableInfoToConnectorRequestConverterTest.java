@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.DefaultValue;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
@@ -49,6 +50,7 @@ import org.mockito.Mockito;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Covers each branch of {@link CreateTableInfoToConnectorRequestConverter}:
@@ -61,6 +63,21 @@ import java.util.List;
  * getters from it, all of which are easy to stub.
  */
 public class CreateTableInfoToConnectorRequestConverterTest {
+
+    @Test
+    public void explicitNullDefaultIsCarriedOnlyByTheExternalCreateRequest() {
+        ColumnDefinition plain = new ColumnDefinition("plain", IntegerType.INSTANCE, true);
+        ColumnDefinition explicit = new ColumnDefinition("explicit", IntegerType.INSTANCE, false, null, true,
+                Optional.of(DefaultValue.NULL_DEFAULT_VALUE), "", true);
+        CreateTableInfo info = stubInfo("t", Arrays.asList(plain, explicit), null, null, "",
+                Collections.emptyMap(), false);
+        ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+        Assertions.assertNull(request.getColumns().get(0).getDefaultValueSql());
+        Assertions.assertEquals("NULL", request.getColumns().get(1).getDefaultValueSql());
+        Assertions.assertNull(plain.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
+        Assertions.assertNull(explicit.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
+        Assertions.assertNull(explicit.translateToCatalogStyle().getConnectorDefaultValueSql());
+    }
 
     @Test
     public void columnsAndScalarFieldsArePassedThrough() {

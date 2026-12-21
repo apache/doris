@@ -222,6 +222,8 @@ public:
     VariantBatchBuilder& operator=(VariantBatchBuilder&&) noexcept;
 
     Row begin_row();
+    // Include a key represented outside the encoded rows in their shared dictionary.
+    void register_metadata_key(StringRef key);
     VariantBatchBuilder finish_batch();
 
     size_t num_rows() const noexcept;

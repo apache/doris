@@ -23,6 +23,8 @@ import org.apache.doris.mysql.MysqlErrPacket;
 import org.apache.doris.mysql.MysqlOkPacket;
 import org.apache.doris.mysql.MysqlPacket;
 
+import java.sql.SQLException;
+
 // query state used to record state of query, maybe query status is better
 public class QueryState {
     // Reused by arrow flight protocol
@@ -37,6 +39,7 @@ public class QueryState {
     public enum ErrType {
         ANALYSIS_ERR,
         SYNTAX_PARSE_ERR,
+        TRANSACTION_RESOLUTION_UNKNOWN,
         OTHER_ERR
     }
 
@@ -107,6 +110,17 @@ public class QueryState {
         this.stateType = MysqlStateType.ERR;
         this.errorCode = code;
         this.errorMessage = msg;
+    }
+
+    /** Preserve SQLSTATE 08007 across the INSERT executor's exception-to-query-state boundary. */
+    public void setTransactionError(String message, Throwable failure) {
+        setError(message);
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SQLException && "08007".equals(((SQLException) cause).getSQLState())) {
+                setErrType(ErrType.TRANSACTION_RESOLUTION_UNKNOWN);
+                break;
+            }
+        }
     }
 
     public void setMsg(String msg) {

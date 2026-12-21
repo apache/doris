@@ -49,6 +49,7 @@ import org.apache.doris.connector.spi.ddl.DropRefChange;
 import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.ddl.TagChange;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalRowCountCache;
@@ -75,12 +76,15 @@ import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Tests connector-routed external DDL, persistence, and local cache invalidation. */
 public class PluginDrivenExternalCatalogDdlRoutingTest {
@@ -748,15 +752,15 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");
 
             catalog.createTable(info);
 
-            conv.verify(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"));
+            conv.verify(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false));
         }
     }
 
@@ -782,8 +786,8 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");
@@ -817,7 +821,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("REMOTE_T1");
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(request);
 
             catalog.createTable(info);
@@ -864,6 +868,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             boolean result = catalog.createTable(info);
 
             Assertions.assertTrue(result);
+            Mockito.verify(metadata).tableExists(session, "DB1", "t1");
             Mockito.verify(metadata, Mockito.never()).createTable(Mockito.any(), Mockito.any());
             Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
             Mockito.verify(connector).invalidateTable("DB1", "t1");
@@ -888,7 +893,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest request = Mockito.mock(ConnectorCreateTableRequest.class);
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(request);
             Assertions.assertFalse(catalog.createTable(info));
             Mockito.verify(metadata).createTable(session, request);
@@ -913,43 +918,129 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
                 .when(metadata).createTable(Mockito.any(), Mockito.any());
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
-            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
                     .thenReturn(Mockito.mock(ConnectorCreateTableRequest.class));
             DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.createTable(info));
             Assertions.assertTrue(error.getMessage().contains("create rejected"));
-            Mockito.verify(metadata, Mockito.times(2)).tableExists(session, "DB1", "t1");
+            Mockito.verify(metadata).tableExists(session, "DB1", "t1");
             Mockito.verify(metadata, Mockito.never()).getTableHandle(session, "DB1", "t1");
             Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
         }
     }
 
     @Test
-    public void testCreateTableIfNotExistsLosingTheCreateRaceReturnsTrueWithoutEditLog() throws Exception {
-        // The existence probe and the remote create are not atomic: here the probe says ABSENT and the
-        // connector then fails because a concurrent creator won the race in between.
+    public void testCtasRollbackKeepsTheOriginalConnectorHandle() throws Exception {
         ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
         Mockito.when(db.getRemoteName()).thenReturn("DB1");
         catalog.dbNullableResult = db;
-        ExternalDatabase<? extends ExternalTable> replayDb = mockExternalDatabase();
-        catalog.dbForReplayResult = Optional.of(replayDb);
-        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
-        // absent on the pre-probe, present on the post-failure re-probe.
-        Mockito.when(metadata.getTableHandle(session, "DB1", "t1"))
-                .thenReturn(Optional.empty(), Optional.of(handle));
-        Mockito.doThrow(new DorisConnectorException("table already exists"))
-                .when(metadata).createTable(Mockito.any(), Mockito.any());
+        catalog.dbForReplayResult = Optional.of(mockExternalDatabase());
+        CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        AtomicReference<CreateTableInfo.CtasCreation> creation = new AtomicReference<>();
+        Mockito.when(info.getCtasCreationRegistrar()).thenReturn(creation::set);
+        ConnectorTableHandle original = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(original)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        Assertions.assertFalse(catalog.createTable(info));
+        // A normal name lookup now binds a different handle; compensation retains CREATE's receipt.
+        ConnectorTableHandle replacement = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(replacement)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        creation.get().rollback().run();
+        Mockito.verify(metadata).dropTable(session, original);
+        Mockito.verify(metadata, Mockito.never()).dropTable(session, replacement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"identity", "null", "no-provider", "identity-failure", "log-failure"})
+    void ctasPublishesRollbackBeforeExtractingIdentityAndPersisting(String outcome) throws Exception {
+        var db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        catalog.dbForReplayResult = Optional.of(mockExternalDatabase());
+        var info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        var creation = new AtomicReference<CreateTableInfo.CtasCreation>();
+        Mockito.when(info.getCtasCreationRegistrar()).thenReturn(creation::set);
+        var receipt = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(receipt)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        var provider = Mockito.mock(ConnectorWritePlanProvider.class);
+        Mockito.when(connector.getWritePlanProvider(receipt)).thenAnswer(call -> {
+            Assertions.assertSame(connector.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            return "no-provider".equals(outcome) ? null : provider;
+        });
+        Mockito.when(provider.getWriteMetadataIdentity(session, receipt)).thenAnswer(call -> {
+            Assertions.assertNotNull(creation.get());
+            Assertions.assertNotNull(creation.get().rollback());
+            Assertions.assertTrue(creation.get().expectedWriteMetadataIdentity().isEmpty());
+            Assertions.assertSame(provider.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            if ("identity-failure".equals(outcome)) {
+                throw new DorisConnectorException("identity extraction failed");
+            }
+            return "null".equals(outcome) ? null : "created-identity";
+        });
+        if ("log-failure".equals(outcome)) {
+            Mockito.doThrow(new IllegalStateException("log failed"))
+                    .when(mockEditLog).logCreateTable(Mockito.any());
+        }
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        ClassLoader caller = new ClassLoader(previous) { };
+        try {
+            Thread.currentThread().setContextClassLoader(caller);
+            if (outcome.endsWith("failure")) {
+                Assertions.assertThrows(RuntimeException.class, () -> catalog.createTable(info));
+            } else {
+                Assertions.assertFalse(catalog.createTable(info));
+            }
+            Assertions.assertSame(caller, Thread.currentThread().getContextClassLoader());
+        } finally {
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+        Assertions.assertNotNull(creation.get());
+        if ("identity".equals(outcome) || "log-failure".equals(outcome)) {
+            Assertions.assertEquals(Optional.of("created-identity"), creation.get().expectedWriteMetadataIdentity());
+        } else {
+            Assertions.assertTrue(creation.get().expectedWriteMetadataIdentity().isEmpty());
+        }
+        creation.get().rollback().run();
+        Mockito.verify(metadata).dropTable(session, receipt);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"generic", "unknown", "response-lost"})
+    void testCreateTableIfNotExistsNeverProbesAfterConnectorFailure(String kind) throws Exception {
+        ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        var exists = new AtomicBoolean();
+        Mockito.doAnswer(call -> exists.get()).when(metadata).tableExists(session, "DB1", "t1");
+        DorisConnectorException failure = "unknown".equals(kind)
+                ? new DorisConnectorException("CREATE outcome is unknown", new SQLException("commit unknown", "08007"))
+                : new DorisConnectorException("CREATE failed: " + kind);
+        Mockito.doAnswer(call -> {
+            ConnectorCreateTableRequest request = call.getArgument(1);
+            Assertions.assertFalse(request.isIfNotExists(), "The connector still receives strict creation");
+            // A true losing race and our own accepted-but-unacknowledged CREATE are indistinguishable here.
+            exists.set(true);
+            throw failure;
+        }).when(metadata).createTable(Mockito.any(), Mockito.any());
         CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
         Mockito.when(info.getDbName()).thenReturn("db1");
         Mockito.when(info.getTableName()).thenReturn("t1");
         Mockito.when(info.isIfNotExists()).thenReturn(true);
-
-        boolean res = catalog.createTable(info);
-
-        Assertions.assertTrue(res, "losing the create race under IF NOT EXISTS must return true");
-        Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
-        Mockito.verify(connector).invalidateTable("DB1", "t1");
-        Mockito.verify(mockMetaCacheMgr).invalidateTable(
-                1L, DATABASE_ID, "db1", Util.genIdByName("test-catalog", "db1", "t1"), "t1");
+        try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
+                Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1", false))
+                    .thenReturn(Mockito.mock(ConnectorCreateTableRequest.class));
+            DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.createTable(info));
+            Assertions.assertSame(failure, error.getCause());
+            Assertions.assertTrue(exists.get());
+            Mockito.verify(metadata).tableExists(session, "DB1", "t1");
+            Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
+            Mockito.verify(connector, Mockito.never()).invalidateTable(Mockito.anyString(), Mockito.anyString());
+        }
     }
 
     @Test
@@ -1062,8 +1153,8 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         try (MockedStatic<CreateTableInfoToConnectorRequestConverter> conv =
                 Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
             ConnectorCreateTableRequest req = Mockito.mock(ConnectorCreateTableRequest.class);
-            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(Mockito.any(), Mockito.any()))
-                    .thenReturn(req);
+            conv.when(() -> CreateTableInfoToConnectorRequestConverter.convert(
+                    Mockito.any(), Mockito.any(), Mockito.eq(false))).thenReturn(req);
             CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
             Mockito.when(info.getDbName()).thenReturn("db1");
             Mockito.when(info.getTableName()).thenReturn("t1");

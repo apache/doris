@@ -346,6 +346,8 @@ struct TReportExecStatusParams {
 
   // Paimon commit messages prepared by BE and committed by FE.
   34: optional list<DataSinks.TPaimonCommitMessage> paimon_commit_messages
+
+  35: optional list<DataSinks.TDeltaLakeCommitData> deltalake_commit_datas
 }
 
 struct TFeResult {

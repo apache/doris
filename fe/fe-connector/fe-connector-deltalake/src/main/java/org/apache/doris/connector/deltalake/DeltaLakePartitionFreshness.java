@@ -217,7 +217,8 @@ final class DeltaLakePartitionFreshness {
             schema = snapshot.getSchema();
             columns = snapshot.getPartitionColumnNames();
             mapped = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot);
-            logKeys = columns.stream().map(name -> DeltaLakePartitionValues.logKey(schema.get(name), mapped))
+            logKeys = DeltaLakePartitionValues.fields(schema, columns).stream()
+                    .map(field -> DeltaLakePartitionValues.logKey(field, mapped))
                     .collect(Collectors.toSet());
             changes = previous == null ? new HashMap<>() : new HashMap<>(previous.changes);
             changes.keySet().retainAll(active);

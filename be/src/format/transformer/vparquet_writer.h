@@ -129,15 +129,17 @@ protected:
             const cctz::time_zone& timezone, bool enable_int96_timestamps) const;
     std::shared_ptr<::parquet::FileMetaData> _file_metadata() const { return _writer->metadata(); }
 
-private:
+    virtual arrow::Status _open_file_writer();
+
     std::unique_ptr<ArrowBlockConvertor> _arrow_block_convertor;
-    Status _parse_properties();
-    arrow::Status _open_file_writer();
 
     std::shared_ptr<ParquetOutputStream> _outstream;
     std::shared_ptr<::parquet::WriterProperties> _parquet_writer_properties;
     std::shared_ptr<::parquet::ArrowWriterProperties> _arrow_properties;
     std::unique_ptr<::parquet::arrow::FileWriter> _writer;
+
+private:
+    Status _parse_properties();
 
     std::vector<std::string> _column_names;
     std::vector<TParquetSchema> _parquet_schemas;

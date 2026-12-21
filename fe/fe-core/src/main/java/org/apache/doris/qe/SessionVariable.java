@@ -3925,6 +3925,17 @@ public class SessionVariable implements Serializable, Writable {
             options = {ICEBERG_PARTITION_OVERWRITE_MODE_STATIC, ICEBERG_PARTITION_OVERWRITE_MODE_DYNAMIC})
     public String icebergPartitionOverwriteMode = ICEBERG_PARTITION_OVERWRITE_MODE_STATIC;
 
+    public static final String DELTALAKE_PARTITION_OVERWRITE_MODE = "deltalake_partition_overwrite_mode";
+    private static final String DELTALAKE_PARTITION_OVERWRITE_MODE_STATIC = "static";
+    private static final String DELTALAKE_PARTITION_OVERWRITE_MODE_DYNAMIC = "dynamic";
+    @VarAttrDef.VarAttr(name = DELTALAKE_PARTITION_OVERWRITE_MODE, needForward = true,
+            checker = "checkDeltaLakePartitionOverwriteMode", setter = "setDeltaLakePartitionOverwriteMode",
+            description = "Scope of Delta Lake INSERT OVERWRITE without a PARTITION clause. "
+                    + "'static' replaces the whole table. 'dynamic' replaces only partitions receiving new files. "
+                    + "Unpartitioned tables always use whole-table overwrite.",
+            options = {DELTALAKE_PARTITION_OVERWRITE_MODE_STATIC, DELTALAKE_PARTITION_OVERWRITE_MODE_DYNAMIC})
+    public String deltaLakePartitionOverwriteMode = DELTALAKE_PARTITION_OVERWRITE_MODE_STATIC;
+
     @VarAttrDef.VarAttr(name = ENABLE_ICEBERG_INTERNAL_PARTITION_PRUNING,
             description = "Enable Doris FE partition pruning for Iceberg scans. When disabled, ordinary scans "
                     + "defer the Doris partition view and rely on Iceberg native file pruning. Materialized view "
@@ -5704,6 +5715,24 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setIcebergPartitionOverwriteMode(String mode) {
         this.icebergPartitionOverwriteMode = parseIcebergPartitionOverwriteMode(mode);
+    }
+
+    public void checkDeltaLakePartitionOverwriteMode(String mode) {
+        parseDeltaLakePartitionOverwriteMode(mode);
+    }
+
+    public void setDeltaLakePartitionOverwriteMode(String mode) {
+        deltaLakePartitionOverwriteMode = parseDeltaLakePartitionOverwriteMode(mode);
+    }
+
+    private static String parseDeltaLakePartitionOverwriteMode(String mode) {
+        String normalized = mode == null ? "" : mode.trim().toLowerCase(Locale.ROOT);
+        if (DELTALAKE_PARTITION_OVERWRITE_MODE_STATIC.equals(normalized)
+                || DELTALAKE_PARTITION_OVERWRITE_MODE_DYNAMIC.equals(normalized)) {
+            return normalized;
+        }
+        throw new IllegalArgumentException(DELTALAKE_PARTITION_OVERWRITE_MODE
+                + " must be 'static' or 'dynamic', but was: " + mode);
     }
 
     // Parse the stored string case-insensitively; an unsupported value must fail SET/SET_VAR instead of being

@@ -59,6 +59,8 @@ final class DeltaLakeFeatureCheck {
             features.remove("catalogManaged");
         }
         check(snapshot.getPath(), features);
+        // Kernel also resolves partition metadata case-sensitively; reject malformed declarations before planning.
+        DeltaLakePartitionValues.fields(snapshot);
         checkWidening(snapshot.getSchema(), snapshot.getPath());
     }
 
