@@ -30,6 +30,7 @@
 #include "common/exception.h"
 #include "core/allocator.h"
 #include "core/pod_array.h"
+#include "cpp/sync_point.h"
 #include "exprs/hybrid_set.h"
 #include "runtime/thread_context.h"
 #include "util/simd/bits.h"
@@ -216,7 +217,15 @@ private:
     }
 
     bool _prepare_bitmap(size_t rows, bool typed) const {
-        std::lock_guard lock(_bitmap_mutex);
+        std::unique_lock lock(_bitmap_mutex, std::defer_lock);
+        if (typed) {
+            // A concurrent build is optional. Probe the immutable hash set rather than wait.
+            if (!lock.try_lock()) {
+                return false;
+            }
+        } else {
+            lock.lock();
+        }
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
             if (typed && _typed_rejected.load(std::memory_order_relaxed)) {
                 return false;
@@ -268,12 +277,12 @@ private:
         // Different runtime filters can build their indexes against the same query limiter.
         const size_t output_bytes = PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
         const size_t required_bytes = bytes + output_bytes;
-        const bool reserve_here = memory.reserved_mem() == 0;
+        const auto previous_reservation = memory.reserved_mem();
         if (typed) {
             if (!memory.try_reserve(bytes).ok()) {
                 return {};
             }
-        } else if (reserve_here) {
+        } else if (previous_reservation == 0) {
             if (!memory.try_reserve(required_bytes).ok()) {
                 return {};
             }
@@ -281,9 +290,8 @@ private:
             return {};
         }
         Defer release_unused_reservation([&] {
-            if (reserve_here) {
-                memory.shrink_reserved();
-            }
+            // A failed allocation returns the bytes to this thread, not to the query.
+            memory.shrink_reserved_to(previous_reservation);
         });
 
         uint64_t* data;
@@ -291,6 +299,13 @@ private:
             // The allocation consumes the existing reservation. Rechecking it would count the
             // same memory twice and could wait for GC with the bitmap mutex held.
             SCOPED_SKIP_MEMORY_CHECK();
+#ifdef BE_TEST
+            bool fail = false;
+            TEST_SYNC_POINT_CALLBACK("RuntimeIntegerSet::allocate_bitmap", &fail);
+            if (fail) {
+                throw Exception(ErrorCode::MEM_ALLOC_FAILED, "injected bitmap allocation failure");
+            }
+#endif
             data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
         } catch (const Exception& e) {
             if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {

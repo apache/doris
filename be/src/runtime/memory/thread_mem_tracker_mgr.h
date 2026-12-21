@@ -98,7 +98,9 @@ public:
             int64_t size, TryReserveChecker checker =
                                   TryReserveChecker::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS);
 
-    void shrink_reserved();
+    void shrink_reserved() { shrink_reserved_to(0); }
+    // Release only unused bytes above an existing caller reservation.
+    void shrink_reserved_to(int64_t keep);
 
     MemTrackerLimiter* limiter_mem_tracker() {
         CHECK(init());
@@ -372,18 +374,20 @@ inline doris::Status ThreadMemTrackerMgr::try_reserve(int64_t size, TryReserveCh
     return doris::Status::OK();
 }
 
-inline void ThreadMemTrackerMgr::shrink_reserved() {
-    if (_reserved_mem != 0) {
+inline void ThreadMemTrackerMgr::shrink_reserved_to(int64_t keep) {
+    DCHECK_GE(keep, 0);
+    if (_reserved_mem > keep) {
         memory_orphan_check();
-        doris::GlobalMemoryArbitrator::shrink_process_reserved(_reserved_mem + _untracked_mem);
-        _limiter_tracker->shrink_reserved(_reserved_mem + _untracked_mem);
-        _limiter_tracker->release(_reserved_mem);
+        const auto released = _reserved_mem - keep;
+        doris::GlobalMemoryArbitrator::shrink_process_reserved(released + _untracked_mem);
+        _limiter_tracker->shrink_reserved(released + _untracked_mem);
+        _limiter_tracker->release(released);
         auto wg_ptr = _wg_wptr.lock();
         if (wg_ptr) {
-            wg_ptr->sub_wg_refresh_interval_memory_growth(_reserved_mem);
+            wg_ptr->sub_wg_refresh_interval_memory_growth(released);
         }
         _untracked_mem = 0;
-        _reserved_mem = 0;
+        _reserved_mem = keep;
     }
 }
 

@@ -19,9 +19,11 @@
 
 #include <array>
 #include <barrier>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -146,6 +148,12 @@ TEST(RuntimeInt32SetTest, DigestMatchesSortedSetAcrossSeedsMergeNullAndReuse) {
             expected.insert(&i);
         }
         compare();
+        auto appended = ColumnInt32::create();
+        appended->insert_value(201 + round);
+        ColumnPtr batch = std::move(appended);
+        set.insert_fixed_len(batch, 0);
+        expected.insert_fixed_len(batch, 0);
+        compare();
         int extra = -100;
         set.insert(&extra);
         expected.insert(&extra);
@@ -234,6 +242,72 @@ TEST(RuntimeInt32SetTest, TypedProbeProtectsScanBudgetAndAllowsRawRetry) {
     matches.fill(1);
     EXPECT_EQ(probe(set, keys, matches), matches);
     EXPECT_TRUE(set._bitmap.words);
+}
+
+TEST(RuntimeInt32SetTest, TypedAllocationFailureReturnsOnlyBitmapReservation) {
+    RuntimeInt32Set set(false);
+    auto values = ColumnInt32::create();
+    for (int i = 0; i < 4096; ++i) {
+        int key = i * 512;
+        set.insert(&key);
+        values->insert_value(key + (i % 2));
+    }
+    IColumn::Filter result(4096, 0);
+    constexpr int64_t scan = 64 * 1024;
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "typed-rollback",
+                                                  scan + 440 * 1024);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(memory.try_reserve(scan).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    int64_t during = 0;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "RuntimeIntegerSet::allocate_bitmap",
+            [&](auto&& args) {
+                during = memory.reserved_mem();
+                *std::any_cast<bool*>(args.front()) = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable([&] { sync->disable_processing(); });
+    set.find_batch(*values, values->size(), result);
+    EXPECT_EQ(during, scan + 262088);
+    EXPECT_EQ(memory.reserved_mem(), scan);
+    EXPECT_EQ(owner->consumption(), scan);
+    EXPECT_EQ(owner->reserved_consumption(), scan);
+    ASSERT_TRUE(memory.try_reserve(256 * 1024).ok());
+    for (size_t i = 0; i < result.size(); ++i) {
+        ASSERT_EQ(result[i], i % 2 == 0);
+    }
+}
+
+TEST(RuntimeInt32SetTest, TypedProbeDoesNotWaitForBitmapBuilder) {
+    RuntimeInt32Set set(false);
+    auto values = ColumnInt32::create();
+    for (int i = 0; i < 128; ++i) {
+        set.insert(&i);
+        values->insert_value(i * 2);
+    }
+    IColumn::Filter result(128, 0);
+    std::unique_lock builder(set._bitmap_mutex);
+    auto worker = std::async(std::launch::async, [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        ASSERT_TRUE(memory.try_reserve(64 * 1024).ok());
+        Defer release([&] { memory.shrink_reserved(); });
+        set.find_batch(*values, values->size(), result);
+    });
+    const auto status = worker.wait_for(std::chrono::seconds(5));
+    builder.unlock();
+    worker.get();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_FALSE(set._typed_rejected.load());
+    for (size_t i = 0; i < result.size(); ++i) {
+        ASSERT_EQ(result[i], i < 64);
+    }
 }
 
 TEST(RuntimeInt32SetTest, WideAndSmallSetsUseExactFallback) {

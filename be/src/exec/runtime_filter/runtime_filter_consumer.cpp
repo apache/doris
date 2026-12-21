@@ -54,6 +54,31 @@ Status RuntimeFilterConsumer::acquire_expr(std::vector<VRuntimeFilterPtr>& push_
     return Status::OK();
 }
 
+Status RuntimeFilterConsumer::publish_remote(
+        const std::vector<std::shared_ptr<RuntimeFilterConsumer>>& filters,
+        const PPublishFilterRequestV2& request, butil::IOBufAsZeroCopyInputStream* data) {
+    // Retried RPCs must not assign into a set already held by scanners. Share the first
+    // published wrapper for this stage without holding two consumer locks.
+    RuntimeFilterConsumer* first = nullptr;
+    for (const auto& consumer : filters) {
+        if (consumer->stage() != request.stage()) {
+            continue;
+        }
+        if (!first) {
+            first = consumer.get();
+        }
+        std::lock_guard lock(consumer->_rmtx);
+        if (consumer->_rf_state == State::READY || consumer->_rf_state == State::APPLIED) {
+            continue;
+        }
+        if (consumer.get() == first) {
+            RETURN_IF_ERROR(first->_wrapper->assign(request, data));
+        }
+        consumer->signal(first);
+    }
+    return Status::OK();
+}
+
 void RuntimeFilterConsumer::signal(RuntimeFilter* other) {
     std::unique_lock<std::recursive_mutex> l(_rmtx);
     COUNTER_SET(_wait_timer, int64_t((MonotonicMillis() - _registration_time) * NANOS_PER_MILLIS));

@@ -118,7 +118,7 @@ public:
     // get/set consumer
     std::vector<std::shared_ptr<RuntimeFilterConsumer>> get_consume_filters(int filter_id);
     Status register_consumer_filter(const RuntimeState* state, const TRuntimeFilterDesc& desc,
-                                    int node_id,
+                                    int node_id, uint32_t stage,
                                     std::shared_ptr<RuntimeFilterConsumer>* consumer_filter);
 
     Status register_local_merge_producer_filter(const QueryContext* query_ctx,
