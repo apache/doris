@@ -34,22 +34,22 @@
 namespace doris {
 
 // HybridSorter samples during runtime and selects an appropriate sort algorithm.
-// It compares PdqSort and TimSort performance dynamically and chooses the most efficient one
+// It compares UnstableSort (doris::sort) and TimSort performance dynamically and chooses the most efficient one
 // based on the characteristics of the input data.
 class HybridSorter {
 public:
-    // Sorting algorithm options: Auto (auto-select), TimSort, or PdqSort
-    enum class SortAlgo { Auto, TimSort, PdqSort };
+    // Sorting algorithm options: Auto (auto-select), TimSort, or UnstableSort
+    enum class SortAlgo { Auto, TimSort, UnstableSort };
 
     HybridSorter() : _enable_use_hybrid_sort(false) {};
 
     HybridSorter(bool enable_use_hybrid_sort) : _enable_use_hybrid_sort(enable_use_hybrid_sort) {};
 
     // Main sorting function: sorts elements in the range [first, last) using the comparator cmp.
-    // Automatically selects between PdqSort and TimSort based on runtime profiling.
+    // Automatically selects between UnstableSort and TimSort based on runtime profiling.
     template <std::random_access_iterator Iter, typename Compare>
     void sort(Iter first, Iter last, Compare cmp) {
-        // If hybrid sorting is disabled, directly use PdqSort
+        // If hybrid sorting is disabled, directly use UnstableSort
         if (!_enable_use_hybrid_sort) {
             doris::sort(first, last, cmp);
             return;
@@ -64,13 +64,13 @@ public:
         }
 
         // If algo has been determined, or very small batch, no need to probe
-        if (algo == SortAlgo::PdqSort ||
+        if (algo == SortAlgo::UnstableSort ||
             (rec_cnt < SMALL_BATCH_THRESHOLD && algo == SortAlgo::Auto)) {
             doris::sort(first, last, cmp);
         } else if (algo == SortAlgo::TimSort) {
             gfx::timsort(first, last, cmp);
         } else {
-            // At auto-probe stage: alternately test PdqSort and TimSort
+            // At auto-probe stage: alternately test UnstableSort and TimSort
             // to collect performance metrics for algorithm selection
             size_t cmp_cnt = 0;
             // Wrapper comparator that counts comparison operations
@@ -79,7 +79,7 @@ public:
                 return static_cast<bool>(std::invoke(cmp, lhs, rhs));
             };
 
-            if (is_pdq_sort_turn()) {
+            if (is_unstable_sort_turn()) {
                 doris::sort(first, last, cmpWithCnt);
             } else {
                 gfx::timsort(first, last, cmpWithCnt);
@@ -102,29 +102,30 @@ public:
     SortAlgo get_sort_algo() const noexcept { return algo; }
 
 private:
-    // Checks if the performance difference between PdqSort and TimSort is significant.
+    // Checks if the performance difference between UnstableSort and TimSort is significant.
     // If one algorithm is significantly better (by significantThreshold_), it is selected.
     // Otherwise, the threshold is decayed to make selection easier in subsequent rounds.
     void check_if_significant() {
         // Calculate efficiency: higher ratio means fewer comparisons per record (better)
         // efficiency = record_cnt / compare_cnt
-        auto pdqEfficiency = pdq_metric.compare_cnt > 0
-                                     ? ((double)pdq_metric.intput_cnt) / pdq_metric.compare_cnt
-                                     : -1.0;
+        auto unstableEfficiency =
+                unstable_metric.compare_cnt > 0
+                        ? ((double)unstable_metric.intput_cnt) / unstable_metric.compare_cnt
+                        : -1.0;
         auto timEfficiency = tim_metric.compare_cnt > 0
                                      ? ((double)tim_metric.intput_cnt) / tim_metric.compare_cnt
                                      : -1.0;
 
-        if (pdqEfficiency > timEfficiency * significantThreshold_) {
-            algo = SortAlgo::PdqSort;
-            VLOG_ROW << "PdqSort is chosen: pdqEfficiency / timEfficiency = "
-                     << pdqEfficiency / timEfficiency << std::endl;
+        if (unstableEfficiency > timEfficiency * significantThreshold_) {
+            algo = SortAlgo::UnstableSort;
+            VLOG_ROW << "UnstableSort is chosen: unstableEfficiency / timEfficiency = "
+                     << unstableEfficiency / timEfficiency << std::endl;
             return;
         }
-        if (timEfficiency > pdqEfficiency * significantThreshold_) {
+        if (timEfficiency > unstableEfficiency * significantThreshold_) {
             algo = SortAlgo::TimSort;
-            VLOG_ROW << "TimSort is chosen: timEfficiency / pdqEfficiency = "
-                     << timEfficiency / pdqEfficiency << std::endl;
+            VLOG_ROW << "TimSort is chosen: timEfficiency / unstableEfficiency = "
+                     << timEfficiency / unstableEfficiency << std::endl;
             return;
         }
 
@@ -134,16 +135,16 @@ private:
         // If after multiple rounds the difference is still not significant enough,
         // stop probing and simply choose the algorithm with better efficiency
         if (significantThreshold_ <= 1.0) {
-            algo = pdqEfficiency >= timEfficiency ? SortAlgo::PdqSort : SortAlgo::TimSort;
+            algo = unstableEfficiency >= timEfficiency ? SortAlgo::UnstableSort : SortAlgo::TimSort;
         }
     }
 
     // Updates performance metrics for the algorithm that was just used.
     // Records the number of comparisons and records processed.
     void update_metrics(size_t cmp_cnt, size_t record_cnt) {
-        if (is_pdq_sort_turn()) {
-            pdq_metric.compare_cnt += cmp_cnt;
-            pdq_metric.intput_cnt += record_cnt;
+        if (is_unstable_sort_turn()) {
+            unstable_metric.compare_cnt += cmp_cnt;
+            unstable_metric.intput_cnt += record_cnt;
         } else {
             tim_metric.compare_cnt += cmp_cnt;
             tim_metric.intput_cnt += record_cnt;
@@ -155,14 +156,14 @@ private:
     void reset() {
         algo = SortAlgo::Auto;
         significantThreshold_ = SIGNIFICANT_THRESHOLD;
-        pdq_metric.compare_cnt = 0;
-        pdq_metric.intput_cnt = 0;
+        unstable_metric.compare_cnt = 0;
+        unstable_metric.intput_cnt = 0;
         tim_metric.compare_cnt = 0;
         tim_metric.intput_cnt = 0;
     }
 
-    // Returns true if it's PdqSort's turn in the alternating probe pattern
-    inline bool is_pdq_sort_turn() const noexcept { return block_cnt % 2 == 0; }
+    // Returns true if it's UnstableSort's turn in the alternating probe pattern
+    inline bool is_unstable_sort_turn() const noexcept { return block_cnt % 2 == 0; }
 
     // Returns true if a complete probe round has finished
     // (both algorithms have been tested NUM_PROBE_PER_ROUND times)
@@ -182,7 +183,7 @@ private:
     constexpr static size_t SMALL_BATCH_THRESHOLD =
             128; // Skip probing for batches smaller than this
 
-    // Currently selected algorithm (Auto, TimSort, or PdqSort)
+    // Currently selected algorithm (Auto, TimSort, or UnstableSort)
     SortAlgo algo {SortAlgo::Auto};
 
     // Stateful statistics info:
@@ -194,8 +195,8 @@ private:
         size_t compare_cnt {0}; // Total number of comparisons performed
         size_t intput_cnt {0};  // Total number of records processed
     };
-    CompareMetric tim_metric; // Performance metrics for TimSort
-    CompareMetric pdq_metric; // Performance metrics for PdqSort
+    CompareMetric tim_metric;      // Performance metrics for TimSort
+    CompareMetric unstable_metric; // Performance metrics for UnstableSort (doris::sort)
 
     size_t block_cnt {0}; // Counter for sorting batches processed
 
