@@ -345,7 +345,8 @@ Status BlockSerializer::serialize_block(const Block* src, PBlock* dest, size_t n
                                    &compressed_bytes, &compress_time, _parent->compression_type(),
                                    _parent->transfer_large_data_by_brpc()));
     const auto filters = src->applied_runtime_filters().bits;
-    if (filters != 0) {
+    // Scan can track filters locally even when no Exchange will consume the bitmap.
+    if (filters != 0 && _parent->state()->query_options().enable_runtime_filter_on_exchange) {
         dest->set_applied_runtime_filters(filters);
     }
     COUNTER_UPDATE(_parent->_bytes_sent_counter, compressed_bytes * num_receivers);
