@@ -69,6 +69,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -98,8 +99,16 @@ class LanceZoneMapPruningNativeTest {
                     new LanceMetadataMetrics().start(Operation.METADATA_READ));
             Set<String> columns = schema.getFields().stream().map(Field::getName)
                     .collect(Collectors.toCollection(LinkedHashSet::new));
-            ZoneMapStatistics statistics = LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, schema,
-                    indexes, columns, 8L * 1024 * 1024);
+            Map<String, LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan> readPlans = new LinkedHashMap<>();
+            for (String column : columns) {
+                readPlans.put(column, LanceZoneMapStatisticsReader.planColumnIndexRead(dataset.getIndexes(),
+                        indexes.getLanceFieldId(column).getAsInt(), 8L * 1024 * 1024).get());
+            }
+            Map<Long, Long> physicalRows = new LinkedHashMap<>();
+            dataset.getFragments().forEach(fragment -> physicalRows.put(Integer.toUnsignedLong(fragment.getId()),
+                    fragment.metadata().getPhysicalRows()));
+            ZoneMapStatistics statistics = LanceZoneMapStatisticsReader.readPlannedStatistics(schema, readPlans,
+                    physicalRows, dataset::getZonemapStats, (name, loader) -> loader.get());
             long fragmentId = Integer.toUnsignedLong(dataset.getFragments().get(0).getId());
             Assertions.assertEquals(1, dataset.getFragments().size());
 

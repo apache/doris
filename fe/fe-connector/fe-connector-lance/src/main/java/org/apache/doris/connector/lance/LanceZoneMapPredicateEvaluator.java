@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationBudget;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
@@ -34,6 +35,10 @@ final class LanceZoneMapPredicateEvaluator {
     }
 
     boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone) {
+        return zoneMayMatch(predicate, zone, new EvaluationBudget(Integer.MAX_VALUE));
+    }
+
+    boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone, EvaluationBudget budget) {
         if (predicate instanceof ConnectorIsNull) {
             return ((ConnectorIsNull) predicate).isNegated()
                     ? zone.getNullCount() < zone.getZoneLength() : zone.getNullCount() > 0;
@@ -45,15 +50,15 @@ final class LanceZoneMapPredicateEvaluator {
             // result would therefore prune matching rows. Retain zones for NOT IN conservatively;
             // special cases such as min == max in the excluded set are not optimized here.
             return inPredicate.isNegated() || inPredicate.getInList().stream()
-                    .anyMatch(value -> comparisonMayMatch(zone, value, ConnectorComparison.Operator.EQ));
+                    .anyMatch(value -> comparisonMayMatch(zone, value, ConnectorComparison.Operator.EQ, budget));
         }
         ConnectorComparison comparison = (ConnectorComparison) predicate;
-        return comparisonMayMatch(zone, comparison.getRight(), comparison.getOperator());
+        return comparisonMayMatch(zone, comparison.getRight(), comparison.getOperator(), budget);
     }
 
     private boolean comparisonMayMatch(ZoneStats zone, ConnectorExpression expression,
-            ConnectorComparison.Operator operator) {
-        if (!(expression instanceof ConnectorLiteral)) {
+            ConnectorComparison.Operator operator, EvaluationBudget budget) {
+        if (!budget.tryConsume() || !(expression instanceof ConnectorLiteral)) {
             return true;
         }
         ConnectorLiteral literal = (ConnectorLiteral) expression;

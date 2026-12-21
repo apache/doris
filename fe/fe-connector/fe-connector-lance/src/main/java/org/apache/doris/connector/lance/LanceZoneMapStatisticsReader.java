@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.logging.log4j.LogManager;
@@ -31,6 +32,7 @@ import org.lance.index.IndexType;
 import org.lance.index.scalar.ZoneStats;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -39,6 +41,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Reads ZoneMap statistics from a pinned dataset and retains only complete, usable fragment coverage. */
 final class LanceZoneMapStatisticsReader {
@@ -53,7 +58,8 @@ final class LanceZoneMapStatisticsReader {
      * propagate to the catalog client; unsupported metadata simply contributes no pruning statistics.
      */
     static ZoneMapStatistics readZoneMapStatistics(Dataset dataset, Schema schema, LanceIndexMetadata indexMetadata,
-            Set<String> pruningColumnNames, long maxIndexReadBytes) {
+            Set<String> pruningColumnNames, long maxIndexReadBytes, List<ConnectorExpression> predicates,
+            BiFunction<String, Supplier<Optional<ColumnZoneMapStatistics>>, Optional<ColumnZoneMapStatistics>> cache) {
         if (maxIndexReadBytes == 0) {
             return ZoneMapStatistics.EMPTY;
         }
@@ -62,31 +68,60 @@ final class LanceZoneMapStatisticsReader {
             // Raw zone offsets may refer to fragments before compaction; this API does not remap them.
             return ZoneMapStatistics.EMPTY;
         }
-        Map<Long, Long> candidateFragmentPhysicalRows = collectCandidateFragmentPhysicalRows(dataset.getFragments());
-        Map<String, ColumnZoneMapStatistics> columnStatisticsByName = new LinkedHashMap<>();
-        long remainingReadBudgetBytes = maxIndexReadBytes;
-        for (String columnName : pruningColumnNames) {
-            int columnFieldId = indexMetadata.getLanceFieldId(columnName).orElse(-1);
-            Optional<ZoneMapIndexReadPlan> indexReadPlan = planColumnIndexRead(indexSegments, columnFieldId,
-                    remainingReadBudgetBytes);
-            if (!indexReadPlan.isPresent()) {
-                continue;
+        Map<Long, Long> candidates = collectCandidateFragmentPhysicalRows(dataset.getFragments());
+        Map<String, ZoneMapIndexReadPlan> plans = planIndexReads(indexSegments, indexMetadata, pruningColumnNames,
+                candidates, maxIndexReadBytes, predicates);
+        return readPlannedStatistics(schema, plans, candidates, dataset::getZonemapStats, cache);
+    }
+
+    /** Metadata-only admission precedes both cache lookup and decoding; each scan pays its own byte budget. */
+    static Map<String, ZoneMapIndexReadPlan> planIndexReads(List<Index> indexSegments,
+            LanceIndexMetadata indexMetadata, Set<String> columns, Map<Long, Long> candidates, long maxBytes,
+            List<ConnectorExpression> predicates) {
+        Map<String, ZoneMapIndexReadPlan> plans = new LinkedHashMap<>();
+        Map<String, Long> columnBytes = new LinkedHashMap<>();
+        for (String column : columns) {
+            Optional<ZoneMapIndexReadPlan> plan = planColumnIndexRead(indexSegments,
+                    indexMetadata.getLanceFieldId(column).orElse(-1), maxBytes);
+            if (plan.isPresent() && !Collections.disjoint(plan.get().coveredFragmentIds, candidates.keySet())) {
+                plans.put(column, plan.get());
+                columnBytes.put(column, plan.get().encodedFileBytes);
             }
-            ZoneMapIndexReadPlan columnIndexReadPlan = indexReadPlan.get();
-            remainingReadBudgetBytes -= columnIndexReadPlan.encodedFileBytes;
-            List<ZoneStats> columnZones = dataset.getZonemapStats(columnName);
+        }
+        long remainingBytes = maxBytes;
+        for (long bytes : columnBytes.values()) {
+            if (bytes > remainingBytes) {
+                LOG.info("Lance ZoneMap columns exceed the combined index read budget: columns={}, "
+                                + "availableBudgetBytes={}; consider increasing {} in lance.conf",
+                        columnBytes.keySet(), maxBytes, LanceConf.CONF_ZONEMAP_PRUNING_MAX_BYTES);
+                break;
+            }
+            remainingBytes -= bytes;
+        }
+        // This greedy pass covers ordinary ORs; it deliberately does not search for an optimal nested plan.
+        Set<String> selected = LanceZoneMapPruner.selectAffordableColumns(predicates, columnBytes, maxBytes);
+        plans.keySet().retainAll(selected);
+        return plans;
+    }
+
+    static ZoneMapStatistics readPlannedStatistics(Schema schema, Map<String, ZoneMapIndexReadPlan> plans,
+            Map<Long, Long> candidates, Function<String, List<ZoneStats>> loadZones,
+            BiFunction<String, Supplier<Optional<ColumnZoneMapStatistics>>, Optional<ColumnZoneMapStatistics>> cache) {
+        Map<String, ColumnZoneMapStatistics> columns = new LinkedHashMap<>();
+        plans.forEach((name, plan) -> cache.apply(name, () -> {
+            List<ZoneStats> zones = loadZones.apply(name);
             // SDK 12 only exposes a full statistics read. This post-decode cap bounds retained
             // statistics and predicate work, not the SDK's peak decoding allocation.
-            if (columnZones.size() > MAX_ZONES_PER_COLUMN) {
-                continue;
+            if (zones.size() > MAX_ZONES_PER_COLUMN) {
+                return Optional.empty();
             }
-            Map<Long, List<ZoneStats>> zonesByFragmentId = collectCompleteFragmentZones(columnZones,
-                    columnIndexReadPlan.coveredFragmentIds, candidateFragmentPhysicalRows);
-            columnStatisticsByName.put(LanceZoneMapPruner.normalizeColumnName(columnName),
-                    new ColumnZoneMapStatistics(columnIndexReadPlan.logicalIndexName,
-                            schema.findField(columnName).getType(), zonesByFragmentId));
-        }
-        return new ZoneMapStatistics(columnStatisticsByName);
+            Map<Long, List<ZoneStats>> byFragment = collectCompleteFragmentZones(zones, plan.coveredFragmentIds,
+                    candidates);
+            return byFragment.isEmpty() ? Optional.empty()
+                    : Optional.of(new ColumnZoneMapStatistics(plan.logicalIndexName,
+                            schema.findField(name).getType(), byFragment));
+        }).ifPresent(column -> columns.put(LanceZoneMapPruner.normalizeColumnName(name), column)));
+        return columns.isEmpty() ? ZoneMapStatistics.EMPTY : new ZoneMapStatistics(columns);
     }
 
     private static Map<Long, Long> collectCandidateFragmentPhysicalRows(List<Fragment> fragments) {

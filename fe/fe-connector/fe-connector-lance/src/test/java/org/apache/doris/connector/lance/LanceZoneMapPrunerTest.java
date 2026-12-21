@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -65,6 +66,96 @@ class LanceZoneMapPrunerTest {
             ConnectorComparison.Operator.EQ, ConnectorComparison.Operator.EQ_FOR_NULL,
             ConnectorComparison.Operator.LT, ConnectorComparison.Operator.LE,
             ConnectorComparison.Operator.GT, ConnectorComparison.Operator.GE);
+
+    @Test
+    void notEqualDoesNotSelectZoneMapColumns() {
+        Assertions.assertTrue(selectColumns(Collections.singletonList(Field.notNullable("value", INTEGER)), 1,
+                comparison(ConnectorComparison.Operator.NE, ConnectorLiteral.ofLong(7))).isEmpty());
+    }
+
+    @Test
+    void overCapOrLeavesBudgetForIndependentAnd() {
+        List<Field> fields = new ArrayList<>();
+        List<ConnectorExpression> arms = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            fields.add(Field.nullable("c" + i, INTEGER));
+            if (i < 5) {
+                arms.add(new ConnectorIsNull(column("c" + i), false));
+            }
+        }
+        Assertions.assertEquals(Collections.singleton("c5"), selectColumns(fields, 6,
+                new ConnectorAnd(Arrays.asList(new ConnectorOr(arms), new ConnectorIsNull(column("c5"), false)))));
+    }
+
+    @Test
+    void wideOrSkipsStatisticsBeforeEvaluation() {
+        List<ConnectorExpression> arms = new ArrayList<>();
+        for (int i = 0; i < 512; i++) {
+            arms.add(comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(i)));
+        }
+        Assertions.assertTrue(selectColumns(Collections.singletonList(Field.nullable("value", INTEGER)), 1,
+                new ConnectorOr(arms)).isEmpty());
+    }
+
+    @Test
+    void evaluationBudgetRetainsUnprovenFragmentsAndResetsForEachPass() {
+        Map<Long, List<ZoneStats>> zones = new HashMap<>();
+        List<LanceFragmentInfo> fragments = new ArrayList<>();
+        for (long id = 1; id <= 3; id++) {
+            zones.put(id, Collections.singletonList(new ZoneStats((int) id, 0, 10, 0L, 0L, 0)));
+            fragments.add(new LanceFragmentInfo(id, 10, 10));
+        }
+        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("value",
+                new ColumnZoneMapStatistics("value_zonemap", INTEGER, zones)));
+        List<ConnectorExpression> predicates = Collections.singletonList(
+                comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(7)));
+        Assertions.assertTrue(statistics.pruneFragments(fragments, predicates, 0).prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(statistics.pruneFragments(fragments, predicates, 2).prunedFragmentIds.isEmpty());
+        Assertions.assertEquals(Collections.singleton(1L),
+                statistics.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
+        Assertions.assertEquals(Collections.singleton(1L),
+                statistics.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
+        ConnectorExpression or = new ConnectorOr(Arrays.asList(predicates.get(0),
+                comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(8))));
+        Assertions.assertTrue(statistics.pruneFragments(fragments, Collections.singletonList(or), 4)
+                .prunedFragmentIds.isEmpty(), "A failed OR arm cannot prove that the unfinished arm is false");
+        Assertions.assertEquals(new HashSet<>(Arrays.asList(1L, 2L, 3L)),
+                statistics.pruneFragments(fragments, predicates, 9).prunedFragmentIds);
+    }
+
+    @Test
+    void evaluationBudgetChargesEveryInOptionAndZoneVisit() {
+        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("value",
+                new ColumnZoneMapStatistics("value_zonemap", INTEGER,
+                        Collections.singletonMap(1L, Collections.singletonList(zone(0L, 0L, 0))))));
+        ConnectorExpression predicate = new ConnectorIn(COLUMN, Arrays.asList(ConnectorLiteral.ofLong(1),
+                ConnectorLiteral.ofLong(2), ConnectorLiteral.ofLong(3)), false);
+        List<LanceFragmentInfo> fragments = Collections.singletonList(new LanceFragmentInfo(1, 10, 10));
+        Assertions.assertTrue(statistics.pruneFragments(fragments, Collections.singletonList(predicate), 4)
+                .prunedFragmentIds.isEmpty());
+        Assertions.assertEquals(Collections.singleton(1L),
+                statistics.pruneFragments(fragments, Collections.singletonList(predicate), 5).prunedFragmentIds);
+
+        int[] visits = {0};
+        List<ZoneStats> manyZones = new AbstractList<ZoneStats>() {
+            @Override
+            public ZoneStats get(int index) {
+                visits[0]++;
+                return zone(0L, 0L, 0);
+            }
+
+            @Override
+            public int size() {
+                return 100_000;
+            }
+        };
+        ZoneMapStatistics many = new ZoneMapStatistics(Collections.singletonMap("value",
+                new ColumnZoneMapStatistics("value_zonemap", INTEGER, Collections.singletonMap(1L, manyZones))));
+        Assertions.assertTrue(many.pruneFragments(fragments, Collections.singletonList(
+                comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(7))), 10)
+                .prunedFragmentIds.isEmpty());
+        Assertions.assertEquals(5, visits[0]);
+    }
 
     @Test
     void emptyStatisticsDoNotVisitFragments() {

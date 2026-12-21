@@ -19,9 +19,11 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -57,6 +59,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -547,6 +550,18 @@ class LanceScanPlanProviderTest {
     }
 
     @Test
+    void notEqualDoesNotReadZoneMapStatistics() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorExpression predicate = new ConnectorComparison(ConnectorComparison.Operator.NE,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofLong(7));
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        Assertions.assertEquals(2, plan(provider, request().filter(Optional.of(predicate))).size());
+        Assertions.assertFalse(explain(provider, Optional.of(predicate), Collections.emptyMap())
+                .contains("lanceZonemapPrunedFragments="));
+    }
+
+    @Test
     void negatedInDoesNotReadZoneMapStatistics() {
         readZoneMapMetadataInThisStatement();
         session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
@@ -676,9 +691,56 @@ class LanceScanPlanProviderTest {
         zonesByFragmentId.put(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 20L, 29L, 0)));
         ZoneMapStatistics zoneMapStatistics = new ZoneMapStatistics(Collections.singletonMap("id",
                 new ColumnZoneMapStatistics("id_zonemap", new ArrowType.Int(64, true), zonesByFragmentId)));
-        LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, Collections.singleton("id"),
-                () -> zoneMapStatistics);
-        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        LanceScanPlanProvider provider = new LanceScanPlanProvider(new LanceScanPlanProvider.ScanSource() {
+            @Override
+            public LanceMetadataMetrics metrics(ConnectorSession current,
+                    ConnectorTableHandle table) {
+                return new LanceMetadataMetrics();
+            }
+
+            @Override
+            public LanceTableMetadata metadata(ConnectorSession current,
+                    ConnectorTableHandle table, LanceMetadataMetrics metrics) {
+                return metadata;
+            }
+
+            @Override
+            public LanceIndexMetadata indexMetadata(ConnectorSession current,
+                    ConnectorTableHandle table, LanceTableMetadata snapshot,
+                    LanceMetadataMetrics metrics) {
+                return LanceStatementScope.sharedIndexMetadata(session, handle, metadata,
+                        () -> Assertions.fail("Index metadata was seeded"));
+            }
+
+            @Override
+            public ZoneMapStatistics zoneMapStatistics(ConnectorSession current,
+                    ConnectorTableHandle table, LanceTableMetadata snapshot,
+                    LanceIndexMetadata indexes, Set<String> columns, LanceMetadataMetrics metrics,
+                    List<ConnectorExpression> predicates) {
+                return zoneMapStatistics;
+            }
+
+            @Override
+            public Map<String, String> storageOptions(ConnectorTableHandle table,
+                    LanceTableMetadata snapshot) {
+                return Collections.emptyMap();
+            }
+
+            @Override
+            public Map<String, String> backendStorageProperties(ConnectorTableHandle table) {
+                return Collections.emptyMap();
+            }
+
+            @Override
+            public String catalogType() {
+                return "lance";
+            }
+
+            @Override
+            public void publishScan(ConnectorSession current, ConnectorTableHandle table, LanceMetadataMetrics metrics) {
+                // This source supplies recorded metadata and has no I/O timings to publish.
+            }
+        }, LancePredicateConverter::new);
 
         List<ConnectorScanRange> ranges = plan(provider, request().filter(Optional.of(pushedPredicate)));
         Assertions.assertEquals(2 - expectedPrunedFragmentCount, ranges.size());

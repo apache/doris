@@ -47,6 +47,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +61,43 @@ import java.util.UUID;
 class LanceScanPlannerTest {
     private static final UUID FIRST = UUID.fromString("11111111-2222-3333-4444-555555555555");
     private static final UUID SECOND = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+
+    @Test
+    void zoneMapPruningFiltersBothExactIndexRangesAndFallbackRanges() {
+        Schema schema = new Schema(Arrays.asList(Field.nullable("key", new ArrowType.Int(64, true)),
+                Field.nullable("other", new ArrowType.Int(64, true))));
+        List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(1, 10, 10),
+                new LanceFragmentInfo(2, 10, 10), new LanceFragmentInfo(3, 10, 10),
+                new LanceFragmentInfo(4, 10, 10), new LanceFragmentInfo(5, 10, 10));
+        LanceTableMetadata metadata = metadata("s3://bucket/mixed.lance", schema, fragments);
+        Map<String, Integer> fieldIds = new LinkedHashMap<>();
+        fieldIds.put("key", 9);
+        fieldIds.put("other", 10);
+        LanceIndexMetadata indexes = new LanceIndexMetadata(fieldIds, Arrays.asList(
+                segment(FIRST, IndexType.BTREE, Arrays.asList(1L, 2L, 3L)),
+                new LanceIndexSegmentInfo(SECOND, "other_zonemap", Collections.singletonList(10),
+                        Arrays.asList(1L, 2L, 3L, 4L, 5L), IndexType.ZONEMAP)));
+        Map<Long, List<ZoneStats>> zones = new LinkedHashMap<>();
+        for (long id = 1; id <= 5; id++) {
+            long value = id == 1 || id == 5 ? 100 : 0;
+            zones.put(id, Collections.singletonList(new ZoneStats((int) id, 0, 10, value, value, 0)));
+        }
+        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("other",
+                new ColumnZoneMapStatistics("other_zonemap", new ArrowType.Int(64, true), zones)));
+        ConnectorExpression otherEqualsZero = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("other", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(0));
+        List<ConnectorExpression> predicates = Arrays.asList(scalarPredicate(), otherEqualsZero);
+        FragmentPruningResult pruning = statistics.pruneFragments(fragments, predicates);
+        Assertions.assertEquals(new HashSet<>(Arrays.asList(1L, 5L)), pruning.prunedFragmentIds);
+        List<ConnectorScanRange> ranges = LanceScanPlanner.plan(metadata, new LancePredicateConverter(schema),
+                predicates, 0, () -> indexes, pruning).ranges(-1);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(Arrays.asList(2L, 3L), lance(ranges.get(0)).getFragmentIds());
+        Assertions.assertEquals(FIRST, lance(ranges.get(0)).getIndexSegmentUuid().get());
+        Assertions.assertEquals(Collections.singletonList(4L), lance(ranges.get(1)).getFragmentIds());
+        Assertions.assertFalse(lance(ranges.get(1)).getIndexSegmentUuid().isPresent());
+        Assertions.assertFalse(params(ranges.get(1)).isUseScalarIndex());
+    }
 
     @Test
     void zoneMapIndexNamesFollowPredicateEvaluation() {

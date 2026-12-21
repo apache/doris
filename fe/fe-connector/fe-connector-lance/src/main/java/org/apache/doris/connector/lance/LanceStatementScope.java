@@ -17,13 +17,12 @@
 
 package org.apache.doris.connector.lance;
 
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -102,21 +101,21 @@ final class LanceStatementScope {
                 loader);
     }
 
-    static ZoneMapStatistics sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
-            LanceTableMetadata metadata, Set<String> pruningColumnNames, Supplier<ZoneMapStatistics> loader) {
+    static Optional<ColumnZoneMapStatistics> sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
+            LanceTableMetadata metadata, String columnName, Supplier<Optional<ColumnZoneMapStatistics>> loader) {
         if (session == null) {
             return loader.get();
         }
         // Share across planning passes, then drop the decoded zones before BE execution. As in
         // scan-reuse memos, the scope loader only creates a map; the statistics loader runs outside it.
         String memoKey = ZONEMAP_STATISTICS_NAMESPACE + ":" + session.getCatalogId() + ":" + session.getQueryId();
-        Map<String, ZoneMapStatistics> statistics = session.getStatementScope()
+        Map<String, Optional<ColumnZoneMapStatistics>> statistics = session.getStatementScope()
                 .computeIfAbsentForPlanning(memoKey, ConcurrentHashMap::new);
-        // Raw separators alias table t@3#a / columns b,z with table t / columns a@3#b,z at version 3.
-        // Length-prefix every coordinate, including each column, so names may contain any separator.
-        String key = Stream.concat(Stream.of(handle.getDbName(), handle.getTableName(),
+        // Raw separators alias database a:b / table t with database a / table b:t.
+        // Length-prefix every coordinate, including the column, so names may contain any separator.
+        String key = Stream.of(handle.getDbName(), handle.getTableName(),
                         metadata.getBranch().map(branch -> "branch:" + branch).orElse("main"),
-                        String.valueOf(metadata.getVersion())), pruningColumnNames.stream().sorted())
+                        String.valueOf(metadata.getVersion()), columnName)
                 .map(component -> component.length() + ":" + component)
                 .collect(Collectors.joining());
         return statistics.computeIfAbsent(key, ignored -> loader.get());

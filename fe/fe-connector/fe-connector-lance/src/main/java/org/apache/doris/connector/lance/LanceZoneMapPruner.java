@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -32,6 +33,7 @@ import org.lance.index.scalar.ZoneStats;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -39,7 +41,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /** Whole-fragment pruning only: unknown bounds always retain the fragment and BE rechecks the full filter. */
@@ -47,6 +48,8 @@ final class LanceZoneMapPruner {
     private static final int MAX_PRUNING_COLUMNS = 4;
     private static final int MAX_PREDICATE_DEPTH = 32;
     private static final int MAX_IN_VALUES = 64;
+    // Charge expression visits, zone visits and each comparison (including every IN option).
+    private static final int MAX_EVALUATION_WORK = 1_000_000;
 
     private LanceZoneMapPruner() {
     }
@@ -54,9 +57,12 @@ final class LanceZoneMapPruner {
     /** Restrict JNI reads to supported predicate columns with one unambiguous logical ZoneMap. */
     static Set<String> selectPruningColumns(LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
             List<ConnectorExpression> pushedConjuncts) {
+        if (LanceScalarIndexPlanner.exceedsExpressionBudget(pushedConjuncts)) {
+            return Collections.emptySet();
+        }
         Set<String> predicateColumnNames = new HashSet<>();
         for (ConnectorExpression predicate : pushedConjuncts) {
-            collectPredicateColumns(predicate, predicateColumnNames, 0, name -> true);
+            collectPredicateColumns(predicate, predicateColumnNames, 0);
         }
         Set<String> pruningColumnNames = new LinkedHashSet<>();
         Set<String> resolvedColumnNames = new HashSet<>();
@@ -78,48 +84,44 @@ final class LanceZoneMapPruner {
                 pruningColumnNames.add(field.getName());
             }
         }
-        // Drop OR subtrees whose arms lack supported, indexed columns before spending the column budget.
-        Set<String> usefulColumns = usefulPredicateColumns(pushedConjuncts, pruningColumnNames);
-        Set<String> selectedColumns = pruningColumnNames.stream()
-                .filter(name -> usefulColumns.contains(normalizeColumnName(name)))
-                .limit(MAX_PRUNING_COLUMNS).collect(Collectors.toCollection(LinkedHashSet::new));
-        // The four-column cap can make another OR arm unavailable. Do not read a partial OR's statistics.
-        Set<String> selectedUsefulColumns = usefulPredicateColumns(pushedConjuncts, selectedColumns);
-        selectedColumns.removeIf(name -> !selectedUsefulColumns.contains(normalizeColumnName(name)));
-        return selectedColumns;
+        Map<String, Long> availableColumns = new LinkedHashMap<>();
+        pruningColumnNames.forEach(name -> availableColumns.put(name, 0L));
+        return selectAffordableColumns(pushedConjuncts, availableColumns, Long.MAX_VALUE);
     }
 
-    private static Set<String> usefulPredicateColumns(List<ConnectorExpression> predicates, Set<String> columns) {
-        Set<String> available = columns.stream().map(LanceZoneMapPruner::normalizeColumnName)
-                .collect(Collectors.toSet());
-        Set<String> useful = new HashSet<>();
+    /** Greedy admission: an infeasible OR releases its tentative slots and bytes for later AND terms. */
+    static Set<String> selectAffordableColumns(List<ConnectorExpression> predicates,
+            Map<String, Long> columnBytes, long maxBytes) {
+        Map<String, Long> normalizedBytes = new LinkedHashMap<>();
+        columnBytes.forEach((name, bytes) -> normalizedBytes.put(normalizeColumnName(name), bytes));
+        Set<String> selected = new LinkedHashSet<>();
         for (ConnectorExpression predicate : predicates) {
-            collectPredicateColumns(predicate, useful, 0, available::contains);
+            selectPredicateColumns(predicate, normalizedBytes, selected, maxBytes, 0);
         }
-        return useful;
+        return columnBytes.keySet().stream().filter(name -> selected.contains(normalizeColumnName(name)))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
-    /** AND needs one useful child; OR needs every child to be capable of excluding a fragment. */
-    private static boolean collectPredicateColumns(ConnectorExpression predicate, Set<String> predicateColumnNames,
-            int predicateDepth, Predicate<String> availableColumn) {
-        if (predicateDepth > MAX_PREDICATE_DEPTH) {
+    private static boolean selectPredicateColumns(ConnectorExpression predicate, Map<String, Long> columnBytes,
+            Set<String> selected, long maxBytes, int depth) {
+        if (depth > MAX_PREDICATE_DEPTH) {
             return false;
         }
         if (predicate instanceof ConnectorAnd) {
-            boolean canPrune = false;
+            boolean useful = false;
             for (ConnectorExpression child : predicate.getChildren()) {
-                canPrune |= collectPredicateColumns(child, predicateColumnNames, predicateDepth + 1, availableColumn);
+                useful |= selectPredicateColumns(child, columnBytes, selected, maxBytes, depth + 1);
             }
-            return canPrune;
+            return useful;
         }
         if (predicate instanceof ConnectorOr) {
-            Set<String> orColumns = new HashSet<>();
+            Set<String> tentative = new LinkedHashSet<>(selected);
             for (ConnectorExpression child : predicate.getChildren()) {
-                if (!collectPredicateColumns(child, orColumns, predicateDepth + 1, availableColumn)) {
+                if (!selectPredicateColumns(child, columnBytes, tentative, maxBytes, depth + 1)) {
                     return false;
                 }
             }
-            predicateColumnNames.addAll(orColumns);
+            selected.addAll(tentative);
             return true;
         }
         Optional<ConnectorColumnRef> column = findPredicateColumn(predicate);
@@ -127,18 +129,49 @@ final class LanceZoneMapPruner {
             return false;
         }
         String name = normalizeColumnName(column.get().getColumnName());
-        if (!availableColumn.test(name)) {
+        if (!columnBytes.containsKey(name)) {
             return false;
         }
-        predicateColumnNames.add(name);
+        if (selected.contains(name)) {
+            return true;
+        }
+        long remainingBytes = maxBytes;
+        for (String existing : selected) {
+            remainingBytes -= columnBytes.get(existing);
+        }
+        if (selected.size() == MAX_PRUNING_COLUMNS || columnBytes.get(name) > remainingBytes) {
+            return false;
+        }
+        selected.add(name);
         return true;
+    }
+
+    /** Gather candidates only; the admission pass decides which Boolean subtrees remain useful. */
+    private static void collectPredicateColumns(ConnectorExpression predicate, Set<String> columnNames, int depth) {
+        if (depth > MAX_PREDICATE_DEPTH) {
+            return;
+        }
+        if (predicate instanceof ConnectorAnd || predicate instanceof ConnectorOr) {
+            for (ConnectorExpression child : predicate.getChildren()) {
+                collectPredicateColumns(child, columnNames, depth + 1);
+            }
+            return;
+        }
+        findPredicateColumn(predicate)
+                .ifPresent(column -> columnNames.add(normalizeColumnName(column.getColumnName())));
     }
 
     /** The shared leaf-predicate contract for column selection and fragment evaluation. */
     private static Optional<ConnectorColumnRef> findPredicateColumn(ConnectorExpression predicate) {
         ConnectorExpression operand;
         if (predicate instanceof ConnectorComparison) {
-            operand = ((ConnectorComparison) predicate).getLeft();
+            ConnectorComparison comparison = (ConnectorComparison) predicate;
+            // NE has no bounds implementation; reading a non-nullable column cannot exclude any zone.
+            if (comparison.getOperator() == ConnectorComparison.Operator.NE
+                    || !(comparison.getRight() instanceof ConnectorLiteral)) {
+                return Optional.empty();
+            }
+            operand = comparison.getLeft();
         } else if (predicate instanceof ConnectorIn) {
             ConnectorIn in = (ConnectorIn) predicate;
             // NOT IN pruning is not implemented; avoid reading statistics only for that predicate.
@@ -199,15 +232,24 @@ final class LanceZoneMapPruner {
 
         FragmentPruningResult pruneFragments(List<LanceFragmentInfo> visibleFragments,
                 List<ConnectorExpression> pushedConjuncts) {
+            return pruneFragments(visibleFragments, pushedConjuncts, MAX_EVALUATION_WORK);
+        }
+
+        FragmentPruningResult pruneFragments(List<LanceFragmentInfo> visibleFragments,
+                List<ConnectorExpression> pushedConjuncts, int maxWork) {
             // A zero byte budget or unusable indexes leave no statistics that can exclude a fragment.
             if (columnStatisticsByName.isEmpty()) {
                 return FragmentPruningResult.EMPTY;
             }
             Set<Long> prunedFragmentIds = new HashSet<>();
             Set<String> evaluatedIndexNames = new HashSet<>();
+            EvaluationBudget budget = new EvaluationBudget(maxWork);
             for (LanceFragmentInfo fragment : visibleFragments) {
+                if (budget.isExhausted()) {
+                    break;
+                }
                 for (ConnectorExpression predicate : pushedConjuncts) {
-                    if (!fragmentMayMatch(predicate, fragment.getId(), 0, evaluatedIndexNames)) {
+                    if (!fragmentMayMatch(predicate, fragment.getId(), 0, evaluatedIndexNames, budget)) {
                         prunedFragmentIds.add(fragment.getId());
                         break;
                     }
@@ -217,19 +259,19 @@ final class LanceZoneMapPruner {
         }
 
         private boolean fragmentMayMatch(ConnectorExpression predicate, long fragmentId, int predicateDepth,
-                Set<String> evaluatedIndexNames) {
-            if (predicateDepth > MAX_PREDICATE_DEPTH) {
+                Set<String> evaluatedIndexNames, EvaluationBudget budget) {
+            if (!budget.tryConsume() || predicateDepth > MAX_PREDICATE_DEPTH) {
                 return true;
             }
             if (predicate instanceof ConnectorAnd) {
                 return predicate.getChildren().stream()
                         .allMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
-                                evaluatedIndexNames));
+                                evaluatedIndexNames, budget));
             }
             if (predicate instanceof ConnectorOr) {
                 return predicate.getChildren().stream()
                         .anyMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
-                                evaluatedIndexNames));
+                                evaluatedIndexNames, budget));
             }
             Optional<ConnectorColumnRef> predicateColumn = findPredicateColumn(predicate);
             if (!predicateColumn.isPresent()) {
@@ -243,8 +285,33 @@ final class LanceZoneMapPruner {
                 return true;
             }
             evaluatedIndexNames.add(columnStatistics.logicalIndexName);
-            return fragmentZones.stream()
-                    .anyMatch(zone -> columnStatistics.predicateEvaluator.zoneMayMatch(predicate, zone));
+            for (ZoneStats zone : fragmentZones) {
+                if (!budget.tryConsume() || columnStatistics.predicateEvaluator.zoneMayMatch(predicate, zone, budget)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Shared by all fragments, predicates and IN options of one evaluation pass. Exhaustion means unknown. */
+    static final class EvaluationBudget {
+        private int remaining;
+
+        EvaluationBudget(int remaining) {
+            this.remaining = remaining;
+        }
+
+        boolean tryConsume() {
+            if (remaining == 0) {
+                return false;
+            }
+            remaining--;
+            return true;
+        }
+
+        boolean isExhausted() {
+            return remaining == 0;
         }
     }
 

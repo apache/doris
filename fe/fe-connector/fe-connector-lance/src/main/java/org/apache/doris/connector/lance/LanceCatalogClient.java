@@ -20,8 +20,10 @@ package org.apache.doris.connector.lance;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.index.ConnectorIndex;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -315,15 +317,15 @@ final class LanceCatalogClient implements AutoCloseable {
         });
     }
 
-    ZoneMapStatistics loadZoneMapStatistics(String dbName, String tableName,
+    ZoneMapStatistics loadZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
             LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
-            LanceMetadataMetrics metrics) {
+            LanceMetadataMetrics metrics, List<ConnectorExpression> predicates) {
         long maxIndexReadBytes = zoneMapPruningMaxBytes.getAsLong();
         if (maxIndexReadBytes == 0) {
             return ZoneMapStatistics.EMPTY;
         }
         ReadState readState = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
-                dbName + "." + tableName);
+                handle.getDbName() + "." + handle.getTableName());
         readState.access = metadata.getAccess();
         readState.version = OptionalLong.of(metadata.getVersion());
         readState.branchExists = true;
@@ -331,7 +333,9 @@ final class LanceCatalogClient implements AutoCloseable {
             try (Dataset dataset = openDataset(generation, readAllocator, readState.access, readState.version, timer)) {
                 return timer.measure(Stage.ZONEMAP_STATISTICS,
                         () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
-                                indexMetadata, pruningColumnNames, maxIndexReadBytes));
+                                indexMetadata, pruningColumnNames, maxIndexReadBytes, predicates,
+                                (name, loader) -> LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata,
+                                        name, loader)));
             }
         });
     }
