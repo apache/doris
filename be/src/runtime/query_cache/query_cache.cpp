@@ -20,13 +20,15 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <shared_mutex>
 #include <utility>
 
 #include "cloud/config.h"
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
-#include "core/value/quantile_state.h"
+#include "core/custom_allocator.h"
+#include "core/value/tdigest_holder.h"
 #include "cpp/sync_point.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset.h"
@@ -78,6 +80,117 @@ int64_t QueryCacheHandle::get_cache_total_rows() {
     return ((QueryCache::CacheValue*)(result_ptr))->total_rows;
 }
 
+namespace {
+
+// Only snapshots carry entry accounting. A processed snapshot may outlive eviction.
+struct CachedDigest final : TDigestHolder {
+    explicit CachedDigest(const TDigest& source) : TDigestHolder(source, true) {}
+
+    ~CachedDigest() {
+        if (bytes) {
+            owner->release(sizeof(CachedDigest));
+            bytes->fetch_sub(sizeof(CachedDigest) + digest.allocated_bytes(),
+                             std::memory_order_relaxed);
+        }
+    }
+
+    std::shared_ptr<std::atomic<size_t>> bytes;
+    size_t aliases = 0;
+};
+
+// The source blocks pin all keys through staging. Reuse the preflight map to
+// copy each digest once, even for aliases in different columns and blocks.
+struct DigestSnapshots {
+    DorisMap<const TDigestHolder*, std::shared_ptr<CachedDigest>> copies;
+    std::shared_ptr<std::atomic<size_t>> bytes;
+
+    bool fits(const CacheResult& blocks, size_t budget) {
+        bool ok = true;
+        for (const auto& block : blocks) {
+            TDigestHolder::visit(*block, [&](const TDigestHolder::Ptr& holder) {
+                if (!ok || copies.contains(holder.get())) {
+                    return;
+                }
+                std::shared_lock lock(holder->mutex);
+                const auto charge = sizeof(CachedDigest) + holder->digest.compact_bytes();
+                if (charge > budget) {
+                    ok = false;
+                    return;
+                }
+                budget -= charge;
+                lock.unlock();
+                copies.try_emplace(holder.get());
+            });
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool copy(TDigestHolder::Ptr& holder, size_t& budget) {
+        auto& snapshot = copies.at(holder.get());
+        if (snapshot) {
+            ++snapshot->aliases;
+        } else {
+            // A concurrent read may have compressed the source since preflight.
+            std::shared_lock lock(holder->mutex);
+            if (sizeof(CachedDigest) + holder->digest.compact_bytes() > budget) {
+                return false;
+            }
+            snapshot = std::make_shared<CachedDigest>(holder->digest);
+            lock.unlock();
+            const auto charge = sizeof(CachedDigest) + snapshot->digest.allocated_bytes();
+            if (!bytes) {
+                bytes = std::make_shared<std::atomic<size_t>>(0);
+            }
+            // DorisVector already charges the buffers. Only account for the object here.
+            if (charge > budget || !snapshot->owner->try_consume(sizeof(CachedDigest))) {
+                return false;
+            }
+            budget -= charge;
+            snapshot->bytes = bytes;
+            bytes->fetch_add(charge, std::memory_order_relaxed);
+        }
+        holder = snapshot;
+        return true;
+    }
+};
+
+} // namespace
+
+#ifdef BE_TEST
+size_t QueryCache::digest_holder_bytes() {
+    return sizeof(CachedDigest);
+}
+#endif
+
+void QueryCache::DigestReader::copy_pending_digests(MutableBlock& output) {
+    TDigestHolder::visit(output, 0, [&](TDigestHolder::Ptr& holder) {
+        // All holders in a published cache entry were created by DigestSnapshots.
+        DCHECK(holder->immutable);
+        const auto& source = static_cast<const CachedDigest&>(*holder);
+        if (!source.digest.have_unprocessed()) {
+            return;
+        }
+        if (source.aliases == 0) {
+            holder = std::make_shared<TDigestHolder>(source.digest);
+            return;
+        }
+        // A scalar read on a previous block can affect the next alias's union.
+        auto [it, inserted] = _aliases.try_emplace(holder.get());
+        auto& entry = it->second;
+        if (inserted) {
+            entry.copy = std::make_shared<TDigestHolder>(source.digest);
+            entry.remaining = source.aliases + 1;
+        }
+        holder = entry.copy;
+        if (--entry.remaining == 0) {
+            _aliases.erase(it);
+        }
+    });
+}
+
 Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
                           const std::vector<int>& slot_orders, int64_t cache_size,
                           int64_t delta_count, int64_t entry_max_bytes) {
@@ -94,40 +207,40 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     if (cache_bytes > effective_max_bytes) {
         return Status::OK();
     }
-    const size_t budget = effective_max_bytes - cache_bytes;
-    bool has_digests = false;
+    size_t budget = effective_max_bytes - cache_bytes;
+    DigestSnapshots digests;
     bool fits = false;
-    // Reject over-budget single- or multi-digest entries before copying blocks or digests.
-    RETURN_IF_CATCH_EXCEPTION(fits = QuantileState::cache_digests_fit(res, budget, &has_digests));
+    RETURN_IF_CATCH_EXCEPTION(fits = digests.fits(res, budget));
     if (!fits) {
         return Status::OK();
     }
 
     CacheResult cache_result;
-    // Staging shares the input holders. Only own_cache_digests copies their buffers.
-    for (auto& block_data : res) {
-        cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
-        ScopedMutableBlock scoped_mutable_block(cache_result.back().get());
-        auto& mutable_block = scoped_mutable_block.mutable_block();
-        RETURN_IF_ERROR(mutable_block.merge(*block_data));
-    }
-
-    // Charge each retained digest once to the entry, including aliases across blocks.
-    // Its buffers are already accounted by the cache allocator. Only the original
-    // estimate belongs in the LRU's manual value tracking.
-    std::shared_ptr<std::atomic<size_t>> digest_bytes;
-    if (has_digests) {
-        RETURN_IF_CATCH_EXCEPTION(
-                fits = QuantileState::own_cache_digests(cache_result, budget, digest_bytes));
-        if (!fits) {
-            return Status::OK();
+    for (const auto& block : res) {
+        auto& staged = cache_result.emplace_back(Block::create_unique());
+        staged->swap(block->clone_empty());
+        ScopedMutableBlock scoped(staged.get());
+        auto& output = scoped.mutable_block();
+        RETURN_IF_ERROR(output.merge(*block));
+        if (!digests.copies.empty()) {
+            RETURN_IF_CATCH_EXCEPTION(
+                    TDigestHolder::visit(output, 0, [&](TDigestHolder::Ptr& holder) {
+                        if (fits) {
+                            fits = digests.copy(holder, budget);
+                        }
+                    }));
+            if (!fits) {
+                return Status::OK();
+            }
         }
     }
-    const auto retained = digest_bytes ? digest_bytes->load(std::memory_order_relaxed) : 0;
-    const auto charge = cache_size + static_cast<int64_t>(retained);
+    digests.copies.clear();
+    // The LRU capacity includes the snapshots. Its manual tracker only charges
+    // the block estimate because the cache limiter already owns the snapshots.
+    const auto charge = static_cast<int64_t>(effective_max_bytes - budget);
     auto cache_value_ptr = std::make_unique<QueryCache::CacheValue>(
             version, std::move(cache_result), slot_orders, delta_count, charge);
-    cache_value_ptr->digest_bytes = std::move(digest_bytes);
+    cache_value_ptr->digest_bytes = std::move(digests.bytes);
 
     QueryCacheHandle handle(this, LRUCachePolicy::insert(key, cache_value_ptr.release(), charge,
                                                          cache_size, CachePriority::NORMAL));

@@ -24,7 +24,6 @@
 #include "core/column/column_fixed_length_object.h"
 #include "exec/common/agg_utils.h"
 #include "exec/operator/operator.h"
-#include "exprs/aggregate/aggregate_state_memory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vexpr_fwd.h"
 #include "runtime/runtime_profile.h"
@@ -597,8 +596,6 @@ void AggLocalState::make_nullable_output_key(Block* block) {
 }
 
 Status AggLocalState::merge_with_serialized_key_helper(Block* block) {
-    ScopedAggregateStateMemory memory(_shared_state->agg_arena_pool,
-                                      _shared_state->aggregate_data_container->private_state_bytes);
     SCOPED_TIMER(_merge_timer);
     SCOPED_PEAK_MEM(&_estimate_memory_usage);
 

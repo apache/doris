@@ -39,8 +39,6 @@
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris {
-class IColumn;
-
 class ReservedMemoryToken;
 class SlotDescriptor;
 class TabletSchema;
@@ -183,20 +181,16 @@ public:
     ~MemTable();
 
     int64_t tablet_id() const { return _tablet_id; }
-    int64_t write_memory_usage() const { return _mem_tracker->consumption(); }
-    int64_t task_memory_usage() const;
-    size_t memory_usage() const { return write_memory_usage() + task_memory_usage(); }
+    size_t memory_usage() const { return _mem_tracker->consumption(); }
     size_t get_flush_reserve_memory_size() const;
     // insert tuple from (row_pos) to (row_pos+num_rows)
     Status insert(const Block* block, const TabletAddRowsPayload& rows);
 
     void shrink_memtable_by_agg();
 
-    size_t append_memory_usage() const;
-    bool need_flush(size_t usage) const;
-    bool need_flush() const { return need_flush(memory_usage()); }
+    bool need_flush() const;
 
-    bool need_agg(size_t usage) const;
+    bool need_agg() const;
 
     Status to_block(std::unique_ptr<Block>* res);
 
@@ -253,9 +247,6 @@ private:
     std::shared_ptr<ResourceContext> _resource_ctx;
 
     std::shared_ptr<MemTracker> _mem_tracker;
-    struct QuantileMemory;
-    std::unique_ptr<QuantileMemory> _quantile_memory;
-    void _track_quantiles(size_t first_row, bool final = false);
 
     // Only the rows will be inserted into block can allocate memory from _arena.
     // In this way, we can make MemTable::memory_usage() to be more accurate, and eventually
@@ -288,7 +279,8 @@ private:
                           std::function<int(RowInBlock*, RowInBlock*)> cmp);
     template <bool is_final>
     void _finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, int row_pos);
-    void _add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* column, size_t row_pos);
+    void _add_aggregate_value(RowInBlock* dst, size_t cid, const MutableBlock& block,
+                              size_t row_pos);
     void _init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block);
     void _clear_row_agg(RowInBlock* row);
 

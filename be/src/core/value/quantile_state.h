@@ -21,8 +21,6 @@
 #include <stdint.h>
 
 #include <algorithm>
-#include <atomic>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -31,9 +29,9 @@
 
 namespace doris {
 
-class Block;
 class MutableBlock;
 class TDigest;
+struct TDigestHolder;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
 const static int QUANTILE_STATE_COMPRESSION_MIN = 32;
@@ -48,8 +46,6 @@ enum QuantileStateType {
 };
 
 class QuantileState {
-    struct TDigestHolder;
-
 public:
     QuantileState();
     explicit QuantileState(float compression);
@@ -58,41 +54,6 @@ public:
     // Charge the newly retained rows [first_row, end) to the current limiter.
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
-
-    // One cache source pins the snapshots across pulls. Only pending snapshots
-    // need a reader-local copy, shared until the last alias has been emitted.
-    class CacheReader {
-    public:
-        void copy_pending_digests(MutableBlock& output);
-
-    private:
-        struct Entry {
-            std::shared_ptr<TDigestHolder> copy;
-            size_t remaining;
-        };
-        std::map<const TDigestHolder*, Entry> _aliases;
-    };
-
-    // Fixed cost per cached snapshot, excluding shared_ptr bookkeeping.
-    static size_t cache_holder_bytes();
-
-    // Check whether the compact byte total of all distinct native digests fits
-    // the remaining entry budget without copying any digest buffers.
-    static bool cache_digests_fit(const std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
-                                  bool* has_digests = nullptr);
-
-    // Each distinct digest in an entry has one immutable snapshot. On failure to
-    // fit the budget, discard the unpublished blocks. The counter follows readers
-    // that keep a snapshot alive after eviction.
-    static bool own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
-                                  std::shared_ptr<std::atomic<size_t>>& digest_bytes);
-
-    // Observe retained capacity without pinning the digest or forcing a COW detach.
-    struct DigestMemory {
-        std::weak_ptr<std::atomic<size_t>> holder;
-        size_t bytes = 0;
-    };
-    DigestMemory digest_memory() const;
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;
@@ -118,7 +79,7 @@ public:
 private:
     // Copies share a digest until the first sample write. Concurrent const
     // operations are supported; mutating the same state requires exclusive access.
-    struct DigestCopies;
+    friend struct TDigestHolder;
     TDigest& _mutable_tdigest();
     void _add_to_digest(TDigest& digest, double value) const;
     size_t _explicit_limit() const;

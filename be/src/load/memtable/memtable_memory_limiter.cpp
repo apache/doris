@@ -367,24 +367,26 @@ void MemTableMemoryLimiter::_refresh_mem_tracker() {
     _queue_mem_usage = 0;
     _active_mem_usage = 0;
     _active_writers.clear();
-    int64_t write_bytes = 0;
     for (auto it = _writers.begin(); it != _writers.end();) {
         if (auto writer = it->lock()) {
-            const auto usage = writer->memory_usage();
-            write_bytes += usage.write_bytes;
-            _active_mem_usage += usage.by_type[MemType::ACTIVE];
-            _flush_mem_usage += usage.by_type[MemType::FLUSH];
-            _queue_mem_usage += usage.by_type[MemType::WRITE_FINISHED];
-            if (usage.by_type[MemType::ACTIVE] > 0) {
+            // The memtable is currently used by writer to insert blocks.
+            auto active_usage = writer->active_memtable_mem_consumption();
+            _active_mem_usage += active_usage;
+            if (active_usage > 0) {
                 _active_writers.push_back(writer);
             }
+
+            auto flush_usage = writer->mem_consumption(MemType::FLUSH);
+            _flush_mem_usage += flush_usage;
+
+            auto write_usage = writer->mem_consumption(MemType::WRITE_FINISHED);
+            _queue_mem_usage += write_usage;
             ++it;
         } else {
             *it = std::move(_writers.back());
             _writers.pop_back();
         }
     }
-    _write_bytes.store(write_bytes, std::memory_order_relaxed);
     _mem_usage = _active_mem_usage + _queue_mem_usage + _flush_mem_usage;
     g_memtable_active_memory.set_value(_active_mem_usage);
     g_memtable_write_memory.set_value(_queue_mem_usage);

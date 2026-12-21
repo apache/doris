@@ -1635,10 +1635,9 @@ TEST_F(QueryCacheOperatorTest, DistinctPendingHitsCopyOnOutput) {
         ASSERT_EQ(hit_block.rows(), kGroups);
         const auto& hits =
                 assert_cast<const ColumnQuantileState&>(*hit_block.get_by_position(0).column);
-        int64_t copied = 0;
-        for (const auto& hit : hits.get_data()) {
-            copied += hit.digest_memory().bytes;
-        }
+        const auto entry = source_local_state->_cache_decision->handle.get_cache_total_bytes();
+        const int64_t copied =
+                entry - hit_block.allocated_bytes() - kGroups * QueryCache::digest_holder_bytes();
         EXPECT_GT(copied, 0);
         EXPECT_EQ(copied, reader->consumption());
         EXPECT_EQ(copied, reader->peak_consumption());

@@ -23,9 +23,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -34,13 +32,10 @@
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_complex.h"
-#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/define_primitive_type.h"
-#include "core/value/quantile_state.h"
-#include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "load/delta_writer/delta_writer_context.h"
@@ -78,44 +73,6 @@ std::shared_ptr<RowInBlock[]> make_row_batch(size_t num_rows, RowFactory&& make_
 }
 
 } // namespace
-
-// Only the writer touches the columns. Pressure samplers can observe the last
-// external reference disappearing (e.g. the V2 sink recycles its block after
-// write returns) without touching the columns or keeping their buffers alive.
-struct MemTable::QuantileMemory {
-    using Holder = std::weak_ptr<std::atomic<size_t>>;
-    using Pending = DorisMap<Holder, size_t, std::owner_less<>>;
-    DorisVector<size_t> columns;
-    std::mutex mutex;
-    size_t exclusive_bytes = 0;
-    Pending pending;
-    DorisVector<Pending::iterator> recent;
-    Pending::iterator cursor = pending.end();
-
-    static size_t reclaimable(const Pending::value_type& entry) {
-        TEST_SYNC_POINT("MemTable::quantile_ownership_check");
-        const auto& [holder, refs] = entry;
-        // Check ownership before pinning the capacity for this single load. A
-        // concurrent fold may already have destroyed the old row.
-        if (holder.use_count() == refs) {
-            if (auto bytes = holder.lock()) {
-                return bytes->load(std::memory_order_relaxed);
-            }
-        }
-        return 0;
-    }
-
-    void promote(Pending::iterator it) {
-        const auto bytes = reclaimable(*it);
-        if (bytes != 0) {
-            exclusive_bytes += bytes;
-            if (cursor == it) {
-                ++cursor;
-            }
-            pending.erase(it);
-        }
-    }
-};
 
 MemTable::MemTable(int64_t tablet_id, std::shared_ptr<TabletSchema> tablet_schema,
                    const std::vector<SlotDescriptor*>* slot_descs, TupleDescriptor* tuple_desc,
@@ -160,17 +117,6 @@ void MemTable::_init_columns_offset_by_slot_descs(const std::vector<SlotDescript
         const auto& slots = tuple_desc->slots();
         for (int j = 0; j < slots.size(); ++j) {
             if (slot_desc->id() == slots[j]->id()) {
-                // A fixed partial update may omit columns in the middle. Register the
-                // projected position of native values for every key model. Serialized
-                // AGG_STATE<quantile_union> has a different physical type.
-                const auto cid = _column_offset.size();
-                if (cid >= _tablet_schema->num_key_columns() &&
-                    slots[j]->type()->get_primitive_type() == TYPE_QUANTILE_STATE) {
-                    if (!_quantile_memory) {
-                        _quantile_memory = std::make_unique<QuantileMemory>();
-                    }
-                    _quantile_memory->columns.push_back(cid);
-                }
                 _column_offset.emplace_back(j);
                 break;
             }
@@ -263,7 +209,6 @@ MemTable::~MemTable() {
         _vec_row_comparator.reset();
         _row_in_blocks.reset();
         _agg_functions.clear();
-        _quantile_memory.reset();
         _input_mutable_block.clear();
         _output_mutable_block.clear();
         // Reset the LSN sidecar to release its capacity tracked by the memtable tracker.
@@ -360,9 +305,6 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
         _row_in_blocks->emplace_back(row_batch, &row_batch[i]);
     }
 
-    if (_quantile_memory) {
-        _track_quantiles(cursor_in_mutableblock);
-    }
     _stat.raw_rows += num_rows;
     return Status::OK();
 }
@@ -399,8 +341,7 @@ void MemTable::_aggregate_two_row_with_sequence_map(MutableBlock& mutable_block,
         }
         for (auto cid : it.second) {
             if (cid < _num_columns) {
-                auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-                _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
+                _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
             }
         }
         if (sequence < _num_columns) {
@@ -439,8 +380,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
     if constexpr (!has_skip_bitmap_col) {
         DCHECK(_skip_bitmap_col_idx == -1);
         for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
-            auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
+            _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
         }
     } else {
         DCHECK(_skip_bitmap_col_idx != -1);
@@ -454,8 +394,7 @@ void MemTable::_aggregate_two_row_in_block(MutableBlock& mutable_block, RowInBlo
             if (cid != _skip_bitmap_col_idx && skip_bitmap.contains(col.unique_id())) {
                 continue;
             }
-            auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-            _add_aggregate_value(dst_row, cid, col_ptr, src_row->_row_pos);
+            _add_aggregate_value(dst_row, cid, mutable_block, src_row->_row_pos);
         }
     }
 }
@@ -624,8 +563,7 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
             row->remove_init_agg();
         } else {
             for (size_t i = _tablet_schema->num_key_columns(); i < _num_columns; ++i) {
-                _add_aggregate_value(row, i, _output_mutable_block.get_column_by_position(i).get(),
-                                     row_pos);
+                _add_aggregate_value(row, i, _output_mutable_block, row_pos);
             }
         }
     } else {
@@ -641,14 +579,15 @@ void MemTable::_finalize_one_row(RowInBlock* row, MutableBlock& mutable_block, i
     }
 }
 
-void MemTable::_add_aggregate_value(RowInBlock* dst, size_t cid, const IColumn* column,
+void MemTable::_add_aggregate_value(RowInBlock* dst, size_t cid, const MutableBlock& block,
                                     size_t row_pos) {
+    const auto* column = block.get_column_by_position(cid).get();
     auto* place = dst->agg_places(cid);
     // A native quantile may share its holder with the input and sibling tables.
     // Charge new COW buffers to this task, outside the per-table consumer. Serialized
     // AGG_STATE values have private accumulators and keep the normal write tracker.
-    if (UNLIKELY(_quantile_memory && std::binary_search(_quantile_memory->columns.begin(),
-                                                        _quantile_memory->columns.end(), cid))) {
+    if (UNLIKELY(block.get_datatype_by_position(cid)->get_primitive_type() ==
+                 TYPE_QUANTILE_STATE)) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_resource_ctx->memory_context()->mem_tracker());
         auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
         if (_active_task_reservation != nullptr) {
@@ -686,8 +625,7 @@ void MemTable::_init_row_for_agg(RowInBlock* row, MutableBlock& mutable_block) {
     // add() can allocate. Publish the row only after all states can be safely destroyed.
     row->init_agg_places(agg_mem, _offsets_of_aggregate_states.data());
     for (cid = first_value_column; cid < _num_columns; ++cid) {
-        auto* col_ptr = mutable_block.mutable_columns()[cid].get();
-        _add_aggregate_value(row, cid, col_ptr, row->_row_pos);
+        _add_aggregate_value(row, cid, mutable_block, row->_row_pos);
     }
 }
 void MemTable::_clear_row_agg(RowInBlock* row) {
@@ -871,100 +809,6 @@ void MemTable::_aggregate_for_flexible_partial_update_with_seq_col(
     }
 }
 
-void MemTable::_track_quantiles(size_t first_row, bool final) {
-    auto& memory = *_quantile_memory;
-    auto& block = final ? _output_mutable_block : _input_mutable_block;
-    // Allocate new nodes outside the sampling lock and under the write consumer.
-    QuantileMemory::Pending added;
-    size_t exclusive_bytes = 0;
-    const size_t rows = block.rows();
-    for (auto cid : memory.columns) {
-        const IColumn* column = block.get_column_by_position(cid).get();
-        if (const auto* nullable = check_and_get_column<ColumnNullable>(*column)) {
-            column = &nullable->get_nested_column();
-        }
-        const auto& states = assert_cast<const ColumnQuantileState&>(*column);
-        for (size_t i = first_row; i < rows; ++i) {
-            auto digest = states.get_element(i).digest_memory();
-            if (digest.holder.expired()) {
-                continue;
-            }
-            // Nonfinal shrink also refills the accumulator from its output row.
-            const size_t refs = !final && (*_row_in_blocks)[i]->has_init_agg() ? 2 : 1;
-            if (!final && digest.holder.use_count() == refs) {
-                // The row pins the holder. Read after the ownership check, in case a
-                // sibling finished compression and released it during registration.
-                exclusive_bytes += digest.holder.lock()->load(std::memory_order_relaxed);
-            } else {
-                added[digest.holder] += refs;
-            }
-        }
-    }
-
-    DorisVector<QuantileMemory::Pending::iterator> recent;
-    recent.reserve(final ? 0 : added.size());
-    std::lock_guard lock(memory.mutex);
-    if (first_row == 0) {
-        // A fold replaces all inputs. Keep live references for final output:
-        // segment sizing can still grow the buffers before I/O completes.
-        memory.pending.swap(added);
-        memory.cursor = memory.pending.end();
-        memory.exclusive_bytes = exclusive_bytes;
-        // Final output will never see another append. No polling list is needed.
-        if (!final) {
-            for (auto it = memory.pending.begin(); it != memory.pending.end(); ++it) {
-                recent.push_back(it);
-            }
-        }
-    } else {
-        // The sink usually releases the preceding batch between appends. Also
-        // revisit older aliases round-robin, bounded by the new row count even
-        // when a rollup keeps every previous batch shared.
-        for (auto it : memory.recent) {
-            memory.promote(it);
-        }
-        // Visit faster than the maximum insertion rate so the cursor wraps
-        // even when every new holder sorts after all the old ones.
-        const size_t budget =
-                std::min(memory.pending.size(), 2 * (rows - first_row) * memory.columns.size());
-        for (size_t i = 0; i < budget; ++i) {
-            if (memory.cursor == memory.pending.end()) {
-                memory.cursor = memory.pending.begin();
-            }
-            memory.promote(memory.cursor++);
-        }
-        while (!added.empty()) {
-            auto node = memory.pending.insert(added.extract(added.begin()));
-            if (!node.inserted) {
-                node.position->second += node.node.mapped();
-            }
-            recent.push_back(node.position);
-        }
-        memory.exclusive_bytes += exclusive_bytes;
-    }
-    memory.recent.swap(recent);
-}
-
-size_t MemTable::append_memory_usage() const {
-    // Only the writer folds entries into exclusive_bytes. Reuse this bounded
-    // sample for both shrink and flush instead of scanning all shared groups.
-    return write_memory_usage() + (_quantile_memory ? _quantile_memory->exclusive_bytes : 0);
-}
-
-int64_t MemTable::task_memory_usage() const {
-    if (!_quantile_memory) {
-        return 0;
-    }
-    auto& memory = *_quantile_memory;
-    std::lock_guard lock(memory.mutex);
-    size_t bytes = memory.exclusive_bytes;
-    // The independent pressure sampler also sees releases after the last append.
-    for (const auto& item : memory.pending) {
-        bytes += QuantileMemory::reclaimable(item);
-    }
-    return bytes;
-}
-
 void MemTable::shrink_memtable_by_agg() {
     ScopedInitThreadContext init_thread_context;
     auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
@@ -991,14 +835,11 @@ void MemTable::shrink_memtable_by_agg() {
     size_t same_keys_num = _sort();
     if (same_keys_num != 0) {
         (_skip_bitmap_col_idx == -1) ? _aggregate<false, false>() : _aggregate<false, true>();
-        if (_quantile_memory) {
-            _track_quantiles(0);
-        }
     }
-    _last_agg_pos = append_memory_usage();
+    _last_agg_pos = memory_usage();
 }
 
-bool MemTable::need_flush(size_t usage) const {
+bool MemTable::need_flush() const {
     DBUG_EXECUTE_IF("MemTable.need_flush", { return true; });
     auto max_size = _adaptive_write_buffer_size();
     if (_partial_update_mode == UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS) {
@@ -1008,7 +849,7 @@ bool MemTable::need_flush(size_t usage) const {
         max_size = max_size > min_buffer_size ? max_size : min_buffer_size;
     }
 
-    if (usage >= max_size) {
+    if (memory_usage() >= max_size) {
         g_flush_cuz_memtable_full << 1;
         return true;
     }
@@ -1037,10 +878,10 @@ int64_t MemTable::_adaptive_write_buffer_size() const {
     return config::write_buffer_size * factor;
 }
 
-bool MemTable::need_agg(size_t usage) const {
+bool MemTable::need_agg() const {
     if (_keys_type == KeysType::AGG_KEYS) {
         auto max_size = _last_agg_pos + config::write_buffer_size_for_agg;
-        return usage >= max_size;
+        return memory_usage() >= max_size;
     }
     return false;
 }
@@ -1070,10 +911,6 @@ Status MemTable::_to_block(std::unique_ptr<Block>* res) {
         }
     } else {
         (_skip_bitmap_col_idx == -1) ? _aggregate<true, false>() : _aggregate<true, true>();
-        // A final fold can retire many large input digests before segment I/O.
-        if (_quantile_memory) {
-            _track_quantiles(0, true);
-        }
     }
     if (_keys_type == KeysType::UNIQUE_KEYS && _enable_unique_key_mow &&
         !_tablet_schema->cluster_key_uids().empty()) {

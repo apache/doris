@@ -19,7 +19,6 @@
 
 #include <stdint.h>
 
-#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -59,10 +58,6 @@ public:
 
     int64_t mem_usage() const { return _mem_usage; }
 
-    // Only these bytes are additive to task trackers. The flush estimate also
-    // includes detached quantile buffers already charged to the owning task.
-    int64_t write_memory_usage() const { return _write_bytes.load(std::memory_order_relaxed); }
-
     bool soft_limit_reached() { return _soft_limit_reached(); }
 
 private:
@@ -78,7 +73,6 @@ private:
     void _refresh_mem_tracker();
     std::mutex _lock;
     std::condition_variable _hard_limit_end_cond;
-    std::atomic<int64_t> _write_bytes {0};
     int64_t _mem_usage = 0;
     int64_t _flush_mem_usage = 0;
     int64_t _queue_mem_usage = 0;

@@ -337,7 +337,7 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
 static Block read_cache_hit(const Block& cached) {
     auto output = MutableBlock::build_mutable_block(cached.clone_empty());
     THROW_IF_ERROR(output.merge(cached));
-    QuantileState::CacheReader reader;
+    QueryCache::DigestReader reader;
     reader.copy_pending_digests(output);
     return output.to_block();
 }
@@ -377,7 +377,7 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
         }
         // Only the unprocessed centroids have allocated storage in a compact copy.
         const auto producer_before_insert = producer->consumption();
-        digest_bytes = 4096 * sizeof(Centroid) + QuantileState::cache_holder_bytes();
+        digest_bytes = 4096 * sizeof(Centroid) + QueryCache::digest_holder_bytes();
 
         const auto charge = block_bytes + digest_bytes;
         ASSERT_TRUE(cache->insert("quantiles", 1, input, {0}, block_bytes, 0, charge - 1).ok());
@@ -508,16 +508,16 @@ TEST_F(QueryCacheTest, DistinctSmallSnapshotBudget) {
     input.emplace_back(std::move(block));
     ASSERT_TRUE(cache->insert("small", 1, input, {0}, bytes).ok());
     const auto retained = tracker->consumption() - baseline;
-    EXPECT_EQ(retained, buffers + groups * QuantileState::cache_holder_bytes());
+    EXPECT_EQ(retained, buffers + groups * QueryCache::digest_holder_bytes());
     EXPECT_GT(retained, buffers);
     cache->prune_all(true);
     EXPECT_EQ(baseline, tracker->consumption());
-    EXPECT_FALSE(QuantileState::cache_digests_fit(input, retained - 1));
-    EXPECT_TRUE(QuantileState::cache_digests_fit(input, retained));
     const int64_t exact = bytes + retained;
     ASSERT_TRUE(cache->insert("small", 2, input, {0}, bytes, 0, exact - 1).ok());
     EXPECT_EQ(0, cache->get_usage());
+    EXPECT_EQ(baseline, tracker->consumption());
     ASSERT_TRUE(cache->insert("small", 2, input, {0}, bytes, 0, exact).ok());
+    EXPECT_EQ(baseline + retained, tracker->consumption());
     QueryCacheHandle hit;
     ASSERT_TRUE(cache->lookup("small", 2, &hit));
     EXPECT_EQ(exact, hit.get_cache_total_bytes());
@@ -591,7 +591,7 @@ TEST_F(QueryCacheTest, SkipUncacheableQuantilesBeforeAllocation) {
     Defer restore {[&] { tracker->set_limit(previous_limit); }};
     // The column fits, but allocating even one pending digest would fail.
     tracker->set_limit(baseline + 4096);
-    const int64_t charge = bytes + 4096 * sizeof(Centroid) + QuantileState::cache_holder_bytes();
+    const int64_t charge = bytes + 4096 * sizeof(Centroid) + QueryCache::digest_holder_bytes();
     std::thread writer([&] {
         EXPECT_TRUE(cache->insert("zero", 1, input, {0}, bytes, 0, bytes).ok());
         EXPECT_TRUE(cache->insert("short", 1, input, {0}, bytes, 0, charge - 1).ok());
@@ -635,7 +635,7 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
     };
 
     const int64_t one_digest =
-            4096 * static_cast<int64_t>(sizeof(Centroid)) + QuantileState::cache_holder_bytes();
+            4096 * static_cast<int64_t>(sizeof(Centroid)) + QueryCache::digest_holder_bytes();
     int64_t two_bytes = 0;
     auto two_input = make_multi_digest_input(2, &two_bytes);
     int64_t three_bytes = 0;
@@ -711,7 +711,7 @@ TEST_F(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
                    std::make_shared<DataTypeArray>(std::make_shared<DataTypeQuantileState>()),
                    "a"});
     const auto bytes = static_cast<int64_t>(block->allocated_bytes());
-    const int64_t charge = bytes + 4096 * sizeof(Centroid) + QuantileState::cache_holder_bytes();
+    const int64_t charge = bytes + 4096 * sizeof(Centroid) + QueryCache::digest_holder_bytes();
     ASSERT_TRUE(cache->insert("array", 1, input, {0}, bytes, 0, charge).ok());
     QueryCacheHandle old;
     ASSERT_TRUE(cache->lookup("array", 1, &old));
@@ -1003,8 +1003,7 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
     }
     // A hit shares the processed first row and copies the pending second row.
     const auto header = sizeof(float) + sizeof(uint8_t) + TDigest(2048).serialized_size();
-    const int64_t held =
-            rows[0].get_serialized_size() - header + QuantileState::cache_holder_bytes();
+    const int64_t held = rows[0].get_serialized_size() - header + QueryCache::digest_holder_bytes();
     auto block = Block::create_unique();
     block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
     const auto bytes = static_cast<int64_t>(block->allocated_bytes());

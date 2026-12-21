@@ -216,7 +216,7 @@ std::string CacheSourceLocalState::debug_string(int indentation_level) const {
 // The input stays available for incremental write-back. Only a cache hit needs
 // reader-local copies of pending digests in the output.
 static Status copy_cache_output(const Block& input, Block* output,
-                                QuantileState::CacheReader* reader = nullptr) {
+                                QueryCache::DigestReader* reader = nullptr) {
     if (output->columns() == 0) {
         *output = input.clone_empty();
     }

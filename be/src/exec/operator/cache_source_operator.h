@@ -21,7 +21,6 @@
 #include <memory>
 
 #include "common/status.h"
-#include "core/value/quantile_state.h"
 #include "exec/operator/operator.h"
 #include "runtime/query_cache/query_cache.h"
 
@@ -89,7 +88,7 @@ private:
     std::vector<BlockUPtr>* _hit_cache_results = nullptr;
     std::vector<int> _hit_cache_column_orders;
     int _hit_cache_pos = 0;
-    QuantileState::CacheReader _quantile_reader;
+    QueryCache::DigestReader _quantile_reader;
 };
 
 class CacheSourceOperatorX final : public OperatorX<CacheSourceLocalState> {

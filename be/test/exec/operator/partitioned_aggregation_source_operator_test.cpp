@@ -23,7 +23,6 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
-#include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/common/agg_utils.h"
 #include "exec/operator/aggregation_sink_operator.h"
@@ -36,9 +35,7 @@
 #include "exec/pipeline/shared_state.h"
 #include "runtime/fragment_mgr.h"
 #include "testutil/column_helper.h"
-#include "testutil/mock/mock_agg_fn_evaluator.h"
 #include "testutil/mock/mock_runtime_state.h"
-#include "testutil/mock/mock_slot_ref.h"
 
 namespace doris {
 class PartitionedAggregationSourceOperatorTest : public testing::Test {
@@ -753,101 +750,6 @@ TEST_F(PartitionedAggregationSourceOperatorTest, RevocableMemSizeWithLargeBlocks
     local_state->_current_partition.spill_file = spill_file;
 
     EXPECT_EQ(source_operator->revocable_mem_size(_helper.runtime_state.get()), block_bytes);
-}
-
-TEST_F(PartitionedAggregationSourceOperatorTest, PercentileBuffersAreRevocableAfterRecovery) {
-    auto [source, sink] = _helper.create_operators();
-    auto* state = _helper.runtime_state.get();
-    const auto plan = _helper.create_test_plan_node();
-    ASSERT_TRUE(source->init(plan, state).ok());
-    ASSERT_TRUE(source->prepare(state).ok());
-    ASSERT_TRUE(sink->init(plan, state).ok());
-    ASSERT_TRUE(sink->prepare(state).ok());
-
-    // Use the helper's single INT key and a real percentile evaluator in place of SUM.
-    auto type = std::make_shared<DataTypeFloat64>();
-    auto key = std::make_shared<DataTypeInt32>();
-    auto& inner = *sink->_agg_sink_operator;
-    inner._probe_expr_ctxs = MockSlotRef::create_mock_contexts(2, key);
-    inner._aggregate_evaluators = {
-            create_agg_fn(*_helper.obj_pool, "percentile_approx", {type, type}, type, false)};
-    inner._total_size_of_aggregate_states = 0;
-    ASSERT_TRUE(inner._calc_aggregate_evaluators().ok());
-    auto shared = std::dynamic_pointer_cast<PartitionedAggSharedState>(sink->create_shared_state());
-    shared->create_source_dependency(source->operator_id(), source->node_id(), "percentile");
-    LocalSinkStateInfo info {.task_idx = 0,
-                             .parent_profile = _helper.operator_profile.get(),
-                             .sender_id = 0,
-                             .shared_state = shared.get(),
-                             .shared_state_map = {},
-                             .tsink = {}};
-    ASSERT_TRUE(sink->setup_local_state(state, info).ok());
-    auto* sink_local = static_cast<PartitionedAggSinkLocalState*>(state->get_sink_local_state());
-    ASSERT_TRUE(sink_local->open(state).ok());
-    auto& agg = *shared->_in_mem_shared_state;
-    auto push = [&] {
-        auto values = ColumnFloat64::create();
-        auto quantiles = ColumnFloat64::create();
-        auto keys = ColumnInt32::create();
-        for (int i = 0; i < 4096; ++i) {
-            keys->insert_value(i % 4);
-            values->insert_value(i);
-            quantiles->insert_value(0.5);
-        }
-        Block block;
-        block.insert({std::move(values), type, "v"});
-        block.insert({std::move(quantiles), type, "q"});
-        block.insert({std::move(keys), key, "k"});
-        return sink->sink(state, &block, false);
-    };
-    ASSERT_TRUE(push().ok());
-    EXPECT_EQ(0, sink->revocable_mem_size(state));
-    for (int i = 1; i < 32; ++i) {
-        ASSERT_TRUE(push().ok());
-    }
-    const auto minimum = state->spill_min_revocable_mem();
-    EXPECT_GT(sink->revocable_mem_size(state), minimum);
-    ASSERT_EQ(4, agg.aggregate_data_container->total_count());
-
-    // Preserve a serialized partition, then use the actual source merge path.
-    auto* eval = agg.aggregate_evaluators.front();
-    auto values = eval->create_serialize_column();
-    auto keys = ColumnInt32::create();
-    for (auto it = agg.aggregate_data_container->begin(); it != agg.aggregate_data_container->end();
-         ++it) {
-        keys->insert_value(it.get_key<int32_t>());
-        eval->serialize_without_key_to_column(it.get_aggregate_data(), *values);
-    }
-    Block recovered;
-    recovered.insert({std::move(keys), key, "k"});
-    recovered.insert({std::move(values), eval->get_serialized_type(), "v"});
-    ASSERT_TRUE(inner.reset_hash_table(sink_local->_runtime_state.get()).ok());
-    EXPECT_EQ(0, sink->revocable_mem_size(state));
-    EXPECT_EQ(0, agg.aggregate_data_container->memory_usage());
-
-    shared->_is_spilled = true;
-    LocalStateInfo source_info {.parent_profile = _helper.operator_profile.get(),
-                                .scan_ranges = {},
-                                .shared_state = shared.get(),
-                                .shared_state_map = {},
-                                .task_idx = 0};
-    ASSERT_TRUE(source->setup_local_state(state, source_info).ok());
-    auto* local =
-            static_cast<PartitionedAggLocalState*>(state->get_local_state(source->operator_id()));
-    ASSERT_TRUE(local->open(state).ok());
-    ASSERT_TRUE(ExecEnv::GetInstance()
-                        ->spill_file_mgr()
-                        ->create_spill_file("ut/revocable_percentile",
-                                            local->_current_partition.spill_file)
-                        .ok());
-    ASSERT_TRUE(source->_agg_source_operator
-                        ->merge_with_serialized_key_helper(local->_runtime_state.get(), &recovered)
-                        .ok());
-    EXPECT_GT(source->revocable_mem_size(state), minimum);
-    ASSERT_TRUE(source->_agg_source_operator->reset_hash_table(local->_runtime_state.get()).ok());
-    EXPECT_EQ(0, source->revocable_mem_size(state));
-    ASSERT_TRUE(source->close(state).ok());
-    ASSERT_TRUE(sink->close(state, Status::OK()).ok());
 }
 
 // Spilled + valid spill_file + aggregate_data_container (>1MB) → returns container bytes.

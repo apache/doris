@@ -219,9 +219,7 @@ public:
     AggregateDataContainer(size_t size_of_key, size_t size_of_aggregate_states)
             : _size_of_key(size_of_key), _size_of_aggregate_states(size_of_aggregate_states) {}
 
-    // Group reset replaces the container and retires both parts together.
-    size_t private_state_bytes = 0;
-    int64_t memory_usage() const { return _arena_pool.size() + private_state_bytes; }
+    int64_t memory_usage() const { return _arena_pool.size(); }
 
     template <typename KeyType>
     AggregateDataPtr append_data(const KeyType& key) {

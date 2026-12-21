@@ -898,9 +898,13 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
     auto* memtable_limiter = ExecEnv::GetInstance()->memtable_memory_limiter();
     while (true) {
         bool is_exceed_soft_mem_limit = GlobalMemoryArbitrator::is_exceed_soft_mem_limit();
-        // Detached quantile buffers count toward flush pressure, but the LOAD
-        // tracker already includes them. Add only the separate write allocation.
-        const int64_t memtable_mem = memtable_limiter ? memtable_limiter->write_memory_usage() : 0;
+        int64_t memtable_mem =
+                (memtable_limiter != nullptr && memtable_limiter->mem_tracker() != nullptr)
+                        ? memtable_limiter->mem_tracker()->consumption()
+                        : 0;
+        // Note: Memtable memory is not included in load memory statistics (MemoryProfile::load_current_usage())
+        // for performance and memory control complexity reasons. Therefore, we explicitly add memtable memory
+        // consumption here to ensure accurate back pressure decisions and prevent OOM during heavy loads.
         auto current_load_mem_value = MemoryProfile::load_current_usage() + memtable_mem;
         bool mem_limit_exceeded = is_exceed_soft_mem_limit ||
                                   current_load_mem_value > _load_mem_limit ||

@@ -27,7 +27,6 @@
 #include "common/exception.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
-#include "core/column/column_vector.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
@@ -120,14 +119,13 @@ struct StreamingAggOperatorTest : public testing::Test {
 
     ObjectPool pool;
 
-    Status open_agg(const std::string& name, const DataTypes& args, DataTypePtr result,
-                    const DataTypes& keys) {
+    Status open_sum(DataTypePtr input, DataTypePtr result, const DataTypes& keys) {
         op = std::make_shared<MockStreamingAggOperatorX>(true);
-        DataTypes inputs = args;
+        DataTypes inputs {input};
         inputs.insert(inputs.end(), keys.begin(), keys.end());
         child_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(inputs, &pool));
         op->_aggregate_evaluators.push_back(
-                create_agg_fn(pool, name, args, result, args[0]->is_nullable()));
+                create_agg_fn(pool, "sum", {input}, result, input->is_nullable()));
         op->_pool = &pool;
         op->_needs_finalize = false;
 
@@ -136,8 +134,8 @@ struct StreamingAggOperatorTest : public testing::Test {
         }
         RETURN_IF_ERROR(op->prepare(state.get()));
         for (size_t key = 0; key < keys.size(); ++key) {
-            op->_probe_expr_ctxs.push_back(MockSlotRef::create_mock_context(
-                    static_cast<int>(key + args.size()), keys[key]));
+            op->_probe_expr_ctxs.push_back(
+                    MockSlotRef::create_mock_context(static_cast<int>(key + 1), keys[key]));
         }
         auto local = std::make_unique<MockStreamingAggLocalState>(state.get(), op.get());
         LocalStateInfo info {.parent_profile = &profile,
@@ -151,45 +149,7 @@ struct StreamingAggOperatorTest : public testing::Test {
         state->emplace_local_state(op->operator_id(), std::move(local));
         return local_state->open(state.get());
     }
-
-    Status open_sum(DataTypePtr input, DataTypePtr result, const DataTypes& keys) {
-        return open_agg("sum", {input}, result, keys);
-    }
 };
-
-TEST_F(StreamingAggOperatorTest, PercentileCapacityTriggersPassthrough) {
-    auto type = std::make_shared<DataTypeFloat64>();
-    ASSERT_TRUE(
-            open_agg("percentile_approx", {type, type}, type, {std::make_shared<DataTypeInt64>()})
-                    .ok());
-    local_state->use_real_decision = true;
-    state->set_enable_spill(true);
-    state->get_query_ctx()->resource_ctx()->memory_context()->set_mem_limit(1LL << 30);
-    auto push = [&](int count) {
-        auto values = ColumnFloat64::create();
-        auto quantiles = ColumnFloat64::create();
-        auto keys = ColumnInt64::create();
-        values->get_data().resize_fill(count, 10);
-        quantiles->get_data().resize_fill(count, 0.5);
-        keys->get_data().resize_fill(count, 1);
-        Block block;
-        block.insert({std::move(values), type, "v"});
-        block.insert({std::move(quantiles), type, "q"});
-        block.insert({std::move(keys), std::make_shared<DataTypeInt64>(), "k"});
-        return op->push(state.get(), &block, false);
-    };
-    ASSERT_TRUE(push(1).ok());
-    ASSERT_EQ(1, local_state->_get_hash_table_size());
-    const auto initial = local_state->_memory_usage();
-    op->_spill_streaming_agg_mem_limit = initial + 4096;
-    ASSERT_TRUE(push(4096).ok());
-    ASSERT_EQ(0, local_state->_pre_aggregated_block->rows());
-    EXPECT_GT(local_state->_memory_usage(), initial + 4096);
-    ASSERT_TRUE(push(3).ok());
-    EXPECT_EQ(3, local_state->_pre_aggregated_block->rows());
-    EXPECT_EQ(1, local_state->_get_hash_table_size());
-    ASSERT_TRUE(local_state->close(state.get()).ok());
-}
 
 TEST_F(StreamingAggOperatorTest, AdjacentDecimalSumRunsCountAllBypassedInput) {
     using Results = std::map<int64_t, std::optional<std::string>>;

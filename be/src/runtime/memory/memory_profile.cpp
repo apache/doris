@@ -280,11 +280,11 @@ void MemoryProfile::refresh_memory_overview_profile() {
     COUNTER_SET(_jvm_heap_memory_usage_counter, jvm_heap_bytes);
     COUNTER_SET(_jvm_non_heap_memory_usage_counter, jvm_non_heap_bytes);
 
-    // Task totals already include task-owned buffers retained by MemTables.
-    const auto write_bytes =
-            ExecEnv::GetInstance()->memtable_memory_limiter()->write_memory_usage();
-    COUNTER_SET(_memtable_memory_usage_counter, write_bytes);
-    all_tracked_mem_sum += write_bytes;
+    // Memtable memory is not included in the memory the load tasks. Because actually it is a buffer.
+    COUNTER_SET(_memtable_memory_usage_counter,
+                ExecEnv::GetInstance()->memtable_memory_limiter()->mem_tracker()->consumption());
+    all_tracked_mem_sum +=
+            ExecEnv::GetInstance()->memtable_memory_limiter()->mem_tracker()->consumption();
 
     COUNTER_SET(_tracked_memory_usage_counter, all_tracked_mem_sum);
     memory_all_tracked_sum_bytes << all_tracked_mem_sum - memory_all_tracked_sum_bytes.get_value();

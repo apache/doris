@@ -41,7 +41,6 @@
 #include "core/pod_array_fwd.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
-#include "exprs/aggregate/aggregate_state_memory.h"
 #include "util/percentile_util.h"
 #include "util/tdigest.h"
 
@@ -76,22 +75,6 @@ inline void check_percentile_array_column_type(const IAggregateFunction& functio
                 function.get_name(), index, nullable_column->get_nested_column().get_name()));
     }
 }
-
-// Only the destination survives a grouped add or merge. In particular, counting
-// allocations during deserialize would also charge the temporary right-hand side.
-class ScopedPercentileCapacity {
-public:
-    ScopedPercentileCapacity(Arena& arena, const std::unique_ptr<TDigest>& digest)
-            : _arena(arena), _digest(digest), _before(bytes()) {}
-    ~ScopedPercentileCapacity() { ScopedAggregateStateMemory::update(_arena, _before, bytes()); }
-
-private:
-    size_t bytes() const { return _digest ? _digest->allocated_bytes() : 0; }
-
-    Arena& _arena;
-    const std::unique_ptr<TDigest>& _digest;
-    size_t _before;
-};
 
 struct PercentileApproxState {
     static constexpr double INIT_QUANTILE = -1.0;
@@ -205,8 +188,7 @@ public:
     void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
     void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
-               Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+               Arena&) const override {
         this->data(place).merge(this->data(rhs));
     }
 
@@ -235,8 +217,7 @@ public:
             : AggregateFunctionPercentileApproxBase<AggregateFunctionPercentileApproxTwoParams>(
                       argument_types_) {}
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+             Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         const auto& quantile =
@@ -263,8 +244,7 @@ public:
             : AggregateFunctionPercentileApproxBase<AggregateFunctionPercentileApproxThreeParams>(
                       argument_types_) {}
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+             Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         const auto& quantile =
@@ -296,8 +276,7 @@ public:
                       AggregateFunctionPercentileApproxWeightedThreeParams>(argument_types_) {}
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+             Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         const auto& weight =
@@ -328,8 +307,7 @@ public:
             : AggregateFunctionPercentileApproxBase<
                       AggregateFunctionPercentileApproxWeightedFourParams>(argument_types_) {}
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+             Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         const auto& weight =
@@ -493,8 +471,7 @@ public:
     }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
-             Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+             Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         _add_values(this->data(place), &sources.get_data()[row_num], 1, columns,
@@ -502,8 +479,7 @@ public:
     }
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
-                                Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+                                Arena&) const override {
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
         DCHECK_EQ(sources.get_data().size(), batch_size);
@@ -511,8 +487,7 @@ public:
     }
 
     void add_batch_range(size_t batch_begin, size_t batch_end, AggregateDataPtr place,
-                         const IColumn** columns, Arena& arena, bool has_null) override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+                         const IColumn** columns, Arena&, bool has_null) override {
         DCHECK(!has_null);
         const auto& sources =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[0]);
@@ -531,8 +506,7 @@ public:
     void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
     void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
-               Arena& arena) const override {
-        ScopedPercentileCapacity capacity(arena, this->data(place).digest);
+               Arena&) const override {
         this->data(place).merge(this->data(rhs));
     }
 
