@@ -29,6 +29,7 @@
 #include <type_traits>
 
 #include "common/status.h"
+#include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
@@ -662,13 +663,26 @@ private:
             block.replace_by_position(result, result_col.type->create_column());
             return Status::OK();
         }
-        // Short-circuit all-NULL arguments before unpacking ColumnViews or calling Impl::apply
-        // (e.g. std::gcd/std::lcm abort on INT_MIN even if the other operand were replaced with 0).
-        for (auto arg : arguments) {
-            if (block.get_by_position(arg).column->only_null()) {
-                block.replace_by_position(
-                        result, result_col.type->create_column_const(input_rows_count, Field()));
-                return Status::OK();
+        // Collect the map state once for both loop selection and wrap_in_nullable.
+        const bool result_nullable = result_col.type->is_nullable();
+        NullableColumnInfos nullable_column_infos;
+        bool has_null = false;
+        if (result_nullable) {
+            nullable_column_infos.resize(block.columns());
+            for (auto arg : arguments) {
+                const auto& input = block.get_by_position(arg);
+                if (!input.type->is_nullable()) {
+                    continue;
+                }
+                auto& info = nullable_column_infos[arg];
+                info = input.get_nullable_column_info();
+                // An all-NULL operand makes every pair NULL, even (NULL, INT_MIN).
+                if (info.only_null) {
+                    block.replace_by_position(result, result_col.type->create_column_const(
+                                                              input_rows_count, Field()));
+                    return Status::OK();
+                }
+                has_null |= info.has_null;
             }
         }
 
@@ -679,21 +693,27 @@ private:
 
         auto res_column = column_type::create(input_rows_count);
         auto& res_data = res_column->get_data();
-        const bool result_nullable = result_col.type->is_nullable();
 
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            // Skip rows where either operand is NULL so masked payloads (and valid INT_MIN paired
-            // with NULL) never reach std::gcd/std::lcm.
-            if (result_nullable && (left_view.is_null_at(i) || right_view.is_null_at(i))) {
-                res_data[i] = cpp_type {};
-                continue;
+        // Nullable columns with all-zero maps need no per-row NULL checks.
+        if (!has_null) {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
             }
-            res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
+        } else {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                // Never pass a masked payload or INT_MIN paired with NULL to gcd/lcm.
+                if (left_view.is_null_at(i) || right_view.is_null_at(i)) {
+                    res_data[i] = cpp_type {};
+                    continue;
+                }
+                res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
+            }
         }
 
         if (result_nullable) {
-            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_column)),
-                                                               block, arguments, input_rows_count));
+            block.replace_by_position(
+                    result, wrap_in_nullable(ColumnPtr(std::move(res_column)), block, arguments,
+                                             nullable_column_infos, input_rows_count));
         } else {
             block.replace_by_position(result, std::move(res_column));
         }

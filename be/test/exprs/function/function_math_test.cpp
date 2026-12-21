@@ -1412,6 +1412,49 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
     {
         const auto min_int64 = std::numeric_limits<int64_t>::min();
         for (const std::string func_name : {"gcd", "lcm"}) {
+            // Nullable inputs with all-zero maps still need a full-length nullable result.
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({12, 9}, {0, 0});
+            auto right = ColumnHelper::create_nullable_column<DataTypeInt64>({18, 8}, {0, 0});
+            ColumnPtr left_const = ColumnConst::create(
+                    ColumnHelper::create_nullable_column<DataTypeInt64>({12}, {0}), 2);
+            ColumnPtr right_const = ColumnConst::create(
+                    ColumnHelper::create_nullable_column<DataTypeInt64>({18}, {0}), 2);
+            auto check_no_nulls = [&](const ColumnPtr& a, const ColumnPtr& b, Int64 second_gcd,
+                                      Int64 second_lcm) {
+                Block block;
+                Status st = run_binary(func_name, a, nullable_int64_type, b, nullable_int64_type,
+                                       nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                const auto& res = *block.get_by_position(2).column;
+                ASSERT_TRUE(res.is_nullable());
+                ASSERT_EQ(res.size(), 2);
+                ASSERT_FALSE(res.is_null_at(0));
+                ASSERT_FALSE(res.is_null_at(1));
+                EXPECT_EQ(res[0].get<TYPE_BIGINT>(), func_name == "gcd" ? 6 : 36);
+                EXPECT_EQ(res[1].get<TYPE_BIGINT>(), func_name == "gcd" ? second_gcd : second_lcm);
+            };
+            ASSERT_NO_FATAL_FAILURE(check_no_nulls(left, right, 1, 72));
+            ASSERT_NO_FATAL_FAILURE(check_no_nulls(left_const, right, 4, 24));
+            ASSERT_NO_FATAL_FAILURE(check_no_nulls(left, right_const, 9, 18));
+            ASSERT_NO_FATAL_FAILURE(check_no_nulls(left_const, right_const, 6, 36));
+
+            // Only the right map contributes; an empty left map must not select the unmasked loop.
+            {
+                auto masked_right =
+                        ColumnHelper::create_nullable_column<DataTypeInt64>({18, 8}, {0, 1});
+                Block block;
+                Status st = run_binary(func_name, left, nullable_int64_type, masked_right,
+                                       nullable_int64_type, nullable_int64_type, block);
+                ASSERT_TRUE(st.ok()) << func_name << ": " << st.to_string();
+                const auto& res =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+                EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                          block.get_by_position(1).get_nullable_null_map_column().get());
+                EXPECT_TRUE(res.is_null_at(1));
+                EXPECT_EQ(assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data()[1],
+                          0);
+            }
+
             // Vector-vector: masked INT64_MIN under NULL and valid non-NULL INT64_MIN paired with
             // NULL on the opposite side; shared input storage must remain untouched.
             {
