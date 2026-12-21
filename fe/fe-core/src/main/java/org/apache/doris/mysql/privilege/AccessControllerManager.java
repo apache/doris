@@ -42,12 +42,14 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 
 /**
  * AccessControllerManager is the entry point of privilege authentication.
@@ -262,6 +264,28 @@ public class AccessControllerManager {
     public boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted) {
         boolean hasGlobal = checkGlobalPriv(currentUser, wanted);
         return getAccessControllerOrDefault(ctl).checkTblPriv(hasGlobal, currentUser, ctl, db, tbl, wanted);
+    }
+
+    /** Table authorization for ordinary REPLACE TABLE in the internal catalog. */
+    public boolean checkReplaceTableAlterPriv(ConnectContext ctx, String db, String table) {
+        if (ctx.isSkipAuth()) {
+            return true;
+        }
+        String catalog = InternalCatalog.INTERNAL_CATALOG_NAME;
+        UserIdentity user = ctx.getCurrentUserIdentity();
+        boolean hasGlobal = checkGlobalPriv(user, PrivPredicate.ALTER);
+        CatalogAccessController controller = getAccessControllerOrDefault(catalog);
+        if (controller.getClass() != InternalAccessController.class) {
+            return controller.checkTblPriv(hasGlobal, user, catalog, db, table, PrivPredicate.ALTER);
+        }
+        // Match Database.getTableNullable's lookup key without consulting the directory under Auth's lock.
+        Locale locale = Locale.getDefault();
+        UnaryOperator<String> tableNameKey = Env.isStoredTableNamesLowerCase()
+                || Env.isTableNamesCaseInsensitive() ? name -> name.toLowerCase(locale)
+                : UnaryOperator.identity();
+        boolean hasTable = ((InternalAccessController) controller)
+                .checkTblPriv(user, catalog, db, table, PrivPredicate.ALTER, tableNameKey);
+        return hasGlobal || hasTable;
     }
 
     // ==== Column ====
