@@ -951,12 +951,12 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
     // Check if path is prefix, example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
     // Or access root path. If sparse stats reached the configured limit, an exact sparse path can
     // still have unrecorded sparse children such as a.b.c.
-    bool has_prefix_path = false;
-    RETURN_IF_ERROR(
-            _has_prefix_path_unlocked(relative_path, &has_prefix_path, opt->stats, &opt->io_ctx));
-    const bool sparse_stats_may_have_unrecorded_children =
-            exceeded_sparse_column_limit && existed_in_sparse_column;
-    if (has_prefix_path || sparse_stats_may_have_unrecorded_children) {
+    bool use_hierarchical = exceeded_sparse_column_limit && existed_in_sparse_column;
+    if (!use_hierarchical) {
+        RETURN_IF_ERROR(_has_prefix_path_unlocked(relative_path, &use_hierarchical, opt->stats,
+                                                  &opt->io_ctx));
+    }
+    if (use_hierarchical) {
         // Example {"b" : {"c":456,"e":7.111}}
         // b.c is sparse column, b.e is subcolumn, so b is both the prefix of sparse column and
         // subcolumn
