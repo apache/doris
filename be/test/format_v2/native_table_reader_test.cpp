@@ -7742,6 +7742,64 @@ TEST(NativeTableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault)
     std::filesystem::remove_all(test_dir);
 }
 
+TEST(NativeTableReaderTest, PrunesRowGroupBesidePresenceOnlyStruct) {
+    const doris::test::ScopedTempDirectory dir("table_reader_test");
+    const auto path = (dir.path() / "presence.parquet").string();
+    const auto ids = build_int32_array({1, 2, 42, 43});
+    // Only the last parent is null. The predicate skips the first two rows as one group.
+    const auto parents = arrow::StructArray::Make(
+            {ids}, {arrow::field("old", arrow::int32(), false)}, arrow::Buffer::FromString("\x07"));
+    ASSERT_TRUE(parents.ok()) << parents.status();
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), false),
+                                 arrow::field("s", (*parents)->type(), true)});
+    auto table = arrow::Table::Make(schema, {ids, *parents});
+    auto out = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(out.ok()) << out.status();
+    PARQUET_THROW_NOT_OK(
+            ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *out, 2));
+    ASSERT_TRUE((*out)->Close().ok());
+
+    const auto number = std::make_shared<DataTypeInt32>();
+    auto added = make_table_column(2, "added", number);
+    added.default_expr = VExprContext::create_shared(
+            VLiteral::create_shared(added.type, Field::create_field<TYPE_INT>(7)));
+    auto parent = make_table_column(
+            1, "s", std::make_shared<DataTypeStruct>(DataTypes {added.type}, Strings {"added"}));
+    parent.children = {added};
+    std::vector<ColumnDefinition> columns {make_table_column(0, "id", number), parent};
+    set_name_identifiers(&columns);
+    RuntimeProfile profile("presence");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    NativeTableReader reader;
+    const auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 40));
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {predicate},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    ASSERT_TRUE(reader.prepare_split(build_split_options(path)).ok());
+    Block block = build_table_block(columns);
+    bool eos = false;
+    const auto status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 2);
+    expect_int32_column_values(*block.get_by_position(0).column, {42, 43});
+    const auto& result = block.get_by_position(1).get_nullable_column();
+    EXPECT_FALSE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+    const auto& tuple = assert_cast<const ColumnStruct&>(result.get_nested_column());
+    const auto& child = assert_cast<const ColumnNullable&>(tuple.get_column(0));
+    EXPECT_FALSE(child.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(child.get_nested_column()).get_element(0), 7);
+    ASSERT_TRUE(reader.close().ok());
+    const auto* pruned = profile.get_counter("RowGroupsFilteredByMinMax");
+    ASSERT_NE(pruned, nullptr);
+    EXPECT_EQ(pruned->value(), 1);
+}
+
 TEST(NativeTableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_struct_missing_child_test";

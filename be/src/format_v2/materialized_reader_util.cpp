@@ -164,7 +164,7 @@ Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOC
 // original parent and remain valid when its children are narrowed.
 static ColumnPtr project_materialized_column(const ColumnPtr& column, const ColumnDefinition& field,
                                              const LocalColumnIndex& projection) {
-    if (projection.is_full()) {
+    if (projects_whole_field(projection)) {
         return column;
     }
     if (is_column_const(*column)) {
@@ -220,7 +220,7 @@ Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRe
     *plan = {};
     std::vector<ColumnDefinition> schema;
     auto add = [&](const LocalColumnIndex& projection, bool predicate) -> Status {
-        if (projection.is_full()) {
+        if (projects_whole_field(projection)) {
             return Status::OK();
         }
         if (schema.empty()) {
@@ -269,10 +269,12 @@ FileBlockProjector::FileBlockProjector(Plan& plan, Block* output) : _plan(plan),
     }
 }
 
-void FileBlockProjector::project() {
+void FileBlockProjector::project(RuntimeProfile::Counter* materialize_time) {
     if (!_decoded) {
         return;
     }
+    // Rebuilding the output columns is materialization work even when no filters run.
+    SCOPED_TIMER(materialize_time);
     for (const auto& item : _plan.columns) {
         auto& slot = _decoded->get_by_position(item.position);
         slot.column = project_materialized_column(slot.column, item.field, item.projection);

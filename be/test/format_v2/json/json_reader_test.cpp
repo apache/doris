@@ -908,6 +908,76 @@ TEST(JsonReaderTest, StructPresencePreservesSiblingPositionAndEmptyEof) {
     EXPECT_TRUE(empty.get_by_position(0).type->equals(*projected.type));
 }
 
+void expect_whole_payload_children(const ColumnNullable& result) {
+    EXPECT_TRUE(result.is_null_at(1));
+    const auto& tuple = assert_cast<const ColumnStruct&>(result.get_nested_column());
+    ASSERT_EQ(tuple.tuple_size(), 3);
+    auto nested = [&](size_t index) -> const IColumn& {
+        return assert_cast<const ColumnNullable&>(tuple.get_column(index)).get_nested_column();
+    };
+    EXPECT_EQ(nullable_int_at(assert_cast<const ColumnStruct&>(nested(0)).get_column(0), 0), 5);
+    const auto& array = assert_cast<const ColumnArray&>(nested(1));
+    ASSERT_EQ(array.get_offsets()[0], 1);
+    EXPECT_EQ(nullable_int_at(array.get_data(), 0), 7);
+    const auto& map = assert_cast<const ColumnMap&>(nested(2));
+    ASSERT_EQ(map.get_offsets()[0], 1);
+    EXPECT_EQ(nullable_int_at(map.get_values(), 0), 9);
+}
+
+TEST(JsonReaderTest, ChildlessPartialPreservesWholeSubtrees) {
+    ObjectPool pool;
+    const auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto item =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"x"}));
+    const auto array = make_nullable(std::make_shared<DataTypeArray>(number));
+    const auto map = make_nullable(
+            std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), number));
+    const auto payload = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {number, item, array, map}, Strings {"unused", "s", "a", "m"}));
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, item, "root"),
+                                        make_test_slot(&pool, 1, 1, payload, "payload")};
+    const auto path = write_json_file(
+            "whole_subtrees.jsonl",
+            R"({"root":{"x":3},"payload":{"unused":0,"s":{"x":5},"a":[7],"m":{"k":9}}})"
+            "\n"
+            R"({"root":null,"payload":null})"
+            "\n");
+    auto params = json_scan_params();
+    auto range = file_range(path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path.string());
+    RuntimeProfile profile("whole_subtrees");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnIndex::partial_local(0)).ok());
+    auto fields = LocalColumnIndex::partial_local(1);
+    fields.children = {LocalColumnIndex::partial_local(1), LocalColumnIndex::partial_local(2),
+                       LocalColumnIndex::partial_local(3)};
+    ASSERT_TRUE(builder.add_non_predicate_column(fields).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+
+    Block block;
+    block.insert({item, "root"});
+    block.insert({make_nullable(std::make_shared<DataTypeStruct>(DataTypes {item, array, map},
+                                                                 Strings {"s", "a", "m"})),
+                  "payload"});
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader.get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    const auto& root = block.get_by_position(0).get_nullable_column();
+    EXPECT_TRUE(root.is_null_at(1));
+    EXPECT_EQ(nullable_int_at(
+                      assert_cast<const ColumnStruct&>(root.get_nested_column()).get_column(0), 0),
+              3);
+    expect_whole_payload_children(block.get_by_position(1).get_nullable_column());
+}
+
 TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
     ObjectPool pool;
     auto int_type = make_nullable(std::make_shared<DataTypeInt32>());

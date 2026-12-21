@@ -948,8 +948,8 @@ Status MongoFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
     if (_rows_read) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
+    projector.project(_decode_time);
     SCOPED_TIMER(_filter_time);
-    projector.project();
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
 Status MongoFileReader::close() {

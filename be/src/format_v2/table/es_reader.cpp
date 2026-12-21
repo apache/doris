@@ -258,8 +258,8 @@ Status EsFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
     *eof = *eof || (_source_eof && *rows == 0);
+    projector.project(_materialize_time);
     SCOPED_TIMER(_filter_time);
-    projector.project();
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
 

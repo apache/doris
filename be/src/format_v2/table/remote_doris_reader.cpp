@@ -416,9 +416,9 @@ Status RemoteDorisFileReader::get_block(Block* file_block, size_t* rows, bool* e
         RETURN_IF_ERROR(_materialize_record_batch(*batch, projector.decode_block(), rows));
     }
     _record_scan_rows(cast_set<int64_t>(*rows));
+    projector.project(_materialize_time);
     {
         SCOPED_TIMER(_filter_time);
-        projector.project();
         RETURN_IF_ERROR(
                 apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
     }

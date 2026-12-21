@@ -125,7 +125,7 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
                                         : DataTypePtr(std::make_shared<DataTypeUInt8>());
         return Status::OK();
     }
-    if (projection.is_full() || projection.children.empty()) {
+    if (projects_whole_field(projection)) {
         return Status::OK();
     }
 

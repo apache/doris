@@ -85,7 +85,7 @@ public:
 
     // Call after the decoder releases its column guards and before applying file-local
     // filters. Until then, an error or early EOF leaves the projected layout intact.
-    void project();
+    void project(RuntimeProfile::Counter* materialize_time = nullptr);
 
 private:
     Plan& _plan;
