@@ -143,8 +143,12 @@ Status VariantExternalMetaReader::lookup_meta_by_path(const std::string& rel_pat
 Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tree,
                                            VariantStatistics* out_stats,
                                            OlapReaderStatistics* stats,
-                                           const io::IOContext* source_io_ctx) {
+                                           const io::IOContext* source_io_ctx,
+                                           bool* merge_started) {
     DCHECK(available());
+    if (merge_started) {
+        *merge_started = false;
+    }
     // VariantExtMetaWriter puts the subcolumns immediately after their root in key
     // ordinal order. The path is in ColumnMetaPB, so we only need the key count.
     const auto total = _key_reader->num_values();
@@ -201,6 +205,9 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             }
             if (out_meta_tree->find_leaf(relative_path)) {
                 continue; // already exists
+            }
+            if (merge_started) {
+                *merge_started = true;
             }
             if (meta.has_none_null_size() && out_stats != nullptr) {
                 out_stats->subcolumns_non_null_size.emplace(relative_path.get_path(),

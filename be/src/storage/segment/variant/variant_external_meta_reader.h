@@ -62,9 +62,10 @@ public:
                       const io::IOContext* source_io_ctx = nullptr) const;
 
     // Load all external metas, skipping paths already present in the output tree.
+    // Report when the caller can no longer retry with the same tree and statistics.
     Status load_all(SubcolumnColumnMetaInfo* out_meta_tree, VariantStatistics* out_stats,
                     OlapReaderStatistics* stats = nullptr,
-                    const io::IOContext* source_io_ctx = nullptr);
+                    const io::IOContext* source_io_ctx = nullptr, bool* merge_started = nullptr);
 
 private:
     // helpers
