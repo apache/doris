@@ -177,13 +177,15 @@ void TaskScheduler::stop() {
 }
 
 Status HybridTaskScheduler::submit(PipelineTaskSPtr task) {
-    // Keep the submit gate open through enqueue. Otherwise close() can finish between
-    // the blockability check and the queue push of a detached wake-up.
-    std::lock_guard lock(task->_blockable_check_lock);
-    if (!task->_accept_submit) {
-        return Status::OK();
+    bool blockable = false;
+    {
+        std::unique_lock<std::mutex> blockable_check_lock(task->_blockable_check_lock);
+        if (!task->_accept_submit) {
+            return Status::OK();
+        }
+        blockable = task->is_blockable();
     }
-    if (task->is_blockable()) {
+    if (blockable) {
         return _blocking_scheduler.submit(task);
     } else {
         return _simple_scheduler.submit(task);

@@ -55,40 +55,41 @@ public:
     bool ready() const { return _ready; }
     virtual bool must_finish_after_downstream_closes() const { return false; }
 
-    // Operator close can sample the timer while a detached cancellation stops the wait.
-    [[nodiscard]] int64_t watcher_elapse_time() {
-        std::lock_guard lock(_task_lock);
-        return _watcher.elapsed_time();
-    }
+    // Start the watcher. We use it to count how long this dependency block the current pipeline task.
+    void start_watcher() { _watcher.start(); }
+    [[nodiscard]] int64_t watcher_elapse_time() { return _watcher.elapsed_time(); }
 
     // Which dependency current pipeline task is blocked by. `nullptr` if this dependency is ready.
     [[nodiscard]] Dependency* is_blocked_by(std::shared_ptr<PipelineTask> task = nullptr);
     // Notify downstream pipeline tasks this dependency is ready.
     void set_ready();
 
+    // Notify downstream pipeline tasks this dependency is blocked.
     void block() {
         if (_always_ready) {
             return;
         }
-        std::lock_guard lock(_task_lock);
-        _block_locked();
+        std::unique_lock<std::mutex> lc(_always_ready_lock);
+        if (_always_ready) {
+            return;
+        }
+        _ready = false;
     }
 
     void set_always_ready() {
-        std::unique_lock lock(_task_lock);
+        if (_always_ready) {
+            return;
+        }
+        std::unique_lock<std::mutex> lc(_always_ready_lock);
+        if (_always_ready) {
+            return;
+        }
         _always_ready = true;
-        _set_ready_and_wake(std::move(lock));
+        set_ready();
     }
 
 protected:
-    void _block_locked() {
-        if (!_always_ready) {
-            _ready = false;
-        }
-    }
-
-    // Publish readiness and detach waiters atomically, then release the lock before callbacks.
-    void _set_ready_and_wake(std::unique_lock<std::mutex> lock);
+    void _add_block_task(std::shared_ptr<PipelineTask> task);
 
     const int _id;
     const int _node_id;
@@ -97,17 +98,12 @@ protected:
 
     MonotonicStopWatch _watcher;
 
-    struct Waiter {
-        std::weak_ptr<PipelineTask> task;
-        uint64_t wait_id;
-    };
-
-    // Serializes block, registration, readiness and counted finish updates.
     std::mutex _task_lock;
-    std::vector<Waiter> _blocked_task;
+    std::vector<std::weak_ptr<PipelineTask>> _blocked_task;
 
     // If `_always_ready` is true, `block()` will never block tasks.
     std::atomic<bool> _always_ready = false;
+    std::mutex _always_ready_lock;
 };
 
 class CountedFinishDependency final : public Dependency {
@@ -122,32 +118,32 @@ public:
     }
 
     void add(uint32_t count = 1) {
-        std::lock_guard lock(_task_lock);
+        std::unique_lock<std::mutex> l(_mtx);
         if (!_counter) {
-            _block_locked();
+            block();
         }
         _counter += count;
     }
 
     void sub() {
-        std::unique_lock lock(_task_lock);
+        std::unique_lock<std::mutex> l(_mtx);
         // _counter is unsigned: a stray sub() when counter is already 0 would
         // underflow to UINT32_MAX and the dependency would never become ready,
         // hanging the query forever. Fail loudly instead.
         if (_counter == 0) [[unlikely]] {
-            lock.unlock();
             throw Exception(ErrorCode::INTERNAL_ERROR,
                             "CountedFinishDependency::sub() underflow on {}", debug_string());
         }
         _counter--;
         if (!_counter) {
-            _set_ready_and_wake(std::move(lock));
+            set_ready();
         }
     }
 
     std::string debug_string(int indentation_level = 0) override;
 
 private:
+    std::mutex _mtx;
     uint32_t _counter = 0;
     std::atomic<bool> _must_finish_after_downstream_closes = false;
 };
