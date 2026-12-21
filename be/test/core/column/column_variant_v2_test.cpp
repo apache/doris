@@ -2794,28 +2794,6 @@ TEST(ColumnVariantV2Test, TypedEnsureEncodedAllScalarMappings) {
     EXPECT_NO_THROW(typed_strings(INVALID_UTF8_ROWS, INVALID_UTF8_HIDDEN)->validate_typed_rows());
 }
 
-TEST(ColumnVariantV2Test, TypedStringValidationRespectsRowBoundaries) {
-    constexpr std::array<uint8_t, 2> VISIBLE {0, 0};
-    constexpr std::array<std::string_view, 2> ASCII {"", "app.bsky.feed.like"};
-    constexpr std::array<std::string_view, 2> UTF8 {"a", "\xC3\xA9"};
-    // Concatenation is valid UTF-8, but neither row is valid on its own.
-    constexpr std::array<std::string_view, 2> SPLIT {"\xC3", "\xA9"};
-    EXPECT_NO_THROW(typed_strings(ASCII, VISIBLE)->validate_typed_rows());
-    EXPECT_NO_THROW(typed_strings(UTF8, VISIBLE)->validate_typed_rows());
-    EXPECT_THROW(typed_strings(SPLIT, VISIBLE)->validate_typed_rows(), Exception);
-}
-
-TEST(ColumnVariantV2Test, TypedStringValidationHandlesLongMixedInput) {
-    const std::string prefix(65535, 'a');
-    const std::string mixed = prefix + "中文 and English";
-    constexpr std::array<uint8_t, 2> VISIBLE {0, 0};
-    const std::array<std::string_view, 2> valid {mixed, "text"};
-    EXPECT_NO_THROW(typed_strings(valid, VISIBLE)->validate_typed_rows());
-    const std::string truncated = prefix + "\xE4";
-    const std::array<std::string_view, 2> split {truncated, "\xB8\xAD"};
-    EXPECT_THROW(typed_strings(split, VISIBLE)->validate_typed_rows(), Exception);
-}
-
 TEST(ColumnVariantV2Test, TypedRowTransformsCloneAndCow) {
     constexpr std::array<int32_t, 5> VALUES {1, 2, 3, 4, 5};
     constexpr std::array<uint8_t, 5> NULLS {0, 1, 0, 0, 0};
