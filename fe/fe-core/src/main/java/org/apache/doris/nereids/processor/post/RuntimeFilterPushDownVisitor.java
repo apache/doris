@@ -137,6 +137,12 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
                     && probeExpr.getInputSlots().size() == 1;
         }
 
+        public PushDownContext withExchangeTargets(Map<Integer, Expression> targets) {
+            return new PushDownContext(rfContext, builderNode, srcExpr, probeExpr,
+                    type, singleSideMinMax, hasUnknownColStats, buildSideNdv, exprOrder, nonBlocking,
+                    ImmutableMap.copyOf(targets));
+        }
+
         public PushDownContext withNewProbeExpression(Expression newProbe) {
             return new PushDownContext(rfContext, builderNode, srcExpr, newProbe,
                     type, singleSideMinMax, hasUnknownColStats, buildSideNdv, exprOrder, nonBlocking, exchangeTargets);
@@ -178,10 +184,7 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         // or consume its slots, so the final scan expression cannot reconstruct this target.
         Map<Integer, Expression> targets = new LinkedHashMap<>(ctx.exchangeTargets);
         targets.put(distribute.getId(), ctx.probeExpr);
-        PushDownContext childContext = new PushDownContext(ctx.rfContext, ctx.builderNode,
-                ctx.srcExpr, ctx.probeExpr, ctx.type, ctx.singleSideMinMax, ctx.hasUnknownColStats,
-                ctx.buildSideNdv, ctx.exprOrder, ctx.nonBlocking, ImmutableMap.copyOf(targets));
-        return visit(distribute, childContext);
+        return visit(distribute, ctx.withExchangeTargets(targets));
     }
 
     @Override
