@@ -24,7 +24,7 @@ import org.apache.doris.nereids.rules.rewrite.RewriteRuleFactory;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
-import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -37,8 +37,10 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * adjust aggregate nullable when: group expr list is empty and function is NullableAggregateFunction,
- * the function in output should be adjusted to nullable and so as having node.
+ * When the GROUP BY list is empty, the aggregate produces one row even on empty input.
+ * A {@code NullableAggregateFunction} such as SUM can then return NULL even if its arguments
+ * are NOT NULL. Mark its result as nullable in the aggregate output, HAVING and ORDER BY.
+ * A {@code MergeCombinator} applies the same rule to its nested aggregate function.
  */
 public class AdjustAggregateNullableForEmptySet implements RewriteRuleFactory {
     @Override
@@ -90,9 +92,6 @@ public class AdjustAggregateNullableForEmptySet implements RewriteRuleFactory {
         return having.withConjuncts(newConjuncts);
     }
 
-    /**
-     * replace NullableAggregateFunction nullable
-     */
     private static class FunctionReplacer extends DefaultExpressionRewriter<Boolean> {
         public static final FunctionReplacer INSTANCE = new FunctionReplacer();
 
@@ -102,7 +101,7 @@ public class AdjustAggregateNullableForEmptySet implements RewriteRuleFactory {
 
         @Override
         public Expression visit(Expression expression, Boolean alwaysNullable) {
-            if (expression.containsType(NullableAggregateFunction.class)) {
+            if (expression.containsType(AggregateFunction.class)) {
                 return super.visit(expression, alwaysNullable);
             } else {
                 return expression;
@@ -137,9 +136,8 @@ public class AdjustAggregateNullableForEmptySet implements RewriteRuleFactory {
         }
 
         @Override
-        public Expression visitNullableAggregateFunction(NullableAggregateFunction nullableAggregateFunction,
-                Boolean alwaysNullable) {
-            return nullableAggregateFunction.withAlwaysNullable(alwaysNullable);
+        public Expression visitAggregateFunction(AggregateFunction function, Boolean noGroupBy) {
+            return function.adjustNullableForEmptySet(noGroupBy);
         }
     }
 }

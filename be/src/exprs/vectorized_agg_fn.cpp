@@ -240,14 +240,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                 }
                 _function = get_agg_state_function<AggregateStateUnion>(argument_types, _data_type);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
-                auto type = assert_cast<const DataTypeAggState*>(argument_types[0].get())
-                                    ->get_nested_function()
-                                    ->get_return_type();
-                if (!type->equals(*_data_type)) {
-                    return Status::InternalError("{}'s expect return type is {}, but input {}",
-                                                 argument_types[0]->get_name(), type->get_name(),
-                                                 _data_type->get_name());
-                }
                 _function = get_agg_state_function<AggregateStateMerge>(argument_types, _data_type);
             } else {
                 return Status::InternalError("{} not match function {}",

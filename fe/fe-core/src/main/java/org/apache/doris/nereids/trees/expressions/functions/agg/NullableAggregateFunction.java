@@ -93,6 +93,11 @@ public abstract class NullableAggregateFunction extends AggregateFunction implem
         );
     }
 
+    @Override
+    public NullableAggregateFunction adjustNullableForEmptySet(boolean noGroupBy) {
+        return alwaysNullable == noGroupBy ? this : withAlwaysNullable(noGroupBy);
+    }
+
     public boolean isAlwaysNullable() {
         return alwaysNullable;
     }
