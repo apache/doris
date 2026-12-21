@@ -50,7 +50,6 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/sort/partition_sorter.h"
 #include "exec/sort/sorter.h"
-#include "exec/spill/spill_file.h"
 #include "exprs/vexpr_fwd.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -58,6 +57,8 @@
 namespace doris {
 class AggFnEvaluator;
 class ObjectPool;
+class SpillFile;
+using SpillFileSPtr = std::shared_ptr<SpillFile>;
 
 // Heavy hash-table variant machinery (exec/common/*_utils.h) is referenced
 // through pointers only; keep it out of this header's parse cost.
