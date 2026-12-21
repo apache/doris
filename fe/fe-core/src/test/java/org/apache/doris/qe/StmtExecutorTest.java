@@ -18,6 +18,8 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.ColumnRenameClause;
+import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
@@ -30,10 +32,13 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.remote.RemoteFileSystem;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
@@ -56,8 +61,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecut
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.planner.PlanFragment;
-import org.apache.doris.planner.Planner;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
@@ -73,6 +77,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -965,22 +970,38 @@ public class StmtExecutorTest extends TestWithFeService {
 
     @Test
     public void testClearDeleteExistingFilesInPlan() throws Exception {
-        Planner planner = Mockito.mock(Planner.class);
-        PlanFragment fragment = Mockito.mock(PlanFragment.class);
-        ResultFileSink resultFileSink = Mockito.mock(ResultFileSink.class);
-        Mockito.when(fragment.getSink()).thenReturn(resultFileSink);
-        Mockito.when(planner.getFragments()).thenReturn(Lists.newArrayList(fragment));
-
-        StmtExecutor executor = new StmtExecutor(connectContext, "");
-        Field plannerField = StmtExecutor.class.getDeclaredField("planner");
-        plannerField.setAccessible(true);
-        plannerField.set(executor, planner);
-
-        Method clearMethod = StmtExecutor.class.getDeclaredMethod("clearDeleteExistingFilesInPlan");
-        clearMethod.setAccessible(true);
-        clearMethod.invoke(executor);
-
-        Mockito.verify(resultFileSink).setDeleteExistingFiles(false);
+        executeSql("CREATE RESOURCE 'rotating_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.access_key'='original', 's3.secret_key'='original-secret', 's3_validity_check'='false')");
+        String path = "s3://example-bucket/exports/part";
+        Map<String, String> props = ImmutableMap.of("s3.resource", "rotating_store", "success_file_name", "_SUCCESS",
+                "delete_existing_files", "true");
+        OutFileClause planned = new OutFileClause(path, "orc", props);
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            planned.analyze(Lists.newArrayList(new SlotRef(Type.INT, true)), Lists.newArrayList("id"));
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+        ResultFileSink sink = new ResultFileSink(new PlanNodeId(1), planned, Lists.newArrayList("id"));
+        executeSql("ALTER RESOURCE 'rotating_store' PROPERTIES ('s3.access_key'='rotated',"
+                + "'s3.secret_key'='rotated-secret')");
+        RemoteFileSystem fs = Mockito.mock(RemoteFileSystem.class);
+        Mockito.when(fs.deleteDirectory("s3://example-bucket/exports/")).thenReturn(org.apache.doris.backup.Status.OK);
+        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
+            files.when(() -> FileSystemFactory.get(planned.getBrokerDesc().getStorageProperties())).thenReturn(fs);
+            Assertions.assertTrue(sink.getSuccessFileOptions().isDeleteExistingFiles());
+            new StmtExecutor(connectContext, "select 1").prepareOutfile(sink);
+            Mockito.verify(fs).deleteDirectory("s3://example-bucket/exports/");
+            Mockito.verify(fs).close();
+        }
+        Assertions.assertFalse(sink.getSuccessFileOptions().isDeleteExistingFiles());
+        Assertions.assertEquals("original", planned.getBrokerDesc().getBackendConfigProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("original", sink.getSuccessFileOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        OutFileClause next = new OutFileClause(path, "orc", ImmutableMap.of("s3.resource", "rotating_store"));
+        next.analyze(Lists.newArrayList(new SlotRef(Type.INT, true)), Lists.newArrayList("id"));
+        Assertions.assertEquals("rotated", next.toSinkOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
     }
 
     @Test

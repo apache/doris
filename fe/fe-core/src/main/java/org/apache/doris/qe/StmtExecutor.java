@@ -17,13 +17,13 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -1557,15 +1557,12 @@ public class StmtExecutor {
         }
 
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
-        OutFileClause outFileClause = null;
-        if (isOutfileQuery) {
-            outFileClause = queryStmt.getOutFileClause();
-            Preconditions.checkState(outFileClause != null, "OUTFILE query must have OutFileClause");
-        }
-
         try {
-            if (outFileClause != null) {
-                deleteExistingOutfileFilesInFe(outFileClause);
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink);
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -1628,8 +1625,8 @@ public class StmtExecutor {
                             sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
                                     getReturnTypes(queryStmt));
                         } else {
-                            if (!Strings.isNullOrEmpty(outFileClause.getSuccessFileName())) {
-                                outfileWriteSuccess(outFileClause);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
                             }
                             sendFields(OutFileClause.RESULT_COL_NAMES, OutFileClause.RESULT_COL_TYPES);
                         }
@@ -1723,16 +1720,15 @@ public class StmtExecutor {
         }
     }
 
-    private void outfileWriteSuccess(OutFileClause outFileClause) throws Exception {
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
         // 1. set TResultFileSinkOptions
-        TResultFileSinkOptions sinkOptions = outFileClause.toSinkOptions();
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
         // 2. set brokerNetAddress
-        StorageType storageType = outFileClause.getBrokerDesc() == null
-                ? StorageBackend.StorageType.LOCAL : outFileClause.getBrokerDesc().getStorageType();
+        StorageType storageType = fileSink.getStorageType();
         if (storageType == StorageType.BROKER) {
             // set the broker address for OUTFILE sink
-            String brokerName = outFileClause.getBrokerDesc().getName();
+            String brokerName = fileSink.getBrokerName();
             FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
             sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
@@ -1779,20 +1775,27 @@ public class StmtExecutor {
         }
     }
 
-    private void deleteExistingOutfileFilesInFe(OutFileClause outFileClause) throws UserException {
+    void prepareOutfile(ResultFileSink fileSink) throws UserException {
+        OutFileClause outFileClause = fileSink.getOutFileClause();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
-        Preconditions.checkState(outFileClause.getBrokerDesc() != null,
+        BrokerDesc execution = outFileClause.getBrokerDesc();
+        Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
-        Preconditions.checkState(outFileClause.getBrokerDesc().storageType() != StorageType.LOCAL,
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
                 "delete_existing_files is not supported for local outfile sinks");
-        BrokerUtil.deleteParentDirectoryWithFileSystem(outFileClause.getFilePath(), outFileClause.getBrokerDesc());
-        clearDeleteExistingFilesInPlan();
+        // Recheck cancellation before deleting output that the query can no longer replace.
+        Status cancelReason = getPendingCancelReason();
+        if (cancelReason != null) {
+            throw new UserException(cancelReason.getErrorMsg());
+        }
+        BrokerUtil.deleteParentDirectoryWithFileSystem(outFileClause.getFilePath(), execution);
+        fileSink.setDeleteExistingFiles(false);
     }
 
-    private void clearDeleteExistingFilesInPlan() {
+    private ResultFileSink getResultFileSink() {
         ResultFileSink resultFileSink = null;
         for (PlanFragment fragment : planner.getFragments()) {
             if (fragment.getSink() instanceof ResultFileSink) {
@@ -1801,7 +1804,7 @@ public class StmtExecutor {
             }
         }
         Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
-        resultFileSink.setDeleteExistingFiles(false);
+        return resultFileSink;
     }
 
     public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {

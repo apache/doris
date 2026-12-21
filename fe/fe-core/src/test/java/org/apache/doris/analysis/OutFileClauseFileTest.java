@@ -45,7 +45,7 @@ class OutFileClauseFileTest {
                     OutFileClause clause = new OutFileClause("file:///export/file_", format, Collections.emptyMap());
                     AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                             () -> clause.analyze(Collections.singletonList(new SlotRef(type, true)),
-                                    Collections.singletonList("payload"), true));
+                                    Collections.singletonList("payload")));
                     Assertions.assertEquals("OUTFILE does not support FILE", error.getDetailMessage(), format);
                 }
             }
@@ -62,7 +62,7 @@ class OutFileClauseFileTest {
             OutFileClause clause = new OutFileClause("file:///tmp/ordinary_", "parquet", Collections.emptyMap());
             clause.analyze(Arrays.asList(new SlotRef(Type.INT, true),
                             new SlotRef(new ArrayType(Type.STRING), true)),
-                    Arrays.asList("id", "items"), true);
+                    Arrays.asList("id", "items"));
             Assertions.assertEquals(2, clause.toSinkOptions().getParquetSchemasSize());
         } finally {
             Config.enable_outfile_to_local = original;
