@@ -983,11 +983,13 @@ TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
     auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
     auto payload_type = make_nullable(std::make_shared<DataTypeStruct>(
             DataTypes {int_type, int_type}, Strings {"hidden", "kept"}));
-    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, payload_type, "payload")};
+    auto note_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, payload_type, "payload"),
+                                        make_test_slot(&pool, 1, 1, note_type, "note")};
     const auto file_path = write_json_file("partial_struct_projection.jsonl",
                                            R"({"payload":{"hidden":100,"kept":1}})"
                                            "\n"
-                                           R"({"payload":{"hidden":2,"kept":7}})"
+                                           R"({"payload":{"hidden":2,"kept":7},"note":null})"
                                            "\n");
     auto params = json_scan_params();
     auto range = file_range(file_path);
@@ -1003,6 +1005,9 @@ TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
     auto payload = LocalColumnIndex::partial_local(0);
     payload.children.push_back(LocalColumnIndex::local(1));
     ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_predicate_column(payload).ok());
+    request->reject_invalid_rows = true;
+    ASSERT_TRUE(
+            FileScanRequestBuilder(request.get()).add_non_predicate_column(LocalColumnId(1)).ok());
     request->conjuncts = {prepared_conjunct(
             &state, std::make_shared<NullableIntGreaterThanExpr>(0, 5, /*child=*/0))};
     ASSERT_TRUE(reader.open(request).ok());
@@ -1011,6 +1016,7 @@ TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
             make_nullable(std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"kept"}));
     Block block;
     block.insert({projected_type->create_column(), projected_type, "payload"});
+    block.insert({note_type, "note"});
     size_t rows = 0;
     bool eof = false;
     ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
@@ -1021,6 +1027,7 @@ TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
     ASSERT_EQ(tuple.tuple_size(), 1);
     EXPECT_TRUE(block.get_by_position(0).type->equals(*projected_type));
     EXPECT_EQ(nullable_int_at(tuple.get_column(0), 0), 7);
+    EXPECT_EQ(reader.missing_fields().at(LocalColumnId(1)), (std::vector<uint8_t> {0}));
     EXPECT_FALSE(eof);
 }
 

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <string_view>
 #include <utility>
 
@@ -32,9 +33,11 @@
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "format/file_reader/new_plain_text_line_reader.h"
@@ -435,12 +438,40 @@ Status JsonReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     projector.project(_materialize_time);
     {
         SCOPED_TIMER(_filter_time);
-        RETURN_IF_ERROR(
-                apply_materialized_reader_filters(_request.get(), _io_ctx.get(), file_block, rows));
+        RETURN_IF_ERROR(_filter_rows(file_block, rows));
     }
     *eof = _reader_eof && *rows == 0;
     _eof = *eof;
     return Status::OK();
+}
+
+Status JsonReader::_filter_rows(Block* block, size_t* rows) {
+    if (_missing_fields.empty() || *rows == 0 ||
+        (_request->delete_conjuncts.empty() && _request->conjuncts.empty())) {
+        return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    }
+
+    // Missing and explicit NULL have identical column values. Carry the original row numbers
+    // through both filters so every missing-field mask follows exactly the same selection.
+    const auto position = block->columns();
+    auto ordinals = ColumnInt64::create(*rows);
+    std::iota(ordinals->get_data().begin(), ordinals->get_data().end(), int64_t {0});
+    block->insert({std::move(ordinals), std::make_shared<DataTypeInt64>(), ""});
+    auto status = apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
+    if (status.ok()) {
+        const auto& selected =
+                assert_cast<const ColumnInt64&>(*block->get_by_position(position).column)
+                        .get_data();
+        for (auto& [_, mask] : _missing_fields) {
+            // Both filters preserve row order, so in-place compaction cannot overwrite a later input.
+            for (size_t i = 0; i < *rows; ++i) {
+                mask[i] = mask[selected[i]];
+            }
+            mask.resize(*rows);
+        }
+    }
+    block->erase(position);
+    return status;
 }
 
 Status JsonReader::close() {

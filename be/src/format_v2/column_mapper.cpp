@@ -2030,10 +2030,7 @@ static Status rebuild_projected_file_children_and_type(
 // Build the complex column projection according to the ColumnMapping which is re-ordered by the
 // file-schema's order.
 //
-// For MAP, a partial projection represents value-subtree pruning only. The key child is not a
-// projected output shape; file readers still read full keys to construct ColumnMap offsets and keep
-// key semantics unchanged. If a caller tries to project only/prune the key child, the common schema
-// projection helper rejects it.
+// A partial MAP must select a value subtree. Keys are always read in full, even when implicit.
 static Status build_complex_projection(const ColumnMapping& mapping, LocalColumnIndex* projection,
                                        bool enable_variant_leaf_projection) {
     if (projection == nullptr) {
@@ -2050,30 +2047,27 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
     }
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
     projection->timestamp_is_adjusted_to_utc = mapping.timestamp_is_adjusted_to_utc;
-    projection->mode =
-            mapping.child_mappings.empty() ? ProjectionMode::FULL : ProjectionMode::PARTIAL;
-    projection->children.clear();
     if (needs_full_map_shape_for_null_value(mapping.file_type, mapping.child_mappings)) {
-        projection->mode = ProjectionMode::FULL;
         return Status::OK();
     }
     const auto present_children = present_child_mappings_in_file_order(mapping.child_mappings);
-    if (!projection->is_full() && present_children.empty()) {
-        // All requested table children under this complex node are missing/default-only. The file
-        // reader cannot expose an empty complex projection, but NativeTableReader can still rematerialize
-        // the table shape from a full file subtree and fill the missing children with defaults.
-        projection->mode = ProjectionMode::FULL;
+    if (present_children.empty()) {
+        // Leaves and default-only mappings with no narrower representation need the whole value.
         return Status::OK();
     }
+    projection->mode = ProjectionMode::PARTIAL;
     for (const auto* child_mapping : present_children) {
+        // Entry identity requires the entire key even if its table children are all new.
+        // Timestamp annotations are attached from the original schema after selection.
+        if (mapping.file_type->get_primitive_type() == TYPE_MAP &&
+            child_mapping->file_local_id == 0) {
+            projection->children.push_back(LocalColumnIndex::local(0));
+            continue;
+        }
         LocalColumnIndex child_projection;
         RETURN_IF_ERROR(build_complex_projection(*child_mapping, &child_projection,
                                                  enable_variant_leaf_projection));
         projection->children.push_back(std::move(child_projection));
-    }
-    if (!projection->is_full() && projection->children.empty()) {
-        return Status::NotSupported("Projection for complex column {} contains no file children",
-                                    mapping.file_column_name);
     }
     return Status::OK();
 }
@@ -2088,6 +2082,8 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
                                 LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     projection->timestamp_is_adjusted_to_utc = timestamp_is_adjusted_to_utc;
+    // Freeze the selection before installing metadata-only children.
+    projection->mode = projection->selection();
     for (const auto& file_child : file_children) {
         auto child_it =
                 std::ranges::find_if(projection->children, [&](const LocalColumnIndex& child) {

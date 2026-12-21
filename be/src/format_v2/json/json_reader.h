@@ -136,6 +136,7 @@ private:
     // Reconciles NativeTableReader's split/range descriptor with FileReader's concrete file description.
     TFileRangeDesc _json_range() const;
     Status _open_file_reader(bool need_schema = false);
+    Status _filter_rows(Block* block, size_t* rows);
     Status _create_decompressor();
     Status _create_line_reader();
     Status _parse_jsonpath_and_json_root();

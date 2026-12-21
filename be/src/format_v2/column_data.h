@@ -369,7 +369,7 @@ inline ColumnDefinition global_rowid_column_definition() {
 // The logical file-block shape is independent of how a reader decodes the physical data.
 enum class ProjectionMode {
     FULL,      // All children, including ones without explicit timestamp annotations.
-    PARTIAL,   // Selected child paths in file order.
+    PARTIAL,   // Selected child paths in file order. No paths means the whole value.
     NULL_ONLY, // STRUCT presence as a UInt8 carrier with the original null map.
 };
 
@@ -399,7 +399,12 @@ struct LocalColumnIndex {
         return {.index = local_id, .mode = ProjectionMode::NULL_ONLY};
     }
 
-    bool is_full() const { return mode == ProjectionMode::FULL; }
+    // A childless PARTIAL is the legacy spelling of a whole subtree. Only NULL_ONLY
+    // requests presence without values. All consumers use the effective selection.
+    ProjectionMode selection() const {
+        return mode == ProjectionMode::PARTIAL && children.empty() ? ProjectionMode::FULL : mode;
+    }
+    bool is_full() const { return selection() == ProjectionMode::FULL; }
     bool is_null_only() const { return mode == ProjectionMode::NULL_ONLY; }
     LocalColumnId column_id() const { return LocalColumnId(index); }
     int32_t local_id() const { return index; }
@@ -407,7 +412,7 @@ struct LocalColumnIndex {
 };
 
 inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColumnIndex& rhs) {
-    if (lhs.index != rhs.index || lhs.mode != rhs.mode ||
+    if (lhs.index != rhs.index || lhs.selection() != rhs.selection() ||
         lhs.children.size() != rhs.children.size()) {
         return false;
     }
@@ -423,8 +428,9 @@ inline bool is_full_projection(const LocalColumnIndex* projection) {
     return projection == nullptr || projection->is_full();
 }
 
-inline bool is_partial_projection(const LocalColumnIndex* projection) {
-    return projection != nullptr && !projection->is_full();
+// Both selected paths and a presence-only request prune the physical subtree.
+inline bool is_pruned_projection(const LocalColumnIndex* projection) {
+    return !is_full_projection(projection);
 }
 
 inline const LocalColumnIndex* find_child_projection(const LocalColumnIndex* projection,
@@ -486,10 +492,14 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
                                        target->index);
     }
     // Reading any value also supplies its null state. Two NULL_ONLY requests stay NULL_ONLY.
-    if (target->is_null_only() || source.is_full()) {
+    // Resolve whole-value demand before appending timestamp paths. Those paths describe
+    // interpretation and must never turn a whole subtree into a selection of just timestamps.
+    const bool full = target->is_full() || source.is_full();
+    if (full) {
+        target->mode = ProjectionMode::FULL;
+    } else if (target->is_null_only()) {
         target->mode = source.mode;
     }
-    const bool full = target->is_full();
     if (full) {
         keep_only_semantic_children(target);
     }

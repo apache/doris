@@ -12850,6 +12850,93 @@ TEST_F(NewOrcReaderTest, ReadsProjectedColumnIntoRequestedBlockPosition) {
     EXPECT_EQ(values.get_data_at(4).to_string(), "five");
 }
 
+TEST_F(NewOrcReaderTest, CountPlaceholderFollowsLazyPredicateSelection) {
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    format::FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(field_projection(0)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(field_projection(1)).ok());
+    request->mark_count_star_placeholders();
+    ASSERT_TRUE(builder.add_predicate_column(field_projection(0)).ok());
+    request->conjuncts.push_back(
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 2)));
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    block.insert({std::make_shared<DataTypeUInt8>(), "placeholder"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 3);
+    EXPECT_EQ(block.get_by_position(0).get_nullable_column().get_nested_column().get_int(0), 3);
+    EXPECT_EQ(block.get_by_position(1).column->size(), rows);
+    EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, 2);
+}
+
+TEST_F(NewOrcReaderTest, ReadsIntoSparseBlockPositions) {
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    request->local_positions.emplace(format::LocalColumnId(1), format::LocalIndex(2));
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    block.insert({schema[0].type, "reserved"});
+    block.insert({schema[1].type, schema[1].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, ROW_COUNT);
+    EXPECT_EQ(block.get_by_position(0).get_nullable_column().get_nested_column().get_int(0), 1);
+    EXPECT_EQ(block.get_by_position(1).column->size(), 0);
+    EXPECT_EQ(block.get_by_position(2)
+                      .get_nullable_column()
+                      .get_nested_column()
+                      .get_data_at(4)
+                      .to_string(),
+              "five");
+}
+
+TEST_F(NewOrcReaderTest, ChildlessPartialReadsWholeFieldsAndListElements) {
+    const auto path = (_test_dir / "whole_fields.orc").string();
+    write_complex_orc_file(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    for (const auto& field : schema) {
+        request->non_predicate_columns.push_back(make_projection(field, false));
+    }
+    request->non_predicate_columns[3].children.push_back(
+            make_projection(schema[3].children[0], false));
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+    EXPECT_TRUE(block.check_type_and_column().ok());
+    const auto& list = assert_cast<const ColumnArray&>(
+            block.get_by_position(3).get_nullable_column().get_nested_column());
+    const auto& elements = assert_cast<const ColumnNullable&>(list.get_data());
+    EXPECT_EQ(assert_cast<const ColumnStruct&>(elements.get_nested_column()).tuple_size(), 2);
+    EXPECT_EQ(elements.size(), 3);
+}
+
 TEST_F(NewOrcReaderTest, ReadComplexTypes) {
     const auto complex_file_path = (_test_dir / "complex.orc").string();
     write_complex_orc_file(complex_file_path);
@@ -13287,6 +13374,16 @@ TEST_F(NewOrcReaderTest, PhysicalEmptyStructRequiresExplicitPresenceProjection) 
     full->non_predicate_columns = {field_projection(0)};
     EXPECT_TRUE(reader->open(full).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 
+    auto count_only = std::make_shared<format::FileScanRequest>();
+    count_only->non_predicate_columns = {field_projection(0)};
+    count_only->mark_count_star_placeholders();
+    ASSERT_TRUE(reader->open(count_only).ok());
+    format::FileAggregateRequest count;
+    count.agg_type = TPushAggOp::type::COUNT;
+    format::FileAggregateResult result;
+    ASSERT_TRUE(reader->get_aggregate_result(count, &result).ok());
+    EXPECT_EQ(result.count, 2);
+
     auto presence = std::make_shared<format::FileScanRequest>();
     presence->non_predicate_columns = {format::LocalColumnIndex::nullability_only(0)};
     ASSERT_TRUE(reader->open(presence).ok());
@@ -13329,6 +13426,40 @@ TEST_F(NewOrcReaderTest, ReadListElementStructPresence) {
     ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
 
     ASSERT_NO_FATAL_FAILURE(check_list_presence(block));
+}
+
+TEST_F(NewOrcReaderTest, ValuePresenceProjectionIncludesImplicitMapKeys) {
+    const auto path = (_test_dir / "map_presence.orc").string();
+    write_complex_orc_file(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    auto projection = format::LocalColumnIndex::partial_local(4);
+    projection.children.push_back(format::LocalColumnIndex::nullability_only(1));
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    const auto status = reader->open(request);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto type = make_nullable(std::make_shared<DataTypeMap>(
+            schema[4].children[0].type, make_nullable(std::make_shared<DataTypeUInt8>())));
+    Block block;
+    block.insert({type, schema[4].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, COMPLEX_ROW_COUNT);
+    const auto& map = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    ASSERT_EQ(map.get_values().size(), 2);
+    EXPECT_FALSE(map.get_values().is_null_at(0));
+    EXPECT_EQ(map.get_offsets()[1], 1);
+    const auto& keys = assert_cast<const ColumnNullable&>(map.get_keys()).get_nested_column();
+    EXPECT_EQ(keys.get_data_at(0).to_string(), "first");
+    EXPECT_EQ(keys.get_data_at(1).to_string(), "second");
 }
 
 TEST_F(NewOrcReaderTest, ReadProjectedMapValueStructChildren) {

@@ -164,7 +164,7 @@ Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOC
 // original parent and remain valid when its children are narrowed.
 static ColumnPtr project_materialized_column(const ColumnPtr& column, const ColumnDefinition& field,
                                              const LocalColumnIndex& projection) {
-    if (projects_whole_field(projection)) {
+    if (projection.is_full()) {
         return column;
     }
     if (is_column_const(*column)) {
@@ -219,8 +219,8 @@ Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRe
                                       Plan* plan) {
     *plan = {};
     std::vector<ColumnDefinition> schema;
-    auto add = [&](const LocalColumnIndex& projection, bool predicate) -> Status {
-        if (projects_whole_field(projection)) {
+    auto add = [&](const LocalColumnIndex& projection) -> Status {
+        if (projection.is_full()) {
             return Status::OK();
         }
         if (schema.empty()) {
@@ -235,17 +235,19 @@ Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRe
         }
         ColumnDefinition projected;
         RETURN_IF_ERROR(project_column_definition(*field, projection, &projected));
-        const auto id = projection.column_id();
-        const auto position =
-                predicate ? request.local_positions.at(id) : request.non_predicate_position(id);
-        plan->columns.push_back({position.value(), *field, projection, projected.type});
+        const auto position = request.local_positions.find(projection.column_id());
+        if (position == request.local_positions.end()) {
+            return Status::InvalidArgument("No block position for projected column {}",
+                                           projection.local_id());
+        }
+        plan->columns.push_back({position->second.value(), *field, projection, projected.type});
         return Status::OK();
     };
     for (const auto& projection : request.predicate_columns) {
-        RETURN_IF_ERROR(add(projection, true));
+        RETURN_IF_ERROR(add(projection));
     }
     for (const auto& projection : request.non_predicate_columns) {
-        RETURN_IF_ERROR(add(projection, false));
+        RETURN_IF_ERROR(add(projection));
     }
     return Status::OK();
 }
@@ -254,15 +256,15 @@ FileBlockProjector::FileBlockProjector(Plan& plan, Block* output) : _plan(plan),
     if (plan.columns.empty()) {
         return;
     }
-    // Rotate the previous output back into the decoder. Full columns keep their
-    // buffers while a failed decode can still discard the entire private block.
-    if (plan.spare.columns() == 0) {
-        _decoded.emplace(output->clone_empty());
-    } else {
-        _decoded.emplace();
-        _decoded->swap(plan.spare);
-        _decoded->clear_column_data();
+    // Leave an empty projected layout visible on failure. Decode into the caller's reusable
+    // buffers so two successive batches never retain two large copies of a full sibling.
+    if (plan.empty_output.columns() == 0) {
+        plan.empty_output = output->clone_empty();
     }
+    _decoded.emplace();
+    _decoded->swap(*output);
+    output->swap(plan.empty_output);
+    _decoded->clear_column_data();
     for (const auto& item : plan.columns) {
         auto& slot = _decoded->get_by_position(item.position);
         slot = ColumnWithTypeAndName(item.field.type, slot.name);
@@ -281,11 +283,7 @@ void FileBlockProjector::project(RuntimeProfile::Counter* materialize_time) {
         slot.type = item.output_type;
     }
     _output->swap(*_decoded);
-    _plan.spare.swap(*_decoded);
-    // Narrowed slots cannot be reused for whole-field decoding.
-    for (const auto& item : _plan.columns) {
-        _plan.spare.get_by_position(item.position).column = nullptr;
-    }
+    _plan.empty_output.swap(*_decoded);
 }
 
 } // namespace doris::format

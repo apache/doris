@@ -644,7 +644,7 @@ std::unique_ptr<ParquetColumnSchema> clone_schema(
     result->repetition_level = source.repetition_level;
     result->repeated_ancestor_definition_level = source.repeated_ancestor_definition_level;
     result->repeated_repetition_level = source.repeated_repetition_level;
-    const bool partial = format::is_partial_projection(projection);
+    const bool partial = format::is_pruned_projection(projection);
     result->children.reserve(partial ? projection->children.size() : source.children.size());
     if (partial) {
         // NativeColumnReader emits a partial STRUCT in projection order, so the retained schema
@@ -2180,8 +2180,8 @@ ColumnPtr transform_non_nullable(const VariantMaterializationNode& plan, ColumnP
                                                                       ? &*plan.variant_projection
                                                                       : nullptr),
                 std::move(physical),
-                !format::is_partial_projection(plan.variant_projection ? &*plan.variant_projection
-                                                                       : nullptr),
+                !format::is_pruned_projection(plan.variant_projection ? &*plan.variant_projection
+                                                                      : nullptr),
                 profile);
     case ParquetColumnSchemaKind::STRUCT: {
         const auto& structure = assert_cast<const ColumnStruct&>(*physical);
@@ -2235,8 +2235,8 @@ ColumnPtr transform_node(const VariantMaterializationNode& plan, ColumnPtr physi
                                   *plan.schema,
                                   plan.variant_projection ? &*plan.variant_projection : nullptr),
                 std::move(physical),
-                !format::is_partial_projection(plan.variant_projection ? &*plan.variant_projection
-                                                                       : nullptr),
+                !format::is_pruned_projection(plan.variant_projection ? &*plan.variant_projection
+                                                                      : nullptr),
                 profile);
     }
     if (const auto* nullable = check_and_get_column<ColumnNullable>(*physical)) {

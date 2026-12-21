@@ -4188,6 +4188,61 @@ TEST_F(NewParquetReaderTest, CountComplexColumnUsesShapeOnlyPath) {
     EXPECT_GT(profile.get_counter("ParsePageHeaderNum")->value(), 0);
 }
 
+TEST_F(NewParquetReaderTest, ValueOnlyProjectionPreservesMapKeyStream) {
+    write_nullable_map_parquet_file(_file_path);
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::local(1));
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 5);
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+    const auto& map = assert_cast<const ColumnMap&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    ASSERT_EQ(map.get_keys().size(), 3);
+    const auto& keys = assert_cast<const ColumnNullable&>(map.get_keys()).get_nested_column();
+    EXPECT_EQ(keys.get_int(2), 30);
+    EXPECT_TRUE(map.get_values().is_null_at(2));
+    EXPECT_EQ(map.get_offsets()[2], 1);
+}
+
+TEST_F(NewParquetReaderTest, ChildlessPartialReadsWholeArray) {
+    write_nullable_string_list_parquet_file(_file_path);
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {format::LocalColumnIndex::partial_local(0)};
+    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block;
+    block.insert({schema[0].type, schema[0].name});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 5);
+    EXPECT_TRUE(block.check_type_and_column().ok());
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+    const auto& array = assert_cast<const ColumnArray&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_EQ(array.get_offsets()[2], array.get_offsets()[0]);
+    EXPECT_GT(array.get_offsets()[4], array.get_offsets()[3]);
+}
+
 TEST_F(NewParquetReaderTest, CountArrayColumnUsesLevelsOnlyPath) {
     write_nullable_string_list_parquet_file(_file_path);
     RuntimeProfile profile("count_array_levels_only_path");

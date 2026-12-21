@@ -121,7 +121,7 @@ bool variant_residual_columns_are_prunable_impl(const tparquet::RowGroup& row_gr
                                                 const ParquetColumnSchema& schema,
                                                 const format::LocalColumnIndex& projection) {
     if (schema.kind != ParquetColumnSchemaKind::VARIANT || schema.max_repetition_level != 0 ||
-        !format::is_partial_projection(&projection)) {
+        !format::is_pruned_projection(&projection)) {
         return false;
     }
     std::vector<int> residual_leaf_ids;
@@ -240,7 +240,7 @@ bool detail::variant_projection_carries_residuals(const ParquetColumnSchema& sch
 void detail::prune_variant_residual_columns(const ParquetColumnSchema& schema,
                                             format::LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
-    if (format::is_partial_projection(projection)) {
+    if (format::is_pruned_projection(projection)) {
         prune_variant_residual_columns_impl(schema, projection);
     }
 }
@@ -251,7 +251,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
                                                               size_t* residual_projections,
                                                               size_t* full_projections) {
     DORIS_CHECK(projection != nullptr);
-    if (!format::is_partial_projection(projection)) {
+    if (!format::is_pruned_projection(projection)) {
         return 0;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -292,7 +292,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
 
 size_t count_variant_leaf_projection_candidates(const ParquetColumnSchema& schema,
                                                 const format::LocalColumnIndex& projection) {
-    if (!format::is_partial_projection(&projection)) {
+    if (!format::is_pruned_projection(&projection)) {
         return 0;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -354,11 +354,21 @@ Status validate_projected_leaves_supported(const ParquetColumnSchema& column_sch
         // No child payload is decoded, so unsupported logical leaf types are immaterial.
         return Status::OK();
     }
-    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE || projection.is_full() ||
-        projection.children.empty()) {
+    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE || projection.is_full()) {
         return validate_all_projected_leaves_supported(column_schema);
     }
+    if (column_schema.kind == ParquetColumnSchemaKind::MAP) {
+        // A MAP always consumes all keys, even when the request only names the value.
+        if (format::find_child_projection(&projection, 1) == nullptr) {
+            return Status::InvalidArgument("Parquet MAP projection must include a value");
+        }
+        RETURN_IF_ERROR(validate_all_projected_leaves_supported(*column_schema.children[0]));
+    }
     for (const auto& child_projection : projection.children) {
+        if (column_schema.kind == ParquetColumnSchemaKind::MAP &&
+            child_projection.local_id() == 0) {
+            continue;
+        }
         const auto child_it =
                 std::ranges::find_if(column_schema.children, [&](const auto& child_schema) {
                     return child_schema->local_id == child_projection.local_id();

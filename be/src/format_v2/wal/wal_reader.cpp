@@ -70,19 +70,6 @@ protected:
     bool enable_lazy_materialization() const override { return false; }
 };
 
-ColumnDefinition build_wal_column_definition(const PColumnMeta& meta, int32_t local_id) {
-    ColumnDefinition field;
-    field.identifier = Field::create_field<TYPE_INT>(local_id);
-    field.local_id = local_id;
-    field.name = meta.name();
-    field.type = make_nullable(DataTypeFactory::instance().create_data_type(meta));
-    field.children.reserve(meta.children_size());
-    for (int child_idx = 0; child_idx < meta.children_size(); ++child_idx) {
-        field.children.push_back(build_wal_column_definition(meta.children(child_idx), child_idx));
-    }
-    return field;
-}
-
 std::vector<ColumnDefinition> build_wal_schema_children(const DataTypePtr& type) {
     std::vector<ColumnDefinition> children;
     if (type == nullptr) {
@@ -305,10 +292,10 @@ Status WalReader::_init_schema_from_block(const PBlock* pblock) const {
         field.local_id = cast_set<int32_t>(idx);
         if (pblock != nullptr) {
             const auto& meta = pblock->column_metas(cast_set<int>(idx));
-            // WAL metadata is the file-local schema; preserve its complete nested shape so the
-            // mapper can validate ARRAY/MAP/STRUCT projections instead of seeing an empty shell.
-            field = build_wal_column_definition(meta, cast_set<int32_t>(idx));
-            field.identifier = Field::create_field<TYPE_INT>(_column_ids[idx]);
+            // WAL wraps only the root. A projected child reuses the deserialized column,
+            // so its nullability must match the stored type exactly.
+            field.name = meta.name();
+            field.type = make_nullable(DataTypeFactory::instance().create_data_type(meta));
         } else {
             const auto projected =
                     std::ranges::find_if(_projected_columns, [&](const auto& candidate) {
@@ -320,10 +307,8 @@ Status WalReader::_init_schema_from_block(const PBlock* pblock) const {
             }
             field.name = projected->name;
             field.type = projected->type;
-            // Reconstruct the full nested schema shape from the projected type (not its possibly
-            // pruned children) so complex-column validation and child-id mapping succeed before EOF.
-            field.children = build_wal_schema_children(projected->type);
         }
+        field.children = build_wal_schema_children(field.type);
         _file_schema.push_back(std::move(field));
     }
     _schema_inited = true;

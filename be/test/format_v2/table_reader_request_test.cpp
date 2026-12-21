@@ -56,6 +56,38 @@ TEST(FileScanRequestBuilderTest, MergesNestedProjectionAndKeepsStableBlockPositi
     EXPECT_EQ(projection.children[1].local_id(), 2);
 }
 
+TEST(FileScanRequestBuilderTest, RejectsDuplicateChildrenWithinOneProjection) {
+    FileScanRequest request;
+    FileScanRequestBuilder builder(&request);
+    auto root = LocalColumnIndex::partial_local(0);
+    auto nested = LocalColumnIndex::partial_local(1);
+    nested.children = {LocalColumnIndex::local(0), LocalColumnIndex::local(0)};
+    root.children.push_back(nested);
+    EXPECT_FALSE(builder.add_predicate_column(root).ok());
+    EXPECT_TRUE(request.predicate_columns.empty());
+    EXPECT_TRUE(request.local_positions.empty());
+}
+
+TEST(FileScanRequestBuilderTest, ChildlessPartialKeepsWholeValueAcrossMerges) {
+    const auto whole = LocalColumnIndex::partial_local(5);
+    auto narrow = LocalColumnIndex::partial_local(5);
+    narrow.children = {LocalColumnIndex::local(1), LocalColumnIndex::local(2)};
+    narrow.children[1].timestamp_is_adjusted_to_utc = false;
+    for (bool whole_first : {true, false}) {
+        FileScanRequest request;
+        FileScanRequestBuilder builder(&request);
+        ASSERT_TRUE(builder.add_non_predicate_column(whole_first ? whole : narrow).ok());
+        ASSERT_TRUE(builder.add_predicate_column(whole_first ? narrow : whole).ok());
+        ASSERT_EQ(request.predicate_columns.size(), 1);
+        const auto& merged = request.predicate_columns.front();
+        EXPECT_TRUE(merged.is_full());
+        EXPECT_TRUE(is_child_projected(&merged, 0));
+        ASSERT_EQ(merged.children.size(), 1);
+        EXPECT_EQ(merged.children.front().local_id(), 2);
+        EXPECT_EQ(merged.children.front().timestamp_is_adjusted_to_utc, false);
+    }
+}
+
 // Scenario: predicate scan columns dominate non-predicate columns because file readers return
 // predicate columns in the same file-local block and NativeTableReader can reuse them for output.
 TEST(FileScanRequestBuilderTest, PredicateColumnRemovesDuplicateNonPredicateColumn) {

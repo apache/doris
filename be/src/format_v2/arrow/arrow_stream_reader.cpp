@@ -611,7 +611,8 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
     *rows = cast_set<size_t>(end - _batch_offset);
     _batch_offset = end;
     _record_scan_rows(cast_set<int64_t>(*rows));
-    projector.project();
+    // Project after releasing the mutation guard, but keep the work in materialization time.
+    projector.project(_materialize_time);
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
 

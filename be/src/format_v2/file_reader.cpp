@@ -27,6 +27,56 @@
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+Status normalize_projection(LocalColumnIndex* projection) {
+    if (projection->children.empty()) {
+        return Status::OK();
+    }
+    if (projection->is_null_only()) {
+        return Status::InvalidArgument("Nullability projection cannot select child values");
+    }
+    auto& children = projection->children;
+    // A duplicate would be picked once by schema lookup but twice by positional decoders.
+    // The builder merges independent requests. Within one tree each id must be unique.
+    if (!std::ranges::is_sorted(children, {}, &LocalColumnIndex::index)) {
+        std::ranges::sort(children, {}, &LocalColumnIndex::index);
+    }
+    int32_t previous = -1;
+    for (auto& child : children) {
+        if (child.index <= previous) {
+            return Status::InvalidArgument("Invalid or repeated projection child {}", child.index);
+        }
+        previous = child.index;
+        RETURN_IF_ERROR(normalize_projection(&child));
+    }
+    return Status::OK();
+}
+
+Status FileReader::open(std::shared_ptr<FileScanRequest> request) {
+    if (!request->non_predicate_positions.empty() && !supports_deferred_output()) {
+        return Status::NotSupported(
+                "File reader cannot decode separate predicate and output slots");
+    }
+    if (request->row_ids.has_value()) {
+        if (!supports_rowid_fetch()) {
+            return Status::NotSupported("File reader does not support row-id fetch");
+        }
+        const auto& row_ids = *request->row_ids;
+        if (std::ranges::any_of(row_ids, [](int64_t row_id) { return row_id < 0; }) ||
+            std::ranges::adjacent_find(row_ids, std::greater_equal<>()) != row_ids.end()) {
+            return Status::InvalidArgument(
+                    "Row-id fetch requires non-negative, strictly increasing file row ids");
+        }
+    }
+    // Direct scan requests can bypass FileScanRequestBuilder.
+    for (auto* columns : {&request->predicate_columns, &request->non_predicate_columns}) {
+        for (auto& projection : *columns) {
+            RETURN_IF_ERROR(normalize_projection(&projection));
+        }
+    }
+    _request = std::move(request);
+    return Status::OK();
+}
+
 Status FileReader::infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) {
     RETURN_IF_ERROR(init(state));
     return get_schema(schema);

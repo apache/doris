@@ -567,8 +567,7 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
 ::avro::NodePtr clone_projected_schema(const ::avro::NodePtr& input, AvroProjectionContext* context,
                                        const LocalColumnIndex* projection, bool root) {
     const auto source = resolved_node(input);
-    if (!root && (projection == nullptr || projection->is_full() ||
-                  (projection->children.empty() && !projection->is_null_only()))) {
+    if (!root && is_full_projection(projection)) {
         projection = nullptr;
     }
     auto& copies = context->copies[source.get()];

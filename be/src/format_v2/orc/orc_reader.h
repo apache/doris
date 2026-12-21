@@ -163,7 +163,7 @@ private:
 
     // RowReader setup, SARG pruning, and ORC lazy callback.
     Status _configure_row_reader_projection();
-    Status _init_read_types();
+    Status _prepare_read_plan();
     bool _can_apply_orc_lazy_callback() const;
     Status _init_search_argument_from_local_filters();
     // Translate the split's byte range (_file_description->range_start_offset/range_size)

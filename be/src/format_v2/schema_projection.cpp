@@ -112,7 +112,9 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
     }
     *projected_field = field;
     if (projection.is_null_only()) {
-        DORIS_CHECK(projection.children.empty());
+        if (!projection.children.empty()) {
+            return Status::InvalidArgument("Nullability projection cannot select child values");
+        }
         if (remove_nullable(field.type)->get_primitive_type() != TYPE_STRUCT) {
             return Status::InvalidArgument("Nullability projection requires a STRUCT: {}",
                                            field.name);
@@ -125,7 +127,7 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
                                         : DataTypePtr(std::make_shared<DataTypeUInt8>());
         return Status::OK();
     }
-    if (projects_whole_field(projection)) {
+    if (projection.is_full()) {
         return Status::OK();
     }
 
@@ -151,12 +153,18 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
         if (child_projection_it == projection.children.end()) {
             continue;
         }
+        // MAP key buffers are always complete. Their descriptors must agree with the
+        // unpruned key type even when a caller requests only a subset of key fields.
+        if (field.type->get_primitive_type() == TYPE_MAP && child.file_local_id() == 0) {
+            projected_field->children.push_back(child);
+            continue;
+        }
         ColumnDefinition projected_child;
         RETURN_IF_ERROR(project_column_definition(child, *child_projection_it, &projected_child));
         projected_field->children.push_back(std::move(projected_child));
     }
-    if (projected_field->children.empty()) {
-        return Status::NotSupported("Projection for field {} contains no children", field.name);
+    if (projected_field->children.size() != projection.children.size()) {
+        return Status::InvalidArgument("Duplicate projection child for field {}", field.name);
     }
 
     return rebuild_semantic_column_type(field.type, projected_field->children,

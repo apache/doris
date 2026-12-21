@@ -3857,6 +3857,30 @@ TEST(ColumnMapperScanRequestTest, ArrayMissingChildOnlyNeedsElementNullMap) {
     EXPECT_FALSE(mapper.mappings()[0].is_trivial);
 }
 
+TEST(ColumnMapperScanRequestTest, MapKeyRetainsAllPhysicalChildrenAfterSchemaEvolution) {
+    auto file_key = struct_col("key", 0,
+                               {field_id_col("a", 1, i32(), 0), field_id_col("b", 2, i32(), 1)}, 0);
+    auto table_key = struct_col("key", 0, {field_id_col("added", 99, i32())});
+    auto file_value = field_id_col("value", 1, i32(), 1);
+    auto table_value = field_id_col("value", 1, i32());
+    auto file_map = map_col("m", 10, {file_key, file_value}, file_key.type, file_value.type, 10);
+    auto table_map = map_col("m", 10, {table_key, table_value}, table_key.type, table_value.type);
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({table_map}, {}, {file_map}).ok());
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({}, {table_map}, &request).ok());
+    ASSERT_EQ(request.non_predicate_columns.size(), 1);
+    const auto& projection = request.non_predicate_columns.front();
+    if (!projection.is_full()) {
+        ASSERT_FALSE(projection.children.empty());
+        EXPECT_EQ(projection.children.front().local_id(), 0);
+        EXPECT_TRUE(projection.children.front().is_full());
+    }
+    const auto& mapping = mapper.mappings().front();
+    ASSERT_EQ(mapping.child_mappings.size(), 2);
+    EXPECT_TRUE(mapping.child_mappings.front().file_type->equals(*file_key.type));
+}
+
 TEST(ColumnMapperScanRequestTest, MapMissingChildOnlyNeedsValueNullMap) {
     const auto key_type = i32();
     const auto int_type = i32();

@@ -83,6 +83,17 @@ TEST(FileBlockProjectorTest, DecodeFailureDoesNotPublishPhysicalLayout) {
     EXPECT_EQ(reader.schema_calls, 1);
 }
 
+TEST(FileBlockProjectorTest, SingleCursorReaderRejectsIndependentSlotsForOneRoot) {
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    ProjectionTestReader reader(properties, description, nullptr, nullptr);
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_predicate_column(LocalColumnIndex::nullability_only(5)).ok());
+    ASSERT_TRUE(builder.add_deferred_non_predicate_column(LocalColumnIndex::local(5)).ok());
+    EXPECT_TRUE(reader.open(request).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
 TEST(FileBlockProjectorTest, FullRequestClearsOldPlanAndSkipsSchemaLookup) {
     std::shared_ptr<io::FileSystemProperties> properties;
     std::unique_ptr<io::FileDescription> description;
@@ -109,6 +120,35 @@ TEST(FileBlockProjectorTest, FullRequestClearsOldPlanAndSkipsSchemaLookup) {
                         .add_non_predicate_column(LocalColumnIndex::nullability_only(6))
                         .ok());
     EXPECT_FALSE(FileBlockProjector::build_plan(reader, unknown, &plan).ok());
+}
+
+TEST(FileBlockProjectorTest, ReusesOneLargeSiblingBufferAcrossSuccessiveBatches) {
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    ProjectionTestReader reader(properties, description, nullptr, nullptr);
+    FileScanRequest request;
+    FileScanRequestBuilder builder(&request);
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnIndex::nullability_only(5)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(6)).ok());
+    FileBlockProjector::Plan plan;
+    ASSERT_TRUE(FileBlockProjector::build_plan(reader, request, &plan).ok());
+    Block output;
+    output.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "s"});
+    output.insert({std::make_shared<DataTypeString>(), "payload"});
+    const std::string payload(65536, 'a');
+    const auto* original = output.get_by_position(1).column.get();
+    for (int batch = 0; batch < 2; ++batch) {
+        output.clear_column_data();
+        FileBlockProjector projector(plan, &output);
+        auto* decoded = projector.decode_block();
+        decoded->get_by_position(0).column->assert_mutable()->insert_default();
+        auto& sibling = decoded->get_by_position(1);
+        EXPECT_EQ(sibling.column.get(), original);
+        sibling.column->assert_mutable()->insert_data(payload.data(), payload.size());
+        projector.project();
+        EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(), payload);
+        EXPECT_EQ(plan.empty_output.rows(), 0);
+    }
 }
 
 TEST(FileBlockProjectorTest, ReusesFullColumnBufferBesidePartialProjection) {

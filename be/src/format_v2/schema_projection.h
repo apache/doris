@@ -21,13 +21,6 @@
 #include "format_v2/file_reader.h"
 
 namespace doris::format {
-// Schema and column projection must agree at every depth. A childless PARTIAL keeps the
-// original subtree. Only NULL_ONLY may replace a STRUCT with a presence column.
-inline bool projects_whole_field(const LocalColumnIndex& projection) {
-    return projection.is_full() ||
-           (projection.mode == ProjectionMode::PARTIAL && projection.children.empty());
-}
-
 // Rebuild only the semantic wrapper after file-local leaf representation binding.
 Status rebuild_semantic_column_type(const DataTypePtr& original_type,
                                     const std::vector<ColumnDefinition>& children,

@@ -223,7 +223,7 @@ TEST(LocalColumnIndexTest, FindsProjectedChildren) {
 
     EXPECT_TRUE(is_full_projection(nullptr));
     EXPECT_FALSE(is_full_projection(&projection));
-    EXPECT_TRUE(is_partial_projection(&projection));
+    EXPECT_TRUE(is_pruned_projection(&projection));
     ASSERT_NE(find_child_projection(&projection, 2), nullptr);
     EXPECT_EQ(find_child_projection(&projection, 2)->local_id(), 2);
     EXPECT_EQ(find_child_projection(&projection, 3), nullptr);

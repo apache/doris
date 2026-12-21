@@ -76,7 +76,7 @@ class FileBlockProjector {
 public:
     struct Plan {
         std::vector<ProjectedColumn> columns;
-        Block spare;
+        Block empty_output;
     };
     static Status build_plan(const FileReader& reader, const FileScanRequest& request, Plan* plan);
 
