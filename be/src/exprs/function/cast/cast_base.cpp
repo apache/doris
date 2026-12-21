@@ -29,41 +29,55 @@
 #include "util/jsonb_writer.h"
 namespace doris::CastWrapper {
 
-bool has_masked_row(const NullMap::value_type* null_map, size_t rows) {
-    return std::any_of(null_map, null_map + rows,
-                       [](const NullMap::value_type value) { return value != 0; });
-}
-
-ChildNullMask build_child_null_mask(const NullMap::value_type* parent_null_map,
-                                    const IColumn::Offsets64* offsets, const ColumnPtr& child) {
-    if (parent_null_map == nullptr) {
-        return {.column = child, .null_map = nullptr, .mask_holder = nullptr};
-    }
-    const size_t rows = offsets == nullptr ? child->size() : offsets->size();
-    if (!has_masked_row(parent_null_map, rows)) {
-        return {.column = child, .null_map = nullptr, .mask_holder = nullptr};
+ColumnPtr merge_parent_null_map_to_child(const ColumnPtr& parent_null_map,
+                                         const IColumn::Offsets64* offsets,
+                                         const ColumnPtr& child) {
+    if (!parent_null_map) {
+        return child;
     }
 
-    auto mask = ColumnUInt8::create(child->size(), 0);
-    auto& mask_data = mask->get_data();
+    // ColumnNullable cannot wrap ColumnConst, so materialize a constant child before masking.
+    ColumnPtr materialized_child = child->convert_to_full_column_if_const();
+    const auto* parent_data = assert_cast<const ColumnUInt8&>(*parent_null_map).get_data().data();
+    const auto* nullable_child = check_and_get_column<ColumnNullable>(materialized_child.get());
     if (offsets == nullptr) {
-        // The children of a STRUCT share the rows of their parent.
-        std::copy_n(parent_null_map, rows, mask_data.begin());
-    } else {
-        // ARRAY and MAP children are flattened, so the NULL of a row has to be expanded to every
-        // element/entry that belongs to it.
-        for (size_t row = 0; row < rows; ++row) {
-            if (parent_null_map[row] == 0) {
-                continue;
-            }
-            const size_t first_child = row == 0 ? 0 : (*offsets)[row - 1];
-            std::fill(mask_data.begin() + first_child, mask_data.begin() + (*offsets)[row], 1);
+        // The children of a STRUCT share the rows of their parent, so a non-nullable child can
+        // wrap `parent_null_map` zero-copy.
+        if (nullable_child == nullptr) {
+            return ColumnNullable::create(materialized_child, parent_null_map);
+        }
+        auto merged = ColumnUInt8::create(materialized_child->size(), 0);
+        auto& merged_data = merged->get_data();
+        const auto& child_null_map = nullable_child->get_null_map_data();
+        for (size_t i = 0; i < merged_data.size(); ++i) {
+            merged_data[i] = parent_data[i] | child_null_map[i];
+        }
+        return ColumnNullable::create(nullable_child->get_nested_column_ptr(), std::move(merged));
+    }
+
+    const size_t rows = offsets->size();
+    auto mask = ColumnUInt8::create(materialized_child->size(), 0);
+    auto& mask_data = mask->get_data();
+    bool has_masked_child = false;
+    // ARRAY and MAP children are flattened, so the NULL of a row has to be expanded to every
+    // element/entry that belongs to it.
+    for (size_t row = 0; row < rows; ++row) {
+        if (parent_data[row] == 0) {
+            continue;
+        }
+        const size_t first_child = row == 0 ? 0 : (*offsets)[row - 1];
+        const size_t last_child = (*offsets)[row];
+        if (last_child > first_child) {
+            std::fill(mask_data.begin() + first_child, mask_data.begin() + last_child, 1);
+            has_masked_child = true;
         }
     }
+    if (!has_masked_child) {
+        return child;
+    }
 
-    const auto* nullable_child = check_and_get_column<ColumnNullable>(child.get());
     if (nullable_child == nullptr) {
-        return {.column = child, .null_map = mask_data.data(), .mask_holder = std::move(mask)};
+        return ColumnNullable::create(materialized_child, std::move(mask));
     }
 
     // The NULL state of a child is the union of its own NULL map and the mask inherited from the
@@ -72,10 +86,7 @@ ChildNullMask build_child_null_mask(const NullMap::value_type* parent_null_map,
     for (size_t i = 0; i < mask_data.size(); ++i) {
         mask_data[i] |= child_null_map[i];
     }
-    return {.column = ColumnNullable::create(nullable_child->get_nested_column_ptr(),
-                                             std::move(mask)),
-            .null_map = nullptr,
-            .mask_holder = nullptr};
+    return ColumnNullable::create(nullable_child->get_nested_column_ptr(), std::move(mask));
 }
 
 // Remove the duplicated keys of every map in the column, also the maps inside arrays, structs
@@ -103,11 +114,12 @@ static Status deduplicate_map_keys(IColumn& column) {
 
 Status cast_from_generic_to_jsonb(RuntimeState* state,
                                   const ColumnWithTypeAndName& col_with_type_and_name,
-                                  ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                  const NullMap::value_type* null_map) {
+                                  ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+    const NullMap::value_type* null_map_data = nullptr;
+    const IColumn& col_from = peel_nullable(*col_with_type_and_name.column, 0, &null_map_data);
     auto data_type_to = target_column.type;
-    const IDataType& type = *col_with_type_and_name.type;
-    const IColumn& col_from = *col_with_type_and_name.column;
+    const auto source_type = remove_nullable(col_with_type_and_name.type);
+    const IDataType& type = *source_type;
 
     auto column_string = ColumnString::create();
     JsonbWriter writer;
@@ -127,6 +139,11 @@ Status cast_from_generic_to_jsonb(RuntimeState* state,
 
     options.escape_char = '\\';
     for (size_t i = 0; i < input_rows_count; i++) {
+        if (null_map_data != nullptr && null_map_data[i] != 0) {
+            (*vec_null_map_to)[i] = 1;
+            col_to->insert_default();
+            continue;
+        }
         // convert to string
         tmp_col->clear();
         VectorBufferWriter write_buffer(*tmp_col.get());
@@ -156,9 +173,9 @@ Status cast_from_generic_to_jsonb(RuntimeState* state,
 
 Status cast_from_string_to_generic(RuntimeState* /*state*/,
                                    const ColumnWithTypeAndName& col_with_type_and_name,
-                                   ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                   const NullMap::value_type* null_map) {
-    const IColumn& col_from = *col_with_type_and_name.column;
+                                   ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+    const NullMap::value_type* null_map_data = nullptr;
+    const IColumn& col_from = peel_nullable(*col_with_type_and_name.column, 0, &null_map_data);
     // result column must set type
     DCHECK(target_column.type != nullptr);
     auto data_type_to = target_column.type;
@@ -176,6 +193,11 @@ Status cast_from_string_to_generic(RuntimeState* /*state*/,
         format_options.escape_char = '\\';
 
         for (size_t i = 0; i < size; ++i) {
+            if (null_map_data != nullptr && null_map_data[i] != 0) {
+                (*vec_null_map_to)[i] = 1;
+                col_to->insert_default();
+                continue;
+            }
             const auto& val = col_from_string->get_data_at(i);
             // Note: here we should handle the null element
             if (val.size == 0) {
@@ -221,10 +243,8 @@ ElementWrappers get_element_wrappers(const CastOptions& options,
 
 WrapperType create_unsupport_wrapper(const String error_msg) {
     return [error_msg](RuntimeState* /*state*/, const ColumnWithTypeAndName& /*source_column*/,
-                       ColumnWithTypeAndName& /*target_column*/, size_t /*input_rows_count*/,
-                       const NullMap::value_type* /*parent_null_map*/ = nullptr) {
-        return Status::InvalidArgument(error_msg);
-    };
+                       ColumnWithTypeAndName& /*target_column*/,
+                       size_t /*input_rows_count*/) { return Status::InvalidArgument(error_msg); };
 }
 
 WrapperType create_unsupport_wrapper(const String from_type_name, const String to_type_name) {
@@ -235,9 +255,10 @@ WrapperType create_unsupport_wrapper(const String from_type_name, const String t
 
 WrapperType create_identity_wrapper(const DataTypePtr&) {
     return [](RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-              const NullMap::value_type* /*parent_null_map*/ = nullptr) {
-        target_column.column = source_column.column;
+              ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/) {
+        target_column.column = target_column.type->is_nullable()
+                                       ? make_nullable(source_column.column)
+                                       : remove_nullable(source_column.column);
         return Status::OK();
     };
 }
@@ -257,7 +278,7 @@ Status execute_wrapper_impl(Context* context, const Wrapper& wrapper,
     try {
         doris::enable_thread_catch_bad_alloc++;
         Defer defer {[&]() { doris::enable_thread_catch_bad_alloc--; }};
-        status = wrapper(context, source_column, target_column, rows, nullptr);
+        status = wrapper(context, source_column, target_column, rows);
     } catch (const Exception& e) {
         status = e.to_status();
     }
@@ -294,10 +315,9 @@ FunctionContextWrapperType bind_cast_executor(FunctionContext* context,
     auto wrapper = bind_cast_executor(options, from_type, to_type);
     return [wrapper = std::move(wrapper)](FunctionContext* function_context,
                                           const ColumnWithTypeAndName& source_column,
-                                          ColumnWithTypeAndName& target_column, size_t rows,
-                                          const NullMap::value_type* parent_null_map) {
+                                          ColumnWithTypeAndName& target_column, size_t rows) {
         return wrapper(function_context == nullptr ? nullptr : function_context->state(),
-                       source_column, target_column, rows, parent_null_map);
+                       source_column, target_column, rows);
     };
 }
 
@@ -306,10 +326,10 @@ FunctionContextWrapperType bind_cast_executor(FunctionContext* context,
 Status cast_from_string_to_complex_type(RuntimeState* state,
                                         const ColumnWithTypeAndName& source_column,
                                         ColumnWithTypeAndName& target_column,
-                                        size_t input_rows_count,
-                                        const NullMap::value_type* null_map) {
-    const auto* col_from =
-            assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
+                                        size_t input_rows_count) {
+    const NullMap::value_type* null_map_data = nullptr;
+    const auto* col_from = assert_cast<const DataTypeString::ColumnType*>(
+            &peel_nullable(*source_column.column, 0, &null_map_data));
 
     auto to_type = target_column.type;
     auto to_serde = remove_nullable(to_type)->get_serde();
@@ -325,7 +345,7 @@ Status cast_from_string_to_complex_type(RuntimeState* state,
     options.timezone = &state->timezone_obj();
 
     for (size_t i = 0; i < input_rows_count; ++i) {
-        if (null_map && null_map[i]) {
+        if (null_map_data && null_map_data[i]) {
             nullable_col_to.insert_default();
         } else {
             auto str = col_from->get_data_at(i);
@@ -346,10 +366,10 @@ Status cast_from_string_to_complex_type(RuntimeState* state,
 Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
                                                     const ColumnWithTypeAndName& source_column,
                                                     ColumnWithTypeAndName& target_column,
-                                                    size_t input_rows_count,
-                                                    const NullMap::value_type* null_map) {
-    const auto* col_from =
-            assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
+                                                    size_t input_rows_count) {
+    const NullMap::value_type* null_map_data = nullptr;
+    const auto* col_from = assert_cast<const DataTypeString::ColumnType*>(
+            &peel_nullable(*source_column.column, 0, &null_map_data));
 
     auto to_type = target_column.type;
     auto to_serde = remove_nullable(to_type)->get_serde();
@@ -365,7 +385,7 @@ Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
     options.timezone = &state->timezone_obj();
 
     for (size_t i = 0; i < input_rows_count; ++i) {
-        if (null_map && null_map[i]) {
+        if (null_map_data && null_map_data[i]) {
             to_column->insert_default();
         } else {
             auto str = col_from->get_data_at(i);

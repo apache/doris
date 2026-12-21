@@ -80,15 +80,17 @@ Status commit_result(ColumnWithTypeAndName& target_column, size_t rows, ColumnPt
 
 Status execute_to_variant(const DataTypePtr& captured_from_type, RuntimeState* state,
                           const ColumnWithTypeAndName& source_column,
-                          ColumnWithTypeAndName& target_column, size_t rows,
-                          const NullMap::value_type* parent_null_map) {
+                          ColumnWithTypeAndName& target_column, size_t rows) {
     static_cast<void>(state);
     const IColumn* source = nullptr;
     RETURN_IF_ERROR(require_materialized_source(source_column, rows, &source));
+    const auto* nullable = check_and_get_column<ColumnNullable>(source);
+    const ColumnPtr source_ptr =
+            nullable ? nullable->get_nested_column_ptr() : source_column.column;
+    const NullMap::value_type* null_map = nullable ? nullable->get_null_map_data().data() : nullptr;
 
     const DataTypePtr from_type = remove_nullable(captured_from_type);
     const PrimitiveType primitive = from_type->get_primitive_type();
-    const ColumnPtr& source_ptr = source_column.column;
     ColumnPtr output;
     try {
         if (primitive == INVALID_TYPE) {
@@ -103,21 +105,21 @@ Status execute_to_variant(const DataTypePtr& captured_from_type, RuntimeState* s
             nulls->insert_encoded_batch(encoded_block);
             output = std::move(nulls);
         } else if (primitive == TYPE_VARIANT) {
-            if (check_and_get_column<ColumnVariantV2>(source) == nullptr) {
+            if (check_and_get_column<ColumnVariantV2>(source_ptr.get()) == nullptr) {
                 return Status::InternalError(
                         "ColumnVariantV2 CAST received a legacy Variant "
                         "column in compute-only mode");
             }
             output = source_ptr;
         } else if (primitive == TYPE_JSONB) {
-            RETURN_IF_ERROR(cast_jsonb_to_variant(source_ptr, rows,
-                                                  forced_nulls(parent_null_map, rows), &output));
+            RETURN_IF_ERROR(
+                    cast_jsonb_to_variant(source_ptr, rows, forced_nulls(null_map, rows), &output));
         } else if (primitive == TYPE_ARRAY) {
             RETURN_IF_ERROR(cast_array_to_variant(source_ptr, from_type, rows,
-                                                  forced_nulls(parent_null_map, rows), &output));
+                                                  forced_nulls(null_map, rows), &output));
         } else if (is_supported_scalar_source(from_type)) {
             RETURN_IF_ERROR(cast_scalar_to_variant(source_ptr, from_type, rows,
-                                                   forced_nulls(parent_null_map, rows), &output));
+                                                   forced_nulls(null_map, rows), &output));
         } else {
             return Status::InvalidArgument("Conversion from {} to Variant V2 is not supported",
                                            from_type->get_name());
@@ -130,11 +132,14 @@ Status execute_to_variant(const DataTypePtr& captured_from_type, RuntimeState* s
 
 Status execute_from_variant(const DataTypePtr& captured_to_type, RuntimeState* state,
                             const ColumnWithTypeAndName& source_column,
-                            ColumnWithTypeAndName& target_column, size_t rows,
-                            const NullMap::value_type* parent_null_map) {
+                            ColumnWithTypeAndName& target_column, size_t rows) {
     const IColumn* source = nullptr;
     RETURN_IF_ERROR(require_materialized_source(source_column, rows, &source));
-    const auto* source_variant = check_and_get_column<ColumnVariantV2>(source);
+    const auto* nullable = check_and_get_column<ColumnNullable>(source);
+    const ColumnPtr source_ptr =
+            nullable ? nullable->get_nested_column_ptr() : source_column.column;
+    const NullMap::value_type* null_map = nullable ? nullable->get_null_map_data().data() : nullptr;
+    const auto* source_variant = check_and_get_column<ColumnVariantV2>(source_ptr.get());
     if (source_variant == nullptr) {
         return Status::InternalError(
                 "ColumnVariantV2 CAST received a legacy Variant column in compute-only mode");
@@ -145,26 +150,26 @@ Status execute_from_variant(const DataTypePtr& captured_to_type, RuntimeState* s
     ColumnPtr output;
     try {
         if (primitive == TYPE_VARIANT) {
-            output = source_column.column;
+            output = source_ptr;
         } else if (primitive == TYPE_STRING || primitive == TYPE_CHAR ||
                    primitive == TYPE_VARCHAR) {
             RETURN_IF_ERROR(cast_variant_to_string(state, *source_variant, rows,
-                                                   forced_nulls(parent_null_map, rows), &output));
+                                                   forced_nulls(null_map, rows), &output));
         } else if (primitive == TYPE_JSONB) {
             RETURN_IF_ERROR(cast_variant_to_jsonb(state, *source_variant, rows,
-                                                  forced_nulls(parent_null_map, rows), &output));
+                                                  forced_nulls(null_map, rows), &output));
         } else if (primitive == TYPE_ARRAY) {
             RETURN_IF_ERROR(cast_variant_to_array(state, *source_variant, to_type, rows,
-                                                  forced_nulls(parent_null_map, rows), &output));
+                                                  forced_nulls(null_map, rows), &output));
         } else if (is_supported_scalar_target(to_type)) {
             if (source_variant->is_typed()) {
                 RETURN_IF_ERROR(cast_typed_variant_to_scalar(state, *source_variant, to_type, rows,
-                                                             forced_nulls(parent_null_map, rows),
+                                                             forced_nulls(null_map, rows),
                                                              &output));
             } else {
-                RETURN_IF_ERROR(cast_encoded_variant_to_scalar(
-                        state, *source_variant, to_type, rows, forced_nulls(parent_null_map, rows),
-                        &output));
+                RETURN_IF_ERROR(cast_encoded_variant_to_scalar(state, *source_variant, to_type,
+                                                               rows, forced_nulls(null_map, rows),
+                                                               &output));
             }
         } else {
             return Status::InvalidArgument("Conversion from Variant V2 to {} is not supported",
@@ -183,10 +188,8 @@ WrapperType create_cast_to_variant_v2_wrapper(const DataTypePtr& from_type) {
         return create_unsupport_wrapper("Variant V2 CAST source type is null");
     }
     return [from_type](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                       ColumnWithTypeAndName& target_column, size_t rows,
-                       const NullMap::value_type* parent_null_map) {
-        return execute_to_variant(from_type, state, source_column, target_column, rows,
-                                  parent_null_map);
+                       ColumnWithTypeAndName& target_column, size_t rows) {
+        return execute_to_variant(from_type, state, source_column, target_column, rows);
     };
 }
 
@@ -196,10 +199,8 @@ WrapperType create_cast_from_variant_v2_wrapper(const DataTypePtr& to_type,
         return create_unsupport_wrapper("Variant V2 CAST target type is null");
     }
     return [to_type](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                     ColumnWithTypeAndName& target_column, size_t rows,
-                     const NullMap::value_type* parent_null_map) {
-        return execute_from_variant(to_type, state, source_column, target_column, rows,
-                                    parent_null_map);
+                     ColumnWithTypeAndName& target_column, size_t rows) {
+        return execute_from_variant(to_type, state, source_column, target_column, rows);
     };
 }
 

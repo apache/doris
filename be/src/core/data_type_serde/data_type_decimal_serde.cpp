@@ -32,6 +32,7 @@
 #include "common/consts.h"
 #include "core/column/column.h"
 #include "core/column/column_decimal.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/storage_field_type.h"
@@ -648,38 +649,39 @@ private:
 } // namespace
 
 template <PrimitiveType T>
-Status DataTypeDecimalSerDe<T>::from_string_batch(const ColumnString& str, ColumnNullable& column,
+Status DataTypeDecimalSerDe<T>::from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                                   const FormatOptions& options) const {
-    const auto row = str.size();
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto row = str_view.size();
     column.resize(row);
-
-    const ColumnString::Chars* chars = &str.get_chars();
-    const IColumn::Offsets* offsets = &str.get_offsets();
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
     auto& vec_to = column_to.get_data();
     auto& null_map = column.get_null_map_data();
-    size_t current_offset = 0;
     auto arg_precision = static_cast<UInt32>(precision);
     auto arg_scale = static_cast<UInt32>(scale);
     CastParameters params;
     params.is_strict = false;
     for (size_t i = 0; i < row; ++i) {
-        size_t next_offset = (*offsets)[i];
-        size_t string_size = next_offset - current_offset;
-
-        null_map[i] = !CastToDecimal::from_string(StringRef(&(*chars)[current_offset], string_size),
-                                                  vec_to[i], arg_precision, arg_scale, params);
-        current_offset = next_offset;
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = FieldType {};
+            null_map[i] = 1;
+            continue;
+        }
+        FieldType val {};
+        const bool ok = CastToDecimal::from_string(str_view.value_at(i), val, arg_precision,
+                                                   arg_scale, params);
+        vec_to[i] = ok ? val : FieldType {};
+        null_map[i] = !ok;
     }
     return Status::OK();
 }
 
 template <PrimitiveType T>
-Status DataTypeDecimalSerDe<T>::from_string_strict_mode_batch(
-        const ColumnString& str, IColumn& column, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    const auto row = str.size();
+Status DataTypeDecimalSerDe<T>::from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                              const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto row = str_view.size();
     column.resize(row);
 
     auto& column_to = assert_cast<ColumnType&>(column);
@@ -689,10 +691,11 @@ Status DataTypeDecimalSerDe<T>::from_string_strict_mode_batch(
     CastParameters params;
     params.is_strict = true;
     for (size_t i = 0; i < row; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = FieldType {};
             continue;
         }
-        const auto str_ref = str.get_data_at(i);
+        const auto str_ref = str_view.value_at(i);
         if (!CastToDecimal::from_string(str_ref, vec_to[i], arg_precision, arg_scale, params)) {
             return Status::InvalidArgument("parse number fail, string: '{}'", str_ref.to_string());
         }
@@ -1356,6 +1359,7 @@ Status DataTypeDecimalSerDe<T>::deserialize_column_from_jsonb_vector(
             auto* jsonb_value = handle_jsonb_value(val);
             if (!jsonb_value) {
                 null_map[i] = true;
+                data[i] = {};
                 continue;
             }
             FieldType to;
@@ -1365,6 +1369,7 @@ Status DataTypeDecimalSerDe<T>::deserialize_column_from_jsonb_vector(
                     return JsonbCast::report_error(jsonb_value, T);
                 } else {
                     null_map[i] = true;
+                    data[i] = {};
                     continue;
                 }
             }

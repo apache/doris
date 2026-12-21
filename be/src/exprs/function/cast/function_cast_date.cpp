@@ -55,10 +55,9 @@ WrapperType create_datelike_wrapper(const CastOptions& options, const DataTypePt
     }
 
     return [cast_to_datelike](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                              ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                              const NullMap::value_type* null_map = nullptr) {
-        return cast_to_datelike->execute_impl(state, source_column, target_column, input_rows_count,
-                                              null_map);
+                              ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+        return cast_to_datelike->execute_impl(state, source_column, target_column,
+                                              input_rows_count);
     };
 }
 

@@ -224,7 +224,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
                 nullptr, make_nullable(std::make_shared<DataTypeTimeStampTz>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -255,7 +255,7 @@ TEST_F(CastTimeStampTzTest, from_datetime_non_strict_mode_to_timestamptz) {
                 nullptr, make_nullable(std::make_shared<DataTypeTimeStampTz>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -294,9 +294,9 @@ TEST_F(CastTimeStampTzTest, timestamp_ns_and_timestamptz_round_trip) {
 
     auto to_timestamptz = CastWrapper::create_timestamptz_wrapper(
             CastOptions {}, timestamp_ns_block.get_by_position(0).type);
-    auto status = to_timestamptz(context.state(), timestamp_ns_block.get_by_position(arguments[0]),
-                                 timestamp_ns_block.get_by_position(result),
-                                 timestamp_ns_block.rows(), nullptr);
+    auto status =
+            to_timestamptz(context.state(), timestamp_ns_block.get_by_position(arguments[0]),
+                           timestamp_ns_block.get_by_position(result), timestamp_ns_block.rows());
     ASSERT_TRUE(status.ok()) << status.to_string();
     const auto& nullable_timestamptz =
             assert_cast<const ColumnNullable&>(*timestamp_ns_block.get_by_position(result).column);
@@ -436,7 +436,7 @@ TEST_F(CastTimeStampTzTest, from_timestamptz_non_strict_mode_to_datetime) {
                 nullptr, make_nullable(std::make_shared<DataTypeDateTimeV2>()), "result"});
 
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
 
         EXPECT_TRUE(st.ok()) << st.to_string();
 
@@ -462,7 +462,7 @@ TEST_F(CastTimeStampTzTest, from_timestamptz_non_strict_mode_to_datetime) {
         block.insert(ColumnWithTypeAndName {
                 nullptr, make_nullable(std::make_shared<DataTypeDateTimeV2>()), "result"});
         auto st = cast.execute_impl(context.state(), block.get_by_position(arguments[0]),
-                                    block.get_by_position(result), block.rows(), nullptr);
+                                    block.get_by_position(result), block.rows());
         EXPECT_TRUE(st.ok()) << st.to_string();
         const auto& column_nullable =
                 assert_cast<const ColumnNullable&>(*block.get_by_position(result).column);
@@ -513,12 +513,12 @@ TEST_F(CastTimeStampTzTest, boundary_cast_errors_preserve_status_and_null_semant
             CastToImpl<CastModeType::NonStrictMode, DataTypeTimeStampTz, DataTypeDateTimeV2> cast;
             status =
                     cast.execute_impl(context.state(), nullable_block.get_by_position(arguments[0]),
-                                      nullable_block.get_by_position(result), 1, nullptr);
+                                      nullable_block.get_by_position(result), 1);
         } else {
             CastToImpl<CastModeType::NonStrictMode, DataTypeTimeStampTz, DataTypeTimeStampTz> cast;
             status =
                     cast.execute_impl(context.state(), nullable_block.get_by_position(arguments[0]),
-                                      nullable_block.get_by_position(result), 1, nullptr);
+                                      nullable_block.get_by_position(result), 1);
         }
         ASSERT_TRUE(status.ok()) << status;
         const auto& nullable =

@@ -88,11 +88,9 @@ WrapperType create_spatial_wrapper(const DataTypePtr& from_type) {
         return create_unsupport_wrapper("Cast to spatial type only supports raw Varbinary WKB");
     }
     return [](RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-              const NullMap::value_type* parent_null_map) {
+              ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/) {
         auto target = target_column.type->create_column();
-        RETURN_IF_ERROR(append_spatial_wkb(source_column.column, *target, target_column.type,
-                                           parent_null_map));
+        RETURN_IF_ERROR(append_spatial_wkb(source_column.column, *target, target_column.type));
         target_column.column = std::move(target);
         return Status::OK();
     };
@@ -110,8 +108,7 @@ WrapperType bind_cast_executor(const CastOptions& options, const DataTypePtr& fr
         }
 
         return [](RuntimeState* /*state*/, const ColumnWithTypeAndName& /*source_column*/,
-                  ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                  const NullMap::value_type* /*parent_null_map*/ = nullptr) {
+                  ColumnWithTypeAndName& target_column, size_t input_rows_count) {
             /// TODO: remove this in the future.
             target_column.column =
                     target_column.type->create_column_const_with_default_value(input_rows_count)
@@ -123,8 +120,7 @@ WrapperType bind_cast_executor(const CastOptions& options, const DataTypePtr& fr
     auto wrapper = prepare_remove_nullable(options, from_nested, to_nested);
     return [wrapper = std::move(wrapper), to_type](
                    RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                   ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                   const NullMap::value_type* parent_null_map = nullptr) {
+                   ColumnWithTypeAndName& target_column, size_t input_rows_count) {
         if (input_rows_count == 0) {
             target_column.column = to_type->create_column();
             return Status::OK();
@@ -132,123 +128,38 @@ WrapperType bind_cast_executor(const CastOptions& options, const DataTypePtr& fr
 
         const auto* const_column = check_and_get_column<ColumnConst>(source_column.column.get());
         if (const_column == nullptr) {
-            return wrapper(state, source_column, target_column, input_rows_count, parent_null_map);
-        }
-
-        if (parent_null_map != nullptr && has_masked_row(parent_null_map, input_rows_count)) {
-            ColumnWithTypeAndName expanded_source {const_column->convert_to_full_column(),
-                                                   source_column.type, source_column.name};
-            return wrapper(state, expanded_source, target_column, input_rows_count,
-                           parent_null_map);
+            return wrapper(state, source_column, target_column, input_rows_count);
         }
 
         ColumnWithTypeAndName one_row_source {const_column->get_data_column_ptr(),
                                               source_column.type, source_column.name};
-        RETURN_IF_ERROR(wrapper(state, one_row_source, target_column, 1, nullptr));
+        RETURN_IF_ERROR(wrapper(state, one_row_source, target_column, 1));
         target_column.column =
                 ColumnConst::create(std::move(target_column.column), input_rows_count);
         return Status::OK();
     };
 }
 
-bool need_replace_null_data_to_default(const CastOptions& options, const DataTypePtr& from_type,
-                                       const DataTypePtr& to_type) {
-    if (from_type->equals(*to_type)) {
-        return false;
-    }
-
-    auto make_default_wrapper = [&](const auto& types) -> bool {
-        using Types = std::decay_t<decltype(types)>;
-        using ToDataType = typename Types::LeftType;
-
-        if constexpr (!(IsDataTypeDecimalOrNumber<ToDataType> || IsDatelikeV1Types<ToDataType> ||
-                        IsDatelikeV2Types<ToDataType> ||
-                        std::is_same_v<ToDataType, DataTypeTimeV2>)) {
-            return false;
+ColumnPtr wrap_cast_result_with_null_map(ColumnPtr result, const ColumnPtr& null_map_col) {
+    if (is_column_nullable(*result)) {
+#ifndef NDEBUG
+        if (null_map_col) {
+            const auto& source_null_map = assert_cast<const ColumnUInt8&>(*null_map_col).get_data();
+            const auto& result_null_map =
+                    assert_cast<const ColumnNullable&>(*result).get_null_map_data();
+            DCHECK_EQ(source_null_map.size(), result_null_map.size());
+            for (size_t row = 0; row < source_null_map.size(); ++row) {
+                DCHECK(!source_null_map[row] || result_null_map[row])
+                        << "CAST kernel returned ColumnNullable without preserving source NULL at "
+                           "row "
+                        << row;
+            }
         }
-        return call_on_index_and_data_type<
-                ToDataType>(from_type->get_primitive_type(), [&](const auto& types2) -> bool {
-            using Types2 = std::decay_t<decltype(types2)>;
-            using FromDataType = typename Types2::LeftType;
-            if constexpr (!(IsDataTypeDecimalOrNumber<FromDataType> ||
-                            IsDatelikeV1Types<FromDataType> || IsDatelikeV2Types<FromDataType> ||
-                            std::is_same_v<FromDataType, DataTypeTimeV2>)) {
-                return false;
-            }
-            if constexpr (IsDataTypeDecimal<FromDataType> || IsDataTypeDecimal<ToDataType>) {
-                using FromFieldType = typename FromDataType::FieldType;
-                using ToFieldType = typename ToDataType::FieldType;
-                UInt32 from_precision = NumberTraits::max_ascii_len<FromFieldType>();
-                UInt32 from_scale = 0;
-
-                if constexpr (IsDataTypeDecimal<FromDataType>) {
-                    const auto* from_decimal_type =
-                            check_and_get_data_type<FromDataType>(from_type.get());
-                    from_precision =
-                            NumberTraits::max_ascii_len<typename FromFieldType::NativeType>();
-                    from_scale = from_decimal_type->get_scale();
-                }
-
-                UInt32 to_max_digits = 0;
-                UInt32 to_precision = 0;
-                UInt32 to_scale = 0;
-
-                if constexpr (IsDataTypeDecimal<ToDataType>) {
-                    to_max_digits = NumberTraits::max_ascii_len<typename ToFieldType::NativeType>();
-
-                    const auto* to_decimal_type =
-                            check_and_get_data_type<ToDataType>(to_type.get());
-                    to_precision = to_decimal_type->get_precision();
-                    ToDataType::check_type_precision(to_precision);
-
-                    to_scale = to_decimal_type->get_scale();
-                    ToDataType::check_type_scale(to_scale);
-                }
-                if constexpr (IsIntegralV<ToFieldType> || std::is_floating_point_v<ToFieldType>) {
-                    to_max_digits = NumberTraits::max_ascii_len<ToFieldType>();
-                    to_precision = to_max_digits;
-                }
-
-                bool narrow_integral = options.check_overflow_for_decimal &&
-                                       (to_precision - to_scale) <= (from_precision - from_scale);
-
-                bool multiply_may_overflow = options.check_overflow_for_decimal;
-                if (to_scale > from_scale) {
-                    multiply_may_overflow &=
-                            (from_precision + to_scale - from_scale) >= to_max_digits;
-                }
-                return narrow_integral || multiply_may_overflow;
-            }
-            return false;
-        });
-    };
-
-    return call_on_index_and_data_type<void>(to_type->get_primitive_type(), make_default_wrapper);
-}
-
-ColumnPtr wrap_cast_result_with_source_nulls(ColumnPtr result, const ColumnWithTypeAndName& source,
-                                             const NullableColumnInfo& source_info, size_t rows) {
-    if (!source_info.has_null) {
-        return make_nullable(std::move(result));
+#endif
+        return result;
     }
-
-    ColumnPtr nested_result = result;
-    const NullMap* result_null_map = nullptr;
-    if (const auto* nullable = check_and_get_column<ColumnNullable>(result.get())) {
-        nested_result = nullable->get_nested_column_ptr();
-        result_null_map = &nullable->get_null_map_data();
-    } else {
-        return ColumnNullable::create(std::move(result), source.get_nullable_null_map_column());
-    }
-
-    ColumnUInt8::MutablePtr merged_null_map = ColumnUInt8::create(rows, 0);
-    auto& merged_data = merged_null_map->get_data();
-    const auto& source_null_map = source.get_nullable_null_map_column()->get_data();
-    for (size_t row = 0; row < rows; ++row) {
-        merged_data[row] =
-                (*result_null_map)[row] | source_null_map[source_info.is_const ? 0 : row];
-    }
-    return ColumnNullable::create(std::move(nested_result), std::move(merged_null_map));
+    return null_map_col ? ColumnPtr(ColumnNullable::create(result, null_map_col))
+                        : make_nullable(result);
 }
 
 WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePtr& from_type,
@@ -259,51 +170,21 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
     if (result_is_nullable) {
         auto from_type_not_nullable = remove_nullable(from_type);
         auto to_type_not_nullable = remove_nullable(to_type);
-        const bool replace_null_data_to_default = need_replace_null_data_to_default(
-                options, from_type_not_nullable, to_type_not_nullable);
         auto nested_wrapper = prepare_impl(options, from_type_not_nullable, to_type_not_nullable);
 
-        return [nested_wrapper = std::move(nested_wrapper), from_type_not_nullable,
-                to_type_not_nullable, replace_null_data_to_default](
+        return [nested_wrapper = std::move(nested_wrapper), to_type_not_nullable](
                        RuntimeState* state, const ColumnWithTypeAndName& source,
-                       ColumnWithTypeAndName& target, size_t input_rows_count,
-                       const NullMap::value_type* parent_null_map = nullptr) {
-            NullableColumnInfo source_info;
-            if (source.type->is_nullable()) {
-                source_info = source.get_nullable_column_info();
-            }
-            auto nested_source =
-                    source_info.is_nullable
-                            ? source.unnest_nullable(source_info, replace_null_data_to_default)
-                            : ColumnWithTypeAndName {source.column, from_type_not_nullable,
-                                                     source.name};
-
-            ColumnPtr source_null_mask_holder;
-            const NullMap::value_type* child_parent_null_map = parent_null_map;
-            if (source_info.has_null) {
-                const auto* source_null_map =
-                        source.get_nullable_null_map_column()->get_data().data();
-                if (parent_null_map == nullptr ||
-                    !has_masked_row(parent_null_map, input_rows_count)) {
-                    child_parent_null_map = source_null_map;
-                } else {
-                    auto merged = ColumnUInt8::create(input_rows_count, 0);
-                    auto& merged_data = merged->get_data();
-                    const auto& source_null_map_data =
-                            source.get_nullable_null_map_column()->get_data();
-                    for (size_t row = 0; row < input_rows_count; ++row) {
-                        merged_data[row] = parent_null_map[row] | source_null_map_data[row];
-                    }
-                    child_parent_null_map = merged_data.data();
-                    source_null_mask_holder = std::move(merged);
-                }
-            }
-
+                       ColumnWithTypeAndName& target, size_t input_rows_count) {
+            // Keep `source` wrapped in ColumnNullable so every cast kernel handles null rows
+            // directly. Nullable-returning kernels already populate source NULLs in their output
+            // null_map; non-nullable kernels get `source_null_map` attached zero-copy here.
+            const auto* source_nullable = check_and_get_column<ColumnNullable>(source.column.get());
+            ColumnPtr source_null_map =
+                    source_nullable ? source_nullable->get_null_map_column_ptr() : nullptr;
             ColumnWithTypeAndName nested_target {nullptr, to_type_not_nullable, target.name};
-            RETURN_IF_ERROR(nested_wrapper(state, nested_source, nested_target, input_rows_count,
-                                           child_parent_null_map));
-            target.column = wrap_cast_result_with_source_nulls(
-                    std::move(nested_target.column), source, source_info, input_rows_count);
+            RETURN_IF_ERROR(nested_wrapper(state, source, nested_target, input_rows_count));
+            target.column = wrap_cast_result_with_null_map(std::move(nested_target.column),
+                                                           source_null_map);
             return Status::OK();
         };
     } else {
@@ -341,10 +222,9 @@ WrapperType prepare_impl(const CastOptions& options, const DataTypePtr& origin_f
         auto wrapper = create_cast_from_variant_v2_wrapper(to_type, options);
         return [wrapper = std::move(wrapper)](RuntimeState* state,
                                               const ColumnWithTypeAndName& source_column,
-                                              ColumnWithTypeAndName& target_column, size_t rows,
-                                              const NullMap::value_type* parent_null_map) {
-            RETURN_IF_ERROR(wrapper(state, source_column, target_column, rows, parent_null_map));
-            if (parent_null_map == nullptr) {
+                                              ColumnWithTypeAndName& target_column, size_t rows) {
+            RETURN_IF_ERROR(wrapper(state, source_column, target_column, rows));
+            if (!is_column_nullable(*source_column.column)) {
                 const auto* nullable = check_and_get_column<ColumnNullable>(*target_column.column);
                 if (nullable != nullptr && !nullable->has_null()) {
                     target_column.column = nullable->get_nested_column_ptr();
@@ -441,7 +321,7 @@ protected:
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         return wrapper_function(context, block.get_by_position(arguments[0]),
-                                block.get_by_position(result), input_rows_count, nullptr);
+                                block.get_by_position(result), input_rows_count);
     }
 
     bool use_default_implementation_for_nulls() const override { return false; }

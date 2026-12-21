@@ -537,20 +537,22 @@ TEST(DataTypeTimeStampNsTest, SerDeStrictBatchJsonJsonbMysqlAndBinaryField) {
     strings->insert_data("1970-01-01 00:00:00.000000001", 29);
     strings->insert_data("ignored-invalid-value", 21);
     strings->insert_data("2024-02-29 12:34:56.123456789", 29);
-    NullMap null_map = {0, 1, 0};
+    auto null_col = ColumnUInt8::create();
+    null_col->get_data() = {0, 1, 0};
+    ColumnPtr nullable_strings = ColumnNullable::create(std::move(strings), std::move(null_col));
     auto strict_result = type.create_column();
     ASSERT_TRUE(
-            serde->from_string_strict_mode_batch(*strings, *strict_result, options, null_map.data())
-                    .ok());
+            serde->from_string_strict_mode_batch(nullable_strings, *strict_result, options).ok());
     const auto& strict_data = assert_cast<const ColumnTimeStampNs&>(*strict_result).get_data();
     EXPECT_EQ(strict_data[0].epoch_nanos(), 1);
+    EXPECT_EQ(strict_data[1], ColumnTimeStampNs::default_value());
     EXPECT_EQ(strict_data[2].to_string(), "2024-02-29 12:34:56.123456789");
 
     auto invalid_strings = ColumnString::create();
     invalid_strings->insert_data("invalid", 7);
     auto invalid_result = type.create_column();
-    EXPECT_FALSE(serde->from_string_strict_mode_batch(*invalid_strings, *invalid_result, options,
-                                                      nullptr)
+    EXPECT_FALSE(serde->from_string_strict_mode_batch(ColumnPtr(std::move(invalid_strings)),
+                                                      *invalid_result, options)
                          .ok());
 
     auto source = type.create_column();
@@ -673,7 +675,8 @@ TEST(DataTypeTimeStampNsTest, SerDeBatchRejectsMultipleFractionalSeparators) {
     strings->insert_data("2024-01-01 00:00:00.123.456", 27);
 
     auto permissive_result = ColumnNullable::create(type.create_column(), ColumnUInt8::create());
-    ASSERT_TRUE(serde->from_string_batch(*strings, *permissive_result, options).ok());
+    ASSERT_TRUE(serde->from_string_batch(ColumnPtr(std::move(strings)), *permissive_result, options)
+                        .ok());
     const auto& permissive_null_map = permissive_result->get_null_map_data();
     ASSERT_EQ(permissive_null_map.size(), 2);
     EXPECT_EQ(permissive_null_map[0], 0);
@@ -682,9 +685,9 @@ TEST(DataTypeTimeStampNsTest, SerDeBatchRejectsMultipleFractionalSeparators) {
     auto invalid_string = ColumnString::create();
     invalid_string->insert_data("2024-01-01 00:00:00.123.456", 27);
     auto strict_result = type.create_column();
-    EXPECT_FALSE(
-            serde->from_string_strict_mode_batch(*invalid_string, *strict_result, options, nullptr)
-                    .ok());
+    EXPECT_FALSE(serde->from_string_strict_mode_batch(ColumnPtr(std::move(invalid_string)),
+                                                      *strict_result, options)
+                         .ok());
 }
 
 TEST(DataTypeTimeStampNsTest, OrcRoundTripPreservesNanoseconds) {

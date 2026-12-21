@@ -76,9 +76,8 @@ public:
     }
 
 protected:
-    using CastExecutor =
-            std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
-                                 ColumnWithTypeAndName&, size_t, const NullMap::value_type*)>;
+    using CastExecutor = std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
+                                              ColumnWithTypeAndName&, size_t)>;
     Status execute_cast(RuntimeState* state, const ColumnWithTypeAndName& source,
                         const DataTypePtr& result_type, size_t rows,
                         ColumnPtr& result_column) const;

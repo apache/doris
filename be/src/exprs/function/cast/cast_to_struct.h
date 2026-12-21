@@ -66,10 +66,10 @@ WrapperType create_struct_wrapper(const CastOptions& options, const DataTypePtr&
     return [element_wrappers, from_element_types, to_element_types,
             unchanged_fields = std::move(unchanged_fields)](
                    RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                   const NullMap::value_type* parent_null_map = nullptr) -> Status {
-        const auto* from_col_struct =
-                check_and_get_column<ColumnStruct>(source_column.column.get());
+                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/) -> Status {
+        const auto* nullable = check_and_get_column<ColumnNullable>(source_column.column.get());
+        const auto* from_col_struct = check_and_get_column<ColumnStruct>(
+                nullable ? &nullable->get_nested_column() : source_column.column.get());
         if (!from_col_struct) {
             return Status::RuntimeError("Illegal column {} for function CAST AS Struct",
                                         source_column.column->get_name());
@@ -78,27 +78,24 @@ WrapperType create_struct_wrapper(const CastOptions& options, const DataTypePtr&
         size_t elements_num = to_element_types.size();
         Columns converted_columns(elements_num);
         // Fields share the rows of their parent, so the parent mask is scanned once for all of them.
-        const NullMap::value_type* effective_parent_null_map =
-                (parent_null_map != nullptr &&
-                 has_masked_row(parent_null_map, from_col_struct->size()))
-                        ? parent_null_map
-                        : nullptr;
+        const ColumnPtr outer_null_map =
+                (nullable && nullable->has_null()) ? nullable->get_null_map_column_ptr() : nullptr;
         for (size_t i = 0; i < elements_num; ++i) {
             if (unchanged_fields[i]) {
-                /// The field is not converted, so it cannot validate the hidden payload of a NULL
-                /// row, and the NULL of the row hides the field anyway.
                 converted_columns[i] = from_col_struct->get_column_ptr(i);
                 continue;
             }
             /// A field of a row that is NULL is a hidden payload as well. Fields share the rows of
             /// their parent, so the mask of the parent can be used as is.
-            auto child_mask = build_child_null_mask(effective_parent_null_map, nullptr,
-                                                    from_col_struct->get_column_ptr(i));
-            ColumnWithTypeAndName from_element_column {child_mask.column, from_element_types[i],
-                                                       ""};
+            ColumnPtr child_col = merge_parent_null_map_to_child(
+                    outer_null_map, nullptr, from_col_struct->get_column_ptr(i));
+            const DataTypePtr child_type = is_column_nullable(*child_col)
+                                                   ? make_nullable(from_element_types[i])
+                                                   : from_element_types[i];
+            ColumnWithTypeAndName from_element_column {child_col, child_type, ""};
             ColumnWithTypeAndName element_result {nullptr, to_element_types[i], ""};
             RETURN_IF_ERROR(element_wrappers[i](state, from_element_column, element_result,
-                                                child_mask.column->size(), child_mask.null_map));
+                                                child_col->size()));
             converted_columns[i] = std::move(element_result.column);
         }
 

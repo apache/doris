@@ -31,37 +31,29 @@ public:
     explicit DataTypeTimeStampNsSerDe(int nesting_level = 1)
             : DataTypeNumberSerDe<PrimitiveType::TYPE_TIMESTAMP_NS>(nesting_level) {}
 
-    Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                              const FormatOptions& options) const override;
-    Status from_string_strict_mode_batch(
-            const ColumnString& str, IColumn& column, const FormatOptions& options,
-            const NullMap::value_type* null_map = nullptr) const override;
+    Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                         const FormatOptions& options) const override;
     Status from_string(StringRef& str, IColumn& column,
                        const FormatOptions& options) const override;
     Status from_string_strict_mode(StringRef& str, IColumn& column,
                                    const FormatOptions& options) const override;
 
     template <typename IntDataType>
-    Status from_int_batch(const IntDataType::ColumnType& int_col, ColumnNullable& target_col) const;
+    Status from_int_batch(const ColumnPtr& int_col, ColumnNullable& target_col) const;
     template <typename IntDataType>
-    Status from_int_strict_mode_batch(const IntDataType::ColumnType& int_col, IColumn& target_col,
-                                      const NullMap::value_type* null_map = nullptr) const;
+    Status from_int_strict_mode_batch(const ColumnPtr& int_col, IColumn& target_col) const;
 
     template <typename FloatDataType>
-    Status from_float_batch(const FloatDataType::ColumnType& float_col,
-                            ColumnNullable& target_col) const;
+    Status from_float_batch(const ColumnPtr& float_col, ColumnNullable& target_col) const;
     template <typename FloatDataType>
-    Status from_float_strict_mode_batch(const FloatDataType::ColumnType& float_col,
-                                        IColumn& target_col,
-                                        const NullMap::value_type* null_map = nullptr) const;
+    Status from_float_strict_mode_batch(const ColumnPtr& float_col, IColumn& target_col) const;
 
     template <typename DecimalDataType>
-    Status from_decimal_batch(const DecimalDataType::ColumnType& decimal_col,
-                              ColumnNullable& target_col) const;
+    Status from_decimal_batch(const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
     template <typename DecimalDataType>
-    Status from_decimal_strict_mode_batch(const DecimalDataType::ColumnType& decimal_col,
-                                          IColumn& target_col,
-                                          const NullMap::value_type* null_map = nullptr) const;
+    Status from_decimal_strict_mode_batch(const ColumnPtr& decimal_col, IColumn& target_col) const;
 
     Status serialize_one_cell_to_json(const IColumn& column, int64_t row_num, BufferWritable& bw,
                                       FormatOptions& options) const override;

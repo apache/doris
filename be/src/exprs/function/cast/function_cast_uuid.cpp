@@ -33,9 +33,8 @@ WrapperType create_uuid_wrapper(const CastOptions& options, const DataTypePtr& f
                 CastToImpl<CastModeType::NonStrictMode, DataTypeString, DataTypeUUID>>();
     }
     return [cast = std::move(cast)](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                    ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                    const NullMap::value_type* null_map = nullptr) {
-        return cast->execute_impl(state, source_column, target_column, input_rows_count, null_map);
+                                    ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+        return cast->execute_impl(state, source_column, target_column, input_rows_count);
     };
 }
 

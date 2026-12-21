@@ -302,8 +302,7 @@ TEST_F(FunctionCastToDecimalTest, int_to_decimal_skips_null_covered_payload) {
             {std::move(from_column), from_type, "from"},
             {nullptr, to_type, "to"},
     };
-    ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
-                   nullptr));
+    ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows()));
 
     const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
     EXPECT_EQ(result.get_null_map_data()[0], 1);
@@ -319,7 +318,7 @@ TEST_F(FunctionCastToDecimalTest, int_to_decimal_skips_null_covered_payload) {
                 {nullptr, to_type, "to"},
         };
         EXPECT_FALSE(fn(ctx.get(), overflow_block.get_by_position(0),
-                        overflow_block.get_by_position(1), overflow_block.rows(), nullptr)
+                        overflow_block.get_by_position(1), overflow_block.rows())
                              .ok());
     }
 }

@@ -80,7 +80,7 @@ protected:
         context.set_enable_strict_mode(strict);
         ColumnWithTypeAndName result {nullptr, target, "output"};
         auto wrapper = get_cast_wrapper(&context, input.type, target);
-        RETURN_IF_ERROR(wrapper(&context, input, result, input.column->size(), nullptr));
+        RETURN_IF_ERROR(wrapper(&context, input, result, input.column->size()));
         output = result.column;
         return Status::OK();
     }

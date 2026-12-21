@@ -281,8 +281,7 @@ struct TryCastExprTest : public ::testing::Test {
     template <typename Impl>
     void bind_test_cast() {
         try_cast_expr._cast_executor = [](RuntimeState* state, const ColumnWithTypeAndName& source,
-                                          ColumnWithTypeAndName& target, size_t rows,
-                                          const NullMap::value_type*) {
+                                          ColumnWithTypeAndName& target, size_t rows) {
             return Impl::execute_impl(state, source, target, rows);
         };
     }

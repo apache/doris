@@ -51,11 +51,8 @@ template <CastModeType Mode, typename IpDataType>
 class CastToImpl<Mode, DataTypeString, IpDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto* col_from =
-                assert_cast<const DataTypeString::ColumnType*>(source_column.column.get());
-
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
         auto to_type = target_column.type;
         auto nested_to_type = remove_nullable(to_type);
         auto serde = nested_to_type->get_serde();
@@ -63,13 +60,13 @@ public:
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
             // may write nulls to nullable_col_to
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, {}));
+            RETURN_IF_ERROR(serde->from_string_batch(source_column.column, *nullable_col_to, {}));
             target_column.column = std::move(nullable_col_to);
         } else if constexpr (Mode == CastModeType::StrictMode) {
             MutableColumnPtr column_to = nested_to_type->create_column();
-            // WON'T write nulls to the result column, just raise errors. null_map is only used to skip invalid rows
-            RETURN_IF_ERROR(serde->from_string_strict_mode_batch(*col_from, *column_to, {},
-                                                                 parent_null_map));
+            // WON'T write nulls to the result column, just raise errors. Nullable source skips masked rows
+            RETURN_IF_ERROR(
+                    serde->from_string_strict_mode_batch(source_column.column, *column_to, {}));
             target_column.column = std::move(column_to);
         } else {
             return Status::InternalError("Unsupported cast mode");
@@ -83,10 +80,11 @@ template <CastModeType AllMode>
 class CastToImpl<AllMode, DataTypeIPv4, DataTypeIPv6> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        const auto* col_from =
-                assert_cast<const DataTypeIPv4::ColumnType*>(source_column.column.get());
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const auto* col_from = assert_cast<const DataTypeIPv4::ColumnType*>(
+                &peel_nullable(*source_column.column, 0, &null_map));
         const auto size = col_from->size();
         auto col_to = DataTypeIPv6::ColumnType::create(size);
         auto& to_data = col_to->get_data();
@@ -95,7 +93,8 @@ public:
         params.is_strict = (AllMode == CastModeType::StrictMode);
 
         for (size_t i = 0; i < size; ++i) {
-            if (parent_null_map != nullptr && parent_null_map[i] != 0) {
+            if (null_map != nullptr && null_map[i] != 0) {
+                to_data[i] = DataTypeIPv6::ColumnType::default_value();
                 continue;
             }
             CastToIPv6::from_ipv4(from_data[i], to_data[i], params);

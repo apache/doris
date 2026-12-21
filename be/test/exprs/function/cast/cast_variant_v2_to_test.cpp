@@ -56,11 +56,20 @@ struct CastResult {
 CastResult execute_to_variant(const ColumnPtr& source, const DataTypePtr& source_type,
                               const NullMap::value_type* null_map = nullptr) {
     auto result_type = std::make_shared<DataTypeVariantV2>();
+    ColumnPtr source_col = source;
+    DataTypePtr effective_source_type = source_type;
+    if (null_map != nullptr) {
+        auto col = ColumnUInt8::create(source->size());
+        std::copy_n(null_map, source->size(), col->get_data().data());
+        source_col = ColumnNullable::create(source, std::move(col));
+        effective_source_type = make_nullable(source_type);
+    }
     ColumnPtr initial_result = result_type->create_column();
-    Block block {{source, source_type, "source"}, {initial_result, result_type, "result"}};
+    Block block {{source_col, effective_source_type, "source"},
+                 {initial_result, result_type, "result"}};
     RuntimeState state;
     Status status = create_cast_to_variant_v2_wrapper(source_type)(
-            &state, block.get_by_position(0), block.get_by_position(1), source->size(), null_map);
+            &state, block.get_by_position(0), block.get_by_position(1), source->size());
     return CastResult {.status = std::move(status),
                        .column = block.get_by_position(1).column,
                        .initial_result = std::move(initial_result)};

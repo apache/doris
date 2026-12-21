@@ -40,39 +40,29 @@ public:
     Status from_string_strict_mode(StringRef& str, IColumn& column,
                                    const FormatOptions& options) const override;
 
-    Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                              const FormatOptions& options) const final;
 
-    Status from_string_strict_mode_batch(const ColumnString& str, IColumn& column,
-                                         const FormatOptions& options,
-                                         const NullMap::value_type* null_map = nullptr) const final;
+    Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                         const FormatOptions& options) const final;
 
     Status read_column_from_arrow(IColumn& column, const arrow::Array* arrow_array, int64_t start,
                                   int64_t end, const cctz::time_zone& ctz) const override;
 
     template <typename IntDataType>
-    Status from_int_batch(const typename IntDataType::ColumnType& int_col,
-                          ColumnNullable& target_col) const;
+    Status from_int_batch(const ColumnPtr& int_col, ColumnNullable& target_col) const;
     template <typename IntDataType>
-    Status from_int_strict_mode_batch(const typename IntDataType::ColumnType& int_col,
-                                      IColumn& target_col,
-                                      const NullMap::value_type* null_map = nullptr) const;
+    Status from_int_strict_mode_batch(const ColumnPtr& int_col, IColumn& target_col) const;
 
     template <typename FloatDataType>
-    Status from_float_batch(const typename FloatDataType::ColumnType& float_col,
-                            ColumnNullable& target_col) const;
+    Status from_float_batch(const ColumnPtr& float_col, ColumnNullable& target_col) const;
     template <typename FloatDataType>
-    Status from_float_strict_mode_batch(const typename FloatDataType::ColumnType& float_col,
-                                        IColumn& target_col,
-                                        const NullMap::value_type* null_map = nullptr) const;
+    Status from_float_strict_mode_batch(const ColumnPtr& float_col, IColumn& target_col) const;
 
     template <typename DecimalDataType>
-    Status from_decimal_batch(const typename DecimalDataType::ColumnType& decimal_col,
-                              ColumnNullable& target_col) const;
+    Status from_decimal_batch(const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
     template <typename DecimalDataType>
-    Status from_decimal_strict_mode_batch(const typename DecimalDataType::ColumnType& decimal_col,
-                                          IColumn& target_col,
-                                          const NullMap::value_type* null_map = nullptr) const;
+    Status from_decimal_strict_mode_batch(const ColumnPtr& decimal_col, IColumn& target_col) const;
     Status read_column_from_decoded_values(IColumn& column,
                                            const DecodedColumnView& view) const override;
     Status read_column_from_parquet(IColumn& column, ParquetDecodeSource& source,
