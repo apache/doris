@@ -92,6 +92,7 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 
@@ -515,6 +516,11 @@ public class Auth implements Writable {
 
     // ==== Table ====
     protected boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted) {
+        return checkTblPriv(currentUser, ctl, db, tbl, wanted, null);
+    }
+
+    boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted,
+            UnaryOperator<String> tableNameKey) {
         if (wanted.getPrivs().containsNodePriv()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("should check NODE priv in GLOBAL level. user: {}, db: {}, tbl: {}", currentUser, db, tbl);
@@ -526,7 +532,9 @@ public class Auth implements Writable {
             Set<Role> roles = getRolesByUserWithLdap(currentUser);
             PrivBitSet savedPrivs = PrivBitSet.of();
             for (Role role : roles) {
-                if (role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)) {
+                boolean allowed = tableNameKey == null ? role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)
+                        : role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs, tableNameKey);
+                if (allowed) {
                     return true;
                 }
             }
