@@ -516,6 +516,37 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2LoadAfterDrain) {
     }
 }
 
+TEST_P(LargeDeleteBitmapTest, LegacyReleaseConflictsWithOldV2Join) {
+    if (!GetParam()) {
+        GTEST_SKIP() << "MemTxnKv does not detect insertions into an empty range read";
+    }
+    constexpr int64_t table = 1001;
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    const auto key = meta_delete_bitmap_update_lock_key({instance_id_, table, -1});
+    DeleteBitmapUpdateLockPB lock;
+    lock.set_lock_id(compaction);
+    lock.add_initiators(1);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, lock.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    std::string msg;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id_, table, compaction, 1, msg),
+              MetaServiceCode::OK);
+    // The old V2 fast path reads the header and writes only the job key.
+    std::unique_ptr<Transaction> join;
+    ASSERT_EQ(kv_->create_txn(&join), TxnErrorCode::TXN_OK);
+    std::string value;
+    ASSERT_EQ(join->get(key, &value), TxnErrorCode::TXN_OK);
+    MowTabletJobPB job;
+    job.set_expiration(-1);
+    join->put(mow_tablet_job_key({instance_id_, table, 2}), job.SerializeAsString());
+    ASSERT_EQ(join->commit(), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(txn->commit(), TxnErrorCode::TXN_CONFLICT);
+}
+
 TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockProtocolSwitchConflict) {
     if (!GetParam()) {
         GTEST_SKIP() << "MemTxnKv does not detect insertions into an empty range read";

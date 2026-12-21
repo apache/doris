@@ -391,9 +391,8 @@ CONF_Bool(enable_strict_instance_auth, "true");
 CONF_Bool(enable_loopback_address_for_ms, "false");
 
 // Prefer V2 for instances in this semicolon-separated list ("*" for all), V1 otherwise.
-// Active locks keep their recorded protocol. Locks without one rely on this setting,
-// so keep it unchanged across all Meta Service and Recycler processes during rollout
-// and while any unversioned locks remain.
+// Active locks keep their protocol. Older MS and Recycler binaries still select
+// the protocol from this setting, so keep it unchanged during rolling upgrades.
 CONF_mString(delete_bitmap_lock_v2_white_list, "");
 // For debugging, randomize the target protocol of a grant.
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");

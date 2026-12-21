@@ -486,13 +486,7 @@ TxnErrorCode Transaction::inner_get(const std::string& begin, const std::string&
         }
         return false;
     };
-    for (auto it = kv_list.begin(), last = kv_list.end(); it != last;) {
-        if (pred(*it)) {
-            it = kv_list.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    std::erase_if(kv_list, pred);
 
     if (!snapshot) {
         for (auto&& [key, _] : kv_list) {

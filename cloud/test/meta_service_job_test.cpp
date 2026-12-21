@@ -1965,6 +1965,50 @@ protected:
                 protocol == DeleteBitmapUpdateLockPB::V2 ? "*" : "";
     }
 
+    // Old MS could add a V2 job key without rewriting an existing V1 header.
+    void seed_legacy_lock(int64_t table_id, int64_t lock_id, std::optional<int64_t> inline_expiry,
+                          std::optional<int64_t> job_expiry, int64_t job_initiator = 2) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        DeleteBitmapUpdateLockPB lock;
+        lock.set_lock_id(lock_id);
+        if (inline_expiry) {
+            lock.add_initiators(1);
+            lock.set_expiration(*inline_expiry);
+        }
+        txn->put(meta_delete_bitmap_update_lock_key({instance_id, table_id, -1}),
+                 lock.SerializeAsString());
+        if (job_expiry) {
+            MowTabletJobPB job;
+            job.set_expiration(*job_expiry);
+            txn->put(mow_tablet_job_key({instance_id, table_id, job_initiator}),
+                     job.SerializeAsString());
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    void join_as_old_ms(int64_t table_id, bool old_v2, int64_t initiator) {
+        // An old MS ignores the marker. V1 preserves unknown fields when rewriting the header.
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        const auto key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
+        std::string value;
+        ASSERT_EQ(txn->get(key, &value), TxnErrorCode::TXN_OK);
+        if (old_v2) {
+            MowTabletJobPB job;
+            job.set_expiration(-1);
+            txn->put(mow_tablet_job_key({instance_id, table_id, initiator}),
+                     job.SerializeAsString());
+        } else {
+            DeleteBitmapUpdateLockPB lock;
+            ASSERT_TRUE(lock.ParseFromString(value));
+            lock.add_initiators(initiator);
+            lock.set_expiration(-1);
+            txn->put(key, lock.SerializeAsString());
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
     void check_table_lock(int64_t table_id, int64_t lock_id, DeleteBitmapLockProtocol protocol) {
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
@@ -2129,6 +2173,134 @@ TEST_F(MetaServiceDeleteBitmapLockTest, UrgentLoadUsesTheGrantedProtocolUntilDra
                   MetaServiceCode::OK);
         check_table_lock(table_id, compaction, target);
     }
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyInlineLockUnderV2Target) {
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    seed_legacy_lock(1001, compaction, 1, std::nullopt);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), 1001, 123, -1), MetaServiceCode::OK);
+    check_table_lock(1001, 123, DeleteBitmapUpdateLockPB::V2);
+
+    seed_legacy_lock(1002, compaction, -1, std::nullopt);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1002, 2, 3, compaction, 1), MetaServiceCode::OK);
+    EXPECT_EQ(get_delete_bitmap_lock(service_.get(), 1002, 123, -1),
+              MetaServiceCode::LOCK_CONFLICT);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), 1002, compaction, 3), MetaServiceCode::OK);
+    check_job_key(service_.get(), instance_id, 1002, 3, false);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1002, 2, 3, compaction, 3), MetaServiceCode::OK);
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyJobKeyUnderV1Target) {
+    constexpr auto schema_change = SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
+    set_target(DeleteBitmapUpdateLockPB::V1);
+    seed_legacy_lock(1001, schema_change, std::nullopt, -1);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1001, 2, 3, schema_change, 2),
+              MetaServiceCode::OK);
+    EXPECT_EQ(get_delete_bitmap_lock(service_.get(), 1001, 123, -1),
+              MetaServiceCode::LOCK_CONFLICT);
+    ASSERT_EQ(remove_delete_bitmap_lock(service_.get(), 1001, schema_change, 2),
+              MetaServiceCode::OK);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), 1001, 123, -1), MetaServiceCode::OK);
+    check_table_lock(1001, 123, DeleteBitmapUpdateLockPB::V1);
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, OldMsCanJoinAfterLegacyGrant) {
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    for (const bool old_v2 : {true, false}) {
+        const int64_t table_id = old_v2 ? 1001 : 1002;
+        set_target(old_v2 ? DeleteBitmapUpdateLockPB::V2 : DeleteBitmapUpdateLockPB::V1);
+        if (old_v2) {
+            seed_legacy_lock(table_id, compaction, -1, std::nullopt);
+        } else {
+            seed_legacy_lock(table_id, compaction, std::nullopt, -1);
+        }
+        ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, compaction, 3),
+                  MetaServiceCode::OK);
+
+        join_as_old_ms(table_id, old_v2, 4);
+        EXPECT_EQ(update_delete_bitmap(service_.get(), table_id, 2, 3, compaction, 3),
+                  MetaServiceCode::OK);
+        EXPECT_EQ(update_delete_bitmap(service_.get(), table_id, 2, 3, compaction, 4),
+                  MetaServiceCode::OK);
+    }
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyMixedHoldersDrainIndependently) {
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    for (int64_t first : {1, 2}) {
+        const int64_t table_id = 1000 + first;
+        const int64_t other = 3 - first;
+        seed_legacy_lock(table_id, compaction, -1, -1);
+        EXPECT_EQ(get_delete_bitmap_lock(service_.get(), table_id, 123, -1),
+                  MetaServiceCode::LOCK_CONFLICT);
+        EXPECT_EQ(get_delete_bitmap_lock(service_.get(), table_id, compaction, 3),
+                  MetaServiceCode::LOCK_CONFLICT);
+        ASSERT_EQ(remove_delete_bitmap_lock(service_.get(), table_id, compaction, first),
+                  MetaServiceCode::OK);
+        EXPECT_EQ(update_delete_bitmap(service_.get(), table_id, 2, 3, compaction, other),
+                  MetaServiceCode::OK);
+        EXPECT_EQ(get_delete_bitmap_lock(service_.get(), table_id, 123, -1),
+                  MetaServiceCode::LOCK_CONFLICT);
+        ASSERT_EQ(remove_delete_bitmap_lock(service_.get(), table_id, compaction, other),
+                  MetaServiceCode::OK);
+        EXPECT_EQ(get_delete_bitmap_lock(service_.get(), table_id, 123, -1), MetaServiceCode::OK);
+    }
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyReleaseRemovesBothCopiesOfTheSameHolder) {
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    seed_legacy_lock(1001, compaction, -1, -1, 1);
+    ASSERT_EQ(remove_delete_bitmap_lock(service_.get(), 1001, compaction, 1), MetaServiceCode::OK);
+    check_job_key(service_.get(), instance_id, 1001, 1, false);
+    EXPECT_EQ(get_delete_bitmap_lock(service_.get(), 1001, 123, -1), MetaServiceCode::OK);
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyMixedUrgentTakeover) {
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    GetDeleteBitmapUpdateLockRequest req;
+    req.set_cloud_unique_id("test_cloud_unique_id");
+    req.set_lock_id(123);
+    req.set_initiator(-1);
+    req.set_expiration(120);
+    req.set_urgent(true);
+    brpc::Controller cntl;
+    GetDeleteBitmapUpdateLockResponse res;
+    seed_legacy_lock(1001, SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID, -1, -1);
+    req.set_table_id(1001);
+    service_->get_delete_bitmap_update_lock(&cntl, &req, &res, nullptr);
+    EXPECT_EQ(res.status().code(), MetaServiceCode::LOCK_CONFLICT);
+    check_job_key(service_.get(), instance_id, 1001, 2, true);
+
+    seed_legacy_lock(1002, COMPACTION_DELETE_BITMAP_LOCK_ID, -1, -1);
+    req.set_table_id(1002);
+    service_->get_delete_bitmap_update_lock(&cntl, &req, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    check_job_key(service_.get(), instance_id, 1002, 2, false);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1002, 2, 3, COMPACTION_DELETE_BITMAP_LOCK_ID, 1),
+              MetaServiceCode::LOCK_EXPIRED);
+}
+
+TEST_F(MetaServiceDeleteBitmapLockTest, LegacyMixedExpiryPreservesLiveHolders) {
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    set_target(DeleteBitmapUpdateLockPB::V1);
+    seed_legacy_lock(1001, compaction, 1, -1);
+    EXPECT_EQ(get_delete_bitmap_lock(service_.get(), 1001, 123, -1),
+              MetaServiceCode::LOCK_CONFLICT);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), 1001, compaction, 3), MetaServiceCode::OK);
+    check_job_key(service_.get(), instance_id, 1001, 3, true);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1001, 2, 3, compaction, 1),
+              MetaServiceCode::LOCK_EXPIRED);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1001, 2, 3, compaction, 2), MetaServiceCode::OK);
+
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    seed_legacy_lock(1002, compaction, -1, 1);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), 1002, compaction, 3), MetaServiceCode::OK);
+    check_job_key(service_.get(), instance_id, 1002, 3, false);
+    check_job_key(service_.get(), instance_id, 1002, 2, false);
+    EXPECT_EQ(update_delete_bitmap(service_.get(), 1002, 2, 3, compaction, 1), MetaServiceCode::OK);
 }
 
 TEST_F(MetaServiceDeleteBitmapLockTest, InvalidTableLockFailsClosed) {
