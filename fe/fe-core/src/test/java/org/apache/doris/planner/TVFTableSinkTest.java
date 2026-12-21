@@ -59,6 +59,10 @@ class TVFTableSinkTest {
             "hdfs://nn:8020/base, data/out_, hdfs://nn:8020",
             "hdfs://nn:8020/base/, /data/out_, hdfs://nn:8020",
             "viewfs:///, ///data/out_, viewfs:///",
+            "viewfs://reporting/base, data/out_, viewfs://reporting",
+            "viewfs://reporting/base/, //data/out_, viewfs://reporting",
+            "viewfs:///base, data/out_, viewfs:///",
+            "viewfs:/base/, /data/out_, viewfs:///",
             "hdfs://[2001:db8::10]:8020, data/out_, hdfs://[2001:db8::10]:8020",
             "hdfs://[2001:db8::10]:8020/base/, data/out_, hdfs://[2001:db8::10]:8020",
             "hdfs://[2001:db8::10]:8020/base, /data/out_, hdfs://[2001:db8::10]:8020",
@@ -103,9 +107,13 @@ class TVFTableSinkTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"data/out_", "//data/out_"})
-    void cleanupIgnoresDirectoryInIpv6DefaultFilesystem(String path) {
-        String root = "hdfs://[2001:db8::10]:8020";
+    @CsvSource({
+            "hdfs://[2001:db8::10]:8020, data/out_",
+            "hdfs://[2001:db8::10]:8020, //data/out_",
+            "viewfs://reporting, data/out_",
+            "viewfs://, //data/out_"
+    })
+    void cleanupIgnoresDirectoryInDefaultFilesystem(String root, String path) {
         Map<String, String> properties = new HashMap<>(Map.of("fs.defaultFS", root + "/base/"));
         String resolved = TVFTableSink.normalizeSinkPath(
                 TVFTableSink.bindRemoteStorage("hdfs", properties, path), path);

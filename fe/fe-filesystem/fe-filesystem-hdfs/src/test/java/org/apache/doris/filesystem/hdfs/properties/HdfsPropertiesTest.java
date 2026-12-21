@@ -62,6 +62,39 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void hdfsOverloadsUseTheNamedMountTableBeforeTheDefaultTable() {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        for (String impl : new String[] {"org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme",
+                "org.apache.hadoop.hdfs.ViewDistributedFileSystem"}) {
+            Map<String, String> resource = Map.of(
+                    "fs.hdfs.impl", impl,
+                    "fs.defaultFS", "hdfs://team.reporting:8020",
+                    "fs.viewfs.mounttable.default.name.key", "team",
+                    mount, "hdfs://nn/reports");
+            Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount), impl);
+        }
+    }
+
+    @Test
+    void hdfsOverloadValidatesTheTableSelectedByThePathAndPortSetting() {
+        Map<String, String> resource = new HashMap<>(Map.of(
+                "fs.hdfs.impl", "org.apache.hadoop.hdfs.ViewDistributedFileSystem",
+                "fs.defaultFS", "hdfs://other",
+                "uri", "hdfs://team.linkRegex.prod:8020/warehouse/file",
+                "fs.viewfs.mounttable.default.name.key", "team"));
+        for (boolean ignorePort : new boolean[] {true, false}) {
+            resource.put("fs.viewfs.ignore.port.in.mount.table.name", Boolean.toString(ignorePort));
+            String table = ignorePort ? "team.linkRegex.prod" : "team.linkRegex.prod:8020";
+            String mount = "fs.viewfs.mounttable." + table + ".linkMerge./warehouse";
+            resource.put(mount, "hdfs://one/data,hdfs://two/data");
+            Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+            resource.put(mount, "hdfs://one/data,relative");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(resource));
+            resource.remove(mount);
+        }
+    }
+
+    @Test
     void sharedViewFsConfigurationPreservesOtherMountTables() {
         String active = "fs.viewfs.mounttable.reporting.link./warehouse";
         String archived = "fs.viewfs.mounttable.archive.linkNfly.prod.link./warehouse";

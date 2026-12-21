@@ -246,12 +246,13 @@ public class TVFTableSink extends DataSink {
             if (StringUtils.isNotBlank(defaultFs) && filePath.startsWith("//")) {
                 filePath = "/" + StringUtils.stripStart(filePath, "/");
             }
-            if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://")
-                    && adapter.getSpiProperties().getSupportedSchemes().contains("hdfs")) {
+            boolean viewFs = StringUtils.startsWithIgnoreCase(defaultFs, "viewfs:/");
+            if ((viewFs || StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://"))
+                    && adapter.getSpiProperties().getSupportedSchemes().contains(viewFs ? "viewfs" : "hdfs")) {
                 URI uri = URI.create(defaultFs);
-                // HDFS ignores directories in its default URI. Use the same root for cleanup
-                // and both writer configurations, preserving an existing root-only slash.
-                if (uri.getRawAuthority() != null && uri.getPath().length() > 1) {
+                // HDFS and ViewFS ignore directories in their default URI. Use the same root
+                // for cleanup and both writer configurations. ViewFS also has an unnamed table.
+                if ((viewFs || uri.getRawAuthority() != null) && uri.getPath().length() > 1) {
                     defaultFs = HadoopClientOptions.defaultFsFromUri(uri);
                     backendConnectProps.put("fs.defaultFS", defaultFs);
                 }

@@ -25,12 +25,13 @@ import org.apache.doris.foundation.property.NoPathTraversalValidator;
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.viewfs.Constants;
 import org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme;
 import org.apache.hadoop.hdfs.DistributedFileSystem;
 import org.apache.hadoop.hdfs.ViewDistributedFileSystem;
 
-import java.util.HashMap;
+import java.net.URI;
 import java.util.Map;
 import java.util.Set;
 
@@ -69,8 +70,6 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             validator = NoPathTraversalValidator.class,
             description = "The xml files of Hadoop configuration.")
     private String hadoopConfigResources = "";
-
-    private Map<String, String> userOverriddenHdfsConfig;
 
     private String dfsNameServices = "";
 
@@ -113,20 +112,45 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         if (StringUtils.isBlank(fsDefaultFS)) {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
-        extractUserOverriddenHdfsConfig(origProps);
         initBackendConfigProperties();
         HdfsPropertiesUtils.checkHaConfig(backendConfigProperties);
     }
 
-    private void extractUserOverriddenHdfsConfig(Map<String, String> origProps) {
+    private String viewFsTable(Map<String, String> site) {
+        String impl = StringUtils.trim(origProps.getOrDefault("fs.hdfs.impl", site.get("fs.hdfs.impl")));
+        if (!ViewFileSystemOverloadScheme.class.getName().equals(impl)
+                && !ViewDistributedFileSystem.class.getName().equals(impl)) {
+            return HadoopClientOptions.viewFsTable(origProps);
+        }
+
+        // FileSystem.get uses the qualified path in preference to the configured default.
+        String location = origProps.entrySet().stream()
+                .filter(e -> "uri".equalsIgnoreCase(e.getKey()) || "file_path".equalsIgnoreCase(e.getKey()))
+                .map(Map.Entry::getValue)
+                .filter(path -> StringUtils.startsWithIgnoreCase(path, "hdfs://")
+                        || StringUtils.startsWithIgnoreCase(path, "viewfs:/"))
+                .findFirst().orElse(StringUtils.defaultIfBlank(fsDefaultFS, site.get(HDFS_DEFAULT_FS_NAME)));
+        if (!StringUtils.startsWithIgnoreCase(location, "hdfs://")) {
+            return HadoopClientOptions.viewFsTable(origProps);
+        }
+        URI uri = new Path(location).toUri();
+        if (uri.getAuthority() == null) {
+            return HadoopClientOptions.viewFsTable(origProps);
+        }
+        // Both overloads ignore a parsed port by default, unlike ordinary ViewFS.
+        String key = Constants.CONFIG_VIEWFS_IGNORE_PORT_IN_MOUNT_TABLE_NAME;
+        String ignorePort = StringUtils.trim(origProps.getOrDefault(key, site.get(key)));
+        return uri.getPort() != -1 && !"false".equalsIgnoreCase(ignorePort) ? uri.getHost() : uri.getAuthority();
+    }
+
+    private void applyUserOverrides(Map<String, String> site) {
         if (MapUtils.isEmpty(origProps)) {
             return;
         }
-        String table = HadoopClientOptions.viewFsTable(origProps);
-        userOverriddenHdfsConfig = new HashMap<>();
+        String table = viewFsTable(site);
         origProps.forEach((key, value) -> {
             if (isHdfsProviderOption(key, value, table)) {
-                userOverriddenHdfsConfig.put(key, value);
+                site.put(key, value);
             }
         });
     }
@@ -144,9 +168,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
 
     private void initBackendConfigProperties() {
         Map<String, String> props = loadConfigFromFile(hadoopConfigResources);
-        if (MapUtils.isNotEmpty(userOverriddenHdfsConfig)) {
-            props.putAll(userOverriddenHdfsConfig);
-        }
+        applyUserOverrides(props);
         if (StringUtils.isNotBlank(fsDefaultFS)) {
             props.put(HDFS_DEFAULT_FS_NAME, fsDefaultFS);
         }
