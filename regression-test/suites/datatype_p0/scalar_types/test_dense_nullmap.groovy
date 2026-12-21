@@ -184,16 +184,18 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
         """
         sql "INSERT INTO test_dense_nullmap_agg SELECT 1, avg_state(CAST(1 AS INT)), 2"
-        sql "DROP TABLE IF EXISTS test_dense_nullmap_pages"
-        sql """
-            CREATE TABLE test_dense_nullmap_pages (
-                id INT NOT NULL, empty_items ARRAY<VARCHAR(8)>,
-                v VARIANT<properties("variant_max_subcolumns_count" = "3")>
-            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
-        """
-        sql """INSERT INTO test_dense_nullmap_pages
-               VALUES (1, [], parse_to_variant('{"a":1,"b":2,"c":3,"d":4}'))"""
+        for (def format in ["V2", "V3"]) {
+            sql "DROP TABLE IF EXISTS test_dense_nullmap_pages_${format}"
+            sql """
+                CREATE TABLE test_dense_nullmap_pages_${format} (
+                    id INT NOT NULL, empty_items ARRAY<VARCHAR(8)>,
+                    v VARIANT<properties("variant_max_subcolumns_count" = "3")>
+                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES ("replication_num" = "1", "storage_format" = "${format}")
+            """
+            sql """INSERT INTO test_dense_nullmap_pages_${format}
+                   VALUES (1, [], parse_to_variant('{"a":1,"b":2,"c":3,"d":4}'))"""
+        }
     }
 
     if (phase != null) {
@@ -232,13 +234,14 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                 // A container can have no physical pages of its own. Match each summary
                 // to the immediately preceding column header, not to its parent.
                 def layouts = output.split(/(?m)^ *=== /).findResults { section ->
-                    def encoding = section =~ /encoding=([A-Z0-9_]+)/
+                    def encoding = section =~ /encoding=([A-Z0-9_]+)(?:\(([A-Z0-9_]+)\))?/
                     if (!encoding.find()) {
                         return null
                     }
                     def dense = section =~ /dense_null_pages=([0-9]+)/
-                    def prefix = dense.find() && dense.group(1).toInteger() > 0 ? "dense:" : ""
-                    return prefix + encoding.group(1)
+                    def hasDense = dense.find() && dense.group(1).toInteger() > 0
+                    assertEquals(hasDense, encoding.group(1) == "ADAPTIVE_DENSE_NULLS", section)
+                    return hasDense ? "dense:" + encoding.group(2) : encoding.group(1)
                 }
                 logger.info("${phase} ${tableName}: ${segment} ${layouts}")
                 assertEquals(expectedLayouts, layouts)
@@ -287,7 +290,22 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         }
         inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "dense:PLAIN"])
 
-        def files = segmentFiles("test_dense_nullmap_pages")
+        // V2 stores the sparse stream after the VARIANT root, not under it.
+        def v2 = segmentFiles("test_dense_nullmap_pages_V2")
+        assertEquals(1, v2.size())
+        def physical = dump(v2[0], scan)
+        def rootStart = physical.indexOf("type=VARIANT")
+        def sparseStart = physical.indexOf("__DORIS_VARIANT_SPARSE__")
+        assertTrue(rootStart >= 0 && sparseStart > rootStart, physical)
+        def v2Root = physical.substring(rootStart, sparseStart)
+        assertTrue(v2Root.contains("summary pages=1 valid=1"), v2Root)
+        assertFalse(v2Root.contains("Sub-columns:"), v2Root)
+        assertTrue(physical.substring(sparseStart).contains("summary pages=1 valid=1"), physical)
+        assertTrue(physical.contains("Status: OK"), physical)
+        def display = dump(v2[0], ["--rows=1"], 1)
+        assertTrue(display.contains("cannot display values") && display.contains("VARIANT"), display)
+
+        def files = segmentFiles("test_dense_nullmap_pages_V3")
         assertEquals(1, files.size())
         def report = dump(files[0], scan)
         assertTrue(report.contains("__DORIS_VARIANT_SPARSE__"), report)

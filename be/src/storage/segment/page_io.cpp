@@ -134,8 +134,8 @@ std::string file_cache_key_str(const std::string& seg_path) {
 static Status validate_dense_null_page(const Slice& body, const PageFooterPB& footer,
                                        DenseNullBitmapView* prepared) {
     const auto& data_footer = footer.data_page_footer();
-    if (footer.type() != DATA_PAGE || data_footer.num_values() == 0 ||
-        data_footer.nullmap_size() > body.size) {
+    RETURN_IF_ERROR(validate_dense_page_rows(data_footer.num_values()));
+    if (data_footer.nullmap_size() > body.size) {
         return Status::Corruption("Invalid dense NULL page: {} rows, {} map bytes, {} body bytes",
                                   data_footer.num_values(), data_footer.nullmap_size(), body.size);
     }

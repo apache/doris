@@ -28,7 +28,10 @@ conf=output/be/conf/be.conf
 query_port=$(awk -F= '/^[[:space:]]*query_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' output/fe/conf/fe.conf | tail -n 1)
 heartbeat=$(awk -F= '/^[[:space:]]*heartbeat_service_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' "$conf" | tail -n 1)
 [[ $query_port =~ ^[0-9]+$ && $heartbeat =~ ^[0-9]+$ ]]
-grep -Fq "jdbc:mysql://127.0.0.1:$query_port/" "$2"
+[[ -f $2 ]]
+# The framework merges regression-conf-custom.groovy before applying --jdbc.
+# Pin both phases to the FE checked below, including database creation at startup.
+jdbc="jdbc:mysql://127.0.0.1:$query_port/?useLocalSessionState=true&allowLoadLocalInfile=true&zeroDateTimeBehavior=round"
 sql=(mysql -h127.0.0.1 -P"$query_port" -uroot -e)
 [[ $("${sql[@]}" 'SHOW BACKENDS\G' | awk '/HeartbeatPort:/ {print $2}') == "$heartbeat" ]]
 be_id=$("${sql[@]}" 'SHOW BACKENDS\G' | awk '/BackendId:/ {print $2}')
@@ -77,7 +80,7 @@ for phase in write reopen; do
     DORIS_DENSE_NULLMAP_MANIFEST="$tmp/$phase" \
         LD_LIBRARY_PATH="$JAVA_HOME/lib/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         DORIS_DENSE_NULLMAP_PHASE="$phase" ./run-regression-test.sh --conf "$2" --run \
-        -d datatype_p0/scalar_types -s test_dense_nullmap
+        --jdbc "$jdbc" -d datatype_p0/scalar_types -s test_dense_nullmap
     [[ -s "$tmp/$phase" ]]
     output/be/bin/stop_be.sh
 done

@@ -44,6 +44,9 @@ enum EncodingTypePB {
     FOR_ENCODING = 7; // Frame-Of-Reference
     PLAIN_ENCODING_V2 = 8; // Binary plain with varuint length prefix
     PLAIN_ENCODING_V3 = 9; // Binary plain with contiguous data + contiguous varuint lengths trailer
+    // Column wrapper, not a value codec. Pre-feature proto2 readers see UNKNOWN_ENCODING
+    // and reject the column before they can interpret a dense bitmap as compact RLE.
+    ADAPTIVE_DENSE_NULLS = 10;
 }
 
 enum CompressionTypePB {
@@ -80,7 +83,7 @@ message DataPageFooterPB {
     // False or absent: compact values + RLE nullmap. True: one value slot per row
     // (zero/empty for NULL), followed by a bit-packed nullmap. nullmap_size is 0 for
     // all-valid, ceil(num_values/8) for raw bits, or strictly smaller for a raw LZ4 block.
-    // Older readers ignore this field and must not access dense pages.
+    // Only columns with encoding ADAPTIVE_DENSE_NULLS may set this to true.
     optional bool is_dense_null = 5;
 }
 
@@ -242,6 +245,8 @@ message ColumnMetaPB {
     // Variant root only: 0 is the legacy namespace, 1 escapes object-key components.
     optional uint32 variant_path_encoding = 28 [default = 0];
     optional doris.PTypeDesc agg_state_result_type = 29;
+    // Concrete value codec for both dense and compact pages of ADAPTIVE_DENSE_NULLS.
+    optional EncodingTypePB value_encoding = 30;
 }
 
 // External column meta entry describing one top-level column's externalized

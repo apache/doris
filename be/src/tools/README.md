@@ -338,11 +338,12 @@ rows. Keys and values use the same element range. Their printed indices are elem
 not parent row numbers.
 
 Use `--rows=0 --scan_segment_pages=true` to inspect physical streams without formatting values.
-The column header reports the value encoding. The scan summary reports `dense_null_pages`,
+The column header reports the value encoding, wrapped as `ADAPTIVE_DENSE_NULLS(<encoding>)`
+for columns that require a dense-aware reader. The scan summary reports `dense_null_pages`,
 the number of valid data pages with row-aligned values and a dense NULL layout.
 For instance, a scalar AGG_STATE has an ordinal index on the state itself; its argument types do
 not describe additional stored columns. The scan includes dictionaries of empty element streams
-and the root pages of VARIANT columns with embedded children.
+and VARIANT root pages with separate V2 streams or embedded V3 children.
 
 If `--rows` exceeds the number of rows remaining after `--row_start`, the range is clamped at the
 segment row count. `--row_start` greater than the segment row count and `--batch_rows=0` are invalid.

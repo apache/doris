@@ -468,6 +468,8 @@ std::string get_encoding_string(doris::segment_v2::EncodingTypePB encoding) {
         return "PLAIN_ENCODING_V2";
     case doris::segment_v2::PLAIN_ENCODING_V3:
         return "PLAIN_ENCODING_V3";
+    case doris::segment_v2::ADAPTIVE_DENSE_NULLS:
+        return "ADAPTIVE_DENSE_NULLS";
     default:
         return "UNKNOWN";
     }
@@ -1426,8 +1428,11 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
     auto field_type = static_cast<doris::FieldType>(column_meta.type());
     std::cout << indent << "=== " << column_name << ": type=" << get_field_type_string(field_type)
               << ", nullable=" << (column_meta.is_nullable() ? "true" : "false")
-              << ", encoding=" << get_encoding_string(column_meta.encoding())
-              << " ===" << std::endl;
+              << ", encoding=" << get_encoding_string(column_meta.encoding());
+    if (column_meta.encoding() == ADAPTIVE_DENSE_NULLS) {
+        std::cout << "(" << get_encoding_string(column_meta.value_encoding()) << ")";
+    }
+    std::cout << " ===" << std::endl;
 
     // Print size info
     if (column_meta.has_compressed_data_bytes()) {
@@ -1536,6 +1541,12 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
             RETURN_IF_ERROR(
                     print_column_meta(child, file_reader, child_rows, range, indent_level + 1));
         }
+        return Status::OK();
+    }
+
+    // A V2 VARIANT root is a physical leaf. Its sparse streams follow as separate
+    // columns, so a metadata-only scan must not stop here trying to display values.
+    if (FLAGS_scan_segment_pages && FLAGS_rows == 0 && !FLAGS_check_only) {
         return Status::OK();
     }
 

@@ -1418,6 +1418,12 @@ Status ScalarColumnWriter::finish_current_page() {
     data_page_footer->set_num_values(page_rows);
     data_page_footer->set_nullmap_size(cast_set<uint32_t>(nullmap.slice().size));
     if (dense_page) {
+        // Older readers ignore the page flag. Mark the column on its first dense
+        // page, keeping the concrete codec for both layouts and empty streams unmarked.
+        if (!_opts.meta->has_value_encoding()) {
+            _opts.meta->set_value_encoding(_encoding_info->encoding());
+            _opts.meta->set_encoding(ADAPTIVE_DENSE_NULLS);
+        }
         data_page_footer->set_is_dense_null(true);
     }
     if (_new_page_callback != nullptr) {

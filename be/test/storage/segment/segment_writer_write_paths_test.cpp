@@ -1114,10 +1114,15 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
                                         ->open_file(fmt::format("{}/{}.dat", kSegmentDir, names[i]),
                                                     &file)
                                         .ok());
-                    // Eligibility is observable on disk only in the data page footer.
+                    // Check the compatibility marker and the actual page layout independently.
                     auto check_leaf = [&](const ColumnMetaPB& leaf, EncodingTypePB encoding,
                                           bool eligible) {
-                        ASSERT_EQ(leaf.encoding(), encoding);
+                        const bool dense = eligible && i == 1;
+                        ASSERT_EQ(leaf.encoding(), dense ? ADAPTIVE_DENSE_NULLS : encoding);
+                        ASSERT_EQ(leaf.has_value_encoding(), dense);
+                        if (dense) {
+                            EXPECT_EQ(leaf.value_encoding(), encoding);
+                        }
                         std::shared_ptr<ColumnReader> reader;
                         ASSERT_TRUE(ColumnReader::create(ColumnReaderOptions(), leaf,
                                                          leaf.num_rows(), file, &reader)
@@ -1135,7 +1140,7 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
                         ASSERT_TRUE(
                                 reader->read_page(opts, it.page(), &handle, &body, &footer, nullptr)
                                         .ok());
-                        EXPECT_EQ(footer.data_page_footer().is_dense_null(), eligible && i == 1);
+                        EXPECT_EQ(footer.data_page_footer().is_dense_null(), dense);
                     };
                     for (const auto& meta : metas) {
                         const auto uid = meta.unique_id();

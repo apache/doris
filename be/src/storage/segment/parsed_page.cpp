@@ -28,6 +28,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_nullable.h"
 #include "storage/segment/binary_dict_page.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "util/bitmap.h"
 
@@ -83,14 +84,15 @@ Status ParsedPage::create(PageHandle handle, const Slice& body, const DataPageFo
         return Status::Corruption("Invalid nullmap size {} exceeds page body size {}", null_size,
                                   body.size);
     }
-    if (page->dense_nulls &&
-        (footer.num_values() == 0 || null_size > BitmapSize(footer.num_values()))) {
-        return Status::Corruption("Invalid dense NULL size {} for {} rows in {} bytes", null_size,
-                                  footer.num_values(), body.size);
-    }
     page->null_bitmap = Slice(body.data + body.size - null_size, null_size);
 
     if (page->dense_nulls) {
+        // Cache hits bypass PageIO's pre-admission check, including for all-valid pages.
+        RETURN_IF_ERROR(validate_dense_page_rows(footer.num_values()));
+        if (null_size > BitmapSize(footer.num_values())) {
+            return Status::Corruption("Invalid dense NULL size {} for {} rows in {} bytes",
+                                      null_size, footer.num_values(), body.size);
+        }
         // PageIO already inflated LZ4 on a miss or bypass. Cache hits and raw maps
         // still need a view over this page.
         if (page->has_null && !page->dense_null_view.has_null()) {

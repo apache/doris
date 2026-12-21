@@ -649,8 +649,21 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
     if (_type == FieldType::OLAP_FIELD_TYPE_NONE || _type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
         return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
     }
-    _can_read_dense_nulls = meta->is_nullable() && supports_dense_nulls(_type, meta->encoding());
-    RETURN_IF_ERROR(EncodingInfo::get(_type, meta->encoding(), &_encoding_info));
+    // The wrapper keeps legacy readers out. The page flag still chooses the NULL
+    // layout, so even compact fallback pages need the wrapped value codec.
+    auto value_encoding = meta->encoding();
+    _can_read_dense_nulls = value_encoding == ADAPTIVE_DENSE_NULLS;
+    if (_can_read_dense_nulls) {
+        value_encoding = meta->value_encoding();
+        // A missing codec defaults to UNKNOWN_ENCODING, which cannot decode any page.
+        if (!meta->is_nullable() || !supports_dense_nulls(_type, value_encoding)) {
+            return Status::Corruption(
+                    "Invalid ADAPTIVE_DENSE_NULLS column: type={}, nullable={}, "
+                    "value_encoding={}",
+                    _type, meta->is_nullable(), EncodingTypePB_Name(value_encoding));
+        }
+    }
+    RETURN_IF_ERROR(EncodingInfo::get(_type, value_encoding, &_encoding_info));
 
     for (int i = 0; i < meta->indexes_size(); i++) {
         const auto& index_meta = meta->indexes(i);

@@ -35,6 +35,15 @@ namespace doris::segment_v2 {
 // At 65536 rows, the uncompressed bit-packed nullmap is at most 8 KiB.
 inline constexpr size_t kMaxDensePageRows = 65536;
 
+// Check the full-width footer count before sizing or inflating a bitmap. Compact
+// pages can exceed this limit (e.g. a single long NULL run).
+inline Status validate_dense_page_rows(uint64_t rows) {
+    if (rows == 0 || rows > kMaxDensePageRows) {
+        return Status::Corruption("Invalid dense NULL page row count {}", rows);
+    }
+    return Status::OK();
+}
+
 // Value encodings supported by dense pages. All six implement
 // next_batch(), read_by_rowids(), and seek_to_position_in_page(). FOR_ENCODING and
 // PREFIX_ENCODING are excluded because their decoders do not implement read_by_rowids().

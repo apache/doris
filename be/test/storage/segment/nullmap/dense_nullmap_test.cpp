@@ -20,6 +20,10 @@
 #include <fmt/format.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/dynamic_message.h>
+#include <google/protobuf/message.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -260,7 +264,7 @@ struct Layout {
             const size_t m = page.nullmap_size();
             ASSERT_LE(m, body.size);
             const size_t rows = page.num_values();
-            const bool is_bitshuffle = col.meta.encoding() == BIT_SHUFFLE;
+            const bool is_bitshuffle = col.reader->encoding_info()->encoding() == BIT_SHUFFLE;
             size_t slots = 0;
             if (is_bitshuffle) {
                 ASSERT_GE(body.size - m, BITSHUFFLE_PAGE_HEADER_SIZE);
@@ -1037,6 +1041,44 @@ TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
     }
 }
 
+TEST(DenseNullMapTest, PreFeatureReaderRejectsDenseColumn) {
+    // Recreate the pre-feature proto2 reader's view of ColumnMetaPB field 5.
+    // Parse actual writer output: passing enum 10 directly to the old resolver
+    // would miss proto2's translation of an unknown enum to the field default.
+    google::protobuf::FileDescriptorProto schema;
+    schema.set_name("legacy_segment.proto");
+    schema.set_package("doris.segment_v2");
+    auto* encodings = schema.add_enum_type();
+    encodings->set_name("EncodingTypePB");
+    for (int i = 0; i <= 9; ++i) {
+        EncodingTypePB_descriptor()->FindValueByNumber(i)->CopyTo(encodings->add_value());
+    }
+    auto* column = schema.add_message_type();
+    column->set_name("ColumnMetaPB");
+    ColumnMetaPB::descriptor()->FindFieldByNumber(5)->CopyTo(column->add_field());
+    google::protobuf::DescriptorPool pool;
+    const auto* file = pool.BuildFile(schema);
+    ASSERT_NE(file, nullptr);
+    google::protobuf::DynamicMessageFactory factory;
+    std::unique_ptr<google::protobuf::Message> legacy(
+            factory.GetPrototype(file->message_type(0))->New());
+    const auto* field = legacy->GetDescriptor()->FindFieldByNumber(5);
+    std::vector<uint8_t> flags(16);
+    flags[5] = 1;
+    auto source = input<int32_t>(flags, false);
+    for (bool dense : {false, true}) {
+        ColumnFile col;
+        ASSERT_TRUE(col.write<int32_t>(*source, dense, NO_COMPRESSION, false, 4096).ok());
+        ASSERT_TRUE(legacy->ParseFromString(col.meta.SerializeAsString()));
+        auto encoding =
+                static_cast<EncodingTypePB>(legacy->GetReflection()->GetEnumValue(*legacy, field));
+        EXPECT_EQ(encoding, dense ? UNKNOWN_ENCODING : BIT_SHUFFLE);
+        const EncodingInfo* info = nullptr;
+        auto st = EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_INT, encoding, &info);
+        EXPECT_EQ(st.ok(), !dense) << st;
+    }
+}
+
 TEST(DenseNullMapTest, FormatContract) {
     ColumnFile col;
     auto source = input<int32_t>({255}, false);
@@ -1123,6 +1165,19 @@ TEST(DenseNullMapTest, FormatContract) {
     // nullmap_size > BitmapSize(1) rejected in PageIO too.
     uint8_t two_bytes[2] = {1, 0};
     ASSERT_NO_FATAL_FAILURE(check_invalid_map(col, Slice(two_bytes, 2), 1));
+    // Reject the footer itself, not a later LZ4 or slot-count error. All-valid
+    // pages have no bitmap but are subject to the same dense row limit.
+    for (size_t bytes : {0, 1}) {
+        auto oversized = meta;
+        oversized.set_num_values(kMaxDensePageRows + 1);
+        oversized.set_nullmap_size(static_cast<uint32_t>(bytes));
+        auto st = parse(body, oversized);
+        EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+        EXPECT_NE(st.msg().find("Invalid dense NULL page row count"), std::string_view::npos) << st;
+        ASSERT_NO_FATAL_FAILURE(check_invalid_map(col, Slice(two_bytes, bytes),
+                                                  kMaxDensePageRows + 1,
+                                                  "Invalid dense NULL page row count"));
+    }
     ASSERT_TRUE(parse(body, meta).ok());
 
     // A valid flag, but the footer claims two rows for a one-slot BitShuffle page:
@@ -1194,14 +1249,20 @@ TEST(DenseNullMapTest, FormatContract) {
         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
     }
 
-    // A non-nullable column has a valid value encoding. The mismatch is only visible
-    // when the reader encounters the dense page, not at column initialization.
+    // Bad wrappers fail before page I/O. Removing the wrapper altogether leaves
+    // valid compact metadata, but must not authorize a dense page.
     auto non_nullable = all_null.meta;
     non_nullable.set_is_nullable(false);
     std::shared_ptr<ColumnReader> reader;
-    ASSERT_TRUE(
-            ColumnReader::create(ColumnReaderOptions(), non_nullable, 512, all_null.file, &reader)
-                    .ok());
+    auto open = [&](const ColumnMetaPB& column) {
+        return ColumnReader::create(ColumnReaderOptions(), column, 512, all_null.file, &reader);
+    };
+    EXPECT_TRUE(open(non_nullable).is<ErrorCode::CORRUPTION>());
+    auto missing = all_null.meta;
+    missing.clear_value_encoding();
+    EXPECT_TRUE(open(missing).is<ErrorCode::CORRUPTION>());
+    missing.set_encoding(BIT_SHUFFLE);
+    ASSERT_TRUE(open(missing).ok());
     opts.use_page_cache = false;
     auto st = reader->read_page(opts, pages.page(), &handle, &body, &footer, nullptr);
     EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
@@ -1223,7 +1284,7 @@ void check_null_gather_scratch(const ColumnFile& col, const ColumnNullable& sour
     ASSERT_TRUE(it.seek_to_ordinal(0).ok());
     auto* page = it.get_current_page();
     size_t bytes_per_row = sizeof(int64_t);
-    if (col.meta.encoding() == DICT_ENCODING) {
+    if (col.reader->encoding_info()->encoding() == DICT_ENCODING) {
         ASSERT_TRUE(page->is_dict_encoding);
         bytes_per_row = sizeof(int32_t);
         if (fallback) {
@@ -2043,6 +2104,8 @@ TEST(DenseNullMapTest, DensePageRowCapOnRleBool) {
     {
         ColumnFile null_col;
         null_col.meta = col.meta;
+        null_col.meta.set_encoding(RLE);
+        null_col.meta.clear_value_encoding();
         null_col.meta.clear_indexes();
         const auto npath = null_col.dir.path() / "bool_rle_nulls";
         io::FileWriterPtr nout;
