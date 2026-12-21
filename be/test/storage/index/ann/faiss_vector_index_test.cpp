@@ -147,13 +147,14 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
             }
             ASSERT_NE(reader._indexed_rows, nullptr);
             EXPECT_EQ(*reader._indexed_rows, indexed);
-            if (type == FaissBuildParameter::IndexType::HNSW) {
-                EXPECT_EQ(reader._ivf_map, nullptr);
-            } else {
+            EXPECT_EQ(reader._ivf_map_input, nullptr);
+            if (type == FaissBuildParameter::IndexType::IVF) {
                 ASSERT_NE(reader._ivf_map, nullptr);
                 for (uint32_t row = 0; row < rows; ++row) {
                     EXPECT_EQ(reader._ivf_map->entry(row) != 0, indexed.contains(row));
                 }
+            } else {
+                EXPECT_EQ(reader._ivf_map, nullptr);
             }
             HNSWSearchParameters hnsw;
             hnsw.ef_search = 256;
@@ -340,16 +341,26 @@ TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
             EXPECT_EQ(*range.roaring, *single.roaring);
             params.roaring = &candidates;
             params.nprobe = 4;
-            // The map remains available to range complements even though TopN skips it.
             EXPECT_EQ(reader._ivf_map, nullptr);
-            ASSERT_TRUE(reader._init_row_metadata(n, nullptr).ok());
         }
         IndexSearchResult result;
         ASSERT_TRUE(reader.ann_topn_search(query, 2, params, result).ok());
-        ASSERT_NE(reader._ivf_map, nullptr);
         EXPECT_EQ(reader._indexed_rows, nullptr);
-        for (uint32_t row = 0; row < n; ++row) {
-            EXPECT_EQ(reader._ivf_map->entry(row), expected_lists[row]);
+        auto check_lists = [&](const IvfRowIdMap& map) {
+            for (uint32_t row = 0; row < n; ++row) {
+                EXPECT_EQ(map.entry(row), expected_lists[row]);
+            }
+        };
+        if (type == Type::IVF) {
+            ASSERT_NE(reader._ivf_map, nullptr);
+            check_lists(*reader._ivf_map);
+        } else {
+            // Dense disk searches skip the map. Verify the persisted list IDs separately.
+            EXPECT_EQ(reader._ivf_map, nullptr);
+            ASSERT_NE(reader._ivf_map_input, nullptr);
+            IvfRowIdMap map;
+            ASSERT_TRUE(map.load(*reader._ivf_map_input, n, build.ivf_nlist, nullptr).ok());
+            check_lists(map);
         }
         ASSERT_EQ(result.row_ids->size(), 2);
         for (size_t i = 0; i < 2; ++i) {
@@ -525,6 +536,7 @@ TEST_F(VectorSearchTest, IvfMapWidthsAndVersion) {
         EXPECT_EQ(header.bytes_per_entry(), width);
         // Empty lists ensure membership comes from the persisted map for every width.
         FaissVectorIndex reader;
+        reader.set_type(AnnIndexType::IVF);
         reader._index = std::make_unique<faiss::IndexIVFFlat>(&quantizer, 1, lists);
         reader._ivf_map_input = std::move(*input);
         ASSERT_TRUE(reader._init_row_metadata(3, nullptr).ok());
@@ -606,16 +618,20 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     EXPECT_EQ(index._ivf_map, nullptr);
     EXPECT_EQ(index._indexed_rows, nullptr);
     ASSERT_TRUE(index._init_row_metadata(4, nullptr).ok());
-    ASSERT_NE(index._ivf_map, nullptr);
-    EXPECT_EQ(index._ivf_map->entry(0), 1);
-    EXPECT_EQ(index._ivf_map->entry(1), 0);
-    EXPECT_EQ(index._ivf_map->entry(3), 2);
+    EXPECT_EQ(index._ivf_map, nullptr);
     EXPECT_FALSE(index.can_search_by_list(1));
     ASSERT_NE(index._indexed_rows, nullptr);
     EXPECT_EQ(*index._indexed_rows, roaring::Roaring::bitmapOf(2, 0, 3));
     EXPECT_EQ(reader_ptr->reads, 4);
     ASSERT_TRUE(index._init_row_metadata(4, nullptr).ok());
     EXPECT_EQ(reader_ptr->reads, 4);
+
+    // Check legacy list IDs independently of the disk reader's cached membership bitmap.
+    IvfRowIdMap map;
+    ASSERT_TRUE(map.build(*ivf, 4).ok());
+    EXPECT_EQ(map.entry(0), 1);
+    EXPECT_EQ(map.entry(1), 0);
+    EXPECT_EQ(map.entry(3), 2);
 }
 
 TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {

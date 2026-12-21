@@ -1084,7 +1084,11 @@ Status FaissVectorIndex::_init_row_metadata(size_t rows_of_segment, const io::IO
         return Status::RuntimeError("Failed to initialize ANN row metadata: {}", e.what());
     }
     _indexed_rows = std::move(rows);
-    _ivf_map = std::move(map);
+    // Only in-memory IVF uses the map to select lists for TopN. Disk IVF respects nprobe
+    // and only needs the indexed-row bitmap for subsequent range complements.
+    if (_index_type == AnnIndexType::IVF) {
+        _ivf_map = std::move(map);
+    }
     _ivf_map_input.reset();
     return Status::OK();
 }
