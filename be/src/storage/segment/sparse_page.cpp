@@ -20,13 +20,16 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "core/column/column_vector.h"
 #include "storage/segment/page_decoder.h"
+#include "storage/segment/plain_page.h"
 #include "util/coding.h"
 #include "util/simd/bits.h"
+#include "util/unaligned.h"
 
 namespace doris::segment_v2 {
 
@@ -152,19 +155,21 @@ size_t SparsePositions::next_run(bool* is_default, size_t limit) {
 
 bool SparsePositions::decode(uint8_t* out, size_t count, bool default_value) {
     DCHECK_LE(count, _num_rows - _row);
-    const uint32_t end = _row + cast_set<uint32_t>(count);
     const size_t start = _index;
     memset(out, default_value, count);
-    while (_next < end) {
-        out[_next - _row] = !default_value;
-        advance();
-    }
-    _row = end;
+    visit(count, [&](uint32_t i, size_t) { out[i] = !default_value; });
     return _index - start != count;
 }
 
 size_t SparsePositions::gather(const rowid_t* rowids, ordinal_t first, size_t count, uint8_t* out,
                                bool default_value) {
+    return gather_impl(rowids, first, count,
+                       [&](size_t i, bool hit, size_t) { out[i] = hit != default_value; });
+}
+
+template <typename Visitor>
+size_t SparsePositions::gather_impl(const rowid_t* rowids, ordinal_t first, size_t count,
+                                    Visitor&& visitor) {
     size_t read = 0;
     while (read < count) {
         const ordinal_t row = rowids[read] - first;
@@ -180,7 +185,7 @@ size_t SparsePositions::gather(const rowid_t* rowids, ordinal_t first, size_t co
             }
         }
         const bool hit = _next == row;
-        out[read++] = hit != default_value;
+        visitor(read++, hit, _index);
         if (hit) {
             advance();
         }
@@ -227,6 +232,40 @@ void SparsePageBuilder::add_bools(size_t first, const uint8_t* data, size_t coun
 
 bool SparsePageBuilder::finish(DataPageFooterPB* footer, size_t rle_bytes, bool nullable,
                                OwnedSlice* positions) {
+    return finish_page(footer, rle_bytes, nullable, positions, nullptr);
+}
+
+bool SparsePageBuilder::finish_smallint(DataPageFooterPB* footer, OwnedSlice* plain) {
+    const auto rows = footer->num_values();
+    if (rows > UINT32_MAX || rows < ROWS_PER_EXCEPTION) {
+        return false;
+    }
+    const auto* values = reinterpret_cast<const uint8_t*>(plain->data()) + PLAIN_PAGE_HEADER_SIZE;
+    DCHECK_EQ(plain->slice().size, PLAIN_PAGE_HEADER_SIZE + rows * sizeof(int16_t));
+    const auto budget = rows / ROWS_PER_EXCEPTION;
+    size_t i = 0;
+#ifdef __AVX2__
+    for (; i + 16 <= rows && _positions.size() <= budget; i += 16) {
+        const auto v =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(values + i * sizeof(int16_t)));
+        const auto eq = _mm256_cmpeq_epi16(v, _mm256_setzero_si256());
+        uint32_t mask = ~static_cast<uint32_t>(_mm256_movemask_epi8(eq)) & 0x55555555U;
+        while (mask) {
+            _positions.push_back(static_cast<uint32_t>(i + std::countr_zero(mask) / 2));
+            mask &= mask - 1;
+        }
+    }
+#endif
+    for (; i < rows && _positions.size() <= budget; ++i) {
+        if (unaligned_load<int16_t>(values + i * sizeof(int16_t)) != 0) {
+            _positions.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    return finish_page(footer, plain->slice().size, false, plain, values);
+}
+
+bool SparsePageBuilder::finish_page(DataPageFooterPB* footer, size_t original_bytes, bool nullable,
+                                    OwnedSlice* stream, const uint8_t* smallints) {
     const size_t count = _positions.size();
     const auto rows = footer->num_values();
     // At most 1/32 exceptions: two bytes per position then cost at most half
@@ -238,10 +277,18 @@ bool SparsePageBuilder::finish(DataPageFooterPB* footer, size_t rle_bytes, bool 
     const size_t bytes = prefix + count * sizeof(uint16_t);
     // Account for the extra page fields and column marker without compressing twice.
     constexpr size_t marker_budget = 16;
-    const bool use_sparse = eligible && bytes + marker_budget < rle_bytes;
+    const size_t payload = smallints ? count * sizeof(int16_t) : 0;
+    const bool use_sparse = eligible && payload + bytes + marker_budget < original_bytes;
     if (use_sparse) {
-        OwnedSlice buffer(bytes);
+        OwnedSlice buffer(payload + bytes);
         auto* data = reinterpret_cast<uint8_t*>(buffer.data());
+        if (smallints) {
+            for (size_t i = 0; i < count; ++i) {
+                memcpy(data + i * sizeof(int16_t), smallints + _positions[i] * sizeof(int16_t),
+                       sizeof(int16_t));
+            }
+            data += payload;
+        }
         auto it = _positions.begin();
         for (size_t i = 0; i < prefix / sizeof(uint32_t); ++i) {
             it = std::lower_bound(it, _positions.end(), (i + 1) * BLOCK_ROWS);
@@ -252,9 +299,9 @@ bool SparsePageBuilder::finish(DataPageFooterPB* footer, size_t rle_bytes, bool 
         for (size_t i = 0; i < count; ++i) {
             encode_fixed16_le(offsets + i * sizeof(uint16_t), static_cast<uint16_t>(_positions[i]));
         }
-        *positions = std::move(buffer);
-        footer->set_sparse_layout(nullable ? DataPageFooterPB::SPARSE_NULL
-                                           : DataPageFooterPB::SPARSE_BOOL);
+        *stream = std::move(buffer);
+        const auto flags = nullable ? DataPageFooterPB::SPARSE_NULL : DataPageFooterPB::SPARSE_BOOL;
+        footer->set_sparse_layout(smallints ? DataPageFooterPB::SPARSE_ZERO : flags);
         footer->set_sparse_positions_size(cast_set<uint32_t>(bytes));
         footer->set_nullmap_size(0);
     }
@@ -308,6 +355,104 @@ Status create_sparse_bool_decoder(Slice positions, uint32_t num_rows,
                                   std::unique_ptr<PageDecoder>* decoder) {
     *decoder = std::make_unique<SparseBoolPageDecoder>(positions, num_rows);
     return (*decoder)->init();
+}
+
+class SparseSmallintPageDecoder final : public PageDecoder {
+public:
+    SparseSmallintPageDecoder(Slice values, Slice positions, uint32_t rows)
+            : _values(values), _trailer(positions), _rows(rows) {}
+
+    Status init() override {
+        RETURN_IF_ERROR(_positions.init(_trailer, _rows));
+        if (_values.size != _positions.size() * sizeof(int16_t)) {
+            return Status::Corruption("Sparse SMALLINT position count differs from payload");
+        }
+        for (size_t i = 0; i < _positions.size(); ++i) {
+            if (value(i) == 0) {
+                return Status::Corruption("Sparse SMALLINT payload contains zero");
+            }
+        }
+        return Status::OK();
+    }
+
+    Status seek_to_position_in_page(size_t pos) override {
+        _positions.seek(cast_set<uint32_t>(pos));
+        return Status::OK();
+    }
+
+    Status next_batch(size_t* n, MutableColumnPtr& dst) override {
+        *n = std::min<size_t>(*n, _rows - current_index());
+        auto& values = assert_cast<ColumnInt16&>(*dst).get_data();
+        const size_t start = values.size();
+        values.resize(start + *n);
+        auto* out = values.data() + start;
+        std::fill_n(out, *n, 0);
+        _positions.visit(*n, [&](uint32_t i, size_t index) { out[i] = value(index); });
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, ordinal_t first, size_t* n,
+                          MutableColumnPtr& dst) override {
+        auto& values = assert_cast<ColumnInt16&>(*dst).get_data();
+        const size_t start = values.size();
+        values.resize(start + *n);
+        *n = _positions.gather_impl(rowids, first, *n, [&](size_t i, bool hit, size_t index) {
+            values[start + i] = hit ? value(index) : 0;
+        });
+        values.resize(start + *n);
+        return Status::OK();
+    }
+
+    uint16_t select_nonzero(rowid_t* rowids, uint16_t count, int16_t* out) {
+        const auto first = rowids[0];
+        const size_t span = static_cast<size_t>(rowids[count - 1] - first) + 1;
+        uint16_t selected = 0;
+        size_t candidate = 0;
+        _positions.visit(span, [&](uint32_t offset, size_t index) {
+            const auto row = first + offset;
+            // Index and delete bitmap pruning can leave holes in the input.
+            if (span != count) {
+                while (rowids[candidate] < row) {
+                    ++candidate;
+                }
+                if (rowids[candidate] != row) {
+                    return;
+                }
+                ++candidate;
+            }
+            rowids[selected] = row;
+            out[selected++] = value(index);
+        });
+        return selected;
+    }
+
+    size_t count() const override { return _rows; }
+    size_t current_index() const override { return _positions.row(); }
+
+private:
+    int16_t value(size_t index) const {
+        return unaligned_load<int16_t>(_values.data + index * sizeof(int16_t));
+    }
+
+    Slice _values;
+    Slice _trailer;
+    uint32_t _rows;
+    SparsePositions _positions;
+};
+
+Status create_sparse_smallint_decoder(Slice values, Slice positions, uint32_t num_rows,
+                                      std::unique_ptr<PageDecoder>* decoder) {
+    *decoder = std::make_unique<SparseSmallintPageDecoder>(values, positions, num_rows);
+    return (*decoder)->init();
+}
+
+std::optional<uint16_t> select_sparse_smallint(PageDecoder* decoder, rowid_t* rowids,
+                                               uint16_t count, int16_t* out) {
+    auto* sparse = dynamic_cast<SparseSmallintPageDecoder*>(decoder);
+    if (!sparse) {
+        return std::nullopt;
+    }
+    return sparse->select_nonzero(rowids, count, out);
 }
 
 } // namespace doris::segment_v2

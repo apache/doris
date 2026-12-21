@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -100,6 +101,7 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/bloom_filter_predicate.h"
 #include "storage/predicate/column_predicate.h"
+#include "storage/predicate/comparison_predicate.h"
 #include "storage/predicate/shared_predicate.h"
 #include "storage/schema.h"
 #include "storage/segment/column_read_ahead.h"
@@ -2479,6 +2481,20 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
     _is_need_short_eval = !_short_cir_eval_predicate.empty() ||
                           _opts.delete_condition_predicates->num_of_column_predicate() > 0;
 
+    // Only a single exact predicate can consume the compacted rows directly.
+    // Historical delete conditions and additional predicates use normal decoding.
+    if (!_is_need_short_eval && _pre_eval_block_predicate.size() == 1) {
+        using SmallintNe = ComparisonPredicateBase<TYPE_SMALLINT, PredicateType::NE>;
+        const auto* ne = dynamic_cast<const SmallintNe*>(_pre_eval_block_predicate.front().get());
+        if (ne && !ne->opposite() && !ne->is_runtime_filter() && ne->value() == 0) {
+            auto* iter =
+                    dynamic_cast<FileColumnIterator*>(_column_iterators[ne->column_id()].get());
+            if (iter && iter->has_sparse_smallints()) {
+                _nonzero_iterator = iter;
+            }
+        }
+    }
+
     // Step2: extract columns that can execute expr context
     if (!_common_expr_ctxs_push_down.empty()) {
         for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
@@ -2720,7 +2736,8 @@ Status SegmentIterator::_output_columns_to_block(Block* block) {
  * rowid sequences and handling discontinuities gracefully in smaller chunks.
  */
 Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read_ordinals,
-                                               uint32_t nrows_read_limit, uint16_t& nrows_read) {
+                                               uint32_t nrows_read_limit, uint16_t& nrows_read,
+                                               std::optional<uint16_t>* sparse_selected) {
     SCOPED_RAW_TIMER(&_opts.stats->predicate_column_read_ns);
 
     nrows_read = (uint16_t)_range_iter->read_batch_rowids(_block_rowids.data(), nrows_read_limit);
@@ -2774,6 +2791,17 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
         ScopedColumnIteratorReadPhase scoped_read_phase {
                 column_iter, _has_lazy_pruned_children(cid) ? ColumnIterator::ReadPhase::PREDICATE
                                                             : ColumnIterator::ReadPhase::NORMAL};
+
+        if (_nonzero_iterator && column_iter == _nonzero_iterator && nrows_read != 0 &&
+            read_ordinals.size() == 1 && !_pre_eval_block_predicate.front()->always_true() &&
+            column_iter->need_to_read() && !column_iter->read_null_map_only() &&
+            check_and_get_column<ColumnInt16>(column.get())) {
+            RETURN_IF_ERROR(_nonzero_iterator->try_read_nonzero(_block_rowids.data(), nrows_read,
+                                                                column, sparse_selected));
+            if (sparse_selected->has_value()) {
+                return Status::OK();
+            }
+        }
 
         if (is_continuous) {
             size_t rows_read = nrows_read;
@@ -3257,8 +3285,9 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                                 : (_is_need_expr_eval ? _common_expr_ordinals : _output_ordinals);
 
     _selected_size = 0;
-    RETURN_IF_ERROR(
-            _read_columns_by_index(initial_read_ordinals, nrows_read_limit, _selected_size));
+    std::optional<uint16_t> sparse_selected;
+    RETURN_IF_ERROR(_read_columns_by_index(initial_read_ordinals, nrows_read_limit, _selected_size,
+                                           &sparse_selected));
 
     _opts.stats->blocks_load += 1;
     _opts.stats->raw_rows_read += _selected_size;
@@ -3275,8 +3304,17 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
             _convert_dict_code_for_predicate_if_necessary();
 
             // step 1: evaluate vectorization predicate
-            _selected_size =
-                    _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
+            if (sparse_selected) {
+                // Values and absolute rowids have already been compacted together. Keep
+                // raw_rows_read and EOF based on the original input, even for zero hits.
+                _opts.stats->vec_cond_input_rows += _selected_size;
+                _opts.stats->rows_vec_cond_filtered += _selected_size - *sparse_selected;
+                _selected_size = *sparse_selected;
+                std::iota(_sel_rowid_idx.begin(), _sel_rowid_idx.begin() + _selected_size, 0);
+            } else {
+                _selected_size =
+                        _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
+            }
 
             // step 2: evaluate short circuit predicate
             // todo(wb) research whether need to read short predicate after vectorization evaluation

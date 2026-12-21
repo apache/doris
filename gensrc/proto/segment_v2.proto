@@ -44,6 +44,8 @@ enum EncodingTypePB {
     PLAIN_ENCODING_V3 = 9; // Binary plain with contiguous data + contiguous varuint lengths trailer
     SPARSE_ENCODING = 10; // Per-page sparse layout; payload uses sparse_value_encoding
     BLOCK_FOR_ENCODING = 11; // Fixed-width FoR blocks, expanded to a plain page on read
+    // Separate marker so a reader that only knows SPARSE_BOOL/NULL rejects the column.
+    SPARSE_SMALLINT_ENCODING = 12; // May mix PLAIN_ENCODING pages with SPARSE_ZERO pages
 }
 
 enum CompressionTypePB {
@@ -82,6 +84,7 @@ message DataPageFooterPB {
         NO_SPARSE_LAYOUT = 0;
         SPARSE_BOOL = 1; // false is implicit; body contains only true positions
         SPARSE_NULL = 2; // NULL is implicit; body contains non-NULL values then positions
+        SPARSE_ZERO = 3; // SMALLINT NOT NULL: packed int16 nonzero values then positions
     }
     optional SparseLayout sparse_layout = 5 [default = NO_SPARSE_LAYOUT];
     // Little-endian trailer: one uint32 cumulative position count at every

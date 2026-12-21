@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
 #include "core/custom_allocator.h"
@@ -44,10 +45,23 @@ public:
     bool decode(uint8_t* out, size_t count, bool default_value);
     size_t gather(const rowid_t* rowids, ordinal_t first, size_t count, uint8_t* out,
                   bool default_value);
+    // Visit the packed values in [row(), row() + count) without expanding zeros.
+    template <typename Visitor>
+    void visit(size_t count, Visitor&& visitor) {
+        const auto end = _row + count;
+        while (_next < end) {
+            visitor(_next - _row, _index);
+            advance();
+        }
+        _row = static_cast<uint32_t>(end);
+    }
     size_t size() const { return _size; }
     uint32_t row() const { return _row; }
 
 private:
+    template <typename Visitor>
+    size_t gather_impl(const rowid_t* rowids, ordinal_t first, size_t count, Visitor&& visitor);
+    friend class SparseSmallintPageDecoder;
     size_t block_end(uint32_t block) const;
     uint32_t offset(size_t index) const;
     void advance();
@@ -73,9 +87,12 @@ public:
     void add_non_nulls(size_t first, size_t count);
     // Select before compression, then reset for the next page even on fallback.
     bool finish(DataPageFooterPB* footer, size_t rle_bytes, bool nullable, OwnedSlice* positions);
+    bool finish_smallint(DataPageFooterPB* footer, OwnedSlice* plain);
     size_t size() const { return _positions.size() * sizeof(uint32_t); }
 
 private:
+    bool finish_page(DataPageFooterPB* footer, size_t original_bytes, bool nullable,
+                     OwnedSlice* stream, const uint8_t* smallints);
     size_t _limit;
     bool _full = false;
     DorisVector<uint32_t> _positions;
@@ -83,5 +100,12 @@ private:
 
 Status create_sparse_bool_decoder(Slice positions, uint32_t num_rows,
                                   std::unique_ptr<PageDecoder>* decoder);
+
+Status create_sparse_smallint_decoder(Slice values, Slice positions, uint32_t num_rows,
+                                      std::unique_ptr<PageDecoder>* decoder);
+
+// The decoder is positioned at rowids[0]. Compact matching segment rowids in place.
+std::optional<uint16_t> select_sparse_smallint(PageDecoder* decoder, rowid_t* rowids,
+                                               uint16_t count, int16_t* out);
 
 } // namespace doris::segment_v2

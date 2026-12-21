@@ -472,6 +472,8 @@ std::string get_encoding_string(doris::segment_v2::EncodingTypePB encoding) {
         return "PLAIN_ENCODING_V3";
     case doris::segment_v2::SPARSE_ENCODING:
         return "SPARSE_ENCODING";
+    case doris::segment_v2::SPARSE_SMALLINT_ENCODING:
+        return "SPARSE_SMALLINT_ENCODING";
     default:
         return "UNKNOWN";
     }
