@@ -21,6 +21,7 @@
 #include <openssl/md5.h>
 #include <stddef.h>
 
+#include <memory>
 #include <string>
 
 namespace doris {
@@ -30,23 +31,22 @@ static constexpr size_t MD5_HEX_LENGTH = 2 * MD5_DIGEST_LENGTH;
 class Md5Digest {
 public:
     Md5Digest();
-    ~Md5Digest();
-    Md5Digest(const Md5Digest&) = delete;
-    Md5Digest& operator=(const Md5Digest&) = delete;
-    Md5Digest(Md5Digest&& other) noexcept;
-    Md5Digest& operator=(Md5Digest&& other) noexcept;
 
+    // Start another message using the same context. Errors are reported by digest().
+    void reset();
     void update(const void* data, size_t length);
-    void digest();
+    // Finalize once per message. On failure, returns false and leaves hex() empty.
+    bool digest();
 
     const std::string& hex() const { return _hex; }
 
 private:
-    EVP_MD_CTX* _md5_ctx;
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> _md5_ctx {nullptr, EVP_MD_CTX_free};
     std::string _hex;
 };
 
-void md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
+// Returns false on failure. Discard the entire output in that case.
+bool md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
                    size_t count);
 
 } // namespace doris

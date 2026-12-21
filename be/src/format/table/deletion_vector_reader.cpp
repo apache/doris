@@ -330,12 +330,19 @@ Status DeletionVectorReader::_open_encryption() {
         // string buffer when a large AAD causes reallocation or when an allocation throws.
         SHA256Digest key_digest;
         key_digest.reset(info.key.data(), info.key.size());
-        append_identity(key_digest.digest());
+        const auto key_hash = key_digest.digest();
+        if (key_hash.empty()) {
+            return Status::InternalError("Failed to hash deletion vector key");
+        }
+        append_identity(key_hash);
         append_identity(info.aad_prefix);
         SHA256Digest digest;
         digest.reset(identity.data(), identity.size());
         _encryption->identity = digest.digest();
         OPENSSL_cleanse(identity.data(), identity.size());
+        if (_encryption->identity.empty()) {
+            return Status::InternalError("Failed to hash deletion vector identity");
+        }
         // Standalone readers have no query cache and retain only their current authenticated block.
         if (_cache != nullptr) {
             _block_cache = _cache->get<AuthenticatedBlockCache>(

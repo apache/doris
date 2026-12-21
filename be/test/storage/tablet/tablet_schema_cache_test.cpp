@@ -94,6 +94,31 @@ TEST(TabletSchemaCacheTest, LoadSchemaCacheKeyUsesFullIndexSchema) {
     EXPECT_NE(key1, other_table_key);
 }
 
+TEST(TabletSchemaCacheTest, SerializedSchemasDoNotAlias) {
+    TabletSchema schema;
+    schema.append_column(create_test_column(1, "k1"));
+    auto* cache = TabletSchemaCache::instance();
+    schema.set_schema_version(11);
+    auto first = cache->insert(schema.to_key());
+    schema.set_schema_version(12);
+    auto second = cache->insert(schema.to_key());
+    EXPECT_NE(first.second, second.second);
+    EXPECT_EQ(11, first.second->schema_version());
+    EXPECT_EQ(12, second.second->schema_version());
+    cache->release(first.first);
+    cache->release(second.first);
+}
+
+TEST(TabletSchemaCacheTest, EmptyLoadKeyBypassesCache) {
+    auto* cache = TabletSchemaCache::instance();
+    auto schema = std::make_shared<TabletSchema>();
+    auto inserted = cache->insert("", schema);
+    EXPECT_EQ(nullptr, inserted.first);
+    EXPECT_EQ(schema, inserted.second);
+    cache->release(inserted.first);
+    EXPECT_EQ(nullptr, cache->lookup_schema("").second);
+}
+
 TEST(TabletSchemaCacheTest, InsertAndLookupLoadSchema) {
     TabletSchema ori_schema;
     ori_schema.set_schema_version(1);

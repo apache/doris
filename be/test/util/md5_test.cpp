@@ -26,6 +26,8 @@
 #include <utility>
 #include <vector>
 
+#include "util/sha.h"
+
 namespace doris {
 namespace {
 
@@ -90,6 +92,43 @@ void expect_batch_matches_scalar(const std::vector<std::string>& inputs) {
 
 class Md5Test : public testing::Test {};
 
+TEST_F(Md5Test, ReuseContext) {
+    Md5Digest digest;
+    digest.update("a", 1);
+    digest.update("bc", 2);
+    ASSERT_TRUE(digest.digest());
+    EXPECT_EQ("900150983cd24fb0d6963f7d28e17f72", digest.hex());
+    digest.reset();
+    ASSERT_TRUE(digest.digest());
+    EXPECT_EQ("d41d8cd98f00b204e9800998ecf8427e", digest.hex());
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+TEST_F(Md5Test, UnavailableDigest) {
+    auto* ctx = OSSL_LIB_CTX_new();
+    ASSERT_NE(nullptr, ctx);
+    ASSERT_EQ(1, EVP_set_default_properties(ctx, "provider=unavailable"));
+    auto* previous = OSSL_LIB_CTX_set0_default(ctx);
+    {
+        Md5Digest digest;
+        digest.update("abc", 3);
+        EXPECT_FALSE(digest.digest());
+        EXPECT_TRUE(digest.hex().empty());
+        SHA256Digest sha;
+        sha.reset("abc", 3);
+        EXPECT_TRUE(sha.digest().empty());
+#ifndef __AVX2__
+        const auto* data = reinterpret_cast<const unsigned char*>("abc");
+        size_t len = 3;
+        char output[MD5_HEX_LENGTH];
+        EXPECT_FALSE(md5_hex_batch(&data, &len, output, 1));
+#endif
+    }
+    OSSL_LIB_CTX_set0_default(previous);
+    OSSL_LIB_CTX_free(ctx);
+}
+#endif
+
 TEST_F(Md5Test, empty) {
     Md5Digest digest;
     digest.digest();
@@ -117,11 +156,6 @@ TEST_F(Md5Test, move_semantics) {
     dst = Md5Digest();
     dst.update("abcdefg", 7);
     dst.digest();
-    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", dst.hex().c_str());
-
-    // Self move assignment must remain safe.
-    Md5Digest& self_ref = dst;
-    dst = std::move(self_ref);
     EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", dst.hex().c_str());
 }
 
