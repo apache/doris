@@ -2053,6 +2053,7 @@ DEFINE_mInt64(compaction_batch_size, "-1");
 // This is only for debug purpose, in case sometimes the page index
 // filter wrong data.
 DEFINE_mBool(enable_parquet_page_index, "true");
+DEFINE_mBool(enable_sparse_page_encoding, "true");
 
 DEFINE_mBool(ignore_not_found_file_in_external_table, "true");
 

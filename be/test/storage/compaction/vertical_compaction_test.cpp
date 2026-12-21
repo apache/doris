@@ -89,6 +89,8 @@ static StorageEngine* engine_ref = nullptr;
 
 class VerticalCompactionTest : public ::testing::Test {
 protected:
+    void test_nullable_sparse_merge(bool sparse_pages);
+
     void SetUp() override {
         config::vertical_compaction_max_row_source_memory_mb = 1;
         char buffer[MAX_PATH_LEN];
@@ -1651,9 +1653,19 @@ TEST_F(VerticalCompactionTest, TestAggKeyVerticalMerge) {
 
 // Test sparse compaction when a value group starts with a reserve-only column.
 TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColumn) {
+    test_nullable_sparse_merge(false);
+}
+
+TEST_F(VerticalCompactionTest, SparsePagesMixedRowsetsCompaction) {
+    test_nullable_sparse_merge(true);
+}
+
+void VerticalCompactionTest::test_nullable_sparse_merge(bool sparse_pages) {
     const auto original_threshold = config::sparse_column_compaction_threshold_percent;
     const auto original_columns_per_group = config::vertical_compaction_num_columns_per_group;
-    Defer restore_config {[original_threshold, original_columns_per_group]() {
+    const bool original_sparse_pages = config::enable_sparse_page_encoding;
+    Defer restore_config {[=]() {
+        config::enable_sparse_page_encoding = original_sparse_pages;
         config::sparse_column_compaction_threshold_percent = original_threshold;
         config::vertical_compaction_num_columns_per_group = original_columns_per_group;
     }};
@@ -1662,7 +1674,8 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
 
     auto num_input_rowset = 2;
     auto num_segments = 1;
-    auto rows_per_segment = 100;
+    auto rows_per_segment = sparse_pages ? 4096 : 100;
+    auto is_non_default = [sparse_pages](int row) { return row % (sparse_pages ? 128 : 10) == 0; };
 
     // The first value column only reserves capacity, while the nullable BIGINT column
     // pre-fills actual_rows slots for in-place replacement.
@@ -1673,6 +1686,10 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     tablet_schema_pb.set_num_rows_per_row_block(1024);
     tablet_schema_pb.set_compress_kind(COMPRESS_NONE);
     tablet_schema_pb.set_next_column_unique_id(5);
+    if (sparse_pages) {
+        tablet_schema_pb.set_storage_format(TABLET_STORAGE_FORMAT_V3);
+        tablet_schema_pb.set_compression_type(segment_v2::NO_COMPRESSION);
+    }
 
     ColumnPB* column_1 = tablet_schema_pb.add_column();
     column_1->set_unique_id(1);
@@ -1720,6 +1737,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     // Create input rowsets with mixed NULL values in v1.
     std::vector<RowsetSharedPtr> input_rowsets;
     for (auto i = 0; i < num_input_rowset; i++) {
+        config::enable_sparse_page_encoding = sparse_pages && i != 0;
         RowsetWriterContext rowset_writer_context;
         static int64_t inc_id = 2000;
         RowsetId rowset_id;
@@ -1747,11 +1765,11 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
             int32_t k1 = i * rows_per_segment + rid;
             columns[0]->insert_data((const char*)&k1, sizeof(k1));
 
-            uint8_t v0 = rid % 2;
+            uint8_t v0 = sparse_pages ? is_non_default(rid) : rid % 2;
             columns[1]->insert_data((const char*)&v0, sizeof(v0));
 
             // The first row is non-NULL, so the first sparse batch must execute replace.
-            if (rid % 10 == 0) {
+            if (is_non_default(rid)) {
                 int64_t v1 = static_cast<int64_t>(k1) * 10;
                 columns[2]->insert_data((const char*)&v1, sizeof(v1));
             } else {
@@ -1781,6 +1799,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     }
 
     // Create output rowset writer
+    config::enable_sparse_page_encoding = sparse_pages;
     auto writer_context = create_rowset_writer_context(tablet_schema, NONOVERLAPPING, 3456,
                                                        {0, input_rowsets.back()->end_version()});
     auto res = RowsetFactory::create_rowset_writer(*engine_ref, writer_context, true);
@@ -1800,6 +1819,34 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
 
     RowsetSharedPtr out_rowset;
     ASSERT_EQ(Status::OK(), output_rs_writer->build(out_rowset));
+
+    if (sparse_pages) {
+        auto rowsets = input_rowsets;
+        rowsets.push_back(out_rowset);
+        for (size_t i = 0; i < rowsets.size(); ++i) {
+            auto beta = std::static_pointer_cast<BetaRowset>(rowsets[i]);
+            std::vector<segment_v2::SegmentSharedPtr> segments;
+            ASSERT_TRUE(beta->load_segments(&segments).ok());
+            size_t sparse_columns = 0;
+            for (auto& segment : segments) {
+                ASSERT_TRUE(segment->traverse_column_meta_pbs(
+                                           [&](const segment_v2::ColumnMetaPB& meta) {
+                                               if (meta.encoding() == segment_v2::SPARSE_ENCODING) {
+                                                   ++sparse_columns;
+                                                   EXPECT_TRUE(meta.has_sparse_value_encoding());
+                                                   EXPECT_TRUE(meta.has_segment_zone_map());
+                                                   EXPECT_TRUE(meta.has_page_zone_map());
+                                               }
+                                           })
+                                    .ok());
+            }
+            if (i == 0) {
+                EXPECT_EQ(sparse_columns, 0);
+            } else {
+                EXPECT_GE(sparse_columns, 2);
+            }
+        }
+    }
 
     RowsetReaderContext reader_context;
     reader_context.need_ordered_result = false;
@@ -1825,8 +1872,9 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
         for (size_t row = 0; row < output_block.rows(); ++row) {
             int64_t k1 = columns[0].column->get_int(row);
             EXPECT_EQ(k1, output_rows);
-            EXPECT_EQ(columns[1].column->get_bool(row), k1 % 2 != 0);
-            if (k1 % 10 == 0) {
+            EXPECT_EQ(columns[1].column->get_bool(row),
+                      sparse_pages ? is_non_default(k1) : k1 % 2 != 0);
+            if (is_non_default(k1)) {
                 EXPECT_FALSE(nullable_v1.is_null_at(row));
                 EXPECT_EQ(nullable_v1.get_nested_column().get_int(row), k1 * 10);
             } else {
