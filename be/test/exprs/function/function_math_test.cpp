@@ -131,6 +131,26 @@ TEST(MathFunctionTest, atan_test) {
     static_cast<void>(check_libm_function(func_name, input_types, data_set));
 }
 
+TEST(MathFunctionTest, atan_null_payload_test) {
+    auto type = make_nullable(std::make_shared<DataTypeFloat64>());
+    auto values = ColumnHelper::create_nullable_column<DataTypeFloat64>({1.0, -7.0}, {0, 1});
+    Block block;
+    block.insert({values, type, "y"});
+    auto func = SimpleFunctionFactory::instance().get_function(
+            "atan", block.get_columns_with_type_and_name(), type);
+    ASSERT_NE(func, nullptr);
+    block.insert({nullptr, type, "result"});
+    ASSERT_TRUE(func->execute(nullptr, block, {0}, 1, block.rows()).ok());
+    const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    const auto& out = assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+    EXPECT_FALSE(res.is_null_at(0));
+    EXPECT_NEAR(out[0], std::atan(1.0), 1e-15);
+    EXPECT_TRUE(res.is_null_at(1));
+    EXPECT_DOUBLE_EQ(out[1], 0.0);
+    EXPECT_EQ(res.get_null_map_column_ptr().get(),
+              block.get_by_position(0).get_nullable_null_map_column().get());
+}
+
 TEST(MathFunctionTest, atanh_test) {
     std::string func_name = "atanh"; // atanh(x) = 0.5 * ln((1 + x) / (1 - x)), x ∈ (-1, 1)
 
@@ -1396,18 +1416,19 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         return func->execute(nullptr, block, {0, 1}, 2, block.rows());
     };
 
-    // Skip masked NaN/Inf inputs and preserve shared input columns.
-    {
+    // Both spellings must skip masked NaN/Inf inputs and preserve shared columns.
+    for (const auto* name : {"atan", "atan2"}) {
+        SCOPED_TRACE(name);
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const double inf = std::numeric_limits<double>::infinity();
         auto left_nested = ColumnHelper::create_column<DataTypeFloat64>({0.0, nan, 1.0});
         ColumnPtr left_col = ColumnNullable::create(
                 left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0}));
         auto right_col =
-                ColumnHelper::create_nullable_column<DataTypeFloat64>({1.0, 2.0, inf}, {0, 0, 1});
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({1.0, 2.0, -inf}, {0, 0, 1});
 
         Block block;
-        Status st = run_binary("atan2", left_col, nullable_double_type, right_col,
+        Status st = run_binary(name, left_col, nullable_double_type, right_col,
                                nullable_double_type, nullable_double_type, block);
         ASSERT_TRUE(st.ok()) << st.to_string();
         const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
@@ -1465,7 +1486,7 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
 
         ColumnPtr null_base = ColumnConst::create(
                 ColumnHelper::create_nullable_column<DataTypeFloat64>({2.0}, {1}), 3);
-        for (const auto* name : {"log", "atan2"}) {
+        for (const auto* name : {"log", "atan", "atan2"}) {
             ASSERT_TRUE(run_binary(name, null_base, nullable_double_type, bases,
                                    nullable_double_type, nullable_double_type, block)
                                 .ok());

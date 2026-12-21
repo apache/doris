@@ -38,4 +38,14 @@ suite("test_nullable_math") {
             from numbers("number" = "9")
         ) t order by number
     """
+
+    qt_atan """
+        select number, round(atan(y), 6), round(atan(y, 1.0), 6),
+               round(atan(1.0, x), 6), round(atan(y, x), 6), round(atan2(y, x), 6)
+        from (
+            select number, normal_cdf(0, cast(number as double), 1) as y,
+                   if(number = 2, null, cast(number as double) - 3) as x
+            from numbers("number" = "6")
+        ) t order by number
+    """
 }
