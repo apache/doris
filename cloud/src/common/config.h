@@ -390,10 +390,10 @@ CONF_Bool(enable_strict_instance_auth, "true");
 // Check if ip eq 127.0.0.1, ms/recycler exit
 CONF_Bool(enable_loopback_address_for_ms, "false");
 
-// Default protocol for new locks in the compatibility release, and fallback for
-// existing locks without a recorded protocol. Use "*" for all V2 or a
-// semicolon-separated list of V2 instances. Keep the value fixed during rollout
-// on all Meta Service and Recycler processes, including across restarts.
+// Prefer V2 for instances in this semicolon-separated list ("*" for all), V1 otherwise.
+// Active locks keep their recorded protocol. Locks without one rely on this setting,
+// so keep it unchanged across all Meta Service and Recycler processes during rollout
+// and while any unversioned locks remain.
 CONF_mString(delete_bitmap_lock_v2_white_list, "");
 // For debugging, randomize the target protocol of a grant.
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");

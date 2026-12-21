@@ -38,7 +38,7 @@ const char* delete_bitmap_lock_protocol_name(DeleteBitmapLockProtocol protocol) 
     return protocol == DeleteBitmapUpdateLockPB::V2 ? "v2" : "v1";
 }
 
-static DeleteBitmapLockProtocol legacy_protocol(const std::string& instance_id) {
+static DeleteBitmapLockProtocol protocol_from_allowlist(const std::string& instance_id) {
     std::shared_lock guard(*config::get_mutable_string_config_lock());
     std::string_view white_list = config::delete_bitmap_lock_v2_white_list;
     if (white_list == "*") {
@@ -68,9 +68,9 @@ DeleteBitmapLockProtocol get_delete_bitmap_lock_target_protocol(const std::strin
         return std::bernoulli_distribution(0.5)(random) ? DeleteBitmapUpdateLockPB::V2
                                                         : DeleteBitmapUpdateLockPB::V1;
     }
-    // Keep selecting the old protocol until every MS and Recycler can interpret
-    // both persisted protocols. A subsequent release can select V2 here.
-    return legacy_protocol(instance_id);
+    // The allowlist suggests the next protocol. An active lock keeps its recorded
+    // protocol until all holders release it or expire.
+    return protocol_from_allowlist(instance_id);
 }
 
 static bool is_v2_job_lock(const DeleteBitmapUpdateLockPB& lock) {
@@ -99,8 +99,8 @@ static MetaServiceCode read_table_lock(Transaction& txn, const std::string& inst
         return MetaServiceCode::PROTOBUF_PARSE_ERR;
     }
     if (!lock.has_protocol_version()) {
-        // Locks written before this upgrade use the legacy allowlist.
-        lock.set_protocol_version(legacy_protocol(instance_id));
+        // Unversioned locks rely on the allowlist used when they were granted.
+        lock.set_protocol_version(protocol_from_allowlist(instance_id));
     }
     if (is_v2_job_lock(lock) && !lock.initiators().empty()) {
         msg = "V2 delete bitmap job lock contains table-level initiators";
