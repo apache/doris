@@ -135,4 +135,41 @@ status=0
 [[ ! -e "${TEST_DIR}/unexpected" ]] || fail "host command ran after daemon probe failed"
 [[ ! -s "${TEST_LOG}" ]] || fail "failed daemon probe invoked sudo or another Docker operation"
 
+# Standalone verification must discover the same daemon as the launcher
+# without requiring a registry, an export platform or a fresh snapshot.
+unset DOCKER_HOST DOCKER_CONTEXT CONTAINER_UID
+printf '#!/bin/sh\necho Linux\n' >"$TEST_DIR/bin/uname"
+chmod +x "$TEST_DIR/bin/uname"
+cp "$ROOT"/{docker-command.sh,prebake-common.sh,custom_settings.env} "$TEST_DIR/"
+for component in hive; do
+    fixture="$TEST_DIR/docker-compose/$component"
+    mkdir -p "$fixture/scripts"
+    cp "$ROOT/docker-compose/$component/prebake.sh" "$fixture/"
+    cat >"$fixture/scripts/verify-fixture.sh" <<'EOF'
+printf '%s|%s|%s|%s\n' "${DOCKER_HOST-}" "${DOCKER_CONTEXT-}" "${CONTAINER_UID-unset}" "$*" >"$TEST_LOG"
+EOF
+    verify=(bash "$fixture/prebake.sh" verify)
+    if [[ $component == hive ]]; then verify+=(hive2); fi
+    verify+=(--mode restore)
+    : >"$TEST_LOG"
+    if "${verify[@]}" 2>/dev/null || [[ -s $TEST_LOG ]]; then fail "$component skipped Docker access check"; fi
+    # Fingerprints are available even when the Docker probe fails.
+    bash "$ROOT/docker-compose/$component/prebake.sh" fingerprint | grep -Eq '^[a-f0-9]{64}$' \
+        || fail "$component fingerprint required Docker"
+    unset DOCKER_INFO_EXIT
+    if DOCKER_SECURITY_MODE=seccomp "${verify[@]}" 2>/dev/null || [[ -s $TEST_LOG ]]; then
+        fail "$component accepted a rootful daemon"
+    fi
+    "${verify[@]}"
+    case "$component" in
+        hive)
+            grep -Fxq "unix://$XDG_RUNTIME_DIR/docker.sock||doris--|hive2 --mode restore" "$TEST_LOG"
+            CONTAINER_UID="" DOCKER_CONTEXT=review-rootless "${verify[@]}"
+            grep -Fxq '|review-rootless||hive2 --mode restore' "$TEST_LOG"
+            CONTAINER_UID=custom- DOCKER_HOST=unix:///explicit.sock bash "$fixture/prebake.sh" verify hive3 --mode export
+            grep -Fxq 'unix:///explicit.sock||custom-|hive3 --mode export' "$TEST_LOG" ;;
+    esac
+    export DOCKER_INFO_EXIT=17
+done
+
 echo "PASS"

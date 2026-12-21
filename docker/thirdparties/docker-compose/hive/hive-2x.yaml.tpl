@@ -110,6 +110,7 @@ services:
       - ./scripts:/mnt/scripts
       - ${HIVE_RUNTIME_DIR}:/mnt/hive-auxlib:ro
       - ${HIVE_VOLUME_PREFIX}-state:/mnt/state
+      - ./fixture-archives.manifest:/mnt/fixture-archives.manifest:ro
     depends_on:
       hive-metastore-postgresql:
         condition: service_healthy

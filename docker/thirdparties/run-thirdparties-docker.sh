@@ -330,11 +330,15 @@ hive_requires_mysql_component() {
     [[ "${jfs_meta}" == *"@(127.0.0.1:3316)/"* || "${jfs_meta}" == *"@(localhost:3316)/"* ]]
 }
 
-if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
-    RUN_MYSQL=1
-fi
-if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
-    RUN_MYSQL=1
+# The four Hive volumes use HDFS and PostgreSQL. JuiceFS belongs to the
+# consumer, and implicitly starting MySQL would reset its shared data.
+if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
+    if [[ "${RUN_HIVE2}" -eq 1 ]] && hive_requires_mysql_component "hive2"; then
+        RUN_MYSQL=1
+    fi
+    if [[ "${RUN_HIVE3}" -eq 1 ]] && hive_requires_mysql_component "hive3"; then
+        RUN_MYSQL=1
+    fi
 fi
 
 reserve_ports() {
@@ -1189,6 +1193,7 @@ exec_hive_script() {
 
     # stdbuf -oL -eL: line-buffer output so progress reaches the host log in real time.
     hive_compose_cmd "${hive_version}" exec -T \
+        -e HIVE_PREBAKE_BUILD="${HIVE_PREBAKE_BUILD:-0}" \
         -e HIVE_BOOTSTRAP_GROUPS="${HIVE_BOOTSTRAP_GROUPS}" \
         -e LOAD_PARALLEL="${LOAD_PARALLEL}" \
         -e HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL}" \
@@ -1228,6 +1233,63 @@ maybe_refresh_hive_data() {
     fi
 }
 
+hive_prebake_enabled() {
+    [[ ${THIRD_PARTY_PREBAKE_ENABLED:-0} == 1 && $STOP == 0 && $NEED_LOAD_DATA == 1 &&
+       $HIVE_MODULES == all && ( $HIVE_MODE == refresh || $HIVE_MODE == rebuild ) ]]
+}
+
+fresh_hive_volumes() {
+    local version=$1 prefix=$2
+    hive_compose_cmd "$version" down || return 70
+    reset_hive_volumes "$prefix" || return 70
+    ensure_hive_volumes "$prefix" || return 70
+}
+
+# Keep the entire verification inside the attempt. A failed business query
+# invalidates the same four volumes as a failed archive or Compose startup.
+start_checked_hive() {
+    local version=$1 source=$2
+    time_prebake_step up_s hive_compose_cmd "$version" up --build --remove-orphans -d --wait || return $?
+    if [[ $source != snapshot ]]; then
+        maybe_refresh_hive_data "$version" "$source" || return $?
+    fi
+    time_prebake_step verify_s bash "$ROOT/docker-compose/hive/scripts/verify-fixture.sh" "$version" --mode restore
+}
+
+try_hive_snapshot() {
+    local version=$1 candidate=$2
+    time_prebake_step restore_s bash "$ROOT/docker-compose/hive/prebake.sh" restore "$version" "$candidate" || return $?
+    start_checked_hive "$version" snapshot
+}
+
+start_prebaked_hive() {
+    local version=$1 prefix=$2 status candidate
+    case "$version" in
+        hive2) candidate=${HIVE2_PREBAKE_CANDIDATE:-} ;;
+        hive3) candidate=${HIVE3_PREBAKE_CANDIDATE:-} ;;
+    esac
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    if try_hive_snapshot "$version" "$candidate"; then
+        summary_result=hit
+        summary_reason=ok
+        echo "Hive prebake hit component=$version"
+        prebake_summary
+        return 0
+    else
+        status=$?
+    fi
+    if (( status == 70 || status >= 128 )); then return "$status"; fi
+    summary_result=fallback
+    summary_reason="snapshot_$status"
+    echo "[$version] snapshot failed (exit $status), resetting all four volumes"
+    fresh_hive_volumes "$version" "$prefix" || return 70
+    bash "$ROOT/docker-compose/hive/scripts/prepare-hive-data.sh" || return $?
+    # The legacy baseline has no source hashes for the static HDFS trees.
+    # Both full-load modes must copy the current inputs after a snapshot miss.
+    start_checked_hive "$version" missing || return $?
+    prebake_summary
+}
+
 start_hive_stack() {
     local hive_version="$1"
     local volume_prefix
@@ -1245,6 +1307,7 @@ start_hive_stack() {
     . "$(hive_settings_env_for "${hive_version}")"
     volume_prefix="$(hive_volume_prefix_for "${hive_version}")"
     export HIVE_VOLUME_PREFIX="${volume_prefix}"
+    # Compose down needs a valid mount path, but must never download fixtures.
     export HIVE_RUNTIME_DIR="./cache"
     log_hive_volumes "${hive_version}" "${volume_prefix}"
 
@@ -1258,8 +1321,17 @@ start_hive_stack() {
     # backing host IP to change across restarts. Stopping needs no DNS setup.
     require_rootless_host_network
     ensure_hosts_alias "${HIVE_HOST_ALIAS}" "${IP_HOST}"
+    start_prebake_summary "$hive_version"
+    HIVE_RUNTIME_DIR=$(bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
 
-    HIVE_RUNTIME_DIR=$(bash "$ROOT/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
+    if [[ -f "$ROOT/docker-compose/hive/prebake.py" ]]; then
+        summary_fp=$(python3 "$ROOT/docker-compose/hive/prebake.py" fingerprint "$hive_version" 2>/dev/null) || summary_fp=""
+    fi
+    if hive_prebake_enabled; then
+        render_hive_compose "$hive_version"
+        start_prebaked_hive "$hive_version" "$volume_prefix"
+        return
+    fi
 
     # refresh/rebuild: tear down the stack and clear volumes first.
     # fast: keep existing volumes and only restore the baseline when they are empty.
@@ -1286,7 +1358,7 @@ start_hive_stack() {
     else
         local _t_up
         _t_up=$(date +%s)
-        hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
+        time_prebake_step up_s hive_compose_cmd "${hive_version}" up --build --remove-orphans -d --wait
         echo "[$(date '+%H:%M:%S')] [${hive_version}] compose up done took=$(( $(date +%s) - _t_up ))s"
     fi
 
@@ -1294,6 +1366,34 @@ start_hive_stack() {
     _t_data=$(date +%s)
     maybe_refresh_hive_data "${hive_version}" "${baseline_restore_result}"
     echo "[$(date '+%H:%M:%S')] [${hive_version}] data refresh done took=$(( $(date +%s) - _t_data ))s"
+    prebake_summary
+}
+
+# Each component runs in its own background shell. Only these fixed fields,
+# counters and a validated hash prefix may reach the summary.
+prebake_summary() {
+    [[ $summary_fp =~ ^[0-9a-f]{64}$ ]] || summary_fp=none
+    echo "PREBAKE_SUMMARY component=$summary_component result=$summary_result fp=${summary_fp:0:12} restore_s=$restore_s up_s=$up_s verify_s=$verify_s total_s=$((SECONDS - summary_start)) reason=$summary_reason"
+}
+
+start_prebake_summary() {
+    summary_component=$1
+    summary_fp=""
+    summary_start=$SECONDS
+    summary_result=cold
+    summary_reason=disabled
+    restore_s=0
+    up_s=0
+    verify_s=0
+}
+
+# Preserve the command's status even when timing a failed restore or verification.
+time_prebake_step() {
+    local counter=$1 start=$SECONDS rc=0
+    shift
+    "$@" || rc=$?
+    printf -v "$counter" '%d' "$(( ${!counter} + SECONDS - start ))"
+    return "$rc"
 }
 
 start_iceberg() {
@@ -1735,7 +1835,11 @@ if [[ "${RUN_RANGER}" -eq 1 ]]; then
     launch_component "ranger" "${LOG_ROOT}/start_ranger.log" start_ranger
 fi
 if (( RUN_HIVE2 || RUN_HIVE3 )); then
-    if (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
+    if hive_prebake_enabled; then
+        # A worker requests its own source data only on a miss. The data lock
+        # serializes extraction and the invocation ID deduplicates shared inputs.
+        export HIVE_PREPARE_RUN_ID="$$-$RANDOM-$(date +%s)"
+    elif (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
         # Prepare the union once while unrelated components start. Start the
         # Hive jobs only after extraction succeeds, so neither reads partial data.
         launch_component hive-prepare "${LOG_ROOT}/start_hive_prepare.log" prepare_hive_data
@@ -1750,7 +1854,7 @@ if ! wait_for_started_jobs; then
     exit 1
 fi
 
-if [[ "${STOP}" -ne 1 ]]; then
+if [[ "${STOP}" -ne 1 && ${HIVE_PREBAKE_BUILD:-0} != 1 ]]; then
     if [[ "${RUN_HIVE2}" -eq 1 ]]; then
         . "${ROOT}"/docker-compose/hive/hive-2x_settings.env
         prepare_juicefs_meta_for_hive "${JFS_CLUSTER_META}" "cluster"
