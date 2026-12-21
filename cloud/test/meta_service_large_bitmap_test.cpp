@@ -337,6 +337,7 @@ protected:
         }
     }
 
+    void check_v2_load_after_drain(int expired_jobs);
     void check_protocol_switch(TxnErrorCode commit_result);
 
     int64_t old_limit_ = 0;
@@ -465,54 +466,58 @@ TEST_P(LargeDeleteBitmapTest, LockLossStopsFragmentsAndShorterRetryCleansTail) {
     check_value(shorter);
 }
 
+void LargeDeleteBitmapTest::check_v2_load_after_drain(int expired_jobs) {
+    SCOPED_TRACE(expired_jobs);
+    const int64_t table_id = 1000 + expired_jobs;
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    DeleteBitmapUpdateLockPB lock;
+    lock.set_lock_id(COMPACTION_DELETE_BITMAP_LOCK_ID);
+    lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
+    txn->put(meta_delete_bitmap_update_lock_key({instance_id_, table_id, -1}),
+             lock.SerializeAsString());
+    // The first probe reads one key. The expired jobs span multiple pages.
+    MowTabletJobPB job;
+    job.set_expiration(1);
+    for (int i = 1; i <= expired_jobs; ++i) {
+        txn->put(mow_tablet_job_key({instance_id_, table_id, i}), job.SerializeAsString());
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    GetDeleteBitmapUpdateLockRequest load;
+    load.set_table_id(table_id);
+    load.set_lock_id(1200);
+    load.set_initiator(-1);
+    load.set_expiration(120);
+    DeleteBitmapLockProtocol granted;
+    bool new_group = false;
+    std::string msg;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id_, load, DeleteBitmapUpdateLockPB::V2,
+                                         granted, new_group, msg),
+              MetaServiceCode::OK)
+            << msg;
+    EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V2);
+    EXPECT_EQ(txn->num_put_keys(), 1);
+    EXPECT_EQ(txn->num_del_keys(), expired_jobs);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(check_delete_bitmap_lock(*txn, instance_id_, table_id, load.lock_id(),
+                                       load.initiator(), msg, nullptr),
+              MetaServiceCode::OK)
+            << msg;
+    std::string value;
+    for (int i = 1; i <= expired_jobs; ++i) {
+        EXPECT_EQ(txn->get(mow_tablet_job_key({instance_id_, table_id, i}), &value),
+                  TxnErrorCode::TXN_KEY_NOT_FOUND);
+    }
+}
+
 TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2LoadAfterDrain) {
-    for (int expired_jobs : {0, 3}) {
-        SCOPED_TRACE(expired_jobs);
-        const int64_t table_id = 1000 + expired_jobs;
-        std::unique_ptr<Transaction> txn;
-        ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
-        DeleteBitmapUpdateLockPB lock;
-        lock.set_lock_id(COMPACTION_DELETE_BITMAP_LOCK_ID);
-        lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
-        txn->put(meta_delete_bitmap_update_lock_key({instance_id_, table_id, -1}),
-                 lock.SerializeAsString());
-        // The first probe reads one key. The expired jobs span multiple pages.
-        MowTabletJobPB job;
-        job.set_expiration(1);
-        for (int i = 1; i <= expired_jobs; ++i) {
-            txn->put(mow_tablet_job_key({instance_id_, table_id, i}), job.SerializeAsString());
-        }
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-
-        GetDeleteBitmapUpdateLockRequest load;
-        load.set_table_id(table_id);
-        load.set_lock_id(1200);
-        load.set_initiator(-1);
-        load.set_expiration(120);
-        DeleteBitmapLockProtocol granted;
-        bool new_group = false;
-        std::string msg;
-        ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
-        ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id_, load, DeleteBitmapUpdateLockPB::V2,
-                                             granted, new_group, msg),
-                  MetaServiceCode::OK)
-                << msg;
-        EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V2);
-        EXPECT_EQ(txn->num_put_keys(), 1);
-        // A range clear counts both endpoints.
-        EXPECT_EQ(txn->num_del_keys(), expired_jobs == 0 ? 0 : 2);
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-
-        ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
-        EXPECT_EQ(check_delete_bitmap_lock(*txn, instance_id_, table_id, load.lock_id(),
-                                           load.initiator(), msg, nullptr),
-                  MetaServiceCode::OK)
-                << msg;
-        std::string value;
-        for (int i = 1; i <= expired_jobs; ++i) {
-            EXPECT_EQ(txn->get(mow_tablet_job_key({instance_id_, table_id, i}), &value),
-                      TxnErrorCode::TXN_KEY_NOT_FOUND);
-        }
+    // A range clear counts both endpoints. One and three distinguish point deletes.
+    for (int expired_jobs : {0, 1, 3}) {
+        check_v2_load_after_drain(expired_jobs);
     }
 }
 
@@ -641,6 +646,11 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2JoinAndReleaseConflictRanges) {
                                                  msg),
                       MetaServiceCode::OK)
                     << msg;
+            // A drain probe can cross an expired key before finding a live holder.
+            MowTabletJobPB expired_job;
+            expired_job.set_expiration(1);
+            setup->put(mow_tablet_job_key({instance_id_, table_id, 0}),
+                       expired_job.SerializeAsString());
             ASSERT_EQ(setup->commit(), TxnErrorCode::TXN_OK);
 
             request.set_initiator(2);
@@ -655,6 +665,7 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2JoinAndReleaseConflictRanges) {
             EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V2);
             EXPECT_FALSE(new_group);
             EXPECT_EQ(join->num_put_keys(), 1);
+            EXPECT_EQ(join->num_del_keys(), 0);
             ASSERT_EQ(release_delete_bitmap_lock(*release, instance_id_, table_id, compaction, 1,
                                                  msg),
                       MetaServiceCode::OK)

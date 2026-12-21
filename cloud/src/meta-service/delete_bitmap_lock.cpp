@@ -24,6 +24,7 @@
 #include <random>
 #include <shared_mutex>
 #include <string_view>
+#include <vector>
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
@@ -109,28 +110,26 @@ static bool expired(int64_t expiration, int64_t now) {
     return expiration > 0 && expiration < now;
 }
 
-enum class V2JobGroupState { UNCHECKED, EMPTY, ALL_EXPIRED, ACTIVE };
+enum class V2JobGroupState { UNCHECKED, DRAINED, ACTIVE };
 
-// Called only when replacing the table lock. A non-snapshot read protects an
-// empty prefix against inserts. Otherwise revoke preempted, expired or orphaned jobs.
+// A completed drain check already removed expired keys individually. A range
+// clear is only needed to revoke preempted or potentially orphaned jobs.
 static bool should_clear_job_keys(V2JobGroupState state, const DeleteBitmapUpdateLockPB& previous,
                                   bool new_v2_job_group) {
-    if (state == V2JobGroupState::UNCHECKED) {
-        return is_v2_job_lock(previous) || new_v2_job_group;
-    }
-    return state != V2JobGroupState::EMPTY;
+    return state != V2JobGroupState::DRAINED && (is_v2_job_lock(previous) || new_v2_job_group);
 }
 
-static MetaServiceCode get_v2_job_group_state(Transaction& txn, const std::string& instance_id,
-                                              int64_t table_id, int64_t now, V2JobGroupState& state,
-                                              std::string& msg) {
+static MetaServiceCode check_and_clean_v2_job_group(Transaction& txn,
+                                                    const std::string& instance_id,
+                                                    int64_t table_id, int64_t now,
+                                                    V2JobGroupState& state, std::string& msg) {
     // A legacy holder lookup may have already checked the range in this transaction.
     if (state != V2JobGroupState::UNCHECKED) {
         return MetaServiceCode::OK;
     }
     auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
     RangeGetOptions options {.batch_limit = 1};
-    state = V2JobGroupState::EMPTY;
+    std::vector<std::string> expired_keys;
     for (;;) {
         std::unique_ptr<RangeGetIterator> iter;
         // A normal range read protects even an empty prefix against an insertion.
@@ -150,9 +149,14 @@ static MetaServiceCode get_v2_job_group_state(Transaction& txn, const std::strin
                 state = V2JobGroupState::ACTIVE;
                 return MetaServiceCode::OK;
             }
-            state = V2JobGroupState::ALL_EXPIRED;
+            // A later page may still have a live holder. A join must only write its own key.
+            expired_keys.emplace_back(key);
         }
         if (!iter->more()) {
+            for (const auto& key : expired_keys) {
+                txn.remove(key);
+            }
+            state = V2JobGroupState::DRAINED;
             return MetaServiceCode::OK;
         }
         if (iter->size() == 0) {
@@ -179,7 +183,7 @@ static MetaServiceCode resolve_unmarked_lock(Transaction& txn, const std::string
         lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
         return MetaServiceCode::OK;
     }
-    auto code = get_v2_job_group_state(txn, instance_id, table_id, now, jobs, msg);
+    auto code = check_and_clean_v2_job_group(txn, instance_id, table_id, now, jobs, msg);
     if (code != MetaServiceCode::OK) {
         return code;
     }
@@ -238,12 +242,12 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         if (is_v2_job_lock(lock)) {
             // A matching target needs no probe for a join or urgent takeover.
             if (current_protocol != target_protocol || (!same_lock_id && !can_preempt)) {
-                code = get_v2_job_group_state(txn, instance_id, table_id, now, v2_jobs, msg);
+                code = check_and_clean_v2_job_group(txn, instance_id, table_id, now, v2_jobs, msg);
                 if (code != MetaServiceCode::OK) {
                     return code;
                 }
             }
-            drained = v2_jobs == V2JobGroupState::EMPTY || v2_jobs == V2JobGroupState::ALL_EXPIRED;
+            drained = v2_jobs == V2JobGroupState::DRAINED;
             if (!drained && same_lock_id) {
                 // Only a mixed legacy header can still have expired inline holders.
                 if (!lock.initiators().empty()) {
