@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -41,6 +42,7 @@
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
@@ -931,6 +933,37 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
     return Status::OK();
 }
 
+// Exercise the file iterator on the sparse/plain/sparse fixture below. A fallback
+// must leave the candidates intact and allow the normal reader to repeat the seek.
+Status check_smallint_selection(FileColumnIterator& iterator, const CaseInput& input,
+                                const WrittenColumn& written, const IColumn& prototype) {
+    const auto page_rows = cast_set<rowid_t>(input.rows() / 3);
+    for (const auto& ids : std::vector<std::vector<rowid_t>> {{1, 2, 3},
+                                                              {0, 1, 256},
+                                                              {page_rows - 1, page_rows},
+                                                              {page_rows, page_rows + 1},
+                                                              {2 * page_rows, 2 * page_rows + 1}}) {
+        auto candidates = ids;
+        auto batch = prototype.clone_empty();
+        std::optional<uint16_t> selected;
+        RETURN_IF_ERROR(iterator.try_read_nonzero(candidates.data(), cast_set<uint16_t>(ids.size()),
+                                                  batch, &selected));
+        if (ids.back() >= page_rows && ids.front() < 2 * page_rows) {
+            EXPECT_FALSE(selected.has_value());
+            EXPECT_EQ(candidates, ids);
+            RETURN_IF_ERROR(iterator.read_by_rowids(ids.data(), ids.size(), batch));
+        } else {
+            EXPECT_TRUE(selected.has_value());
+            candidates.resize(selected.value_or(0));
+            auto expected = ids;
+            std::erase_if(expected, [](rowid_t row) { return row % 128 != 0; });
+            EXPECT_EQ(candidates, expected);
+        }
+        RETURN_IF_ERROR(check_rows_read(input, written, candidates, *batch));
+    }
+    return Status::OK();
+}
+
 // Reads the column back the way a Segment reads it, into columns like `prototype`: every row by
 // batch, then two rows of every three by row id, so that the reads start and stop inside NULL
 // runs. Checks that both hold the rows written.
@@ -979,6 +1012,10 @@ Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
     RETURN_IF_ERROR(iterator->read_by_rowids(rowids.data(), rowids.size(), picked));
     picked = picked->convert_to_predicate_column_if_dictionary();
     RETURN_IF_ERROR(check_rows_read(input, written, rowids, *picked));
+    if (written.meta.encoding() == SPARSE_SMALLINT_ENCODING) {
+        RETURN_IF_ERROR(check_smallint_selection(static_cast<FileColumnIterator&>(*iterator), input,
+                                                 written, prototype));
+    }
     if (written.meta.encoding() == SPARSE_ENCODING) {
         if (!input.column.is_nullable()) {
             // Gather to the end of a sparse BOOL page, then restart at precisely
@@ -1204,6 +1241,7 @@ class PageFormatTest : public testing::Test {
 protected:
     void SetUp() override {
         _saved_enable_sparse_page_encoding = config::enable_sparse_page_encoding;
+        _saved_smallint = config::enable_sparse_smallint_encoding;
         _saved_disable_storage_page_cache = config::disable_storage_page_cache;
         config::disable_storage_page_cache = true;
         // The goldens hold bitmaps serialized under the defaults of these configs, which other
@@ -1219,6 +1257,7 @@ protected:
     void TearDown() override {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         config::enable_sparse_page_encoding = _saved_enable_sparse_page_encoding;
+        config::enable_sparse_smallint_encoding = _saved_smallint;
         config::disable_storage_page_cache = _saved_disable_storage_page_cache;
         config::bitmap_serialize_version = _saved_bitmap_serialize_version;
         config::enable_set_in_bitmap_value = _saved_enable_set_in_bitmap_value;
@@ -1226,6 +1265,7 @@ protected:
 
 private:
     bool _saved_enable_sparse_page_encoding = false;
+    bool _saved_smallint = false;
     bool _saved_disable_storage_page_cache = false;
     int16_t _saved_bitmap_serialize_version = 1;
     bool _saved_enable_set_in_bitmap_value = true;
@@ -1321,9 +1361,10 @@ TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
     }
 }
 
-// A sparse distribution of integer values does not make a NOT NULL column a
-// Boolean column. Keep both its payload and its on-disk encoding unchanged.
+// With SMALLINT writes disabled, the general sparse switch alone must preserve
+// the payload and encoding of non-nullable non-Boolean columns.
 TEST_F(PageFormatTest, SparseEncodingPreservesNonNullableScalarPages) {
+    config::enable_sparse_smallint_encoding = false;
     for (auto spec : kTypeSpecs) {
         if (spec.name != "smallint" && spec.name != "int" && spec.name != "bigint" &&
             spec.name != "datev2" && spec.name != "datetimev2" && spec.name != "string" &&
@@ -1355,6 +1396,48 @@ TEST_F(PageFormatTest, SparseEncodingPreservesNonNullableScalarPages) {
             EXPECT_EQ(enabled->data_pages, regular->data_pages);
             EXPECT_EQ(enabled->dict_page, regular->dict_page);
             auto status = verify_read_back(*input, *enabled, path, *input->data.column);
+            ASSERT_TRUE(status.ok()) << status;
+        }
+    }
+}
+
+TEST_F(PageFormatTest, SparseSmallintMixedPages) {
+    ASSERT_TRUE(config::enable_sparse_smallint_encoding);
+    auto spec = *std::ranges::find(kTypeSpecs, "smallint", &TypeSpec::name);
+    spec.nullable = false;
+    auto input = create_input(spec);
+    ASSERT_TRUE(input.has_value()) << input.error();
+    auto column = input->data.column->clone_empty();
+    constexpr size_t rows = 8192;
+    append_values<TYPE_SMALLINT>(*column, 3 * rows, [](size_t row) {
+        return Int16(row / rows == 1 || row % 128 == 0 ? int(row) - 10000 : 0);
+    });
+    input->data.column = std::move(column);
+    for (auto format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
+        const auto encoding = EncodingInfo::resolve_default_encoding(format, input->column);
+        const PageFormatCase page_case {"smallint", encoding, format};
+        for (auto codec : {NO_COMPRESSION, LZ4F, ZSTD}) {
+            const auto path = fmt::format("{}/smallint_{}_{}", kTestDir, int(format), int(codec));
+            config::enable_sparse_page_encoding = true;
+            auto written = write_column(page_case, *input, path, codec, 1 << 20, rows);
+            ASSERT_TRUE(written.has_value()) << written.error();
+            if (format == TABLET_STORAGE_FORMAT_V3) {
+                ASSERT_EQ(written->meta.encoding(), SPARSE_SMALLINT_ENCODING);
+                EXPECT_EQ(written->meta.sparse_value_encoding(), PLAIN_ENCODING);
+                if (codec == NO_COMPRESSION) {
+                    ASSERT_EQ(written->data_pages.size(), 3);
+                    for (size_t i = 0; i < 3; ++i) {
+                        EXPECT_EQ(data_footer(written->data_pages[i]).sparse_layout(),
+                                  i == 1 ? DataPageFooterPB::NO_SPARSE_LAYOUT
+                                         : DataPageFooterPB::SPARSE_ZERO);
+                    }
+                }
+            } else {
+                EXPECT_EQ(written->meta.encoding(), encoding);
+            }
+            config::enable_sparse_smallint_encoding = false;
+            auto status = verify_read_back(*input, *written, path, *input->data.column);
+            config::enable_sparse_smallint_encoding = true;
             ASSERT_TRUE(status.ok()) << status;
         }
     }

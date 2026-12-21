@@ -115,6 +115,14 @@ Status ParsedPage::create(PageHandle handle, const Slice& body, const DataPageFo
         }
         RETURN_IF_ERROR(create_sparse_bool_decoder(
                 positions, cast_set<uint32_t>(footer.num_values()), &page->data_decoder));
+    } else if (layout == DataPageFooterPB::SPARSE_ZERO) {
+        if (encoding->type() != FieldType::OLAP_FIELD_TYPE_SMALLINT ||
+            encoding->encoding() != PLAIN_ENCODING) {
+            return Status::Corruption("Sparse zero page requires plain SMALLINT");
+        }
+        RETURN_IF_ERROR(create_sparse_smallint_decoder(data_slice, positions,
+                                                       cast_set<uint32_t>(footer.num_values()),
+                                                       &page->data_decoder));
     } else {
         RETURN_IF_ERROR(encoding->create_page_decoder(data_slice, opts, page->data_decoder));
         RETURN_IF_ERROR(page->data_decoder->init());

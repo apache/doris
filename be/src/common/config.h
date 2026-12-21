@@ -2025,6 +2025,8 @@ DECLARE_mBool(enable_parquet_page_index);
 // V3 tables write V4 segments on this branch. All readers must support sparse pages
 // before writes are enabled. Disabling this only affects new writers.
 DECLARE_mBool(enable_sparse_page_encoding);
+// Disable before a rolling upgrade if any reader lacks the sparse SMALLINT marker.
+DECLARE_mBool(enable_sparse_smallint_encoding);
 
 // Wheather to ignore not found file in external teble(eg, hive)
 // Default is true, if set to false, the not found file will result in query failure.

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
@@ -66,6 +67,7 @@ class SharedPredicate;
 namespace segment_v2 {
 
 class ColumnIterator;
+class FileColumnIterator;
 class RowRanges;
 class IndexIterator;
 
@@ -205,7 +207,8 @@ private:
     uint32_t num_rows() const { return _segment->num_rows(); }
 
     [[nodiscard]] Status _read_columns_by_index(const std::vector<ColumnId>& read_ordinals,
-                                                uint32_t nrows_read_limit, uint16_t& nrows_read);
+                                                uint32_t nrows_read_limit, uint16_t& nrows_read,
+                                                std::optional<uint16_t>* sparse_selected);
     Status _init_current_block(Block* block, std::vector<MutableColumnPtr>& non_pred_vector,
                                uint32_t nrows_read_limit);
     uint16_t _evaluate_vectorization_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
@@ -406,6 +409,7 @@ private:
     std::vector<ColumnReadState> _column_states;
     // Columns of the current batch, indexed by read schema ordinal.
     MutableColumns _current_columns;
+    FileColumnIterator* _nonzero_iterator = nullptr;
     std::vector<std::shared_ptr<ColumnPredicate>> _pre_eval_block_predicate;
     std::vector<std::shared_ptr<ColumnPredicate>> _short_cir_eval_predicate;
     // Example:

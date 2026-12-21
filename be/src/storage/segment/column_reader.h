@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -298,6 +299,7 @@ private:
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
     bool _can_read_dense_nulls = false;
+    bool _sparse_smallint = false;
     bool _use_index_page_cache;
     int _be_exec_version = -1;
 
@@ -580,6 +582,9 @@ public:
     Status seek_to_ordinal(ordinal_t ord) override;
 
     Status seek_to_page_start();
+    bool has_sparse_smallints() const { return _reader->_sparse_smallint; }
+    Status try_read_nonzero(rowid_t* rowids, uint16_t count, MutableColumnPtr& dst,
+                            std::optional<uint16_t>* selected);
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
 

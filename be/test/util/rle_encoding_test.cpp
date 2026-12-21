@@ -362,6 +362,20 @@ TEST_F(TestRle, TestRoundTripRandomSequencesWithRuns) {
         EXPECT_EQ(string_rep, roundtrip_str);
     }
 }
+TEST_F(TestRle, TestSkipAndCount) {
+    // Three true values followed by eight literal bits, two of them set.
+    const uint8_t encoded[] = {6, 1, 3, 0x81};
+    RleDecoder<bool> decoder(encoded, sizeof(encoded), 1);
+    size_t count = 0;
+    ASSERT_TRUE(decoder.SkipAndCount(5, &count));
+    EXPECT_EQ(count, 4);
+    EXPECT_FALSE(decoder.SkipAndCount(7, &count));
+    EXPECT_EQ(count, 1);
+    RleDecoder<bool> truncated(encoded, sizeof(encoded) - 1, 1);
+    EXPECT_FALSE(truncated.SkipAndCount(4, &count));
+    EXPECT_EQ(count, 3);
+}
+
 TEST_F(TestRle, TestSkip) {
     faststring buffer(1);
     RleEncoder<bool> encoder(&buffer, 1);

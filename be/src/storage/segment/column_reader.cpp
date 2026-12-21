@@ -83,6 +83,7 @@
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_prefetcher.h"
+#include "storage/segment/sparse_page.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h" // for TypeInfo
@@ -643,9 +644,15 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
         return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
     }
     auto value_encoding = meta->encoding();
-    if (value_encoding == SPARSE_ENCODING) {
+    _sparse_smallint = value_encoding == SPARSE_SMALLINT_ENCODING;
+    if (_sparse_smallint && (_type != FieldType::OLAP_FIELD_TYPE_SMALLINT || meta->is_nullable() ||
+                             meta->sparse_value_encoding() != PLAIN_ENCODING)) {
+        return Status::Corruption("Sparse SMALLINT requires a non-nullable plain column");
+    }
+    if (value_encoding == SPARSE_ENCODING || _sparse_smallint) {
         if (!meta->has_sparse_value_encoding() ||
             meta->sparse_value_encoding() == SPARSE_ENCODING ||
+            meta->sparse_value_encoding() == SPARSE_SMALLINT_ENCODING ||
             meta->sparse_value_encoding() == DEFAULT_ENCODING) {
             return Status::Corruption("Sparse column has no concrete payload encoding");
         }
@@ -2902,6 +2909,26 @@ Status FileColumnIterator::seek_to_ordinal(ordinal_t ord) {
     }
     RETURN_IF_ERROR(_seek_to_pos_in_page(&_page, ord - _page.first_ordinal));
     _current_ordinal = ord;
+    return Status::OK();
+}
+
+Status FileColumnIterator::try_read_nonzero(rowid_t* rowids, uint16_t count, MutableColumnPtr& dst,
+                                            std::optional<uint16_t>* selected) {
+    DCHECK_GT(count, 0);
+    RETURN_IF_ERROR(seek_to_ordinal(rowids[0]));
+    if (!_page.contains(rowids[count - 1])) {
+        return Status::OK();
+    }
+    auto& values = assert_cast<ColumnInt16&>(*dst).get_data();
+    DCHECK(values.empty());
+    values.resize(count);
+    *selected = select_sparse_smallint(_page.data_decoder.get(), rowids, count, values.data());
+    values.resize(selected->value_or(0));
+    if (selected->has_value()) {
+        _page.offset_in_page = _page.data_decoder->current_index();
+        _current_ordinal = _page.first_ordinal + _page.offset_in_page;
+        _opts.stats->bytes_read += values.size() * sizeof(int16_t);
+    }
     return Status::OK();
 }
 

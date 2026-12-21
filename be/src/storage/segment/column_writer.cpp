@@ -623,9 +623,10 @@ ScalarColumnWriter::~ScalarColumnWriter() {
     _clear_pages();
 }
 
-static bool sparse_page_encoding_enabled() {
+static bool sparse_page_encoding_enabled(bool smallint) {
     std::lock_guard lock(*config::get_mutable_string_config_lock());
-    return config::enable_sparse_page_encoding;
+    return config::enable_sparse_page_encoding &&
+           (!smallint || config::enable_sparse_smallint_encoding);
 }
 
 Status ScalarColumnWriter::init() {
@@ -669,10 +670,12 @@ Status ScalarColumnWriter::init() {
             _opts.meta->is_nullable());
     _page_builder.reset(page_builder);
     // Snapshot the mutable switch once: a page must collect all its rows or none.
+    const bool smallint = !is_nullable() && _storage_type == FieldType::OLAP_FIELD_TYPE_SMALLINT &&
+                          value_encoding == PLAIN_ENCODING;
     if (_opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
-        (is_nullable() ||
-         (_storage_type == FieldType::OLAP_FIELD_TYPE_BOOL && _encoding_info->encoding() == RLE)) &&
-        sparse_page_encoding_enabled()) {
+        (is_nullable() || smallint ||
+         (_storage_type == FieldType::OLAP_FIELD_TYPE_BOOL && value_encoding == RLE)) &&
+        sparse_page_encoding_enabled(smallint)) {
         _sparse_builder = std::make_unique<SparsePageBuilder>(_opts.data_page_size);
     }
     // create ordinal builder
@@ -938,7 +941,7 @@ Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* 
         if (is_nullable()) {
             // Every cell in this run is present, including a nullable false.
             _sparse_builder->add_non_nulls(first, *num_written);
-        } else {
+        } else if (_storage_type == FieldType::OLAP_FIELD_TYPE_BOOL) {
             _sparse_builder->add_bools(first, data, *num_written);
         }
     }
@@ -1460,17 +1463,20 @@ Status ScalarColumnWriter::finish_current_page() {
         _new_page_callback->put_extra_info_in_page(data_page_footer);
     }
     if (_sparse_builder && !dense_page) {
-        // Replace just the Boolean stream or the null map. Nullable payloads
-        // retain their normal encoding, including dictionary fallback.
-        auto& flags = is_nullable() ? nullmap : encoded_values;
+        // SMALLINT positions are collected from the finished plain page. This
+        // lets us stop as soon as the final page's exception budget is exhausted.
+        const bool smallint =
+                !is_nullable() && _storage_type == FieldType::OLAP_FIELD_TYPE_SMALLINT;
+        auto& stream = is_nullable() ? nullmap : encoded_values;
         bool sparse;
         RETURN_IF_CATCH_EXCEPTION({
-            sparse = _sparse_builder->finish(data_page_footer, flags.slice().size, is_nullable(),
-                                             &flags);
+            sparse = smallint ? _sparse_builder->finish_smallint(data_page_footer, &stream)
+                              : _sparse_builder->finish(data_page_footer, stream.slice().size,
+                                                        is_nullable(), &stream);
         });
         if (sparse) {
             _opts.meta->set_sparse_value_encoding(_encoding_info->encoding());
-            _opts.meta->set_encoding(SPARSE_ENCODING);
+            _opts.meta->set_encoding(smallint ? SPARSE_SMALLINT_ENCODING : SPARSE_ENCODING);
         }
     }
 

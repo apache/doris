@@ -22,6 +22,7 @@
 #include <memory>
 
 #include "core/data_type/data_type_factory.hpp"
+#include "storage/segment/encoding_info.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
@@ -322,6 +323,101 @@ TEST(SparsePageTest, BoolBatchRowidsAndRewind) {
         count = 10;
         ASSERT_TRUE(decoder->next_batch(&count, dst).ok());
         EXPECT_EQ(decoder->current_index(), 285);
+    }
+}
+
+class SparseSmallintTest : public testing::Test {
+protected:
+    static constexpr uint32_t rows = 131075;
+    std::vector<int16_t> values = std::vector<int16_t>(rows);
+    OwnedSlice body {sizeof(uint32_t) + rows * sizeof(int16_t)};
+    Slice payload;
+    Slice trailer;
+    std::unique_ptr<PageDecoder> decoder;
+
+    void SetUp() override {
+        values[0] = INT16_MIN;
+        values[65535] = -7;
+        values[65536] = 256;
+        values[65538] = INT16_MAX;
+        values.back() = 1;
+        memcpy(body.data(), &rows, sizeof(rows));
+        memcpy(body.data() + sizeof(rows), values.data(), rows * sizeof(int16_t));
+        DataPageFooterPB footer;
+        footer.set_num_values(rows);
+        SparsePageBuilder builder(rows * 2);
+        ASSERT_TRUE(builder.finish_smallint(&footer, &body));
+        ASSERT_EQ(footer.sparse_layout(), DataPageFooterPB::SPARSE_ZERO);
+        const size_t bytes = 5 * sizeof(int16_t);
+        payload = Slice(body.data(), bytes);
+        trailer = Slice(body.data() + bytes, footer.sparse_positions_size());
+        ASSERT_TRUE(create_sparse_smallint_decoder(payload, trailer, rows, &decoder).ok());
+    }
+};
+
+TEST_F(SparseSmallintTest, DecodeAndRewind) {
+    MutableColumnPtr dst = ColumnInt16::create();
+    size_t count = rows;
+    ASSERT_TRUE(decoder->next_batch(&count, dst).ok());
+    ASSERT_EQ(count, rows);
+    const auto& result = assert_cast<ColumnInt16&>(*dst).get_data();
+    EXPECT_TRUE(std::equal(values.begin(), values.end(), result.begin()));
+    const rowid_t picked[] = {10, 11, 65545, 65546, 65548, 10 + rows};
+    dst->clear();
+    count = std::size(picked);
+    ASSERT_TRUE(decoder->read_by_rowids(picked, 10, &count, dst).ok());
+    ASSERT_EQ(count, 5);
+    for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(result[i], values[picked[i] - 10]);
+    }
+}
+
+TEST_F(SparseSmallintTest, IntersectCandidateRowids) {
+    int16_t out[5];
+    rowid_t filtered[] = {10, 11, 65546, 65547, rows + 9};
+    ASSERT_TRUE(decoder->seek_to_position_in_page(0).ok());
+    ASSERT_EQ(select_sparse_smallint(decoder.get(), filtered, 5, out), 3);
+    EXPECT_EQ(filtered[0], 10);
+    EXPECT_EQ(filtered[1], 65546);
+    EXPECT_EQ(filtered[2], rows + 9);
+    EXPECT_EQ(out[0], INT16_MIN);
+    EXPECT_EQ(out[1], 256);
+    EXPECT_EQ(out[2], 1);
+}
+
+TEST_F(SparseSmallintTest, EmptyBatchThenContiguousHits) {
+    int16_t out[4];
+    ASSERT_TRUE(decoder->seek_to_position_in_page(65533).ok());
+    rowid_t empty[] = {65543, 65544};
+    ASSERT_EQ(select_sparse_smallint(decoder.get(), empty, 2, out), 0);
+    rowid_t contiguous[] = {65545, 65546, 65547, 65548};
+    ASSERT_EQ(select_sparse_smallint(decoder.get(), contiguous, 4, out), 3);
+    EXPECT_EQ(contiguous[2], 65548);
+    EXPECT_EQ(out[0], -7);
+    EXPECT_EQ(out[1], 256);
+    EXPECT_EQ(out[2], INT16_MAX);
+}
+
+TEST_F(SparseSmallintTest, InvalidPayload) {
+    EXPECT_FALSE(create_sparse_smallint_decoder(Slice(body.data(), payload.size - 2), trailer, rows,
+                                                &decoder)
+                         .ok());
+    memset(body.data(), 0, sizeof(int16_t));
+    EXPECT_FALSE(create_sparse_smallint_decoder(payload, trailer, rows, &decoder).ok());
+}
+
+TEST(SparsePageTest, SmallintThresholdAndReset) {
+    constexpr uint32_t rows = 1024;
+    SparsePageBuilder builder(rows * 2);
+    for (size_t nonzero : {0, 33, 1024, 32, 1}) {
+        DataPageFooterPB footer;
+        footer.set_num_values(rows);
+        OwnedSlice body(sizeof(uint32_t) + rows * sizeof(int16_t));
+        memcpy(body.data(), &rows, sizeof(rows));
+        memset(body.data() + sizeof(rows), 0, rows * sizeof(int16_t));
+        memset(body.data() + sizeof(rows), 0xff, nonzero * sizeof(int16_t));
+        EXPECT_EQ(builder.finish_smallint(&footer, &body), nonzero > 0 && nonzero <= 32);
+        EXPECT_EQ(builder.size(), 0);
     }
 }
 
