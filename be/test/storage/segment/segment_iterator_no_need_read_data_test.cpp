@@ -189,6 +189,43 @@ public:
     }
 };
 
+// Observes the parent expression's shared_ptr use_count during traversal right after stack.pop().
+// When the only persistent owner is the parent tree (use_count == 1), a loop that retains
+// ownership of the popped VExprSPtr by value observes use_count == 2, whereas binding a
+// reference to stack.top() and popping immediately drops use_count back to 1.
+class LifetimeProbeExpr final : public VExpr {
+public:
+    LifetimeProbeExpr(const DataTypePtr& type, std::weak_ptr<VExpr> parent_weak,
+                      long* observed_use_count)
+            : VExpr(type, TExprNodeType::FUNCTION_CALL),
+              _parent_weak(std::move(parent_weak)),
+              _observed_use_count(observed_use_count) {}
+
+    const std::string& expr_name() const override {
+        static const std::string kName = "lifetime_probe_expr";
+        return kName;
+    }
+
+    bool is_virtual_slot_ref() const override {
+        *_observed_use_count = _parent_weak.use_count();
+        return false;
+    }
+
+    bool is_slot_ref() const override {
+        *_observed_use_count = _parent_weak.use_count();
+        return false;
+    }
+
+    Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result_column) const override {
+        return Status::OK();
+    }
+
+private:
+    std::weak_ptr<VExpr> _parent_weak;
+    long* _observed_use_count = nullptr;
+};
+
 } // namespace
 
 TEST(SegmentIteratorNoNeedReadDataTest,
@@ -213,20 +250,28 @@ TEST(SegmentIteratorNoNeedReadDataTest,
 
     auto int_type = std::make_shared<DataTypeInt32>();
 
-    // Multi-level regular branch: root -> branch_a -> {slot0, nested_a -> slot1}
+    long outer_popped_use_count = 0;
+    long inner_popped_use_count = 0;
+
+    // Multi-level regular branch: root -> branch_a -> {slot0, outer_probe, nested_a -> slot1}
     auto slot0 = std::make_shared<VSlotRef>(0, 0, 1, int_type, "c0");
     auto slot1 = std::make_shared<VSlotRef>(1, 1, 2, int_type, "c1");
     auto nested_a = std::make_shared<StubExpr>(int_type);
     nested_a->add_child(slot1);
     auto branch_a = std::make_shared<StubExpr>(int_type);
     branch_a->add_child(slot0);
+    branch_a->add_child(
+            std::make_shared<LifetimeProbeExpr>(int_type, branch_a, &outer_popped_use_count));
     branch_a->add_child(nested_a);
 
-    // Virtual slot branch: root -> branch_b -> vir_slot_ref -> vir_root -> {slot3, vir_inner -> slot2}
+    // Virtual slot branch:
+    // root -> branch_b -> vir_slot_ref -> vir_root -> {slot3, vir_inner -> {slot2, inner_probe}}
     auto slot2 = std::make_shared<VSlotRef>(2, 2, 3, int_type, "c2");
     auto slot3 = std::make_shared<VSlotRef>(3, 3, 4, int_type, "c3");
     auto vir_inner = std::make_shared<StubExpr>(int_type);
     vir_inner->add_child(slot2);
+    vir_inner->add_child(
+            std::make_shared<LifetimeProbeExpr>(int_type, vir_inner, &inner_popped_use_count));
     auto vir_root = std::make_shared<StubExpr>(int_type);
     vir_root->add_child(slot3);
     vir_root->add_child(vir_inner);
@@ -259,23 +304,41 @@ TEST(SegmentIteratorNoNeedReadDataTest,
     auto root_ctx = std::make_shared<VExprContext>(root);
     iter._common_expr_ctxs_push_down.push_back(root_ctx);
 
+    VExpr* branch_a_ptr = branch_a.get();
+    VExpr* nested_a_ptr = nested_a.get();
+    VExpr* branch_b_ptr = branch_b.get();
+
+    // Release test-local strong references so only the expression tree holds branch_a and
+    // vir_inner (use_count == 1) before traversal begins.
+    branch_a.reset();
+    nested_a.reset();
+    branch_b.reset();
+    vir_inner.reset();
+    vir_root.reset();
+    vir_slot_ref.reset();
+    root.reset();
+
     iter._calculate_common_expr_index_exec_status();
 
-    ASSERT_EQ(iter._common_expr_index_exec_status[0].count(branch_a.get()), 1);
-    EXPECT_FALSE(iter._common_expr_index_exec_status[0][branch_a.get()]);
-    ASSERT_EQ(iter._common_expr_index_exec_status[1].count(nested_a.get()), 1);
-    EXPECT_FALSE(iter._common_expr_index_exec_status[1][nested_a.get()]);
-    ASSERT_EQ(iter._common_expr_index_exec_status[2].count(branch_b.get()), 1);
-    EXPECT_FALSE(iter._common_expr_index_exec_status[2][branch_b.get()]);
-    ASSERT_EQ(iter._common_expr_index_exec_status[3].count(branch_b.get()), 1);
-    EXPECT_FALSE(iter._common_expr_index_exec_status[3][branch_b.get()]);
+    // Both walks must retain ownership of the popped VExprSPtr through the loop body.
+    EXPECT_EQ(outer_popped_use_count, 2);
+    EXPECT_EQ(inner_popped_use_count, 2);
+
+    ASSERT_EQ(iter._common_expr_index_exec_status[0].count(branch_a_ptr), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[0][branch_a_ptr]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[1].count(nested_a_ptr), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[1][nested_a_ptr]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[2].count(branch_b_ptr), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[2][branch_b_ptr]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[3].count(branch_b_ptr), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[3][branch_b_ptr]);
 
     ASSERT_EQ(iter._common_expr_to_slotref_map.count(root_ctx.get()), 1);
     const auto& slot_map = iter._common_expr_to_slotref_map[root_ctx.get()];
-    EXPECT_EQ(slot_map.at(0), branch_a.get());
-    EXPECT_EQ(slot_map.at(1), nested_a.get());
-    EXPECT_EQ(slot_map.at(2), branch_b.get());
-    EXPECT_EQ(slot_map.at(3), branch_b.get());
+    EXPECT_EQ(slot_map.at(0), branch_a_ptr);
+    EXPECT_EQ(slot_map.at(1), nested_a_ptr);
+    EXPECT_EQ(slot_map.at(2), branch_b_ptr);
+    EXPECT_EQ(slot_map.at(3), branch_b_ptr);
 }
 
 } // namespace doris::segment_v2
