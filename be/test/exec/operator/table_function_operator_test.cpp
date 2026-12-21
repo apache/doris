@@ -444,6 +444,7 @@ TEST_F(TableFunctionOperatorTest, single_fn_test2) {
     {
         Block block = ColumnHelper::create_block<DataTypeInt32>({1});
         *local_state->_child_block = ColumnHelper::create_block<DataTypeInt32>({1});
+        local_state->_child_block->set_applied_runtime_filters({1});
         auto st = op->push(state.get(), local_state->_child_block.get(), true);
         EXPECT_TRUE(st) << st.msg();
     }
@@ -452,6 +453,7 @@ TEST_F(TableFunctionOperatorTest, single_fn_test2) {
         bool eos = false;
         auto st = op->pull(state.get(), &block, &eos);
         EXPECT_TRUE(st) << st.msg();
+        OperatorHelper::check_exchange_filter(block, 0, {1}, 5, 5);
         std::cout << block.dump_data() << std::endl;
         std::cout << eos << std::endl;
         EXPECT_TRUE(ColumnHelper::block_equal(block, ColumnHelper::create_block<DataTypeInt32>(
@@ -538,14 +540,16 @@ TEST_F(TableFunctionOperatorTest, block_fast_path_explode_batch_truncate) {
         offsets->insert_value(4);
         auto arr_col = create_nullable_nested_array_column(std::move(nested), std::move(offsets));
 
-        push_child_block(
-                Block({ColumnWithTypeAndName(id_col, int_type, "id"),
-                       ColumnWithTypeAndName(ColumnPtr(std::move(arr_col)), arr_type, "arr")}));
+        Block input({ColumnWithTypeAndName(id_col, int_type, "id"),
+                     ColumnWithTypeAndName(ColumnPtr(std::move(arr_col)), arr_type, "arr")});
+        input.set_applied_runtime_filters({1});
+        push_child_block(std::move(input));
     }
 
     {
         bool eos = false;
         auto block = pull_child_block(&eos);
+        OperatorHelper::check_exchange_filter(block, 0, {10, 20, 40}, 2, 2);
         EXPECT_FALSE(get_value_called);
 
         auto expected_id = ColumnHelper::create_column<DataTypeInt32>({10, 20});
@@ -571,6 +575,7 @@ TEST_F(TableFunctionOperatorTest, block_fast_path_explode_batch_truncate) {
     {
         bool eos = false;
         auto block = pull_child_block(&eos);
+        OperatorHelper::check_exchange_filter(block, 0, {10, 20, 40}, 2, 2);
 
         auto expected_id = ColumnHelper::create_column<DataTypeInt32>({20, 40});
         auto expected_nested = ColumnInt32::create();
