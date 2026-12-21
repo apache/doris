@@ -236,9 +236,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
                     .collect(Collectors.toList());
         }
         // Check for conflicts when stored table names or meta names are case-insensitive
-        if (Boolean.parseBoolean(extCatalog.getLowerCaseMetaNames())
-                || this.isStoredTableNamesLowerCase()
-                || this.isTableNamesCaseInsensitive()) {
+        if (needsTableNameConflictCheck()) {
             // Map to track lowercased local names and their corresponding remote names
             Map<String, List<String>> lowerCaseToRemoteNames = Maps.newHashMap();
 
@@ -264,6 +262,18 @@ public abstract class ExternalDatabase<T extends ExternalTable>
             }
         }
         return tableNames;
+    }
+
+    private boolean needsTableNameConflictCheck() {
+        return Boolean.parseBoolean(extCatalog.getLowerCaseMetaNames())
+                || isStoredTableNamesLowerCase() || isTableNamesCaseInsensitive();
+    }
+
+    /** A live view listing must also detect collisions with tables in the same namespace. */
+    public void checkViewNameConflicts() {
+        if (needsTableNameConflictCheck()) {
+            listTableNames(SessionContext.current());
+        }
     }
 
     public T buildTableForInit(String remoteTableName, String localTableName, long tblId,
@@ -640,8 +650,11 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         if (!matched.isPresent()) {
             return null;
         }
-        String remoteTableName = matched.get().key();
-        String localTableName = matched.get().value();
+        return buildTableFromListedName(matched.get().key(), matched.get().value());
+    }
+
+    /** Use the live remote/local pair without re-listing the namespace or reusing a stale object by name. */
+    public T buildTableFromListedName(String remoteTableName, String localTableName) {
         return buildTableForInit(remoteTableName, localTableName,
                 Util.genIdByName(extCatalog.getName(), name, localTableName), extCatalog, this, false);
     }
