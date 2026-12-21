@@ -27,6 +27,7 @@
 
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -123,6 +124,7 @@ public:
         std::optional<uint32_t> expected_direct_mapping_range = std::nullopt;
         bool expect_packed_string32 {false};
         bool expect_short_circuit {false};
+        int64_t limit {-1};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -134,6 +136,8 @@ public:
                 join_params.join_op_type, key_types, left_keys_nullable, right_keys_nullable,
                 join_params.is_mark_join, join_params.mark_join_conjuncts_size,
                 join_params.null_safe_equal, join_params.has_other_join_conjuncts);
+
+        tnode.limit = join_params.limit;
 
         bool should_build_hash_table = true;
         if (join_params.is_broadcast_join) {
@@ -273,12 +277,20 @@ public:
         }
         if (join_params.expect_short_circuit) {
             EXPECT_TRUE(sink_local_state->_shared_state->short_circuit_for_probe);
+            // The initialized table still owns its sentinel entries even when insertion is skipped.
+            size_t table_bytes;
             if (key_types.front() == TPrimitiveType::STRING) {
-                EXPECT_TRUE(std::holds_alternative<MethodOneString>(method));
+                const auto* ctx = std::get_if<MethodOneString>(&method);
+                ASSERT_NE(ctx, nullptr);
+                table_bytes = ctx->hash_table->get_byte_size();
             } else {
                 ASSERT_EQ(key_types.front(), TPrimitiveType::INT);
-                EXPECT_TRUE(std::holds_alternative<PrimaryTypeHashTableContext<UInt32>>(method));
+                const auto* ctx = std::get_if<PrimaryTypeHashTableContext<UInt32>>(&method);
+                ASSERT_NE(ctx, nullptr);
+                table_bytes = ctx->hash_table->get_byte_size();
             }
+            EXPECT_EQ(sink_operator->get_memory_usage(_helper.runtime_state.get()),
+                      sink_local_state->_build_blocks_memory_usage->value() + table_bytes);
         }
         if (join_params.expected_direct_mapping_range) {
             const auto range = *join_params.expected_direct_mapping_range;
@@ -320,6 +332,10 @@ public:
                                                           &tmp_output_block, &eos);
             ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
 
+            // A LIMIT can return rows together with EOS. Merge that final block below.
+            if (eos) {
+                break;
+            }
             if (tmp_output_block.empty()) {
                 continue;
             }
@@ -329,15 +345,12 @@ public:
             ASSERT_TRUE(st.ok()) << "merge failed: " << st.to_string();
         }
 
-        if (eos) {
-            return;
+        if (!eos) {
+            source_operator->set_eos();
+            st = probe_operator->get_block(_helper.runtime_state.get(), &tmp_output_block, &eos);
+            ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
+            ASSERT_TRUE(eos);
         }
-
-        source_operator->set_eos();
-
-        st = probe_operator->get_block(_helper.runtime_state.get(), &tmp_output_block, &eos);
-        ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
-        ASSERT_TRUE(eos);
 
         if (!tmp_output_block.empty()) {
             st = output_block_mutable.merge(std::move(tmp_output_block));
@@ -1075,10 +1088,20 @@ TEST_F(HashJoinProbeOperatorTest, RightSemiJoinMarkJoin) {
              Field::create_field<TYPE_BOOLEAN>(1), Field::create_field<TYPE_BOOLEAN>(0)});
 }
 
+TEST_F(HashJoinProbeOperatorTest, LimitKeepsRowsReturnedWithEos) {
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>({42})};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>({42, 42})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.limit = 1}, {TPrimitiveType::INT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_value<Int32>(*output.get_by_position(0).column, 0, 42);
+}
+
 TEST_F(HashJoinProbeOperatorTest, NotInSkipsPackedStringSelection) {
-    // The first real row is NULL, even though its nested value is too long to pack.
-    std::vector<Block> build = {ColumnHelper::create_nullable_block<DataTypeString>(
-            {"abcdefghijklmnopq", "CN", "US"}, {1, 0, 0})};
+    // Even the masked string fits in UInt32, so either width scan would select packed keys.
+    std::vector<Block> build = {
+            ColumnHelper::create_nullable_block<DataTypeString>({"ZZ", "CN", "US"}, {1, 0, 0})};
     std::vector<Block> probe = {ColumnHelper::create_block<DataTypeString>({"CN", "UK"})};
     Block output;
     ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,

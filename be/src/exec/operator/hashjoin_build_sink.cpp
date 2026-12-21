@@ -639,21 +639,22 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     const bool short_circuit = p._short_circuit_for_null_in_build_side && has_null_key;
     RETURN_IF_ERROR(
             _hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr, short_circuit));
-    if (short_circuit) {
-        return Status::OK();
-    }
 
-    Status st = std::visit(
+    return std::visit(
             Overload {[&](std::monostate& arg, auto join_op) -> Status {
                           throw Exception(Status::FatalError("FATAL: uninited hash table"));
                       },
                       [&](auto&& arg, auto&& join_op) -> Status {
-                          using HashTableCtxType = std::decay_t<decltype(arg)>;
-                          using JoinOpType = std::decay_t<decltype(join_op)>;
-                          ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
-                                  rows, raw_ptrs, this, state->batch_size(), state);
-                          auto st = hash_table_build_process.template run<JoinOpType::value>(
-                                  arg, null_map, has_null_key, p._have_other_join_conjunct);
+                          // A short-circuited NOT IN still owns the table sentinels.
+                          Status st = Status::OK();
+                          if (!short_circuit) {
+                              using HashTableCtxType = std::decay_t<decltype(arg)>;
+                              using JoinOpType = std::decay_t<decltype(join_op)>;
+                              ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
+                                      rows, raw_ptrs, this, state->batch_size(), state);
+                              st = hash_table_build_process.template run<JoinOpType::value>(
+                                      arg, null_map, has_null_key, p._have_other_join_conjunct);
+                          }
                           COUNTER_SET(_memory_used_counter,
                                       _build_blocks_memory_usage->value() +
                                               (int64_t)(arg.hash_table->get_byte_size() +
@@ -662,7 +663,6 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
                       }},
             _shared_state->hash_table_variant_vector.front()->method_variant,
             _shared_state->join_op_variants);
-    return st;
 }
 
 void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
