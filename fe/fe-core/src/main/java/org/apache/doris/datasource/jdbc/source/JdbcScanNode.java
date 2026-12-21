@@ -522,6 +522,11 @@ public class JdbcScanNode extends ExternalScanNode {
     }
 
     private static boolean shouldPushDownConjunct(TOdbcTableType tableType, Expr expr) {
+        // Check the original tree before dialect rewrites can erase a UDF's identity.
+        if (expr.contains((Expr child) -> child instanceof FunctionCallExpr
+                && ((FunctionCallExpr) child).isNonBuiltinFunction())) {
+            return false;
+        }
         // SQL Server GUID ordering, like ClickHouse UUID ordering, differs from Doris unsigned order.
         if ((tableType == TOdbcTableType.CLICKHOUSE || tableType == TOdbcTableType.SQLSERVER)
                 && expr.contains((Expr child) -> child.getType().isUuid())) {
