@@ -1242,7 +1242,6 @@ protected:
     void SetUp() override {
         _saved_enable_sparse_page_encoding = config::enable_sparse_page_encoding;
         _saved_smallint = config::enable_sparse_smallint_encoding;
-        config::enable_sparse_smallint_encoding = false;
         _saved_disable_storage_page_cache = config::disable_storage_page_cache;
         config::disable_storage_page_cache = true;
         // The goldens hold bitmaps serialized under the defaults of these configs, which other
@@ -1362,9 +1361,10 @@ TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
     }
 }
 
-// A sparse distribution of integer values does not make a NOT NULL column a
-// Boolean column. Keep both its payload and its on-disk encoding unchanged.
+// With SMALLINT writes disabled, the general sparse switch alone must preserve
+// the payload and encoding of non-nullable non-Boolean columns.
 TEST_F(PageFormatTest, SparseEncodingPreservesNonNullableScalarPages) {
+    config::enable_sparse_smallint_encoding = false;
     for (auto spec : kTypeSpecs) {
         if (spec.name != "smallint" && spec.name != "int" && spec.name != "bigint" &&
             spec.name != "datev2" && spec.name != "datetimev2" && spec.name != "string" &&
@@ -1402,6 +1402,7 @@ TEST_F(PageFormatTest, SparseEncodingPreservesNonNullableScalarPages) {
 }
 
 TEST_F(PageFormatTest, SparseSmallintMixedPages) {
+    ASSERT_TRUE(config::enable_sparse_smallint_encoding);
     auto spec = *std::ranges::find(kTypeSpecs, "smallint", &TypeSpec::name);
     spec.nullable = false;
     auto input = create_input(spec);
@@ -1417,7 +1418,6 @@ TEST_F(PageFormatTest, SparseSmallintMixedPages) {
         const PageFormatCase page_case {"smallint", encoding, format};
         for (auto codec : {NO_COMPRESSION, LZ4F, ZSTD}) {
             const auto path = fmt::format("{}/smallint_{}_{}", kTestDir, int(format), int(codec));
-            config::enable_sparse_smallint_encoding = true;
             config::enable_sparse_page_encoding = true;
             auto written = write_column(page_case, *input, path, codec, 1 << 20, rows);
             ASSERT_TRUE(written.has_value()) << written.error();
@@ -1437,6 +1437,7 @@ TEST_F(PageFormatTest, SparseSmallintMixedPages) {
             }
             config::enable_sparse_smallint_encoding = false;
             auto status = verify_read_back(*input, *written, path, *input->data.column);
+            config::enable_sparse_smallint_encoding = true;
             ASSERT_TRUE(status.ok()) << status;
         }
     }
