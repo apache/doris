@@ -3600,7 +3600,7 @@ void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
                 ASSERT_EQ(int32_data_column(*block.get_by_position(1).column).get_element(i),
                           static_cast<int32_t>(expected));
             }
-            if (values.get_element(i) != static_cast<int32_t>(expected)) {
+            if (std::cmp_not_equal(values.get_element(i), expected)) {
                 FAIL() << "Unexpected row at " << pos;
             }
         }
