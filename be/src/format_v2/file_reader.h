@@ -73,6 +73,14 @@ struct FileColumnReadBinding {
     FileValueRepresentation representation = FileValueRepresentation::ANNOTATED;
 };
 
+// File-local projection features are independent of table mapping rules and ordinary lazy reads.
+struct FileProjectionCapabilities {
+    // Reading s.id for a filter and the whole s for output needs two cursors on the same root.
+    bool independent_predicate_projection = false;
+    // Selecting shredded Variant leaves requires checking residual values for completeness.
+    bool variant_leaf_projection = false;
+};
+
 struct FileScanRequest {
     std::vector<FileColumnReadBinding> output_bindings;
     virtual ~FileScanRequest() = default;
@@ -452,8 +460,8 @@ public:
 
     virtual bool supports_rowid_fetch() const { return false; }
 
-    // Two slots for one root require separate cursors for predicate and output values.
-    virtual bool supports_deferred_output() const { return false; }
+    // Stable for the reader lifetime, including when a late filter rebuilds the mapper.
+    virtual FileProjectionCapabilities projection_capabilities() const { return {}; }
 
     // Bind a file-local request after init(). Table mappings and defaults are resolved upstream.
     virtual Status open(std::shared_ptr<FileScanRequest> request);

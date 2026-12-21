@@ -78,7 +78,6 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/column_mapper.h"
 #include "format_v2/orc/orc_file_input_stream.h"
 #include "format_v2/orc/orc_search_argument.h"
 #include "format_v2/timestamp_statistics.h"
@@ -1855,11 +1854,6 @@ Status OrcReader::_apply_output_bindings(
         _uuid_column_ids.insert(field->getColumnId());
     }
     return Status::OK();
-}
-
-std::unique_ptr<format::TableColumnMapper> OrcReader::create_column_mapper(
-        format::TableColumnMapperOptions options) const {
-    return std::make_unique<format::TableColumnMapper>(std::move(options));
 }
 
 Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {

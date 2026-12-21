@@ -216,7 +216,9 @@ void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted
 // abstraction table-format neutral instead of making it Iceberg-only.
 class TableColumnMapper {
 public:
-    explicit TableColumnMapper(TableColumnMapperOptions options = {}) : _options(options) {}
+    explicit TableColumnMapper(TableColumnMapperOptions options = {},
+                               FileProjectionCapabilities capabilities = {})
+            : _options(options), _projection_capabilities(capabilities) {}
     virtual ~TableColumnMapper() = default;
 
     // Resolve table requirements through the mapper's authoritative name/ID/position matcher.
@@ -274,12 +276,6 @@ protected:
     // lazily read the rest. Row-oriented readers such as CSV/Text materialize one row at a time and
     // should keep all required columns in one scan list.
     virtual bool enable_lazy_materialization() const { return true; }
-    // Only Parquet currently has a Variant physical shredding schema and a reader that can
-    // validate residual-value completeness before honoring a typed-leaf projection.
-    virtual bool enable_variant_leaf_projection() const { return false; }
-    // Parquet can keep two independent readers/cursors for the same complex root: a narrow eager
-    // predicate subtree and the final output subtree materialized only for surviving rows.
-    virtual bool enable_independent_predicate_projection() const { return false; }
 
     const ColumnDefinition* _find_file_field(
             const ColumnDefinition& table_column,
@@ -306,6 +302,7 @@ protected:
     ColumnMapping* _find_filter_mapping(GlobalIndex global_index);
 
     TableColumnMapperOptions _options;
+    const FileProjectionCapabilities _projection_capabilities;
     // Column mapping for each projected column, in the same order as projected_columns. Each entry
     // describes how to get one table/global column from file-local sources, and carries metadata
     // for filter localization and result finalize.
@@ -322,17 +319,6 @@ protected:
     // hidden mappings for top-level filter slots that are absent from projected_columns.
     std::vector<ColumnDefinition> _file_schema;
     std::map<std::string, Field> _partition_values;
-};
-
-// Parquet consumes the full FileScanRequest shape: predicate columns for lazy materialization and
-// file-local conjuncts for ZoneMap, dictionary, and bloom-filter pruning.
-class ParquetColumnMapper final : public TableColumnMapper {
-public:
-    using TableColumnMapper::TableColumnMapper;
-
-protected:
-    bool enable_variant_leaf_projection() const override { return true; }
-    bool enable_independent_predicate_projection() const override { return true; }
 };
 
 // Mapper for readers that always materialize every required file column before filtering. The

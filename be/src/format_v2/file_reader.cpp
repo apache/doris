@@ -52,7 +52,9 @@ Status normalize_projection(LocalColumnIndex* projection) {
 }
 
 Status FileReader::open(std::shared_ptr<FileScanRequest> request) {
-    if (!request->non_predicate_positions.empty() && !supports_deferred_output()) {
+    // A direct request can bypass the mapper. A single cursor would leave the output slot empty.
+    if (!request->non_predicate_positions.empty() &&
+        !projection_capabilities().independent_predicate_projection) {
         return Status::NotSupported(
                 "File reader cannot decode separate predicate and output slots");
     }
@@ -194,7 +196,7 @@ Status FileReader::init(RuntimeState* state) {
 
 std::unique_ptr<TableColumnMapper> FileReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    return std::make_unique<TableColumnMapper>(std::move(options));
+    return std::make_unique<TableColumnMapper>(options, projection_capabilities());
 }
 
 } // namespace doris::format

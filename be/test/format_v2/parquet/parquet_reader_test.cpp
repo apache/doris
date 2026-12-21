@@ -71,7 +71,6 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/column_mapper.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/file_scan_context.h"
@@ -2869,15 +2868,10 @@ TEST_F(NewParquetReaderTest, RawByteArraysUseVarbinaryWithoutScanOption) {
     EXPECT_EQ(binary_profile.get_counter("RowGroupsFilteredByDictionary")->value(), 0);
 }
 
-// Scenario: Parquet is columnar and supports predicate/non-predicate split, nested projection and
-// file-layer pruning hints. The reader declares those scan-request capabilities by choosing
-// ParquetColumnMapper itself.
-TEST_F(NewParquetReaderTest, CreatesParquetColumnMapper) {
-    auto reader = create_reader();
-    auto mapper =
-            reader->create_column_mapper({.mode = format::TableColumnMappingMode::BY_FIELD_ID});
-
-    ASSERT_NE(dynamic_cast<format::ParquetColumnMapper*>(mapper.get()), nullptr);
+TEST_F(NewParquetReaderTest, AdvertisesIndependentPredicateAndVariantLeafProjections) {
+    const auto capabilities = create_reader()->projection_capabilities();
+    EXPECT_TRUE(capabilities.independent_predicate_projection);
+    EXPECT_TRUE(capabilities.variant_leaf_projection);
 }
 
 TEST(ParquetVariantProjectionTest, ResidualStatisticsGuardPhysicalLeafProjection) {

@@ -2728,7 +2728,7 @@ Status TableColumnMapper::create_mapping(const std::vector<ColumnDefinition>& pr
         RETURN_IF_ERROR(_create_mapping_for_column(projected_columns[column_idx],
                                                    GlobalIndex(column_idx), &mapping));
         _mappings.push_back(std::move(mapping));
-        if (enable_independent_predicate_projection() &&
+        if (_projection_capabilities.independent_predicate_projection &&
             projected_columns[column_idx].has_predicate_access_paths) {
             auto predicate_column = projected_columns[column_idx];
             predicate_column.children = predicate_column.predicate_children;
@@ -2828,7 +2828,7 @@ Status TableColumnMapper::create_scan_request(
             }
             if (!used_by_filter || !enable_lazy_materialization()) {
                 RETURN_IF_ERROR(add_scan_column(file_request, mapping, false,
-                                                enable_variant_leaf_projection()));
+                                                _projection_capabilities.variant_leaf_projection));
             }
         }
     }
@@ -2969,14 +2969,16 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             // all-access-path mapping is read as one unit instead of inferring another subtree
             // from VExpr and risking a shape that disagrees with final materialization.
             RETURN_IF_ERROR(add_scan_column(file_request, mapping, enable_lazy_materialization(),
-                                            enable_variant_leaf_projection()));
+                                            _projection_capabilities.variant_leaf_projection));
             auto* output_mapping = _find_mapping(global_index);
-            if (!enable_independent_predicate_projection() || output_mapping == nullptr ||
-                mapping == output_mapping || !output_mapping->file_local_id.has_value()) {
+            if (!_projection_capabilities.independent_predicate_projection ||
+                output_mapping == nullptr || mapping == output_mapping ||
+                !output_mapping->file_local_id.has_value()) {
                 continue;
             }
             LocalColumnIndex output_projection;
-            RETURN_IF_ERROR(build_scan_projection(output_mapping, enable_variant_leaf_projection(),
+            RETURN_IF_ERROR(build_scan_projection(output_mapping,
+                                                  _projection_capabilities.variant_leaf_projection,
                                                   &output_projection));
             const auto* predicate_projection = find_scan_projection(file_request->predicate_columns,
                                                                     output_projection.column_id());

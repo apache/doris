@@ -2460,6 +2460,13 @@ TEST_F(ColumnMapperCastTest, ProjectedNullableCastRetainsIndependentFiltering) {
     ASSERT_EQ(1, request.conjuncts.size());
 }
 
+std::unique_ptr<TableColumnMapper> make_parquet_mapper(TableColumnMapperOptions options) {
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    parquet::ParquetReader reader(properties, description, nullptr, nullptr);
+    return reader.create_column_mapper(options);
+}
+
 void make_parquet_int_column(bool physical_optional, ColumnDefinition* file) {
     tparquet::SchemaElement root;
     root.__set_name("schema");
@@ -3095,11 +3102,11 @@ TEST(ColumnMapperScanRequestTest, MapFilterOnlyValueChildMergesWithOutputProject
     TableFilter filter {.conjunct = VExprContext::create_shared(filter_expr),
                         .global_indices = {GlobalIndex(0)}};
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
-    ASSERT_TRUE(mapper.create_mapping({table_map}, {}, {file_map}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper->create_mapping({table_map}, {}, {file_map}).ok());
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {table_map}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {table_map}, &request).ok());
 
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
@@ -3144,12 +3151,12 @@ TEST(ColumnMapperScanRequestTest, DemotedRootKeepsRetainedRootFileBlockLayoutDen
             .conjunct = VExprContext::create_shared(int_gt(table_slot(1, 1, int_type, "k"), 5)),
             .global_indices = {GlobalIndex(1)}};
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
-    ASSERT_TRUE(mapper.create_mapping({table_map, table_key}, {}, {file_map, file_scalar}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper->create_mapping({table_map, table_key}, {}, {file_map, file_scalar}).ok());
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({rejected_filter, retained_filter},
-                                           {table_map, table_key}, &request)
+    ASSERT_TRUE(mapper->create_scan_request({rejected_filter, retained_filter},
+                                            {table_map, table_key}, &request)
                         .ok());
 
     ASSERT_EQ(request.conjuncts.size(), 1);
@@ -3290,8 +3297,8 @@ TEST(ColumnMapperScanRequestTest, FilterOnlyNestedTimestampRetainsTableFormatSem
     file_ltz.timestamp_is_adjusted_to_utc = true;
     auto file_struct = struct_col("s", 10, {file_payload, file_ltz}, 5);
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({projected_table_struct}, {}, {file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({projected_table_struct}, {}, {file_struct}).ok());
 
     auto filter_expr = null_predicate(
             struct_element(table_slot(0, 0, full_table_struct.type, "s"), ltz_type, "ltz"), false);
@@ -3299,7 +3306,7 @@ TEST(ColumnMapperScanRequestTest, FilterOnlyNestedTimestampRetainsTableFormatSem
                         .global_indices = {GlobalIndex(0)}};
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {projected_table_struct}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {projected_table_struct}, &request).ok());
 
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
@@ -3320,15 +3327,15 @@ TEST(ColumnMapperScanRequestTest, HiddenFullStructRetainsNestedTimestampSemantic
     auto file_instant = field_id_col("instant", 3, instant_type, 0);
     file_instant.timestamp_is_adjusted_to_utc = true;
     auto file_struct = struct_col("s", 2, {file_instant}, 1);
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_id}, {}, {file_id, file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_id}, {}, {file_id, file_struct}).ok());
     auto expr = null_predicate(
             struct_element(table_slot(1, 1, file_struct.type, "s"), instant_type, "instant"),
             false);
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(expr),
-                                             .global_indices = {GlobalIndex(1)}}},
-                                           {table_id}, &request)
+    ASSERT_TRUE(mapper->create_scan_request({{.conjunct = VExprContext::create_shared(expr),
+                                              .global_indices = {GlobalIndex(1)}}},
+                                            {table_id}, &request)
                         .ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     const auto& root = request.predicate_columns[0];
@@ -4981,11 +4988,11 @@ TEST(ColumnMapperTest, VariantAccessPathProjectsTypedLeafWithResidualAndMetadata
     file_variant.children = {name_col("metadata", varbinary(), 0),
                              name_col("value", varbinary(), 1), std::move(typed_value)};
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
     ASSERT_FALSE(root.is_full());
@@ -5010,6 +5017,48 @@ TEST(ColumnMapperTest, VariantAccessPathProjectsTypedLeafWithResidualAndMetadata
     EXPECT_TRUE(wrapper.children[1].is_full());
 }
 
+TEST(ColumnMapperTest, ReaderProjectionCapabilitiesGovernBothPlanningAndOpen) {
+    class TestReader final : public FileReader {
+    public:
+        using FileReader::FileReader;
+        Status get_schema(std::vector<ColumnDefinition>*) const override {
+            return Status::NotSupported("The test supplies the schema directly");
+        }
+        FileProjectionCapabilities projection_capabilities() const override { return capabilities; }
+        FileProjectionCapabilities capabilities;
+    };
+    auto key = field_id_col("k", 2, i64());
+    auto table = struct_col("s", 1, {key, field_id_col("v", 3, i64())});
+    table.has_predicate_access_paths = true;
+    table.predicate_children = {key};
+    auto file =
+            struct_col("s", 1, {field_id_col("k", 2, i64(), 0), field_id_col("v", 3, i64(), 1)}, 0);
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    TestReader independent(properties, description, nullptr, nullptr);
+    independent.capabilities.independent_predicate_projection = true;
+    TestReader shared(properties, description, nullptr, nullptr);
+    shared.capabilities.variant_leaf_projection = true;
+
+    for (auto* reader : {&independent, &shared}) {
+        auto mapper = reader->create_column_mapper({});
+        ASSERT_TRUE(mapper->create_mapping({table}, {}, {file}).ok());
+        auto value = struct_element(table_slot(0, 0, table.type, "s"), i64(), "k");
+        auto predicate = binary_predicate(TExprOpcode::GT, value,
+                                          literal(i64(), Field::create_field<TYPE_BIGINT>(0)));
+        TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                            .global_indices = {GlobalIndex(0)}};
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({filter}, {table}, request.get()).ok());
+        EXPECT_EQ(request->has_deferred_non_predicate_column(LocalColumnId(0)),
+                  reader == &independent);
+        EXPECT_TRUE(reader->open(request).ok());
+        if (reader == &independent) {
+            EXPECT_TRUE(shared.open(request).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        }
+    }
+}
+
 TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection) {
     auto table_a = field_id_col("a", 2, i64());
     auto table_b = field_id_col("b", 3, i64());
@@ -5021,8 +5070,8 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
     auto file_b = field_id_col("b", 3, i64(), 1);
     auto file_struct = struct_col("s", 1, {file_a, file_b}, 0);
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_struct}, {}, {file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_struct}, {}, {file_struct}).ok());
 
     auto b = struct_element(table_slot(0, 0, table_struct.type, "s"), i64(), "b");
     auto predicate = binary_predicate(TExprOpcode::GT, b,
@@ -5031,7 +5080,7 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
                         .global_indices = {GlobalIndex(0)}};
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {table_struct}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {table_struct}, &request).ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     ASSERT_EQ(request.non_predicate_columns.size(), 1) << request.debug_string();
     ASSERT_EQ(request.predicate_columns[0].children.size(), 1);
@@ -5054,17 +5103,17 @@ TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDe
     auto file_nested = struct_col(
             "nested", 2, {field_id_col("k", 3, i64(), 0), field_id_col("b", 4, i64(), 1)}, 0);
     auto file_payload = struct_col("payload", 1, {file_nested}, 0);
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({payload}, {}, {file_payload}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({payload}, {}, {file_payload}).ok());
     auto leaf = struct_element(
             struct_element(table_slot(0, 0, payload.type, "payload"), nested.type, "nested"), i64(),
             "b");
     auto predicate = binary_predicate(TExprOpcode::GT, leaf,
                                       literal(i64(), Field::create_field<TYPE_BIGINT>(0)));
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
-                                             .global_indices = {GlobalIndex(0)}}},
-                                           {payload}, &request)
+    ASSERT_TRUE(mapper->create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
+                                              .global_indices = {GlobalIndex(0)}}},
+                                            {payload}, &request)
                         .ok());
     ASSERT_EQ(request.conjuncts.size(), 1);
     ASSERT_TRUE(request.has_deferred_non_predicate_column(LocalColumnId(0)));
@@ -5074,7 +5123,7 @@ TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDe
     parent.children.push_back(LocalColumnIndex::local(0));
     key.children.push_back(std::move(parent));
     ASSERT_TRUE(FileScanRequestBuilder(&request).add_predicate_column(std::move(key)).ok());
-    ASSERT_TRUE(mapper.reconcile_scan_request_after_customization(&request).ok());
+    ASSERT_TRUE(mapper->reconcile_scan_request_after_customization(&request).ok());
     // The inner selector declared STRUCT<b> before the key inserted k before b. Scanner retains
     // the original conjunct; a stale localized copy would reject the now wider eager STRUCT.
     EXPECT_TRUE(request.conjuncts.empty());
@@ -5116,15 +5165,15 @@ TEST(ColumnMapperTest, RejectedMissingStructPredicateKeepsOnlyOutputChildren) {
     auto file_keep = field_id_col("keep", 3, i64(), 2);
     auto file_struct = struct_col("s", 1, {file_removed, file_renamed, file_keep}, 0);
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_struct}, {}, {file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_struct}, {}, {file_struct}).ok());
 
     auto added = struct_element(table_slot(0, 0, table_struct.type, "s"), i64(), "added");
     TableFilter filter {.conjunct = VExprContext::create_shared(null_predicate(added, true)),
                         .global_indices = {GlobalIndex(0)}};
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {table_struct}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {table_struct}, &request).ok());
     EXPECT_TRUE(request.predicate_columns.empty());
     ASSERT_EQ(request.non_predicate_columns.size(), 1) << request.debug_string();
     const auto& root = request.non_predicate_columns[0];
@@ -5132,8 +5181,8 @@ TEST(ColumnMapperTest, RejectedMissingStructPredicateKeepsOnlyOutputChildren) {
     EXPECT_EQ(root.children[0].local_id(), 1);
     EXPECT_EQ(root.children[1].local_id(), 2);
 
-    ASSERT_EQ(mapper.mappings().size(), 1);
-    const auto& mapping = mapper.mappings()[0];
+    ASSERT_EQ(mapper->mappings().size(), 1);
+    const auto& mapping = mapper->mappings()[0];
     ASSERT_EQ(mapping.projected_file_children.size(), 2);
     EXPECT_EQ(mapping.projected_file_children[0].name, "rename_me");
     EXPECT_EQ(mapping.projected_file_children[1].name, "keep");
@@ -5151,8 +5200,8 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredVariantRootProjection) 
     file_variant.children = {name_col("metadata", varbinary(), 0),
                              name_col("value", varbinary(), 1), std::move(typed_value)};
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
 
     auto typed_col =
             element_at(table_slot(0, 0, table_variant.type, "v"), variant_v2(), "typed_col");
@@ -5162,7 +5211,7 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredVariantRootProjection) 
                         .global_indices = {GlobalIndex(0)}};
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {table_variant}, &request).ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_FALSE(request.predicate_columns[0].is_full());
@@ -5204,22 +5253,22 @@ TEST(ColumnMapperTest, RowGroupRefreshPreservesTwoDeferredVariantRootLayouts) {
                            .global_indices = {GlobalIndex(index)}});
     }
 
-    ParquetColumnMapper initial_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(initial_mapper.create_mapping(table_columns, {}, file_columns).ok());
+    auto initial_mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(initial_mapper->create_mapping(table_columns, {}, file_columns).ok());
     FileScanRequest initial_request;
-    ASSERT_TRUE(initial_mapper.create_scan_request(filters, table_columns, &initial_request).ok());
+    ASSERT_TRUE(initial_mapper->create_scan_request(filters, table_columns, &initial_request).ok());
     EXPECT_EQ(initial_request.local_positions.at(LocalColumnId(0)), LocalIndex(0));
     EXPECT_EQ(initial_request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
     EXPECT_EQ(initial_request.local_positions.at(LocalColumnId(1)), LocalIndex(2));
     EXPECT_EQ(initial_request.non_predicate_position(LocalColumnId(1)), LocalIndex(3));
 
-    ParquetColumnMapper refreshed_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(refreshed_mapper.create_mapping(table_columns, {}, file_columns).ok());
+    auto refreshed_mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(refreshed_mapper->create_mapping(table_columns, {}, file_columns).ok());
     FileScanRequest refreshed_request;
     ASSERT_TRUE(refreshed_mapper
-                        .create_scan_request(filters, table_columns, &refreshed_request, nullptr,
-                                             &initial_request.local_positions,
-                                             &initial_request.non_predicate_positions)
+                        ->create_scan_request(filters, table_columns, &refreshed_request, nullptr,
+                                              &initial_request.local_positions,
+                                              &initial_request.non_predicate_positions)
                         .ok());
     EXPECT_EQ(refreshed_request.local_positions, initial_request.local_positions);
     EXPECT_EQ(refreshed_request.non_predicate_positions, initial_request.non_predicate_positions);
@@ -5246,11 +5295,11 @@ TEST(ColumnMapperTest, NestedVariantAccessPathProjectsPhysicalTypedLeaf) {
                              name_col("value", varbinary(), 1), std::move(typed_value)};
     auto file_struct = struct_col("info", 1, {std::move(file_variant)}, 0);
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_struct}, {}, {file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_struct}, {}, {file_struct}).ok());
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_struct}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_struct}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
     ASSERT_FALSE(root.is_full());
@@ -5282,8 +5331,8 @@ TEST(ColumnMapperTest, NestedVariantAllAccessPathKeepsPhysicalTypedLeaf) {
                              name_col("value", varbinary(), 1), std::move(typed_value)};
     auto file_struct = struct_col("info", 1, {std::move(file_variant)}, 0);
 
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_struct}, {}, {file_struct}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_struct}, {}, {file_struct}).ok());
 
     auto payload =
             struct_element(table_slot(0, 0, table_struct.type, "info"), variant_v2(), "payload");
@@ -5294,7 +5343,7 @@ TEST(ColumnMapperTest, NestedVariantAllAccessPathKeepsPhysicalTypedLeaf) {
                         .global_indices = {GlobalIndex(0)}};
 
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({filter}, {table_struct}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({filter}, {table_struct}, &request).ok());
     ASSERT_EQ(request.predicate_columns.size(), 1);
     const auto& root = request.predicate_columns[0];
     ASSERT_EQ(root.children.size(), 1);
@@ -5335,10 +5384,10 @@ TEST(ColumnMapperTest, ArrayAndMapNestedVariantPathsReachPhysicalTypedLeaf) {
         auto table_array = array_col("items", 1, table_element);
         auto file_array = array_col("items", 1, make_file_variant("element", 2, 0), 0);
 
-        ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-        ASSERT_TRUE(mapper.create_mapping({table_array}, {}, {file_array}).ok());
+        auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping({table_array}, {}, {file_array}).ok());
         FileScanRequest request;
-        ASSERT_TRUE(mapper.create_scan_request({}, {table_array}, &request).ok());
+        ASSERT_TRUE(mapper->create_scan_request({}, {table_array}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
         ASSERT_EQ(request.non_predicate_columns[0].children.size(), 1);
         assert_variant_leaf(request.non_predicate_columns[0].children[0]);
@@ -5353,10 +5402,10 @@ TEST(ColumnMapperTest, ArrayAndMapNestedVariantPathsReachPhysicalTypedLeaf) {
         auto file_value = make_file_variant("value", 3, 1);
         auto file_map = map_col("attributes", 1, {file_key, file_value}, str(), variant_v2(), 0);
 
-        ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-        ASSERT_TRUE(mapper.create_mapping({table_map}, {}, {file_map}).ok());
+        auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping({table_map}, {}, {file_map}).ok());
         FileScanRequest request;
-        ASSERT_TRUE(mapper.create_scan_request({}, {table_map}, &request).ok());
+        ASSERT_TRUE(mapper->create_scan_request({}, {table_map}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
         const auto& children = request.non_predicate_columns[0].children;
         const auto value_it = std::ranges::find_if(
@@ -5394,10 +5443,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
           std::vector<std::string> {"-1"}, std::vector<std::string> {"+1"}}) {
         auto table_variant = field_id_col("v", 10, variant_v2());
         table_variant.variant_access_paths = {path};
-        ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-        ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+        auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
         FileScanRequest request;
-        ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+        ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
         EXPECT_TRUE(request.non_predicate_columns[0].is_full())
                 << "unsafe Variant path must fall back to the complete physical subtree";
@@ -5407,10 +5456,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
          {std::vector<std::string> {"a.b"}, std::vector<std::string> {"NULL"}}) {
         auto table_variant = field_id_col("v", 10, variant_v2());
         table_variant.variant_access_paths = {path};
-        ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-        ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+        auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
         FileScanRequest request;
-        ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+        ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
         ASSERT_EQ(request.non_predicate_columns.size(), 1);
         EXPECT_FALSE(request.non_predicate_columns[0].is_full())
                 << "non-numeric object keys must preserve their exact spelling";
@@ -5418,10 +5467,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionRejectsNumericSegmentsAndMissingPath
 
     auto mixed_table_variant = field_id_col("v", 10, variant_v2());
     mixed_table_variant.variant_access_paths = {{"typed_col"}, {"1"}};
-    ParquetColumnMapper mixed_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mixed_mapper.create_mapping({mixed_table_variant}, {}, {file_variant}).ok());
+    auto mixed_mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mixed_mapper->create_mapping({mixed_table_variant}, {}, {file_variant}).ok());
     FileScanRequest mixed_request;
-    ASSERT_TRUE(mixed_mapper.create_scan_request({}, {mixed_table_variant}, &mixed_request).ok());
+    ASSERT_TRUE(mixed_mapper->create_scan_request({}, {mixed_table_variant}, &mixed_request).ok());
     ASSERT_EQ(mixed_request.non_predicate_columns.size(), 1);
     EXPECT_TRUE(mixed_request.non_predicate_columns[0].is_full())
             << "one unsupported path must conservatively disable the merged leaf projection";
@@ -5443,10 +5492,10 @@ TEST(ColumnMapperTest, VariantDeepObjectPathProjectsPhysicalTypedLeaf) {
 
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"profile", "city"}, {"profile", "age"}};
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
     ASSERT_FALSE(root.is_full());
@@ -5479,10 +5528,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionRequiresObjectTypedValue) {
 
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"element"}};
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
@@ -5500,10 +5549,10 @@ TEST(ColumnMapperTest, VariantDeepLeafProjectionRejectsRepeatedAncestor) {
 
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"arr", "element"}};
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
@@ -5521,10 +5570,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionAcceptsAmbiguousPrimitiveIdentity) {
 
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"binary_col"}};
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     const auto& root = request.non_predicate_columns[0];
     ASSERT_FALSE(root.is_full());
@@ -5546,10 +5595,10 @@ TEST(ColumnMapperTest, VariantLeafProjectionDeclinesComplexTypedLeaf) {
 
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"object_col"}};
-    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
-    ASSERT_TRUE(mapper.create_mapping({table_variant}, {}, {file_variant}).ok());
+    auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping({table_variant}, {}, {file_variant}).ok());
     FileScanRequest request;
-    ASSERT_TRUE(mapper.create_scan_request({}, {table_variant}, &request).ok());
+    ASSERT_TRUE(mapper->create_scan_request({}, {table_variant}, &request).ok());
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_TRUE(request.non_predicate_columns[0].is_full());
 }
