@@ -20,11 +20,17 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/block/block.h"
+#include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -3806,6 +3812,326 @@ TEST(function_string_test, function_overlay_test) {
             static_cast<void>(
                     check_function<DataTypeString, true>(func_name, input_types, const_dataset));
         }
+    }
+}
+
+TEST(function_string_test, function_overlay_overflow_test) {
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+    InputTypeSet input_types = {
+            PrimitiveType::TYPE_VARCHAR,
+            PrimitiveType::TYPE_INT,
+            PrimitiveType::TYPE_INT,
+            PrimitiveType::TYPE_VARCHAR,
+    };
+    InputTypeSet not_null_types = {
+            Notnull {PrimitiveType::TYPE_VARCHAR},
+            Notnull {PrimitiveType::TYPE_INT},
+            Notnull {PrimitiveType::TYPE_INT},
+            Notnull {PrimitiveType::TYPE_VARCHAR},
+    };
+
+    // Pure ASCII batch (reaches vector_ascii directly) with integer boundary values.
+    DataSet ascii_data_set = {
+            {{VARCHAR("abcdef"), INT(kIntMin), INT(1), VARCHAR("X")}, {VARCHAR("abcdef")}},
+            {{VARCHAR("abcdef"), INT(kIntMax), INT(1), VARCHAR("X")}, {VARCHAR("abcdef")}},
+            {{VARCHAR("abcdef"), INT(3), INT(kIntMax), VARCHAR("X")}, {VARCHAR("abX")}},
+            {{VARCHAR("abcdef"), INT(1), INT(kIntMax), VARCHAR("X")}, {VARCHAR("X")}},
+            {{VARCHAR("abcdef"), INT(3), INT(kIntMin), VARCHAR("X")}, {VARCHAR("abX")}},
+            {{VARCHAR("abcdef"), INT(3), INT(-1), VARCHAR("X")}, {VARCHAR("abX")}},
+            {{VARCHAR("abcdef"), INT(3), INT(0), VARCHAR("X")}, {VARCHAR("abXcdef")}},
+            {{VARCHAR("abcdef"), INT(3), INT(4), VARCHAR("X")}, {VARCHAR("abX")}},
+            {{VARCHAR("abcdef"), INT(6), INT(1), VARCHAR("X")}, {VARCHAR("abcdeX")}},
+            {{VARCHAR("abcdef"), INT(6), INT(0), VARCHAR("X")}, {VARCHAR("abcdeXf")}},
+            {{VARCHAR("abcdef"), INT(7), INT(1), VARCHAR("X")}, {VARCHAR("abcdef")}},
+            {{VARCHAR("abcdef"), INT(0), INT(1), VARCHAR("X")}, {VARCHAR("abcdef")}},
+            {{VARCHAR(""), INT(1), INT(1), VARCHAR("X")}, {VARCHAR("")}},
+            {{VARCHAR("abcdef"), INT(1), INT(6), VARCHAR("")}, {VARCHAR("")}},
+    };
+    check_function_all_arg_comb<DataTypeString, true>("overlay", input_types, ascii_data_set);
+    check_function_all_arg_comb<DataTypeString, true>("insert", input_types, ascii_data_set);
+    static_cast<void>(
+            check_function<DataTypeString, false>("overlay", not_null_types, ascii_data_set));
+
+    // UTF-8 batch (reaches vector_utf8) with integer boundaries and exact end-of-string replacement.
+    DataSet utf8_data_set = {
+            {{VARCHAR("你好世界"), INT(kIntMin), INT(1), VARCHAR("X")}, {VARCHAR("你好世界")}},
+            {{VARCHAR("你好世界"), INT(kIntMax), INT(1), VARCHAR("X")}, {VARCHAR("你好世界")}},
+            {{VARCHAR("你好世界"), INT(2), INT(kIntMax), VARCHAR("X")}, {VARCHAR("你X")}},
+            {{VARCHAR("你好世界"), INT(1), INT(kIntMax), VARCHAR("X")}, {VARCHAR("X")}},
+            {{VARCHAR("你好世界"), INT(2), INT(kIntMin), VARCHAR("X")}, {VARCHAR("你X")}},
+            {{VARCHAR("你好世界"), INT(2), INT(-1), VARCHAR("X")}, {VARCHAR("你X")}},
+            {{VARCHAR("中文"), INT(2), INT(1), VARCHAR("X")}, {VARCHAR("中X")}},
+            {{VARCHAR("中文"), INT(2), INT(0), VARCHAR("X")}, {VARCHAR("中X文")}},
+            {{VARCHAR("你好世界"), INT(3), INT(2), VARCHAR("替换")}, {VARCHAR("你好替换")}},
+            {{VARCHAR("你好世界"), INT(1), INT(4), VARCHAR("")}, {VARCHAR("")}},
+            {{VARCHAR("你好世界"), INT(5), INT(1), VARCHAR("X")}, {VARCHAR("你好世界")}},
+            {{VARCHAR("你好世界"), INT(0), INT(1), VARCHAR("X")}, {VARCHAR("你好世界")}},
+            // ASCII origin with UTF-8 insert takes vector_ascii and produces identical bytes.
+            {{VARCHAR("abcdef"), INT(3), INT(2), VARCHAR("中文")}, {VARCHAR("ab中文ef")}},
+            {{VARCHAR("abcdef"), INT(3), INT(kIntMax), VARCHAR("中文")}, {VARCHAR("ab中文")}},
+            {{VARCHAR("abcdef"), INT(kIntMin), INT(1), VARCHAR("中文")}, {VARCHAR("abcdef")}},
+    };
+    check_function_all_arg_comb<DataTypeString, true>("overlay", input_types, utf8_data_set);
+    static_cast<void>(
+            check_function<DataTypeString, false>("overlay", not_null_types, utf8_data_set));
+}
+
+static ColumnPtr execute_overlay_block_for_test(Block& block, const DataTypePtr& res_type,
+                                                size_t num_rows) {
+    ColumnsWithTypeAndName args = {block.get_by_position(0), block.get_by_position(1),
+                                   block.get_by_position(2), block.get_by_position(3)};
+    auto func = SimpleFunctionFactory::instance().get_function("overlay", args, res_type);
+    EXPECT_NE(func, nullptr);
+    if (!func) {
+        return nullptr;
+    }
+    block.insert({nullptr, res_type, "res"});
+    Status st = func->execute(nullptr, block, {0, 1, 2, 3}, 4, num_rows);
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    return block.get_by_position(4).column;
+}
+
+static void check_overlay_null_rows_skipped(const std::string& origin_val, int32_t valid_pos,
+                                            int32_t valid_len, const std::string& insert_val,
+                                            const std::string& expected_row0) {
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+    constexpr size_t kNumRows = 7;
+
+    auto origin_nested = ColumnString::create();
+    auto origin_null_map = ColumnUInt8::create(kNumRows, 0);
+    // Allocate via create(kNumRows) so rows 5 and 6 keep uninitialized PODArray slots on NULL rows.
+    auto pos_nested = ColumnInt32::create(kNumRows);
+    auto pos_null_map = ColumnUInt8::create(kNumRows, 0);
+    auto len_nested = ColumnInt32::create(kNumRows);
+    auto len_null_map = ColumnUInt8::create(kNumRows, 0);
+    auto insert_nested = ColumnString::create();
+    auto insert_null_map = ColumnUInt8::create(kNumRows, 0);
+
+    auto& pos_data = pos_nested->get_data();
+    auto& len_data = len_nested->get_data();
+    const std::string stale_origin = "STALE_ORIGIN_SHOULD_NOT_BE_COPIED";
+    const std::string stale_insert = "STALE_INSERT_SHOULD_NOT_BE_COPIED";
+
+    // Row 0: non-NULL; rows 1-4: each arg NULL with stale/extreme payloads; rows 5-6: uninit int32.
+    const std::string origins[kNumRows] = {origin_val, stale_origin, origin_val, origin_val,
+                                           origin_val, origin_val,   origin_val};
+    const std::string inserts[kNumRows] = {insert_val,   insert_val, insert_val, insert_val,
+                                           stale_insert, insert_val, insert_val};
+    for (size_t r = 0; r < kNumRows; ++r) {
+        origin_nested->insert_data(origins[r].data(), origins[r].size());
+        insert_nested->insert_data(inserts[r].data(), inserts[r].size());
+    }
+    pos_data[0] = valid_pos;
+    len_data[0] = valid_len;
+    origin_null_map->get_data()[1] = 1;
+    pos_data[1] = 1;
+    len_data[1] = 1;
+    pos_data[2] = kIntMin;
+    pos_null_map->get_data()[2] = 1;
+    len_data[2] = 1;
+    pos_data[3] = valid_pos;
+    len_data[3] = kIntMax;
+    len_null_map->get_data()[3] = 1;
+    pos_data[4] = valid_pos;
+    len_data[4] = valid_len;
+    insert_null_map->get_data()[4] = 1;
+    pos_null_map->get_data()[5] = 1;
+    len_data[5] = valid_len;
+    pos_data[6] = valid_pos;
+    len_null_map->get_data()[6] = 1;
+
+    auto str_type = make_nullable(std::make_shared<DataTypeString>());
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    Block block;
+    block.insert({ColumnNullable::create(std::move(origin_nested), std::move(origin_null_map)),
+                  str_type, "origin"});
+    block.insert({ColumnNullable::create(std::move(pos_nested), std::move(pos_null_map)), int_type,
+                  "pos"});
+    block.insert({ColumnNullable::create(std::move(len_nested), std::move(len_null_map)), int_type,
+                  "len"});
+    block.insert({ColumnNullable::create(std::move(insert_nested), std::move(insert_null_map)),
+                  str_type, "insert"});
+
+    auto res_col = execute_overlay_block_for_test(block, str_type, block.rows());
+    ASSERT_NE(res_col.get(), nullptr);
+    const auto* res_nullable = assert_cast<const ColumnNullable*>(res_col.get());
+    ASSERT_EQ(res_nullable->size(), kNumRows);
+    EXPECT_FALSE(res_nullable->is_null_at(0));
+    const auto& res_str = assert_cast<const ColumnString&>(res_nullable->get_nested_column());
+    EXPECT_EQ(res_str.get_data_at(0).to_string(), expected_row0);
+    // NULL rows must append empty placeholders rather than copying origin or insert payloads.
+    EXPECT_EQ(res_str.get_chars().size(), expected_row0.size());
+    for (size_t row = 1; row < kNumRows; ++row) {
+        EXPECT_TRUE(res_nullable->is_null_at(row));
+        EXPECT_EQ(res_str.get_data_at(row).size, 0);
+    }
+}
+
+TEST(function_string_test, function_overlay_null_rows_skipped_test) {
+    ASSERT_NO_FATAL_FAILURE(check_overlay_null_rows_skipped("abcdef", 3, 2, "X", "abXef"));
+    ASSERT_NO_FATAL_FAILURE(check_overlay_null_rows_skipped("你好世界", 2, 1, "X", "你X世界"));
+}
+
+TEST(function_string_test, function_overlay_const_origin_null_pos_test) {
+    constexpr int32_t kIntMin = std::numeric_limits<int32_t>::min();
+    auto str_not_null = std::make_shared<DataTypeString>();
+    auto int_not_null = std::make_shared<DataTypeInt32>();
+    auto str_nullable = make_nullable(str_not_null);
+    auto int_nullable = make_nullable(int_not_null);
+
+    // Constant large origin + mostly NULL nullable pos: NULL rows must copy 0 bytes.
+    const std::string large_origin(1024, 'A');
+    auto origin_tmp = ColumnString::create();
+    origin_tmp->insert_data(large_origin.data(), large_origin.size());
+    auto pos_nested = ColumnInt32::create();
+    auto pos_null_map = ColumnUInt8::create();
+    pos_nested->insert_value(2);
+    pos_null_map->insert_value(0);
+    for (int i = 1; i < 5; ++i) {
+        pos_nested->insert_value(kIntMin);
+        pos_null_map->insert_value(1);
+    }
+    auto insert_tmp = ColumnString::create();
+    insert_tmp->insert_data("Z", 1);
+
+    Block block;
+    block.insert({ColumnConst::create(std::move(origin_tmp), 5), str_not_null, "origin"});
+    block.insert({ColumnNullable::create(std::move(pos_nested), std::move(pos_null_map)),
+                  int_nullable, "pos"});
+    block.insert({ColumnConst::create(ColumnInt32::create(1, 1020), 5), int_not_null, "len"});
+    block.insert({ColumnConst::create(std::move(insert_tmp), 5), str_not_null, "insert"});
+
+    auto res_col = execute_overlay_block_for_test(block, str_nullable, block.rows());
+    ASSERT_NE(res_col.get(), nullptr);
+    const auto* res_nullable = assert_cast<const ColumnNullable*>(res_col.get());
+    ASSERT_EQ(res_nullable->size(), 5);
+    EXPECT_FALSE(res_nullable->is_null_at(0));
+    const auto& res_str = assert_cast<const ColumnString&>(res_nullable->get_nested_column());
+    EXPECT_EQ(res_str.get_data_at(0).to_string(), "AZAAA");
+    EXPECT_EQ(res_str.get_chars().size(), 5);
+    for (size_t row = 1; row < 5; ++row) {
+        EXPECT_TRUE(res_nullable->is_null_at(row));
+    }
+}
+
+TEST(function_string_test, function_overlay_nullable_no_nulls_and_only_null_test) {
+    auto str_not_null = std::make_shared<DataTypeString>();
+    auto int_not_null = std::make_shared<DataTypeInt32>();
+    auto str_nullable = make_nullable(str_not_null);
+
+    // Nullable column with zero actual NULLs (has_null == false) returns a valid ColumnNullable.
+    {
+        auto origin_nested = ColumnString::create();
+        origin_nested->insert_data("abcdef", 6);
+        auto insert_col = ColumnString::create();
+        insert_col->insert_data("XY", 2);
+
+        Block block;
+        block.insert({ColumnNullable::create(std::move(origin_nested), ColumnUInt8::create(1, 0)),
+                      str_nullable, "origin"});
+        block.insert({ColumnInt32::create(1, 3), int_not_null, "pos"});
+        block.insert({ColumnInt32::create(1, 2), int_not_null, "len"});
+        block.insert({std::move(insert_col), str_not_null, "insert"});
+
+        auto res_col = execute_overlay_block_for_test(block, str_nullable, block.rows());
+        ASSERT_NE(res_col.get(), nullptr);
+        const auto* res_nullable = assert_cast<const ColumnNullable*>(res_col.get());
+        ASSERT_EQ(res_nullable->size(), 1);
+        EXPECT_FALSE(res_nullable->is_null_at(0));
+        const auto& res_str = assert_cast<const ColumnString&>(res_nullable->get_nested_column());
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "abXYef");
+    }
+
+    // All-NULL constant argument (DataTypeNothing null literal) short-circuits to const NULL.
+    {
+        auto origin_col = ColumnString::create();
+        origin_col->insert_data("abcdef", 6);
+        origin_col->insert_data("ghijkl", 6);
+        auto len_null_type = make_nullable(std::make_shared<DataTypeNothing>());
+        auto insert_col = ColumnString::create();
+        insert_col->insert_data("X", 1);
+        insert_col->insert_data("Y", 1);
+
+        Block block;
+        block.insert({std::move(origin_col), str_not_null, "origin"});
+        block.insert({ColumnInt32::create(2, 2), int_not_null, "pos"});
+        block.insert({len_null_type->create_column_const(2, Field()), len_null_type, "len"});
+        block.insert({std::move(insert_col), str_not_null, "insert"});
+
+        auto res_col = execute_overlay_block_for_test(block, str_nullable, block.rows());
+        ASSERT_NE(res_col.get(), nullptr);
+        ASSERT_EQ(res_col->size(), 2);
+        EXPECT_TRUE(res_col->is_null_at(0));
+        EXPECT_TRUE(res_col->is_null_at(1));
+    }
+}
+
+TEST(function_string_test, function_overlay_nullable_const_and_zero_rows_test) {
+    constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+    auto str_not_null = std::make_shared<DataTypeString>();
+    auto int_not_null = std::make_shared<DataTypeInt32>();
+    auto str_nullable = make_nullable(str_not_null);
+    auto int_nullable = make_nullable(int_not_null);
+
+    // Nullable non-null constant arguments paired with a nullable column having mixed NULLs.
+    {
+        auto origin_nested = ColumnString::create();
+        origin_nested->insert_data("abcdef", 6);
+        origin_nested->insert_data("ghijkl", 6);
+        auto origin_null = ColumnUInt8::create();
+        origin_null->insert_value(0);
+        origin_null->insert_value(1);
+
+        auto pos_col = ColumnConst::create(
+                ColumnNullable::create(ColumnInt32::create(1, 3), ColumnUInt8::create(1, 0)), 2);
+        auto len_col = ColumnConst::create(
+                ColumnNullable::create(ColumnInt32::create(1, kIntMax), ColumnUInt8::create(1, 0)),
+                2);
+        auto ins_str = ColumnString::create();
+        ins_str->insert_data("Z", 1);
+        auto ins_col = ColumnConst::create(
+                ColumnNullable::create(std::move(ins_str), ColumnUInt8::create(1, 0)), 2);
+
+        Block block;
+        block.insert({ColumnNullable::create(std::move(origin_nested), std::move(origin_null)),
+                      str_nullable, "origin"});
+        block.insert({std::move(pos_col), int_nullable, "pos"});
+        block.insert({std::move(len_col), int_nullable, "len"});
+        block.insert({std::move(ins_col), str_nullable, "insert"});
+
+        auto res_col = execute_overlay_block_for_test(block, str_nullable, block.rows());
+        ASSERT_NE(res_col.get(), nullptr);
+        const auto* res_nullable = assert_cast<const ColumnNullable*>(res_col.get());
+        ASSERT_EQ(res_nullable->size(), 2);
+        EXPECT_FALSE(res_nullable->is_null_at(0));
+        EXPECT_TRUE(res_nullable->is_null_at(1));
+        const auto& res_str = assert_cast<const ColumnString&>(res_nullable->get_nested_column());
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "abZ");
+        EXPECT_EQ(res_str.get_chars().size(), 3);
+    }
+
+    // Empty block (0 rows) for both non-nullable and nullable inputs.
+    {
+        Block block;
+        block.insert({ColumnString::create(), str_not_null, "origin"});
+        block.insert({ColumnInt32::create(), int_not_null, "pos"});
+        block.insert({ColumnInt32::create(), int_not_null, "len"});
+        block.insert({ColumnString::create(), str_not_null, "insert"});
+        auto res_col = execute_overlay_block_for_test(block, str_not_null, 0);
+        ASSERT_NE(res_col.get(), nullptr);
+        EXPECT_EQ(res_col->size(), 0);
+    }
+    {
+        Block block;
+        block.insert({str_nullable->create_column(), str_nullable, "origin"});
+        block.insert({int_nullable->create_column(), int_nullable, "pos"});
+        block.insert({int_nullable->create_column(), int_nullable, "len"});
+        block.insert({str_nullable->create_column(), str_nullable, "insert"});
+        auto res_col = execute_overlay_block_for_test(block, str_nullable, 0);
+        ASSERT_NE(res_col.get(), nullptr);
+        EXPECT_EQ(res_col->size(), 0);
     }
 }
 
