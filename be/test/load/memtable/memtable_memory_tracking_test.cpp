@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/string_buffer.hpp"
 #include "core/value/quantile_state.h"
 #include "exprs/aggregate/aggregate_function_min_max.h"
@@ -47,6 +48,7 @@
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
 #include "load/memtable/memtable_flush_executor.h"
+#include "load/memtable/memtable_memory_limiter.h"
 #include "load/memtable/memtable_writer.h"
 #include "runtime/descriptors.h"
 #include "runtime/memory/global_memory_arbitrator.h"
@@ -54,6 +56,7 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
@@ -186,6 +189,49 @@ static void check_shared_quantile_release(bool sibling_first) {
 TEST(MemTableQuantileStateTest, SharedRowsAndMergedDigestUseTaskLimiter) {
     ASSERT_NO_FATAL_FAILURE(check_shared_quantile_release(true));
     ASSERT_NO_FATAL_FAILURE(check_shared_quantile_release(false));
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, LoadAndFlushSampleDetachedDigestOnce) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(MemTableQuantileStateTest, LoadAndFlushSampleDetachedDigestOnce) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-sampling", fx));
+    const auto shared = fx.load->consumption();
+    fx.table->shrink_memtable_by_agg();
+    const auto detached = fx.load->consumption() - shared;
+    ASSERT_GT(detached, 0);
+    const auto write = fx.table->mem_tracker()->consumption();
+
+    auto writer = std::make_shared<MemTableWriter>(WriteRequest {});
+    writer->_is_init = true;
+    writer->_mem_table = std::move(fx.table);
+    MemTableMemoryLimiter limiter;
+    ASSERT_TRUE(limiter.init(1LL << 30).ok());
+    limiter.register_writer(writer);
+    auto check_sample = [&] {
+        limiter.refresh_mem_tracker();
+        EXPECT_EQ(write + detached, limiter.mem_usage());
+        EXPECT_EQ(write, limiter.write_memory_usage());
+        // V1 adds this sample to the LOAD balance, which also includes the shared input.
+        EXPECT_EQ(shared + write + detached, fx.load->consumption() + limiter.write_memory_usage());
+    };
+    check_sample();
+    EXPECT_EQ(write + detached, limiter._active_mem_usage);
+    auto frozen = std::move(writer->_mem_table);
+    frozen->update_mem_type(MemType::WRITE_FINISHED);
+    writer->_freezed_mem_tables.emplace_back(frozen);
+    check_sample();
+    EXPECT_EQ(write + detached, limiter._queue_mem_usage);
+    frozen->update_mem_type(MemType::FLUSH);
+    check_sample();
+    EXPECT_EQ(write + detached, limiter._flush_mem_usage);
+    frozen.reset();
+    limiter.refresh_mem_tracker();
+    EXPECT_EQ(0, limiter.write_memory_usage());
+    EXPECT_EQ(0, limiter.mem_usage());
+    EXPECT_EQ(shared, fx.load->consumption());
 }
 
 DORIS_TEST_CONFIG(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
@@ -923,7 +969,8 @@ double read_serialized_percentile_approx(StringRef serialized) {
     return res_col->get_element(0);
 }
 
-void build_agg_state_percentile_schema(TabletSchemaPB* schema_pb) {
+void build_agg_state_schema(TabletSchemaPB* schema_pb, const std::string& function) {
+    const bool quantile = function == "quantile_union";
     schema_pb->set_keys_type(AGG_KEYS);
     testutil::add_column_pb(schema_pb, 0, "k", "INT", true, false);
     ColumnPB* agg_col = schema_pb->add_column();
@@ -932,23 +979,23 @@ void build_agg_state_percentile_schema(TabletSchemaPB* schema_pb) {
     agg_col->set_type("AGG_STATE");
     agg_col->set_is_key(false);
     agg_col->set_is_nullable(false);
-    agg_col->set_aggregation("percentile_approx");
+    agg_col->set_aggregation(function);
     agg_col->set_length(1);
     agg_col->set_index_length(0);
     agg_col->set_result_is_nullable(false);
     DataTypeFactory::instance()
-            .create_data_type(PrimitiveType::TYPE_DOUBLE, false)
+            .create_data_type(quantile ? TYPE_QUANTILE_STATE : TYPE_DOUBLE, false)
             ->to_protobuf(agg_col->mutable_agg_state_result_type());
     agg_col->set_be_exec_version(BeExecVersionManager::get_newest_version());
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < (quantile ? 1 : 2); ++i) {
         auto* arg = agg_col->add_children_columns();
         arg->set_unique_id(2 + i);
         arg->set_name("arg" + std::to_string(i));
-        arg->set_type("DOUBLE");
+        arg->set_type(quantile ? "QUANTILE_STATE" : "DOUBLE");
         arg->set_is_key(false);
         arg->set_is_nullable(false);
         arg->set_aggregation("NONE");
-        arg->set_length(8);
+        arg->set_length(quantile ? 16 : 8);
     }
 }
 
@@ -998,7 +1045,8 @@ protected:
     };
 
     MemTableBundle create_memtable(const std::string& label, const std::vector<int32_t>& keys,
-                                   const std::vector<std::string>& partials) {
+                                   const std::vector<std::string>& partials,
+                                   const std::string& function = "percentile_approx") {
         MemTableBundle bundle;
         bundle.resource_ctx = ResourceContext::create_shared();
         bundle.resource_ctx->memory_context()->set_mem_tracker(
@@ -1007,7 +1055,7 @@ protected:
                 bundle.resource_ctx->memory_context()->mem_tracker()->write_tracker();
 
         TabletSchemaPB schema_pb;
-        memtable_tdigest_test::build_agg_state_percentile_schema(&schema_pb);
+        memtable_tdigest_test::build_agg_state_schema(&schema_pb, function);
         auto schema = std::make_shared<TabletSchema>();
         schema->init_from_pb(schema_pb);
         auto agg_state_type = DataTypeFactory::instance().create_data_type(schema->column(1));
@@ -1080,6 +1128,37 @@ protected:
 DORIS_TEST_SUITE_CONFIG(MemTableAggStatePercentileTrackingTest) {
     config::crash_in_memory_tracker_inaccurate = true;
     config::enable_address_sanitizers_with_stack_trace = true;
+}
+
+TEST_F(MemTableAggStatePercentileTrackingTest, SerializedQuantileUnionStaysOnWriteTracker) {
+    auto partial = [](double sample) {
+        QuantileState state;
+        state.add_value(sample);
+        auto encoded = ColumnString::create();
+        VectorBufferWriter writer(*encoded);
+        DataTypeQuantileState::serialize_as_stream(state, writer);
+        writer.commit();
+        return encoded->get_data_at(0).to_string();
+    };
+    auto bundle = create_memtable("serialized-quantile", {7, 7}, {partial(1), partial(3)},
+                                  "quantile_union");
+    auto& table = *bundle.memtable;
+    ASSERT_EQ(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_QUANTILE_UNION,
+              table._tablet_schema->column(1).aggregation());
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0, 1};
+    ASSERT_TRUE(table.insert(&bundle.input, rows).ok());
+    table.shrink_memtable_by_agg();
+    ASSERT_EQ(1, table._row_in_blocks->size());
+    EXPECT_EQ(bundle.mem_tracker->consumption(), table.memory_usage());
+    const auto& result =
+            assert_cast<const ColumnString&>(*table._input_mutable_block.get_column_by_position(1));
+    VectorBufferReader reader(result.get_data_at(0));
+    QuantileState merged;
+    DataTypeQuantileState::deserialize_as_stream(merged, reader);
+    EXPECT_DOUBLE_EQ(1, merged.get_value_by_percentile(0));
+    EXPECT_DOUBLE_EQ(3, merged.get_value_by_percentile(1));
+    destroy_and_assert_clean(bundle);
 }
 
 TEST_F(MemTableAggStatePercentileTrackingTest, DuplicateKeyAggTracksDigestBuffersAndFlushes) {

@@ -814,9 +814,11 @@ void MemTable::_aggregate_for_flexible_partial_update_with_seq_col(
 size_t MemTable::_reclaimable_quantile_bytes() const {
     size_t bytes = 0;
     for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
-        // Serialized AGG_STATE buffers already belong to the write consumer.
-        if (_tablet_schema->column(cid).aggregation() !=
-            FieldAggregationMethod::OLAP_FIELD_AGGREGATION_QUANTILE_UNION) {
+        // AGG_STATE<quantile_union(...)> has the same aggregation name, but its
+        // serialized ColumnString belongs to the write consumer, not a native holder.
+        const auto& field = _tablet_schema->column(cid);
+        if (field.type() != FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE ||
+            field.aggregation() != FieldAggregationMethod::OLAP_FIELD_AGGREGATION_QUANTILE_UNION) {
             continue;
         }
         const IColumn* column = _input_mutable_block.get_column_by_position(cid).get();

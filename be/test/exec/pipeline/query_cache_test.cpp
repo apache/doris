@@ -35,10 +35,13 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_file.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -524,6 +527,66 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
     EXPECT_TRUE(three_st.ok()) << three_st.to_string();
     EXPECT_EQ(0, cache->get_usage());
     EXPECT_EQ(baseline, tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
+    auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
+    const auto tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto baseline = tracker->consumption();
+    // A single array_agg partial can hold hundreds of aliases of a constant argument.
+    constexpr size_t aliases = 512;
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    auto values = ColumnQuantileState::create();
+    values->get_data().assign(aliases, value);
+    auto elements = ColumnNullable::create(std::move(values), ColumnUInt8::create(aliases, 0));
+    auto array = ColumnArray::create(std::move(elements),
+                                     ColumnArray::ColumnOffsets::create(1, aliases));
+    CacheResult input;
+    auto& block = input.emplace_back(Block::create_unique());
+    block->insert({std::move(array),
+                   std::make_shared<DataTypeArray>(std::make_shared<DataTypeQuantileState>()),
+                   "a"});
+    const auto bytes = static_cast<int64_t>(block->allocated_bytes());
+    const int64_t charge = bytes + 4096 * sizeof(Centroid);
+    ASSERT_TRUE(cache->insert("array", 1, input, {0}, bytes, 0, charge).ok());
+    QueryCacheHandle old;
+    ASSERT_TRUE(cache->lookup("array", 1, &old));
+    const auto stored = tracker->consumption();
+    ASSERT_GT(stored, baseline);
+    {
+        // Allow another entry and scratch space for a single view, not 512 temporary views.
+        const auto limit = tracker->limit();
+        Defer restore {[&] { tracker->set_limit(limit); }};
+        tracker->set_limit(stored + (stored - baseline) + 4096);
+        Status status;
+        std::thread writer([&] {
+            status = cache->insert("array", 2, *old.get_cache_result(), {0}, bytes, 1, charge);
+        });
+        writer.join();
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    QueryCacheHandle updated;
+    ASSERT_TRUE(cache->lookup("array", 2, &updated));
+    EXPECT_EQ(charge, updated.get_cache_total_bytes());
+    auto rows = [](QueryCacheHandle& handle) -> const ColumnQuantileState& {
+        const auto& column = *handle.get_cache_result()->front()->get_by_position(0).column;
+        const auto& nested = assert_cast<const ColumnArray&>(column).get_data();
+        return assert_cast<const ColumnQuantileState&>(
+                assert_cast<const ColumnNullable&>(nested).get_nested_column());
+    };
+    const auto& refreshed = rows(updated);
+    ASSERT_EQ(aliases, refreshed.size());
+    EXPECT_EQ(refreshed.get_element(0)._tdigest_ptr,
+              refreshed.get_element(aliases - 1)._tdigest_ptr);
+    EXPECT_NE(refreshed.get_element(0)._tdigest_ptr, rows(old).get_element(0)._tdigest_ptr);
+    EXPECT_EQ(2 * (stored - baseline), tracker->consumption() - baseline);
 }
 
 DORIS_TEST_CONFIG(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {

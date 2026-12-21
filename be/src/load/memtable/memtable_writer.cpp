@@ -459,23 +459,25 @@ int64_t MemTableWriter::flush_pending_memtable_count() {
     return memtable_count;
 }
 
-int64_t MemTableWriter::mem_consumption(MemType mem) {
-    if (!_is_init) {
-        // This method may be called before this writer is initialized.
-        // So _flush_token may be null.
-        return 0;
+MemTableWriter::MemoryUsage MemTableWriter::memory_usage() {
+    MemoryUsage usage;
+    // Sample each table once: the active table can move into the flush queue
+    // between two separate scans, and queued tables can start flushing.
+    std::lock_guard<std::mutex> l(_mem_table_ptr_lock);
+    auto sample = [&](MemTable& table) {
+        const auto write = table.write_memory_usage();
+        usage.write_bytes += write;
+        usage.by_type[table.get_mem_type()] += write + table.task_memory_usage();
+    };
+    if (_mem_table) {
+        sample(*_mem_table);
     }
-    int64_t mem_usage = 0;
-    {
-        std::lock_guard<std::mutex> l(_mem_table_ptr_lock);
-        for (const auto& mem_table : _freezed_mem_tables) {
-            auto mem_table_sptr = mem_table.lock();
-            if (mem_table_sptr != nullptr && mem_table_sptr->get_mem_type() == mem) {
-                mem_usage += mem_table_sptr->memory_usage();
-            }
+    for (const auto& weak : _freezed_mem_tables) {
+        if (auto table = weak.lock()) {
+            sample(*table);
         }
     }
-    return mem_usage;
+    return usage;
 }
 
 int64_t MemTableWriter::active_memtable_mem_consumption() {

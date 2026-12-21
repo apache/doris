@@ -21,6 +21,7 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gen_cpp/types.pb.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -82,7 +83,12 @@ public:
     Status cancel();
     Status cancel_with_status(const Status& st);
 
-    int64_t mem_consumption(MemType mem);
+    struct MemoryUsage {
+        std::array<int64_t, MemType::FLUSH + 1> by_type {};
+        int64_t write_bytes = 0;
+    };
+    MemoryUsage memory_usage();
+    int64_t mem_consumption(MemType mem) { return memory_usage().by_type[mem]; }
     int64_t active_memtable_mem_consumption();
     int64_t flush_pending_memtable_count();
 

@@ -183,9 +183,9 @@ public:
     ~MemTable();
 
     int64_t tablet_id() const { return _tablet_id; }
-    size_t memory_usage() const {
-        return _mem_tracker->consumption() + _quantile_bytes.load(std::memory_order_relaxed);
-    }
+    int64_t write_memory_usage() const { return _mem_tracker->consumption(); }
+    int64_t task_memory_usage() const { return _quantile_bytes.load(std::memory_order_relaxed); }
+    size_t memory_usage() const { return write_memory_usage() + task_memory_usage(); }
     size_t get_flush_reserve_memory_size() const;
     // insert tuple from (row_pos) to (row_pos+num_rows)
     Status insert(const Block* block, const TabletAddRowsPayload& rows);

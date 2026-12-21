@@ -98,11 +98,14 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     }
 
     CacheResult cache_result;
+    // Incremental refresh copies pinned cache rows. Share their pending views while
+    // staging, before own_cache_digests replaces them with independent snapshots.
+    QuantileState::CacheViews staging_views;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
         ScopedMutableBlock scoped_mutable_block(cache_result.back().get());
         auto& mutable_block = scoped_mutable_block.mutable_block();
-        RETURN_IF_ERROR(mutable_block.merge(*block_data));
+        RETURN_IF_ERROR(staging_views.merge(mutable_block, *block_data));
     }
 
     // Charge each retained digest once to the entry, including aliases across blocks.
