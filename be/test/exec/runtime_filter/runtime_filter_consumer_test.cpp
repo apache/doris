@@ -123,6 +123,9 @@ TEST_F(RuntimeFilterConsumerTest, timeout_aquire) {
             RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer));
     producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
 
+    auto dep = Dependency::create_shared(0, 0, "filter");
+    auto timer = consumer->create_filter_timer(dep);
+    timer->call_timeout();
     std::vector<RuntimeFilterExprPtr> push_exprs;
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(consumer->acquire_expr(push_exprs));
     ASSERT_EQ(push_exprs.size(), 0);

@@ -66,10 +66,9 @@ Status RuntimeFilterConsumer::acquire_expr(std::vector<RuntimeFilterExprPtr>& pu
     if (_rf_state == State::READY) {
         RETURN_IF_ERROR(_apply_ready_expr(push_exprs));
     }
-    // A short-circuited probe opens its source without waiting for publication.
-    if (_rf_state != State::APPLIED && _rf_state != State::TIMEOUT &&
-        (_filter_timer.empty() ||
-         !std::ranges::all_of(_filter_timer, &RuntimeFilterTimer::wait_bypassed))) {
+    // A timerless receiver or a short-circuited probe opens without waiting for publication.
+    if (_rf_state == State::NOT_READY &&
+        !std::ranges::all_of(_filter_timer, &RuntimeFilterTimer::wait_bypassed)) {
         _set_state(State::TIMEOUT);
     }
     return Status::OK();
