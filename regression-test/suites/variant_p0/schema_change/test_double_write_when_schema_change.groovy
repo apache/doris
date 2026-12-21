@@ -121,8 +121,19 @@ suite("double_write_schema_change_with_variant", "nonConcurrent") {
     // and always exercise at least one write to the final TEXT column.
     int writesAfterAlter = Math.max(1, 6 - writesDuringAlter)
     writesAfterAlter.times { sql insert_sql }
-    assertEquals((writesDuringAlter + writesAfterAlter) as long,
-            sql("select count(*) from github_events where k = 1 and cast(v['id'] as bigint) = 25061216922")[0][0])
+    // INSERT can return COMMITTED before publish. Check all markers, including those outside LIMIT 10.
+    long expectedRows = writesDuringAlter + writesAfterAlter
+    def counts
+    awaitUntil(30, 0.2) {
+        counts = sql("""
+            select count(*), count(case when change_column = '123111' then 1 end)
+            from github_events
+            where k = 1 and cast(v['id'] as bigint) = 25061216922
+        """)[0]
+        counts[0] >= expectedRows
+    }
+    assertEquals(expectedRows, counts[0])
+    assertEquals(expectedRows, counts[1])
     qt_sql "select v['type'], v['id'], v['created_at'] from ${table_name} where cast(v['id'] as bigint) != 25061216922 order by k, cast(v['id'] as bigint), cast(v['payload']['commits'] as string) limit 10"
 
     sql "set enable_two_phase_read_opt = false"
