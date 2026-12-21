@@ -165,6 +165,20 @@ class OutFileS3ResourceTest extends TestWithFeService {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"", "csv.gz", "data_v1-2"})
+    void preservesValidFileSuffixes(String suffix) throws Exception {
+        OutFileClause clause = analyze(DESTINATION, "csv", Map.of("s3.resource", "role_store", "file_suffix", suffix));
+        Assertions.assertEquals(suffix, clause.toSinkOptions().getFileSuffix());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"csv?x", "csv#x", "csv/part", "csv\\part", ".csv", "csv.", "csv..gz"})
+    void rejectsInvalidFileSuffixes(String suffix) {
+        assertRejected(DESTINATION, Map.of("s3.resource", "role_store", "file_suffix", suffix),
+                "Invalid file_suffix for s3.resource");
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"s3.endpoint", "AWS_ENDPOINT", "access_key", "AWS_SECRET_KEY",
             "s3.role_arn", "provider", "use_path_style", "broker.name", "fs.hdfs.support"})
     void rejectsOverridesAndAliases(String property) {

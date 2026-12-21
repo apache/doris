@@ -78,13 +78,23 @@ suite("test_outfile_s3_resource", "p0") {
             "s3.credentials_provider_type" = "ENVIRONMENT",
             "s3_validity_check" = "false", ${helper.storageProperties()})"""
         sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + 'part')}"
-            PROPERTIES ("s3.resource" = "${spacedResource}", "success_file_name" = "_SUCCESS")"""
+            PROPERTIES ("s3.resource" = "${spacedResource}", "file_suffix" = "", "success_file_name" = "_SUCCESS")"""
         def spacedKeys = helper.keys(spaced)
         assertTrue(spacedKeys.contains(spaced + "part_SUCCESS"))
         assertTrue(spacedKeys.any { it.endsWith(".csv") })
 
         def deleteConfig = sql "ADMIN SHOW FRONTEND CONFIG LIKE 'enable_delete_existing_files'"
-        if (deleteConfig[0][1].toBoolean()) {
+        def deleteEnabled = deleteConfig[0][1].toBoolean()
+        // Reusing the same prefix makes an accidental cleanup visible in the previous export.
+        test {
+            sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + 'part')}" PROPERTIES (
+                "s3.resource" = "${spacedResource}", "file_suffix" = "csv?x",
+                "delete_existing_files" = "${deleteEnabled}")"""
+            exception "Invalid file_suffix for s3.resource"
+        }
+        assertEquals(spacedKeys.toSet(), helper.keys(spaced).toSet())
+
+        if (deleteEnabled) {
             // Collapsing the extra slash would erase the marker created by the preceding export.
             test {
                 sql """SELECT 1 INTO OUTFILE "${helper.uri(spaced + '/part')}"
