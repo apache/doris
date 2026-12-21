@@ -28,6 +28,7 @@
 #include <memory>
 #include <sstream>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include "common/cast_set.h"
@@ -2008,10 +2009,6 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
 
     const auto* root = data_path.front();
     const auto field_column_id = format::LocalColumnId(root->file_local_id());
-    // The whole ancestor is read for its NULLs, so a marked timestamp leaf inside it, such as an
-    // INT96 timestamptz sibling of the missing key, needs its marker as well.
-    RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
-            equality_delete_root_projection(*root)));
     const auto block_position = request->local_positions.at(field_column_id).value();
     VExprSPtr ancestor_expr;
     RETURN_IF_ERROR(build_equality_delete_key_expr(data_path, block_position, &ancestor_expr));
@@ -2025,6 +2022,9 @@ Status IcebergTableReader::_build_missing_equality_delete_key_expr(
 
 Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
+    // A composite key may use many siblings, including the ancestors of missing fields.
+    // Request their full root once, even if a partial output projection already exists.
+    std::unordered_set<int32_t> predicate_roots;
     for (const auto& filter : _equality_delete_filters) {
         DCHECK_EQ(filter.field_ids.size(), filter.key_types.size());
         DCHECK_EQ(filter.field_ids.size(), filter.delete_key_types.size());
@@ -2044,6 +2044,12 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
             bool complete_path = false;
             RETURN_IF_ERROR(
                     _find_equality_delete_data_field(filter, idx, &data_path, &complete_path));
+            if (!data_path.empty() &&
+                predicate_roots.insert(data_path.front()->file_local_id()).second) {
+                // Hidden keys have no output mapping to carry INT96 markers to the file reader.
+                RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
+                        equality_delete_root_projection(*data_path.front())));
+            }
             VExprSPtr key_expr;
             DataTypePtr comparison_type;
             if (!complete_path) {
@@ -2053,14 +2059,6 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
             } else {
                 const auto* root = data_path.front();
                 const auto field_column_id = format::LocalColumnId(root->file_local_id());
-                // A hidden key, like the missing key's ancestor above and the delete file's keys,
-                // has no ColumnMapping to carry the timestamp marker annotate_file_schema() put on
-                // its file column. Without it Parquet decodes an INT96 timestamptz key as
-                // DATETIMEV2 while the key expression below, built from the annotated file schema,
-                // expects TIMESTAMPTZ. A projected key, or a projected ancestor of a missing key,
-                // moves into the predicate columns and must keep the marker its mapping carried.
-                RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
-                        equality_delete_root_projection(*root)));
                 const auto block_position = request->local_positions.at(field_column_id).value();
                 RETURN_IF_ERROR(
                         build_equality_delete_key_expr(data_path, block_position, &key_expr));
@@ -2107,8 +2105,10 @@ Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteF
     DORIS_CHECK(comparison_types.size() == filter.delete_key_types.size());
     std::ostringstream cache_key;
     cache_key << filter.cache_key << ":compare";
+    // Decimal names omit storage width. ORC and Parquet can hash the same decimal
+    // using different byte widths, so their converted delete blocks cannot be shared.
     for (const auto& type : comparison_types) {
-        cache_key << ':' << type->get_name();
+        cache_key << ':' << static_cast<int>(type->get_primitive_type()) << ':' << type->get_name();
     }
     Status convert_status = Status::OK();
     auto* cached_filter = _split_cache->get<EqualityDeleteFilter>(
@@ -2389,21 +2389,18 @@ Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDe
 
     auto request = std::make_shared<format::FileScanRequest>();
     format::FileScanRequestBuilder request_builder(request.get());
+    Block file_block_template;
     for (const auto& path : delete_paths) {
         DORIS_CHECK(!path.empty());
-        RETURN_IF_ERROR(request_builder.add_non_predicate_column(
-                equality_delete_root_projection(*path.front())));
-    }
-    Block file_block_template;
-    std::vector<const format::ColumnDefinition*> roots(request->local_positions.size());
-    for (const auto& path : delete_paths) {
         const auto* root = path.front();
-        const auto position =
-                request->local_positions.at(format::LocalColumnId(root->file_local_id()));
-        roots[position.value()] = root;
-    }
-    for (const auto* root : roots) {
-        DORIS_CHECK(root != nullptr);
+        // All keys under a struct share one full projection and one file block position.
+        if (request->local_positions.contains(format::LocalColumnId(root->file_local_id()))) {
+            continue;
+        }
+        RETURN_IF_ERROR(
+                request_builder.add_non_predicate_column(equality_delete_root_projection(*root)));
+        DCHECK_EQ(request->local_positions.at(format::LocalColumnId(root->file_local_id())).value(),
+                  file_block_template.columns());
         file_block_template.insert({root->type->create_column(), root->type, root->name});
     }
 

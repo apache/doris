@@ -6711,19 +6711,22 @@ TEST(IcebergV2ReaderTest, MarkedTimestampPredicateMatchesUnprunedRows) {
             split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}));
             ASSERT_TRUE(reader.prepare_split(split).ok());
             bool eos = false;
+            size_t rows_before_residual = 0;
             std::vector<std::string> ids;
             while (!eos) {
                 Block block = build_table_block(columns);
                 auto status = reader.get_block(&block, &eos);
                 ASSERT_TRUE(status.ok()) << status;
                 if (block.rows() == 0) continue;
-                // The reference path gives the file reader no predicate at all.
+                rows_before_residual += block.rows();
                 apply_final_conjuncts(&block, predicates);
                 for (size_t row = 0; row < block.rows(); ++row) {
                     ids.push_back(
                             columns[1].type->to_string(*block.get_by_position(1).column, row));
                 }
             }
+            // Reapplying the residual alone would hide a predicate demoted by localization.
+            EXPECT_EQ(rows_before_residual, push ? 1U : 2U);
             EXPECT_EQ(ids, std::vector<std::string>({"2"}));
             ASSERT_TRUE(reader.close().ok());
         }

@@ -1989,32 +1989,29 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
     return Status::OK();
 }
 
-static bool has_timestamp_semantics(const ColumnDefinition& column) {
-    return column.timestamp_is_adjusted_to_utc.has_value() ||
-           std::ranges::any_of(column.children, has_timestamp_semantics);
-}
-
 void attach_timestamp_semantics(const std::optional<bool>& timestamp_is_adjusted_to_utc,
                                 const std::vector<ColumnDefinition>& file_children,
                                 LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     projection->timestamp_is_adjusted_to_utc = timestamp_is_adjusted_to_utc;
+    if (file_children.empty()) {
+        return;
+    }
+    const auto positions = projection->child_positions();
     for (const auto& file_child : file_children) {
-        auto child_it =
-                std::ranges::find_if(projection->children, [&](const LocalColumnIndex& child) {
-                    return child.local_id() == file_child.local_id;
-                });
-        if (child_it == projection->children.end()) {
-            // Full/hidden mappings can omit child_mappings when their types already match.
-            // Recover overrides from the annotated file schema without widening partial reads.
-            if (!projection->project_all_children || !has_timestamp_semantics(file_child)) {
-                continue;
+        const auto it = positions.find(file_child.local_id);
+        if (it != positions.end()) {
+            attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
+                                       &projection->children[it->second]);
+        } else if (projection->project_all_children) {
+            // Discover marked descendants in one pass without widening partial projections.
+            auto child = LocalColumnIndex::local(file_child.local_id);
+            attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
+                                       &child);
+            if (child.timestamp_is_adjusted_to_utc.has_value() || !child.children.empty()) {
+                projection->children.push_back(std::move(child));
             }
-            projection->children.push_back(LocalColumnIndex::local(file_child.local_id));
-            child_it = std::prev(projection->children.end());
         }
-        attach_timestamp_semantics(file_child.timestamp_is_adjusted_to_utc, file_child.children,
-                                   &*child_it);
     }
 }
 
