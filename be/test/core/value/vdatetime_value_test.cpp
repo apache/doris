@@ -421,6 +421,21 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero
     config::allow_zero_date = old_allow_zero_date;
 }
 
+TEST(VDateTimeValueTest, ParseNumericDateFields) {
+    DateV2Value<DateV2ValueType> date;
+    auto parse = [&](std::string_view format, std::string_view input) {
+        return date.from_date_format_str(format.data(), format.size(), input.data(), input.size());
+    };
+    ASSERT_TRUE(parse("%Y%m%d", "20240229"));
+    EXPECT_EQ("2024-02-29", date.to_string());
+    ASSERT_TRUE(parse("%Y-%c-%e", "69-2-3"));
+    EXPECT_EQ("2069-02-03", date.to_string());
+    ASSERT_TRUE(parse("%y-%m-%D", "70-+2-3rd"));
+    EXPECT_EQ("1970-02-03", date.to_string());
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-2x-03"));
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-02-+"));
+}
+
 TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
     uint16_t year = 2022;
     uint8_t month = 5;
