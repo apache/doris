@@ -176,8 +176,9 @@ public:
 private:
     friend class TestVerticalSegmentWriter;
     void _abandon_index_staging();
+    bool _is_first_sort_column(uint32_t cid, const TabletSchema& schema);
     void _init_column_meta(ColumnMetaPB* meta, uint32_t column_id, const TabletColumn& column,
-                           const ColumnWriterOptions& opts);
+                           const ColumnWriterOptions& opts, bool first_sort_column = false);
     // pos is the column's place in the open group, which is what the column
     // writers are indexed by; cid is its schema column id, which only the
     // footer meta records.

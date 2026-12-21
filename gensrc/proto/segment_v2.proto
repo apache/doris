@@ -43,6 +43,7 @@ enum EncodingTypePB {
     PLAIN_ENCODING_V2 = 8; // Binary plain with varuint length prefix
     PLAIN_ENCODING_V3 = 9; // Binary plain with contiguous data + contiguous varuint lengths trailer
     SPARSE_ENCODING = 10; // Per-page sparse layout; payload uses sparse_value_encoding
+    BLOCK_FOR_ENCODING = 11; // Fixed-width FoR blocks, expanded to a plain page on read
 }
 
 enum CompressionTypePB {

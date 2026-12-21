@@ -70,7 +70,9 @@
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/scoped_storage_page_cache.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -714,8 +716,10 @@ std::vector<PageFormatCase> page_format_cases(const TypeSpec& spec, FieldType ty
             continue;
         }
         if (encoding != DICT_ENCODING) {
-            cases.push_back({fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding,
-                             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2});
+            const auto format = encoding == BLOCK_FOR_ENCODING ? TABLET_STORAGE_FORMAT_V3
+                                                               : TABLET_STORAGE_FORMAT_V2;
+            cases.push_back(
+                    {fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding, format});
             continue;
         }
         cases.push_back({fmt::format("{}_dict_plain_words", spec.name), encoding,
@@ -932,7 +936,8 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
 // runs. Checks that both hold the rows written.
 Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
                         const std::string& path, const IColumn& prototype,
-                        ColumnPtr* decoded = nullptr) {
+                        ColumnPtr* decoded = nullptr,
+                        OlapReaderStatistics* cached_read_stats = nullptr) {
     io::FileReaderSPtr file_reader;
     RETURN_IF_ERROR(io::global_local_filesystem()->open_file(path, &file_reader));
     ColumnReaderOptions reader_options;
@@ -944,7 +949,8 @@ Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
     RETURN_IF_ERROR(reader->new_iterator(&iterator, &input.column));
     OlapReaderStatistics stats;
     ColumnIteratorOptions iterator_options;
-    iterator_options.stats = &stats;
+    iterator_options.stats = cached_read_stats ? cached_read_stats : &stats;
+    iterator_options.use_page_cache = cached_read_stats != nullptr;
     iterator_options.file_reader = file_reader.get();
     RETURN_IF_ERROR(iterator->init(iterator_options));
     RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
@@ -1242,6 +1248,35 @@ TEST_F(PageFormatTest, EveryRegisteredStorageTypeHasASpec) {
     }
 }
 
+TEST_F(PageFormatTest, BlockForCachedAndUncachedNullableReads) {
+    ScopedStoragePageCache cache;
+    const auto* spec = std::ranges::find(kTypeSpecs, "int", &TypeSpec::name);
+    ASSERT_NE(kTypeSpecs.end(), spec);
+    auto input = create_input(*spec);
+    ASSERT_TRUE(input.has_value()) << input.error();
+    for (auto codec : {LZ4F, ZSTD}) {
+        SCOPED_TRACE(CompressionTypePB_Name(codec));
+        const std::string path = fmt::format("{}/block_for_cache_{}.dat", kTestDir, int(codec));
+        auto written = write_column({.name = "int_block_for",
+                                     .encoding = BLOCK_FOR_ENCODING,
+                                     .storage_format = TABLET_STORAGE_FORMAT_V3},
+                                    input.value(), path, codec);
+        ASSERT_TRUE(written.has_value()) << written.error();
+        ASSERT_GT(written->data_pages.size(), 1);
+        // Disabling FoR writes during an upgrade must leave existing pages readable.
+        const bool saved = config::enable_sort_key_block_for;
+        Defer restore([&] { config::enable_sort_key_block_for = saved; });
+        config::enable_sort_key_block_for = false;
+        const auto& values = *input->data.column;
+        ASSERT_TRUE(verify_read_back(*input, *written, path, values).ok());
+        OlapReaderStatistics cold, warm;
+        ASSERT_TRUE(verify_read_back(*input, *written, path, values, nullptr, &cold).ok());
+        ASSERT_TRUE(verify_read_back(*input, *written, path, values, nullptr, &warm).ok());
+        EXPECT_GE(warm.cached_pages_num, written->data_pages.size());
+        EXPECT_LT(warm.compressed_bytes_read, cold.compressed_bytes_read);
+    }
+}
+
 // Each page encoding has a golden file holding, column after column, the pages the column writer
 // wrote with it as they are on disk: the encoded values, the null map, the page footer and the
 // checksum. layout.txt lists the pages. Changing these bytes changes the on-disk format; regenerate
@@ -1447,7 +1482,7 @@ TEST_F(PageFormatTest, SparsePagesRoundTripAndMixWithRegularPages) {
 TEST_F(PageFormatTest, SparseNullableBlockBoundaries) {
     ASSERT_TRUE(config::enable_sparse_page_encoding);
     for (const auto& spec : kTypeSpecs) {
-        if (spec.name != "double" && spec.name != "string") {
+        if (spec.name != "double" && spec.name != "string" && spec.name != "int") {
             continue;
         }
         auto source = create_input(spec);
@@ -1467,14 +1502,20 @@ TEST_F(PageFormatTest, SparseNullableBlockBoundaries) {
                 }
             }
             input.data.column = std::move(data);
+            // A sparse null map must preserve the leading INT sort key's FoR payload.
+            const bool first_sort_column = spec.name == "int";
             PageFormatCase page_case {
                     std::string(spec.name),
-                    EncodingInfo::resolve_default_encoding(TABLET_STORAGE_FORMAT_V3, input.column),
+                    EncodingInfo::resolve_default_encoding(TABLET_STORAGE_FORMAT_V3, input.column,
+                                                           first_sort_column),
                     TABLET_STORAGE_FORMAT_V3};
             auto path = fmt::format("{}/sparse_blocks_{}_{}", kTestDir, spec.name, rows);
             auto written = write_column(page_case, input, path, NO_COMPRESSION, 1 << 20, rows);
             ASSERT_TRUE(written.has_value()) << written.error();
             ASSERT_EQ(written->meta.encoding(), SPARSE_ENCODING);
+            if (first_sort_column) {
+                EXPECT_EQ(written->meta.sparse_value_encoding(), BLOCK_FOR_ENCODING);
+            }
             ASSERT_EQ(written->data_pages.size(), 1);
             const auto footer = data_footer(written->data_pages.front());
             EXPECT_EQ(footer.sparse_positions_size(),

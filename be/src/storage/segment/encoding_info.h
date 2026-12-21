@@ -69,7 +69,8 @@ public:
     // encoding decision through this helper. Centralizing it here means future
     // per-storage-format or per-column encoding policy lives in one place.
     static EncodingTypePB resolve_default_encoding(TabletStorageFormatPB storage_format,
-                                                   const TabletColumn& column);
+                                                   const TabletColumn& column,
+                                                   bool first_sort_column = false);
 
     Status create_page_builder(const PageBuilderOptions& opts, PageBuilder** builder) const {
         return _create_builder_func(opts, builder);
