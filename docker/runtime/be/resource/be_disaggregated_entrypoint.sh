@@ -64,6 +64,27 @@ TLS_CERTIFICATE_PATH=
 #tls_ca_certificate_path specify the path of root ca.
 TLS_CA_CERTIFICATE_PATH=
 
+# The global option files still apply. Read the user's options before the
+# management password so that a stale default cannot replace the mounted one.
+# Only this child skips the implicit second read of the home and login files.
+management_options() {
+    local password=${DB_ADMIN_PASSWD//\\/\\\\}
+    password=${password//\"/\\\"}
+    password=${password//$'\n'/\\n}
+    password=${password//$'\r'/\\r}
+    if [[ -n "$HOME" && -r "$HOME/.my.cnf" ]]; then
+        printf '!include %s/.my.cnf\n' "$HOME"
+    fi
+    printf '[client]\npassword="%s"\n' "$password"
+}
+
+management_mysql() {
+    # Use a pipe so neither process arguments nor a temporary file contain
+    # the password. Keep the file descriptor open through timeout.
+    HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/disabled timeout 15 mysql \
+        --defaults-extra-file=<(management_options) --user="$DB_ADMIN_USER" "$@"
+}
+
 log_stderr()
 {
     echo "[`date`] $@" >&2
@@ -139,7 +160,7 @@ show_backends_with_tls(){
     log_stderr "[info] use root no password show backends result $backends ."
     if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show backends."
-        backends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e 'SHOW BACKENDS;'`
+        backends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
     fi
 
     echo "$backends"
@@ -152,7 +173,7 @@ show_backends_with_no_tls(){
     log_stderr "[info] use root no password show backends result $backends ."
     if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show backends."
-        backends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e 'SHOW BACKENDS;'`
+        backends=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
     fi
 
     echo "$backends"
@@ -174,7 +195,7 @@ show_frontends_with_no_tls()
     log_stderr "[info] use root no password show frontends result $frontends ."
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and passwore that configured to show frontends."
-        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;'`
+        frontends=`management_mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
     fi
 
     echo "$frontends"
@@ -187,7 +208,7 @@ show_frontends_with_tls()
     log_stderr "[info] use root no password show frontends result $frontends ."
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show frontends."
-        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;'`
+        frontends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
     fi
 
     echo "$frontends"
@@ -273,41 +294,17 @@ parse_tls_connection_variables()
     TLS_CA_CERTIFICATE_PATH=$(parse_confval_from_conf "tls_ca_certificate_path")
 }
 
-get_compute_group_name_with_tls()
-{
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    local compute_group_name
-    if [[ "x$DB_ADMIN_PASSWD" == "x" ]]; then
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --fe-host "${fe_host}" --user $DB_ADMIN_USER --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    else
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}"  --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --fe-host "${fe_host}" --user $DB_ADMIN_USER --password $DB_ADMIN_PASSWD --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    fi
-    echo $compute_group_name
-}
-
-get_compute_group_name_with_no_tls()
-{
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    local compute_group_name
-    if [[ "x$DB_ADMIN_PASSWD" == "x" ]]; then
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --fe-host "${fe_host}" --user $DB_ADMIN_USER --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    else
-        compute_group_name=`./dorisctl get node "${pod_0_fqdn}" --fe-host "${fe_host}" --user $DB_ADMIN_USER --password $DB_ADMIN_PASSWD --query-port $FE_QUERY_PORT -o custom-columns=tag.compute_group_name`
-    fi
-    echo $compute_group_name
-}
-
 get_compute_group_name_use_ctl()
 {
-    local pod_0_fqdn=$1
-    local fe_host=$2
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        get_compute_group_name_with_tls "$pod_0_fqdn" "$fe_host"
-    else
-        get_compute_group_name_with_no_tls "$pod_0_fqdn" "$fe_host"
+    local pod_0_fqdn=$1 fe_host=$2
+    local -a options=(--fe-host "$fe_host" --user "$DB_ADMIN_USER" --query-port "$FE_QUERY_PORT")
+    if [[ -n "$DB_ADMIN_PASSWD" ]]; then
+        options+=(--password="$DB_ADMIN_PASSWD")
     fi
+    if [[ "$ENABLE_TLS" == true ]]; then
+        options+=(--ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH")
+    fi
+    "${DORIS_ROOT}/dorisctl" get node "$pod_0_fqdn" "${options[@]}" -o custom-columns=tag.compute_group_name
 }
 
 # get compute group name use the file that contains the statefulset and compute_group_id response, if not exists, use config `COMPUTE_GROUP_CONFIG`.
@@ -333,14 +330,15 @@ function get_compute_group_name()
     local pod_name=`echo $MY_HOSTNAME | awk -F'.' '{print $1}'`
     local pod_0_name=${STATEFULSET_NAME}"-0"
     local pod_0_fqdn=`echo $MY_HOSTNAME | sed "s|${pod_name}|${pod_0_name}|g"`
-    local compute_group_name=$(get_compute_group_name_use_ctl "$pod_0_fqdn" "$fe_host")
-    if [[ "x$compute_group_name" != "x" ]];then
-        log_stderr "use the first deployed pod's fqdn find the compute group name ${compute_group_name} ."
-        COMPUTE_GROUP_NAME=${compute_group_name}
-    else
-       log_stderr "get compute group name failed, use the config value, if first deploying may be waiting the first pod ready."
-       return 1
+    local compute_group_name
+    # Older dorisctl versions print usage or connection errors on stdout
+    # and exit successfully. Never pass those messages to ADD BACKEND.
+    if ! compute_group_name=$(get_compute_group_name_use_ctl "$pod_0_fqdn" "$fe_host") ||
+       [[ ! "$compute_group_name" =~ ^[[:alnum:]_.-]+$ ]]; then
+        log_stderr "[warn] Failed to resolve the compute group of $pod_0_fqdn. Waiting for the first node."
+        return 1
     fi
+    COMPUTE_GROUP_NAME=$compute_group_name
     return 0
 }
 
@@ -393,7 +391,7 @@ add_self_as_backend_with_no_tls()
     add_result=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
@@ -410,7 +408,7 @@ add_self_as_backend_with_tls()
     add_result=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"

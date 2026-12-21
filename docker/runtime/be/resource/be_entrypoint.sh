@@ -58,6 +58,27 @@ TLS_CERTIFICATE_PATH=
 TLS_CA_CERTIFICATE_PATH=
 WORKLOAD_GROUP_PATH="/sys/fs/cgroup/cpu/doris"
 
+# The global option files still apply. Read the user's options before the
+# management password so that a stale default cannot replace the mounted one.
+# Only this child skips the implicit second read of the home and login files.
+management_options() {
+    local password=${DB_ADMIN_PASSWD//\\/\\\\}
+    password=${password//\"/\\\"}
+    password=${password//$'\n'/\\n}
+    password=${password//$'\r'/\\r}
+    if [[ -n "$HOME" && -r "$HOME/.my.cnf" ]]; then
+        printf '!include %s/.my.cnf\n' "$HOME"
+    fi
+    printf '[client]\npassword="%s"\n' "$password"
+}
+
+management_mysql() {
+    # Use a pipe so neither process arguments nor a temporary file contain
+    # the password. Keep the file descriptor open through timeout.
+    HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/disabled timeout 15 mysql \
+        --defaults-extra-file=<(management_options) --user="$DB_ADMIN_USER" "$@"
+}
+
 log_stderr()
 {
     echo "[`date`] $@" >&2
@@ -187,7 +208,7 @@ show_backends_with_no_tls(){
     log_stderr "[info] [NO-TLS] show backends result $backends ."
     if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show backends."
-        backends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e 'SHOW BACKENDS;'`
+        backends=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
     fi
 
     echo "$backends"
@@ -199,7 +220,7 @@ show_backends_with_tls(){
     log_stderr "[info] [TLS] show backends result $backends ."
     if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show backends."
-        backends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e 'SHOW BACKENDS;'`
+        backends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
     fi
 
     echo "$backends"
@@ -222,7 +243,7 @@ show_frontends_with_no_tls()
     log_stderr "[info] [NO-TLS] show frontends result $frontends ."
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and passwore that configured to show frontends."
-        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;'`
+        frontends=`management_mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
     fi
 
     echo "$frontends"
@@ -235,7 +256,7 @@ show_frontends_with_tls()
     log_stderr "[info] [TLS] show frontends result $frontends ."
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "[info] use username and password that configured to show frontends."
-        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;'`
+        frontends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
     fi
 
     echo "$frontends"
@@ -332,7 +353,7 @@ add_self_as_backend_with_no_tls()
     add_result=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
@@ -350,7 +371,7 @@ add_self_as_backend_with_tls()
     add_result=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e "$add_sql" 2>&1`
     add_status=$?
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        add_result=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "$add_sql" 2>&1`
+        add_result=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e "$add_sql" 2>&1`
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
