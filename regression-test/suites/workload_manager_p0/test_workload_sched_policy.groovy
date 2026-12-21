@@ -209,6 +209,7 @@ suite("test_workload_sched_policy") {
     def policy = sql "SELECT * FROM information_schema.workload_policy WHERE name='test_mixed_policy'"
     assertTrue(policy.size() > 0, "Policy should be created successfully")
 
+    waitForWorkloadGroup("policy_group_be")
     // 5. Smoke check the test user can run in the workload group. This is not intended to trigger
     //    cancel_query; the policy creation above is the behavior covered by this case.
     connect('test_policy_user_be', '12345', context.config.jdbcUrl) {

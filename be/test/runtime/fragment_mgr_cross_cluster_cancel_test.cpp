@@ -87,20 +87,87 @@ protected:
         return query_options;
     }
 
+    static TPipelineFragmentParams _make_fragment_params(int64_t id) {
+        TNetworkAddress fe;
+        fe.hostname = "fe-a";
+        fe.port = 9030;
+        TPipelineFragmentParams params;
+        params.query_id.__set_lo(id);
+        params.__set_coord(fe);
+        params.__set_current_connect_fe(fe);
+        params.__set_query_options(_make_min_query_options(123));
+        params.__set_desc_tbl(_make_min_desc_tbl());
+        return params;
+    }
+
     RuntimeQueryStatisticsMgr _statistics_mgr;
     ExecEnv _exec_env;
 };
 
+TEST_F(FragmentMgrCrossClusterCancelTest, RequireLocalMatchForRequestedWorkloadGroups) {
+    auto params = _make_fragment_params(42);
+    TPipelineWorkloadGroup requested;
+    requested.__set_id(10001);
+    params.__set_workload_groups({requested});
+
+    auto* mgr = _exec_env.fragment_mgr();
+    std::shared_ptr<QueryContext> query_ctx;
+    auto create = [&] {
+        return mgr->_get_or_create_query_ctx(params, {}, QuerySource::INTERNAL_FRONTEND, query_ctx);
+    };
+    auto status = create();
+    ASSERT_TRUE(status.is<ErrorCode::NOT_FOUND>()) << status.to_string();
+    EXPECT_NE(status.to_string().find("10001"), std::string::npos);
+    EXPECT_EQ(nullptr, query_ctx);
+    EXPECT_EQ(nullptr, mgr->get_query_ctx(params.query_id));
+    std::vector<std::shared_ptr<ResourceContext>> registered;
+    _statistics_mgr.get_tasks_resource_context(registered);
+    EXPECT_TRUE(registered.empty());
+
+    // A query spanning compute groups sends one candidate per group. Only one is local.
+    requested.__set_name("wg_a");
+    TPipelineWorkloadGroup other;
+    other.__set_id(10002);
+    other.__set_name("wg_a");
+    params.__set_workload_groups({other, requested});
+    ASSERT_TRUE(create().is<ErrorCode::NOT_FOUND>());
+    auto local = _exec_env.workload_group_mgr()->get_or_create_workload_group(
+            {.id = 10001, .name = "wg_a"});
+    // A stale ID must not pick up a different group with the same name.
+    params.__set_workload_groups({other});
+    ASSERT_TRUE(create().is<ErrorCode::NOT_FOUND>());
+    params.__set_workload_groups({other, requested});
+    status = create();
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_NE(nullptr, query_ctx);
+    EXPECT_EQ(local, query_ctx->workload_group());
+}
+
+TEST_F(FragmentMgrCrossClusterCancelTest, UseLocalNormalBeforeFirstPublication) {
+    auto params = _make_fragment_params(43);
+    auto check_normal = [&] {
+        std::shared_ptr<QueryContext> query_ctx;
+        auto status = _exec_env.fragment_mgr()->_get_or_create_query_ctx(
+                params, {}, QuerySource::INTERNAL_FRONTEND, query_ctx);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_NE(nullptr, query_ctx);
+        ASSERT_NE(nullptr, query_ctx->workload_group());
+        EXPECT_EQ(1, query_ctx->workload_group()->id());
+    };
+    params.__set_workload_groups({});
+    check_normal();
+
+    // FE has already allocated an ID for normal, but BE still has its bootstrap ID.
+    TPipelineWorkloadGroup normal;
+    normal.__set_id(10000);
+    normal.__set_name("normal");
+    params.query_id.__set_lo(44);
+    params.__set_workload_groups({normal});
+    check_normal();
+}
+
 TEST_F(FragmentMgrCrossClusterCancelTest, RegisterOnlyAfterQueryInitializationSucceeds) {
-    TNetworkAddress fe;
-    fe.hostname = "fe-a";
-    fe.port = 9030;
-    TPipelineFragmentParams params;
-    params.query_id.__set_lo(1);
-    params.__set_coord(fe);
-    params.__set_current_connect_fe(fe);
-    params.__set_query_options(_make_min_query_options(123));
-    params.__set_desc_tbl(_make_min_desc_tbl());
+    auto params = _make_fragment_params(1);
 
     // Missing builder information makes runtime filter initialization fail after WG assignment.
     TRuntimeFilterParams filters;
@@ -128,7 +195,7 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RegisterOnlyAfterQueryInitializationSu
     EXPECT_EQ(registered.front(), query_ctx->resource_ctx());
     auto* controller = registered.front()->task_controller();
     EXPECT_EQ(controller->task_id(), params.query_id);
-    EXPECT_EQ(controller->fe_addr(), fe);
+    EXPECT_EQ(controller->fe_addr(), params.current_connect_fe);
     EXPECT_EQ(controller->query_type(), TQueryType::SELECT);
     ASSERT_NE(registered.front()->workload_group(), nullptr);
     EXPECT_EQ(registered.front()->workload_group()->id(), 1);

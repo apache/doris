@@ -34,7 +34,8 @@ suite("test_routine_load_p2","p2,nonConcurrent") {
 
     sql "create workload group if not exists create_routine_load_group $forComputeGroupStr properties ( 'min_cpu_percent'='0');"
     sql "create workload group if not exists alter_routine_load_group $forComputeGroupStr properties ( 'min_cpu_percent'='0');"
-    Thread.sleep(5000) // wait publish workload group to be
+    waitForWorkloadGroup("create_routine_load_group")
+    waitForWorkloadGroup("alter_routine_load_group")
 
     def tables = [
                   "dup_tbl_basic",
