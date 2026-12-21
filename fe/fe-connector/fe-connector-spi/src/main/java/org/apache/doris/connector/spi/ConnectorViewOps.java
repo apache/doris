@@ -111,8 +111,9 @@ public interface ConnectorViewOps {
      * Writes one dialect's SQL into a new version of the named view, as {@link ConnectorViewDialectChange} describes.
      * The engine calls it only for connectors declaring {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}, after
      * it has validated the SQL against {@code change.base()}. It fails with a {@link DorisConnectorException} that
-     * says why when the view is no longer at that version, when another engine changed the view while the commit ran,
-     * or when the outcome of the commit is unknown; in none of these cases does it retry.
+     * says why when the catalog's configuration cannot protect the commit against other writers, when the view is no
+     * longer at that version, when another engine changed the view while the commit ran, or when the outcome of the
+     * commit is unknown; in none of these cases does it retry.
      *
      * @throws DorisConnectorException if the connector does not support it, or the view could not be changed
      */

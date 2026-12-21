@@ -73,9 +73,15 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
 
     /** The same view, declaring these columns. */
     private static ConnectorViewMetadata view(List<ConnectorColumn> columns, Representation... representations) {
-        return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v", List.of("lake_db"),
+        return view("v", columns, representations);
+    }
+
+    /** The same view under another name. */
+    private static ConnectorViewMetadata view(String name, List<ConnectorColumn> columns,
+            Representation... representations) {
+        return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, name, List.of("lake_db"),
                 columns, List.of(representations), new ConnectorViewMetadata.Version("uuid-1", 1, 0,
-                        "hdfs://warehouse/lake_db/v/metadata/00001-a.metadata.json", Map.of()),
+                        "hdfs://warehouse/lake_db/" + name + "/metadata/00001-a.metadata.json", Map.of()),
                 "spark_cat", List.of("db1"), "hive", Map.of("spark_cat", "internal"), List.of("spark"), null, false);
     }
 
@@ -86,8 +92,8 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getCatalog()).thenReturn(catalog);
         Mockito.when(table.getRemoteDbName()).thenReturn("lake_db");
-        Mockito.when(table.getRemoteName()).thenReturn("v");
-        Mockito.when(table.getName()).thenReturn("v");
+        Mockito.when(table.getRemoteName()).thenReturn(view.name());
+        Mockito.when(table.getName()).thenReturn(view.name());
         Mockito.when(table.getType()).thenReturn(TableType.PLUGIN_EXTERNAL_TABLE);
         Mockito.when(table.isView()).thenReturn(true);
         Mockito.when(table.usesViewMetadata()).thenReturn(true);
@@ -182,6 +188,26 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         Assertions.assertTrue(cycle.getMessage().contains("Circular external view reference: " + VIEW),
                 cycle.getMessage());
         Assertions.assertFalse(modify.inExternalViewExpansion(), "the view leaves the expansion path on failure");
+    }
+
+    @Test
+    void queryWithALeadingHintThatReadsATableNamedLikeTheViewIsValidated() {
+        // WHY: the query is planned as the body of a subquery that stands for the view, and the planner turns a
+        // subquery whose query carries a LEADING hint into a common table expression named by the subquery's alias.
+        // Named after the view, that alias made the query's one-part reference to a table of the same name look
+        // like a recursive reference, so the table was not collected before the statement took its read locks and
+        // the valid query was refused. MUTATION: alias the subquery by the view's name only -> "Cannot read table
+        // ... it was not collected before the statement took its read locks" -> red.
+        ConnectorViewMetadata ordersView = view("orders", List.of(
+                new ConnectorColumn("customer_id", ConnectorType.of("BIGINT"), "", true, null),
+                new ConnectorColumn("amount", ConnectorType.of("DECIMALV3", 20, 2), "", true, null)), SPARK);
+        String sql = "SELECT /*+ LEADING(orders t) */ orders.customer_id, "
+                + "CAST(SUM(orders.amount) AS DECIMAL(20, 2)) AS amount FROM orders "
+                + "JOIN customer_tags t ON orders.customer_id = t.customer_id GROUP BY orders.customer_id";
+        StatementContext statement = createStatementCtx("ALTER VIEW lake.lake_db.orders ADD DIALECT AS " + sql);
+        ExternalViewDialectValidator.validate(connectContext, viewTable(ordersView), ordersView, sql);
+        Assertions.assertTrue(statement.getTables().containsKey(List.of("internal", "db1", "orders")));
+        Assertions.assertTrue(statement.getTables().containsKey(List.of("internal", "db1", "customer_tags")));
     }
 
     @Test

@@ -382,8 +382,8 @@ public enum ConnectorCapability {
      * commits that version only if the view is still at the version the engine validated the SQL against. The engine
      * rejects the statement up front for any catalog that does not declare it, before it analyzes the query. Declaring
      * it says the catalog's commit compares the whole view version, not only the view's identity, so that it does not
-     * overwrite a version another engine committed meanwhile, as far as the catalog's commit protocol makes that
-     * comparison atomic. Only meaningful together with
+     * overwrite a version another engine committed meanwhile; where the catalog's configuration cannot make that
+     * comparison atomic, {@link ConnectorViewOps#alterViewDialect} refuses the write. Only meaningful together with
      * {@link #SUPPORTS_VIEW_METADATA}, whose snapshot names the version the engine validates against.
      *
      * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for an HMS

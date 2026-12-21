@@ -71,13 +71,15 @@ public class AlterViewDialectCommand extends Command implements ForwardWithSync 
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         executor.checkBlockRules();
         viewName.analyze(ctx.getNameSpaceContext());
-        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(viewName.getCtl());
-        TableIf table = catalog.getDbOrAnalysisException(viewName.getDb())
-                .getTableOrAnalysisException(viewName.getTbl());
+        // Before the lookup, as DROP VIEW checks it: a caller without ALTER gets the same refusal whether or not the
+        // catalog, database and view exist, so the statement does not tell what exists outside the caller's grants.
         if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, viewName, PrivPredicate.ALTER)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
                     PrivPredicate.ALTER.getPrivs().toString(), viewName.getTbl());
         }
+        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(viewName.getCtl());
+        TableIf table = catalog.getDbOrAnalysisException(viewName.getDb())
+                .getTableOrAnalysisException(viewName.getTbl());
         PluginDrivenExternalTable view = checkTarget(catalog, table);
         ConnectorViewMetadata metadata = view.getViewMetadata();
         checkStoredDialects(metadata);

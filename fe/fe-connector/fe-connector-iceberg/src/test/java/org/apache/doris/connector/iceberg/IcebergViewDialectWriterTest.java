@@ -126,7 +126,17 @@ public class IcebergViewDialectWriterTest {
     }
 
     private IcebergConnectorMetadata metadata() {
-        return metadata(new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(catalog), HMS_DIALECT);
+        return metadata(lockingOps(), HMS_DIALECT);
+    }
+
+    /** The in-memory catalog's operations, standing in for an HMS catalog whose commits take the metastore lock. */
+    private IcebergCatalogOps lockingOps() {
+        return new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(catalog) {
+            @Override
+            public boolean hmsLockEnabled() {
+                return true;
+            }
+        };
     }
 
     private static IcebergConnectorMetadata metadata(IcebergCatalogOps ops, Map<String, String> properties) {
@@ -378,6 +388,28 @@ public class IcebergViewDialectWriterTest {
                 + "committed: Metastore timed out"), e.getMessage());
         Assertions.assertTrue(e.getMessage().endsWith("Check its current version with SHOW VIEW DIALECTS before "
                 + "running the statement again"), e.getMessage());
+    }
+
+    @Test
+    public void catalogWithoutTheMetastoreLockIsRefusedBeforeItLoadsTheView() {
+        // WHY: without Iceberg's metastore lock a Hive 3 metastore does not compare the metadata location, and when a
+        // metastore that compares it refuses a client's retry of an update it already applied, Iceberg 1.12.0's view
+        // commit deletes the metadata that update made current. The connector refuses such a catalog before it loads
+        // or commits anything. MUTATION: drop the lock check -> the view is loaded and moves to version 2 -> red.
+        createView(sql("spark", SPARK_SQL));
+        ConnectorViewMetadata.Version validated = validated();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = catalog.loadView(VIEW);
+        ops.hmsLockEnabled = false;
+
+        DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata(ops, HMS_DIALECT).alterViewDialect(null, "db1", "v1",
+                        change(Operation.ADD, DORIS_SQL, validated)));
+        Assertions.assertEquals("ALTER VIEW ... DIALECT on db1.v1 requires Iceberg's metastore lock, which the "
+                + "catalog's Hive configuration disables with iceberg.engine.hive.lock-enabled=false", e.getMessage());
+        Assertions.assertEquals(List.of(), ops.log);
+        Assertions.assertEquals(1, current().currentVersionId());
+        Assertions.assertEquals(List.of("spark: " + SPARK_SQL), sqlOf(current().currentVersion()));
     }
 
     @Test

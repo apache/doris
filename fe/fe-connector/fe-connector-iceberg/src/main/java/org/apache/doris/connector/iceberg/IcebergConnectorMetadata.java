@@ -105,6 +105,7 @@ import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.StrictMetricsEvaluator;
+import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -639,6 +640,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * SUPPORTS_VIEW_DIALECT_WRITE. The check stays here too, because the commit is what protects a REST view from an
      * overwrite: its commit asserts only the view's UUID, so a statement that reached a REST catalog would replace a
      * version another engine committed meanwhile.
+     *
+     * <p>The write also requires Iceberg's metastore lock. With {@code iceberg.engine.hive.lock-enabled=false},
+     * Iceberg leaves the comparison of the metadata location to the metastore: Hive 3 ignores it, so a version another
+     * engine committed meanwhile is overwritten, and when a metastore that compares it (HIVE-26882) loses its reply
+     * to the update and the client sends the update again, the metastore refuses the second attempt and Iceberg
+     * 1.12.0's view commit treats that as a lost race and deletes the metadata file that the first attempt made
+     * current, so no engine can read the view (apache/iceberg#17074; the fix, apache/iceberg#18692, is in no
+     * release yet).</p>
      */
     @Override
     public void alterViewDialect(ConnectorSession session, String dbName, String viewName,
@@ -647,6 +656,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (!catalogProps.viewDialectWritesEnabled()) {
             throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires an Iceberg catalog with "
                     + "iceberg.catalog.type=hms and iceberg.view.dialect-mode=true");
+        }
+        if (!catalogOps.hmsLockEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires Iceberg's metastore "
+                    + "lock, which the catalog's Hive configuration disables with "
+                    + ConfigProperties.LOCK_HIVE_ENABLED + "=false");
         }
         try {
             executeAuthenticated(() -> {

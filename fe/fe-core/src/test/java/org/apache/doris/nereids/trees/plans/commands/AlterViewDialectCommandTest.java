@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -25,14 +26,20 @@ import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewDialectChange.Operation;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.ConnectorViewMetadata.Representation;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.List;
@@ -107,6 +114,32 @@ public class AlterViewDialectCommandTest {
         AnalysisException refused = Assertions.assertThrows(AnalysisException.class, () -> new NereidsParser()
                 .parseSingle("ALTER VIEW prefix.lake.sales.v MODIFY DIALECT AS SELECT 1 AS a"));
         Assertions.assertEquals("nameParts in alter view should be [ctl.][db.]tbl", refused.getMessage());
+    }
+
+    @Test
+    public void callerWithoutAlterIsRefusedBeforeTheViewIsLookedUp() throws Exception {
+        // WHY: the ALTER check runs before the catalog, database and view are looked up, as DROP VIEW's does, so a
+        // caller without the privilege gets the same refusal whether they exist or not, and cannot probe for objects
+        // outside their grants. MUTATION: look the view up first -> the missing catalog's error reaches the caller
+        // -> red.
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(accessManager.checkTblPriv(Mockito.any(ConnectContext.class), Mockito.any(TableNameInfo.class),
+                Mockito.eq(PrivPredicate.ALTER))).thenReturn(false);
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        Mockito.when(catalogMgr.getCatalogOrAnalysisException("lake"))
+                .thenThrow(new org.apache.doris.common.AnalysisException("Unknown catalog 'lake'"));
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            org.apache.doris.common.AnalysisException denied = Assertions.assertThrows(
+                    org.apache.doris.common.AnalysisException.class,
+                    () -> command(Operation.ADD).run(new ConnectContext(), Mockito.mock(StmtExecutor.class)));
+            Assertions.assertEquals("Access denied; you need (at least one of) the (Admin_priv,Alter_priv) "
+                    + "privilege(s) on table v for this operation", denied.getDetailMessage());
+        }
+        Mockito.verifyNoInteractions(catalogMgr);
     }
 
     @Test

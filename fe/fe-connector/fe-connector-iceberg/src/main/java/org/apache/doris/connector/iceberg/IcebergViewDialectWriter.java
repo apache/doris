@@ -47,11 +47,11 @@ import java.util.Objects;
  * <p>The new version is built from the {@link ViewMetadata} the view was just loaded with, and only when that is the
  * version the engine validated the SQL against ({@link ConnectorViewDialectChange#base()}: its UUID, version id and
  * metadata location). It is committed with {@link ViewOperations#commit}. Iceberg's Hive Metastore commit replaces the
- * metadata location only while it is still that version's, checked under a metastore lock by default, so it cannot
- * overwrite a version that another writer taking the lock committed meanwhile. With
- * {@code iceberg.engine.hive.lock-enabled=false} it takes no lock and leaves the check to a metastore that supports
- * HIVE-26882, which Hive 3 does not; this holds for every Iceberg commit to the metastore, of tables too, and of other
- * engines. The SDK's {@code View.replaceVersion()} is not used: it
+ * metadata location only while it is still that version's, checked under the metastore lock, so it cannot overwrite a
+ * version that another writer taking the lock committed meanwhile. The caller refuses a catalog whose configuration
+ * disables that lock ({@code iceberg.engine.hive.lock-enabled=false}), where the commit leaves the check to the
+ * metastore and can lose a version it made current ({@link IcebergConnectorMetadata#alterViewDialect}).
+ * The SDK's {@code View.replaceVersion()} is not used: it
  * reloads the view and retries a rejected commit on whatever version is current then, which would store SQL that
  * nobody validated against that version. Here a rejected commit fails the statement.</p>
  *

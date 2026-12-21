@@ -114,7 +114,22 @@ public final class ExternalViewDialectValidator {
         // isQuery admitted a query, which parses into a result sink above its plan.
         LogicalPlan body = (LogicalPlan) ((UnboundResultSink<?>) query).child();
         return new UnboundResultSink<>(new LogicalProject<>(ImmutableList.of(new UnboundStar(ImmutableList.of())),
-                new LogicalSubQueryAlias<>(view.getName(), body)));
+                standIn(view.getName(), body)));
+    }
+
+    /**
+     * The subquery that stands for the view, named after the view unless the planner would take that name for a
+     * recursive reference. The planner turns a subquery whose query carries a LEADING hint into a common table
+     * expression named by the subquery's alias, and a table that the query reads by the same one-part name would then
+     * pass for a reference of the expression to itself: it would not be collected before the statement takes its read
+     * locks, and the analysis, which binds it to the table, would fail.
+     */
+    private static LogicalSubQueryAlias<LogicalPlan> standIn(String viewName, LogicalPlan body) {
+        LogicalSubQueryAlias<LogicalPlan> standIn = new LogicalSubQueryAlias<>(viewName, body);
+        for (int i = 1; standIn.isRecursiveCte(); i++) {
+            standIn = new LogicalSubQueryAlias<>(viewName + "_" + i, body);
+        }
+        return standIn;
     }
 
     /** Checks the output of the query against the declared columns, as {@link #validate} describes. */
