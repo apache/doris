@@ -101,6 +101,8 @@ PipelineTask::PipelineTask(PipelinePtr& pipeline, uint32_t task_id, RuntimeState
 
 PipelineTask::~PipelineTask() {
     auto reset_member = [&]() {
+        _blocked_dep.reset();
+        _clear_dependencies();
         _shared_state_map.clear();
         _sink_shared_state.reset();
         _op_shared_states.clear();
@@ -156,8 +158,9 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
         const auto& deps =
                 _state->get_local_state(_source->operator_id())->execution_dependencies();
         std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
-        std::copy(deps.begin(), deps.end(),
-                  std::inserter(_execution_dependencies, _execution_dependencies.end()));
+        for (auto* dep : deps) {
+            _execution_dependencies.push_back(dep->shared_from_this());
+        }
     }
     if (auto fragment = _fragment_context.lock()) {
         if (fragment->get_query_ctx()->is_cancelled()) {
@@ -172,34 +175,30 @@ Status PipelineTask::prepare(const std::vector<TScanRangeParams>& scan_range, co
 }
 
 Status PipelineTask::_extract_dependencies() {
-    std::vector<std::vector<Dependency*>> read_dependencies;
-    std::vector<Dependency*> write_dependencies;
-    std::vector<Dependency*> finish_dependencies;
-    read_dependencies.resize(_operators.size());
-    size_t i = 0;
-    for (auto& op : _operators) {
-        auto* local_state = _state->get_local_state(op->operator_id());
+    std::vector<std::vector<DependencySPtr>> read_dependencies(_operators.size());
+    std::vector<DependencySPtr> write_dependencies;
+    std::vector<DependencySPtr> finish_dependencies;
+    // Local states expose borrowed dependencies. Retain them once, outside the scheduling loop.
+    auto collect = [&](auto* local_state, std::vector<DependencySPtr>& deps) {
         DCHECK(local_state);
-        read_dependencies[i] = local_state->dependencies();
-        auto* fin_dep = local_state->finishdependency();
-        if (fin_dep) {
-            finish_dependencies.push_back(fin_dep);
+        const auto borrowed = local_state->dependencies();
+        deps.reserve(borrowed.size());
+        for (auto* dep : borrowed) {
+            deps.push_back(dep->shared_from_this());
         }
-        i++;
+        if (auto* finish = local_state->finishdependency()) {
+            finish_dependencies.push_back(finish->shared_from_this());
+        }
+    };
+    for (size_t i = 0; i < _operators.size(); ++i) {
+        collect(_state->get_local_state(_operators[i]->operator_id()), read_dependencies[i]);
     }
     DBUG_EXECUTE_IF("fault_inject::PipelineXTask::_extract_dependencies", {
         Status status = Status::Error<INTERNAL_ERROR>(
                 "fault_inject pipeline_task _extract_dependencies failed");
         return status;
     });
-    {
-        auto* local_state = _state->get_sink_local_state();
-        write_dependencies = local_state->dependencies();
-        auto* fin_dep = local_state->finishdependency();
-        if (fin_dep) {
-            finish_dependencies.push_back(fin_dep);
-        }
-    }
+    collect(_state->get_sink_local_state(), write_dependencies);
     {
         std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
         read_dependencies.swap(_read_dependencies);
@@ -207,6 +206,14 @@ Status PipelineTask::_extract_dependencies() {
         finish_dependencies.swap(_finish_dependencies);
     }
     return Status::OK();
+}
+
+void PipelineTask::_clear_dependencies() {
+    _read_dependencies.clear();
+    _write_dependencies.clear();
+    _finish_dependencies.clear();
+    _execution_dependencies.clear();
+    _memory_sufficient_dependency.reset();
 }
 
 bool PipelineTask::inject_shared_state(std::shared_ptr<BasicSharedState> shared_state) {
@@ -294,14 +301,15 @@ bool PipelineTask::_wait_to_start() {
     // 1. Execution dependency is ready (which is controlled by FE 2-phase commit)
     // 2. Runtime filter dependencies are ready
     // 3. All tablets are loaded into local storage
-    return std::any_of(
-            _execution_dependencies.begin(), _execution_dependencies.end(),
-            [&](Dependency* dep) -> bool { return dep->is_blocked_by(shared_from_this()); });
+    return std::any_of(_execution_dependencies.begin(), _execution_dependencies.end(),
+                       [&](const DependencySPtr& dep) -> bool {
+                           return dep->is_blocked_by(shared_from_this());
+                       });
 }
 
 bool PipelineTask::_is_pending_finish() {
     // Spilling may be in progress if eos is true.
-    return std::ranges::any_of(_finish_dependencies, [&](Dependency* dep) -> bool {
+    return std::ranges::any_of(_finish_dependencies, [&](const DependencySPtr& dep) -> bool {
         return dep->is_blocked_by(shared_from_this());
     });
 }
@@ -333,7 +341,7 @@ bool PipelineTask::_is_blocked() {
     if (!_dry_run) {
         for (int i = cast_set<int>(_read_dependencies.size() - 1); i >= 0; i--) {
             // `_read_dependencies` is organized according to operators. For each operator, running condition is met iff all dependencies are ready.
-            for (auto* dep : _read_dependencies[i]) {
+            for (const auto& dep : _read_dependencies[i]) {
                 if (dep->is_blocked_by(shared_from_this())) {
                     return true;
                 }
@@ -345,49 +353,66 @@ bool PipelineTask::_is_blocked() {
         }
     }
     return _memory_sufficient_dependency->is_blocked_by(shared_from_this()) ||
-           std::ranges::any_of(_write_dependencies, [&](Dependency* dep) -> bool {
+           std::ranges::any_of(_write_dependencies, [&](const DependencySPtr& dep) -> bool {
                return dep->is_blocked_by(shared_from_this());
            });
 }
 
 void PipelineTask::unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline) {
-    // Keep dependency pointers and task-owned operator/shared state stable because set_ready() may
-    // synchronously call wake_up() and submit this task.
-    std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
     auto fragment = _fragment_context.lock();
-    if (!is_finalized() && fragment) {
+    if (!fragment) {
+        return;
+    }
+
+    std::vector<DependencySPtr> always_ready;
+    std::vector<DependencySPtr> ready;
+    {
+        std::lock_guard lock(_dependency_lifecycle_lock);
+        if (is_finalized()) {
+            return;
+        }
         if (downstream_pipeline) {
-            // A hash join can finish probing an empty partition while its build task is still
-            // synchronizing RF sizes. Keep the build's normal close and publication path alive.
-            if (std::ranges::any_of(_finish_dependencies, [](const Dependency* dep) {
+            // An empty probe partition can finish while its build still has to publish filters.
+            if (std::ranges::any_of(_finish_dependencies, [](const auto& dep) {
                     return dep->must_finish_after_downstream_closes();
                 })) {
                 return;
             }
             set_wake_up_early(*downstream_pipeline);
         }
-        try {
-            DCHECK(_wake_up_early || fragment->is_canceled());
-            DBUG_EXECUTE_IF("PipelineTask::unblock_all_dependencies.before_set_ready", {
-                if (dp->callback.has_value()) {
-                    DBUG_RUN_CALLBACK();
-                }
-            });
-            std::ranges::for_each(_write_dependencies,
-                                  [&](Dependency* dep) { dep->set_always_ready(); });
-            std::ranges::for_each(_finish_dependencies,
-                                  [&](Dependency* dep) { dep->set_always_ready(); });
-            std::ranges::for_each(_read_dependencies, [&](std::vector<Dependency*>& deps) {
-                std::ranges::for_each(deps, [&](Dependency* dep) { dep->set_always_ready(); });
-            });
-            // All `_execution_deps` will never be set blocking from ready. So we just set ready here.
-            std::ranges::for_each(_execution_dependencies,
-                                  [&](Dependency* dep) { dep->set_ready(); });
-            _memory_sufficient_dependency->set_ready();
-        } catch (const doris::Exception& e) {
-            LOG(WARNING) << "unblock_all_dependencies failed: " << e.code() << ", "
-                         << e.to_string();
+        DCHECK(_wake_up_early || fragment->is_canceled());
+        size_t count = _write_dependencies.size() + _finish_dependencies.size();
+        for (const auto& deps : _read_dependencies) {
+            count += deps.size();
         }
+        always_ready.reserve(count);
+        always_ready.insert(always_ready.end(), _write_dependencies.begin(),
+                            _write_dependencies.end());
+        always_ready.insert(always_ready.end(), _finish_dependencies.begin(),
+                            _finish_dependencies.end());
+        for (const auto& deps : _read_dependencies) {
+            always_ready.insert(always_ready.end(), deps.begin(), deps.end());
+        }
+        ready.reserve(_execution_dependencies.size() + 1);
+        ready.insert(ready.end(), _execution_dependencies.begin(), _execution_dependencies.end());
+        ready.push_back(_memory_sufficient_dependency);
+    }
+
+    // Any notification can synchronously submit a task or cause another cancellation.
+    try {
+        DBUG_EXECUTE_IF("PipelineTask::unblock_all_dependencies.before_set_ready", {
+            if (dp->callback.has_value()) {
+                DBUG_RUN_CALLBACK();
+            }
+        });
+        for (const auto& dep : always_ready) {
+            dep->set_always_ready();
+        }
+        for (const auto& dep : ready) {
+            dep->set_ready();
+        }
+    } catch (const doris::Exception& e) {
+        LOG(WARNING) << "unblock_all_dependencies failed: " << e.code() << ", " << e.to_string();
     }
 }
 
@@ -464,7 +489,7 @@ bool PipelineTask::_should_trigger_revoking(const size_t reserve_size) const {
  * @return
  */
 Status PipelineTask::execute(bool* done) {
-    if (_exec_state != State::RUNNABLE || _blocked_dep != nullptr) [[unlikely]] {
+    if (_exec_state != State::RUNNABLE) [[unlikely]] {
 #ifdef BE_TEST
         return Status::InternalError("Pipeline task is not runnable! Task info: {}",
                                      debug_string());
@@ -925,9 +950,10 @@ Status PipelineTask::finalize() {
     }
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fragment->get_query_ctx()->query_mem_tracker());
     _stop_accepting_submit();
-    // Synchronize with unblock_all_dependencies() before clearing state used by wake_up()->submit().
+    // Existing notification snapshots own their dependencies independently of this task.
     std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
     RETURN_IF_ERROR(_state_transition(State::FINALIZED));
+    _clear_dependencies();
     _sink_shared_state.reset();
     _op_shared_states.clear();
     _shared_state_map.clear();
@@ -967,8 +993,6 @@ Status PipelineTask::close(Status exec_status, bool close_sink) {
     }
 
     if (close_sink) {
-        // Synchronize FINISHED with forced unblocking so delayed wake_up() sees a stable state.
-        std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
         RETURN_IF_ERROR(_state_transition(State::FINISHED));
     }
     return s;
@@ -979,15 +1003,20 @@ std::string PipelineTask::debug_string() {
 
     fmt::format_to(debug_string_buffer, "QueryId: {}\n", print_id(_query_id));
 
-    fmt::format_to(debug_string_buffer,
-                   "PipelineTask[id = {}, open = {}, eos = {}, state = {}, dry run = "
-                   "{}, _wake_up_early = {}, _wake_up_by = {}, time elapsed since last state "
-                   "changing = {}s, spilling = {}, is running = {}]",
-                   _index, _opened, _eos, _to_string(_exec_state), _dry_run, _wake_up_early.load(),
-                   _wake_by, _state_change_watcher.elapsed_time() / NANOS_PER_SEC, _spilling,
-                   is_running());
+    DependencySPtr cur_blocked_dep;
+    {
+        std::lock_guard lock(_state_lock);
+        cur_blocked_dep = _blocked_dep;
+        fmt::format_to(debug_string_buffer,
+                       "PipelineTask[id = {}, open = {}, eos = {}, state = {}, dry run = "
+                       "{}, _wake_up_early = {}, _wake_up_by = {}, time elapsed since last state "
+                       "changing = {}s, spilling = {}, is running = {}]",
+                       _index, _opened, _eos, _to_string(_exec_state), _dry_run,
+                       _wake_up_early.load(), _wake_by,
+                       _state_change_watcher.elapsed_time() / NANOS_PER_SEC, _spilling,
+                       is_running());
+    }
     std::unique_lock<std::mutex> lc(_dependency_lifecycle_lock);
-    auto* cur_blocked_dep = _blocked_dep;
     auto fragment = _fragment_context.lock();
     if (is_finalized() || !fragment) {
         fmt::format_to(debug_string_buffer, " pipeline name = {}", _pipeline_name);
@@ -1098,35 +1127,50 @@ Status PipelineTask::revoke_memory(const std::shared_ptr<SpillContext>& spill_co
     return Status::OK();
 }
 
-void PipelineTask::wake_up(Dependency* dep, std::unique_lock<std::mutex>& /* dep_lock */) {
-    auto cancel_if_error = [&](const Status& st) {
-        if (!st.ok()) {
-            if (auto frag = fragment_context().lock()) {
-                frag->get_query_ctx()->cancel(st);
-            }
-        }
-    };
-    // call by dependency
-    DCHECK_EQ(_blocked_dep, dep) << "dep : " << dep->debug_string(0) << "task: " << debug_string();
-    _blocked_dep = nullptr;
-    auto holder = std::dynamic_pointer_cast<PipelineTask>(shared_from_this());
-    cancel_if_error(_state_transition(PipelineTask::State::RUNNABLE));
-    // Under _wake_up_early, FINISHED/FINALIZED → RUNNABLE is a legal no-op
-    // (_state_transition returns OK but state stays unchanged). We must not
-    // resubmit a terminated task: finalize() clears _sink/_operators, and
-    // submit() → is_blockable() would dereference them → SIGSEGV.
-    if (_exec_state == State::FINISHED || _exec_state == State::FINALIZED) {
+uint64_t PipelineTask::blocked(DependencySPtr dep) {
+    std::lock_guard lock(_state_lock);
+    THROW_IF_ERROR(_state_transition_locked(State::BLOCKED, std::move(dep)));
+    return ++_wait_id;
+}
+
+void PipelineTask::wake_up(uint64_t wait_id) {
+    auto fragment = _fragment_context.lock();
+    if (!fragment) {
         return;
     }
-    if (auto f = _fragment_context.lock(); f) {
-        cancel_if_error(_state->get_query_ctx()->get_pipe_exec_scheduler()->submit(holder));
+    Status status;
+    {
+        std::lock_guard lock(_state_lock);
+        // A detached notification belongs to exactly one wait. Close or a previous notification
+        // may already have consumed it, and the task can block again on the same dependency.
+        if (_exec_state != State::BLOCKED || _wait_id != wait_id) {
+            return;
+        }
+        DCHECK(_blocked_dep);
+        status = _state_transition_locked(State::RUNNABLE);
+    }
+    auto* query = fragment->get_query_ctx();
+    if (status.ok()) {
+        status = query->get_pipe_exec_scheduler()->submit(shared_from_this());
+    }
+    if (!status.ok()) {
+        query->cancel(status);
     }
 }
 
 Status PipelineTask::_state_transition(State new_state) {
-    const auto& table =
-            _wake_up_early ? WAKE_UP_EARLY_LEGAL_STATE_TRANSITION : LEGAL_STATE_TRANSITION;
-    auto current_state = _exec_state.load();
+    std::lock_guard lock(_state_lock);
+    return _state_transition_locked(new_state);
+}
+
+Status PipelineTask::_state_transition_locked(State new_state, DependencySPtr blocked_dep) {
+    const auto current_state = _exec_state.load();
+    // A cancellation can close a blocked task while its wake-up is still in a local snapshot.
+    // It must not set _wake_up_early, which would change the operator termination path.
+    const bool cancelled_wait = new_state == State::FINISHED && current_state == State::BLOCKED &&
+                                _state->get_query_ctx()->is_cancelled();
+    const auto& table = (_wake_up_early || cancelled_wait) ? WAKE_UP_EARLY_LEGAL_STATE_TRANSITION
+                                                           : LEGAL_STATE_TRANSITION;
     if (!table[(int)new_state].contains(current_state)) {
         return Status::InternalError(
                 "Task state transition from {} to {} is not allowed! Task: query_id={}, "
@@ -1137,21 +1181,19 @@ Status PipelineTask::_state_transition(State new_state) {
                 _eos.load(), _dry_run, _wake_up_early.load(), _wake_by.load(), _spilling.load(),
                 is_running());
     }
-    // FINISHED/FINALIZED -> RUNNABLE is legal under wake_up_early (delayed wake_up() arriving
-    // after the task already terminated), but we must not actually move the state backwards
-    // or update profile info (which would misleadingly show RUNNABLE for a terminated task).
-    bool need_move = !((_exec_state == State::FINISHED || _exec_state == State::FINALIZED) &&
-                       new_state == State::RUNNABLE);
-    if (need_move) {
-        if (_exec_state != new_state) {
-            _state_change_watcher.reset();
-            _state_change_watcher.start();
-        }
-        _task_profile->add_info_string("TaskState", _to_string(new_state));
-        _task_profile->add_info_string("BlockedByDependency",
-                                       _blocked_dep ? _blocked_dep->name() : "");
-        _exec_state = new_state;
+    // Preserve the early termination no-op without changing the profile or the terminal state.
+    if ((current_state == State::FINISHED || current_state == State::FINALIZED) &&
+        new_state == State::RUNNABLE) {
+        return Status::OK();
     }
+    if (current_state != new_state) {
+        _state_change_watcher.reset();
+        _state_change_watcher.start();
+    }
+    _blocked_dep = std::move(blocked_dep);
+    _task_profile->add_info_string("TaskState", _to_string(new_state));
+    _task_profile->add_info_string("BlockedByDependency", _blocked_dep ? _blocked_dep->name() : "");
+    _exec_state = new_state;
     return Status::OK();
 }
 

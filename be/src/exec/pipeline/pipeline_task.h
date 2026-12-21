@@ -120,8 +120,6 @@ public:
         return _op_shared_states[id].get();
     }
 
-    void wake_up(Dependency* dep, std::unique_lock<std::mutex>& /* dep_lock */);
-
     DataSinkOperatorPtr sink() const { return _sink; }
 
     int task_id() const { return _index; };
@@ -184,18 +182,17 @@ public:
     [[nodiscard]] size_t get_revocable_size() const;
     [[nodiscard]] Status revoke_memory(const std::shared_ptr<SpillContext>& spill_context);
 
-    Status blocked(Dependency* dependency, std::unique_lock<std::mutex>& /* dep_lock */) {
-        DCHECK_EQ(_blocked_dep, nullptr) << "task: " << debug_string();
-        _blocked_dep = dependency;
-        return _state_transition(PipelineTask::State::BLOCKED);
-    }
-
 protected:
     // Only used for RevokableTask
     PipelineTask() : _index(0) {}
 
 private:
     friend class HybridTaskScheduler;
+    friend class Dependency;
+
+    // Each registration gets a distinct id, even when waiting again on the same dependency.
+    uint64_t blocked(DependencySPtr dep);
+    void wake_up(uint64_t wait_id);
 
     void _stop_accepting_submit();
 
@@ -207,6 +204,7 @@ private:
     bool _is_pending_finish();
 
     Status _extract_dependencies();
+    void _clear_dependencies();
     void _init_profile();
     void _fresh_profile_counter();
     Status _open();
@@ -264,10 +262,10 @@ private:
     DataSinkOperatorPtr _sink;
 
     // `_read_dependencies` is stored as same order as `_operators`
-    std::vector<std::vector<Dependency*>> _read_dependencies;
-    std::vector<Dependency*> _write_dependencies;
-    std::vector<Dependency*> _finish_dependencies;
-    std::vector<Dependency*> _execution_dependencies;
+    std::vector<std::vector<DependencySPtr>> _read_dependencies;
+    std::vector<DependencySPtr> _write_dependencies;
+    std::vector<DependencySPtr> _finish_dependencies;
+    std::vector<DependencySPtr> _execution_dependencies;
 
     // All shared states of this pipeline task.
     std::map<int, std::shared_ptr<BasicSharedState>> _op_shared_states;
@@ -280,13 +278,10 @@ private:
     bool _dry_run = false;
     MOCK_REMOVE(const)
     unsigned long long _exec_time_slice = config::pipeline_task_exec_time_slice * NANOS_PER_MILLIS;
-    Dependency* _blocked_dep = nullptr;
+    DependencySPtr _memory_sufficient_dependency;
 
-    Dependency* _memory_sufficient_dependency;
-    // Protects dependency containers and the raw Dependency pointers they contain. It also
-    // serializes forced dependency unblocking with close()/finalize(): set_ready() may synchronously
-    // call wake_up() and submit this task, so close()/finalize() must not clear operator/shared
-    // state until forced unblocking finishes. wake_up() must not take this lock.
+    // Protects publication and snapshotting of dependency lists and teardown of operator state.
+    // Never call into a dependency to notify waiters while holding this lock.
     std::mutex _dependency_lifecycle_lock;
     // Guards _accept_submit and keeps HybridTaskScheduler::submit() from reading _sink/_operators
     // in is_blockable() while terminal close/finalize is closing the submit gate.
@@ -299,21 +294,12 @@ private:
     // PipelineTask maybe hold by TaskQueue
     std::shared_ptr<MemTrackerLimiter> _query_mem_tracker;
 
-    /**
-         * Normal state machine:
-         *
-         * INITED -----> RUNNABLE -------------------------+----> FINISHED ---+---> FINALIZED
-         *                   ^                             |                  |
-         *                   |                             |                  |
-         *                   +----------- BLOCKED <--------+------------------+
-         *
-         * When _wake_up_early is set by make_all_runnable(), additional transitions are allowed:
-         *   BLOCKED    → FINISHED : task skips RUNNABLE, terminates directly
-         *   FINISHED   → RUNNABLE : delayed wake_up() arrives after task already finished,
-         *                           legal but no-op (state stays FINISHED)
-         *   FINALIZED  → RUNNABLE : same as above but task already finalized,
-         *                           legal but no-op (state stays FINALIZED)
-         */
+    // INITED -> RUNNABLE <-> BLOCKED
+    //               |
+    //               v
+    //            FINISHED -> FINALIZED
+    // Early termination and cancellation can finish a blocked task directly. A delayed
+    // notification cannot move a terminal task back to BLOCKED or RUNNABLE.
     enum class State : int {
         INITED,
         RUNNABLE,
@@ -324,18 +310,18 @@ private:
     const std::vector<std::set<State>> LEGAL_STATE_TRANSITION = {
             {},                                               // Target state is INITED
             {State::INITED, State::RUNNABLE, State::BLOCKED}, // Target state is RUNNABLE
-            {State::RUNNABLE, State::FINISHED},               // Target state is BLOCKED
+            {State::RUNNABLE},                                // Target state is BLOCKED
             {State::RUNNABLE},                                // Target state is FINISHED
             {State::INITED, State::FINISHED}};                // Target state is FINALIZED
 
-    // Extended table used when _wake_up_early is true.
+    // Early termination also permits closing a task before its detached wake-up arrives.
     const std::vector<std::set<State>> WAKE_UP_EARLY_LEGAL_STATE_TRANSITION = {
             {}, // INITED
             {State::INITED, State::RUNNABLE, State::BLOCKED, State::FINISHED,
-             State::FINALIZED},                 // RUNNABLE (+ FINISHED, FINALIZED)
-            {State::RUNNABLE, State::FINISHED}, // BLOCKED
-            {State::RUNNABLE, State::BLOCKED},  // FINISHED (+ BLOCKED)
-            {State::INITED, State::FINISHED}};  // FINALIZED
+             State::FINALIZED},                // RUNNABLE (+ FINISHED, FINALIZED)
+            {State::RUNNABLE},                 // BLOCKED
+            {State::RUNNABLE, State::BLOCKED}, // FINISHED (+ BLOCKED)
+            {State::INITED, State::FINISHED}}; // FINALIZED
 
     std::string _to_string(State state) const {
         switch (state) {
@@ -355,6 +341,13 @@ private:
     }
 
     Status _state_transition(State new_state);
+    Status _state_transition_locked(State new_state, DependencySPtr blocked_dep = {});
+
+    // A dependency may take this lock while registering a waiter. Release it before calling
+    // back into a dependency, the scheduler or cancellation.
+    std::mutex _state_lock;
+    uint64_t _wait_id = 0;
+    DependencySPtr _blocked_dep;
     std::atomic<State> _exec_state = State::INITED;
     MonotonicStopWatch _state_change_watcher;
     std::atomic<bool> _spilling = false;

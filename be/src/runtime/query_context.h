@@ -219,8 +219,12 @@ public:
 
     ScannerScheduler* get_remote_scan_scheduler() { return _remote_scan_task_scheduler; }
 
-    Dependency* get_execution_dependency() { return _execution_dependency.get(); }
-    Dependency* get_memory_sufficient_dependency() { return _memory_sufficient_dependency.get(); }
+    const std::shared_ptr<Dependency>& get_execution_dependency() const {
+        return _execution_dependency;
+    }
+    const std::shared_ptr<Dependency>& get_memory_sufficient_dependency() const {
+        return _memory_sufficient_dependency;
+    }
 
     doris::TaskScheduler* get_pipe_exec_scheduler();
 
@@ -363,9 +367,9 @@ private:
     ScannerScheduler* _scan_task_scheduler = nullptr;
     ScannerScheduler* _remote_scan_task_scheduler = nullptr;
     // This dependency indicates if the 2nd phase RPC received from FE.
-    std::unique_ptr<Dependency> _execution_dependency;
+    std::shared_ptr<Dependency> _execution_dependency;
     // This dependency indicates if memory is sufficient to execute.
-    std::unique_ptr<Dependency> _memory_sufficient_dependency;
+    std::shared_ptr<Dependency> _memory_sufficient_dependency;
 
     // This shared ptr is never used. It is just a reference to hold the object.
     // There is a weak ptr in runtime filter manager to reference this object.

@@ -23,9 +23,14 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/status.h"
@@ -81,6 +86,20 @@ public:
     }
 
 private:
+    void _prepare_wait_task(RuntimeProfile& profile, PipelineTaskSPtr& task) {
+        auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+        OperatorPtr source = std::make_shared<DummyOperator>();
+        DataSinkOperatorPtr sink = std::make_shared<DummySinkOperatorX>(1, 2, 3);
+        ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
+        ASSERT_TRUE(pipeline->set_sink(sink).ok());
+        _runtime_state->resize_op_id_to_local_state(-1);
+        std::map<int, std::pair<std::shared_ptr<BasicSharedState>, std::vector<DependencySPtr>>>
+                states;
+        task = std::make_shared<PipelineTask>(pipeline, 0, _runtime_state.get(), _context, &profile,
+                                              states, 0);
+        ASSERT_TRUE(task->prepare({}, 0, TDataSink()).ok());
+    }
+
     void _build_fragment_context() {
         int fragment_id = 0;
         _context = std::make_shared<PipelineFragmentContext>(_query_id, TPipelineFragmentParams(),
@@ -591,129 +610,185 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     task->_wake_up_early = false;
 
-    // Test that wake_up() succeeds when the task has already finished (delayed wake_up race).
-    // _state_transition(RUNNABLE) is a no-op, and wake_up() must NOT re-submit the task to the
-    // scheduler. Submitting a finalized task causes SIGSEGV in is_blockable() because _sink is null.
-    {
-        task->_wake_up_early = true;
-        _task_scheduler->reset_submit_count();
-        std::mutex mtx;
-        task->_exec_state = PipelineTask::State::FINISHED;
-        auto dep = std::make_shared<Dependency>(0, 0, "test_dep", true);
-        task->_blocked_dep = dep.get();
-        std::unique_lock<std::mutex> lc(mtx);
-        task->wake_up(dep.get(), lc);
-        EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
-        EXPECT_EQ(_task_scheduler->submit_count(), 0);
-    }
-    {
-        _task_scheduler->reset_submit_count();
-        std::mutex mtx;
-        task->_exec_state = PipelineTask::State::FINALIZED;
-        auto dep = std::make_shared<Dependency>(0, 0, "test_dep", true);
-        task->_blocked_dep = dep.get();
-        std::unique_lock<std::mutex> lc(mtx);
-        task->wake_up(dep.get(), lc);
-        EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
-        EXPECT_EQ(_task_scheduler->submit_count(), 0);
-        task->_wake_up_early = false;
-    }
-    // Positive test: wake_up() on a BLOCKED task DOES submit to the scheduler.
-    {
-        _task_scheduler->reset_submit_count();
-        std::mutex mtx;
-        task->_exec_state = PipelineTask::State::BLOCKED;
-        auto dep = std::make_shared<Dependency>(0, 0, "test_dep", true);
-        task->_blocked_dep = dep.get();
-        std::unique_lock<std::mutex> lc(mtx);
-        task->wake_up(dep.get(), lc);
-        EXPECT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
-        EXPECT_EQ(_task_scheduler->submit_count(), 1);
-    }
+    EXPECT_FALSE(task->_state_transition(PipelineTask::State::BLOCKED).ok());
 }
 
-TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
-    auto scheduler = std::make_unique<BlockableSubmitTaskScheduler>();
-    auto* scheduler_ptr = scheduler.get();
-    _query_ctx->_task_scheduler = scheduler_ptr;
+TEST_F(PipelineTaskTest, WakeUpConsumesOnlyTheMatchingWait) {
+    RuntimeProfile profile("Pipeline");
+    PipelineTaskSPtr task;
+    ASSERT_NO_FATAL_FAILURE(_prepare_wait_task(profile, task));
+    auto dep = Dependency::create_shared(0, 0, "read");
+    ASSERT_EQ(dep->is_blocked_by(task), dep.get());
+    ASSERT_EQ(dep->_blocked_task.size(), 1);
+    const auto first = dep->_blocked_task.front().wait_id;
+    dep->set_ready();
+    EXPECT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
+    ASSERT_EQ(_task_scheduler->submit_count(), 1);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
 
-    auto num_instances = 1;
-    auto pip_id = 0;
-    auto task_id = 0;
-    auto pip = std::make_shared<Pipeline>(pip_id, num_instances, num_instances);
-    OperatorPtr source_op;
-    source_op.reset(new DummyOperator());
-    EXPECT_TRUE(pip->add_operator(source_op, num_instances).ok());
-
-    int op_id = 1;
-    int node_id = 2;
-    int dest_id = 3;
-    DataSinkOperatorPtr sink_op;
-    sink_op.reset(new DummySinkOperatorX(op_id, node_id, dest_id));
-    EXPECT_TRUE(pip->set_sink(sink_op).ok());
-
-    auto profile = std::make_shared<RuntimeProfile>("Pipeline : " + std::to_string(pip_id));
-    std::map<int,
-             std::pair<std::shared_ptr<BasicSharedState>, std::vector<std::shared_ptr<Dependency>>>>
-            shared_state_map;
-    _runtime_state->resize_op_id_to_local_state(-1);
-    auto task = std::make_shared<PipelineTask>(pip, task_id, _runtime_state.get(), _context,
-                                               profile.get(), shared_state_map, task_id);
-    task->_exec_time_slice = 10'000'000'000ULL;
-
-    std::vector<TScanRangeParams> scan_range;
-    int sender_id = 0;
-    TDataSink tsink;
-    EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
-    task->_wake_up_early = true;
-    auto dep = std::make_shared<Dependency>(0, 0, "test_dep", false);
-    task->_execution_dependencies.push_back(dep.get());
-    EXPECT_EQ(dep->is_blocked_by(task), dep.get());
+    // Replay the same notification both before and after re-registering on the same object.
+    task->wake_up(first);
+    dep->block();
+    ASSERT_EQ(dep->is_blocked_by(task), dep.get());
+    task->wake_up(first);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
+    EXPECT_EQ(_task_scheduler->submit_count(), 1);
+    dep->set_ready();
+    EXPECT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
+    EXPECT_EQ(_task_scheduler->submit_count(), 2);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
+
+    dep->block();
+    ASSERT_EQ(dep->is_blocked_by(task), dep.get());
+    task->set_wake_up_early();
+    ASSERT_TRUE(task->close(Status::OK()).ok());
+    dep->set_ready();
+    EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
+    EXPECT_EQ(_task_scheduler->submit_count(), 2);
+    EXPECT_TRUE(task->finalize().ok());
+}
+
+TEST_F(PipelineTaskTest, WaiterDoesNotRetainTask) {
+    RuntimeProfile profile("Pipeline");
+    PipelineTaskSPtr task;
+    ASSERT_NO_FATAL_FAILURE(_prepare_wait_task(profile, task));
+    auto dep = _query_ctx->get_execution_dependency();
+    ASSERT_EQ(dep->is_blocked_by(task), dep.get());
+    std::weak_ptr<PipelineTask> weak = task;
+    task.reset();
+    EXPECT_TRUE(weak.expired());
+    dep->set_ready();
+    EXPECT_EQ(_task_scheduler->submit_count(), 0);
+}
+
+TEST_F(PipelineTaskTest, ForcedUnblockSnapshotSurvivesFinalize) {
+    RuntimeProfile profile("Pipeline");
+    PipelineTaskSPtr task;
+    ASSERT_NO_FATAL_FAILURE(_prepare_wait_task(profile, task));
+    auto dep = Dependency::create_shared(0, 0, "execution");
+    task->_execution_dependencies.push_back(dep);
+    ASSERT_EQ(dep->is_blocked_by(task), dep.get());
+    std::weak_ptr<Dependency> weak = dep;
+    dep.reset();
 
     test::set_config(config::enable_debug_points, true);
-    Defer debug_point_cleanup {[&]() {
+    Defer cleanup {[]() {
         DebugPoints::instance()->remove("PipelineTask::unblock_all_dependencies.before_set_ready");
-        _query_ctx->_task_scheduler = _task_scheduler.get();
     }};
-
-    std::promise<void> wake_up_reached_promise;
-    auto wake_up_reached = wake_up_reached_promise.get_future();
-    std::promise<void> release_wake_up_promise;
-    auto release_wake_up = release_wake_up_promise.get_future();
+    std::promise<void> snapshot_taken;
+    std::promise<void> resume;
+    auto release = resume.get_future();
     DebugPoints::instance()->add_with_callback(
             "PipelineTask::unblock_all_dependencies.before_set_ready", std::function<void()>([&]() {
-                wake_up_reached_promise.set_value();
-                release_wake_up.wait();
+                snapshot_taken.set_value();
+                EXPECT_EQ(release.wait_for(std::chrono::seconds(10)), std::future_status::ready);
             }));
 
-    scheduler_ptr->on_submit = [&](PipelineTaskSPtr submitted_task) {
-        EXPECT_EQ(submitted_task.get(), task.get());
-        EXPECT_NE(task->_sink, nullptr);
-        EXPECT_FALSE(task->_operators.empty());
-    };
-
-    std::thread unblock_thread([&]() { task->unblock_all_dependencies(); });
-    EXPECT_EQ(wake_up_reached.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-
-    std::promise<void> close_started_promise;
-    auto close_started = close_started_promise.get_future();
-    auto close_finalize = std::async(std::launch::async, [&]() {
-        close_started_promise.set_value();
-        EXPECT_TRUE(task->close(Status::OK()).ok());
-        EXPECT_TRUE(task->finalize().ok());
+    _query_ctx->set_ready_to_execute(Status::Cancelled("cancel before finalize"));
+    auto unblock = std::async(std::launch::async, [&]() { task->unblock_all_dependencies(); });
+    EXPECT_EQ(snapshot_taken.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    auto close = std::async(std::launch::async, [&]() {
+        ASSERT_TRUE(task->close(_query_ctx->exec_status()).ok());
+        ASSERT_TRUE(task->finalize().ok());
     });
-    EXPECT_EQ(close_started.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    EXPECT_EQ(close_finalize.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+    EXPECT_EQ(close.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto retained = weak.lock();
+    EXPECT_NE(retained, nullptr);
+    resume.set_value();
+    close.get();
+    unblock.get();
 
-    release_wake_up_promise.set_value();
-    unblock_thread.join();
-    close_finalize.wait();
-
-    EXPECT_EQ(scheduler_ptr->submit_count(), 1);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_TRUE(retained->ready());
+    EXPECT_EQ(_task_scheduler->submit_count(), 0);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
+    EXPECT_FALSE(task->_wake_up_early);
     EXPECT_EQ(task->_sink, nullptr);
     EXPECT_TRUE(task->_operators.empty());
+    retained.reset();
+    EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(PipelineTaskTest, CancellationOverridesRequiredFinishWork) {
+    RuntimeProfile profile("Pipeline");
+    PipelineTaskSPtr task;
+    ASSERT_NO_FATAL_FAILURE(_prepare_wait_task(profile, task));
+    ASSERT_TRUE(task->_open().ok());
+    ASSERT_FALSE(task->_read_dependencies.empty());
+    ASSERT_FALSE(task->_read_dependencies.front().empty());
+    ASSERT_FALSE(task->_write_dependencies.empty());
+    task->_execution_dependencies.back()->block();
+    task->_memory_sufficient_dependency->block();
+    auto finish = std::make_shared<CountedFinishDependency>(0, 0, "publish");
+    finish->require_finish_after_downstream_closes();
+    finish->add();
+    task->_finish_dependencies.push_back(finish);
+    ASSERT_EQ(finish->is_blocked_by(task), finish.get());
+
+    task->unblock_all_dependencies(1);
+    EXPECT_FALSE(task->_wake_up_early);
+    EXPECT_FALSE(finish->ready());
+    EXPECT_FALSE(task->_execution_dependencies.back()->ready());
+    EXPECT_FALSE(task->_memory_sufficient_dependency->ready());
+    EXPECT_EQ(_task_scheduler->submit_count(), 0);
+
+    _query_ctx->set_ready_to_execute(Status::Cancelled("cancel while waiting"));
+    task->unblock_all_dependencies();
+    EXPECT_FALSE(task->_wake_up_early);
+    EXPECT_EQ(_task_scheduler->submit_count(), 1);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
+
+    for (const auto& dep : {task->_read_dependencies.front().front(),
+                            task->_write_dependencies.front(), task->_finish_dependencies.back()}) {
+        dep->block();
+        EXPECT_TRUE(dep->ready());
+    }
+    for (const auto& dep :
+         {task->_execution_dependencies.back(), task->_memory_sufficient_dependency}) {
+        EXPECT_TRUE(dep->ready());
+        dep->block();
+        EXPECT_FALSE(dep->ready());
+    }
+    finish->sub();
+    EXPECT_EQ(_task_scheduler->submit_count(), 1);
+}
+
+TEST_F(PipelineTaskTest, CountedFinishReleasesLockBeforeSubmit) {
+    RuntimeProfile profile("Pipeline");
+    PipelineTaskSPtr task;
+    ASSERT_NO_FATAL_FAILURE(_prepare_wait_task(profile, task));
+    BlockableSubmitTaskScheduler scheduler;
+    _query_ctx->_task_scheduler = &scheduler;
+    Defer restore {[&]() { _query_ctx->_task_scheduler = _task_scheduler.get(); }};
+    auto finish = std::make_shared<CountedFinishDependency>(0, 0, "finish");
+    finish->add(2);
+    ASSERT_EQ(finish->is_blocked_by(task), finish.get());
+    finish->sub();
+    EXPECT_FALSE(finish->ready());
+    EXPECT_EQ(scheduler.submit_count(), 0);
+
+    std::promise<void> submitting;
+    std::promise<void> resume;
+    auto release = resume.get_future();
+    scheduler.on_submit = [&](PipelineTaskSPtr submitted) {
+        EXPECT_EQ(submitted, task);
+        submitting.set_value();
+        EXPECT_EQ(release.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    };
+    auto notify = std::async(std::launch::async, [&]() { finish->sub(); });
+    EXPECT_EQ(submitting.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    // A new counted operation can block the dependency while the previous waiter is submitted.
+    auto add = std::async(std::launch::async, [&]() { finish->add(); });
+    EXPECT_EQ(add.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    resume.set_value();
+    notify.get();
+    add.get();
+    EXPECT_FALSE(finish->ready());
+    EXPECT_EQ(scheduler.submit_count(), 1);
+    EXPECT_EQ(scheduler._task_queue->take(0), task);
+    finish->sub();
+    EXPECT_TRUE(finish->ready());
 }
 
 TEST_F(PipelineTaskTest, TEST_STOP_IF_FINISHED_EXCLUDES_FINALIZE) {

@@ -26,47 +26,44 @@
 
 namespace doris {
 
-void Dependency::_add_block_task(std::shared_ptr<PipelineTask> task) {
-    DCHECK(_blocked_task.empty() || _blocked_task[_blocked_task.size() - 1].lock() == nullptr ||
-           _blocked_task[_blocked_task.size() - 1].lock().get() != task.get())
-            << "Duplicate task: " << task->debug_string();
-    _blocked_task.push_back(task);
+void Dependency::set_ready() {
+    if (!_ready) {
+        _set_ready_and_wake(std::unique_lock(_task_lock));
+    }
 }
 
-void Dependency::set_ready() {
+void Dependency::_set_ready_and_wake(std::unique_lock<std::mutex> lock) {
     if (_ready) {
         return;
     }
-    std::vector<std::weak_ptr<PipelineTask>> local_block_task {};
-    {
-        std::unique_lock<std::mutex> lc(_task_lock);
-        if (_ready) {
-            return;
-        }
-        _watcher.stop();
-        _ready = true;
-        local_block_task.swap(_blocked_task);
-    }
-    for (auto task : local_block_task) {
-        if (auto t = task.lock()) {
-            std::unique_lock<std::mutex> lc(_task_lock);
-            t->wake_up(this, lc);
+    _watcher.stop();
+    _ready = true;
+    std::vector<Waiter> waiters;
+    waiters.swap(_blocked_task);
+    lock.unlock();
+
+    for (const auto& waiter : waiters) {
+        if (auto task = waiter.task.lock()) {
+            task->wake_up(waiter.wait_id);
         }
     }
 }
 
 Dependency* Dependency::is_blocked_by(std::shared_ptr<PipelineTask> task) {
-    std::unique_lock<std::mutex> lc(_task_lock);
-    auto ready = _ready.load();
-    if (!ready && task) {
-        _add_block_task(task);
-        start_watcher();
-        THROW_IF_ERROR(task->blocked(this, lc));
+    std::lock_guard lock(_task_lock);
+    if (_ready) {
+        return nullptr;
     }
-    return ready ? nullptr : this;
+    if (task) {
+        // Registration and the task's BLOCKED transition must both precede detaching waiters.
+        _blocked_task.push_back({task, task->blocked(shared_from_this())});
+        _watcher.start();
+    }
+    return this;
 }
 
 std::string Dependency::debug_string(int indentation_level) {
+    std::lock_guard lock(_task_lock);
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer, "{}{}: id={}, block task = {}, ready={}, _always_ready={}",
                    std::string(indentation_level * 2, ' '), _name, _node_id, _blocked_task.size(),
@@ -75,6 +72,7 @@ std::string Dependency::debug_string(int indentation_level) {
 }
 
 std::string CountedFinishDependency::debug_string(int indentation_level) {
+    std::lock_guard lock(_task_lock);
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer,
                    "{}{}: id={}, block_task={}, ready={}, _always_ready={}, count={}",
