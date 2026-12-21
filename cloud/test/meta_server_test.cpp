@@ -28,9 +28,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <random>
 #include <thread>
+#include <unordered_map>
 
 #include "common/config.h"
 #include "common/defer.h"
@@ -478,6 +480,285 @@ void put_instance_and_notify_watch(const std::shared_ptr<cloud::TxnKv>& txn_kv,
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 }
 
+class InstanceWatcherTest : public testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(resource_mgr->init(), 0);
+        sp->enable_processing();
+        sp->set_call_back("ResourceManager::refresh_instance:before_read",
+                          [this](auto&&) { ++reads; });
+        sp->set_call_back("MetaServerInstanceWatcher::watch_instance:after_scan", [this](auto&&) {
+            std::lock_guard lock(mu);
+            ++scans;
+            cv.notify_all();
+        });
+    }
+
+    void TearDown() override {
+        watcher.stop();
+        sp->clear_call_back("ResourceManager::refresh_instance:before_read");
+        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
+        sp->disable_processing();
+    }
+
+    bool wait_for_scan(int round) {
+        std::unique_lock lock(mu);
+        return cv.wait_for(lock, std::chrono::seconds(5), [&] { return scans >= round; });
+    }
+
+    std::shared_ptr<cloud::MemTxnKv> txn_kv = std::make_shared<cloud::MemTxnKv>();
+    std::shared_ptr<cloud::ResourceManager> resource_mgr =
+            std::make_shared<cloud::ResourceManager>(txn_kv);
+    cloud::MetaServerInstanceWatcher watcher {txn_kv, resource_mgr};
+    SyncPoint* sp = SyncPoint::get_instance();
+    std::mutex mu;
+    std::condition_variable cv;
+    int scans = 0;
+    std::atomic<int> reads {0};
+};
+
+TEST_F(InstanceWatcherTest, IdenticalReloadsDoNotRefreshUnrelatedInstances) {
+    const std::vector<std::string> ids {"first", "second"};
+    for (const auto& id : ids) {
+        put_instance_and_notify_watch(txn_kv, cloud::instance_key({id}),
+                                      make_watcher_aba_instance_pb(id, {id}).SerializeAsString());
+    }
+    ASSERT_EQ(watcher.start(), 0);
+    ASSERT_TRUE(wait_for_scan(1));
+
+    // A peer REFRESH or a retried ID rotation republishes each instance without changing KV.
+    for (const auto& id : ids) {
+        ASSERT_EQ(resource_mgr->refresh_instance(id).first, MetaServiceCode::OK);
+    }
+
+    reads = 0;
+    put_instance_and_notify_watch(
+            txn_kv, cloud::instance_key({"other"}),
+            make_watcher_aba_instance_pb("other", {"new_node"}).SerializeAsString());
+    ASSERT_TRUE(wait_for_scan(2));
+    EXPECT_EQ(reads.load(), 1) << "Only the unrelated new instance needs a point read";
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("new_node", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+}
+
+TEST_F(InstanceWatcherTest, RotationRetryKeepsPublishedBytes) {
+    std::vector<cloud::RotateCloudUniqueIdNodeReq> requests;
+    for (const std::string id : {"inst1", "inst2"}) {
+        const auto uid = "1:" + id + ":new";
+        auto instance = make_watcher_aba_instance_pb(id, {uid});
+        // An extra occurrence of a singular field parses to the same PB but
+        // would be lost if the refresh reserialized it to build the baseline.
+        cloud::InstanceInfoPB suffix;
+        suffix.set_instance_id(id);
+        const auto bytes = instance.SerializeAsString() + suffix.SerializeAsString();
+        put_instance_and_notify_watch(txn_kv, cloud::instance_key({id}), bytes);
+        requests.push_back({.instance_id = id,
+                            .cluster_id = "cluster_0",
+                            .host = "127.0.0.1",
+                            .port = 9050,
+                            .new_cloud_unique_id = uid});
+    }
+    ASSERT_EQ(watcher.start(), 0);
+    ASSERT_TRUE(wait_for_scan(1));
+    std::vector<cloud::RotateCloudUniqueIdNodeResult> result;
+    std::vector<std::string> notify;
+    reads = 0;
+    auto [code, msg] = resource_mgr->rotate_cloud_unique_id(requests, 3600, &result, &notify);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    ASSERT_EQ(notify.size(), 2);
+    ASSERT_EQ(reads.load(), 2) << "The retry itself must still reload both targets";
+
+    put_instance_and_notify_watch(
+            txn_kv, cloud::instance_key({"other"}),
+            make_watcher_aba_instance_pb("other", {"node"}).SerializeAsString());
+    ASSERT_TRUE(wait_for_scan(2));
+    EXPECT_EQ(reads.load(), 3) << "Do not reload the two targets again on an unrelated event";
+}
+
+TEST_F(InstanceWatcherTest, LocalCommitPublishesExactBytes) {
+    const std::string id = "local";
+    const auto key = cloud::instance_key({id});
+    put_instance_and_notify_watch(txn_kv, key,
+                                  make_watcher_aba_instance_pb(id, {"old"}).SerializeAsString());
+    ASSERT_EQ(watcher.start(), 0);
+    ASSERT_TRUE(wait_for_scan(1));
+
+    const auto instance = make_watcher_aba_instance_pb(id, {"new"});
+    cloud::InstanceInfoPB suffix;
+    suffix.set_instance_id(id);
+    auto value = instance.SerializeAsString() + suffix.SerializeAsString();
+    std::unique_ptr<cloud::Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, value);
+    txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+    reads = 0;
+    ASSERT_EQ(resource_mgr->commit_and_refresh(*txn, id, instance, std::move(value)),
+              TxnErrorCode::TXN_OK);
+    ASSERT_TRUE(wait_for_scan(2));
+    EXPECT_EQ(reads.load(), 0);
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("new", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+}
+
+// Coordinate publication and lookup without using elapsed time as a proxy for blocking.
+struct InFlightRefreshGate {
+    std::promise<void> read, publish, pending, resume;
+    std::promise<bthread::Mutex*> lookup;
+    std::atomic<bool> published {false};
+    SyncPoint::CallbackGuard read_guard, publish_guard, pending_guard, lookup_guard;
+
+    void arm(SyncPoint* sp) {
+        using namespace std::chrono_literals;
+        static constexpr const char* after_read =
+                "ResourceManager::refresh_instance:after_read_before_publish";
+        sp->set_call_back(
+                after_read,
+                [this, sp](auto&&) {
+                    sp->clear_call_back(after_read);
+                    read.set_value();
+                    EXPECT_EQ(publish.get_future().wait_for(10s), std::future_status::ready);
+                },
+                &read_guard);
+        sp->set_call_back(
+                "ResourceManager::refresh_instance:after_publish",
+                [this](auto&&) { published = true; }, &publish_guard);
+        static constexpr const char* before_lock =
+                "ResourceManager::find_stale_instances:before_lock";
+        static constexpr const char* before_lookup =
+                "ResourceManager::find_stale_instances:before_lookup";
+        sp->set_call_back(
+                before_lock,
+                [this, sp](auto&&) {
+                    sp->clear_call_back(before_lock);
+                    pending.set_value();
+                },
+                &pending_guard);
+        sp->set_call_back(
+                before_lookup,
+                [this, sp](auto&& args) {
+                    sp->clear_call_back(before_lookup);
+                    EXPECT_TRUE(published.load()) << "Lookup ran before REFRESH published B";
+                    lookup.set_value(try_any_cast<bthread::Mutex*>(args[0]));
+                    EXPECT_EQ(resume.get_future().wait_for(10s), std::future_status::ready);
+                },
+                &lookup_guard);
+    }
+
+    void check_lookup_lock() {
+        using namespace std::chrono_literals;
+        // The publisher has returned and the watcher is paused at the lookup. Only
+        // the lookup can hold refresh_mtx_ here, regardless of thread scheduling.
+        auto at_lookup = lookup.get_future();
+        ASSERT_EQ(at_lookup.wait_for(5s), std::future_status::ready);
+        {
+            std::unique_lock probe(*at_lookup.get(), std::try_to_lock);
+            EXPECT_FALSE(probe.owns_lock()) << "Watcher lookup did not hold refresh_mtx_";
+        }
+        resume.set_value();
+    }
+};
+
+TEST_F(InstanceWatcherTest, InstanceWatcherABAConcurrentRefreshInFlight) {
+    using namespace std::chrono_literals;
+    const std::string id = "aba_inflight";
+    const auto key = cloud::instance_key({id});
+    const auto a = make_watcher_aba_instance_pb(id, {"node_0"}).SerializeAsString();
+    const auto b = make_watcher_aba_instance_pb(id, {"node_0", "node_1"}).SerializeAsString();
+    put_instance_and_notify_watch(txn_kv, key, a);
+    ASSERT_EQ(watcher.start(), 0);
+    ASSERT_TRUE(wait_for_scan(1));
+
+    // Let REFRESH read B without waking the watcher, then pause before publication.
+    std::unique_ptr<cloud::Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, b);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    InFlightRefreshGate gate;
+    gate.arm(sp);
+    auto rpc = std::async(std::launch::async, [&] { return resource_mgr->refresh_instance(id); });
+    DORIS_CLOUD_DEFER {
+        watcher.stop();
+    };
+    ASSERT_EQ(gate.read.get_future().wait_for(5s), std::future_status::ready);
+    put_instance_and_notify_watch(txn_kv, key, a);
+    ASSERT_EQ(gate.pending.get_future().wait_for(5s), std::future_status::ready);
+    gate.publish.set_value();
+    ASSERT_EQ(rpc.get().first, MetaServiceCode::OK);
+
+    gate.check_lookup_lock();
+    ASSERT_TRUE(wait_for_scan(2));
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("node_0", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+    nodes.clear();
+    resource_mgr->get_node("node_1", &nodes);
+    EXPECT_TRUE(nodes.empty()) << "Late REFRESH left node_1 in the cache";
+}
+
+TEST_F(InstanceWatcherTest, InvalidatePredecessorOnlyOnEviction) {
+    const std::string pred_id = "pred";
+    auto pred = make_watcher_aba_instance_pb(pred_id, {"pred_node"});
+    std::unordered_map<std::string, std::string> scanned {{pred_id, pred.SerializeAsString()}};
+    const std::vector<std::string> stale {pred_id};
+
+    // Managers without a watcher do not retain instance bytes.
+    resource_mgr->refresh_instance(pred_id, pred);
+    EXPECT_EQ(resource_mgr->find_stale_instances(scanned), stale);
+    resource_mgr->enable_instance_tracking();
+    resource_mgr->refresh_instance(pred_id, pred);
+    EXPECT_TRUE(resource_mgr->find_stale_instances(scanned).empty());
+
+    const std::string succ_id = "succ";
+    auto succ = make_watcher_aba_instance_pb(succ_id, {"succ_node"});
+    succ.set_original_instance_id(pred_id);
+    succ.set_predecessor_instance_id(pred_id);
+    scanned.emplace(succ_id, succ.SerializeAsString());
+    resource_mgr->refresh_instance(succ_id, succ);
+    EXPECT_EQ(resource_mgr->find_stale_instances(scanned), stale);
+
+    // A retired predecessor has no nodes. Republishing its successor must not
+    // repeatedly invalidate it once the predecessor's new value is indexed.
+    pred.set_successor_instance_id(succ_id);
+    scanned[pred_id] = pred.SerializeAsString();
+    resource_mgr->refresh_instance(pred_id, pred);
+    resource_mgr->refresh_instance(succ_id, succ);
+    EXPECT_TRUE(resource_mgr->find_stale_instances(scanned).empty());
+}
+
+TEST_F(InstanceWatcherTest, RetireRemovedAndUnobservedInstances) {
+    const std::string id = "recycled";
+    const auto key = cloud::instance_key({id});
+    const auto value = make_watcher_aba_instance_pb(id, {"node"}).SerializeAsString();
+    put_instance_and_notify_watch(txn_kv, key, value);
+    ASSERT_EQ(watcher.start(), 0);
+    ASSERT_TRUE(wait_for_scan(1));
+    ASSERT_EQ(resource_mgr->refresh_instance(id).first, MetaServiceCode::OK);
+
+    // Also retire a local publication that was never in a watcher scan.
+    const std::string transient_id = "transient";
+    const auto transient = make_watcher_aba_instance_pb(transient_id, {"temp_node"});
+    resource_mgr->refresh_instance(transient_id, transient);
+    std::unique_ptr<cloud::Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(key);
+    txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    ASSERT_TRUE(wait_for_scan(2));
+
+    // Reusing the same ID and identical bytes must still require a fresh read.
+    reads = 0;
+    put_instance_and_notify_watch(txn_kv, key, value);
+    ASSERT_TRUE(wait_for_scan(3));
+    EXPECT_EQ(reads.load(), 1);
+    const std::vector<std::string> expected {transient_id};
+    EXPECT_EQ(resource_mgr->find_stale_instances(
+                      {{id, value}, {transient_id, transient.SerializeAsString()}}),
+              expected);
+}
+
 } // namespace
 
 TEST(MetaServerTest, InstanceWatcherABASnapshotSkew) {
@@ -628,7 +909,7 @@ TEST(MetaServerTest, InstanceWatcherABAAfterLocalRefresh) {
         watcher->stop();
     };
 
-    // Wait for Round 1 to baseline instance_kvs_[inst] = A and cache {node_0}.
+    // Wait for Round 1 to publish A and cache {node_0}.
     {
         std::unique_lock<std::mutex> lock(mu);
         ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 1; }));
@@ -676,262 +957,4 @@ TEST(MetaServerTest, InstanceWatcherABAAfterLocalRefresh) {
     resource_mgr->get_node("node_1", &nodes);
     EXPECT_TRUE(nodes.empty())
             << "Stale node_1 permanently stuck in ResourceManager cache after local refresh ABA";
-}
-
-TEST(MetaServerTest, InstanceWatcherABAConcurrentRefreshInFlight) {
-    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
-    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
-    ASSERT_EQ(resource_mgr->init(), 0);
-
-    const std::string instance_id = "aba_inflight_refresh_instance";
-    const std::string inst_key = cloud::instance_key({instance_id});
-    const std::string val_a =
-            make_watcher_aba_instance_pb(instance_id, {"node_0"}).SerializeAsString();
-    const std::string val_b =
-            make_watcher_aba_instance_pb(instance_id, {"node_0", "node_1"}).SerializeAsString();
-
-    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
-
-    auto* sp = SyncPoint::get_instance();
-    sp->enable_processing();
-
-    std::mutex mu;
-    std::condition_variable cv;
-    int scan_rounds = 0;
-    bool pause_inflight_refresh = false;
-    bool inflight_paused = false;
-    bool release_inflight = false;
-    bool inflight_waited_ok = false;
-    bool track_watcher_seq_check = false;
-    bool watcher_at_seq_lock = false;
-
-    DORIS_CLOUD_DEFER {
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            release_inflight = true;
-            cv.notify_all();
-        }
-        sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        sp->clear_call_back("ResourceManager::find_stale_refresh_seq_instances:before_lock");
-        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
-        sp->disable_processing();
-    };
-
-    sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish", [&](auto&&) {
-        std::unique_lock<std::mutex> lock(mu);
-        if (pause_inflight_refresh) {
-            pause_inflight_refresh = false;
-            inflight_paused = true;
-            cv.notify_all();
-            inflight_waited_ok =
-                    cv.wait_for(lock, std::chrono::seconds(30), [&] { return release_inflight; });
-        }
-    });
-
-    sp->set_call_back("ResourceManager::find_stale_refresh_seq_instances:before_lock", [&](auto&&) {
-        std::lock_guard<std::mutex> lock(mu);
-        if (track_watcher_seq_check) {
-            track_watcher_seq_check = false;
-            watcher_at_seq_lock = true;
-            cv.notify_all();
-        }
-    });
-
-    sp->set_call_back("MetaServerInstanceWatcher::watch_instance:after_scan", [&](auto&&) {
-        std::lock_guard<std::mutex> lock(mu);
-        ++scan_rounds;
-        cv.notify_all();
-    });
-
-    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
-    ASSERT_EQ(watcher->start(), 0);
-    DORIS_CLOUD_DEFER {
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            release_inflight = true;
-            cv.notify_all();
-        }
-        watcher->stop();
-    };
-
-    // Wait for Round 1 to cache A ({node_0}).
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 1; }));
-    }
-
-    // Write B to KV without notifying watcher yet, then start a concurrent REFRESH RPC that
-    // reads B under refresh_mtx_ and pauses before publishing B to node_info_.
-    {
-        std::unique_ptr<cloud::Transaction> txn;
-        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        txn->put(inst_key, val_b);
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-    }
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        pause_inflight_refresh = true;
-    }
-
-    std::pair<MetaServiceCode, std::string> rpc_ret;
-    std::thread rpc_thread([&] { rpc_ret = resource_mgr->refresh_instance(instance_id); });
-    DORIS_CLOUD_DEFER {
-        if (rpc_thread.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                release_inflight = true;
-                cv.notify_all();
-            }
-            rpc_thread.join();
-        }
-    };
-
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return inflight_paused; }));
-        track_watcher_seq_check = true;
-    }
-
-    // Another MS reverts KV back to A and bumps watch_key while the REFRESH RPC still holds
-    // refresh_mtx_ with B buffered. Watcher scans A and blocks on refresh_mtx_ inside
-    // get_instance_refresh_seq.
-    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(
-                cv.wait_for(lock, std::chrono::seconds(5), [&] { return watcher_at_seq_lock; }));
-        // Watcher must remain blocked on refresh_mtx_ while rpc_thread holds it; if
-        // find_stale_refresh_seq_instances stopped taking refresh_mtx_, Round 2 would finish early.
-        bool finished_early =
-                cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return scan_rounds >= 2; });
-        ASSERT_FALSE(finished_early)
-                << "Watcher completed Round 2 without waiting for in-flight refresh_mtx_";
-        release_inflight = true;
-        cv.notify_all();
-    }
-
-    rpc_thread.join();
-    ASSERT_EQ(rpc_ret.first, MetaServiceCode::OK);
-    ASSERT_TRUE(inflight_waited_ok);
-
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 2; }))
-                << "Timed out waiting for watcher round 2, scan_rounds=" << scan_rounds;
-    }
-
-    std::vector<cloud::NodeInfo> nodes;
-    EXPECT_EQ(resource_mgr->get_node("node_0", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-
-    nodes.clear();
-    resource_mgr->get_node("node_1", &nodes);
-    EXPECT_TRUE(nodes.empty())
-            << "Stale node_1 stuck in cache after in-flight REFRESH RPC applied B late";
-}
-
-TEST(MetaServerTest, InstanceWatcherRetireRefreshSeqAndPredecessorInvalidation) {
-    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
-    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
-    ASSERT_EQ(resource_mgr->init(), 0);
-
-    // 0. Before watcher enables tracking (e.g., Recycler/Checker or watcher-disabled MS),
-    // refresh_instance must not retain per-instance refresh sequences.
-    const std::string pred_id = "pred_instance";
-    const std::string succ_id = "succ_instance";
-    auto pred_pb = make_watcher_aba_instance_pb(pred_id, {"pred_node_0"});
-    resource_mgr->refresh_instance(pred_id, pred_pb);
-    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(pred_id), 0);
-
-    // 1. Once tracking is enabled, predecessor seq is bumped only when its nodes are evicted.
-    resource_mgr->enable_refresh_seq_tracking();
-    resource_mgr->refresh_instance(pred_id, pred_pb);
-    const uint64_t pred_seq_initial = resource_mgr->get_instance_refresh_seq(pred_id);
-    ASSERT_GT(pred_seq_initial, 0);
-
-    auto succ_pb = make_watcher_aba_instance_pb(succ_id, {"succ_node_0"});
-    succ_pb.set_original_instance_id(pred_id);
-    succ_pb.set_predecessor_instance_id(pred_id);
-
-    // First successor refresh evicts pred_node_0 -> predecessor seq must advance.
-    resource_mgr->refresh_instance(succ_id, succ_pb);
-    const uint64_t pred_seq_after_evict = resource_mgr->get_instance_refresh_seq(pred_id);
-    EXPECT_GT(pred_seq_after_evict, pred_seq_initial);
-
-    // Second successor refresh evicts no predecessor nodes -> predecessor seq must NOT advance.
-    resource_mgr->refresh_instance(succ_id, succ_pb);
-    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(pred_id), pred_seq_after_evict);
-
-    // 2. Verify physically removed instance refresh seq is retired and recreate gets a fresh seq.
-    const std::string inst_id = "recycled_instance";
-    const std::string inst_key = cloud::instance_key({inst_id});
-    const std::string val_a =
-            make_watcher_aba_instance_pb(inst_id, {"node_r0"}).SerializeAsString();
-
-    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
-
-    auto* sp = SyncPoint::get_instance();
-    sp->enable_processing();
-    std::mutex mu;
-    std::condition_variable cv;
-    int scan_rounds = 0;
-    DORIS_CLOUD_DEFER {
-        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
-        sp->disable_processing();
-    };
-    sp->set_call_back("MetaServerInstanceWatcher::watch_instance:after_scan", [&](auto&&) {
-        std::lock_guard<std::mutex> lock(mu);
-        ++scan_rounds;
-        cv.notify_all();
-    });
-
-    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
-    ASSERT_EQ(watcher->start(), 0);
-    DORIS_CLOUD_DEFER {
-        watcher->stop();
-    };
-
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 1; }));
-    }
-    const uint64_t seq_before_delete = resource_mgr->get_instance_refresh_seq(inst_id);
-    ASSERT_GT(seq_before_delete, 0);
-
-    // Simulate a REFRESH RPC bumping refresh_seq after the watcher baseline but before physical
-    // removal; retirement must still reclaim the entry instead of leaking it.
-    auto [ref_code, ref_msg] = resource_mgr->refresh_instance(inst_id);
-    ASSERT_EQ(ref_code, MetaServiceCode::OK) << ref_msg;
-    const uint64_t seq_after_refresh = resource_mgr->get_instance_refresh_seq(inst_id);
-    ASSERT_GT(seq_after_refresh, seq_before_delete);
-
-    // Physically remove the instance key and bump watch_key.
-    {
-        std::unique_ptr<cloud::Transaction> txn;
-        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        txn->remove(inst_key);
-        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-    }
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 2; }));
-    }
-    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(inst_id), 0);
-
-    // Also verify an instance locally refreshed and never observed in instance_kvs_ is retired.
-    const std::string transient_id = "transient_unobserved_instance";
-    resource_mgr->refresh_instance(transient_id,
-                                   make_watcher_aba_instance_pb(transient_id, {"node_t0"}));
-    ASSERT_GT(resource_mgr->get_instance_refresh_seq(transient_id), 0);
-
-    // Recreate inst_id with the same ID -> receives a strictly greater unique sequence, and the
-    // scan also retires transient_id absent from KV.
-    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
-    {
-        std::unique_lock<std::mutex> lock(mu);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 3; }));
-    }
-    EXPECT_GT(resource_mgr->get_instance_refresh_seq(inst_id), seq_after_refresh);
-    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(transient_id), 0);
 }

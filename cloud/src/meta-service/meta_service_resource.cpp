@@ -2574,7 +2574,7 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
     const bool bootstrap = initial_fe_cluster != nullptr;
-    err = bootstrap ? resource_mgr_->commit_and_refresh(*txn, instance_id, instance)
+    err = bootstrap ? resource_mgr_->commit_and_refresh(*txn, instance_id, instance, std::move(val))
                     : txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);

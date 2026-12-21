@@ -229,9 +229,9 @@ public:
      */
     bool is_instance_id_registered(const std::string& instance_id);
 
-    // Commit the instance update and publish its local cache entries before returning success.
+    // Publish the cache after successful commit. raw_val is the exact value passed to txn.put().
     TxnErrorCode commit_and_refresh(Transaction& txn, const std::string& instance_id,
-                                    const InstanceInfoPB& instance);
+                                    const InstanceInfoPB& instance, std::string raw_val);
 
     /**
      * Refreshes the cache of given instance. This process removes the instance in cache
@@ -243,45 +243,13 @@ public:
     virtual std::pair<MetaServiceCode, std::string> refresh_instance(
             const std::string& instance_id);
 
-    /**
-     * Refreshes the cache of given instance from underlying KV storage and optionally
-     * outputs the exact serialized KV value read and the cache refresh sequence applied.
-     *
-     * @param instance_id instance to manipulate
-     * @param raw_val if non-null, populated with the raw serialized KV bytes read on success
-     * @param refresh_seq if non-null, populated with the updated cache refresh sequence on success
-     * @return a pair of code and msg
-     */
-    virtual std::pair<MetaServiceCode, std::string> refresh_instance_with_state(
-            const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq);
+    // Only managers with a watcher retain the bytes backing the node index.
+    void enable_instance_tracking();
 
-    /**
-     * Enables per-instance refresh sequence tracking for MetaServerInstanceWatcher.
-     * Non-watcher processes (e.g., Recycler/Checker) leave this disabled so no sequence
-     * entries are retained.
-     */
-    void enable_refresh_seq_tracking();
-
-    /**
-     * Returns the monotonic cache refresh sequence for instance_id (0 if never refreshed).
-     * Serializes with refresh_mtx_ so callers observe any in-flight refresh_instance(id) update.
-     */
-    uint64_t get_instance_refresh_seq(const std::string& instance_id) const;
-
-    /**
-     * Checks expected refresh sequences for a batch of byte-unchanged instances under a single
-     * refresh_mtx_ -> shared_lock(mtx_) acquisition, appending any instance_id whose current
-     * sequence differs into stale_instance_ids.
-     */
-    void find_stale_refresh_seq_instances(
-            const std::vector<std::pair<const std::string*, uint64_t>>& expected_seqs,
-            std::vector<const std::string*>* stale_instance_ids) const;
-
-    /**
-     * Reclaims refresh sequence entries for any instance_id for which is_live(id) returns false.
-     */
-    void retire_absent_instance_refresh_seqs(
-            const std::function<bool(const std::string&)>& is_live);
+    // Compare a complete range scan with the values actually published, including
+    // local writers and peer REFRESH calls. Forget entries absent from the scan.
+    std::vector<std::string> find_stale_instances(
+            const std::unordered_map<std::string, std::string>& scanned);
 
     /**
      * Refreshes the cache of given instance from provided InstanceInfoPB. This process
@@ -289,8 +257,10 @@ public:
      *
      * @param instance_id instance to manipulate
      * @param instance the instance info to refresh from
+     * @param raw_val exact bytes read from or written to KV, if available
      */
-    virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
+    virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance,
+                                  std::string raw_val = {});
 
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
@@ -322,15 +292,13 @@ private:
                                                            InstanceInfoPB* inst_pb,
                                                            std::string* raw_val);
 
-    uint64_t apply_refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
-
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
     // Serialize KV reads or commits through cache publication. Hot-path readers only take mtx_.
     // Lock order: refresh_mtx_ -> mtx_.
-    mutable bthread::Mutex refresh_mtx_;
+    bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
@@ -342,11 +310,10 @@ private:
     std::unordered_map<std::string, std::pair<std::string, Versionstamp>>
             instance_source_snapshot_info_;
 
-    // Per-instance cache refresh sequence tracking (protected by mtx_; enabled only when
-    // MetaServerInstanceWatcher is active).
-    bool track_refresh_seq_ = false;
-    uint64_t next_refresh_seq_ = 0;
-    std::unordered_map<std::string, uint64_t> instance_refresh_seq_;
+    // Published atomically with node_info_ under mtx_. A missing entry forces a
+    // fresh read, including when a successor has evicted a predecessor's nodes.
+    bool track_instances_ = false;
+    std::unordered_map<std::string, std::string> published_instance_kvs_;
 
     std::shared_ptr<TxnKv> txn_kv_;
 };

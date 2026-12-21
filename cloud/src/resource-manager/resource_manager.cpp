@@ -149,6 +149,7 @@ int ResourceManager::init() {
     }
 
     std::unique_lock l(mtx_);
+    published_instance_kvs_.clear();
     for (auto& [inst_id, inst] : instances) {
         // Match refresh_instance(): a rollback target replaces its predecessor.
         if (!inst.has_successor_instance_id()) {
@@ -158,9 +159,6 @@ int ResourceManager::init() {
         }
         if (inst.has_multi_version_status()) {
             instance_multi_version_status_[inst_id] = inst.multi_version_status();
-        }
-        if (track_refresh_seq_) {
-            instance_refresh_seq_[inst_id] = ++next_refresh_seq_;
         }
     }
 
@@ -686,7 +684,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    err = commit_and_refresh(*txn, instance_id, instance);
+    err = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err;
@@ -835,7 +833,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    err = commit_and_refresh(*txn, instance_id, new_instance);
+    err = commit_and_refresh(*txn, instance_id, new_instance, std::move(val));
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err;
@@ -978,7 +976,7 @@ std::string ResourceManager::update_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instanace_key=" << hex(key) << " instance_id=" << instance_id;
-    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance);
+    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << msg;
@@ -1480,7 +1478,7 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance);
+    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err_code;
@@ -1493,7 +1491,8 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
 }
 
 TxnErrorCode ResourceManager::commit_and_refresh(Transaction& txn, const std::string& instance_id,
-                                                 const InstanceInfoPB& instance) {
+                                                 const InstanceInfoPB& instance,
+                                                 std::string raw_val) {
     // Serialize commit and publication with KV refreshes so we can publish
     // the committed instance directly without a second, fallible KV read.
     TEST_SYNC_POINT("ResourceManager::commit_and_refresh:before_lock");
@@ -1501,18 +1500,13 @@ TxnErrorCode ResourceManager::commit_and_refresh(Transaction& txn, const std::st
     auto err = txn.commit();
     if (err == TxnErrorCode::TXN_OK) {
         TEST_SYNC_POINT("ResourceManager::commit_and_refresh:after_commit_before_publish");
-        refresh_instance(instance_id, instance);
+        refresh_instance(instance_id, instance, std::move(raw_val));
     }
     return err;
 }
 
 std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
         const std::string& instance_id) {
-    return refresh_instance_with_state(instance_id, nullptr, nullptr);
-}
-
-std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance_with_state(
-        const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq) {
     LOG(INFO) << "begin to refresh instance, instance_id=" << instance_id << " seq=" << ++seq;
     std::pair<MetaServiceCode, std::string> ret0 {MetaServiceCode::OK, "OK"};
     auto& code = ret0.first;
@@ -1537,8 +1531,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance_with_s
     std::shared_ptr<Transaction> txn(txn0.release());
     InstanceInfoPB instance;
     std::string val;
-    auto [c0, m0] =
-            get_instance_impl(txn, instance_id, &instance, raw_val != nullptr ? &val : nullptr);
+    auto [c0, m0] = get_instance_impl(txn, instance_id, &instance, &val);
     if (c0 != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::READ>(c0);
         msg = m0;
@@ -1546,84 +1539,63 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance_with_s
     }
 
     TEST_SYNC_POINT("ResourceManager::refresh_instance:after_read_before_publish");
-    if (refresh_seq != nullptr) {
-        *refresh_seq = apply_refresh_instance(instance_id, instance);
-    } else {
-        refresh_instance(instance_id, instance);
-    }
-    if (raw_val != nullptr) {
-        *raw_val = std::move(val);
-    }
+    refresh_instance(instance_id, instance, std::move(val));
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:after_publish");
     LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq;
 
     return ret0;
 }
 
-void ResourceManager::enable_refresh_seq_tracking() {
-    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+void ResourceManager::enable_instance_tracking() {
     std::lock_guard l(mtx_);
-    track_refresh_seq_ = true;
+    track_instances_ = true;
 }
 
-uint64_t ResourceManager::get_instance_refresh_seq(const std::string& instance_id) const {
-    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
-    std::shared_lock l(mtx_);
-    auto it = instance_refresh_seq_.find(instance_id);
-    return it == instance_refresh_seq_.end() ? 0 : it->second;
-}
+std::vector<std::string> ResourceManager::find_stale_instances(
+        const std::unordered_map<std::string, std::string>& scanned) {
+    // A refresh may already have read B when the scan sees A again. Wait for
+    // that publication before deciding whether the index still represents A.
+    TEST_SYNC_POINT("ResourceManager::find_stale_instances:before_lock");
+    std::lock_guard refresh_lock(refresh_mtx_);
+    TEST_SYNC_POINT_CALLBACK("ResourceManager::find_stale_instances:before_lookup", &refresh_mtx_);
 
-void ResourceManager::find_stale_refresh_seq_instances(
-        const std::vector<std::pair<const std::string*, uint64_t>>& expected_seqs,
-        std::vector<const std::string*>* stale_instance_ids) const {
-    TEST_SYNC_POINT("ResourceManager::find_stale_refresh_seq_instances:before_lock");
-    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
-    std::shared_lock l(mtx_);
-    for (const auto& [id, expected_seq] : expected_seqs) {
-        auto it = instance_refresh_seq_.find(*id);
-        uint64_t cur_seq = it == instance_refresh_seq_.end() ? 0 : it->second;
-        if (cur_seq != expected_seq) {
-            stale_instance_ids->push_back(id);
-        }
-    }
-}
-
-void ResourceManager::retire_absent_instance_refresh_seqs(
-        const std::function<bool(const std::string&)>& is_live) {
-    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
-    std::vector<std::string> absent_ids;
+    std::vector<std::string> stale;
+    std::vector<std::string> absent;
     {
         std::shared_lock l(mtx_);
-        for (const auto& [id, _] : instance_refresh_seq_) {
-            if (!is_live(id)) {
-                absent_ids.push_back(id);
+        for (const auto& [id, value] : scanned) {
+            auto it = published_instance_kvs_.find(id);
+            if (it == published_instance_kvs_.end() || it->second != value) {
+                stale.push_back(id);
+            }
+        }
+        for (const auto& [id, _] : published_instance_kvs_) {
+            if (!scanned.contains(id)) {
+                absent.push_back(id);
             }
         }
     }
-    if (absent_ids.empty()) {
-        return;
+    if (!absent.empty()) {
+        std::lock_guard l(mtx_);
+        for (const auto& id : absent) {
+            published_instance_kvs_.erase(id);
+        }
     }
-    std::lock_guard l(mtx_);
-    for (const auto& id : absent_ids) {
-        instance_refresh_seq_.erase(id);
-    }
+    return stale;
 }
 
 void ResourceManager::refresh_instance(const std::string& instance_id,
-                                       const InstanceInfoPB& instance) {
-    apply_refresh_instance(instance_id, instance);
-}
-
-uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
-                                                 const InstanceInfoPB& instance) {
+                                       const InstanceInfoPB& instance, std::string raw_val) {
     bool is_successor_instance = instance.has_original_instance_id();
     std::string predecessor_instance_id =
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
     std::lock_guard l(mtx_);
-    uint64_t new_seq = 0;
-    if (track_refresh_seq_) {
-        new_seq = ++next_refresh_seq_;
-        instance_refresh_seq_[instance_id] = new_seq;
+    if (track_instances_) {
+        // Protobuf reserialization need not be byte-identical. Both KV reads and
+        // commits supply the original bytes; only PB-only callers need serialization.
+        published_instance_kvs_[instance_id] =
+                raw_val.empty() ? instance.SerializeAsString() : std::move(raw_val);
     }
 
     bool erased_predecessor = false;
@@ -1639,8 +1611,8 @@ uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
             ++i;
         }
     }
-    if (track_refresh_seq_ && erased_predecessor && !predecessor_instance_id.empty()) {
-        instance_refresh_seq_[predecessor_instance_id] = ++next_refresh_seq_;
+    if (erased_predecessor) {
+        published_instance_kvs_.erase(predecessor_instance_id);
     }
 
     // If successor_instance_id is set, it means this instance has a successor instance,
@@ -1661,7 +1633,7 @@ uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
         // Instances that have completed snapshot compact should not be in the map
         if (instance.snapshot_compact_status() == SnapshotCompactStatus::SNAPSHOT_COMPACT_DONE) {
             instance_source_snapshot_info_.erase(instance_id);
-            return new_seq;
+            return;
         }
         Versionstamp versionstamp;
         if (!SnapshotManager::parse_snapshot_versionstamp(instance.source_snapshot_id(),
@@ -1669,14 +1641,13 @@ uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
             LOG(WARNING) << "invalid source_snapshot_id, instance_id=" << instance_id
                          << " source_snapshot_id=" << instance.source_snapshot_id()
                          << " source_instance_id=" << instance.source_instance_id();
-            return new_seq;
+            return;
         }
         instance_source_snapshot_info_.insert_or_assign(
                 instance_id, std::make_pair(instance.source_instance_id(), versionstamp));
     } else {
         instance_source_snapshot_info_.erase(instance_id);
     }
-    return new_seq;
 }
 
 bool ResourceManager::is_version_read_enabled(std::string_view instance_id) const {
