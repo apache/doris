@@ -57,14 +57,7 @@ ObjStorageClientBuildResult ObjStorageClientFactory::create(const ObjStorageClie
     }
 #endif
 
-    const auto* aws = std::get_if<AwsObjStorageConfig>(&config);
-    const auto* keys = aws ? std::get_if<AccessKeyObjStorageAuth>(&aws->auth.source) : nullptr;
-    const bool temporary = keys && !keys->session_token.empty();
-    if (use_cache && temporary) {
-        if (auto client = get_or_publish_session(config, bucket, nullptr)) {
-            return {.client = std::move(client)};
-        }
-    } else if (use_cache) {
+    if (use_cache) {
         std::lock_guard l(_lock);
         auto bucket_cache = _cache.find(bucket);
         if (bucket_cache != _cache.end()) {
@@ -114,52 +107,12 @@ ObjStorageClientBuildResult ObjStorageClientFactory::create(const ObjStorageClie
     }
     LOG(INFO) << "create object storage client with " << obj_storage_config_to_string(config);
 
-    if (use_cache && temporary) {
-        return {.client = get_or_publish_session(config, bucket, result.client)};
-    }
     if (use_cache) {
         std::lock_guard l(_lock);
         auto [it, _] = _cache[bucket].emplace(config, std::move(result.client));
         return {.client = it->second};
     }
     return result;
-}
-
-std::shared_ptr<ObjStorageClient> ObjStorageClientFactory::get_or_publish_session(
-        const ObjStorageClientConfig& config, const std::string& bucket,
-        const std::shared_ptr<ObjStorageClient>& candidate) {
-    std::lock_guard l(_lock);
-    // SDK construction runs outside the lock. Prefer a concurrent writer's live client.
-    auto bucket_it = _sessions.find(bucket);
-    if (bucket_it != _sessions.end()) {
-        auto it = bucket_it->second.find(config);
-        if (it != bucket_it->second.end()) {
-            if (auto client = it->second.lock()) {
-                return client;
-            }
-        }
-    }
-    if (!candidate) {
-        return nullptr;
-    }
-    // Amortize the scan over as many new sessions as survived the previous sweep.
-    // Otherwise concurrent exports make each cache miss scan every active writer.
-    if (_sessions_until_cleanup == 0) {
-        for (auto it = _sessions.begin(); it != _sessions.end();) {
-            auto& entries = it->second;
-            std::erase_if(entries, [](const auto& entry) { return entry.second.expired(); });
-            if (entries.empty()) {
-                it = _sessions.erase(it);
-            } else {
-                _sessions_until_cleanup += entries.size();
-                ++it;
-            }
-        }
-    } else {
-        --_sessions_until_cleanup;
-    }
-    _sessions[bucket][config] = candidate;
-    return candidate;
 }
 
 #ifdef BE_TEST

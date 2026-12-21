@@ -88,7 +88,6 @@ org.apache.doris.filesystem.spi.ObjStorage#deleteObjectsByKeys(java.lang.String,
 org.apache.doris.filesystem.spi.ObjStorage#getClient():java.lang.Object
 org.apache.doris.filesystem.spi.ObjStorage#getPresignedUrl(java.lang.String):java.lang.String
 org.apache.doris.filesystem.spi.ObjStorage#getStsToken():org.apache.doris.filesystem.spi.StsCredentials
-org.apache.doris.filesystem.spi.ObjStorage#getStsToken(int):org.apache.doris.filesystem.spi.StsCredentials
 org.apache.doris.filesystem.spi.ObjStorage#headObject(java.lang.String):org.apache.doris.filesystem.spi.RemoteObject
 org.apache.doris.filesystem.spi.ObjStorage#headObjectLastModified(java.lang.String):long
 org.apache.doris.filesystem.spi.ObjStorage#headObjectWithMeta(java.lang.String,java.lang.String):org.apache.doris.filesystem.spi.RemoteObjects

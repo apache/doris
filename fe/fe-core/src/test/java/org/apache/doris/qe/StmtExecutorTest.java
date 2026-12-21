@@ -17,7 +17,6 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StatementBase;
@@ -1517,42 +1516,6 @@ public class StmtExecutorTest extends TestWithFeService {
     }
 
     @Test
-    public void testCancelDuringOutfilePreparation() throws Exception {
-        StmtExecutor executor = new StmtExecutor(connectContext, "select 1");
-        ResultFileSink sink = Mockito.mock(ResultFileSink.class);
-        OutFileClause clause = Mockito.mock(OutFileClause.class);
-        Mockito.when(sink.getOutFileClause()).thenReturn(clause);
-        Mockito.when(clause.shouldDeleteExistingFiles()).thenReturn(true);
-        Mockito.when(clause.getFilePath()).thenReturn("s3://example-bucket/exports/part");
-        BrokerDesc execution = new BrokerDesc(null, Map.of("s3.endpoint", "https://s3.us-east-1.amazonaws.com",
-                "s3.access_key", "example", "s3.secret_key", "example"));
-        FileSystem fs = Mockito.mock(FileSystem.class);
-        CountDownLatch preparing = new CountDownLatch(1);
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
-            files.when(() -> FileSystemFactory.getFileSystem(execution)).thenReturn(fs);
-            Future<?> cancellation = worker.submit(() -> {
-                Assertions.assertTrue(preparing.await(5, TimeUnit.SECONDS));
-                executor.cancel(new Status(TStatusCode.CANCELLED, "cancel during STS"), false);
-                return null;
-            });
-            Mockito.when(sink.prepareForExecution(900)).thenAnswer(invocation -> {
-                preparing.countDown();
-                cancellation.get(5, TimeUnit.SECONDS);
-                return execution;
-            });
-            UserException error = Assertions.assertThrows(UserException.class,
-                    () -> executor.prepareOutfile(sink, 900));
-            Assertions.assertTrue(error.getMessage().contains("cancel during STS"));
-            Mockito.verify(fs, Mockito.never()).delete(Mockito.any(), Mockito.anyBoolean());
-            Mockito.verify(sink, Mockito.never()).setDeleteExistingFiles(false);
-        } finally {
-            worker.shutdownNow();
-            Assertions.assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
     public void testClearDeleteExistingFilesInPlan() throws Exception {
         executeSql("CREATE RESOURCE 'rotating_store' PROPERTIES ('type'='s3',"
                 + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
@@ -1575,7 +1538,7 @@ public class StmtExecutorTest extends TestWithFeService {
         try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
             files.when(() -> FileSystemFactory.getFileSystem(planned.getBrokerDesc())).thenReturn(fs);
             Assertions.assertTrue(sink.getSuccessFileOptions().isDeleteExistingFiles());
-            new StmtExecutor(connectContext, "select 1").prepareOutfile(sink, 900);
+            new StmtExecutor(connectContext, "select 1").prepareOutfile(sink);
             Mockito.verify(fs).delete(Location.of("s3://example-bucket/exports/"), true);
             Mockito.verify(fs).close();
         }

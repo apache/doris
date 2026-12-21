@@ -48,11 +48,6 @@ public interface ObjStorage<C> extends AutoCloseable {
         throw new UnsupportedOperationException("getStsToken not supported by " + getClass().getSimpleName());
     }
 
-    /** Issue a session that remains valid for a consumer that cannot refresh credentials. */
-    default StsCredentials getStsToken(int minimumValiditySeconds) throws IOException {
-        throw new IOException("Timed STS sessions are not supported by " + getClass().getSimpleName());
-    }
-
     /**
      * Lists objects whose keys share the given prefix, with pagination support.
      *

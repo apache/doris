@@ -1915,7 +1915,7 @@ public class StmtExecutor {
             // even if ALTER RESOURCE runs after planning.
             ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
             if (fileSink != null) {
-                prepareOutfile(fileSink, context.getExecTimeoutS());
+                prepareOutfile(fileSink);
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -2131,9 +2131,9 @@ public class StmtExecutor {
         }
     }
 
-    void prepareOutfile(ResultFileSink fileSink, int timeoutSeconds) throws UserException {
-        BrokerDesc execution = fileSink.prepareForExecution(timeoutSeconds);
+    void prepareOutfile(ResultFileSink fileSink) throws UserException {
         OutFileClause outFileClause = fileSink.getOutFileClause();
+        BrokerDesc execution = outFileClause.getBrokerDesc();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
@@ -2147,8 +2147,7 @@ public class StmtExecutor {
         String filePath = execution.getFileLocation(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
                 FileSystemFactory.getFileSystem(execution)) {
-            // Cancellation during STS or filesystem initialization prevents coordinator dispatch.
-            // Recheck before deleting the output that the cancelled query cannot replace.
+            // Recheck cancellation before deleting output that the query can no longer replace.
             Status cancelReason = getPendingCancelReason();
             if (cancelReason != null) {
                 throw new UserException(cancelReason.getErrorMsg());

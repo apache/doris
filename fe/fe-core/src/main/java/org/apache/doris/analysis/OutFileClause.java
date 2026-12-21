@@ -157,7 +157,6 @@ public class OutFileClause {
     private List<Pair<String, String>> orcSchemas = new ArrayList<>();
 
     private boolean isAnalyzed = false;
-    private boolean assumeResourceRole;
 
     private FileFormatProperties fileFormatProperties;
 
@@ -662,20 +661,6 @@ public class OutFileClause {
                 || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
             throw new AnalysisException(outside);
         }
-        Map<String, String> backend = brokerDesc.getBackendConfigProperties();
-        assumeResourceRole = StringUtils.isNotBlank(backend.get(S3ResourceCompat.Env.ROLE_ARN));
-        if (!assumeResourceRole && StringUtils.isNotBlank(storage.get(S3ResourceCompat.ROLE_ARN))) {
-            throw new AnalysisException("The storage provider does not support the configured S3 role");
-        }
-        // Process-local provider chains can let FE delete an output that BE cannot replace.
-        if (!assumeResourceRole && StringUtils.isAnyBlank(backend.get(S3ResourceCompat.Env.ACCESS_KEY),
-                backend.get(S3ResourceCompat.Env.SECRET_KEY))) {
-            throw new AnalysisException("s3.resource requires static credentials or a role for OUTFILE");
-        }
-    }
-
-    public boolean shouldAssumeResourceRole() {
-        return assumeResourceRole;
     }
 
     /**
@@ -878,9 +863,7 @@ public class OutFileClause {
         sinkOptions.setWithBom(withBom);
         sinkOptions.setFileNamePadding(fileNamePadding);
 
-        // Only the FE may use the source keys. Execution supplies the assumed session before dispatch.
-        sinkOptions.setBrokerProperties(assumeResourceRole
-                ? Maps.newHashMap() : brokerDesc.getBackendConfigProperties());
+        sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
         if (!Strings.isNullOrEmpty(successFileName)) {
             sinkOptions.setSuccessFileName(successFileName);
         }
