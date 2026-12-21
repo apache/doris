@@ -28,7 +28,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
@@ -56,7 +55,6 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "runtime/runtime_state.h"
-#include "storage/cache/page_cache.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -612,7 +610,8 @@ Status build_native_prefetch_ranges(
             // PARQUET-816 compatibility padding, so warm-up cannot target different bytes.
             ranges->push_back(
                     ParquetPageCacheRange {.offset = static_cast<int64_t>(chunk_range.offset),
-                                           .size = static_cast<int64_t>(chunk_range.length)});
+                                           .size = static_cast<int64_t>(chunk_range.length),
+                                           .data_page_offset = chunk.meta_data.data_page_offset});
         }
     }
     return Status::OK();
@@ -1372,7 +1371,6 @@ void ParquetScanScheduler::reset_current_row_group() {
     _pending_predicate_selection.clear();
     _pending_predicate_columns.clear();
     _pending_output_selection.clear();
-    _current_sparse_cache_hit = false;
     _current_predicate_prefetched = false;
     _current_non_predicate_prefetched = false;
     _current_merge_range_active = false;
@@ -1475,8 +1473,6 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
 }
 
 namespace {
-
-constexpr double DENSE_PREFETCH_RATIO = 0.8;
 
 struct TopNOrderingColumn {
     const VTopNPred* predicate;
@@ -1701,11 +1697,6 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_row_group_first_row = row_group_plan.first_file_row;
     _current_row_group_rows_read = 0;
     _current_selected_ranges = row_group_plan.selected_ranges;
-    // Evaluate once per group, including fragmented selections. A cache hit alone says
-    // nothing about how many rows survived or whether their data pages are still warm.
-    _current_sparse_cache_hit = _condition_cache_ctx && _condition_cache_ctx->is_hit &&
-                                count_range_rows(_current_selected_ranges) <
-                                        _current_row_group_rows * DENSE_PREFETCH_RATIO;
     _current_offset_indexes = std::move(row_group_plan.offset_indexes);
     // Condition Cache and split planning can narrow logical ranges without a physical OffsetIndex.
     // Native readers must keep the sequential level/value cursor path valid in that case; only a
@@ -1743,6 +1734,10 @@ Status ParquetScanScheduler::open_next_row_group(
         // Sparse row-ID reads can skip pages, so keep both paths demand-driven.
         native_ranges.clear();
     }
+    // A row-ID fetch stays demand-driven. Freeze the window before building readers:
+    // buffer settings can change before the first surviving batch opens lazy output.
+    file_context.native_read_ahead_bytes =
+            request.row_ids.has_value() ? 0 : NativeColumnReader::configured_read_ahead_bytes();
     auto local_budget = file_context.local_read_ahead_budget(native_ranges, _merge_read_slice_size);
     if (!request.non_predicate_positions.empty()) {
         // Separate predicate and output readers may revisit a leaf. Disable merge routing,
@@ -1789,7 +1784,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader, !request.row_ids.has_value(), local_read_ahead));
+                &column_reader, file_context.native_read_ahead_bytes, local_read_ahead));
         _current_predicate_columns[local_id] = std::move(column_reader);
     }
     // Start warming filter-column chunks as soon as their row group is selected. The native
@@ -1830,12 +1825,12 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 false, _scan_profile.column_reader_profile, &column_reader,
-                !request.row_ids.has_value(), local_read_ahead));
+                file_context.native_read_ahead_bytes, local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
         ((request.conjuncts.empty() && request.delete_conjuncts.empty()) ||
-         _predicate_survival_ratio >= DENSE_PREFETCH_RATIO)) {
+         _predicate_survival_ratio >= 0.8)) {
         // With no row-level filters there is no lazy-read decision to wait for, so start warming
         // output chunks immediately after their readers are created. Filtered scans still defer
         // this until at least one row survives the predicate phase.
@@ -2337,7 +2332,7 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 true, _scan_profile.column_reader_profile, &column_reader,
-                !request.row_ids.has_value(), local_read_ahead));
+                file_context.native_read_ahead_bytes, local_read_ahead));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);
@@ -3039,14 +3034,6 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
         file_context.native_metadata == nullptr) {
         return Status::OK();
     }
-    // Preserve coalesced reads for dense ranges even when a data page cache is enabled.
-    if (_current_sparse_cache_hit && file_context.native_page_cache_enabled &&
-        !config::disable_storage_page_cache) {
-        auto* cache = StoragePageCache::instance();
-        if (cache != nullptr && cache->has_data_page_cache()) {
-            return Status::OK();
-        }
-    }
     *prefetched = true;
     // The scanner request separates predicate and non-predicate columns so Parquet can read
     // predicate columns first and lazily materialize the rest. Keep the same contract for
@@ -3059,7 +3046,15 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             metadata, file_schema, scan_columns, _current_row_group_id,
             file_context.native_file->size(), compat.parquet_816_padding, &ranges));
-    file_context.prefetch_ranges(ranges, nullptr);
+    const bool cached_start = _condition_cache_ctx && _condition_cache_ctx->is_hit &&
+                              !_current_selected_ranges.empty() &&
+                              _current_selected_ranges.front().start == 0;
+    // The query can retain its budget while the BE switch is temporarily off.
+    // Thrift initializes an unspecified limit to -1, even when __isset is true.
+    const int percent =
+            _runtime_state ? _runtime_state->query_options().file_cache_query_limit_percent : -1;
+    const bool percent_limited = percent >= 0 && percent < 100;
+    file_context.prefetch_ranges(ranges, nullptr, cached_start && !percent_limited);
     return Status::OK();
 }
 

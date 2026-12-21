@@ -97,6 +97,11 @@ public:
 
     int64_t mtime() const override { return _remote_file_reader->mtime(); }
 
+    // Use the same effective policy as a foreground read, including per-read overrides.
+    bool uses_sync_cache_write(const IOContext& ctx) const {
+        return _resolve_cache_write_mode(&ctx) == CacheWriteMode::SYNC_WRITE;
+    }
+
     // Asynchronously prefetch a range of file cache blocks.
     // This method triggers read file cache in dryrun mode to warm up the cache
     // without actually reading the data into user buffers.

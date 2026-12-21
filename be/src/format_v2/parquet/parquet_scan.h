@@ -382,7 +382,6 @@ private:
     std::map<size_t, ColumnPtr> _pending_predicate_columns;
     SelectionVector _pending_output_selection;
 
-    bool _current_sparse_cache_hit = false;
     bool _current_predicate_prefetched = false;
     bool _current_non_predicate_prefetched = false;
     bool _current_merge_range_active = false;

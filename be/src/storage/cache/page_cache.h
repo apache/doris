@@ -155,9 +155,6 @@ public:
     StoragePageCache(size_t capacity, int32_t index_cache_percentage,
                      int64_t pk_index_cache_capacity, uint32_t num_shards);
 
-    // A cache configured for index pages only has no usable data-page cache.
-    bool has_data_page_cache() const { return _data_page_cache->get_capacity() > 0; }
-
     // Lookup the given page in the cache.
     //
     // If the page is found, the cache entry will be written into handle.
