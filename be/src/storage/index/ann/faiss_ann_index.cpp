@@ -537,11 +537,6 @@ doris::Status FaissVectorIndex::add_with_ids(Int64 n, const float* vec, const In
     // external labels of its existing nodes, so sparse builds must start empty.
     DORIS_CHECK(_index->ntotal == 0);
     _reset_row_metadata();
-    // Direct builders may lack the writer's trailing-empty count. Physical IDs
-    // can still exceed ntotal, e.g. labels [0, 2] for two indexed rows.
-    if (_segment_rows == 0 && n > 0 && _index_type != AnnIndexType::HNSW) {
-        _segment_rows = cast_set<size_t>(*std::max_element(rowids, rowids + n)) + 1;
-    }
     ScopedThreadName scoped_name("faiss_build_idx");
     ScopedOmpThreadBudget thread_budget;
     try {
@@ -918,19 +913,20 @@ Status FaissVectorIndex::_init_row_metadata(size_t rows_of_segment, const io::IO
         RETURN_IF_CATCH_EXCEPTION({
             rows = std::make_unique<roaring::Roaring>();
             if (const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(_index.get())) {
-                // Both IVF variants only need membership for subsequent range complements.
-                // Prefer the persisted map to visiting every list in a sparse segment.
-                IvfRowIdMap map;
                 if (_ivf_map_input) {
+                    // The persisted map avoids reading every list in a sparse segment.
+                    IvfRowIdMap map;
                     RETURN_IF_ERROR(map.load(*_ivf_map_input, rows_of_segment, ivf->nlist, io_ctx));
-                } else {
-                    RETURN_IF_ERROR(map.build(*ivf, rows_of_segment));
-                }
-                for (size_t row = 0; row < rows_of_segment; ++row) {
-                    const auto id = cast_set<uint32_t>(row);
-                    if (map.entry(id) != 0) {
-                        rows->add(id);
+                    for (size_t row = 0; row < rows_of_segment; ++row) {
+                        const auto id = cast_set<uint32_t>(row);
+                        if (map.entry(id) != 0) {
+                            rows->add(id);
+                        }
                     }
+                } else {
+                    // Legacy lists already give us the indexed IDs. For [[], v, []],
+                    // add row 1 directly instead of building and scanning a three-entry map.
+                    RETURN_IF_ERROR(collect_ivf_row_ids(*ivf, rows_of_segment, *rows));
                 }
             } else if (const auto* mapped = dynamic_cast<const faiss::IndexIDMap*>(_index.get())) {
                 for (auto id : mapped->id_map) {
@@ -1180,12 +1176,13 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
 doris::Status FaissVectorIndex::save(AnnIndexSink* sink) {
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    // Write the map for sparse range complements while the list IDs are still available.
-    // The on-disk writer replaces the in-memory lists with metadata-only lists.
+    // Only the segment writer knows the physical row count. For [v, [], []] both
+    // ntotal and max(label) + 1 are 1. Without a count, readers use the list IDs.
+    // Write the map before the on-disk writer replaces the lists with metadata.
     const auto* index = dynamic_cast<const faiss::IndexIVF*>(_index.get());
-    if (index != nullptr && index->ntotal > 0) {
-        const size_t rows = _segment_rows == 0 ? cast_set<size_t>(index->ntotal) : _segment_rows;
-        RETURN_IF_CATCH_EXCEPTION({ RETURN_IF_ERROR(IvfRowIdMap::write(sink, *index, rows)); });
+    if (index != nullptr && index->ntotal > 0 && _segment_rows > 0) {
+        RETURN_IF_CATCH_EXCEPTION(
+                { RETURN_IF_ERROR(IvfRowIdMap::write(sink, *index, _segment_rows)); });
     }
 
     if (_index_type == AnnIndexType::IVF_ON_DISK) {

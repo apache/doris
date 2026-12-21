@@ -137,6 +137,7 @@ public:
     size_t get_dimension() const { return _dimension; }
 
     // Includes trailing empty arrays, which have no entry in the inverted lists.
+    // Without an explicit count, save() omits the optional IVF map.
     void set_segment_rows(size_t rows) { _segment_rows = rows; }
 
     void set_metric(AnnIndexMetric metric) { _metric = metric; }

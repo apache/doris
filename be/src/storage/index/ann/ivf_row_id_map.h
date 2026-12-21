@@ -27,7 +27,14 @@ namespace faiss {
 struct IndexIVF;
 }
 
+namespace roaring {
+class Roaring;
+}
+
 namespace doris::segment_v2 {
+
+// Legacy segments have no ann.ivfmap. Collect only the labels present in the lists.
+Status collect_ivf_row_ids(const faiss::IndexIVF& ivf, size_t rows, roaring::Roaring& indexed_rows);
 
 // An optional logical file inside the segment index. Unlike faiss::DirectMap, it needs no
 // posting offsets and covers physical row IDs even when empty arrays were skipped.
@@ -35,14 +42,14 @@ class IvfRowIdMap {
 public:
     static Status write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows);
 
-    // The writer and legacy readers use the same encoding of physical row IDs.
-    Status build(const faiss::IndexIVF& ivf, size_t rows);
     Status load(AnnIndexInput& input, size_t rows, size_t nlist, const io::IOContext* io_ctx);
 
     // One-based, with zero for an unindexed row. [[], v, []] with v in list 0 is [0, 1, 0].
     uint32_t entry(uint32_t row) const;
 
 private:
+    Status build(const faiss::IndexIVF& ivf, size_t rows);
+
     std::vector<uint8_t> _data;
     size_t _width = 0;
 };

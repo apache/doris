@@ -877,6 +877,7 @@ TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
         params.quantizer = segment_v2::FaissBuildParameter::Quantizer::FLAT;
         builder.build(params);
         ASSERT_TRUE(builder.train(kRows, vectors.data()).ok());
+        builder.set_segment_rows(kRows);
         ASSERT_TRUE(builder.add(kRows, vectors.data()).ok());
         ASSERT_TRUE(save_to_directory(&builder, _ram_dir).ok());
     }

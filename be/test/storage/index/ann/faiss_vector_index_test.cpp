@@ -243,6 +243,7 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
             vectors[i * build.dim + i % 4] = 1.0f + (i / 4) * 0.001f;
         }
         ASSERT_TRUE(writer.train(n, vectors.data()).ok());
+        writer.set_segment_rows(n);
         ASSERT_TRUE(writer.add(n, vectors.data()).ok());
 
         // Use three lists for full-probe scoring and one candidate per list for nprobe=1.
@@ -383,6 +384,44 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
     }
 }
 
+TEST_F(VectorSearchTest, IvfWithoutSegmentRowCountPreservesTrailingEmptyRowsOnReload) {
+    ScopedStoragePageCache cache;
+    using Type = FaissBuildParameter::IndexType;
+    for (auto type : {Type::IVF, Type::IVF_ON_DISK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        FaissBuildParameter build;
+        build.dim = 2;
+        build.ivf_nlist = 1;
+        build.index_type = type;
+        FaissVectorIndex writer;
+        writer.build(build);
+        const float vectors[] = {1, 0, 2, 0, 3, 0};
+        const Int64 ids[] = {1, 4, 190};
+        ASSERT_TRUE(writer.train(3, vectors).ok());
+        ASSERT_TRUE(writer.add_with_ids(3, vectors, ids).ok());
+        // The caller hasn't supplied the segment size. Rows 191 and 192 are empty.
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_FALSE(dir->fileExists(ivf_map_file_name));
+
+        FaissVectorIndex reader;
+        reader.set_type(type == Type::IVF ? AnnIndexType::IVF : AnnIndexType::IVF_ON_DISK);
+        reader.set_ivfdata_cache_key_prefix("ivf_unknown_segment_rows");
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        roaring::Roaring candidates;
+        candidates.addRange(0, 193);
+        IVFSearchParameters params;
+        params.rows_of_segment = 193;
+        params.roaring = &candidates;
+        params.nprobe = 1;
+        params.is_le_or_lt = false;
+        const float query[] = {0, 0};
+        IndexSearchResult result;
+        ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
+        EXPECT_EQ(*result.roaring, roaring::Roaring::bitmapOf(2, 4, 190));
+    }
+}
+
 TEST_F(VectorSearchTest, IvfMapSparseComplementAndLegacyFile) {
     FaissBuildParameter build;
     build.dim = 2;
@@ -447,6 +486,11 @@ TEST_F(VectorSearchTest, IvfMapSparseComplementAndLegacyFile) {
             auto status = reader.range_search(query, 1.5f, params, failed);
             EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>());
             EXPECT_NE(reader._ivf_map_input, nullptr);
+            EXPECT_EQ(reader._indexed_rows, nullptr);
+        } else {
+            // A legacy list with row 8 outside [0, 8) must not publish rows 1 and 3.
+            auto status = reader._init_row_metadata(8, nullptr);
+            EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>());
             EXPECT_EQ(reader._indexed_rows, nullptr);
         }
         IndexSearchResult result;
@@ -593,7 +637,7 @@ TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
     ASSERT_TRUE(index._init_row_metadata(4, nullptr).ok());
     EXPECT_EQ(reader_ptr->reads, 4);
 
-    // Check legacy list IDs independently of the disk reader's cached membership bitmap.
+    // The writer still encodes list numbers when reading IDs from disk.
     IvfRowIdMap map;
     ASSERT_TRUE(map.build(*ivf, 4).ok());
     EXPECT_EQ(map.entry(0), 1);
@@ -649,9 +693,11 @@ TEST_F(VectorSearchTest, DenseIvfComplementsDoNotCollectAllListIds) {
             vectors.insert(vectors.end(), {static_cast<float>(i), 0.0f});
         }
         ASSERT_TRUE(writer.train(64, vectors.data()).ok());
+        writer.set_segment_rows(64);
         ASSERT_TRUE(writer.add(64, vectors.data()).ok());
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
         ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
         FaissVectorIndex reader;
         reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
                                                                     : AnnIndexType::IVF_ON_DISK);
@@ -686,9 +732,11 @@ TEST_F(VectorSearchTest, AllEmptySparseIndexNeedsNoTraining) {
         writer.build(build);
         roaring::Roaring empty_rows;
         empty_rows.addRange(0, 3);
+        writer.set_segment_rows(3);
         ASSERT_TRUE(writer.add_with_ids(0, nullptr, nullptr).ok());
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
         ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        EXPECT_FALSE(dir->fileExists(ivf_map_file_name));
         FaissVectorIndex reader;
         reader.set_type(type == FaissBuildParameter::IndexType::HNSW  ? AnnIndexType::HNSW
                         : type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
@@ -778,6 +826,7 @@ TEST_P(AnnIndexRoundTripTest, TopNAndRangeWithAndWithoutFilter) {
     auto status = writer.train(training_rows, vectors.data());
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_TRUE(writer._index->is_trained);
+    writer.set_segment_rows(rows);
     status = writer.add(rows, vectors.data());
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_EQ(writer._index->ntotal, rows);

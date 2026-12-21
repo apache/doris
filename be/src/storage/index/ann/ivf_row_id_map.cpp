@@ -23,6 +23,7 @@
 #include <gen_cpp/snii.pb.h>
 
 #include <cstring>
+#include <roaring/roaring.hh>
 #include <string>
 
 #include "common/cast_set.h"
@@ -39,11 +40,8 @@ size_t ivf_map_width(size_t nlist) {
     return nlist <= UINT8_MAX ? 1 : (nlist <= UINT16_MAX ? 2 : 4);
 }
 
-} // namespace
-
-Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows) {
-    _width = ivf_map_width(ivf.nlist);
-    _data.assign(rows * _width, 0);
+template <typename Visitor>
+Status for_each_ivf_row_id(const faiss::IndexIVF& ivf, size_t rows, Visitor visit) {
     const auto* lists = ivf.invlists;
     const auto* pread = dynamic_cast<const faiss::PreadInvertedLists*>(lists);
     for (size_t list = 0; list < ivf.nlist; ++list) {
@@ -51,38 +49,54 @@ Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows) {
         if (size == 0) {
             continue;
         }
-        auto encode = [&](faiss::idx_t id) -> Status {
+        auto visit_id = [&](faiss::idx_t id) -> Status {
             if (id < 0 || cast_set<size_t>(id) >= rows) {
                 return Status::Corruption("IVF label {} exceeds segment size {}", id, rows);
             }
-            uint8_t* dst = _data.data() + cast_set<size_t>(id) * _width;
-            if (_width == 1) {
-                *dst = cast_set<uint8_t>(list + 1);
-            } else if (_width == 2) {
-                encode_fixed16_le(dst, cast_set<uint16_t>(list + 1));
-            } else {
-                encode_fixed32_le(dst, cast_set<uint32_t>(list + 1));
-            }
+            visit(cast_set<size_t>(id), list);
             return Status::OK();
         };
         if (pread) {
-            // Legacy disk segments: borrow only the IDs. The bytes may be unaligned.
+            // Borrow only the IDs. The bytes may be unaligned.
             const auto& meta = pread->lists[list];
             auto ref = pread->reader().borrow(meta.offset + meta.capacity * lists->code_size,
                                               size * sizeof(faiss::idx_t));
             for (size_t i = 0; i < size; ++i) {
                 faiss::idx_t id;
                 std::memcpy(&id, ref->data() + i * sizeof(id), sizeof(id));
-                RETURN_IF_ERROR(encode(id));
+                RETURN_IF_ERROR(visit_id(id));
             }
         } else {
             faiss::InvertedLists::ScopedIds ids(lists, list);
             for (size_t i = 0; i < size; ++i) {
-                RETURN_IF_ERROR(encode(ids[i]));
+                RETURN_IF_ERROR(visit_id(ids[i]));
             }
         }
     }
     return Status::OK();
+}
+
+} // namespace
+
+Status collect_ivf_row_ids(const faiss::IndexIVF& ivf, size_t rows,
+                           roaring::Roaring& indexed_rows) {
+    return for_each_ivf_row_id(
+            ivf, rows, [&](size_t id, size_t) { indexed_rows.add(cast_set<uint32_t>(id)); });
+}
+
+Status IvfRowIdMap::build(const faiss::IndexIVF& ivf, size_t rows) {
+    _width = ivf_map_width(ivf.nlist);
+    _data.assign(rows * _width, 0);
+    return for_each_ivf_row_id(ivf, rows, [&](size_t id, size_t list) {
+        uint8_t* dst = _data.data() + id * _width;
+        if (_width == 1) {
+            *dst = cast_set<uint8_t>(list + 1);
+        } else if (_width == 2) {
+            encode_fixed16_le(dst, cast_set<uint16_t>(list + 1));
+        } else {
+            encode_fixed32_le(dst, cast_set<uint32_t>(list + 1));
+        }
+    });
 }
 
 Status IvfRowIdMap::write(AnnIndexSink* sink, const faiss::IndexIVF& ivf, size_t rows) {
