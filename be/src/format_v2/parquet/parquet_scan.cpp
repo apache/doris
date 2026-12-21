@@ -1474,6 +1474,15 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
 
 namespace {
 
+// A dictionary probe can block while the buffer limits change. Sample each reader
+// at construction and keep the smallest window only for the later prefetch decision.
+size_t reader_window(ParquetFileContext& context, const format::FileScanRequest& request) {
+    const size_t bytes =
+            request.row_ids.has_value() ? 0 : NativeColumnReader::configured_read_ahead_bytes();
+    context.min_read_ahead_bytes = std::min(context.min_read_ahead_bytes, bytes);
+    return bytes;
+}
+
 struct TopNOrderingColumn {
     const VTopNPred* predicate;
     const ParquetColumnSchema* schema;
@@ -1734,10 +1743,7 @@ Status ParquetScanScheduler::open_next_row_group(
         // Sparse row-ID reads can skip pages, so keep both paths demand-driven.
         native_ranges.clear();
     }
-    // A row-ID fetch stays demand-driven. Freeze the window before building readers:
-    // buffer settings can change before the first surviving batch opens lazy output.
-    file_context.native_read_ahead_bytes =
-            request.row_ids.has_value() ? 0 : NativeColumnReader::configured_read_ahead_bytes();
+    file_context.min_read_ahead_bytes = std::numeric_limits<size_t>::max();
     auto local_budget = file_context.local_read_ahead_budget(native_ranges, _merge_read_slice_size);
     if (!request.non_predicate_positions.empty()) {
         // Separate predicate and output readers may revisit a leaf. Disable merge routing,
@@ -1784,7 +1790,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader, file_context.native_read_ahead_bytes, local_read_ahead));
+                &column_reader, reader_window(file_context, request), local_read_ahead));
         _current_predicate_columns[local_id] = std::move(column_reader);
     }
     // Start warming filter-column chunks as soon as their row group is selected. The native
@@ -1825,7 +1831,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 false, _scan_profile.column_reader_profile, &column_reader,
-                file_context.native_read_ahead_bytes, local_read_ahead));
+                reader_window(file_context, request), local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
@@ -2332,7 +2338,7 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 true, _scan_profile.column_reader_profile, &column_reader,
-                file_context.native_read_ahead_bytes, local_read_ahead));
+                reader_window(file_context, request), local_read_ahead));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);

@@ -155,8 +155,8 @@ struct ParquetFileContext {
     // local files, in-memory files and large chunks keep native_file.
     io::FileReaderSPtr native_row_group_file;
     io::IOContext* native_io_ctx = nullptr;
-    // Shared by this row group's native readers and deferred prefetch decisions.
-    size_t native_read_ahead_bytes = 0;
+    // Conservative bound for deferred prefetch, not a cap on newly opened readers.
+    size_t min_read_ahead_bytes = 0;
     // V2-owned Thrift footer/schema used to construct native page/encoding readers. The shared
     // parent context owns either the parsed value or its process-cache handle.
     const NativeParquetMetadata* native_metadata = nullptr;

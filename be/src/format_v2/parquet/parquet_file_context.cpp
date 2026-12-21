@@ -652,16 +652,27 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
                        !prefetch_io_ctx->remote_scan_cache_write_limiter &&
                        cached_reader->uses_sync_cache_write(*prefetch_io_ctx);
     auto* pages = probe ? StoragePageCache::instance() : nullptr;
-    for (const auto& range : detail::valid_prefetch_ranges(ranges)) {
-        if (pages && cast_set<size_t>(range.size) <= native_read_ahead_bytes &&
-            range.data_page_offset >= range.offset && range.data_page_offset < range.end_offset()) {
-            PageCacheHandle handle;
-            StoragePageCache::CacheKey key(native_page_cache_file_key, range.end_offset(),
-                                           range.data_page_offset);
-            if (pages->lookup(key, &handle, segment_v2::DATA_PAGE)) {
-                continue;
-            }
+    const auto valid = detail::valid_prefetch_ranges(ranges);
+    // Adjacent chunks can share FileCache blocks. Preserve the original batch if any
+    // reader needs its dictionary or first data page, so cold starts can overlap.
+    const auto warm_start = [&](const ParquetPageCacheRange& range) {
+        if (cast_set<size_t>(range.size) > min_read_ahead_bytes ||
+            range.data_page_offset < range.offset || range.data_page_offset >= range.end_offset()) {
+            return false;
         }
+        const auto cached = [&](int64_t offset) {
+            PageCacheHandle handle;
+            return pages->lookup(StoragePageCache::CacheKey(native_page_cache_file_key,
+                                                            range.end_offset(), offset),
+                                 &handle, segment_v2::DATA_PAGE);
+        };
+        return cached(range.offset) &&
+               (range.offset == range.data_page_offset || cached(range.data_page_offset));
+    };
+    if (pages && std::ranges::all_of(valid, warm_start)) {
+        return;
+    }
+    for (const auto& range : valid) {
         cached_reader->prefetch_range(cast_set<size_t>(range.offset), cast_set<size_t>(range.size),
                                       prefetch_io_ctx);
     }

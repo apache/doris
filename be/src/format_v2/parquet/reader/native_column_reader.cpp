@@ -290,9 +290,11 @@ NativeColumnReader::~NativeColumnReader() {
 }
 
 size_t NativeColumnReader::configured_read_ahead_bytes() {
-    const int mb =
-            std::min(config::parquet_rowgroup_max_buffer_mb, config::parquet_column_max_buffer_mb);
-    return static_cast<size_t>(std::max(0, mb)) << 20;
+    // Compare unsigned byte limits as before. A negative limit must not override
+    // a finite cap on the other side. Widen before shifting large MiB values.
+    const auto group = static_cast<size_t>(config::parquet_rowgroup_max_buffer_mb) << 20;
+    const auto column = static_cast<size_t>(config::parquet_column_max_buffer_mb) << 20;
+    return std::min(group, column);
 }
 
 Status NativeColumnReader::create(
