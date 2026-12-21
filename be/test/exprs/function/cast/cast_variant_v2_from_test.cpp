@@ -366,6 +366,30 @@ TEST(CastVariantV2FromTest, TypedStringPreservesForcedInnerNullSemantics) {
     EXPECT_EQ(mixed_nullable.get_nested_column().get_data_at(1), StringRef("null"));
 }
 
+TEST(CastVariantV2FromTest, TypedStringDropsPayloadUnderMatchingNulls) {
+    auto values = ColumnString::create();
+    values->insert_data("hidden", 6);
+    values->insert_data("alice", 5);
+    values->insert_data("hidden", 6);
+    constexpr std::array<NullMap::value_type, 3> NULLS {1, 0, 1};
+    auto inner_nulls = ColumnUInt8::create();
+    for (auto flag : NULLS) {
+        inner_nulls->insert_value(flag);
+    }
+    ColumnPtr source = ColumnVariantV2::create_typed(
+            ColumnNullable::create(std::move(values), std::move(inner_nulls)),
+            std::make_shared<DataTypeString>());
+
+    CastResult result =
+            execute_from_variant(source, std::make_shared<DataTypeString>(), NULLS.data());
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    const auto& nullable = nullable_result(result.column);
+    EXPECT_EQ(nullable.get_null_map_data(), (NullMap {1, 0, 1}));
+    const auto& strings = assert_cast<const ColumnString&>(nullable.get_nested_column());
+    EXPECT_EQ(strings.get_data_at(1), StringRef("alice"));
+    EXPECT_EQ(strings.get_chars().size(), 5);
+}
+
 TEST(CastVariantV2FromTest, TypedStringUsesCanonicalTimestampScale) {
     DateV2Value<DateTimeV2ValueType> value;
     value.unchecked_set_time(2024, 1, 2, 3, 4, 5, 123000);
