@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.mvcc;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.PartitionKey;
@@ -53,6 +54,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -374,19 +376,25 @@ class PluginDrivenPartitionViewTest {
     @Test
     void rangeKeysFreezeBoundsAndIncludeSchemaAndTableIdentity() {
         List<String> lower = new ArrayList<>(List.of("1"));
-        ConnectorMvccPartition partition = new ConnectorMvccPartition("p", lower, List.of("2"), 10);
+        ConnectorMvccPartition partition = new ConnectorMvccPartition("p", lower, List.of("2"), 10, 7);
+        List<Column> columns = List.of(new Column("dt", Type.INT));
         PluginDrivenPartitionView.Key first = PluginDrivenPartitionView.Key.range(
-                1, "db", "tbl", List.of(partition), List.of(Type.INT));
+                1, "db", "tbl", List.of(partition), columns, Optional.empty());
         Assertions.assertEquals(first, PluginDrivenPartitionView.Key.range(
-                1, "db", "tbl", List.of(partition), List.of(Type.INT)));
+                1, "db", "tbl", List.of(partition), columns, Optional.empty()));
         lower.set(0, "0");
         Assertions.assertNotEquals(first, PluginDrivenPartitionView.Key.range(
-                1, "db", "tbl", List.of(partition), List.of(Type.INT)));
+                1, "db", "tbl", List.of(partition), columns, Optional.empty()));
         Assertions.assertEquals(List.of("1"), first.rangePartitions().get(0).getLowerBound());
         Assertions.assertNotEquals(first, PluginDrivenPartitionView.Key.range(
-                2, "db", "tbl", first.rangePartitions(), List.of(Type.INT)));
+                2, "db", "tbl", first.rangePartitions(), columns, Optional.empty()));
         Assertions.assertNotEquals(first, PluginDrivenPartitionView.Key.range(
-                1, "db", "tbl", first.rangePartitions(), List.of(Type.STRING)));
+                1, "db", "tbl", first.rangePartitions(), List.of(new Column("dt", Type.STRING)), Optional.empty()));
+        Assertions.assertNotEquals(first, PluginDrivenPartitionView.Key.range(
+                1, "db", "tbl", first.rangePartitions(), List.of(new Column("d", Type.INT)), Optional.empty()));
+        Assertions.assertNotEquals(first, PluginDrivenPartitionView.Key.range(
+                1, "db", "tbl", List.of(new ConnectorMvccPartition("p", List.of("1"), List.of("2"), 10, 8)),
+                columns, Optional.empty()));
     }
 
     @Test
