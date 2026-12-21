@@ -633,22 +633,32 @@ public abstract class Literal extends Expression implements LeafExpression {
         }
     }
 
-    private static Literal handleDateLiteral(ByteBuffer data) {
-        int len = getParmLen(data);
-        if (len >= 4) {
-            int year = (int) data.getChar();
-            int month = (int) data.get();
-            int day = (int) data.get();
-            if (Config.enable_date_conversion) {
-                return new DateV2Literal(year, month, day);
-            }
-            return new DateLiteral(year, month, day);
-        } else {
-            if (Config.enable_date_conversion) {
-                return new DateV2Literal(0, 1, 1);
-            }
-            return new DateLiteral(0, 1, 1);
+    private static Literal handleDateLiteral(ByteBuffer data) throws AnalysisException {
+        if (!data.hasRemaining()) {
+            throw new AnalysisException("Missing binary DATE parameter length");
         }
+        int len = MysqlProto.readInt1(data);
+        if (len != 0 && len != 4 && len != 7 && len != 11) {
+            throw new AnalysisException("Invalid binary DATE parameter length: " + len);
+        }
+        if (data.remaining() < len) {
+            throw new AnalysisException("Truncated binary DATE parameter");
+        }
+        int year = 0;
+        int month = 1;
+        int day = 1;
+        if (len != 0) {
+            int end = data.position() + len;
+            year = data.getChar();
+            month = data.get();
+            day = data.get();
+            // Some clients include time fields in DATE. Consume them before reading the next parameter.
+            data.position(end);
+        }
+        if (Config.enable_date_conversion) {
+            return new DateV2Literal(year, month, day);
+        }
+        return new DateLiteral(year, month, day);
     }
 
     private static Literal handleDateTimeLiteral(ByteBuffer data) {

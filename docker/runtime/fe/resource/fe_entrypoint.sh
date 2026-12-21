@@ -400,15 +400,34 @@ probe_master()
     fi
 }
 
+# FE identifies itself by its hostname (FQDN mode), because a Pod gets a new IP when it is
+# recreated. Only enable_fqdn_mode = false keeps IP mode, the deprecated choice of clusters
+# whose Pod IPs never change (https://github.com/apache/doris-operator/issues/138), as in
+# the disaggregated FE.
 function add_fqdn_config()
 {
     echo "" >>${DORIS_HOME}/conf/fe.conf
-    # TODO(user):since selectdb/doris.fe-ubuntu:2.0.2 , `enable_fqdn_mode` is forced to set `true` for starting doris. (enable_fqdn_mode = true).
     local enable_fqdn=`parse_confval_from_fe_conf "enable_fqdn_mode"`
     log_stderr "enable_fqdn is : $enable_fqdn"
+    if [[ "x$enable_fqdn" == "xfalse" ]] ; then
+        log_stderr "[warn] fe.conf sets enable_fqdn_mode = false, so FE identifies itself by its Pod IP (IP mode). IP mode is deprecated on Kubernetes and works only while the Pod IPs never change; migrate the cluster to FQDN mode."
+        return 0
+    fi
     if [[ "x$enable_fqdn" != "xtrue" ]] ; then
         log_stderr "add enable_fqdn_mode = true to ${DORIS_HOME}/conf/fe.conf"
         echo "enable_fqdn_mode = true" >>${DORIS_HOME}/conf/fe.conf
+        if [[ "x$enable_fqdn" == "x" ]] ; then
+            FQDN_MODE_DEFAULTED=true
+        fi
+    fi
+}
+
+# Earlier images used a fe.conf from a ConfigMap as is, so one without enable_fqdn_mode
+# started FE in IP mode. In FQDN mode, such an FE cannot find itself in its metadata.
+warn_fqdn_mode_defaulted_for_meta()
+{
+    if [[ "x${FQDN_MODE_DEFAULTED:-}" == "xtrue" && -e "${CONFIGMAP_MOUNT_PATH:-}/fe.conf" ]] ; then
+        log_stderr "[warn] the fe.conf in ${CONFIGMAP_MOUNT_PATH} does not set enable_fqdn_mode, so FE starts in FQDN mode. Earlier images started FE in IP mode for such a fe.conf. If this cluster runs in IP mode, FE cannot find itself in its metadata and exits: set enable_fqdn_mode = false in that fe.conf to keep IP mode, or migrate the cluster to FQDN mode."
     fi
 }
 
@@ -419,21 +438,24 @@ update_conf_from_configmap()
         add_fqdn_config
         return 0
     fi
-    if ! test -d $CONFIGMAP_MOUNT_PATH ; then
+    if [[ ! -d "${CONFIGMAP_MOUNT_PATH}" ]]; then
         log_stderr "[info] $CONFIGMAP_MOUNT_PATH not exist or not a directory, ignore ..."
         add_fqdn_config
         return 0
     fi
-    local tgtconfdir=$DORIS_HOME/conf
-    for conffile in `ls $CONFIGMAP_MOUNT_PATH`
-    do
-        log_stderr "[info] Process conf file $conffile ..."
-        local tgt=$tgtconfdir/$conffile
-        if test -e $tgt ; then
-            # make a backup
-            mv -f $tgt ${tgt}.bak
+    local source target file
+    for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+        [[ -e "${source}" ]] || continue
+        file=${source##*/}
+        target="${DORIS_HOME}/conf/${file}"
+        if [[ -e "${target}" || -L "${target}" ]]; then
+            mv -fT -- "${target}" "${target}.bak" || return 1
         fi
-        ln -sfT $CONFIGMAP_MOUNT_PATH/$conffile $tgt
+        if [[ "${file}" == fe.conf ]]; then
+            cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+        else
+            ln -sfT -- "${source}" "${target}" || return 1
+        fi
     done
     add_fqdn_config
 }
@@ -445,6 +467,16 @@ mount_kerberos_config()
     fi
 
     KRB5_CONFIG_DIR=$(dirname "$KRB5_CONFIG")
+    # Resolve only the first link: the conf file may already link to a read-only ConfigMap.
+    if [[ -L "$KRB5_CONFIG" ]]; then
+        local config_link
+        config_link=$(readlink "$KRB5_CONFIG")
+        if [[ "$config_link" == /* ]]; then
+            KRB5_CONFIG_DIR=$(dirname "$config_link")
+        else
+            KRB5_CONFIG_DIR="$KRB5_CONFIG_DIR/$(dirname "$config_link")"
+        fi
+    fi
     # If the krb5 directory does not exist, need to create it.
     if [[ ! -d "$KRB5_CONFIG_DIR" ]]; then
         log_stderr "[info] Creating krb5 directory: $KRB5_CONFIG_DIR"
@@ -597,6 +629,28 @@ create_account_with_tls()
     log_stderr "[TLS] created new account and grant NODE_PRIV!"
 }
 
+# fe_prestop.sh writes its PID to this file before it stops the FE. The container ends when this
+# script exits, and kubelet then kills a hook that is still running and reports FailedPreStopHook
+# (exit code 137), although the FE stopped gracefully. stop_fe.sh notices the exit within 2
+# seconds, so wait for the hook, but not longer than PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "$DORIS_HOME/bin/prestop.pid" 2>/dev/null)
+    if [[ ! "$hook_pid" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "$hook_pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+            log_stderr "[warn] the preStop hook (pid $hook_pid) is still running, exit anyway."
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_stderr "[info] the preStop hook (pid $hook_pid) has finished."
+}
+
 fe_addrs=$1
 if [[ "x$fe_addrs" == "x" ]]; then
     echo "need fe address as parameter!"
@@ -604,7 +658,7 @@ if [[ "x$fe_addrs" == "x" ]]; then
 fi
 
 #first upate config
-update_conf_from_configmap
+update_conf_from_configmap || exit 1
 collect_env_info
 wait_for_fqdn_ready || exit 1
 mount_kerberos_config
@@ -616,6 +670,7 @@ parse_tls_connection_variables
 doris_meta_dir=$(eval "echo \"$DORIS_META_DIR\"")
 if [[ -f "$doris_meta_dir/image/ROLE" ]]; then
     log_stderr "start fe with exist meta."
+    warn_fqdn_mode_defaulted_for_meta
     ./doris-debug --component fe
     print_vlsn
     start_fe_with_meta
@@ -626,3 +681,7 @@ else
     create_account
     start_fe_no_meta
 fi
+fe_exit_code=$?
+wait_for_prestop_hook
+log_stderr "[info] start_fe.sh exited with code $fe_exit_code."
+exit $fe_exit_code

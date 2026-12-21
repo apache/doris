@@ -81,6 +81,8 @@ DEFINE_Int32(arrow_flight_sql_port, "8050");
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DEFINE_Bool(enable_arrow_input_validation, "true");
 
+DEFINE_Bool(enable_low_compression_quantile_state, "false");
+
 DEFINE_Int32(cdc_client_port, "9096");
 
 DEFINE_String(cdc_client_java_opts, "");
@@ -306,6 +308,10 @@ DEFINE_mInt32(dns_cache_max_consecutive_failures, "30");
 // DNS cache: after eviction, block re-resolve attempts for this many seconds.
 // Set <= 0 to disable the negative cache (legacy behavior).
 DEFINE_mInt32(dns_cache_negative_ttl_seconds, "60");
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
 
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
@@ -446,7 +452,9 @@ DEFINE_mBool(disable_storage_row_cache, "true");
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages
 // If uncompressed_size / compressed_size <= threshold, cache decompressed;
 // otherwise cache compressed if enable_parquet_cache_compressed_pages = true
-DEFINE_Double(parquet_page_cache_decompress_threshold, "1.5");
+// Keep reusable decompressed pages across scans. StoragePageCache charges the full
+// decompressed payload against its existing byte budget.
+DEFINE_Double(parquet_page_cache_decompress_threshold, "32.0");
 // Parquet page cache: whether to enable caching compressed pages (when ratio exceeds threshold)
 DEFINE_Bool(enable_parquet_cache_compressed_pages, "false");
 // whether to disable pk page cache feature in storage
@@ -465,6 +473,7 @@ DEFINE_mBool(enable_low_cardinality_optimize, "true");
 DEFINE_Bool(enable_low_cardinality_cache_code, "true");
 
 DEFINE_mBool(enable_adaptive_batch_size, "true");
+DEFINE_mBool(enable_new_block_iterator, "true");
 
 // be policy
 // whether check compaction checksum
@@ -1244,10 +1253,13 @@ DEFINE_Validator(variant_storage_parse_mode,
 // can be shared by all Lance dataset readers.
 DEFINE_Int64(lance_index_cache_size_bytes, "10737418240");   // 10 GiB
 DEFINE_Int64(lance_metadata_cache_size_bytes, "1073741824"); // 1GB
+DEFINE_Bool(enable_lance_scalar_index_auto_selection, "true");
 DEFINE_Bool(enable_lance_data_cache, "true");
 DEFINE_String(lance_data_cache_path, "${DORIS_HOME}/lance_data_cache");
 DEFINE_Int64(lance_data_cache_disk_capacity_bytes, "107374182400"); // 100GB
 DEFINE_Int64(lance_data_cache_read_block_size_bytes, "1048576");    // 1MB
+// Zero preserves the existing one-block Foyer memory tier, including custom block sizes.
+DEFINE_Int64(lance_data_cache_memory_capacity_bytes, "0");
 
 // I/O buffering budget per Lance scanner, not a cap on its total memory usage.
 // Runtime changes apply to newly created scanners.
@@ -1295,6 +1307,7 @@ DEFINE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent, "85");
 DEFINE_mInt32(file_cache_evict_in_advance_interval_ms, "1000");
 DEFINE_mInt64(file_cache_evict_in_advance_batch_bytes, "31457280"); // 30MB
 DEFINE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold, "1000");
+DEFINE_mInt64(file_cache_evict_max_scan_entries, "4096");
 
 DEFINE_mBool(enable_read_cache_file_directly, "true");
 DEFINE_mBool(file_cache_enable_evict_from_other_queue_by_size, "true");
@@ -1327,9 +1340,9 @@ DEFINE_mInt64(file_cache_background_block_lru_update_queue_max_size, "500000");
 DEFINE_mBool(enable_file_cache_async_touch_on_get_or_set, "false");
 DEFINE_mBool(enable_reader_dryrun_when_download_file_cache, "true");
 DEFINE_mInt64(file_cache_background_monitor_interval_ms, "5000");
-DEFINE_mInt64(file_cache_background_ttl_gc_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_ttl_info_update_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_tablet_id_flush_interval_ms, "1000");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_interval_s, "1800");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_batch, "64");
+DEFINE_mInt64(file_cache_queue_sweep_batch_blocks, "2000");
 DEFINE_mInt64(file_cache_background_lru_dump_interval_ms, "60000");
 // dump queue only if the queue update specific times through several dump intervals
 DEFINE_mInt64(file_cache_background_lru_dump_update_cnt_threshold, "1000");
@@ -1480,6 +1493,9 @@ DEFINE_mInt32(snii_inline_read_max_segments, "16");
 // of a larger fetch+decompress unit per cold dict-block miss. Write side
 // only; the block size is self-described by the on-disk directory.
 DEFINE_mInt32(snii_target_dict_block_bytes, "0");
+// The DICT gram summary costs about one byte per key and skips about 99 of 100 blocks for a
+// word-sized literal on tokenized text; it is not written where it could not skip blocks.
+DEFINE_mBool(snii_dict_gram_summary, "true");
 // SNII's index-build share of the process memory limit, as a percent -- the
 // index-build analogue of load_process_max_memory_limit_percent. Once live SNII
 // index-build memory crosses this share, the largest reclaimable posting arenas
@@ -1533,6 +1549,8 @@ DEFINE_mBool(inverted_index_ram_dir_enable_when_base_compaction, "true");
 // to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
 // BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DEFINE_mBool(inverted_index_skip_norms_for_variant, "false");
+// Store the norms of a variant path index only for the rows that hold the path. See config.h.
+DEFINE_mBool(inverted_index_sparse_norms_for_variant, "false");
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DEFINE_Int32(num_broadcast_buffer, "32");
 
@@ -1558,6 +1576,9 @@ DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
 DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
+// 0 disables the FD cache. A negative capacity would never be reached, so the cache would keep
+// every reader and its open file.
+DEFINE_Validator(file_cache_max_file_reader_cache_size, [](int64_t value) { return value >= 0; });
 // When file cache is enabled, the configured bytes must be divisible by
 // file_cache_each_block_size so every non-EOF HDFS cache block is canonical.
 DEFINE_mInt64(hdfs_write_batch_buffer_size_mb, "1"); // 1MB
@@ -1766,9 +1787,8 @@ DEFINE_mInt32(spill_gc_interval_ms, "2000");             // 2s
 DEFINE_mInt32(spill_gc_work_time_ms, "2000");            // 2s
 DEFINE_mInt64(spill_file_part_size_bytes, "1073741824"); // 1GB
 DEFINE_String(spill_storage_type, doris::spill_storage_type::LOCAL);
-// s3: cloud mode only; spill is written to the S3 storage vault under
-// spill/{ip}_{port}/{query_id}/, where ip is the address of this BE and port its
-// heartbeat_service_port.
+// remote: cloud mode only; spill is written to the object-storage vault under
+// spill/{backend_uid}/{query_id}/, with a random ID generated once per BE process.
 // The BE deletes the objects of a spill file when the query is done with it. What a BE that
 // crashed left behind is not deleted by Doris: give the bucket a lifecycle rule that expires
 // the keys under <vault prefix>/spill/ and aborts incomplete multipart uploads.
@@ -1777,14 +1797,15 @@ DEFINE_Validator(spill_storage_type, [](const std::string& config) -> bool {
     return config == doris::spill_storage_type::LOCAL ||
            doris::spill_storage_type::is_remote(config);
 });
-DEFINE_String(spill_s3_storage_vault_id, "");
-DEFINE_mInt64(spill_s3_max_inflight_upload_bytes, "268435456"); // 256MB
-DEFINE_Validator(spill_s3_max_inflight_upload_bytes,
+DEFINE_String(spill_remote_storage_vault_id, "");
+DEFINE_mInt64(spill_remote_max_inflight_upload_bytes, "268435456"); // 256MB
+DEFINE_Validator(spill_remote_max_inflight_upload_bytes,
                  [](int64_t config) -> bool { return config > 0; });
 // The footer probe is bounded by it as well; the rest of a block offset array that does not fit
 // in the probe is read whole, like a single block larger than it.
-DEFINE_mInt64(spill_s3_read_coalesce_bytes, "8388608"); // 8MB
-DEFINE_Validator(spill_s3_read_coalesce_bytes, [](int64_t config) -> bool { return config >= 0; });
+DEFINE_mInt64(spill_remote_read_coalesce_bytes, "8388608"); // 8MB
+DEFINE_Validator(spill_remote_read_coalesce_bytes,
+                 [](int64_t config) -> bool { return config >= 0; });
 
 // paused query in queue timeout(ms) will be resumed or canceled
 DEFINE_Int64(spill_in_paused_queue_timeout_ms, "60000");
@@ -1901,10 +1922,11 @@ DEFINE_String(jni_plugin_fs_dir, "${DORIS_HOME}/plugins/jni_fs");
 DEFINE_Bool(java_plugin_warmup, "false");
 
 // ca_cert_file is in this path by default, Normally no modification is required
-// ca cert default path is different from different OS
+// ca cert default path is different from different OS: RHEL/CentOS, Debian/Ubuntu, SUSE, then
+// macOS (also Alpine and the BSDs). The first existing file is used.
 DEFINE_mString(ca_cert_file_paths,
                "/etc/pki/tls/certs/ca-bundle.crt;/etc/ssl/certs/ca-certificates.crt;"
-               "/etc/ssl/ca-bundle.pem");
+               "/etc/ssl/ca-bundle.pem;/etc/ssl/cert.pem");
 
 /** Table sink configurations(currently contains only external table types) **/
 // Minimum data processed to scale writers in exchange when non partition writing
@@ -1929,6 +1951,12 @@ DEFINE_mInt64(iceberg_sink_max_file_size, "1073741824"); // 1GB
 DEFINE_mInt64(paimon_jni_writer_memory_pool_limit_bytes, "536870912"); // 512MB
 DEFINE_Validator(paimon_jni_writer_memory_pool_limit_bytes,
                  [](int64_t bytes) -> bool { return bytes > 0; });
+DEFINE_mInt64(paimon_rust_writer_memory_limit_bytes, "67108864"); // 64MB
+DEFINE_Validator(paimon_rust_writer_memory_limit_bytes,
+                 [](int64_t bytes) -> bool { return bytes > 0; });
+DEFINE_mInt32(paimon_rust_writer_max_concurrency, "8");
+DEFINE_Validator(paimon_rust_writer_max_concurrency,
+                 [](int32_t writers) -> bool { return writers > 0; });
 
 DEFINE_mInt32(thrift_client_open_num_tries, "1");
 
@@ -1937,6 +1965,7 @@ DEFINE_String(s3_client_http_scheme, "https");
 DEFINE_Validator(s3_client_http_scheme, [](const std::string& config) -> bool {
     return config == "http" || config == "https";
 });
+DEFINE_Bool(s3_client_follow_redirects, "false");
 
 DEFINE_mBool(ignore_schema_change_check, "false");
 
@@ -2167,6 +2196,10 @@ DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
+DEFINE_Validator(ann_index_ivf_max_nlist,
+                 [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
@@ -2758,6 +2791,8 @@ Status set_fuzzy_configs() {
     fuzzy_field_and_value["enable_query_segment_file_cache_prefetch"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
     fuzzy_field_and_value["enable_compaction_segment_file_cache_prefetch"] =
+            ((distribution(*generator) % 2) == 0) ? "true" : "false";
+    fuzzy_field_and_value["enable_new_block_iterator"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
 
     // external

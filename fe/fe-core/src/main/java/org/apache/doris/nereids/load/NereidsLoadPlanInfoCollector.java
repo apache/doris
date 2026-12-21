@@ -75,6 +75,7 @@ import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TFileAttributes;
+import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileScanSlotInfo;
 import org.apache.doris.thrift.TFileType;
@@ -153,6 +154,11 @@ public class NereidsLoadPlanInfoCollector extends DefaultPlanVisitor<Void, PlanT
             TFileScanRangeParams params = new TFileScanRangeParams();
 
             params.setFileType(fileGroupInfo.getFileType());
+            // VARCHAR source slots must retain the instant before destination TIMESTAMPTZ casts.
+            // The scan range's format_type is assigned later, after this collector returns.
+            if (fileGroup.getFileFormatProperties().getFileFormatType() == TFileFormatType.FORMAT_AVRO) {
+                params.setEnableMappingTimestampTz(true);
+            }
 
             params.setSrcTupleId(srcTupleId.asInt());
 

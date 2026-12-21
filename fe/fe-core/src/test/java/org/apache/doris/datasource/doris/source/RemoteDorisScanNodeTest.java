@@ -17,14 +17,22 @@
 
 package org.apache.doris.datasource.doris.source;
 
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
+import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
@@ -33,6 +41,7 @@ import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.auth2.BasicCallHeaderAuthenticator;
 import org.apache.arrow.flight.auth2.GeneratedBearerTokenAuthenticator;
+import org.apache.arrow.flight.grpc.CredentialCallOption;
 import org.apache.arrow.flight.sql.NoOpFlightSqlProducer;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.memory.BufferAllocator;
@@ -42,8 +51,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.mockito.Mockito;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -57,6 +72,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * behind - not by a failed query, not by a stop() that came first. The remote frontend is an
  * in-process Flight SQL server that counts what the scan does to it.
  */
+@Isolated("The Flight session test temporarily installs a JVM proxy selector")
 public class RemoteDorisScanNodeTest {
     private static final String USER = "catalog_user";
     private static final String PASSWORD = "catalog_password";
@@ -134,6 +150,78 @@ public class RemoteDorisScanNodeTest {
         // The node under test is only its session bookkeeping; the planner state a real node carries
         // (descriptors, the source, the catalog) plays no part in it.
         return Mockito.mock(RemoteDorisScanNode.class, Mockito.CALLS_REAL_METHODS);
+    }
+
+    private RemoteDorisScanNode planningScanNode(boolean explainOnly) {
+        RemoteDorisExternalCatalog catalog = Mockito.mock(RemoteDorisExternalCatalog.class);
+        Mockito.when(catalog.getFeArrowNodes()).thenReturn(
+                Collections.singletonList(hostAndPort.first + ":" + hostAndPort.second));
+        Mockito.when(catalog.getUsername()).thenReturn(USER);
+        Mockito.when(catalog.getPassword()).thenReturn(PASSWORD);
+        Mockito.when(catalog.getQueryRetryCount()).thenReturn(1);
+        Mockito.when(catalog.getQueryTimeoutSec()).thenReturn(10);
+        RemoteDorisExternalTable table = Mockito.mock(RemoteDorisExternalTable.class);
+        Mockito.when(table.getCatalog()).thenReturn(catalog);
+        Mockito.when(table.getExternalTableName()).thenReturn("test_db.test_table");
+        TupleDescriptor tuple = new TupleDescriptor(new TupleId(0));
+        tuple.setTable(table);
+        RemoteDorisScanNode node = new RemoteDorisScanNode(new PlanNodeId(0), tuple, false,
+                ConnectContext.get().getSessionVariable(), ScanContext.builder().explainOnly(explainOnly).build());
+        Deencapsulation.setField(node, "source", new RemoteDorisSource(tuple));
+        return node;
+    }
+
+    @Test
+    public void testExecutionWithoutOriginStatement() throws Exception {
+        statementContext.setOriginStatement(null);
+        RemoteDorisScanNode node = planningScanNode(false);
+        Assertions.assertEquals(1, node.getSplits(1).size());
+        Assertions.assertEquals(1, remote.queries.size());
+        node.stop();
+    }
+
+    @Test
+    public void testExplainDoesNotExecuteRemoteQuery() throws Exception {
+        // The statement text is not authoritative, even if it is missing or has leading comments.
+        statementContext.setOriginStatement(new OriginStatement("/* comment */ explain select 1", 0));
+        RemoteDorisScanNode node = planningScanNode(true);
+        Assertions.assertTrue(node.getSplits(1).isEmpty());
+        Assertions.assertTrue(remote.queries.isEmpty());
+        statementContext.setOriginStatement(null);
+        Assertions.assertTrue(node.getSplits(1).isEmpty());
+        Assertions.assertTrue(remote.queries.isEmpty());
+    }
+
+    @Test
+    public void testFlightHostnameCanMatchAResolverScheme() throws Exception {
+        // Resolve the alias locally without depending on the machine's hosts file.
+        Location location = Mockito.spy(Location.forGrpcInsecure("dns", server.getPort()));
+        InetAddress alias = InetAddress.getByAddress("dns", new byte[] {127, 0, 0, 1});
+        Mockito.doReturn(new InetSocketAddress(alias, server.getPort())).when(location).toSocketAddress();
+        try (BufferAllocator allocator = new RootAllocator();
+                FlightClient client = RemoteDorisFlightSession.newClient(allocator, location)) {
+            CredentialCallOption token = client.authenticateBasicToken(USER, PASSWORD).orElseThrow();
+            client.closeSession(new CloseSessionRequest(), token);
+        }
+        Assertions.assertEquals(Collections.singletonList(USER), remote.closedSessions);
+    }
+
+    @Test
+    public void testFlightSessionConnectsDirectly() throws Exception {
+        ProxySelector original = ProxySelector.getDefault();
+        ProxySelector selector = Mockito.mock(ProxySelector.class);
+        Mockito.when(selector.select(Mockito.any(URI.class))).thenReturn(Collections.singletonList(Proxy.NO_PROXY));
+        try {
+            ProxySelector.setDefault(selector);
+            try (RemoteDorisFlightSession session = RemoteDorisFlightSession.open(hostAndPort, USER, PASSWORD)) {
+                session.execute("select 1", 10);
+            }
+            Assertions.assertEquals(Collections.singletonList("select 1"), remote.queries);
+            Mockito.verify(selector, Mockito.never())
+                    .select(Mockito.argThat(uri -> uri.getPort() == hostAndPort.second));
+        } finally {
+            ProxySelector.setDefault(original);
+        }
     }
 
     @Test

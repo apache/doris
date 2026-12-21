@@ -19,6 +19,7 @@
 
 #include <cctz/time_zone.h>
 #include <errno.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -61,6 +62,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/orc_timestamp_decode_context.h"
@@ -75,12 +77,13 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format/orc/orc_memory_stream_test.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/schema_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
@@ -91,6 +94,7 @@
 #include "storage/segment/condition_cache.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
@@ -102,19 +106,19 @@ class ScopedDebugPoint {
 public:
     ScopedDebugPoint(std::string name, std::function<void()> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ScopedDebugPoint(std::string name, std::function<void(::orc::StringDictionary*)> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ~ScopedDebugPoint() {
         DebugPoints::instance()->remove(_name);
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:
@@ -143,8 +147,9 @@ DateV2Value<DateV2ValueType> make_date_v2(uint16_t year, uint8_t month, uint8_t 
 }
 
 int64_t orc_date_offset(uint16_t year, uint8_t month, uint8_t day) {
-    static constexpr int32_t DATE_THRESHOLD = 719528;
-    return make_date_v2(year, month, day).daynr() - DATE_THRESHOLD;
+    // ORC DATE is days since 1970-01-01 in the proleptic Gregorian calendar, which is not the
+    // same as Doris's daynr minus the epoch daynr for year-zero dates.
+    return daynr_to_epoch_days(make_date_v2(year, month, day).daynr());
 }
 
 DateV2Value<DateTimeV2ValueType> make_datetime_v2(uint16_t year, uint8_t month, uint8_t day,
@@ -180,12 +185,8 @@ public:
         return std::make_shared<TableLiteral>(std::forward<Args>(args)...);
     }
 
-    TableLiteral(const DataTypePtr& type, const Field& field) : VLiteral(type) {
-        _node_type = node_type_for_field(field);
-        _data_type = type;
-        _column_ptr = _data_type->create_column_const(1, field);
-        _expr_name = _data_type->get_name();
-    }
+    TableLiteral(const DataTypePtr& type, const Field& field)
+            : VLiteral(type, field, node_type_for_field(field)) {}
 
 private:
     static TExprNodeType::type node_type_for_field(const Field& field) {
@@ -320,10 +321,9 @@ TExprNode make_filter_in_node(TExprNodeType::type node_type) {
 class NullableInt32GreaterThanExpr final : public VExpr {
 public:
     NullableInt32GreaterThanExpr(int column_id, int32_t value, const char* column_name = "id")
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int_type),
@@ -358,7 +358,7 @@ private:
 
 class FailingRowFilterExpr final : public VExpr {
 public:
-    FailingRowFilterExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    FailingRowFilterExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
                                ColumnPtr&) const override {
@@ -374,10 +374,9 @@ private:
 class NullableInt32LessThanExpr final : public VExpr {
 public:
     NullableInt32LessThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::LT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int_type),
@@ -413,7 +412,7 @@ private:
 class NullableInt32EqualsExpr final : public VExpr {
 public:
     NullableInt32EqualsExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _value(value) {}
 
@@ -445,8 +444,8 @@ private:
 class NullableInt32NullSafeEqualsNullExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsNullExpr(int column_id, bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
+              _column_id(column_id) {
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto slot = TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int32_type),
@@ -487,10 +486,9 @@ private:
 class NullableInt32NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsLiteralExpr(int column_id, int32_t value, bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto slot = TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(int32_type),
@@ -534,10 +532,9 @@ private:
 class NullableInt32NullSafeEqualsSlotExpr final : public VExpr {
 public:
     NullableInt32NullSafeEqualsSlotExpr(int left_column_id, int right_column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _left_column_id(left_column_id),
               _right_column_id(right_column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(left_column_id, left_column_id, -1,
@@ -580,8 +577,8 @@ private:
 class NullableInt32IsNullExpr final : public VExpr {
 public:
     explicit NullableInt32IsNullExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _column_id(column_id) {
         _opcode = TExprOpcode::INVALID_OPCODE;
         TFunctionName fn_name;
         fn_name.__set_function_name("is_null_pred");
@@ -616,8 +613,8 @@ private:
 class CompoundPredicateExpr final : public VExpr {
 public:
     CompoundPredicateExpr(TExprOpcode::type opcode, VExprSPtrs children)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _expr_name("CompoundPredicateExpr") {
-        _node_type = TExprNodeType::COMPOUND_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::COMPOUND_PRED),
+              _expr_name("CompoundPredicateExpr") {
         _opcode = opcode;
         set_children(std::move(children));
     }
@@ -687,11 +684,9 @@ private:
 class RuntimeFilterWrapperExpr final : public VExpr {
 public:
     explicit RuntimeFilterWrapperExpr(VExprSPtr impl)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), CHECK_NOTNULL(impl.get())->node_type()),
               _impl(std::move(impl)),
               _expr_name("RuntimeFilterWrapperExpr") {
-        DORIS_CHECK(_impl != nullptr);
-        _node_type = _impl->node_type();
         _opcode = _impl->op();
     }
 
@@ -730,10 +725,9 @@ private:
 class NullableInt32CastToInt64GreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToInt64GreaterThanExpr(int column_id, int64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -772,8 +766,8 @@ private:
 class NullableInt32CastToInt64NullSafeEqualsNullExpr final : public VExpr {
 public:
     explicit NullableInt32CastToInt64NullSafeEqualsNullExpr(int column_id)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _column_id(column_id) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
+              _column_id(column_id) {
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -812,10 +806,9 @@ class NullableInt32CastToInt64NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt32CastToInt64NullSafeEqualsLiteralExpr(int column_id, int64_t value,
                                                       bool literal_on_left)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -861,10 +854,9 @@ private:
 class NullableInt32CastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -904,10 +896,9 @@ private:
 class NullableInt32CastToFloatGreaterThanExpr final : public VExpr {
 public:
     NullableInt32CastToFloatGreaterThanExpr(int column_id, float value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -946,10 +937,9 @@ private:
 class NullableInt64CastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -989,10 +979,9 @@ private:
 class NullableInt32CastToDoubleLessThanExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleLessThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::LT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1032,10 +1021,9 @@ private:
 class NullableInt32CastToDoubleInExpr final : public VExpr {
 public:
     NullableInt32CastToDoubleInExpr(int column_id, std::vector<double> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1086,10 +1074,9 @@ private:
 class NullableInt32CastToFloatInExpr final : public VExpr {
 public:
     NullableInt32CastToFloatInExpr(int column_id, std::vector<float> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -1140,10 +1127,9 @@ private:
 class NullableInt64CastToDoubleInExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleInExpr(int column_id, std::vector<double> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1194,10 +1180,9 @@ private:
 class NullableInt64CastToInt32GreaterThanExpr final : public VExpr {
 public:
     NullableInt64CastToInt32GreaterThanExpr(int column_id, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto int32_type = std::make_shared<DataTypeInt32>();
@@ -1236,10 +1221,9 @@ private:
 class NullableInt64CastToDoubleNullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableInt64CastToDoubleNullSafeEqualsLiteralExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int64_type = std::make_shared<DataTypeInt64>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1279,10 +1263,9 @@ private:
 class NullableInt16CastToFloatGreaterThanExpr final : public VExpr {
 public:
     NullableInt16CastToFloatGreaterThanExpr(int column_id, float value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int16_type = std::make_shared<DataTypeInt16>();
         const auto float_type = std::make_shared<DataTypeFloat32>();
@@ -1321,10 +1304,9 @@ private:
 class NullableFloatCastToDoubleGreaterThanExpr final : public VExpr {
 public:
     NullableFloatCastToDoubleGreaterThanExpr(int column_id, double value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto float_type = std::make_shared<DataTypeFloat32>();
         const auto double_type = std::make_shared<DataTypeFloat64>();
@@ -1365,10 +1347,9 @@ class NullableDateV2CastToDateGreaterThanExpr final : public VExpr {
 public:
     NullableDateV2CastToDateGreaterThanExpr(int column_id, DateV2Value<DateV2ValueType> file_value,
                                             const VecDateTimeValue& literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto date_type = std::make_shared<DataTypeDate>();
@@ -1409,10 +1390,9 @@ public:
     NullableDateV2CastToDateTimeV2GreaterThanExpr(int column_id,
                                                   DateV2Value<DateV2ValueType> file_value,
                                                   DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1453,10 +1433,9 @@ class NullableDateV2CastToDateTimeV2ComparisonExpr final : public VExpr {
 public:
     NullableDateV2CastToDateTimeV2ComparisonExpr(int column_id, TExprOpcode::type opcode,
                                                  DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _literal(literal) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = opcode;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1517,10 +1496,9 @@ class NullableDateV2CastToDateTimeV2InExpr final : public VExpr {
 public:
     NullableDateV2CastToDateTimeV2InExpr(int column_id,
                                          std::vector<DateV2Value<DateTimeV2ValueType>> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _values(std::move(values)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_v2_type = std::make_shared<DataTypeDateTimeV2>();
@@ -1578,10 +1556,9 @@ public:
     NullableDateV2CastToDateTimeGreaterThanExpr(int column_id,
                                                 DateV2Value<DateV2ValueType> file_value,
                                                 const VecDateTimeValue& literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_v2_type = std::make_shared<DataTypeDateV2>();
         const auto datetime_type = std::make_shared<DataTypeDateTime>();
@@ -1622,10 +1599,9 @@ class NullableStringCastToStringGreaterThanExpr final : public VExpr {
 public:
     NullableStringCastToStringGreaterThanExpr(int column_id, DataTypePtr source_type,
                                               std::string value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -1667,12 +1643,11 @@ public:
     NullableStringEqualsExpr(int column_id, DataTypePtr source_type, std::string value,
                              std::string column_name, bool null_literal = false,
                              size_t* materialized_bytes = nullptr)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)),
               _null_literal(null_literal),
               _materialized_bytes(materialized_bytes) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = null_literal ? TExprOpcode::EQ_FOR_NULL : TExprOpcode::EQ;
         // ORC BINARY now has its own physical column; residual checks must use the
         // inferred type as well, otherwise a BINARY scan is cast to ColumnString.
@@ -1728,8 +1703,8 @@ class SargOnlyStringEqualsVarbinaryLiteralExpr final : public VExpr {
 public:
     SargOnlyStringEqualsVarbinaryLiteralExpr(int column_id, DataTypePtr source_type,
                                              std::string value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
+              _value(std::move(value)) {
         _opcode = TExprOpcode::EQ;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1,
                                               make_nullable(std::move(source_type)),
@@ -1762,8 +1737,8 @@ class SargOnlyStringCastToStringEqualsExpr final : public VExpr {
 public:
     SargOnlyStringCastToStringEqualsExpr(int column_id, DataTypePtr source_type, std::string value,
                                          std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(std::move(value)) {
-        _node_type = TExprNodeType::BINARY_PRED;
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
+              _value(std::move(value)) {
         _opcode = TExprOpcode::EQ;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -1798,10 +1773,9 @@ class NullableDateV2CastToStringGreaterThanExpr final : public VExpr {
 public:
     NullableDateV2CastToStringGreaterThanExpr(int column_id, std::string value,
                                               DateV2Value<DateV2ValueType> file_value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_value(file_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto date_type = std::make_shared<DataTypeDateV2>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -1842,10 +1816,9 @@ class NullableDateTimeV2LowerPrecisionCastGreaterThanExpr final : public VExpr {
 public:
     NullableDateTimeV2LowerPrecisionCastGreaterThanExpr(int column_id, DataTypePtr source_type,
                                                         DateV2Value<DateTimeV2ValueType> literal)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _literal(literal) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto lower_precision_type = std::make_shared<DataTypeDateTimeV2>(0);
         auto cast_expr = format::Cast::create_shared(make_nullable(lower_precision_type));
@@ -1886,10 +1859,9 @@ class NullableStructChildInt32GreaterThanExpr final : public VExpr {
 public:
     NullableStructChildInt32GreaterThanExpr(int column_id, DataTypePtr struct_type,
                                             std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         auto child_expr = function_expr("struct_element", make_nullable(int_type),
@@ -1937,10 +1909,9 @@ class NullableStructChildInt32CastToInt64GreaterThanExpr final : public VExpr {
 public:
     NullableStructChildInt32CastToInt64GreaterThanExpr(int column_id, DataTypePtr struct_type,
                                                        std::string child_name, int64_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto int64_type = std::make_shared<DataTypeInt64>();
@@ -1991,10 +1962,9 @@ class NullableStructChildInt32NullSafeEqualsLiteralExpr final : public VExpr {
 public:
     NullableStructChildInt32NullSafeEqualsLiteralExpr(int column_id, DataTypePtr struct_type,
                                                       std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto int_type = std::make_shared<DataTypeInt32>();
         auto child_expr = function_expr("struct_element", make_nullable(int_type),
@@ -2043,10 +2013,9 @@ public:
     NullableStructChildArrayNullSafeEqualsLiteralExpr(int column_id, DataTypePtr struct_type,
                                                       DataTypePtr array_type,
                                                       std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::NULL_AWARE_BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::NULL_AWARE_BINARY_PRED;
         _opcode = TExprOpcode::EQ_FOR_NULL;
         const auto string_type = std::make_shared<DataTypeString>();
         auto child_expr = function_expr("struct_element", array_type, {struct_type, string_type});
@@ -2106,10 +2075,9 @@ public:
                                                   DataTypePtr nested_struct_type,
                                                   std::string nested_child_name,
                                                   std::string child_name, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2167,10 +2135,9 @@ private:
 class NullableArrayContainsInt32Expr final : public VExpr {
 public:
     NullableArrayContainsInt32Expr(int column_id, DataTypePtr array_type, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, std::move(array_type),
                                               "array_col"));
@@ -2219,10 +2186,9 @@ private:
 class NullableMapContainsKeyExpr final : public VExpr {
 public:
     NullableMapContainsKeyExpr(int column_id, DataTypePtr map_type, std::string key)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
               _column_id(column_id),
               _key(std::move(key)) {
-        _node_type = TExprNodeType::FUNCTION_CALL;
         const auto string_type = std::make_shared<DataTypeString>();
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, std::move(map_type),
                                               "map_col"));
@@ -2272,11 +2238,10 @@ class NullableMapElementInt32GreaterThanExpr final : public VExpr {
 public:
     NullableMapElementInt32GreaterThanExpr(int column_id, DataTypePtr map_type, std::string key,
                                            int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _key(std::move(key)),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2336,10 +2301,9 @@ private:
 class NullableMapKeysInExpr final : public VExpr {
 public:
     NullableMapKeysInExpr(int column_id, DataTypePtr map_type, std::string key)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _key(std::move(key)) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = TExprOpcode::FILTER_IN;
         const auto string_type = std::make_shared<DataTypeString>();
         auto keys_expr = function_expr("map_keys",
@@ -2393,10 +2357,9 @@ private:
 class NullableArraySizeGreaterThanExpr final : public VExpr {
 public:
     NullableArraySizeGreaterThanExpr(int column_id, DataTypePtr array_type, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         auto size_expr = function_expr("size", int32_type, {array_type});
@@ -2440,10 +2403,9 @@ public:
     NullableArrayStructChildInt32GreaterThanExpr(int column_id, DataTypePtr array_type,
                                                  DataTypePtr struct_type, std::string child_name,
                                                  int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto int32_type = std::make_shared<DataTypeInt32>();
         const auto string_type = std::make_shared<DataTypeString>();
@@ -2509,12 +2471,11 @@ public:
     NullableGreaterThanExpr(int column_id, DataTypePtr type, const Field& value,
                             std::string column_name, bool literal_on_left = false,
                             TExprOpcode::type comparison_op = TExprOpcode::GT)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value.get<Primitive>()),
               _comparison_op(comparison_op),
               _expr_name("NullableGreaterThanExpr") {
-        _node_type = TExprNodeType::BINARY_PRED;
         if (literal_on_left) {
             DORIS_CHECK(comparison_op == TExprOpcode::GT);
             _opcode = TExprOpcode::LT;
@@ -2582,11 +2543,10 @@ public:
     using ValueType = typename PrimitiveTypeTraits<Primitive>::CppType;
 
     NullableEqualsExpr(int column_id, DataTypePtr type, const Field& value, std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(value.get<Primitive>()),
               _expr_name("NullableEqualsExpr") {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::EQ;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(type),
                                               std::move(column_name)));
@@ -2626,10 +2586,9 @@ public:
 
     NullableInExpr(int column_id, DataTypePtr type, std::vector<Field> values,
                    std::string column_name, bool not_in = false)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
               _column_id(column_id),
               _not_in(not_in) {
-        _node_type = TExprNodeType::IN_PRED;
         _opcode = not_in ? TExprOpcode::FILTER_NOT_IN : TExprOpcode::FILTER_IN;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(type),
                                               column_name));
@@ -2676,11 +2635,10 @@ public:
     NullableDecimalCastToStringGreaterThanExpr(int column_id, DataTypePtr slot_type,
                                                std::string value, std::string column_name,
                                                uint32_t scale)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _value(std::move(value)),
               _scale(scale) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         const auto string_type = std::make_shared<DataTypeString>();
         auto cast_expr = format::Cast::create_shared(string_type);
@@ -2724,10 +2682,9 @@ public:
     NullableDecimalGreaterThanExpr(int column_id, DataTypePtr slot_type, DataTypePtr literal_type,
                                    const Field& literal, Decimal128V3 file_scale_value,
                                    std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_scale_value(file_scale_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         add_child(TableSlotRef::create_shared(column_id, column_id, -1, make_nullable(slot_type),
                                               column_name));
@@ -2765,10 +2722,9 @@ public:
     NullableDecimalCastGreaterThanExpr(int column_id, DataTypePtr slot_type, DataTypePtr cast_type,
                                        const Field& literal, Decimal128V3 file_scale_value,
                                        std::string column_name)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
               _column_id(column_id),
               _file_scale_value(file_scale_value) {
-        _node_type = TExprNodeType::BINARY_PRED;
         _opcode = TExprOpcode::GT;
         auto cast_expr = format::Cast::create_shared(make_nullable(cast_type));
         cast_expr->add_child(TableSlotRef::create_shared(column_id, column_id, -1,
@@ -3414,7 +3370,6 @@ void write_complex_orc_file(const std::string& file_path) {
 
 void write_map_decimal_date_orc_file(const std::string& file_path) {
     constexpr size_t ROWS = 4;
-    constexpr int64_t HIVE_012_1900_DAY_OFFSET = -719530;
     constexpr int64_t YEAR_0000_12_29_DAY_OFFSET = -719165;
     constexpr int64_t YEAR_1000_10_16_DAY_OFFSET = -353997;
 
@@ -3446,7 +3401,9 @@ void write_map_decimal_date_orc_file(const std::string& file_path) {
     key_batch.values[1] = 9999999999L;
     key_batch.values[2] = 0;
     key_batch.values[3] = 1;
-    value_batch.data[0] = HIVE_012_1900_DAY_OFFSET;
+    // The smallest DATE Doris can represent: -719528 in the proleptic Gregorian calendar the ORC
+    // spec defines DATE in, one day below what Doris's own MySQL-calendar daynr would suggest.
+    value_batch.data[0] = orc_date_offset(0, 1, 1);
     value_batch.data[1] = orc_date_offset(9999, 12, 31);
     value_batch.data[2] = YEAR_0000_12_29_DAY_OFFSET;
     value_batch.data[3] = YEAR_1000_10_16_DAY_OFFSET;
@@ -3457,6 +3414,42 @@ void write_map_decimal_date_orc_file(const std::string& file_path) {
     key_batch.numElements = ROWS;
     value_batch.numElements = ROWS;
 
+    writer->add(*batch);
+    writer->close();
+
+    std::ofstream out(file_path, std::ios::binary);
+    out.write(memory_stream.getData(), static_cast<std::streamsize>(memory_stream.getLength()));
+}
+
+// A flat `struct<id:int,d:date>` file whose DATE ordinals are written verbatim, so a test can
+// place a value that no Doris DATE maps to (the proleptic-only 0000-02-29, or an ordinal outside
+// the type's range) next to representable ones.
+void write_date_orc_file(const std::string& file_path,
+                         const std::vector<std::optional<int64_t>>& day_offsets) {
+    auto type =
+            std::unique_ptr<::orc::Type>(::orc::Type::buildTypeFromString("struct<id:int,d:date>"));
+
+    MemoryOutputStream memory_stream(1024 * 1024);
+    ::orc::WriterOptions options;
+    options.setCompression(::orc::CompressionKind_NONE);
+    options.setMemoryPool(::orc::getDefaultPool());
+    auto writer = ::orc::createWriter(*type, &memory_stream, options);
+    auto batch = writer->createRowBatch(day_offsets.size());
+    auto& struct_batch = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    auto& id_batch = dynamic_cast<::orc::LongVectorBatch&>(*struct_batch.fields[0]);
+    auto& date_batch = dynamic_cast<::orc::LongVectorBatch&>(*struct_batch.fields[1]);
+
+    date_batch.hasNulls = true;
+    for (size_t row = 0; row < day_offsets.size(); ++row) {
+        id_batch.data[row] = static_cast<int64_t>(row) + 1;
+        date_batch.notNull[row] = day_offsets[row].has_value() ? 1 : 0;
+        // Deliberately garbage under a null slot: a decoder must never look at it.
+        date_batch.data[row] = day_offsets[row].value_or(std::numeric_limits<int64_t>::min());
+    }
+
+    struct_batch.numElements = day_offsets.size();
+    id_batch.numElements = day_offsets.size();
+    date_batch.numElements = day_offsets.size();
     writer->add(*batch);
     writer->close();
 
@@ -4916,6 +4909,67 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
     EXPECT_EQ(remove_nullable(array_type.get_nested_type())->get_primitive_type(), TYPE_UUID);
 }
 
+TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
+    auto reader = create_reader();
+    auto fresh_reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string,plain:binary>");
+    const format::FileColumnReadBinding binding {
+            .path = {format::LocalColumnId(0)},
+            .representation = format::FileValueRepresentation::UUID};
+    ASSERT_TRUE(reader->_apply_output_bindings(*type, {binding}).ok());
+    const auto result = reader->_convert_to_doris_type(*type);
+    const auto& converted = assert_cast<const DataTypeStruct&>(*remove_nullable(result));
+    EXPECT_EQ(remove_nullable(converted.get_element(0))->get_primitive_type(), TYPE_UUID);
+    EXPECT_EQ(remove_nullable(converted.get_element(1))->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(converted.get_element(2))->get_primitive_type(), TYPE_VARBINARY);
+    EXPECT_EQ(reader->_uuid_column_ids.size(), 1);
+    EXPECT_EQ(remove_nullable(fresh_reader->_convert_to_doris_type(*type->getSubtype(0)))
+                      ->get_primitive_type(),
+              TYPE_VARBINARY);
+    EXPECT_FALSE(type->getSubtype(0)->hasAttributeKey("doris.logical_type"));
+}
+
+TEST_F(NewOrcReaderTest, UuidBindingRejectsInvalidPathsAndText) {
+    auto reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string>");
+    format::FileColumnReadBinding binding;
+    binding.representation = format::FileValueRepresentation::UUID;
+    EXPECT_FALSE(reader->_apply_output_bindings(*type, {binding}).ok());
+    for (int id : {-1, 1, 2}) {
+        binding.path = {format::LocalColumnId(id)};
+        EXPECT_FALSE(reader->_apply_output_bindings(*type, {binding}).ok());
+    }
+}
+
+TEST_F(NewOrcReaderTest, UuidOverrideRetainsUnchangedNestedSiblingTypes) {
+    auto reader = create_reader();
+    auto root = ::orc::Type::buildTypeFromString(
+            "struct<root:struct<uuid:binary,ordinary:struct<a:array<struct<b:array<bigint>>>>>>");
+    std::vector<format::ColumnDefinition> files(1);
+    auto& column = files.front();
+    ASSERT_TRUE(reader->_fill_schema_field(*root->getSubtype(0), 0, "root", &column).ok());
+    const auto ordinary_type = column.children[1].type;
+    const auto nested_type = column.children[1].children[0].type;
+    auto target = column;
+    target.children[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    target.type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {target.children[0].type, ordinary_type}, Strings {"uuid", "ordinary"}));
+    ASSERT_TRUE(format::TableColumnMapper::bind_output_types(
+                        format::FileValueRepresentation::UUID, {target}, &files,
+                        {.mode = format::TableColumnMappingMode::BY_NAME})
+                        .ok());
+    EXPECT_EQ(ordinary_type.get(), column.children[1].type.get());
+    EXPECT_EQ(nested_type.get(), column.children[1].children[0].type.get());
+    const auto& structure = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(TYPE_UUID, remove_nullable(structure.get_element(0))->get_primitive_type());
+    EXPECT_EQ(ordinary_type.get(), structure.get_element(1).get());
+    format::FileScanRequest request;
+    format::TableColumnMapper::collect_output_bindings(files, &request);
+    ASSERT_TRUE(reader->_apply_output_bindings(*root, request.output_bindings).ok());
+    EXPECT_TRUE(
+            reader->_uuid_column_ids.contains(root->getSubtype(0)->getSubtype(0)->getColumnId()));
+}
+
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
     auto reader = create_reader(nullptr, std::nullopt);
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);
@@ -4991,7 +5045,7 @@ TEST_F(NewOrcReaderTest, InitKeepsInternalErrorForDirectory) {
 // ENOENT injected at the file layer surfaces as NotFound so FileScannerV2 can skip the split.
 TEST_F(NewOrcReaderTest, InitRestoresNotFoundFromReadFailure) {
     const auto old_enable = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     const std::string point = "LocalFileReader::read_at_impl.io_error";
     DebugPoints::instance()->add_with_params(point, {{"errno", std::to_string(ENOENT)}});
 
@@ -5000,7 +5054,7 @@ TEST_F(NewOrcReaderTest, InitRestoresNotFoundFromReadFailure) {
     auto st = reader->init(&state);
 
     DebugPoints::instance()->remove(point);
-    config::enable_debug_points = old_enable;
+    test::set_config(config::enable_debug_points, old_enable);
 
     ASSERT_FALSE(st.ok());
     EXPECT_TRUE(st.is<ErrorCode::NOT_FOUND>()) << st;
@@ -5016,7 +5070,7 @@ TEST_F(NewOrcReaderTest, MetadataAggregatesKeepTablePlanningReader) {
     column.name = "id";
     column.type = make_nullable(std::make_shared<DataTypeInt32>());
     for (auto agg : {TPushAggOp::COUNT, TPushAggOp::MINMAX}) {
-        format::TableReader reader;
+        format::NativeTableReader reader;
         ASSERT_TRUE(
                 reader.init({
                                     .projected_columns = {column},
@@ -5042,11 +5096,8 @@ TEST_F(NewOrcReaderTest, MetadataAggregatesKeepTablePlanningReader) {
         FileScanSplit source;
         source.range = options.current_range;
         source.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
-        EXPECT_FALSE(was_split);
-        EXPECT_TRUE(children.empty());
+        const auto plan = TEST_TRY(reader.build_physical_splits(source));
+        EXPECT_FALSE(plan.has_value());
         ASSERT_NE(reader._data_reader.reader, nullptr);
         ASSERT_TRUE(reader._metadata_aggregate_result.has_value());
         EXPECT_EQ(reader._metadata_aggregate_result->count, 400);
@@ -5105,10 +5156,9 @@ TEST_F(NewOrcReaderTest, PhysicalSplitPlanningReturnsOwnedStripes) {
     ASSERT_TRUE(reader->init(&state).ok());
     ASSERT_TRUE(reader->open(std::make_shared<format::FileScanRequest>()).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), layout.size());
     for (size_t stripe_id = 0; stripe_id < layout.size(); ++stripe_id) {
         EXPECT_EQ(splits[stripe_id].start_offset, cast_set<int64_t>(layout[stripe_id].offset));
@@ -5123,21 +5173,17 @@ TEST_F(NewOrcReaderTest, PhysicalSplitPlanningReturnsOwnedStripes) {
                                      cast_set<int64_t>(layout[1].length), nullptr, TEST_MTIME);
     ASSERT_TRUE(partial_reader->init(&state).ok());
     ASSERT_TRUE(partial_reader->open(std::make_shared<format::FileScanRequest>()).ok());
-    splits.clear();
-    was_split = false;
-    ASSERT_TRUE(partial_reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
-    ASSERT_EQ(splits.size(), 1);
-    EXPECT_EQ(splits[0].format_split_id, 1);
+    const auto partial_plan = TEST_TRY(partial_reader->build_physical_splits());
+    ASSERT_TRUE(partial_plan.has_value());
+    const auto& partial_splits = *partial_plan;
+    ASSERT_EQ(partial_splits.size(), 1);
+    EXPECT_EQ(partial_splits[0].format_split_id, 1);
 
     auto mutable_reader = create_reader_with_range(multi_stripe_file_path, 0, -1);
     ASSERT_TRUE(mutable_reader->init(&state).ok());
     ASSERT_TRUE(mutable_reader->open(std::make_shared<format::FileScanRequest>()).ok());
-    splits.clear();
-    was_split = true;
-    ASSERT_TRUE(mutable_reader->build_physical_splits(&splits, &was_split).ok());
-    EXPECT_FALSE(was_split);
-    EXPECT_TRUE(splits.empty());
+    const auto mutable_plan = TEST_TRY(mutable_reader->build_physical_splits());
+    EXPECT_FALSE(mutable_plan.has_value());
 }
 
 TEST_F(NewOrcReaderTest, PhysicalStripeChildrenReuseOnlyParentTailAndReadExactRows) {
@@ -5152,11 +5198,11 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenReuseOnlyParentTailAndReadExactRo
         auto reader = create_reader_with_range(multi_stripe_file_path, 0, -1, nullptr, TEST_MTIME);
         RETURN_IF_ERROR(reader->init(&state));
         RETURN_IF_ERROR(reader->open(std::make_shared<format::FileScanRequest>()));
-        bool was_split = false;
-        RETURN_IF_ERROR(reader->build_physical_splits(splits, &was_split));
-        if (!was_split) {
+        auto plan = DORIS_TRY(reader->build_physical_splits());
+        if (!plan) {
             return Status::InternalError("ORC reader did not refine the source split");
         }
+        *splits = std::move(*plan);
         return Status::OK();
     };
 
@@ -5214,7 +5260,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
     column.identifier = Field::create_field<TYPE_STRING>("id");
     column.name = "id";
     column.type = make_nullable(std::make_shared<DataTypeInt32>());
-    const auto init_reader = [&](format::TableReader* reader, RuntimeProfile* profile,
+    const auto init_reader = [&](format::NativeTableReader* reader, RuntimeProfile* profile,
                                  int32_t cutoff = 1000000, bool with_sarg = true) {
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto bool_type = make_nullable(std::make_shared<DataTypeUInt8>());
@@ -5252,7 +5298,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
         });
     };
     // Exercise both one-stripe children and the inclusive id-end of coalesced children through
-    // TableReader's real factory, so dropping either id argument reintroduces full-file visits.
+    // NativeTableReader's real factory, so dropping either id argument reintroduces full-file visits.
     // A child may receive a stronger predicate after planning (for example, a late RF).
     // Share file statistics, never the parent's predicate applier or selection result.
     // Planning without a SARG must leave the handle lazy for filters received by children.
@@ -5262,7 +5308,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 SCOPED_TRACE(fmt::format("parent_sarg={}, child_cutoff={}, target={}", parent_sarg,
                                          child_cutoff, target));
                 RuntimeProfile profile("shared_stripe_statistics");
-                format::TableReader source_reader;
+                format::NativeTableReader source_reader;
                 ASSERT_TRUE(init_reader(&source_reader, &profile, 1000000, parent_sarg).ok());
                 format::SplitReadOptions options;
                 options.current_split_format = format::FileFormat::ORC;
@@ -5276,12 +5322,9 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 FileScanSplit source;
                 source.range = options.current_range;
                 source.is_source_split = true;
-                std::vector<FileScanSplit> children;
-                bool was_split = false;
-                const auto split_status =
-                        source_reader.build_physical_splits(source, &children, &was_split);
-                ASSERT_TRUE(split_status.ok()) << split_status;
-                ASSERT_TRUE(was_split);
+                const auto plan = TEST_TRY(source_reader.build_physical_splits(source));
+                ASSERT_TRUE(plan.has_value());
+                const auto& children = *plan;
                 ASSERT_GT(children.size(), 1);
                 if (target == 1) {
                     ASSERT_EQ(children.size(), STRIPES);
@@ -5291,7 +5334,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 size_t directory_visits = 0;
                 size_t total_rows = 0;
                 for (const auto& child : children) {
-                    format::TableReader reader;
+                    format::NativeTableReader reader;
                     ASSERT_TRUE(init_reader(&reader, &profile, child_cutoff).ok());
                     options.current_range = child.materialize_range();
                     options.file_context = child.file_context;
@@ -5355,7 +5398,7 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
          {int64_t {0}, int64_t {1}, cast_set<int64_t>(layout[0].length * 4)}) {
         SCOPED_TRACE(target);
         RuntimeProfile profile("shared_sdk_setup");
-        const auto init_reader = [&](format::TableReader* reader) {
+        const auto init_reader = [&](format::NativeTableReader* reader) {
             return reader->init({.projected_columns = {column},
                                  .conjuncts = {},
                                  .format = format::FileFormat::ORC,
@@ -5364,7 +5407,7 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
                                  .runtime_state = &state,
                                  .scanner_profile = &profile});
         };
-        format::TableReader source_reader;
+        format::NativeTableReader source_reader;
         ASSERT_TRUE(init_reader(&source_reader).ok());
         format::SplitReadOptions options;
         options.current_split_format = format::FileFormat::ORC;
@@ -5378,16 +5421,15 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
         FileScanSplit source;
         source.range = options.current_range;
         source.is_source_split = true;
-        std::vector<FileScanSplit> children;
-        bool was_split = false;
-        ASSERT_TRUE(source_reader.build_physical_splits(source, &children, &was_split).ok());
-        ASSERT_TRUE(was_split);
+        const auto plan = TEST_TRY(source_reader.build_physical_splits(source));
+        ASSERT_TRUE(plan.has_value());
+        const auto& children = *plan;
         ASSERT_GT(children.size(), 1);
         // Children must retain parsed metadata even after their planning reader is closed.
         ASSERT_TRUE(source_reader.close().ok());
         size_t total_rows = 0;
         for (const auto& child : children) {
-            format::TableReader reader;
+            format::NativeTableReader reader;
             ASSERT_TRUE(init_reader(&reader).ok());
             options.current_range = child.materialize_range();
             options.file_context = child.file_context;
@@ -5556,7 +5598,7 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             column.name = "value";
             column.type = single_precision ? make_nullable(std::make_shared<DataTypeFloat32>())
                                            : make_nullable(std::make_shared<DataTypeFloat64>());
-            format::TableReader reader;
+            format::NativeTableReader reader;
             ASSERT_TRUE(reader.init({.projected_columns = {column},
                                      .conjuncts = {},
                                      .format = format::FileFormat::ORC,
@@ -5576,10 +5618,8 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             FileScanSplit source;
             source.range = options.current_range;
             source.is_source_split = true;
-            std::vector<FileScanSplit> children;
-            bool was_split = false;
-            ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
-            EXPECT_FALSE(was_split);
+            const auto plan = TEST_TRY(reader.build_physical_splits(source));
+            EXPECT_FALSE(plan.has_value());
             EXPECT_EQ(reader._metadata_aggregate_result.has_value(), !include_nan);
             Block block = build_file_block({column});
             bool eos = false;
@@ -6433,12 +6473,13 @@ TEST_F(NewOrcReaderTest, StripePrefetchCanBeDisabledByZeroOnceMaxReadBytes) {
 }
 
 TEST_F(NewOrcReaderTest, RejectsInvalidNaturalReadSizeConfig) {
-    const auto old_natural_read_size_mb = config::orc_natural_read_size_mb;
+    // The reader's own check of a value the validator rejects, which only a direct write gets
+    // into the field.
+    test::expect_config_change(config::orc_natural_read_size_mb);
     config::orc_natural_read_size_mb = 0;
     auto reader = create_reader();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     const auto status = reader->init(&state);
-    config::orc_natural_read_size_mb = old_natural_read_size_mb;
 
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("orc_natural_read_size_mb"), std::string::npos);
@@ -11415,10 +11456,9 @@ TEST_F(NewOrcReaderTest, SargConjunctReadsNonAdjacentStripeRangesAfterPruning) {
             VExprContext::create_shared(std::make_shared<NullableInt32LessThanExpr>(0, 500)));
     ASSERT_TRUE(reader->open(request).ok());
 
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(reader->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(reader->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), 2);
     EXPECT_EQ(splits[0].format_split_id, 0);
     EXPECT_EQ(splits[1].format_split_id, 2);
@@ -11523,7 +11563,7 @@ TEST_F(NewOrcReaderTest, SargConjunctReturnsEofWhenAllStripesArePruned) {
     request->conjuncts.push_back(
             VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 5000)));
     ASSERT_TRUE(reader->open(request).ok());
-    // TableReader uses this value to decide whether a condition-cache MISS bitmap should be
+    // NativeTableReader uses this value to decide whether a condition-cache MISS bitmap should be
     // created. When SARG pruning removes every stripe, there is no row-reader range to cache.
     EXPECT_EQ(reader->get_total_rows(), 0);
 
@@ -11620,7 +11660,7 @@ TEST_F(NewOrcReaderTest, SessionBatchSizeLimitsPhysicalReads) {
 TEST_F(NewOrcReaderTest, BatchSizeChangesPreserveReadPosition) {
     auto reader = create_reader();
     const std::array<size_t, 3> batch_sizes {2, 1, 4};
-    // TableReader supplies its first adaptive cap before FileReader::init().
+    // NativeTableReader supplies its first adaptive cap before FileReader::init().
     reader->set_batch_size(batch_sizes[0]);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     ASSERT_TRUE(reader->init(&state).ok());
@@ -12052,10 +12092,9 @@ TEST_F(NewOrcReaderTest, PhysicalTimestampChildrenUseSharedRowPrefixes) {
     auto parent = create_reader_with_range(path, 0, -1, nullptr, 17);
     ASSERT_TRUE(parent->init(&state).ok());
     ASSERT_TRUE(parent->open(std::make_shared<format::FileScanRequest>()).ok());
-    std::vector<format::PhysicalFileSplit> splits;
-    bool was_split = false;
-    ASSERT_TRUE(parent->build_physical_splits(&splits, &was_split).ok());
-    ASSERT_TRUE(was_split);
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    const auto& splits = *plan;
     ASSERT_EQ(splits.size(), STRIPES);
     const auto context = splits[0].file_context;
     ASSERT_TRUE(parent->close().ok());
@@ -12921,10 +12960,138 @@ TEST_F(NewOrcReaderTest, ReadMapDecimalDateWithCenturyBoundary) {
     const auto& map_column = assert_cast<const ColumnMap&>(map_nullable.get_nested_column());
     ASSERT_EQ(map_column.get_offsets().size(), 4);
     ASSERT_EQ(map_column.get_values().size(), 4);
-    EXPECT_EQ(schema[1].children[1].type->to_string(map_column.get_values(), 0), "1900-01-01");
+    EXPECT_EQ(schema[1].children[1].type->to_string(map_column.get_values(), 0), "0000-01-01");
     EXPECT_EQ(schema[1].children[1].type->to_string(map_column.get_values(), 1), "9999-12-31");
     EXPECT_EQ(schema[1].children[1].type->to_string(map_column.get_values(), 2), "0000-12-29");
     EXPECT_EQ(schema[1].children[1].type->to_string(map_column.get_values(), 3), "1000-10-16");
+}
+
+// ORC DATE is a proleptic Gregorian day ordinal, so year zero is the window where Doris's own
+// MySQL-calendar day number disagrees with the file. Pin the decode there, including a null row
+// whose payload must never be looked at.
+TEST_F(NewOrcReaderTest, ReadDateYearZeroWindow) {
+    const auto file_path = (_test_dir / "date_year_zero.orc").string();
+    write_date_orc_file(file_path, {orc_date_offset(0, 1, 1), orc_date_offset(0, 2, 28),
+                                    orc_date_offset(0, 3, 1), std::nullopt,
+                                    orc_date_offset(1970, 1, 1), orc_date_offset(2024, 1, 1)});
+    auto reader = create_reader_for_path(file_path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 2);
+
+    Block block = build_file_block(schema);
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 6);
+
+    const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    const std::vector<std::string> expected = {"0000-01-01", "0000-02-28", "0000-03-01",
+                                               "",           "1970-01-01", "2024-01-01"};
+    for (size_t row = 0; row < expected.size(); ++row) {
+        if (expected[row].empty()) {
+            EXPECT_TRUE(nullable.is_null_at(row)) << "row " << row;
+            continue;
+        }
+        ASSERT_FALSE(nullable.is_null_at(row)) << "row " << row;
+        EXPECT_EQ(expected[row], schema[1].type->to_string(nullable, row)) << "row " << row;
+    }
+}
+
+TEST_F(NewOrcReaderTest, ReadDateRejectsUnrepresentableOrdinals) {
+    // -719469 is 0000-02-29, which exists in the proleptic Gregorian calendar but not in Doris;
+    // -719530 is below 0000-01-01. Both used to decode as 1900-01-01 through the day dictionary.
+    for (const int64_t bad_offset : {int64_t {-719469}, int64_t {-719530}, int64_t {2932897}}) {
+        const auto file_path = (_test_dir / fmt::format("date_bad_{}.orc", bad_offset)).string();
+        write_date_orc_file(file_path, {orc_date_offset(2024, 1, 1), bad_offset});
+        auto reader = create_reader_for_path(file_path);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        Block block = build_file_block(schema);
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns = {field_projection(0), field_projection(1)};
+        ASSERT_TRUE(reader->open(request).ok());
+
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        EXPECT_FALSE(status.ok()) << "offset " << bad_offset;
+        // The message must name the column and the offending value, and must not claim a format
+        // it did not come from: the helper is shared with Parquet.
+        EXPECT_NE(std::string::npos, status.to_string().find("outside the Doris DATE range"))
+                << status.to_string();
+        EXPECT_NE(std::string::npos, status.to_string().find(std::to_string(bad_offset)))
+                << status.to_string();
+        EXPECT_NE(std::string::npos, status.to_string().find("'d'")) << status.to_string();
+        EXPECT_EQ(std::string::npos, status.to_string().find("Parquet")) << status.to_string();
+    }
+}
+
+// A pushed-down MIN/MAX is answered from stripe statistics without reading a row, so the
+// statistics have to be decoded with exactly the same calendar as the rows. Decoding them through
+// the day dictionary used to report 1900-01-01 as the minimum of a file whose smallest row is
+// 0000-01-01 -- a value present in no row at all.
+TEST_F(NewOrcReaderTest, AggregatePushdownDateMinMaxAgreesWithRowDecode) {
+    const auto file_path = (_test_dir / "date_year_zero_minmax.orc").string();
+    write_date_orc_file(file_path, {orc_date_offset(0, 1, 1), orc_date_offset(0, 2, 1),
+                                    std::nullopt, orc_date_offset(0, 2, 28)});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+
+    auto reader = create_reader_for_path(file_path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    format::FileAggregateRequest aggregate_request;
+    aggregate_request.agg_type = TPushAggOp::type::MINMAX;
+    aggregate_request.columns.push_back(
+            {.projection = format::LocalColumnIndex::top_level(format::LocalColumnId(1))});
+    format::FileAggregateResult aggregate_result;
+    const auto status = reader->get_aggregate_result(aggregate_request, &aggregate_result);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(aggregate_result.columns.size(), 1);
+    EXPECT_EQ(aggregate_result.count, 4);
+    ASSERT_TRUE(aggregate_result.columns[0].has_min);
+    ASSERT_TRUE(aggregate_result.columns[0].has_max);
+    EXPECT_EQ(aggregate_result.columns[0].min_value.get<TYPE_DATEV2>(), make_date_v2(0, 1, 1));
+    EXPECT_EQ(aggregate_result.columns[0].max_value.get<TYPE_DATEV2>(), make_date_v2(0, 2, 28));
+}
+
+TEST_F(NewOrcReaderTest, AggregatePushdownDateMinMaxFallsBackForUnrepresentableBound) {
+    const auto file_path = (_test_dir / "date_minmax_fallback.orc").string();
+    // The minimum is the proleptic-only 0000-02-29: no Doris DATE bounds this file, so the
+    // statistics must be refused rather than silently rounded onto a neighbouring day.
+    write_date_orc_file(file_path, {std::optional<int64_t> {-719469}, orc_date_offset(2024, 1, 1)});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+
+    auto reader = create_reader_for_path(file_path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    format::FileAggregateRequest aggregate_request;
+    aggregate_request.agg_type = TPushAggOp::type::MINMAX;
+    aggregate_request.columns.push_back(
+            {.projection = format::LocalColumnIndex::top_level(format::LocalColumnId(1))});
+    format::FileAggregateResult aggregate_result;
+    const auto status = reader->get_aggregate_result(aggregate_request, &aggregate_result);
+    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
 }
 
 TEST_F(NewOrcReaderTest, ReadDeepNestedComplexTypes) {
@@ -13136,8 +13303,9 @@ TEST_F(NewOrcReaderTest, ReadProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -13199,8 +13367,9 @@ TEST_F(NewOrcReaderTest, ReadLazyProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "lazy_orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -13390,6 +13559,391 @@ TEST_F(NewOrcReaderTest, ReadProjectedComplexChildrenWithNulls) {
     ASSERT_EQ(value_a.size(), 2);
     EXPECT_EQ(value_a.get_element(0), 101);
     EXPECT_EQ(value_a.get_element(1), 202);
+}
+
+TEST_F(NewOrcReaderTest, DateInteriorLeapDayDisablesAggregateAndSarg) {
+    const auto path = (_test_dir / "date_interior_leap_day.orc").string();
+    write_date_orc_file(path, {-719528, -719469, -719468});
+    for (bool pruning : {false, true}) {
+        auto reader = create_reader_for_path(path);
+        TQueryOptions options;
+        options.__set_enable_orc_filter_by_min_max(pruning);
+        RuntimeState state {options, TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(1)};
+        request->conjuncts = {
+                VExprContext::create_shared(std::make_shared<NullableGreaterThanExpr<TYPE_DATEV2>>(
+                        0, remove_nullable(schema[1].type),
+                        Field::create_field<TYPE_DATEV2>(make_date_v2(1, 1, 1)), "d"))};
+        ASSERT_TRUE(reader->open(request).ok());
+        Block block = build_file_block({schema[1]});
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        EXPECT_FALSE(status.ok()) << "pruning=" << pruning;
+        EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+    }
+    auto reader = create_reader_for_path(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+    format::FileAggregateRequest aggregate;
+    aggregate.agg_type = TPushAggOp::type::MINMAX;
+    aggregate.columns.push_back({.projection = field_projection(1)});
+    format::FileAggregateResult result;
+    EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                        .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
+    const std::vector<std::vector<std::optional<int64_t>>> cases = {
+            {-719528, -719469, -719468},
+            {-719530, 0, 1},
+            {0, 1, 2932897},
+            {-719528, -719470, -719470},
+            {-719468, 0, 1},
+            {std::nullopt, std::nullopt, std::nullopt}};
+    for (size_t case_id = 0; case_id < cases.size(); ++case_id) {
+        SCOPED_TRACE(case_id);
+        const auto& days = cases[case_id];
+        const auto path = (_test_dir / "count_nested_dates.orc").string();
+        auto type = std::unique_ptr<::orc::Type>(::orc::Type::buildTypeFromString(
+                "struct<d:date,a:array<date>,s:struct<d:date>,m:map<int,date>>"));
+        MemoryOutputStream stream(1024 * 1024);
+        auto writer = ::orc::createWriter(*type, &stream, ::orc::WriterOptions());
+        auto batch = writer->createRowBatch(days.size());
+        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        auto fill = [&](auto&& self, ::orc::ColumnVectorBatch& column) -> void {
+            column.numElements = days.size();
+            if (auto* record = dynamic_cast<::orc::StructVectorBatch*>(&column)) {
+                for (auto* field : record->fields) {
+                    self(self, *field);
+                }
+            } else if (auto* list = dynamic_cast<::orc::ListVectorBatch*>(&column)) {
+                for (size_t i = 0; i <= days.size(); ++i) {
+                    list->offsets[i] = i;
+                }
+                self(self, *list->elements);
+            } else if (auto* map = dynamic_cast<::orc::MapVectorBatch*>(&column)) {
+                for (size_t i = 0; i <= days.size(); ++i) {
+                    map->offsets[i] = i;
+                }
+                auto& keys = dynamic_cast<::orc::LongVectorBatch&>(*map->keys);
+                keys.numElements = days.size();
+                for (size_t i = 0; i < days.size(); ++i) {
+                    keys.data[i] = i;
+                }
+                self(self, *map->elements);
+            } else {
+                auto& dates = dynamic_cast<::orc::LongVectorBatch&>(column);
+                dates.hasNulls = true;
+                for (size_t i = 0; i < days.size(); ++i) {
+                    dates.notNull[i] = days[i].has_value();
+                    dates.data[i] = days[i].value_or(0);
+                }
+            }
+        };
+        fill(fill, root);
+        writer->add(*batch);
+        writer->close();
+        std::ofstream out(path, std::ios::binary);
+        out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+        out.close();
+
+        for (int column_id = 0; column_id < 4; ++column_id) {
+            SCOPED_TRACE(column_id);
+            auto reader = create_reader_for_path(path);
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->non_predicate_columns = {field_projection(column_id)};
+            ASSERT_TRUE(reader->open(request).ok());
+            format::FileAggregateRequest aggregate;
+            aggregate.agg_type = TPushAggOp::type::COUNT;
+            format::FileAggregateResult result;
+            ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+            EXPECT_EQ(result.count, 3);
+            aggregate.columns.push_back({.projection = field_projection(column_id)});
+            const auto status = reader->get_aggregate_result(aggregate, &result);
+            const bool invalid = case_id < 3;
+            if (invalid) {
+                EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+            } else {
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(result.count, column_id == 0 && case_id == 5 ? 0 : 3);
+            }
+            auto block = build_file_block({schema[column_id]});
+            size_t rows = 0;
+            bool eof = false;
+            const auto scan_status = reader->get_block(&block, &rows, &eof);
+            if (invalid) {
+                EXPECT_TRUE(scan_status.is<ErrorCode::DATA_QUALITY_ERROR>()) << scan_status;
+                EXPECT_NE(scan_status.to_string().find("outside the Doris DATE range"),
+                          std::string::npos);
+            } else {
+                ASSERT_TRUE(scan_status.ok()) << scan_status;
+                EXPECT_EQ(rows, 3);
+            }
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, DateSargGuardIgnoresUnprojectedStructChild) {
+    const auto path = (_test_dir / "partial_struct_date.orc").string();
+    auto type = std::unique_ptr<::orc::Type>(
+            ::orc::Type::buildTypeFromString("struct<id:int,s:struct<x:int,d:date>>"));
+    MemoryOutputStream stream(1024 * 1024);
+    auto writer = ::orc::createWriter(*type, &stream, ::orc::WriterOptions());
+    auto batch = writer->createRowBatch(3);
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[0]);
+    auto& record = dynamic_cast<::orc::StructVectorBatch&>(*root.fields[1]);
+    auto& values = dynamic_cast<::orc::LongVectorBatch&>(*record.fields[0]);
+    auto& dates = dynamic_cast<::orc::LongVectorBatch&>(*record.fields[1]);
+    root.numElements = ids.numElements = record.numElements = values.numElements =
+            dates.numElements = 3;
+    for (int row = 0; row < 3; ++row) {
+        ids.data[row] = values.data[row] = row;
+        dates.data[row] = -719469;
+    }
+    writer->add(*batch);
+    writer->close();
+    std::ofstream out(path, std::ios::binary);
+    out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+    out.close();
+
+    for (bool project_date : {false, true}) {
+        SCOPED_TRACE(project_date);
+        auto reader = create_reader_for_path(path);
+        TQueryOptions options;
+        options.__set_enable_orc_lazy_mat(false);
+        RuntimeState state {options, TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(0)};
+        request->non_predicate_columns = {project_date ? field_projection(1)
+                                                       : struct_child_projection(1, 0)};
+        request->conjuncts = {
+                VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+        ASSERT_TRUE(reader->open(request).ok());
+        // Only a decoded DATE can require disabling SARG to preserve a conversion error.
+        EXPECT_EQ(reader->get_total_rows(), project_date ? 3 : 0);
+        EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, project_date ? 0 : 1);
+        if (project_date) {
+            auto block = build_file_block(schema);
+            size_t rows = 0;
+            bool eof = false;
+            const auto status = reader->get_block(&block, &rows, &eof);
+            EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, DateSargRetainsUnsafeStripeWithoutDisablingSafeStripePruning) {
+    const auto path = (_test_dir / "mixed_date_stripes.orc").string();
+    auto type = std::unique_ptr<::orc::Type>(
+            ::orc::Type::buildTypeFromString("struct<id:int,d:date,payload:string>"));
+    MemoryOutputStream stream(4 * 1024 * 1024);
+    ::orc::WriterOptions writer_options;
+    writer_options.setStripeSize(1);
+    writer_options.setCompression(::orc::CompressionKind_NONE);
+    writer_options.setDictionaryKeySizeThreshold(0);
+    auto writer = ::orc::createWriter(*type, &stream, writer_options);
+    // The safe stripes cannot match id > 7, but the invalid middle stripe must be decoded.
+    for (const int64_t day : {0, -719469, 1}) {
+        auto batch = writer->createRowBatch(200);
+        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[0]);
+        auto& dates = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+        auto& payload = dynamic_cast<::orc::StringVectorBatch&>(*root.fields[2]);
+        std::vector<std::string> values;
+        values.reserve(200);
+        root.numElements = ids.numElements = dates.numElements = payload.numElements = 200;
+        for (int row = 0; row < 200; ++row) {
+            ids.data[row] = 0;
+            dates.data[row] = day;
+            values.emplace_back(2048, static_cast<char>('a' + row % 26));
+            set_string_value(payload, row, values.back());
+        }
+        writer->add(*batch);
+    }
+    writer->close();
+    std::ofstream out(path, std::ios::binary);
+    out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+    out.close();
+    ASSERT_EQ(get_orc_stripe_count(path), 3);
+
+    for (bool pruning : {false, true}) {
+        SCOPED_TRACE(pruning);
+        auto reader = create_reader_for_path(path);
+        TQueryOptions options;
+        options.__set_enable_orc_filter_by_min_max(pruning);
+        options.__set_enable_orc_lazy_mat(false);
+        RuntimeState state {options, TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(0)};
+        request->non_predicate_columns = {field_projection(1)};
+        request->conjuncts = {
+                VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+        ASSERT_TRUE(reader->open(request).ok());
+        EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, pruning ? 2 : 0);
+        auto block = build_file_block({schema[0], schema[1]});
+        bool eof = false;
+        Status status;
+        while (!eof && status.ok()) {
+            block.clear_column_data();
+            size_t rows = 0;
+            status = reader->get_block(&block, &rows, &eof);
+        }
+        EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewOrcReaderTest, ReadExternalDateRejectsLargeOrdinal) {
+    // This external file encoded YYYYMMDD as an ORC day ordinal; the old dictionary hid it
+    // by substituting 1900-01-01. Reading other columns must remain possible.
+    const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_large_ordinal.orc");
+    ASSERT_TRUE(std::filesystem::exists(path));
+    for (bool project_date : {false, true}) {
+        SCOPED_TRACE(project_date);
+        auto reader = create_reader_for_path(path.string());
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), 9);
+        ASSERT_EQ(remove_nullable(schema[3].type)->get_primitive_type(), TYPE_DATEV2);
+        const int column_id = project_date ? 3 : 0;
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns = {field_projection(column_id)};
+        ASSERT_TRUE(reader->open(request).ok());
+        auto block = build_file_block({schema[column_id]});
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        if (project_date) {
+            EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+            EXPECT_NE(
+                    status.to_string().find("DATE value 20191111 is outside the Doris DATE range"),
+                    std::string::npos);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(rows, 10);
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, ReadExternalMapDateRejectsOutOfRangeOrdinal) {
+    // Keep the external LZ4 fixture: the old offset dictionary silently replaced -719530
+    // with 1900-01-01, hiding an unrepresentable DATE inside the map values.
+    const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_out_of_range.orc");
+    ASSERT_TRUE(std::filesystem::exists(path));
+    auto reader = create_reader_for_path(path.string());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 2);
+    ASSERT_EQ(remove_nullable(schema[1].type)->get_primitive_type(), TYPE_MAP);
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader->get_block(&block, &rows, &eof);
+    EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("DATE value -719530 is outside the Doris DATE range"),
+              std::string::npos);
+}
+
+TEST_F(NewOrcReaderTest, DatePreflightDoesNotReadPrunedStripeIndexes) {
+    std::array<size_t, 2> io_calls {};
+    std::array<size_t, 2> io_bytes {};
+    for (bool project_date : {false, true}) {
+        RuntimeProfile profile("date_preflight");
+        const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_preflight.orc");
+        io::FileReaderStats stats;
+        auto io_ctx = std::make_shared<io::IOContext>();
+        io_ctx->file_reader_stats = &stats;
+        auto reader = create_reader_for_path(path.string(), &profile, io_ctx);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(0)};
+        if (project_date) {
+            request->non_predicate_columns = {field_projection(1)};
+        }
+        request->conjuncts = {
+                VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+        ASSERT_TRUE(reader->open(request).ok());
+        EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 1);
+        ASSERT_TRUE(reader->close().ok());
+        io_calls[project_date] = stats.read_calls;
+        io_bytes[project_date] = stats.read_bytes;
+    }
+    // Projecting DATE must only inspect the already loaded file-level stripe metadata.
+    EXPECT_GT(io_calls[0], 0);
+    EXPECT_EQ(io_calls[1], io_calls[0]);
+    EXPECT_EQ(io_bytes[1], io_bytes[0]);
+}
+
+TEST_F(NewOrcReaderTest, DatePreflightSkipsMalformedIndexInPrunedStripe) {
+    // Only the unused column's ROW_INDEX stream ID is changed from 3 to 100.
+    const auto path =
+            find_repo_file("be/test/exec/test_data/orc_scanner/date_preflight_bad_index.orc");
+    auto reader = create_reader_for_path(path.string());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1)};
+    request->conjuncts = {
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+    ASSERT_TRUE(reader->open(request).ok());
+    EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 1);
+}
+
+TEST_F(NewOrcReaderTest, DateCountRejectsTruncatedNestedStatistics) {
+    // The schema includes s.d (ID 3), but stripe statistics stop at its parent (ID 2).
+    const auto path =
+            find_repo_file("be/test/exec/test_data/orc_scanner/date_count_truncated_stats.orc");
+    auto reader = create_reader_for_path(path.string());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+    format::FileAggregateRequest aggregate_request;
+    aggregate_request.agg_type = TPushAggOp::type::COUNT;
+    aggregate_request.columns.push_back(
+            {.projection = format::LocalColumnIndex::top_level(format::LocalColumnId(1))});
+    format::FileAggregateResult result;
+    const auto status = reader->get_aggregate_result(aggregate_request, &result);
+    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    // Falling back still reads both struct values from the intact data streams.
+    auto block = build_file_block({schema[1]});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    EXPECT_EQ(rows, 2);
 }
 
 } // namespace

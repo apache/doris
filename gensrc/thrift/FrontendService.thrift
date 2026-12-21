@@ -978,6 +978,7 @@ struct TMetadataTableRequestParams {
   // wire-compatible across maintained branches. Do not reuse this id.
   15: optional set<string> reserved_field_15
   16: optional PlanNodes.TLanceIndexMetadataParams lance_index_metadata_params
+  17: optional PlanNodes.TConnectorTableFunctionParams connector_table_function_params
 }
 
 struct TSchemaTableRequestParams {
@@ -1676,6 +1677,8 @@ struct TSyncQueryColumns {
 struct TFetchSplitBatchRequest {
     1: optional i64 split_source_id
     2: optional i32 max_num_splits
+    // 3 is reserved for branch-4.2's optional bool close_source.
+    4: optional i64 fe_process_uuid
 }
 
 struct TFetchSplitBatchResult {

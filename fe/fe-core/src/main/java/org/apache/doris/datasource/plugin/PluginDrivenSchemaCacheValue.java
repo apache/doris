@@ -19,12 +19,14 @@ package org.apache.doris.datasource.plugin;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.connector.spi.ConnectorCapability;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.datasource.SchemaCacheValue;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -68,6 +70,7 @@ public class PluginDrivenSchemaCacheValue extends SchemaCacheValue {
     // carrier. Empty for every connector that does not refine per table.
     private final Set<ConnectorCapability> tableCapabilities;
     private final String writeMetadataIdentity;
+    private final ConnectorTableSchema.Delegation delegation;
     // The same columns with the nullability the SOURCE declares (ConnectorColumn.isSourceNullable()) instead
     // of the read nullability, index-aligned with the full schema above. Metadata statements (DESC, SHOW
     // CREATE TABLE, SHOW [FULL] COLUMNS, information_schema.columns, COM_FIELD_LIST) serve THIS view;
@@ -106,7 +109,16 @@ public class PluginDrivenSchemaCacheValue extends SchemaCacheValue {
             List<String> partitionColumnRemoteNames, Map<String, String> tableProperties,
             Set<ConnectorCapability> tableCapabilities, String writeMetadataIdentity,
             List<Column> displayColumns) {
+        this(schema, partitionColumns, partitionColumnRemoteNames, tableProperties, tableCapabilities,
+                writeMetadataIdentity, displayColumns, null);
+    }
+
+    public PluginDrivenSchemaCacheValue(List<Column> schema, List<Column> partitionColumns,
+            List<String> partitionColumnRemoteNames, Map<String, String> tableProperties,
+            Set<ConnectorCapability> tableCapabilities, String writeMetadataIdentity,
+            List<Column> displayColumns, ConnectorTableSchema.Delegation delegation) {
         super(schema);
+        this.delegation = delegation;
         this.partitionColumns = partitionColumns;
         this.partitionColumnRemoteNames = partitionColumnRemoteNames;
         this.tableProperties = tableProperties == null ? Collections.emptyMap() : tableProperties;
@@ -129,6 +141,15 @@ public class PluginDrivenSchemaCacheValue extends SchemaCacheValue {
 
     public Set<ConnectorCapability> getTableCapabilities() {
         return tableCapabilities;
+    }
+
+    public String getDelegatedConnectorType() {
+        return delegation == null ? null : delegation.connectorType();
+    }
+
+    @Override
+    public OptionalLong schemaCacheTtlSecondOverride() {
+        return delegation == null ? OptionalLong.empty() : delegation.schemaCacheTtlSecond();
     }
 
     public String getWriteMetadataIdentity() {

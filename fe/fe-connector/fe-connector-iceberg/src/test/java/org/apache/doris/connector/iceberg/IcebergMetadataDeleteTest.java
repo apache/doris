@@ -25,12 +25,14 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.google.common.collect.Iterables;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
@@ -38,6 +40,8 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -45,8 +49,12 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Pins {@link IcebergConnectorMetadata#deleteUsingMetadata}: the whole-file {@code DELETE} fast path that
@@ -231,6 +240,72 @@ public class IcebergMetadataDeleteTest {
         ops.table = reload(catalog);
         return new IcebergConnectorMetadata(ops, IcebergCatalogProperties.of(Collections.emptyMap()),
                 new RecordingConnectorContext());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2,false", "2,true", "3,false", "3,true"})
+    void restMetadataDeletePreservesDefaultsAndFencesEnabledV3(int version, boolean encryptedReads) throws Exception {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, PartitionSpec.unpartitioned(),
+                    props("format-version", Integer.toString(version)));
+            table.newAppend().appendFile(dataFile(table.spec(), "memory:///data.parquet", 10L)).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.connectorConfig = encryptedReads ? Map.of("enable_encryption_read", "true") : Map.of();
+            IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "rest")), context);
+            if (version == 3 && encryptedReads) {
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                        () -> metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(failure.getMessage().contains("REST_ENCRYPTION_FENCE_UNAVAILABLE"),
+                        failure.getMessage());
+                Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+            } else {
+                Assertions.assertEquals(OptionalLong.of(10L),
+                        metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms,false", "hms,true", "rest,false", "rest,true"})
+    void encryptedMetadataDeleteRefusesBeforeIoInBothOperatorModes(String flavor, boolean encryptedReads)
+            throws Exception {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, PartitionSpec.unpartitioned(),
+                    props("format-version", "3"));
+            table.newAppend().appendFile(dataFile(table.spec(), "memory:///data.parquet", 10L)).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            table.updateProperties().set(TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key").commit();
+            TableOperations delegate = ((HasTableOperations) table).operations();
+            AtomicInteger ioCalls = new AtomicInteger();
+            TableOperations noIo = (TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                    new Class<?>[] {TableOperations.class}, (proxy, method, arguments) -> {
+                        if (method.getName().equals("io")) {
+                            ioCalls.incrementAndGet();
+                            throw new AssertionError("Encrypted metadata DELETE must be refused before IO");
+                        }
+                        try {
+                            return method.invoke(delegate, arguments);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = new BaseTable(noIo, "encrypted");
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.connectorConfig = encryptedReads ? Map.of("enable_encryption_read", "true") : Map.of();
+            IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", flavor)), context);
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), null, () -> false));
+            Assertions.assertTrue(failure.getMessage().contains("WRITE_UNAVAILABLE"), failure.getMessage());
+            Assertions.assertEquals(0, ioCalls.get());
+            Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+        }
     }
 
     /** Re-reads the table so the assertions observe the snapshot the metadata delete committed. */

@@ -582,12 +582,14 @@ public class FileTypeExpressionTest extends TestWithFeService {
                     new MinMap(mapWithFileKey), new MaxMap(mapWithFileKey),
                     new GroupArrayIntersect(new SlotReference("a", ArrayType.of(file.getDataType()))),
                     new GroupArrayUnion(new SlotReference("a", ArrayType.of(file.getDataType()))),
-                    new Greatest(file, file), new Least(file, file), new NullIf(file, file),
-                    StateCombinator.create(new CollectSet(file)))) {
+                    new Greatest(file, file), new Least(file, file), new NullIf(file, file))) {
                 assertAnalysisError("Can not find the compatibility function signature",
                         () -> TypeCoercionUtils.processBoundFunction(rejectedBySignature),
                         rejectedBySignature.getName() + " " + sqlType);
             }
+            assertAnalysisError("Can not find the compatibility function signature",
+                    () -> TypeCoercionUtils.processBoundFunction(StateCombinator.create(new CollectSet(file))),
+                    "collect_set_state " + sqlType);
         }
         Expression arrayOfFile = new SlotReference("af", type("ARRAY<FILE>"));
         assertAnalysisError("Can not find the compatibility function signature",

@@ -492,7 +492,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 
@@ -852,6 +853,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 pluginScanNode.setTopnLazyMaterializedColumns(
                         lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
             }
+            fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied
             // is decided in PluginDrivenScanNode by the connector's supportsTableSample() capability: a
             // connector whose split ranges carry byte lengths (Hive) samples; the others no-op with a
@@ -1159,14 +1161,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
+        }
+    }
+
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
             scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             scanNode.setPushDownCountSlotIds(ImmutableList.of());
@@ -1577,10 +1588,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .map(e -> ExpressionTranslator.translate(e, context))
                 .collect(Collectors.toCollection(ArrayList::new));
         TupleDescriptor tupleDescriptor = generateTupleDesc(generate.getGeneratorOutput(), null, context);
+        // Start with the full row. Only a project attached to this node can tell us which
+        // child values it will read after expansion. The function calls above keep their input slots.
         List<TupleId> childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        if (childOutputTupleIds == null || childOutputTupleIds.isEmpty()) {
-            childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        }
         List<SlotId> outputSlotIds = Stream.concat(childOutputTupleIds.stream(),
                         Stream.of(tupleDescriptor.getId()))
                 .map(id -> context.getTupleDesc(id).getSlots())
@@ -2186,7 +2196,56 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputFragment;
     }
 
-    // TODO: generate expression mapping when be project could do in ExecNode.
+    /**
+     * Choose which child values to repeat for each row produced by a table function.
+     * For example, consider a child with slots [id#0, arr#1] and UNNEST(arr) producing x#2.
+     * The numbers below are example slot IDs.
+     * <ul>
+     *   <li>COUNT(x) needs only [x#2] after expansion. The function still reads arr#1.</li>
+     *   <li>COUNT(*) can project a constant, but the generator still produces [x#2] to carry
+     *       the expanded row count. An empty array contributes no rows to an inner UNNEST.</li>
+     *   <li>SUM(id), SUM(x) need [id#3, x#2]. The BE copies id#0 into the new slot id#3
+     *       for each element. Both slots represent the same Nereids ExprId.</li>
+     * </ul>
+     */
+    private void pruneTableFunctionChildSlots(TableFunctionNode node, PhysicalProject<?> project,
+            PlanTranslatorContext context) {
+        Set<ExprId> required = project.getInputSlots().stream().map(Slot::getExprId).collect(Collectors.toSet());
+        // Predicates already have physical SlotIds. Compare them with project inputs by ExprId.
+        // Even for COUNT(*), LEFT JOIN LATERAL ... ON x > k needs k to decide which rows match.
+        Set<SlotId> predicateSlots = Sets.newHashSet();
+        node.getConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        node.getExpandConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        predicateSlots.forEach(id -> required.add(context.findExprId(id)));
+
+        List<SlotDescriptor> childSlots = context.getTupleDesc(node.getChild(0)).stream()
+                .flatMap(tuple -> tuple.getSlots().stream()).collect(Collectors.toList());
+        List<SlotDescriptor> retained = childSlots.stream()
+                .filter(slot -> required.contains(context.findExprId(slot.getId())))
+                .collect(Collectors.toList());
+        if (retained.size() == childSlots.size()) {
+            // The original tuples already describe the desired row. Keep their slot IDs.
+            return;
+        }
+
+        // Build a separate tuple so the child and the function arguments keep their descriptors.
+        // sourceIds[i] identifies the child value that fills slot i of the new tuple.
+        List<Integer> sourceIds = new ArrayList<>(retained.size());
+        TupleDescriptor output = retained.isEmpty() ? null : context.generateTupleDesc();
+        Map<SlotId, SlotRef> replacements = new HashMap<>();
+        Map<ExprId, Slot> slots = project.child().getOutput().stream()
+                .collect(Collectors.toMap(Slot::getExprId, s -> s, (existing, replacement) -> existing));
+        for (SlotDescriptor source : retained) {
+            sourceIds.add(source.getId().asInt());
+            ExprId exprId = context.findExprId(source.getId());
+            context.createSlotDesc(output, (SlotReference) slots.get(exprId));
+            if (predicateSlots.contains(source.getId())) {
+                replacements.put(source.getId(), context.findSlotRef(exprId));
+            }
+        }
+        node.setChildProjection(sourceIds, output, replacements);
+    }
+
     @Override
     public PlanFragment visitPhysicalProject(PhysicalProject<? extends Plan> project, PlanTranslatorContext context) {
         if (project.child(0) instanceof AbstractPhysicalJoin) {
@@ -2205,6 +2264,14 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             SelectNode selectNode = createSelectNode(project, inputPlanNode, context);
             addPlanRoot(inputFragment, selectNode, project);
             inputPlanNode = selectNode;
+        }
+
+        // Each CTE consumer projects into its own multicast sink. Pruning the shared producer
+        // for a consumer of x would remove id and n needed by another consumer of id + n.
+        if (!(inputFragment instanceof MultiCastPlanFragment) && inputPlanNode instanceof TableFunctionNode) {
+            // createSlotDesc updates the ExprId mapping. Translate every projection layer,
+            // including common expressions, only after the retained slots have their new IDs.
+            pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);
         }
 
         List<Expr> projectionExprs = null;
@@ -2334,7 +2401,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             for (Expr expr : expandConjuncts) {
                 Expr.extractSlots(expr, requiredSlotIdSet);
             }
-            tableFunctionNode.setOutputSlotIds(Lists.newArrayList(requiredSlotIdSet));
+            // A later layer may read a temporary slot for x + k. That slot is created by
+            // the first projection, so only x and k belong to the table function's row here.
+            tableFunctionNode.setOutputSlotIds(tableFunctionNode.getTupleIds().stream()
+                    .flatMap(id -> context.getTupleDesc(id).getSlots().stream())
+                    .map(SlotDescriptor::getId).filter(requiredSlotIdSet::contains)
+                    .collect(Collectors.toList()));
         }
 
         if (inputPlanNode instanceof ScanNode) {
@@ -2918,12 +2990,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @Override
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (scanNode instanceof PluginDrivenScanNode) {
             ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
                     lazyColumnNames(tvfRelation.getLazySlots()));
@@ -3061,6 +3133,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3296,10 +3375,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3307,7 +3386,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        // Scan tuples still expose unused schema columns after logical expression validation.
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**

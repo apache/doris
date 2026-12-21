@@ -73,6 +73,22 @@ suite("test_str_to_date") {
         SELECT id, STR_TO_DATE(s1, s2) as result from test_str_to_date_db order by id;
     """
 
+    // Use column inputs so the BE parses each row. Year 2100 is outside the day number lookup table.
+    qt_ordinal_date_time """
+        SELECT number,
+               STR_TO_DATE(CONCAT('2100-060 ', 22 + number, ':34:56'), '%Y-%j %H:%i:%s')
+        FROM numbers("number" = "3")
+        ORDER BY number
+    """
+
+    qt_computed_date_fraction """
+        SELECT number,
+               STR_TO_DATE(CONCAT('2024-060 12:34:56.', 123456 + number), '%Y-%j %T.%f'),
+               STR_TO_DATE(CONCAT('2024-01-1 01:02:03 PM.', 123456 + number), '%x-%v-%w %r.%f')
+        FROM numbers("number" = "3")
+        ORDER BY number
+    """
+
     check_fold_consistency "STR_TO_DATE('2019-12-01', 'yyyy-MM-dd')"
     check_fold_consistency "STR_TO_DATE(null, 'yyyy-MM-dd')"
     check_fold_consistency "STR_TO_DATE('2019-12-01', null)"

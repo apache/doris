@@ -39,13 +39,14 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
 class SnapshotManagerTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/snapshot_manager_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -53,9 +54,6 @@ public:
         EXPECT_TRUE(
                 io::global_local_filesystem()->create_directory(_engine_data_path + "/meta").ok());
 
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
         auto engine = std::make_unique<StorageEngine>(options);
@@ -77,6 +75,12 @@ protected:
     DataDir* _data_dir = nullptr;
     std::string _engine_data_path;
 };
+
+DORIS_TEST_SUITE_CONFIG(SnapshotManagerTest) {
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 TEST_F(SnapshotManagerTest, TestMakeSnapshotInvalidParameters) {
     TSnapshotRequest request;
@@ -297,10 +301,10 @@ TEST_F(SnapshotManagerTest, TestConvertRowsetIdsNormal) {
     EXPECT_EQ(converted_meta_pb.schema().num_short_key_columns(), 1);
     EXPECT_EQ(converted_meta_pb.schema().column_size(), 2);
 
-    // verify index
+    // verify index: snapshot's secondary index_id must be preserved as-is
     EXPECT_EQ(converted_meta_pb.schema().index_size(), 1);
     const TabletIndexPB& converted_index = converted_meta_pb.schema().index(0);
-    EXPECT_EQ(converted_index.index_id(), 2001);
+    EXPECT_EQ(converted_index.index_id(), 1001);
     EXPECT_EQ(converted_index.index_name(), "test_index");
     EXPECT_EQ(converted_index.index_type(), IndexType::BITMAP);
     EXPECT_EQ(converted_index.col_unique_id_size(), 1);
@@ -328,11 +332,146 @@ TEST_F(SnapshotManagerTest, TestConvertRowsetIdsNormal) {
 
     // verify rowset index
     const TabletIndexPB& converted_rowset_index = converted_rowset_schema.index(0);
-    EXPECT_EQ(converted_rowset_index.index_id(), 2001);
+    EXPECT_EQ(converted_rowset_index.index_id(), 1001);
     EXPECT_EQ(converted_rowset_index.index_name(), "test_index");
     EXPECT_EQ(converted_rowset_index.index_type(), IndexType::BITMAP);
     EXPECT_EQ(converted_rowset_index.col_unique_id_size(), 1);
     EXPECT_EQ(converted_rowset_index.col_unique_id(0), 0);
+}
+
+TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesMultipleInvertedIndexesOnSameColumn) {
+    std::string clone_dir = _engine_data_path + "/clone_dir_multi_inverted_idx";
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(clone_dir).ok());
+
+    TabletMetaPB tablet_meta_pb = testutil::create_tablet_meta_pb(10007, 12347, 1, 1001, 101);
+    TabletSchemaPB* schema_pb = tablet_meta_pb.mutable_schema();
+    schema_pb->set_keys_type(KeysType::UNIQUE_KEYS);
+    schema_pb->set_num_short_key_columns(1);
+    schema_pb->set_num_rows_per_row_block(1024);
+    schema_pb->set_compress_kind(COMPRESS_LZ4);
+
+    testutil::add_column_pb(schema_pb, 0, "k1", "INT", true, false);
+    testutil::add_column_pb(schema_pb, 1, "txt", "STRING", false, true);
+
+    TabletIndexPB* idx_icu = schema_pb->add_index();
+    idx_icu->set_index_id(3001);
+    idx_icu->set_index_name("idx_icu");
+    idx_icu->set_index_type(IndexType::INVERTED);
+    idx_icu->add_col_unique_id(1);
+    (*idx_icu->mutable_properties())["analyzer"] = "icu";
+
+    TabletIndexPB* idx_bigram = schema_pb->add_index();
+    idx_bigram->set_index_id(3002);
+    idx_bigram->set_index_name("idx_bigram");
+    idx_bigram->set_index_type(IndexType::INVERTED);
+    idx_bigram->add_col_unique_id(1);
+    (*idx_bigram->mutable_properties())["analyzer"] = "bigram";
+
+    auto populate_rowset = [&](RowsetMetaPB* rs_meta, int64_t start_v, int64_t end_v) {
+        rs_meta->set_rowset_id(0);
+        rs_meta->set_rowset_id_v2(_engine->next_rowset_id().to_string());
+        rs_meta->set_tablet_id(10007);
+        rs_meta->set_tablet_schema_hash(12347);
+        rs_meta->set_rowset_type(BETA_ROWSET);
+        rs_meta->set_rowset_state(VISIBLE);
+        rs_meta->set_start_version(start_v);
+        rs_meta->set_end_version(end_v);
+        rs_meta->set_num_rows(0);
+        rs_meta->set_num_segments(0);
+        rs_meta->set_empty(true);
+        rs_meta->set_segments_overlap_pb(NONOVERLAPPING);
+        rs_meta->mutable_tablet_schema()->CopyFrom(*schema_pb);
+    };
+
+    populate_rowset(tablet_meta_pb.add_rs_metas(), 2, 2);
+    populate_rowset(tablet_meta_pb.add_stale_rs_metas(), 3, 3);
+
+    int64_t target_tablet_id = 20007;
+    int64_t replica_id = 2;
+    int64_t table_id = 2001;
+    int64_t partition_id = 201;
+    int32_t schema_hash = 12347;
+
+    std::string meta_file = clone_dir + "/" + std::to_string(target_tablet_id) + ".hdr";
+    ASSERT_TRUE(TabletMeta::save(meta_file, tablet_meta_pb).ok());
+
+    // Create existing local target tablet with the same two inverted indexes on column `txt` (uid=1),
+    // matching incremental clone onto an existing replica.
+    TCreateTabletReq create_tablet_req;
+    create_tablet_req.__set_tablet_id(target_tablet_id);
+    create_tablet_req.__set_replica_id(replica_id);
+    create_tablet_req.__set_table_id(table_id);
+    create_tablet_req.__set_partition_id(partition_id);
+    create_tablet_req.__set_version(1);
+
+    TTabletSchema tschema;
+    tschema.__set_schema_hash(schema_hash);
+    tschema.__set_short_key_column_count(1);
+    tschema.__set_keys_type(TKeysType::UNIQUE_KEYS);
+    tschema.__set_storage_type(TStorageType::COLUMN);
+
+    TColumn col_k1;
+    col_k1.__set_column_name("k1");
+    col_k1.__set_col_unique_id(0);
+    col_k1.__set_is_key(true);
+    col_k1.__set_is_allow_null(false);
+    TColumnType int_type;
+    int_type.__set_type(TPrimitiveType::INT);
+    col_k1.__set_column_type(int_type);
+
+    TColumn col_txt;
+    col_txt.__set_column_name("txt");
+    col_txt.__set_col_unique_id(1);
+    col_txt.__set_is_key(false);
+    col_txt.__set_is_allow_null(true);
+    col_txt.__set_aggregation_type(TAggregationType::REPLACE);
+    TColumnType string_type;
+    string_type.__set_type(TPrimitiveType::STRING);
+    col_txt.__set_column_type(string_type);
+    tschema.__set_columns({col_k1, col_txt});
+
+    TOlapTableIndex tidx1;
+    tidx1.__set_index_id(3001);
+    tidx1.__set_index_name("idx_icu");
+    tidx1.__set_index_type(TIndexType::INVERTED);
+    tidx1.__set_columns({"txt"});
+    tidx1.__set_column_unique_ids({1});
+    tidx1.__set_properties({{"analyzer", "icu"}});
+
+    TOlapTableIndex tidx2;
+    tidx2.__set_index_id(3002);
+    tidx2.__set_index_name("idx_bigram");
+    tidx2.__set_index_type(TIndexType::INVERTED);
+    tidx2.__set_columns({"txt"});
+    tidx2.__set_column_unique_ids({1});
+    tidx2.__set_properties({{"analyzer", "bigram"}});
+    tschema.__set_indexes({tidx1, tidx2});
+
+    create_tablet_req.__set_tablet_schema(tschema);
+    std::vector<DataDir*> stores = {_data_dir};
+    RuntimeProfile profile("CreateTabletMultiIdx");
+    ASSERT_TRUE(_engine->tablet_manager()->create_tablet(create_tablet_req, stores, &profile).ok());
+
+    auto result = _engine->snapshot_mgr()->convert_rowset_ids(
+            clone_dir, target_tablet_id, replica_id, table_id, partition_id, schema_hash);
+    ASSERT_TRUE(result.has_value()) << result.error();
+
+    TabletMetaPB converted_meta_pb;
+    ASSERT_TRUE(TabletMeta::load_from_file(meta_file, &converted_meta_pb).ok());
+
+    auto check_two_indexes = [](const TabletSchemaPB& schema) {
+        ASSERT_EQ(schema.index_size(), 2);
+        EXPECT_EQ(schema.index(0).index_id(), 3001);
+        EXPECT_EQ(schema.index(0).index_name(), "idx_icu");
+        EXPECT_EQ(schema.index(1).index_id(), 3002);
+        EXPECT_EQ(schema.index(1).index_name(), "idx_bigram");
+    };
+
+    check_two_indexes(converted_meta_pb.schema());
+    ASSERT_EQ(converted_meta_pb.rs_metas_size(), 1);
+    check_two_indexes(converted_meta_pb.rs_metas(0).tablet_schema());
+    ASSERT_EQ(converted_meta_pb.stale_rs_metas_size(), 1);
+    check_two_indexes(converted_meta_pb.stale_rs_metas(0).tablet_schema());
 }
 
 } // namespace doris

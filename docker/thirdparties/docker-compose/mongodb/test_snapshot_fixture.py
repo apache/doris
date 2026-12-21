@@ -209,9 +209,13 @@ require_rootless_host_network() { :; }
                 self.assertEqual(["docker", "rm", "-f", "-v", "owned-first", "owned-not-started", "owned-last"],
                                  remove.call_args.args[0])
 
-    def test_launcher_cleanup_does_not_depend_on_worker_local_metadata(self):
+    def test_launcher_cleanup_uses_metadata_published_by_mongodb_worker(self):
         launcher = Path(__file__).resolve().parents[2] / "run-thirdparties-docker.sh"
-        function = re.search(r"(?ms)^cleanup_started_stacks\(\) \{.*?^\}", launcher.read_text()).group(0)
+        source = launcher.read_text()
+        functions = "\n".join(
+            re.search(r"(?ms)^" + name + r"\(\) \{.*?^\}", source).group(0)
+            for name in ("register_stack_metadata", "read_stack_metadata", "compose_for_project",
+                         "cleanup_started_stacks"))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             python = root / "docker-compose/mongodb/.ci-venv/bin/python"
@@ -221,16 +225,29 @@ require_rootless_host_network() { :; }
             environment = os.environ.copy()
             environment["MONGO_FIXTURE_TEST_TRACE"] = str(root / "called")
             environment["MONGODB_CI_STATE_DIR"] = str(root / "state")
-            script = "ROOT=" + shlex.quote(str(root)) + "\n" + """
+            environment["ROOT"] = str(root)
+            script = functions + r"""
 START_CLEANUP_ON_FAILURE=1
 START_ORDER=(mongodb)
-declare -A START_COMPOSE_FILES=()
-declare -A START_ENV_FILES=()
-compose_down_stack() { :; }
-""" + function + "\ncleanup_started_stacks\n"
-            subprocess.run(["bash", "-c", script], env=environment, check=True, capture_output=True)
+STACK_DIR="$ROOT/stacks"
+mkdir "$STACK_DIR"
+docker_cli() { printf '%s\n' "$@" >"$ROOT/compose"; }
+
+# No up attempt means this launcher owns nothing to remove.
+cleanup_started_stacks
+[[ ! -e "$ROOT/called" && ! -e "$ROOT/compose" ]]
+
+# Only the published selectors survive the worker subshell.
+(stack_component=mongodb; compose_for_project "$ROOT/mongodb.yaml" "$ROOT/mongodb.env" "" up -d --wait)
+cleanup_started_stacks
+"""
+            subprocess.run(["bash", "-ec", script], env=environment, check=True, capture_output=True)
             self.assertTrue((root / "called").exists(), "Worker metadata must not hide MongoDB cleanup")
-            self.assertIn("--remove", (root / "called").read_text())
+            self.assertEqual((root / "called").read_text().splitlines(), [
+                str(root / "docker-compose/mongodb/ci_fixture.py"), "--state-dir", str(root / "state"), "--remove"])
+            self.assertEqual((root / "compose").read_text().splitlines(), [
+                "compose", "-f", str(root / "mongodb.yaml"), "--env-file", str(root / "mongodb.env"),
+                "down", "--remove-orphans"])
 
 
 class PipBootstrapTest(unittest.TestCase):

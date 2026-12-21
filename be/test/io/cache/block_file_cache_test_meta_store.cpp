@@ -26,6 +26,8 @@
 #include <tuple>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 #if defined(__clang__)
@@ -53,31 +55,17 @@ void verify_meta_key(CacheBlockMetaStore& meta_store, int64_t tablet_id,
 
 } // namespace
 
-TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
-    const auto old_enable_evict = config::enable_evict_file_cache_in_advance;
-    const auto old_disk_limit_percent = config::file_cache_enter_disk_resource_limit_mode_percent;
-    const auto old_dump_interval_ms = config::file_cache_background_lru_dump_interval_ms;
-    const auto old_dump_update_cnt_threshold =
-            config::file_cache_background_lru_dump_update_cnt_threshold;
-    const auto old_dump_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_replay_interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
-    Defer defer {[old_enable_evict, old_disk_limit_percent, old_dump_interval_ms,
-                  old_dump_update_cnt_threshold, old_dump_tail_record_num, old_replay_interval_ms] {
-        config::enable_evict_file_cache_in_advance = old_enable_evict;
-        config::file_cache_enter_disk_resource_limit_mode_percent = old_disk_limit_percent;
-        config::file_cache_background_lru_dump_interval_ms = old_dump_interval_ms;
-        config::file_cache_background_lru_dump_update_cnt_threshold = old_dump_update_cnt_threshold;
-        config::file_cache_background_lru_dump_tail_record_num = old_dump_tail_record_num;
-        config::file_cache_background_lru_log_replay_interval_ms = old_replay_interval_ms;
-    }};
-
+DORIS_TEST_CONFIG(BlockFileCacheTest, version3_add_remove_restart) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
     config::file_cache_background_lru_dump_interval_ms = 3000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    config::file_cache_background_lru_dump_tail_record_num =
-            2; // only dump last 2, to check dump works with meta store
+    // only dump last 2, to check dump works with meta store
+    config::file_cache_background_lru_dump_tail_record_num = 2;
     config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
+}
+
+TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -99,7 +87,9 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
     settings.max_file_block_size = 100000;
     settings.max_query_cache_size = 30;
 
-    uint64_t expiration_time = 120;
+    // key3 is written with a TTL that has not run out. What is persisted for it is its class
+    // (NORMAL) and this deadline; the TTL queue is where it goes because the deadline is ahead.
+    const uint64_t expiration_time = UnixSeconds() + 120;
 
     int i = 0;
     { // cache1
@@ -232,15 +222,15 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
             verify_meta_key(*meta_store, 48, "key2", 200000, FileCacheType::INDEX, 0, 100000);
             verify_meta_key(*meta_store, 48, "key2", 300000, FileCacheType::INDEX, 0, 100000);
             verify_meta_key(*meta_store, 48, "key2", 400000, FileCacheType::INDEX, 0, 100000);
-            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::NORMAL, expiration_time,
                             100000);
             verify_meta_key(*meta_store, 50, "key4", 0, FileCacheType::DISPOSABLE, 0, 100000);
             verify_meta_key(*meta_store, 50, "key4", 100000, FileCacheType::DISPOSABLE, 0, 100000);
@@ -294,15 +284,15 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
             auto meta = meta_store->get(mkey);
             ASSERT_FALSE(meta.has_value());
 
-            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::NORMAL, expiration_time,
                             100000);
             verify_meta_key(*meta_store, 50, "key4", 0, FileCacheType::DISPOSABLE, 0, 100000);
             verify_meta_key(*meta_store, 50, "key4", 100000, FileCacheType::DISPOSABLE, 0, 100000);
@@ -349,15 +339,15 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
             auto meta = meta_store->get(mkey);
             ASSERT_FALSE(meta.has_value());
 
-            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 0, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 100000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 200000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 300000, FileCacheType::NORMAL, expiration_time,
                             100000);
-            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::TTL, expiration_time,
+            verify_meta_key(*meta_store, 49, "key3", 400000, FileCacheType::NORMAL, expiration_time,
                             100000);
             verify_meta_key(*meta_store, 50, "key4", 0, FileCacheType::DISPOSABLE, 0, 100000);
             verify_meta_key(*meta_store, 50, "key4", 100000, FileCacheType::DISPOSABLE, 0, 100000);
@@ -398,8 +388,6 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
             ASSERT_EQ(blocks.size(), 1);
             auto block = blocks[0];
             ASSERT_EQ(block->tablet_id(), 47);
-
-            ASSERT_TRUE(blocks[0]->change_cache_type(io::FileCacheType::INDEX));
         }
         // check the meta
         {
@@ -409,7 +397,7 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
                     << "Expected FSFileCacheStorage but got different storage type";
 
             auto& meta_store = fs_storage->_meta_store;
-            verify_meta_key(*meta_store, 47, "key1", 300000, FileCacheType::INDEX, 0, 100000);
+            verify_meta_key(*meta_store, 47, "key1", 300000, FileCacheType::NORMAL, 0, 100000);
         }
         // change ttl
         {
@@ -436,7 +424,7 @@ TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
 
             auto& meta_store = fs_storage->_meta_store;
             verify_meta_key(
-                    *meta_store, 49, "key3", 0, FileCacheType::TTL, expiration_time,
+                    *meta_store, 49, "key3", 0, FileCacheType::NORMAL, expiration_time,
                     100000); // won't change ttl when get_or_set now as we introduce ttl mgr to manage ttl
         }
     }
@@ -585,8 +573,11 @@ TEST_F(BlockFileCacheTest, version3_write_version_when_cache_dir_empty) {
     ASSERT_EQ(std::string(buf, static_cast<size_t>(ifs.gcount())), "3.0");
 }
 
-TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
     config::enable_evict_file_cache_in_advance = false;
+}
+
+TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -670,8 +661,11 @@ TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries)
     }
 }
 
-TEST_F(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
     config::enable_evict_file_cache_in_advance = false;
+}
+
+TEST_F(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -722,10 +716,13 @@ TEST_F(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) 
 
     constexpr size_t kNewSize = 2 * kOriginalSize;
     constexpr int64_t kTabletId = 4242;
+    io::CacheContext loaded;
+    loaded.cache_type = io::FileCacheType::NORMAL;
+    loaded.tablet_id = kTabletId;
     bool handled = false;
     {
         SCOPED_CACHE_LOCK(cache._mutex, (&cache));
-        handled = fs_storage->handle_already_loaded_block(&cache, key, 0, kNewSize, kTabletId,
+        handled = fs_storage->handle_already_loaded_block(&cache, key, 0, kNewSize, loaded,
                                                           cache_lock);
     }
 
@@ -792,6 +789,7 @@ class FileCacheLazyRestoreTest
           public testing::WithParamInterface<std::tuple<LazyRestoreLookup, bool>> {
 protected:
     void SetUp() override {
+        BlockFileCacheTest::SetUp();
         fs::remove_all(path);
         fs::create_directories(path);
         {
@@ -849,6 +847,10 @@ protected:
     std::unique_ptr<BlockFileCache> cache;
 };
 
+DORIS_TEST_SUITE_CONFIG(FileCacheLazyRestoreTest) {
+    declare_block_file_cache_test_config();
+}
+
 TEST_P(FileCacheLazyRestoreTest, RestoreAllFileBlocksBeforeBackgroundLoad) {
     const auto [lookup, unaligned] = GetParam();
     ReadStatistics stats;
@@ -887,7 +889,7 @@ TEST_P(FileCacheLazyRestoreTest, RestoreAllFileBlocksBeforeBackgroundLoad) {
         EXPECT_EQ(block->offset(), expected_offset);
         EXPECT_EQ(block->range().size(), block_size);
         EXPECT_EQ(block->tablet_id(), tablet_id);
-        EXPECT_EQ(block->cache_type(),
+        EXPECT_EQ(block->lru_queue_type(),
                   expected_offset == block_size ? FileCacheType::INDEX : FileCacheType::NORMAL);
         expected_offset += block_size;
     }

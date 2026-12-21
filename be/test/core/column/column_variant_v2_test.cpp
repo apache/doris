@@ -4043,4 +4043,29 @@ TEST(ColumnVariantV2Test, NullableTypedSortMatchesEncoded) {
     }
 }
 
+TEST(ColumnVariantV2Test, RejectDifferentPhysicalColumnTypes) {
+    auto variant = ColumnVariantV2::create();
+    insert_encoded_field(*variant, encode_json(R"({"a":1})"));
+    auto strings = ColumnString::create();
+    strings->insert_data("value", 5);
+    IColumn::Selector selector {0};
+
+    auto destination = strings->clone_empty();
+    EXPECT_THROW(variant->append_data_by_selector(destination, selector), Exception);
+    EXPECT_THROW(variant->append_data_by_selector(destination, selector, 0, 1), Exception);
+    EXPECT_TRUE(destination->empty());
+    EXPECT_THROW(variant->insert_from(*strings, 0), Exception);
+    EXPECT_THROW(variant->insert_range_from(*strings, 0, 1), Exception);
+    EXPECT_THROW(variant->insert_indices_from(*strings, selector.data(), selector.data() + 1),
+                 Exception);
+    EXPECT_EQ(variant->size(), 1);
+
+    auto compatible = variant->clone_empty();
+    variant->append_data_by_selector(compatible, selector);
+    variant->append_data_by_selector(compatible, selector, 0, 1);
+    EXPECT_EQ(compatible->size(), 2);
+    EXPECT_EQ((*compatible)[0], (*variant)[0]);
+    EXPECT_EQ((*compatible)[1], (*variant)[0]);
+}
+
 } // namespace doris

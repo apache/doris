@@ -17,12 +17,26 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <vector>
 
+#include "common/cast_set.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "format_v2/column_data.h"
 
 namespace doris::format::iceberg {
+
+inline size_t struct_child_index(const ColumnDefinition& parent, const ColumnDefinition& child) {
+    const auto child_it = std::ranges::find_if(parent.children, [&child](const auto& candidate) {
+        if (candidate.has_identifier_field_id() && child.has_identifier_field_id()) {
+            return candidate.get_identifier_field_id() == child.get_identifier_field_id();
+        }
+        return candidate.name == child.name;
+    });
+    DORIS_CHECK(child_it != parent.children.end());
+    return cast_set<size_t>(child_it - parent.children.begin());
+}
 
 inline bool schema_has_any_field_id(const std::vector<ColumnDefinition>& schema) {
     for (const auto& field : schema) {

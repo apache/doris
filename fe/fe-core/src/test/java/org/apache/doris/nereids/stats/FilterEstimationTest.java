@@ -21,6 +21,7 @@ import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -34,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Left;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -46,6 +48,7 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
@@ -63,6 +66,451 @@ import java.util.List;
 import java.util.Map;
 
 class FilterEstimationTest {
+    @Test
+    public void testNestedOrEstimationWork() {
+        double rowCount = 1_000_000;
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setAvgSizeByte(4).setNumNulls(0)
+                .setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount);
+        SlotReference leafSlot = new SlotReference("leaf", IntegerType.INSTANCE);
+        builder.putColumnStatistics(leafSlot, columnStats);
+        ComparisonPredicate leaf = new GreaterThan(leafSlot, new IntegerLiteral(50));
+        Expression firstBranch = leaf;
+        Expression laterBranch = leaf;
+        double selectivity = 0.5;
+        for (int i = 0; i < 5; i++) {
+            SlotReference a = new SlotReference("a" + i, IntegerType.INSTANCE);
+            SlotReference b = new SlotReference("b" + i, IntegerType.INSTANCE);
+            builder.putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+            Expression aPredicate = new GreaterThan(a, new IntegerLiteral(50));
+            Expression bPredicate = new GreaterThan(b, new IntegerLiteral(50));
+            firstBranch = new Or(new And(bPredicate, firstBranch), aPredicate);
+            laterBranch = new Or(aPredicate, new And(bPredicate, laterBranch));
+            // P(A or (B and previous)) for independent predicates.
+            selectivity = 0.5 + 0.25 * selectivity;
+        }
+        SlotReference nullable = new SlotReference("nullable", IntegerType.INSTANCE);
+        builder.putColumnStatistics(nullable, new ColumnStatisticBuilder(columnStats).setNumNulls(10_000).build());
+
+        CountingFilterEstimation first = new CountingFilterEstimation(leaf);
+        Statistics firstResult = first.estimate(firstBranch, builder.build());
+        CountingFilterEstimation later = new CountingFilterEstimation(leaf);
+        Statistics laterResult = later.estimate(laterBranch, builder.build());
+
+        Assertions.assertEquals(rowCount * selectivity, firstResult.getRowCount(), 0.01);
+        Assertions.assertEquals(firstResult.getRowCount(), laterResult.getRowCount(), 0.01);
+        Assertions.assertEquals(10_000 * selectivity, laterResult.findColumnStatistics(nullable).numNulls, 0.01);
+        Assertions.assertEquals(100, laterResult.findColumnStatistics(nullable).ndv, 0.01);
+        Assertions.assertEquals(1, first.visits);
+        Assertions.assertTrue(later.visits <= 8, "Nested OR repeatedly estimated the same leaf: " + later.visits);
+
+        // NOT and IS NULL can also recursively estimate a filter, so wrapping a nested OR
+        // with either must not disable the overlap work bound.
+        Expression outerLeft = new GreaterThan(nullable, new IntegerLiteral(50));
+        for (Expression wrapped : new Expression[] {new Not(laterBranch), new IsNull(laterBranch)}) {
+            CountingFilterEstimation estimator = new CountingFilterEstimation(leaf);
+            estimator.estimate(new Or(outerLeft, wrapped), builder.build());
+            Assertions.assertTrue(estimator.visits > 0 && estimator.visits <= 8);
+        }
+
+        StatisticsBuilder emptyInput = new StatisticsBuilder().setRowCount(0);
+        for (Map.Entry<Expression, ColumnStatistic> entry : builder.getExpressionColumnStatsEntries()) {
+            emptyInput.putColumnStatistics(entry.getKey(), ColumnStatistic.UNKNOWN);
+        }
+        Statistics emptyResult = new FilterEstimation().estimate(laterBranch, emptyInput.build());
+        Assertions.assertEquals(0, emptyResult.getRowCount());
+    }
+
+    @Test
+    public void testShallowOrPreservesCorrelatedOverlap() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(1000)
+                .setNdv(10).setNumNulls(0).setMinValue(1).setMaxValue(10).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1000)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats).build();
+        Expression aEquals = new EqualTo(a, new IntegerLiteral(1));
+        Expression predicate = new Or(aEquals, new And(aEquals, new EqualTo(b, new IntegerLiteral(1))));
+        // The right branch is a subset of the left branch, not an independent predicate.
+        Assertions.assertEquals(100, new FilterEstimation().estimate(predicate, input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testDeepScalarConditionPreservesCorrelatedOverlap() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference v1 = new SlotReference("v1", IntegerType.INSTANCE);
+        SlotReference v2 = new SlotReference("v2", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats)
+                .putColumnStatistics(v1, columnStats)
+                .putColumnStatistics(v2, columnStats).build();
+
+        Expression scalarPredicate = deepScalarComparison(v1, v2);
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new GreaterThan(a, new IntegerLiteral(50)), scalarPredicate);
+        // The OR is in a scalar IF condition, not a recursively estimated filter. The ranges on a
+        // are disjoint, so the union must not subtract any overlap.
+        Assertions.assertEquals(750, new FilterEstimation().estimate(new Or(left, right), input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testShallowFilterOrWithDeepScalarConditionPreservesOverlap() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference v1 = new SlotReference("v1", IntegerType.INSTANCE);
+        SlotReference v2 = new SlotReference("v2", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(v1, columnStats).putColumnStatistics(v2, columnStats).build();
+
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new GreaterThan(a, new IntegerLiteral(50)),
+                new Or(new GreaterThan(b, new IntegerLiteral(50)), deepScalarComparison(v1, v2)));
+        // Only the inner filter OR contributes to repeated estimation; the deep IF condition does not.
+        // The ranges on a are disjoint: 500 + 500 * (0.5 + 0.5 - 0.25) = 875.
+        Assertions.assertEquals(875, new FilterEstimation().estimate(new Or(left, right), input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testIndependentOverlapAtCap() {
+        double rowCount = 1_000_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+        // Independent, disjoint and correlated branches all use the same approximation at the cap.
+        // It is exact for independent selectivities but may under- or overestimate correlated predicates.
+        for (ComparisonPredicate right : new ComparisonPredicate[] {
+                new GreaterThan(b, new IntegerLiteral(60)),
+                new GreaterThan(a, new IntegerLiteral(60)),
+                new LessThan(a, new IntegerLiteral(40))}) {
+            assertOrEstimateAtCap(new LessThan(a, new IntegerLiteral(40)), right,
+                    builder, columnStats, 0.64);
+        }
+        assertOrEstimateAtCap(new LessThan(a, new IntegerLiteral(50)),
+                new GreaterThan(a, new IntegerLiteral(50)), builder, columnStats, 0.75);
+        assertOrEstimateAtCap(new LessThanEqual(a, new IntegerLiteral(50)),
+                new GreaterThanEqual(a, new IntegerLiteral(50)), builder, columnStats, 0.75);
+        assertOrEstimateAtCap(new LessThan(a, new IntegerLiteral(51)),
+                new GreaterThan(a, new IntegerLiteral(50)), builder, columnStats, 0.51 + 0.5 - 0.51 * 0.5);
+    }
+
+    @Test
+    public void testNonInjectiveCastOrRangesAtCap() {
+        double rowCount = 375_000;
+        SlotReference s = new SlotReference("s", StringType.INSTANCE, false);
+        StringLiteral min = new StringLiteral("01");
+        StringLiteral max = new StringLiteral("02");
+        ColumnStatistic stringStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(2).setNumNulls(0)
+                .setMinValue(min.getDouble()).setMinExpr(min.toLegacyLiteral())
+                .setMaxValue(max.getDouble()).setMaxExpr(max.toLegacyLiteral()).build();
+        ColumnStatistic guardStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(s, stringStats);
+        // Approximate overlap from row counts, not the cast's back-propagated string bounds.
+        assertOrEstimateAtCap(new EqualTo(s, min), new EqualTo(new Cast(s, IntegerType.INSTANCE),
+                new IntegerLiteral(1)), builder, guardStats, 0.75);
+    }
+
+    @Test
+    public void testOrUnionBoundedByInput() {
+        double rowCount = 310_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        ColumnStatistic guardStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        ColumnStatistic aStats = new ColumnStatisticBuilder(guardStats).setNdv(10).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount).putColumnStatistics(a, aStats);
+        Expression in = new InPredicate(a, Lists.newArrayList(new IntegerLiteral(1), new IntegerLiteral(2),
+                new IntegerLiteral(3), new IntegerLiteral(4), new IntegerLiteral(5)));
+        ComparisonPredicate target = new GreaterThan(a, new IntegerLiteral(10));
+        Expression predicate = new Or(in, target);
+        // The ordinary estimator sees disjoint ranges, but the estimated branches sum to 0.5 + 0.9.
+        // Bound the union even on the conditioned path; the capped path uses independence instead.
+        CountingFilterEstimation estimator = new CountingFilterEstimation(target);
+        Assertions.assertEquals(rowCount, estimator.estimate(predicate, builder.build()).getRowCount(), 0.01);
+        Assertions.assertEquals(2, estimator.visits);
+        assertPredicateEstimateAtCap(predicate, target, builder, guardStats, 0.5 + 0.9 - 0.5 * 0.9);
+    }
+
+    @Test
+    public void testLiteralInOrRangesAtCap() {
+        double rowCount = 400_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic guardStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        ColumnStatistic aStats = new ColumnStatisticBuilder(guardStats).setNdv(10).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, aStats).putColumnStatistics(b, guardStats);
+        ComparisonPredicate target = new GreaterThan(a, new IntegerLiteral(60));
+        Expression right = new And(target, new GreaterThan(b, new IntegerLiteral(10)));
+        // Literal IN is treated the same as any other branch at the cap.
+        Expression in = new InPredicate(a, Lists.newArrayList(new IntegerLiteral(10), new IntegerLiteral(40),
+                new IntegerLiteral(20), new IntegerLiteral(30)));
+        assertPredicateEstimateAtCap(new Or(in, right), target, builder, guardStats, 0.4 + 0.36 - 0.4 * 0.36);
+    }
+
+    @Test
+    public void testApproximateOverlapWithIncompleteStatisticsAtCap() {
+        double rowCount = 390_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic guardStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        ColumnStatistic missingMin = new ColumnStatisticBuilder(guardStats)
+                .setMinValue(Double.NEGATIVE_INFINITY).build();
+        ColumnStatistic missingMax = new ColumnStatisticBuilder(guardStats)
+                .setMaxValue(Double.POSITIVE_INFINITY).build();
+        ColumnStatistic missingBoth = new ColumnStatisticBuilder(missingMin)
+                .setMaxValue(Double.POSITIVE_INFINITY).build();
+        ColumnStatistic invalid = new ColumnStatisticBuilder(guardStats).setMinValue(Double.NaN).build();
+        for (ColumnStatistic aStats : new ColumnStatistic[] {
+                missingMin, missingMax, missingBoth, ColumnStatistic.UNKNOWN, invalid}) {
+            StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                    .putColumnStatistics(a, aStats).putColumnStatistics(b, guardStats);
+            ComparisonPredicate target = new GreaterThan(a, new IntegerLiteral(60));
+            Expression right = new And(target, new GreaterThan(b, new IntegerLiteral(10)));
+            // The 50% and 45% estimates use independence, regardless of which endpoints are known.
+            assertPredicateEstimateAtCap(new Or(new LessThan(a, new IntegerLiteral(40)), right),
+                    target, builder, guardStats, 0.5 + 0.45 - 0.5 * 0.45);
+        }
+    }
+
+    @Test
+    public void testAccumulatedOrApproximationAtCap() {
+        double rowCount = 1_000_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount).putColumnStatistics(a, columnStats);
+        ComparisonPredicate first = new LessThan(a, new IntegerLiteral(20));
+        ComparisonPredicate second = new GreaterThan(a, new IntegerLiteral(80));
+        ComparisonPredicate third = new GreaterThan(a, new IntegerLiteral(60));
+        // Combine the first two approximate estimates (0.36), then use that accumulated union
+        // instead of just the preceding branch to estimate overlap with the third.
+        assertPredicateEstimateAtCap(new Or(Lists.newArrayList(first, second, third)), third,
+                builder, columnStats, 0.36 + 0.4 - 0.36 * 0.4);
+    }
+
+    @Test
+    public void testApproximateOverlapWithCommonNullsAtCap() {
+        double rowCount = 1_000_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, true);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, true);
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE, true);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        ColumnStatistic aStats = new ColumnStatisticBuilder(columnStats).setNumNulls(100_000).build();
+        ColumnStatistic bStats = new ColumnStatisticBuilder(aStats).setNdv(40).setMaxValue(40).build();
+        ColumnStatistic cStats = new ColumnStatisticBuilder(aStats).setNdv(40).setMinValue(60).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, aStats).putColumnStatistics(b, bStats).putColumnStatistics(c, cStats);
+        // Both NULL-safe equalities have selectivity 0.01 + 0.1; include both parts in the approximation.
+        assertOrEstimateAtCap(new NullSafeEqual(a, b), new NullSafeEqual(a, c),
+                builder, columnStats, 0.11 + 0.11 - 0.11 * 0.11);
+    }
+
+    @Test
+    public void testNestedAndDoubleOrApproximationAtCap() {
+        double rowCount = 400_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE, false);
+        SlotReference d = new SlotReference("d", DoubleType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(c, columnStats).putColumnStatistics(d, columnStats);
+        ComparisonPredicate nestedTarget = new EqualTo(a, new IntegerLiteral(55));
+        Expression nested = new Or(new GreaterThan(a, new IntegerLiteral(60)), nestedTarget);
+        Expression predicate = new Or(new LessThan(a, new IntegerLiteral(40)),
+                new And(new GreaterThan(b, new IntegerLiteral(10)), nested));
+        // Both the nested OR and its containing OR use independence at the cap.
+        double rightSel = 0.9 * (0.4 + 0.01 - 0.4 * 0.01);
+        assertPredicateEstimateAtCap(predicate, nestedTarget, builder, columnStats, 0.4 + rightSel - 0.4 * rightSel);
+
+        ComparisonPredicate doubleTarget = new GreaterThan(d, new DoubleLiteral(60.0));
+        predicate = new Or(new And(new LessThan(d, new DoubleLiteral(40.0)),
+                new GreaterThan(b, new IntegerLiteral(10))),
+                new And(doubleTarget, new GreaterThan(c, new IntegerLiteral(10))));
+        // The approximation is independent of endpoint type or the ability to prove disjointness.
+        assertPredicateEstimateAtCap(predicate, doubleTarget, builder, columnStats, 0.36 + 0.36 - 0.36 * 0.36);
+    }
+
+    @Test
+    public void testDisjointOuterGuardsConsumeReplayBudget() {
+        double rowCount = 360_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+        ComparisonPredicate target = new GreaterThan(a, new IntegerLiteral(20));
+        Expression predicate = new Or(new And(new GreaterThan(a, new IntegerLiteral(10)),
+                new GreaterThan(b, new IntegerLiteral(20))),
+                new And(target, new GreaterThan(b, new IntegerLiteral(10))));
+        double selectivity = 0.72 + 0.72 - 0.72 * 0.72;
+        for (int i = 0; i < 3; i++) {
+            SlotReference x = new SlotReference("x" + i, IntegerType.INSTANCE, false);
+            builder.putColumnStatistics(x, columnStats);
+            predicate = new Or(new LessThan(x, new IntegerLiteral(10)),
+                    new And(new GreaterThan(x, new IntegerLiteral(20)), predicate));
+            selectivity = 0.1 + 0.8 * selectivity;
+        }
+        // No separate predicate analysis is performed to save the budget; the normal path reaches
+        // the cap, even though the three conditioned branches estimate zero rows.
+        CountingFilterEstimation estimator = new CountingFilterEstimation(target);
+        Assertions.assertEquals(rowCount * selectivity, estimator.estimate(predicate, builder.build()).getRowCount(),
+                0.01);
+        Assertions.assertEquals(4, estimator.visits);
+    }
+
+    private static void assertOrEstimateAtCap(Expression left, ComparisonPredicate right,
+            StatisticsBuilder builder, ColumnStatistic columnStats, double selectivity) {
+        assertPredicateEstimateAtCap(new Or(left, right), right, builder, columnStats, selectivity);
+    }
+
+    private static void assertPredicateEstimateAtCap(Expression predicate, ComparisonPredicate target,
+            StatisticsBuilder builder, ColumnStatistic columnStats, double selectivity) {
+        builder = new StatisticsBuilder(builder.build());
+        for (int i = 0; i < 3; i++) {
+            SlotReference x = new SlotReference("x" + i, IntegerType.INSTANCE, false);
+            SlotReference y = new SlotReference("y" + i, IntegerType.INSTANCE, false);
+            builder.putColumnStatistics(x, columnStats).putColumnStatistics(y, columnStats);
+            predicate = new Or(new LessThan(x, new IntegerLiteral(10)),
+                    new And(new GreaterThan(y, new IntegerLiteral(10)), predicate));
+            // Independent outer predicates preserve the expected inner selectivity.
+            selectivity = 0.1 + 0.81 * selectivity;
+        }
+        Statistics input = builder.build();
+        CountingFilterEstimation estimator = new CountingFilterEstimation(target);
+        Assertions.assertEquals(input.getRowCount() * selectivity, estimator.estimate(predicate, input).getRowCount(),
+                0.01);
+        // The inner OR runs at the cap; its right branch must not be re-estimated for overlap.
+        Assertions.assertEquals(8, estimator.visits);
+    }
+
+    @Test
+    public void testZeroLeftOverlapPreservesNestedOrBudget() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+
+        ComparisonPredicate innerRight = new GreaterThan(b, new IntegerLiteral(50));
+        Expression predicate = new Or(new LessThan(a, new IntegerLiteral(40)),
+                new And(new GreaterThan(a, new IntegerLiteral(60)), innerRight));
+        double expectedRows = rowCount * 0.6;
+        for (int i = 0; i < 3; i++) {
+            SlotReference x = new SlotReference("x" + i, IntegerType.INSTANCE, false);
+            SlotReference y = new SlotReference("y" + i, IntegerType.INSTANCE, false);
+            builder.putColumnStatistics(x, columnStats).putColumnStatistics(y, columnStats);
+            predicate = new Or(new LessThan(x, new IntegerLiteral(-1)),
+                    new And(new GreaterThan(y, new IntegerLiteral(10)), predicate));
+            expectedRows *= 0.9;
+        }
+
+        // The outer left branches are empty, so only the inner OR needs conditioned overlap.
+        // Its two a ranges are disjoint and must retain a zero overlap.
+        CountingFilterEstimation estimator = new CountingFilterEstimation(innerRight);
+        Assertions.assertEquals(expectedRows, estimator.estimate(predicate, builder.build()).getRowCount(), 0.01);
+        Assertions.assertEquals(2, estimator.visits);
+    }
+
+    @Test
+    public void testZeroAccumulatedLeftOverlapVisitsOnce() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats).build();
+
+        ComparisonPredicate target = new LessThan(a, new IntegerLiteral(40));
+        ComparisonPredicate last = new LessThan(b, new IntegerLiteral(20));
+        Expression predicate = new Or(Lists.newArrayList(new LessThan(a, new IntegerLiteral(-1)),
+                new LessThan(b, new IntegerLiteral(-1)), target, last));
+        CountingFilterEstimation estimator = new CountingFilterEstimation(target);
+        // Both leading branches estimate zero. The third branch is visited once, and the final
+        // branch still needs the normal conditioned overlap since the accumulated left is nonzero.
+        Assertions.assertEquals(520, estimator.estimate(predicate, input).getRowCount(), 0.01);
+        Assertions.assertEquals(1, estimator.visits);
+        CountingFilterEstimation lastEstimator = new CountingFilterEstimation(last);
+        Assertions.assertEquals(520, lastEstimator.estimate(predicate, input).getRowCount(), 0.01);
+        Assertions.assertEquals(2, lastEstimator.visits);
+    }
+
+    @Test
+    public void testUnknownIsNullSkipsNestedOrEstimation() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference u = new SlotReference("u", IntegerType.INSTANCE, true);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(u, ColumnStatistic.UNKNOWN).build();
+
+        ComparisonPredicate unknownPredicate = new GreaterThan(u, new IntegerLiteral(0));
+        Expression nested = new GreaterThan(b, new IntegerLiteral(50));
+        for (int i = 0; i < 4; i++) {
+            nested = new Or(new LessThan(b, new IntegerLiteral(25)),
+                    new And(new GreaterThan(b, new IntegerLiteral(75)), nested));
+        }
+        Expression p = new Or(unknownPredicate, nested);
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new Not(new IsNull(p)), new GreaterThan(a, new IntegerLiteral(50)));
+        CountingFilterEstimation estimator = new CountingFilterEstimation(unknownPredicate);
+        // The scalar estimate of p is unknown, so IS NULL falls back without invoking FilterEstimation on p.
+        // The a ranges are disjoint: 500 + 1000 * (1 - 0.005) * 0.5 = 997.5.
+        Assertions.assertEquals(997.5, estimator.estimate(new Or(left, right), input).getRowCount(), 0.01);
+        Assertions.assertEquals(0, estimator.visits);
+    }
+
+    private static Expression deepScalarComparison(SlotReference v1, SlotReference v2) {
+        Expression condition = new Or(new EqualTo(v1, new IntegerLiteral(1)),
+                new EqualTo(v2, new IntegerLiteral(2)));
+        for (int i = 0; i < 4; i++) {
+            condition = new Not(condition);
+        }
+        return new GreaterThan(new If(condition, v1, v2), new IntegerLiteral(5));
+    }
+
+    private static class CountingFilterEstimation extends FilterEstimation {
+        private final ComparisonPredicate target;
+        private int visits;
+
+        CountingFilterEstimation(ComparisonPredicate target) {
+            this.target = target;
+        }
+
+        @Override
+        public Statistics visitComparisonPredicate(ComparisonPredicate predicate, EstimationContext context) {
+            if (predicate == target) {
+                visits++;
+            }
+            return super.visitComparisonPredicate(predicate, context);
+        }
+    }
+
     // a > 500 or b < 100
     // b isNaN
     @Test

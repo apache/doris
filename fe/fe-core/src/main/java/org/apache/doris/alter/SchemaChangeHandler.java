@@ -82,6 +82,7 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelBuildIndexCommand;
@@ -97,6 +98,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.IndexDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.AlterLightSchemaChangeInfo;
 import org.apache.doris.persist.RemoveAlterJobV2OperationLog;
 import org.apache.doris.persist.TableAddOrDropColumnsInfo;
@@ -211,10 +213,6 @@ public class SchemaChangeHandler extends AlterHandler {
         // add column to changelog schema
         long changelogIndexId = olapTable.getBaseIndexMeta().getChangelogIndexId();
         if (changelogIndexId > 0) {
-            if (column.getType().isVariantType()) {
-                throw new DdlException(
-                        "table with changelog does not support VARIANT column: " + column.getName());
-            }
             if (!lightSchemaChange) {
                 throw new DdlException("table with changelog only support light schema change," + "add column: "
                         + column);
@@ -305,10 +303,6 @@ public class SchemaChangeHandler extends AlterHandler {
 
             // add column to changelog schema
             if (changelogIndexId > 0) {
-                if (column.getType().isVariantType()) {
-                    throw new DdlException(
-                            "table with changelog does not support VARIANT column: " + column.getName());
-                }
                 if (!lightSchemaChange) {
                     throw new DdlException("table with changelog only support light schema change," + "add column: "
                             + column);
@@ -332,9 +326,13 @@ public class SchemaChangeHandler extends AlterHandler {
             return;
         }
 
-        if (newColumn.isAutoInc() || newColumn.getDataType().isVariantType()) {
-            throw new DdlException("can't add AutoInc/Variant column " + " on table with changelog, column: "
+        if (newColumn.isAutoInc()) {
+            throw new DdlException("can't add AutoInc column on table with changelog, column: "
                     + newColumn.getDataType());
+        }
+        if (newColumn.getType().isVariantType() && newColumn.getVariantEnableNestedGroup()) {
+            throw new DdlException("can't add variant column with nested group on table with changelog, column: "
+                    + newColumn.getName());
         }
 
         if (newColumn.isKey()) {
@@ -1008,6 +1006,8 @@ public class SchemaChangeHandler extends AlterHandler {
             if (col.getName().equalsIgnoreCase(newColName)) {
                 modColIndex = i;
                 found = true;
+                // Keep idempotent with ModifyColumnOp.validate(): preserve immutable internal VARIANT layout flags.
+                modColumn.inheritImmutableVariantProperties(col);
                 if (!col.equals(modColumn)) {
                     typeChanged = true;
                     // TODO:the case where columnPos is not empty has not been considered
@@ -1655,6 +1655,16 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    static void checkColumnTypeConversion(Column source, Column target) throws DdlException {
+        DataType sourceType = DataType.fromCatalogType(source.getType());
+        DataType targetType = DataType.fromCatalogType(target.getType());
+        if (!CheckCast.check(sourceType, targetType, false, false)) {
+            throw new DdlException("Cannot change column '" + source.getNonShadowName()
+                    + "' from " + sourceType.toSql() + " to " + targetType.toSql()
+                    + ": incompatible cast or aggregate state signature");
+        }
+    }
+
     private void createJob(String rawSql, long dbId, OlapTable olapTable, Map<Long, LinkedList<Column>> indexSchemaMap,
             Map<String, String> propertyMap, List<Index> indexes,
             Map<String, List<String>> sequenceMapping) throws UserException {
@@ -1924,6 +1934,10 @@ public class SchemaChangeHandler extends AlterHandler {
                         if (!alterColumn.equals(oriColumn)) {
                             // 3.1 check type
                             oriColumn.checkSchemaChangeAllowed(alterColumn);
+                            // Validate the rewrite before creating shadow tablets or persisting the job.
+                            if (!Objects.equals(oriColumn.getType(), alterColumn.getType())) {
+                                checkColumnTypeConversion(oriColumn, alterColumn);
+                            }
                         }
                     }
                 } // end for ori
@@ -2679,9 +2693,11 @@ public class SchemaChangeHandler extends AlterHandler {
                         }
                         Set<String> specifiedPartitions = new HashSet<>(dropIndexOp.getPartitionNames());
                         for (String partName : specifiedPartitions) {
-                            if (olapTable.getPartition(partName) == null) {
+                            Partition partition = olapTable.getPartition(partName);
+                            if (partition == null) {
                                 throw new DdlException("partition " + partName + " does not exist");
                             }
+                            checkPartitionHoldsOnlyLocalData(olapTable, partition);
                         }
 
                         alterIndexes.add(found);
@@ -3987,7 +4003,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
 
                     if (hasIndexChangeJobOnPartition(originIndexId, db.getId(), olapTable.getId(),
-                            partitionName, alterIndexes)) {
+                            partitionId, alterIndexes)) {
                         throw new DdlException("partition " + partitionName + " has been built specified index."
                                             + " please check your build stmt.");
                     }
@@ -4053,29 +4069,32 @@ public class SchemaChangeHandler extends AlterHandler {
                     + " please run them in separate statements.");
         }
         getCloudClusterName();
-        checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, olapTable.getPartitionNames());
+        checkNoIndexChangeJobOnPartitions(db, olapTable, droppedIndexes, new HashSet<>(olapTable.getPartitionIds()));
     }
 
     // Throws if any of the partitions still has an unfinished index change job on the base index.
+    // Jobs are matched by partition ID because a partition can be renamed while its job is unfinished.
     private void checkNoIndexChangeJobOnPartitions(Database db, OlapTable olapTable, List<Index> alterIndexes,
-            Set<String> partitionNames) throws DdlException {
+            Set<Long> partitionIds) throws DdlException {
         // Scan the retained job history once instead of once per partition, the table write lock is held here.
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
             // Cheap partition check first, the predicate compares index lists.
-            if (partitionNames.contains(indexChangeJob.getPartitionName())
+            if (partitionIds.contains(indexChangeJob.getPartitionId())
                     && isConflictingIndexChangeJob(indexChangeJob, olapTable.getBaseIndexId(), db.getId(),
                     olapTable.getId(), alterIndexes)) {
-                throw new DdlException("partition " + indexChangeJob.getPartitionName() + " of table "
-                        + olapTable.getName() + " has an unfinished index change job, please retry after it finishes.");
+                throw new DdlException("partition " + olapTable.getPartition(indexChangeJob.getPartitionId()).getName()
+                        + " of table " + olapTable.getName()
+                        + " has an unfinished index change job, please retry after it finishes.");
             }
         }
     }
 
+    // Jobs are matched by partition ID because a partition can be renamed while its job is unfinished.
     public boolean hasIndexChangeJobOnPartition(
-            long originIndexId, long dbId, long tableId, String partitionName, List<Index> alterIndexes) {
+            long originIndexId, long dbId, long tableId, long partitionId, List<Index> alterIndexes) {
         // TODO: this is temporary methods
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
-            if (indexChangeJob.getPartitionName().equals(partitionName)
+            if (indexChangeJob.getPartitionId() == partitionId
                     && isConflictingIndexChangeJob(indexChangeJob, originIndexId, dbId, tableId, alterIndexes)) {
                 return true;
             }
@@ -4092,6 +4111,62 @@ public class SchemaChangeHandler extends AlterHandler {
                 && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
                 || Config.isCloudMode())
                 && !indexChangeJob.isDone();
+    }
+
+    // Throws if the BE can keep rowsets of the partition in remote storage, where it does not drop an index.
+    // New tablets of a partition without its own storage policy get the table's policy, so that one counts too.
+    static void checkPartitionHoldsOnlyLocalData(OlapTable olapTable, Partition partition) throws DdlException {
+        String storagePolicy = olapTable.getPartitionInfo().getDataProperty(partition.getId()).getStoragePolicy();
+        if (!Strings.isNullOrEmpty(storagePolicy) || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
+                || partition.getRemoteDataSize() > 0) {
+            throw new DdlException("DROP INDEX ON PARTITION is not supported for partition " + partition.getName()
+                    + " because it has a storage policy or data in remote storage");
+        }
+    }
+
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        checkCanSetStoragePolicy(db, olapTable, null, storagePolicy);
+    }
+
+    // Throws if a storage policy is set on a partition with an unfinished DROP INDEX ... PARTITION job, since
+    // rowsets that cool before the job runs would keep the index. Jobs are matched by partition ID because a
+    // partition can be renamed while its job is unfinished.
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, Collection<String> partitionNames,
+            String storagePolicy) throws DdlException {
+        if (Strings.isNullOrEmpty(storagePolicy)) {
+            return;
+        }
+        olapTable.readLock();
+        try {
+            Set<Long> partitionIds;
+            if (partitionNames == null) {
+                partitionIds = new HashSet<>(olapTable.getPartitionIds());
+            } else {
+                partitionIds = Sets.newHashSetWithExpectedSize(partitionNames.size());
+                for (String partitionName : partitionNames) {
+                    Partition partition = olapTable.getPartition(partitionName);
+                    if (partition != null) {
+                        partitionIds.add(partition.getId());
+                    }
+                }
+            }
+            if (partitionIds.isEmpty()) {
+                return;
+            }
+            for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
+                if (indexChangeJob.getDbId() == db.getId() && indexChangeJob.getTableId() == olapTable.getId()
+                        && !indexChangeJob.isDone() && partitionIds.contains(indexChangeJob.getPartitionId())
+                        && indexChangeJob.isPartitionIndexDrop(olapTable)) {
+                    throw new DdlException("partition "
+                            + olapTable.getPartition(indexChangeJob.getPartitionId()).getName() + " of table "
+                            + olapTable.getName() + " has an unfinished DROP INDEX ... PARTITION job,"
+                            + " please set the storage policy after it finishes.");
+                }
+            }
+        } finally {
+            olapTable.readUnlock();
+        }
     }
 
     // schema change job is not allowed when index change job is running

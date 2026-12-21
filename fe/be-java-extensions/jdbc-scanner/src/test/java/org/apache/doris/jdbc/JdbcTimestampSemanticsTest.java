@@ -37,6 +37,47 @@ class JdbcTimestampSemanticsTest {
     private static final LocalDateTime UTC_VALUE = LocalDateTime.ofInstant(INSTANT, ZoneOffset.UTC);
 
     @Test
+    void mysqlAndMariaDbDriversUseTheirOwnStreamingFetchSize() throws Exception {
+        for (String name : new String[] {"MySQL Connector/J", "MariaDB Connector/J"}) {
+            java.sql.Connection connection = Mockito.mock(java.sql.Connection.class);
+            java.sql.DatabaseMetaData metadata = Mockito.mock(java.sql.DatabaseMetaData.class);
+            java.sql.Statement timezone = Mockito.mock(java.sql.Statement.class);
+            java.sql.PreparedStatement statement = Mockito.mock(java.sql.PreparedStatement.class);
+            Mockito.when(connection.getMetaData()).thenReturn(metadata);
+            Mockito.when(metadata.getDriverName()).thenReturn(name);
+            Mockito.when(connection.createStatement()).thenReturn(timezone);
+            Mockito.when(connection.prepareStatement(Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt()))
+                    .thenReturn(statement);
+            new MySQLTypeHandler("MYSQL").initializeStatement(connection, "SELECT 1", 128);
+            Mockito.verify(statement).setFetchSize(name.equals("MariaDB Connector/J") ? 128 : Integer.MIN_VALUE);
+        }
+    }
+
+    @Test
+    void mysqlUuidNestedArrayNullDoesNotEnumerateJsonNull() {
+        MySQLTypeHandler handler = new MySQLTypeHandler("MYSQL");
+        String text = "fedcba98-7654-3210-8123-456789abcdef";
+        ColumnType type = ColumnType.parseType("a", "array<array<array<uuid>>>");
+        Object[] result = handler.getOutputConverter(type, "").convert(
+                new Object[] {"[[[\"" + text + "\",null],null,[]],null,[]]"});
+        Assertions.assertEquals(java.util.Arrays.asList(java.util.Arrays.asList(
+                java.util.Arrays.asList(java.util.UUID.fromString(text), null), null, java.util.Collections.emptyList()),
+                null, java.util.Collections.emptyList()), result[0]);
+    }
+
+    @Test
+    void mysqlUuidArraysKeepUuidObjectsAndNullsAtEveryDepth() {
+        MySQLTypeHandler handler = new MySQLTypeHandler("MYSQL");
+        String text = "fedcba98-7654-3210-8123-456789abcdef";
+        ColumnType type = ColumnType.parseType("a", "array<array<uuid>>");
+        Object[] result = handler.getOutputConverter(type, "").convert(
+                new Object[] {"[[\"" + text + "\",null],null,[]]", null});
+        Assertions.assertEquals(java.util.Arrays.asList(java.util.Arrays.asList(java.util.UUID.fromString(text), null),
+                null, java.util.Collections.emptyList()), result[0]);
+        Assertions.assertNull(result[1]);
+    }
+
+    @Test
     void oracleAndTrinoRejectOutOfRangeUtcInstants() throws Exception {
         ResultSet rs = Mockito.mock(ResultSet.class);
         ColumnType scalar = ColumnType.parseType("event_time", "timestamptz(6)");
@@ -88,6 +129,9 @@ class JdbcTimestampSemanticsTest {
         java.sql.Connection connection = Mockito.mock(java.sql.Connection.class);
         java.sql.Statement timezoneStatement = Mockito.mock(java.sql.Statement.class);
         java.sql.PreparedStatement statement = Mockito.mock(java.sql.PreparedStatement.class);
+        java.sql.DatabaseMetaData metadata = Mockito.mock(java.sql.DatabaseMetaData.class);
+        Mockito.when(connection.getMetaData()).thenReturn(metadata);
+        Mockito.when(metadata.getDriverName()).thenReturn("MySQL Connector/J");
         Mockito.when(connection.createStatement()).thenReturn(timezoneStatement);
         Mockito.when(connection.prepareStatement(Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt()))
                 .thenReturn(statement);
@@ -242,6 +286,9 @@ class JdbcTimestampSemanticsTest {
         Mockito.verify(preparedStatement).setString(1, UTC_VALUE.toString().replace('T', ' '));
         java.sql.Connection connection = Mockito.mock(java.sql.Connection.class);
         java.sql.Statement statement = Mockito.mock(java.sql.Statement.class);
+        java.sql.DatabaseMetaData metadata = Mockito.mock(java.sql.DatabaseMetaData.class);
+        Mockito.when(connection.getMetaData()).thenReturn(metadata);
+        Mockito.when(metadata.getDriverName()).thenReturn("OceanBase Connector/J");
         Mockito.when(connection.createStatement()).thenReturn(statement);
         Mockito.when(connection.prepareStatement(Mockito.anyString(), Mockito.anyInt(), Mockito.anyInt()))
                 .thenReturn(preparedStatement);
@@ -397,7 +444,7 @@ class JdbcTimestampSemanticsTest {
         String text = "00112233-4455-6677-8899-aabbccddeeff";
         ColumnType type = ColumnType.parseType("u", "uuid");
         for (DefaultTypeHandler handler : new DefaultTypeHandler[] {
-                new PostgreSQLTypeHandler(), new SQLServerTypeHandler(), new TrinoTypeHandler()}) {
+                new PostgreSQLTypeHandler(), new SQLServerTypeHandler(), new TrinoTypeHandler(), new MySQLTypeHandler("MYSQL")}) {
             Mockito.when(rs.getString(1)).thenReturn(text);
             Assertions.assertEquals(java.util.UUID.fromString(text), handler.getColumnValue(rs, 1, type, null));
             Mockito.when(rs.getString(1)).thenReturn(null);

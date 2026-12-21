@@ -94,9 +94,9 @@ public class MysqlLoadManagerTest {
             mockedSelection.when(() -> BackendSelectionManager.chooseLoadBackend(
                     Mockito.same(context), Mockito.anyList())).thenReturn(backend);
 
-            String url = invokeSelectBackendForMySqlLoad(manager, context, "db1", "tbl1");
+            String url = invokeSelectBackendForMySqlLoad(manager, context, "café", "sales/Q1? +%23#");
 
-            Assertions.assertEquals("http://be-host:8040/api/db1/tbl1/_stream_load", url);
+            Assertions.assertEquals("http://be-host:8040/api/caf%C3%A9/sales%2FQ1%3F%20%2B%2523%23/_stream_load", url);
             mockedSelection.verify(() -> BackendSelectionManager.chooseLoadBackend(
                     Mockito.same(context), Mockito.anyList()));
         }
