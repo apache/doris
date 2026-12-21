@@ -188,6 +188,10 @@ VariantScalarRef VariantScalarRef::string(StringRef value) {
     if (value.size != 0 && !validate_utf8(value.data, value.size)) {
         throw Exception(ErrorCode::INVALID_ARGUMENT, "Variant string is not valid UTF-8");
     }
+    return from_valid_utf8(value);
+}
+
+VariantScalarRef VariantScalarRef::from_valid_utf8(StringRef value) {
     if (value.size > std::numeric_limits<uint32_t>::max()) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Variant string exceeds the uint32 byte limit");

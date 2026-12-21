@@ -43,6 +43,8 @@ public:
     static VariantScalarRef float32(float value) noexcept;
     static VariantScalarRef float64(double value) noexcept;
     static VariantScalarRef string(StringRef value);
+    // For bytes already checked at the typed column boundary.
+    static VariantScalarRef from_valid_utf8(StringRef value);
     static VariantScalarRef binary(StringRef value);
     static VariantScalarRef date(int32_t days_since_epoch) noexcept;
     static VariantScalarRef timestamp_micros(int64_t value, bool utc_adjusted) noexcept;

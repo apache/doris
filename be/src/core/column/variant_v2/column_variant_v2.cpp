@@ -212,7 +212,7 @@ void visit_typed_rows(const ColumnNullable& nullable, const Column& column, uint
             callback(row, VariantScalarRef::null_value());
             continue;
         }
-        with_variant_typed_scalar<Type>(
+        with_variant_typed_scalar<Type, VariantScalarRef::from_valid_utf8>(
                 column, row, variant_scale,
                 [&](const VariantScalarRef& scalar) { callback(row, scalar); });
     }
@@ -669,6 +669,21 @@ ColumnVariantV2::ColumnVariantV2(const ColumnVariantV2& other)
 
 ColumnVariantV2::MutablePtr ColumnVariantV2::create_typed(ColumnPtr column,
                                                           DataTypePtr scalar_type) {
+    auto result = create_typed_from_validated(std::move(column), std::move(scalar_type));
+    if (is_string_type(result->_typed_type->get_primitive_type())) {
+        const auto& nullable = assert_cast<const ColumnNullable&>(result->typed_column());
+        const auto& strings = assert_cast<const ColumnString&>(nullable.get_nested_column());
+        for (size_t row = 0; row < nullable.size(); ++row) {
+            if (!nullable.is_null_at(row)) {
+                static_cast<void>(VariantScalarRef::string(strings.get_data_at(row)));
+            }
+        }
+    }
+    return result;
+}
+
+ColumnVariantV2::MutablePtr ColumnVariantV2::create_typed_from_validated(ColumnPtr column,
+                                                                         DataTypePtr scalar_type) {
     ValidatedTypedInput input = validate_typed_input(std::move(column), std::move(scalar_type));
     auto result = ColumnVariantV2::create();
     static_cast<IColumn::Ptr&>(result->_typed) = std::move(input.column);
@@ -694,8 +709,10 @@ const IColumn& ColumnVariantV2::typed_column() const {
 void ColumnVariantV2::validate_typed_rows() const {
     DORIS_CHECK(_typed != nullptr) << "validate_typed_rows requires ColumnVariantV2 typed state";
     switch (_typed_type->get_primitive_type()) {
-    // Every value of these types maps to a Variant scalar, so there is nothing to reject and no
-    // reason to format each LARGEINT or IP address only to discard the text.
+    // Strings are checked on construction. All values of the other types below are valid.
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+    case TYPE_STRING:
     case TYPE_BOOLEAN:
     case TYPE_TINYINT:
     case TYPE_SMALLINT:
@@ -712,7 +729,7 @@ void ColumnVariantV2::validate_typed_rows() const {
         break;
     }
     // with_variant_typed_scalar() is the one definition of what Variant can encode: it throws for
-    // an invalid date, a string that is not UTF-8 or a decimal outside its width. A type missing
+    // an invalid date or a decimal outside its width. A type missing
     // from the list above is validated, which is the safe side.
     visit_typed_scalar_column(assert_cast<const ColumnNullable&>(*_typed),
                               _typed_type->get_primitive_type(), _typed_type->get_scale(), 0,
@@ -1756,8 +1773,8 @@ void ColumnVariantV2::insert_many_from(const IColumn& src, size_t position, size
 
         MutableColumnPtr selected = source._typed->clone_empty();
         selected->insert_many_from(*source._typed, position, length);
-        auto encoded_source =
-                ColumnVariantV2::create_typed(std::move(selected), source._typed_type);
+        auto encoded_source = ColumnVariantV2::create_typed_from_validated(std::move(selected),
+                                                                           source._typed_type);
         encoded_source->ensure_encoded();
         insert_range_from(*encoded_source, 0, length);
         return;

@@ -99,7 +99,8 @@ Status cast_segment_column(const TabletColumn& column, const ColumnWithTypeAndNa
         target->is_nullable() &&
         typeid_cast<const DataTypeVariantV2*>(remove_nullable(target).get())) {
         const auto& strings = assert_cast<const ColumnNullable&>(*source.column);
-        auto typed = ColumnVariantV2::create_typed(source.column, remove_nullable(source.type));
+        auto typed = ColumnVariantV2::create_typed_from_validated(source.column,
+                                                                  remove_nullable(source.type));
         *result = ColumnNullable::create(
                 std::move(typed), strings.get_null_map_column().clone_resized(strings.size()));
         return Status::OK();
