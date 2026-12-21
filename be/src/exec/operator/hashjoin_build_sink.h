@@ -137,6 +137,9 @@ public:
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
     size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
 
+    size_t get_recovered_asof_reserve_mem_size(const MutableBlock& block,
+                                               PrimaryKeyBoundsVariant& cached_bounds) const;
+
     size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
                                      std::span<const int> key_ids = {},
                                      PrimaryKeyBoundsVariant* cached_bounds = nullptr,

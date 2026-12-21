@@ -23,9 +23,13 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
+#include "core/string_ref.h"
+#include "exec/common/asof_grouping.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/partitioned_hash_join_sink_operator.h"
 #include "exec/operator/partitioned_hash_join_test_helper.h"
@@ -34,7 +38,10 @@
 #include "exprs/vslot_ref.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/workload_management/resource_context.h"
+#include "runtime/workload_management/task_controller.h"
 #include "testutil/column_helper.h"
 #include "testutil/creators.h"
 #include "testutil/mock/mock_operators.h"
@@ -1177,6 +1184,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
                         .ok());
     local->_current_partition = JoinSpillPartitionInfo(build_file, nullptr, 0);
     EXPECT_EQ(probe->get_reserve_mem_size(state), overhead);
+    EXPECT_FALSE(local->_recovered_asof.bytes);
 
     // Once build_file is exhausted, the ASOF index budget is included and key bounds are cached.
     local->_current_partition.build_file.reset();
@@ -1185,8 +1193,8 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
     // A single repeated key must not reserve a group object for every row.
     EXPECT_LT(reserved, overhead + rows * sizeof(AsofIndexGroup<uint64_t>));
     ASSERT_TRUE(
-            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds));
-    const auto& cached = std::get<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds);
+            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_asof.key_bounds));
+    const auto& cached = std::get<PrimaryKeyBounds<UInt32>>(local->_recovered_asof.key_bounds);
     EXPECT_EQ(cached.scanned_rows, rows);
     EXPECT_EQ(cached.min_key, 42U);
     EXPECT_EQ(cached.max_key, 42U);
@@ -1196,7 +1204,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
             ->get_data()[0] = 1 << 25;
     EXPECT_EQ(probe->get_reserve_mem_size(state), reserved);
     {
-        auto shifted = local->_recovered_build_key_bounds;
+        auto shifted = local->_recovered_asof.key_bounds;
         shift_primary_key_bounds_for_mock_row(shifted, rows);
         auto inner_shared = HashJoinSharedState::create_shared();
         inner_shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
@@ -1237,15 +1245,99 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
     local->_recovered_build_block = MutableBlock::create_unique(
             Block {{key_col, std::make_shared<DataTypeInt32>(), "region"},
                    {null_time_col, null_time_type, "t"}});
-    local->_recovered_build_key_bounds = std::monostate {};
+    local->_recovered_asof = {};
     local->_current_partition.build_finished = false;
-    const auto null_time_overhead = baseline + local->_recovered_build_block->allocated_bytes() +
-                                    hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
-    EXPECT_EQ(probe->get_reserve_mem_size(state), null_time_overhead + rows * sizeof(uint32_t));
+    const auto null_time_overhead =
+            baseline + local->_recovered_build_block->allocated_bytes() +
+            (hash_join_table_calc_bucket_size(rows + 2) + 2) * sizeof(uint32_t);
+    EXPECT_EQ(probe->get_reserve_mem_size(state),
+              null_time_overhead + (rows + 1) * sizeof(uint32_t));
     ASSERT_TRUE(
-            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_build_key_bounds));
+            std::holds_alternative<PrimaryKeyBounds<UInt32>>(local->_recovered_asof.key_bounds));
     ASSERT_TRUE(local->close(state).ok());
-    EXPECT_TRUE(std::holds_alternative<std::monostate>(local->_recovered_build_key_bounds));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(local->_recovered_asof.key_bounds));
+    EXPECT_FALSE(local->_recovered_asof.bytes);
+}
+
+TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveRecoveredAsofBuildAllocations) {
+    auto* state = _helper.runtime_state.get();
+    state->_batch_size = 65535;
+    auto node = _helper.create_test_plan_node();
+    node.hash_join_node.join_op = TJoinOp::ASOF_LEFT_OUTER_JOIN;
+    auto probe = std::make_shared<PartitionedHashJoinProbeOperatorX>(_helper.obj_pool.get(), node,
+                                                                     0, state->desc_tbl());
+    probe->_partition_count = 1;
+    auto sink = std::make_shared<HashJoinBuildSinkOperatorX>(_helper.obj_pool.get(), 0, 0, node,
+                                                             state->desc_tbl());
+    probe->_inner_sink_operator = sink;
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared;
+    auto* local = _helper.create_probe_local_state(state, probe.get(), shared);
+    local->_child_eos = true;
+    auto recover = [&](Block block) {
+        local->_current_partition = JoinSpillPartitionInfo(nullptr, nullptr, 0);
+        local->_recovered_build_block = MutableBlock::create_unique(std::move(block));
+        local->_recovered_asof = {};
+        return state->minimum_operator_memory_required_bytes() +
+               local->_recovered_build_block->allocated_bytes();
+    };
+    auto time_type = std::make_shared<DataTypeDateTimeV2>();
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, time_type, "t"));
+    sink->_build_expr_ctxs.push_back(std::make_shared<VExprContext>(
+            VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "k")));
+
+    // Only the real 8192 rows can contribute entries, not the probe batch size.
+    constexpr size_t rows = 8192;
+    auto base = recover(ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(rows, 42)));
+    const size_t heads = (hash_join_table_calc_bucket_size(rows + 2) + 2) * sizeof(uint32_t);
+    EXPECT_EQ(probe->get_reserve_mem_size(state),
+              base + heads + estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows + 1));
+
+    auto string_type = std::make_shared<DataTypeString>();
+    sink->_build_expr_ctxs[0] =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, string_type, "s"));
+    base = recover(ColumnHelper::create_block<DataTypeString>(std::vector<std::string>(rows, "a")));
+    const auto reserved = probe->get_reserve_mem_size(state);
+    EXPECT_EQ(reserved, base + heads + (rows + 1) * sizeof(UInt32) +
+                                estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows + 1));
+    // A second comparison pass would now find a different group bound.
+    assert_cast<ColumnString*>(local->_recovered_build_block->get_column_by_position(0).get())
+            ->get_chars()[0] = 'b';
+    EXPECT_EQ(probe->get_reserve_mem_size(state), reserved);
+
+    // A trailing zero rules out packing; the build still retains StringRefs.
+    base = recover(ColumnHelper::create_block<DataTypeString>(
+            std::vector<std::string>(rows, std::string("a\0", 2))));
+    EXPECT_EQ(probe->get_reserve_mem_size(state),
+              base + heads + (rows + 1) * sizeof(StringRef) +
+                      estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows + 1));
+
+    // All NULL times suppress the index, not the packed keys or bucket scratch.
+    // Row zero is real here and is the only key requiring 16 bytes.
+    constexpr size_t cliff = 7U << 17;
+    auto keys = ColumnString::create();
+    keys->insert_data("0123456789abcdef", 16);
+    keys->insert_many_defaults(cliff - 1);
+    auto nullable_time = make_nullable(time_type);
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, nullable_time, "t"));
+    auto times = nullable_time->create_column();
+    times->insert_many_defaults(cliff);
+    base = recover(
+            Block {{std::move(keys), string_type, "s"}, {std::move(times), nullable_time, "t"}});
+    ASSERT_EQ(hash_join_table_calc_bucket_size(cliff), 1U << 20);
+    const size_t cliff_heads = ((1U << 21) + 2) * sizeof(uint32_t);
+    EXPECT_EQ(probe->get_reserve_mem_size(state),
+              base + cliff_heads + (cliff + 1) * (sizeof(UInt128) + sizeof(uint32_t)));
+
+    ASSERT_TRUE(local->_recovered_asof.bytes);
+    // The workload manager may disable reservation after a failed attempt.
+    state->get_query_ctx()->resource_ctx()->task_controller()->disable_reserve_memory();
+    EXPECT_EQ(probe->get_reserve_mem_size(state), base);
+    base = recover(ColumnHelper::create_block<DataTypeString>(std::vector<std::string>(rows, "a")));
+    EXPECT_EQ(probe->get_reserve_mem_size(state), base);
+    EXPECT_FALSE(local->_recovered_asof.bytes);
+    ASSERT_TRUE(local->close(state).ok());
 }
 
 TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverBuildBlocksFromDiskEmpty) {
@@ -1733,11 +1825,19 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReleaseAsofPartitionBeforeNextAdmis
     local->_spill_partition_queue.emplace_back(nullptr, nullptr, 0);
     local->_spill_partition_queue.emplace_back(nullptr, nullptr, 0);
 
+    // Start at the handoff of a recovered block, then advance to the next
+    // partition. Setup must consume its estimate before the next admission.
+    local->_current_partition = std::move(local->_spill_partition_queue.front());
+    local->_spill_partition_queue.pop_front();
+    local->_recovered_build_block =
+            MutableBlock::create_unique(ColumnHelper::create_block<DataTypeInt32>({42}));
+    local->_recovered_asof.bytes = 123;
     Block output;
     bool eos = false;
     for (int i = 0; i < 2; ++i) {
         ASSERT_TRUE(probe->pull(state, &output, &eos).ok());
         ASSERT_FALSE(eos);
+        EXPECT_FALSE(local->_recovered_asof.bytes);
         ASSERT_NE(shared->_inner_runtime_state, nullptr);
         ASSERT_NE(local->_in_mem_shared_state_sptr, nullptr);
         std::weak_ptr<BasicSharedState> owner = local->_in_mem_shared_state_sptr;

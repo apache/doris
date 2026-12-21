@@ -36,8 +36,11 @@
 #include "exec/spill/spill_file_writer.h"
 #include "exec/spill/spill_repartitioner.h"
 #include "runtime/fragment_mgr.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
+#include "runtime/workload_management/resource_context.h"
+#include "runtime/workload_management/task_controller.h"
 
 namespace doris {
 
@@ -220,7 +223,7 @@ Status PartitionedHashJoinProbeLocalState::close(RuntimeState* state) {
         _current_probe_reader.reset();
     }
     _recovered_build_block.reset();
-    _recovered_build_key_bounds = std::monostate {};
+    _recovered_asof = {};
 
     // Clean up any remaining spill partition queue entries
     for (auto& entry : _spill_partition_queue) {
@@ -485,7 +488,7 @@ Status PartitionedHashJoinProbeLocalState::repartition_current_partition(
     RETURN_IF_ERROR(_repartitioner.finalize());
     RETURN_IF_CANCELLED(state);
     _recovered_build_block.reset();
-    _recovered_build_key_bounds = std::monostate {};
+    _recovered_asof = {};
     _current_build_reader.reset(); // clear any leftover reader state
     partition.build_file.reset();
 
@@ -683,8 +686,7 @@ Status PartitionedHashJoinProbeOperatorX::_setup_internal_operators_from_partiti
         block = local_state._recovered_build_block->to_block();
         local_state._recovered_build_block.reset();
     }
-    auto recovered_bounds =
-            std::exchange(local_state._recovered_build_key_bounds, std::monostate {});
+    auto recovered_bounds = std::exchange(local_state._recovered_asof, {}).key_bounds;
     if (is_asof_join(_join_op) && block.rows() > 0 &&
         !std::holds_alternative<std::monostate>(recovered_bounds)) {
         // The inner sink prepends mock row 0 before merging `block`, shifting the
@@ -777,7 +779,7 @@ Status PartitionedHashJoinProbeOperatorX::_pull_from_spill_queue(
             local_state._current_partition = std::move(local_state._spill_partition_queue.front());
             local_state._spill_partition_queue.pop_front();
             local_state._recovered_build_block.reset();
-            local_state._recovered_build_key_bounds = std::monostate {};
+            local_state._recovered_asof = {};
             local_state._queue_probe_blocks.clear();
             VLOG_DEBUG << fmt::format(
                     "Query:{}, hash join probe:{}, task:{},"
@@ -946,26 +948,34 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
                                 !local_state._current_partition.build_finished;
 
     if (about_to_build && local_state._recovered_build_block) {
-        // Recovery yields between reads. Only the next call after the build
-        // file is exhausted constructs the ASOF index in the inner sink.
-        size_t rows = std::max(static_cast<size_t>(state->batch_size()),
-                               static_cast<size_t>(local_state._recovered_build_block->rows()));
-
-        const size_t bucket_size = hash_join_table_calc_bucket_size(rows);
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        if (is_asof_join(_join_op)) {
-            if (!local_state._current_partition.build_file) {
-                size_to_reserve += _inner_sink_operator->get_asof_reserve_mem_size(
-                        *local_state._recovered_build_block, rows, {},
-                        &local_state._recovered_build_key_bounds);
+        const auto& block = *local_state._recovered_build_block;
+        if (is_asof_join(_join_op) && !local_state._current_partition.build_file) {
+            // PipelineTask asks sources before checking the reservation flag.
+            // A paused query can resume with reservation disabled, or retry at
+            // maximum depth with the same immutable, fully recovered partition.
+            if (state->get_query_ctx()
+                        ->resource_ctx()
+                        ->task_controller()
+                        ->is_enable_reserve_memory()) {
+                auto& estimate = local_state._recovered_asof;
+                if (!estimate.bytes) {
+                    estimate.bytes = _inner_sink_operator->get_recovered_asof_reserve_mem_size(
+                            block, estimate.key_bounds);
+                }
+                size_to_reserve += *estimate.bytes;
             }
         } else {
-            size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
-        }
-
-        if (_join_op == TJoinOp::FULL_OUTER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN ||
-            _join_op == TJoinOp::RIGHT_ANTI_JOIN || _join_op == TJoinOp::RIGHT_SEMI_JOIN) {
-            size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
+            // While the file is still being read, keep the batch allowance
+            // without scanning incomplete keys or estimating an ASOF index.
+            const size_t rows = std::max<size_t>(state->batch_size(), block.rows());
+            size_to_reserve += hash_join_table_calc_bucket_size(rows) * sizeof(uint32_t);
+            if (!is_asof_join(_join_op)) {
+                size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
+            }
+            if (_join_op == TJoinOp::FULL_OUTER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN ||
+                _join_op == TJoinOp::RIGHT_ANTI_JOIN || _join_op == TJoinOp::RIGHT_SEMI_JOIN) {
+                size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
+            }
         }
 
         // It is hard to precisely estimate the memory needed for serialized
@@ -973,7 +983,7 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
         // size as an estimate. This may be imprecise, but it should not
         // underestimate the requirement. Hash table construction also merges
         // blocks, so this approximation is reasonable here.
-        size_to_reserve += local_state._recovered_build_block->allocated_bytes();
+        size_to_reserve += block.allocated_bytes();
     }
     // Otherwise (not about to build): we only need the spill I/O baseline
     // already included above — no hash table allocation is imminent.

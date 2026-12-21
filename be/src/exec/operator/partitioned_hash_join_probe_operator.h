@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "common/be_mock_util.h"
 #include "common/status.h"
@@ -154,7 +155,11 @@ private:
 
     std::vector<std::unique_ptr<MutableBlock>> _partitioned_blocks;
     std::unique_ptr<MutableBlock> _recovered_build_block;
-    PrimaryKeyBoundsVariant _recovered_build_key_bounds;
+    // Populated only after the last read. Drop both values together when the block is consumed.
+    struct RecoveredAsofEstimate {
+        PrimaryKeyBoundsVariant key_bounds;
+        std::optional<size_t> bytes;
+    } _recovered_asof;
 
     std::vector<SpillFileSPtr> _probe_spilling_groups;
     std::vector<SpillFileWriterSPtr> _probe_writers;

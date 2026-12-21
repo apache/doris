@@ -34,9 +34,11 @@ inline bool fits(const uint8_t* chars, size_t end, size_t length, size_t max_len
 }
 
 template <typename Offset>
-size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t rows) {
+size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t rows,
+                            size_t first_row = 1) {
+    // The inner build skips mock row 0; before recovery merges the block, row 0 is real.
     size_t max_length = 1;
-    for (size_t i = 1; i < rows; ++i) {
+    for (size_t i = first_row; i < rows; ++i) {
         const size_t length = offsets[i + 1] - offsets[i];
         if (!fits(chars, offsets[i + 1], length, MAX_WIDTH)) {
             return 0;

@@ -210,6 +210,9 @@ struct JoinDataVariants {
     }
 };
 
+// Maximum inclusive key range for direct mapping of keys wider than UInt16.
+inline constexpr size_t MAX_DIRECT_MAPPING_RANGE = (1U << 23) - 1;
+
 template <typename FieldType>
 struct PrimaryKeyBounds {
     FieldType min_key = std::numeric_limits<FieldType>::max();
@@ -248,8 +251,7 @@ struct PrimaryKeyBounds {
         if constexpr (sizeof(FieldType) <= sizeof(UInt16)) {
             return true;
         } else {
-            constexpr FieldType max_mapping_span = static_cast<FieldType>((1U << 23) - 1);
-            return max_key - min_key < max_mapping_span;
+            return max_key - min_key < static_cast<FieldType>(MAX_DIRECT_MAPPING_RANGE);
         }
     }
 };
@@ -361,16 +363,22 @@ struct PrimaryKeyRangeStats {
     bool allow_direct_mapping = false;
 };
 
+// Both the observed-key scan and the upper bound for unseen keys must
+// exclude types dispatched to serialized or string hash methods.
+inline size_t primary_key_width(const DataTypePtr& data_type) {
+    auto t = remove_nullable(data_type);
+    if (is_complex_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_VARIANT ||
+        !t->have_maximum_size_of_value()) {
+        return 0;
+    }
+    return t->get_size_of_value_in_memory();
+}
+
 // Dispatch a single build key type matching get_hash_key_type() for direct-mapping
 // candidates (1/2/4/8/16-byte fixed-width keys). Returns std::nullopt otherwise.
 inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
         const DataTypePtr& data_type, const IColumn& column, size_t first_row,
         PrimaryKeyBoundsVariant& cached_bounds) {
-    auto t = remove_nullable(data_type);
-    if (is_complex_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_VARIANT ||
-        !t->have_maximum_size_of_value()) {
-        return std::nullopt;
-    }
     auto scan = [&]<typename FieldType>() -> PrimaryKeyRangeStats {
         auto* bounds = std::get_if<PrimaryKeyBounds<FieldType>>(&cached_bounds);
         if (bounds == nullptr) {
@@ -379,7 +387,7 @@ inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
         update_primary_key_bounds(column, first_row, nullptr, *bounds);
         return {bounds->capped_range(), bounds->non_null_rows, bounds->allow_direct_mapping()};
     };
-    switch (t->get_size_of_value_in_memory()) {
+    switch (primary_key_width(data_type)) {
     case sizeof(UInt8):
         return scan.template operator()<UInt8>();
     case sizeof(UInt16):

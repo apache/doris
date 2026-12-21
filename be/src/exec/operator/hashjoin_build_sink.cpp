@@ -18,6 +18,7 @@
 #include "exec/operator/hashjoin_build_sink.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -30,8 +31,11 @@
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/primitive_type.h"
+#include "core/string_ref.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
+#include "exec/common/hash_table/packed_string_join_key.h"
+#include "exec/common/join_utils.h"
 #include "exec/common/template_helpers.hpp"
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
@@ -48,6 +52,47 @@ bool hash_table_built(const HashJoinSharedState* shared_state) {
     DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
     return !std::holds_alternative<std::monostate>(
             shared_state->hash_table_variant_vector.front()->method_variant);
+}
+
+// prepare_build sizes the hash table with one extra element, then appends
+// the NULL and no-match buckets. build_slots already includes mock row 0.
+size_t asof_hash_head_slots(size_t build_slots) {
+    return hash_join_table_calc_bucket_size(build_slots + 1) + 2;
+}
+
+// An unevaluated INT key can move a single-key prefix to the direct mapping
+// limit. Narrower keys cannot widen beyond their own domain.
+size_t max_asof_direct_range(const DataTypePtr& key_type) {
+    switch (primary_key_width(key_type)) {
+    case sizeof(UInt8):
+        return 1U << 8;
+    case sizeof(UInt16):
+        return 1U << 16;
+    case sizeof(UInt32):
+    case sizeof(UInt64):
+    case sizeof(UInt128):
+        return MAX_DIRECT_MAPPING_RANGE;
+    default:
+        return 0;
+    }
+}
+
+// merge_ignore_overflow expands one constant column at a time before
+// appending it to the mock row. Its stored value alone can be much smaller
+// than the copy, e.g. a 1 KiB constant repeated across a 4096-row block.
+size_t first_asof_merge_bytes(const Block& block) {
+    size_t copy = 0;
+    size_t temporary = 0;
+    for (const auto& input : block) {
+        if (const auto* constant = check_and_get_column<ColumnConst>(input.column.get())) {
+            const size_t expanded = constant->get_data_column().byte_size() * block.rows();
+            copy += expanded;
+            temporary = std::max(temporary, expanded);
+        } else {
+            copy += input.column->allocated_bytes();
+        }
+    }
+    return copy + temporary;
 }
 
 // Each new key tuple after row 0 changes at least one slot. Summing slot transitions
@@ -177,6 +222,42 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
     return JoinBuildSinkLocalState::terminate(state);
 }
 
+size_t HashJoinBuildSinkOperatorX::get_recovered_asof_reserve_mem_size(
+        const MutableBlock& block, PrimaryKeyBoundsVariant& cached_bounds) const {
+    // The file is exhausted. A probe batch is not part of this build.
+    const size_t rows = block.rows();
+    const size_t build_slots = rows + 1;
+    const size_t bytes = asof_hash_head_slots(build_slots) * sizeof(uint32_t) +
+                         get_asof_reserve_mem_size(block, rows, {}, &cached_bounds);
+    // Both packed and unpacked single-string contexts retain keys even when
+    // every timestamp is NULL. Their bucket_nums are already in the index peak.
+    if (_build_expr_ctxs.size() != 1 ||
+        !is_string_type(_build_expr_ctxs.front()->root()->data_type()->get_primitive_type())) {
+        return bytes;
+    }
+    const auto& expr = _build_expr_ctxs.front()->root();
+    // Computed keys are not materialized yet. StringRef also covers the
+    // widest packed representation without evaluating the expression.
+    size_t width = sizeof(StringRef);
+    if (expr->is_slot_ref()) {
+        const auto* slot = assert_cast<const VSlotRef*>(expr.get());
+        const IColumn* col = block.get_column_by_position(slot->column_id()).get();
+        if (const auto* constant = check_and_get_column<ColumnConst>(col)) {
+            col = &constant->get_data_column();
+        }
+        const size_t length = with_join_string_column(*col, [](const auto& column) {
+            return packed_string_join::max_build_key_length(
+                    column.get_chars().data(), column.get_offsets().data() - 1, column.size(), 0);
+        });
+        // Match _hash_table_init: 4/8/16 bytes, or StringRef for a
+        // non-packable key such as a string ending in a zero byte.
+        if (length != 0) {
+            width = std::bit_ceil(std::max(length, sizeof(UInt32)));
+        }
+    }
+    return bytes + build_slots * width;
+}
+
 size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
                                                              std::span<const int> key_ids,
                                                              PrimaryKeyBoundsVariant* cached_bounds,
@@ -186,7 +267,8 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
     // Materialized build blocks pass evaluated key_ids (and start with mock row 0)
     // or a pending EOS input block. Recovered spill blocks pass neither and contain
     // input slots starting at row 0 without mock row 0.
-    const bool is_recovery = key_ids.empty() && pending_block == nullptr;
+    const bool is_recovery = key_ids.empty() && pending_block == nullptr && block.rows() > 0;
+    const size_t build_slots = is_recovery ? rows + 1 : rows;
     const size_t first_row = key_ids.empty() ? 0 : 1;
     const size_t pending_block_rows = pending_block != nullptr ? pending_block->rows() : 0;
     const IColumn* key = nullptr;
@@ -216,7 +298,12 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
     // row for a compact fixed-width key (e.g. 100M rows in a few thousand regions).
     size_t eligible_rows = rows;
     size_t max_groups = rows;
-    size_t direct_heads_extra = 0;
+    size_t direct_range = 0;
+    // A computed first batch (or an unevaluated recovered partition) has no
+    // prefix. Two unseen values alone can span the entire direct table.
+    if (key_type && !key && !pending_key && build_slots > 2) {
+        direct_range = max_asof_direct_range(key_type);
+    }
     bool dense = false;
     if (key != nullptr || pending_key != nullptr) {
         PrimaryKeyBoundsVariant local_bounds;
@@ -258,20 +345,17 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
             if (!keep_null_key && stats->non_null_rows < observed_rows) {
                 // Ordinary equality skips NULL build keys before inserting group entries or
                 // search arrays (e.g. 4M NULL keys in a recovered partition need only bucket
-                // scratch). Keep bucket_rows = rows while sizing entries/search for eligible rows.
+                // scratch). Keep scratch for all build slots but size entries for eligible rows.
                 eligible_rows = std::min(rows, stats->non_null_rows + unseen_pending_rows);
                 max_groups = eligible_rows;
             }
-            if (stats->allow_direct_mapping) {
-                // JoinHashTable::first allocates no_match_bucket(direct_mapping_range()) + 1
-                // = (range + 1) + 2 slots (up to ~32 MiB). Callers already budgeted hashed heads
-                // by row count; add any direct-mapping excess for sparse nullable/non-nullable keys.
-                const size_t direct_slots = stats->range + 3;
-                const size_t hashed_slots = hash_join_table_calc_bucket_size(
-                        pending_block != nullptr ? rows + 1 : rows);
-                if (direct_slots > hashed_slots) {
-                    direct_heads_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
-                }
+            // A NULL-only prefix has no range yet. One unseen outlier can
+            // widen a nonempty prefix, but cannot shrink an already hashed span.
+            if (unseen_pending_rows > 0 && (stats->range == 0 || stats->allow_direct_mapping) &&
+                stats->non_null_rows + unseen_pending_rows > 1) {
+                direct_range = max_asof_direct_range(key_type);
+            } else if (stats->allow_direct_mapping) {
+                direct_range = stats->range;
             }
             const size_t null_group = keep_null_key ? 1 : 0;
             // Distinct non-NULL keys cannot exceed the combined key span nor
@@ -284,14 +368,11 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
                     std::min(eligible_rows, unseen_pending_rows + observed_key_bound + null_group);
             // Select the dense estimate only when every build key has been observed; an
             // unseen pending EOS batch could widen the range and fall back to hashed growth.
-            const size_t build_slots =
-                    is_recovery ? block.rows() + 1
-                                : (block.rows() == 0 ? 1 : block.rows()) + pending_block_rows;
             dense = unseen_pending_rows == 0 && stats->range > 0 &&
                     use_dense_asof_grouping(build_slots, stats->range + 1);
         }
     }
-    if (is_recovery && block.rows() > 0) {
+    if (is_recovery) {
         // On spill recovery the partition is already in memory; exclude known NULL ASOF
         // timestamps via SIMD null-map count (normal EOS avoids this extra full-column scan).
         const auto& time_expr = _asof_build_side_expr->root();
@@ -323,10 +404,16 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
-    const size_t index_bytes =
-            type == TYPE_DATEV2
-                    ? estimate_asof_index_bytes<uint32_t>(eligible_rows, max_groups, dense, rows)
-                    : estimate_asof_index_bytes<uint64_t>(eligible_rows, max_groups, dense, rows);
+    const size_t index_bytes = type == TYPE_DATEV2
+                                       ? estimate_asof_index_bytes<uint32_t>(
+                                                 eligible_rows, max_groups, dense, build_slots)
+                                       : estimate_asof_index_bytes<uint64_t>(
+                                                 eligible_rows, max_groups, dense, build_slots);
+    // Direct heads include out-of-range, NULL and miss. Only charge the excess
+    // over the hashed head array already counted by the caller.
+    const size_t hashed_slots = asof_hash_head_slots(build_slots);
+    const size_t direct_heads_extra =
+            (std::max(hashed_slots, direct_range + 3) - hashed_slots) * sizeof(uint32_t);
     return direct_heads_extra + index_bytes;
 }
 
@@ -369,12 +456,18 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
         const auto bucket_size =
                 hash_join_table_calc_bucket_size(is_asof && in_block != nullptr ? rows + 1 : rows);
 
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
         if (is_asof) {
+            // With no prefix the normal growth estimate above is empty. The
+            // first EOS block still gets copied into a mock-prefixed block.
+            if (build_block_rows == 0 && in_block && in_block->rows() > 0) {
+                size_to_reserve += first_asof_merge_bytes(*in_block);
+            }
+            size_to_reserve += asof_hash_head_slots(rows) * sizeof(uint32_t);
             size_to_reserve += p.get_asof_reserve_mem_size(
                     _build_side_mutable_block, rows, _build_col_ids, &_build_key_bounds, in_block);
         } else {
-            size_to_reserve += rows * sizeof(uint32_t); // JoinHashTable::next
+            size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
+            size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
         }
         if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
