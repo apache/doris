@@ -193,6 +193,23 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
         return _status;
     }
 
+    if constexpr (std::is_same_v<InBlockType, Block>) {
+        // A waiting RPC borrows the producer's digests synchronously. Otherwise stage
+        // ownership without blocking an earlier fetch that could free memory for us.
+        if (_waiting_rpc.empty()) {
+            l.unlock();
+            RETURN_IF_CATCH_EXCEPTION({
+                ScopedMutableBlock batch(result.get());
+                QuantileState::own_batch_digests(batch.mutable_block(), 0);
+            });
+            l.lock();
+            // Cancellation or an RPC may have arrived during a checked allocation.
+            if (!_status.ok()) {
+                return _status;
+            }
+        }
+    }
+
     if (_waiting_rpc.empty()) {
         auto sz = 0;
         auto num_rows = 0;
@@ -200,12 +217,6 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
         if constexpr (std::is_same_v<InBlockType, Block>) {
             num_rows = cast_set<int>(result->rows());
             batch_size = result->bytes();
-            // A waiting Flight RPC serializes synchronously and can borrow the producer's
-            // digests. Only queued rows need to outlive it, including appends to the tail.
-            RETURN_IF_CATCH_EXCEPTION({
-                ScopedMutableBlock batch(result.get());
-                QuantileState::own_batch_digests(batch.mutable_block(), 0);
-            });
         } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
             num_rows = cast_set<int>(result->result_batch.rows.size());
             for (const auto& row : result->result_batch.rows) {

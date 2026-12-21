@@ -59,34 +59,46 @@ namespace doris {
 
 namespace {
 
-// Tracks reader-local cache-view holders (including their shared_ptr control block)
-// against the allocating reader's limiter and returns bytes there even on cross-thread drop.
+// Tracks snapshots and reader-local holders (including their shared_ptr control block)
+// against the allocating limiter and returns bytes there even on cross-thread drop.
 template <typename T>
 struct TrackedHolderAllocator {
     using value_type = T;
 
     std::shared_ptr<MemTrackerLimiter> owner;
 
-    explicit TrackedHolderAllocator(std::shared_ptr<MemTrackerLimiter> limiter) noexcept
-            : owner(std::move(limiter)) {}
+    std::shared_ptr<std::atomic<size_t>> cache_bytes;
+
+    explicit TrackedHolderAllocator(std::shared_ptr<MemTrackerLimiter> limiter,
+                                    std::shared_ptr<std::atomic<size_t>> bytes = {}) noexcept
+            : owner(std::move(limiter)), cache_bytes(std::move(bytes)) {}
 
     template <typename U>
-    TrackedHolderAllocator(const TrackedHolderAllocator<U>& other) noexcept : owner(other.owner) {}
+    TrackedHolderAllocator(const TrackedHolderAllocator<U>& other) noexcept
+            : owner(other.owner), cache_bytes(other.cache_bytes) {}
 
     T* allocate(size_t n) {
         Allocator<false> allocator;
-        return static_cast<T*>(allocator.alloc(n * sizeof(T), alignof(T)));
+        auto* ptr = static_cast<T*>(allocator.alloc(n * sizeof(T), alignof(T)));
+        if (cache_bytes) {
+            cache_bytes->fetch_add(n * sizeof(T), std::memory_order_relaxed);
+        }
+        return ptr;
     }
 
     void deallocate(T* p, size_t n) noexcept {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
         Allocator<false> allocator;
         allocator.free(p, n * sizeof(T));
+        // Weak references may outlive the digest and keep the control block allocated.
+        if (cache_bytes) {
+            cache_bytes->fetch_sub(n * sizeof(T), std::memory_order_relaxed);
+        }
     }
 
     template <typename U>
     bool operator==(const TrackedHolderAllocator<U>& other) const noexcept {
-        return owner == other.owner;
+        return owner == other.owner && cache_bytes == other.cache_bytes;
     }
 };
 
@@ -174,6 +186,7 @@ struct QuantileState::TDigestHolder {
                     TEST_SYNC_POINT("QuantileState::read_processed:compress");
 #endif
                     digest.compress_from(cache_source->digest);
+                    sampled_capacity.store(digest.allocated_bytes(), std::memory_order_relaxed);
                     released_source = std::move(cache_source);
                 }
             }
@@ -202,6 +215,7 @@ struct QuantileState::TDigestHolder {
                     TEST_SYNC_POINT("QuantileState::read_processed:compress");
 #endif
                     digest.compress_for_read();
+                    sampled_capacity.store(digest.allocated_bytes(), std::memory_order_relaxed);
                 }
             }
             read_lock.lock();
@@ -221,7 +235,23 @@ struct QuantileState::TDigestHolder {
     // Set only on reader-local views of an immutable pending cache snapshot.
     std::shared_ptr<TDigestHolder> cache_source;
     mutable std::shared_mutex mutex;
+    // A sibling MemTable can compress this shared holder during segment sizing.
+    // Publish capacity without making the pressure sampler wait behind a GC-bound read.
+    std::atomic<size_t> sampled_capacity {0};
 };
+
+size_t QuantileState::cache_holder_bytes() {
+    // allocate_shared rebinds the allocator to an implementation-specific control
+    // block. Measure that single allocation once with an empty, bufferless digest.
+    static const size_t bytes = [] {
+        auto count = std::make_shared<std::atomic<size_t>>(0);
+        TrackedHolderAllocator<TDigestHolder> alloc(
+                thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr(), count);
+        auto empty = std::allocate_shared<TDigestHolder>(alloc, QUANTILE_STATE_COMPRESSION_DEFAULT);
+        return count->load(std::memory_order_relaxed);
+    }();
+    return bytes;
+}
 
 // Only visit the appended suffix. A struct preserves row positions, but after
 // an array of three elements the next row starts at element 3, not element 1.
@@ -278,23 +308,30 @@ struct QuantileState::DigestCopies {
         const auto& src = holder->active_digest_locked();
         // With an exact-fit entry an alias is free, but even the map node for
         // the next distinct digest could fail before we reject the entry.
-        if (remaining && src.compact_bytes() > *remaining) {
-            return false;
+        // Keep pending samples intact so downstream unions see the same input on a hit.
+        std::shared_ptr<TDigestHolder> snapshot;
+        if (remaining) {
+            if (src.compact_bytes() + cache_holder_bytes() > *remaining) {
+                return false;
+            }
+            if (!cache_bytes) {
+                cache_bytes = std::make_shared<std::atomic<size_t>>(0);
+            }
+            auto owner = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+            TrackedHolderAllocator<TDigestHolder> alloc(std::move(owner), cache_bytes);
+            snapshot = std::allocate_shared<TDigestHolder>(alloc, src);
+        } else {
+            snapshot = std::make_shared<TDigestHolder>(src);
         }
-        // Preserve pending samples verbatim so cache misses and hits feed identical
-        // inputs into downstream native quantile_union operators.
-        auto snapshot = std::make_shared<TDigestHolder>(src);
         lock.unlock();
         if (remaining) {
             // Charge the allocator's actual capacity even if the copy has spare room.
             const auto allocated = snapshot->digest.allocated_bytes();
-            if (allocated > *remaining) {
+            const auto charge = allocated + cache_holder_bytes();
+            if (charge > *remaining) {
                 return false;
             }
-            *remaining -= allocated;
-            if (!cache_bytes) {
-                cache_bytes = std::make_shared<std::atomic<size_t>>(0);
-            }
+            *remaining -= charge;
             snapshot->cache_bytes = cache_bytes;
             cache_bytes->fetch_add(allocated, std::memory_order_relaxed);
         }
@@ -309,6 +346,9 @@ void QuantileState::own_batch_digests(MutableBlock& block, size_t first_row) {
     for (auto& column : block.mutable_columns()) {
         visit_quantile_states(*column, first_row, [&](QuantileState& row) {
             if (row._type == TDIGEST && !row._tdigest_ptr->uses_current_limiter()) {
+#ifdef BE_TEST
+                TEST_SYNC_POINT("QuantileState::own_batch_digests:copy");
+#endif
                 batch.retain(row);
             }
         });
@@ -404,11 +444,11 @@ bool QuantileState::cache_digests_fit(const std::vector<std::unique_ptr<Block>>&
                     }
                     compact = holder->active_digest_locked().compact_bytes();
                 }
-                if (compact > remaining) {
+                if (compact > remaining || cache_holder_bytes() > remaining - compact) {
                     fits = false;
                     return;
                 }
-                remaining -= compact;
+                remaining -= compact + cache_holder_bytes();
                 if (first_holder == nullptr) {
                     first_holder = key;
                 } else {
@@ -454,7 +494,10 @@ QuantileState::DigestMemory QuantileState::digest_memory() const {
         return {};
     }
     std::shared_lock lock(_tdigest_ptr->mutex);
-    return {_tdigest_ptr, _tdigest_ptr->digest.allocated_bytes()};
+    const size_t bytes = _tdigest_ptr->digest.allocated_bytes();
+    _tdigest_ptr->sampled_capacity.store(bytes, std::memory_order_relaxed);
+    return {std::shared_ptr<std::atomic<size_t>>(_tdigest_ptr, &_tdigest_ptr->sampled_capacity),
+            bytes};
 }
 
 QuantileState QuantileState::copy_for_result() const {

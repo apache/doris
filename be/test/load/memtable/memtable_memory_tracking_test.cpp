@@ -41,6 +41,7 @@
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/string_buffer.hpp"
 #include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function_min_max.h"
 #include "exprs/aggregate/aggregate_function_percentile.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
@@ -133,13 +134,17 @@ struct SharedQuantileFixture {
     std::unique_ptr<MemTable> sibling;
 };
 
-static void init_quantile_tables(const std::string& label, SharedQuantileFixture& fx) {
+static void init_quantile_tables(const std::string& label, SharedQuantileFixture& fx,
+                                 KeysType model = AGG_KEYS, bool projected = false) {
     fx.load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label);
     fx.resource = ResourceContext::create_shared();
     fx.resource->memory_context()->set_mem_tracker(fx.load);
     TabletSchemaPB pb;
-    pb.set_keys_type(AGG_KEYS);
+    pb.set_keys_type(model);
     testutil::add_column_pb(&pb, 0, "k", "INT", true, false);
+    if (projected) {
+        testutil::add_column_pb(&pb, 2, "omitted", "INT", false, false);
+    }
     auto* q = pb.add_column();
     q->set_unique_id(1);
     q->set_name("q");
@@ -147,7 +152,7 @@ static void init_quantile_tables(const std::string& label, SharedQuantileFixture
     q->set_is_key(false);
     q->set_is_nullable(false);
     q->set_length(16);
-    q->set_aggregation("QUANTILE_UNION");
+    q->set_aggregation(model == AGG_KEYS ? "QUANTILE_UNION" : "NONE");
     auto schema = std::make_shared<TabletSchema>();
     schema->init_from_pb(pb);
     auto desc = testutil::create_descriptor_table(
@@ -156,10 +161,10 @@ static void init_quantile_tables(const std::string& label, SharedQuantileFixture
     DescriptorTbl* tbl = nullptr;
     ASSERT_TRUE(DescriptorTbl::create(&fx.pool, desc, &tbl).ok());
     auto* tuple = tbl->get_tuple_descriptor(0);
-    fx.table = std::make_unique<MemTable>(1, schema, &tuple->slots(), tuple, false, nullptr,
-                                          fx.resource, false);
-    fx.sibling = std::make_unique<MemTable>(2, schema, &tuple->slots(), tuple, false, nullptr,
-                                            fx.resource, false);
+    fx.table = std::make_unique<MemTable>(1, schema, &tuple->slots(), tuple, model == UNIQUE_KEYS,
+                                          nullptr, fx.resource, false);
+    fx.sibling = std::make_unique<MemTable>(2, schema, &tuple->slots(), tuple, model == UNIQUE_KEYS,
+                                            nullptr, fx.resource, false);
     fx.tuple = tuple;
 }
 
@@ -321,6 +326,141 @@ TEST(MemTableQuantileStateTest, LastTableCountsAliasesAcrossBatchesOnce) {
     fx.table.reset();
     EXPECT_EQ(0, fx.load->consumption());
     EXPECT_EQ(0, fx.load->write_tracker()->consumption());
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, NativeValuesInNonAggregateTables) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(MemTableQuantileStateTest, NativeValuesInNonAggregateTables) {
+    for (auto model : {DUP_KEYS, UNIQUE_KEYS}) {
+        SharedQuantileFixture fx;
+        ASSERT_NO_FATAL_FAILURE(
+                init_quantile_tables("native-values", fx, model, model == UNIQUE_KEYS));
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+            ASSERT_TRUE(insert_shared_quantiles(*fx.tuple, *fx.table, *fx.sibling).ok());
+        }
+        EXPECT_EQ(0, fx.table->task_memory_usage());
+        fx.sibling.reset();
+        ASSERT_GT(fx.load->consumption(), 0);
+        EXPECT_EQ(fx.load->consumption(), fx.table->task_memory_usage());
+    }
+}
+
+static Block make_quantile_input(const TupleDescriptor& tuple, int key, int samples,
+                                 float compression) {
+    Block input;
+    auto keys = ColumnInt32::create();
+    keys->insert_value(key);
+    auto values = ColumnQuantileState::create();
+    auto& value = values->get_data().emplace_back(compression);
+    for (int j = 0; j < samples; ++j) {
+        value.add_value(key + j);
+    }
+    input.insert({std::move(keys), tuple.slots()[0]->type(), "k"});
+    input.insert({std::move(values), tuple.slots()[1]->type(), "q"});
+    return input;
+}
+
+TEST(MemTableQuantileStateTest, SharedChecksScaleWithAppendedRows) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_quantile_tables("rollup", fx));
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    size_t checks = 0;
+    sync->set_call_back(
+            "MemTable::quantile_ownership_check", [&](auto&&) { ++checks; }, &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    constexpr size_t batches = 64;
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+    for (int i = 0; i < batches; ++i) {
+        auto input = make_quantile_input(*fx.tuple, i, 33, 32);
+        TabletAddRowsPayload rows;
+        rows.row_idxs = {0};
+        for (auto* table : {fx.table.get(), fx.sibling.get()}) {
+            ASSERT_TRUE(table->insert(&input, rows).ok());
+            const auto usage = table->append_memory_usage();
+            EXPECT_EQ(table->write_memory_usage(), usage);
+            EXPECT_FALSE(table->need_agg(usage));
+            EXPECT_FALSE(table->need_flush(usage));
+        }
+    }
+    EXPECT_GE(checks, batches);
+    EXPECT_LE(checks, 6 * batches);
+    fx.sibling.reset();
+    EXPECT_GT(fx.table->task_memory_usage(), 0);
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, SiblingFlushChangesCapacity) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(MemTableQuantileStateTest, SiblingFlushChangesCapacity) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("sibling-read", fx));
+    const auto before = fx.load->consumption();
+    {
+        std::unique_ptr<Block> flush;
+        ASSERT_TRUE(fx.sibling->to_block(&flush).ok());
+        const auto& values =
+                assert_cast<const ColumnQuantileState&>(*flush->get_by_position(1).column);
+        EXPECT_GT(values.get_element(0).get_serialized_size(), 0);
+        EXPECT_EQ(0, fx.table->task_memory_usage());
+    }
+    fx.sibling.reset();
+    EXPECT_GT(fx.load->consumption(), before);
+    const auto grown = fx.load->consumption();
+    EXPECT_EQ(grown, fx.table->task_memory_usage());
+    // A new batch promotes the old holder into the writer's bounded estimate.
+    auto next = make_quantile_input(*fx.tuple, 1, 1, 2048);
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0};
+    ASSERT_TRUE(fx.table->insert(&next, rows).ok());
+    EXPECT_EQ(fx.table->write_memory_usage() + grown, fx.table->append_memory_usage());
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, FinalFoldReplacesFlushSample) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(MemTableQuantileStateTest, FinalFoldReplacesFlushSample) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_quantile_tables("fold", fx));
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+        TabletAddRowsPayload rows;
+        rows.row_idxs = {0};
+        // Release each batch before the next insert so the old sample contains
+        // folded-in exclusive bytes, not just weak references to input rows.
+        for (int i = 0; i < 24; ++i) {
+            auto input = make_quantile_input(*fx.tuple, 0, 4096, 2048);
+            ASSERT_TRUE(fx.table->insert(&input, rows).ok());
+        }
+    }
+    const auto before = fx.table->append_memory_usage() - fx.table->write_memory_usage();
+    auto writer = std::make_shared<MemTableWriter>(WriteRequest {});
+    writer->_is_init = true;
+    std::shared_ptr<MemTable> table = std::move(fx.table);
+    table->update_mem_type(MemType::FLUSH);
+    writer->_freezed_mem_tables.emplace_back(table);
+    MemTableMemoryLimiter limiter;
+    ASSERT_TRUE(limiter.init(1LL << 30).ok());
+    limiter.register_writer(writer);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load->write_tracker());
+    SCOPED_CONSUME_MEM_TRACKER(table->mem_tracker());
+    std::unique_ptr<Block> result;
+    ASSERT_TRUE(table->to_block(&result).ok());
+    ASSERT_EQ(1, result->rows());
+    const auto& value = assert_cast<const ColumnQuantileState&>(*result->get_by_position(1).column)
+                                .get_element(0);
+    const auto live = value.digest_memory().bytes;
+    ASSERT_GT(live, 0);
+    ASSERT_GT(before, live);
+    limiter.refresh_mem_tracker();
+    EXPECT_EQ(table->write_memory_usage() + live, limiter._flush_mem_usage);
+    EXPECT_EQ(live, table->task_memory_usage());
 }
 
 DORIS_TEST_CONFIG(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
@@ -1227,7 +1367,9 @@ DORIS_TEST_SUITE_CONFIG(MemTableAggStatePercentileTrackingTest) {
 TEST_F(MemTableAggStatePercentileTrackingTest, SerializedQuantileUnionStaysOnWriteTracker) {
     auto partial = [](double sample) {
         QuantileState state;
-        state.add_value(sample);
+        for (int i = 0; i < 4096; ++i) {
+            state.add_value(sample);
+        }
         auto encoded = ColumnString::create();
         VectorBufferWriter writer(*encoded);
         DataTypeQuantileState::serialize_as_stream(state, writer);
@@ -1242,7 +1384,23 @@ TEST_F(MemTableAggStatePercentileTrackingTest, SerializedQuantileUnionStaysOnWri
     TabletAddRowsPayload rows;
     rows.row_idxs = {0, 1};
     ASSERT_TRUE(table.insert(&bundle.input, rows).ok());
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    int merges = 0;
+    sync->set_call_back(
+            "QuantileState::merge:source_locked",
+            [&](auto&&) {
+                ++merges;
+                EXPECT_EQ(bundle.write_tracker.get(),
+                          thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker());
+                EXPECT_EQ(0, bundle.resource_ctx->memory_context()->mem_tracker()->consumption());
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
     table.shrink_memtable_by_agg();
+    EXPECT_EQ(1, merges);
+    EXPECT_EQ(0, table.task_memory_usage());
     ASSERT_EQ(1, table._row_in_blocks->size());
     EXPECT_EQ(bundle.mem_tracker->consumption(), table.memory_usage());
     const auto& result =

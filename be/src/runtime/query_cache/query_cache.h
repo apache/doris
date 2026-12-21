@@ -256,9 +256,11 @@ public:
         return LRUCachePolicy::reset_initial_capacity(adjust_weighted);
     }
 
-    // The manual tracker excludes allocator-owned digests. Use the same resident
-    // charge as eviction, or a cache full of expired digests can skip every sweep.
-    bool exceed_prune_limit() override { return get_usage() > CACHE_MIN_PRUNE_SIZE; }
+    // A replaced value can remain pinned but no longer resident. Conversely,
+    // resident digest allocations are not included in the manual tracker.
+    bool exceed_prune_limit() override {
+        return LRUCachePolicy::exceed_prune_limit() || get_usage() > CACHE_MIN_PRUNE_SIZE;
+    }
 
     void prune_all(bool force) override {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());

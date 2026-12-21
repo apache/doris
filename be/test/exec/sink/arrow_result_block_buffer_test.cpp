@@ -27,7 +27,9 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -48,6 +50,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exprs/vexpr_context.h"
@@ -59,6 +62,7 @@
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -428,6 +432,83 @@ TEST_F(ArrowResultBlockBufferTest, QuantileResultOnlyRetainedForSend) {
         EXPECT_EQ(0, tracker.peak_consumption());
         EXPECT_EQ(10, first.get_value_by_percentile(0.5));
     }
+}
+
+TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringOwnershipCopy) {
+    MockRuntimeState state;
+    auto input = quantile_result_block();
+    VExprContextSPtrs exprs {VExprContext::create_shared(
+            VSlotRef::create_shared(0, 0, -1, input->get_data_type(0), "q"))};
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    std::future<void> fetch;
+    sync->set_call_back(
+            "QuantileState::own_batch_digests:copy",
+            [&](auto&&) {
+                if (fetch.valid()) {
+                    return;
+                }
+                fetch = std::async(std::launch::async, [&] {
+                    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(buffer->mem_tracker());
+                    std::shared_ptr<Block> first;
+                    bool eos = false;
+                    ASSERT_TRUE(buffer->get_arrow_batch(&first, &eos).ok());
+                    ASSERT_NE(nullptr, first);
+                    EXPECT_EQ(2, first->rows());
+                    first.reset();
+                    ASSERT_TRUE(buffer->get_batch(ctx).ok());
+                });
+                EXPECT_EQ(std::future_status::ready, fetch.wait_for(std::chrono::seconds(10)));
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    ASSERT_TRUE(fetch.valid());
+    fetch.get();
+    EXPECT_EQ(1, calls);
+    EXPECT_EQ(1, result.packet_seq());
+    EXPECT_TRUE(buffer->_waiting_rpc.empty());
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+}
+
+TEST_F(ArrowResultBlockBufferTest, CancellationDuringOwnershipCopyDiscardsBatch) {
+    MockRuntimeState state;
+    auto input = quantile_result_block();
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    std::future<void> cancellation;
+    sync->set_call_back(
+            "QuantileState::own_batch_digests:copy",
+            [&](auto&&) {
+                if (!cancellation.valid()) {
+                    cancellation = std::async(std::launch::async, [&] {
+                        buffer->cancel(Status::Cancelled("cancel while copying"));
+                    });
+                    EXPECT_EQ(std::future_status::ready,
+                              cancellation.wait_for(std::chrono::seconds(10)));
+                }
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(buffer->mem_tracker());
+    EXPECT_TRUE(buffer->add_batch(&state, input).is<ErrorCode::CANCELLED>());
+    ASSERT_TRUE(cancellation.valid());
+    cancellation.get();
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_TRUE(buffer->_instance_rows_in_queue.empty());
 }
 
 TEST_F(ArrowResultBlockBufferTest, WaitingFetchReusesProcessedQuantile) {

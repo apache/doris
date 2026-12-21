@@ -36,6 +36,7 @@
 #include "exec/operator/streaming_agg_min_reduction.h"
 #include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "exprs/aggregate/aggregate_state_memory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/query_context.h"
@@ -504,6 +505,8 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
         }
 
         if (need_agg) {
+            ScopedAggregateStateMemory memory(_agg_arena_pool,
+                                              _aggregate_data_container->private_state_bytes);
             for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
                 RETURN_IF_ERROR(_aggregate_evaluators[i]->execute_batch_add(
                         in_block, p._offsets_of_aggregate_states[i], _places.data(),

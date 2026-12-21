@@ -188,7 +188,8 @@ Status MemTableWriter::write(const Block* block, const TabletAddRowsPayload& row
         return st;
     }
 
-    if (UNLIKELY(_mem_table->need_agg() && config::enable_shrink_memory)) {
+    auto usage = _mem_table->append_memory_usage();
+    if (UNLIKELY(_mem_table->need_agg(usage) && config::enable_shrink_memory)) {
         // Aggregation can replace the columns before row metadata allocation fails.
         // Discard the failed memtable while _lock still excludes pressure flushing.
         ASSIGN_STATUS_IF_CATCH_EXCEPTION(_mem_table->shrink_memtable_by_agg(), st);
@@ -196,8 +197,9 @@ Status MemTableWriter::write(const Block* block, const TabletAddRowsPayload& row
             _reset_mem_table();
             return st;
         }
+        usage = _mem_table->append_memory_usage();
     }
-    if (UNLIKELY(_mem_table->need_flush())) {
+    if (UNLIKELY(_mem_table->need_flush(usage))) {
         RETURN_IF_ERROR(_flush_memtable());
         if (memtable_flushed != nullptr) {
             *memtable_flushed = true;

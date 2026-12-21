@@ -192,9 +192,11 @@ public:
 
     void shrink_memtable_by_agg();
 
-    bool need_flush() const;
+    size_t append_memory_usage() const;
+    bool need_flush(size_t usage) const;
+    bool need_flush() const { return need_flush(memory_usage()); }
 
-    bool need_agg() const;
+    bool need_agg(size_t usage) const;
 
     Status to_block(std::unique_ptr<Block>* res);
 
@@ -253,7 +255,7 @@ private:
     std::shared_ptr<MemTracker> _mem_tracker;
     struct QuantileMemory;
     std::unique_ptr<QuantileMemory> _quantile_memory;
-    void _track_quantiles(size_t first_row);
+    void _track_quantiles(size_t first_row, bool final = false);
 
     // Only the rows will be inserted into block can allocate memory from _arena.
     // In this way, we can make MemTable::memory_usage() to be more accurate, and eventually

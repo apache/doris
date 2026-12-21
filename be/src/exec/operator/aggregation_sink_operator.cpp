@@ -27,6 +27,7 @@
 #include "exec/operator/operator.h"
 #include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "exprs/aggregate/aggregate_state_memory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
@@ -292,6 +293,8 @@ Status AggSinkLocalState::_destroy_agg_status(AggregateDataPtr data) {
 
 template <bool limit, bool for_spill>
 Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
+    ScopedAggregateStateMemory memory(_shared_state->agg_arena_pool,
+                                      _shared_state->aggregate_data_container->private_state_bytes);
     SCOPED_TIMER(_merge_timer);
 
     size_t key_size = Base::_shared_state->probe_expr_ctxs.size();
@@ -474,6 +477,8 @@ Status AggSinkLocalState::_execute_with_serialized_key(Block* block) {
 
 template <bool limit>
 Status AggSinkLocalState::_execute_with_serialized_key_helper(Block* block) {
+    ScopedAggregateStateMemory memory(_shared_state->agg_arena_pool,
+                                      _shared_state->aggregate_data_container->private_state_bytes);
     SCOPED_TIMER(_build_timer);
     DCHECK(!Base::_shared_state->probe_expr_ctxs.empty());
 

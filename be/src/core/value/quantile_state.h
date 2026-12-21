@@ -80,6 +80,9 @@ public:
         std::shared_ptr<OtherViews> others;
     };
 
+    // Includes the control block allocated alongside one cached digest.
+    static size_t cache_holder_bytes();
+
     // Check whether the compact byte total of all distinct native digests fits
     // the remaining entry budget without copying any digest buffers.
     static bool cache_digests_fit(const std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
@@ -93,7 +96,7 @@ public:
 
     // Observe retained capacity without pinning the digest or forcing a COW detach.
     struct DigestMemory {
-        std::weak_ptr<void> holder;
+        std::weak_ptr<std::atomic<size_t>> holder;
         size_t bytes = 0;
     };
     DigestMemory digest_memory() const;
