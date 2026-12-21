@@ -82,7 +82,8 @@ public final class SqlCacheMetadataVersions {
             capturedBeforeChange &= start == changes.get();
         }
 
-        private void capture(AtomicLong version) {
+        /** Record the first observed revision, before consulting the corresponding metadata. */
+        public void capture(AtomicLong version) {
             dependencies.putIfAbsent(version, version.get());
         }
 

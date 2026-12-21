@@ -236,6 +236,78 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
     }
 
     @Test
+    void matchCacheTracksMissingUdfsInBothScopes() {
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        String db = connectContext.getDatabase();
+        String name = "match_any";
+        String predicate = "MaTcH_AnY(body, 'app', '{\"search_analyzer\":\"standard\"}')";
+        SqlCacheContext builtin = plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow();
+        SqlCacheContext unrelated = plan("body MATCH 'app'").getStatementContext().getSqlCacheContext().orElseThrow();
+        Assertions.assertTrue(builtin.supportSqlCache());
+        Assertions.assertTrue(builtin.metadataVersionsMatch());
+        AliasUdf alias = new AliasUdf(name, List.of(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
+                new NereidsParser().parseExpression("starts_with(concat(x,y,z),'banana')"),
+                List.of("x", "y", "z"), connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+        AliasUdfBuilder builder = new AliasUdfBuilder(alias);
+        String otherDb = db + "_other";
+        try {
+            registry.addUdf(otherDb, name, builder);
+            Assertions.assertTrue(builtin.metadataVersionsMatch());
+            registry.addUdf(null, name, builder);
+            // The same dependency check protects both a hit and a query publishing after CREATE.
+            Assertions.assertFalse(builtin.metadataVersionsMatch());
+            Assertions.assertTrue(unrelated.metadataVersionsMatch());
+            registry.dropUdf(null, name, alias.getArgTypes(), false);
+            Assertions.assertFalse(builtin.metadataVersionsMatch());
+
+            SqlCacheContext fresh = plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow();
+            Assertions.assertTrue(fresh.metadataVersionsMatch());
+            registry.addUdf(db, name, builder);
+            Assertions.assertFalse(fresh.metadataVersionsMatch());
+            Assertions.assertTrue(unrelated.metadataVersionsMatch());
+        } finally {
+            registry.dropUdf(db, name, alias.getArgTypes(), false);
+            registry.dropUdf(null, name, alias.getArgTypes(), false);
+            registry.dropUdfByDb(otherDb);
+        }
+    }
+
+    @Test
+    void droppingLocalOverloadCanExposeGlobalMatch() {
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        String db = connectContext.getDatabase();
+        String name = "match_all";
+        String predicate = "match_all(body, 'app', '{\"search_analyzer\":\"standard\"}')";
+        AliasUdf global = new AliasUdf(name, List.of(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
+                new NereidsParser().parseExpression("starts_with(concat(x,y,z),'banana')"),
+                List.of("x", "y", "z"), connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+        AliasUdf local = new AliasUdf(name, List.of(StringType.INSTANCE),
+                new NereidsParser().parseExpression("lower(x)"),
+                List.of("x"), connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+        registry.addUdf(null, name, new AliasUdfBuilder(global));
+        try {
+            // The first non-empty scope wins even if none of its overloads has the requested arity.
+            for (boolean dropDatabase : List.of(false, true)) {
+                registry.addUdf(db, name, new AliasUdfBuilder(local));
+                NereidsPlanner planner = plan(predicate);
+                Assertions.assertTrue(planner.getStatementContext().hasSearchAnalyzerOptions());
+                SqlCacheContext cache = planner.getStatementContext().getSqlCacheContext().orElseThrow();
+                Assertions.assertTrue(cache.metadataVersionsMatch());
+                if (dropDatabase) {
+                    registry.dropUdfByDb(db);
+                } else {
+                    registry.dropUdf(db, name, local.getArgTypes(), false);
+                }
+                Assertions.assertFalse(cache.metadataVersionsMatch());
+                Assertions.assertTrue(plan(predicate).getStatementContext().hasAliasUdf());
+            }
+        } finally {
+            registry.dropUdf(db, name, local.getArgTypes(), false);
+            registry.dropUdf(null, name, global.getArgTypes(), false);
+        }
+    }
+
+    @Test
     void customPolicyVetoesAnOtherwiseCacheableQuery() {
         assertCacheable("body MATCH 'app'", true);
         for (String predicate : List.of(MATCH, SEARCH)) {
