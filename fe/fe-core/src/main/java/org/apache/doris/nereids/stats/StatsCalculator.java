@@ -35,6 +35,11 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -142,6 +147,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisManager;
+import org.apache.doris.statistics.analysis.ColStatsMeta;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.cache.StatisticsCache.OlapTableStatistics;
 import org.apache.doris.statistics.model.ColumnStatistic;
@@ -1433,12 +1439,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      */
     public Statistics computeCatalogRelation(CatalogRelation catalogRelation) {
         StatisticsBuilder builder = new StatisticsBuilder();
-        double tableRowCount = catalogRelation.getTable().getRowCount();
         // for FeUt, use ColumnStatistic.UNKNOWN
         if (!FeConstants.enableInternalSchemaDb
                 || ConnectContext.get() == null
                 || ConnectContext.get().getState().isInternal()) {
-            builder.setRowCount(Math.max(1, tableRowCount));
+            builder.setRowCount(Math.max(1, catalogRelation.getTable().getRowCount()));
             for (Slot slot : catalogRelation.getOutput()) {
                 builder.putColumnStatistics(slot, ColumnStatistic.UNKNOWN);
             }
@@ -1446,6 +1451,17 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             return builder.build();
         }
 
+        boolean useStats = ConnectContext.get().getSessionVariable().enableStats
+                && !ConnectContext.get().getState().isPlanWithUnKnownColumnStats();
+        ConnectorSnapshotStatistics snapshot = useStats
+                ? snapshotStatistics(catalogRelation) : ConnectorSnapshotStatistics.EMPTY;
+        TableIf table = catalogRelation.getTable();
+        TableStatsMeta meta = snapshot.columnNdvs().isEmpty() ? null
+                : Env.getCurrentEnv().getAnalysisManager().findTableStatsStatus(table.getId());
+        if (meta != null && meta.userInjected) {
+            snapshot = ConnectorSnapshotStatistics.EMPTY;
+        }
+        double tableRowCount = snapshot.rowCount() > 0 ? snapshot.rowCount() : table.getRowCount();
         List<Slot> output = catalogRelation.getOutput();
         ImmutableSet.Builder<SlotReference> slotSetBuilder = ImmutableSet.builderWithExpectedSize(output.size());
         for (Slot slot : output) {
@@ -1455,25 +1471,69 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         }
         Set<SlotReference> slotSet = slotSetBuilder.build();
         if (tableRowCount <= 0) {
-            tableRowCount = 1;
             // try to get row count from col stats
             for (SlotReference slot : slotSet) {
                 ColumnStatistic cache = getColumnStatsFromTableCache(catalogRelation, slot);
                 tableRowCount = Math.max(cache.count, tableRowCount);
             }
+            if (tableRowCount <= 1) {
+                // The fallback population of one row cannot support a meaningful snapshot NDV.
+                snapshot = ConnectorSnapshotStatistics.EMPTY;
+                tableRowCount = 1;
+            }
         }
         for (SlotReference slot : slotSet) {
-            ColumnStatistic cache;
-            if (ConnectContext.get() != null && ! ConnectContext.get().getSessionVariable().enableStats) {
-                cache = ColumnStatistic.UNKNOWN;
-            } else {
-                cache = getColumnStatsFromTableCache(catalogRelation, slot);
+            ColumnStatistic cache = useStats ? getColumnStatsFromTableCache(catalogRelation, slot)
+                    : ColumnStatistic.UNKNOWN;
+            ColumnStatisticBuilder column = new ColumnStatisticBuilder(cache, tableRowCount);
+            if (!snapshot.columnNdvs().isEmpty()) {
+                column = applySnapshotNdv(column, slot, snapshot, meta, table);
             }
-            ColumnStatisticBuilder colStatsBuilder = new ColumnStatisticBuilder(cache, tableRowCount);
-            builder.putColumnStatistics(slot, colStatsBuilder.build());
+            builder.putColumnStatistics(slot, column.build());
         }
         checkIfUnknownStatsUsedAsKey(builder);
         return builder.setRowCount(tableRowCount).build();
+    }
+
+    private static ColumnStatisticBuilder applySnapshotNdv(ColumnStatisticBuilder column, SlotReference slot,
+            ConnectorSnapshotStatistics snapshot, TableStatsMeta meta, TableIf table) {
+        Column source = slot.getOriginalColumn().orElse(null);
+        if (source == null || StatisticsUtil.isUnsupportedType(source.getType())) {
+            return column;
+        }
+        ColumnNdv estimate = snapshot.columnNdvs().get(source.getUniqueId());
+        if (estimate == null) {
+            return column;
+        }
+        if (column.isUnknown()) {
+            column = new ColumnStatisticBuilder(column.getCount());
+            column.normalizeAvgSizeByte(slot.getDataType());
+        } else {
+            // External ANALYZE uses the table name as the index name. An unknown collection time cannot
+            // establish that the snapshot estimate is newer.
+            ColStatsMeta analyzed = meta == null ? null : meta.findColumnStatsMeta(table.getName(), slot.getName());
+            long collectedAt = analyzed == null ? 0 : analyzed.updatedTime;
+            if (collectedAt <= 0 || collectedAt >= estimate.sourceTimestampMillis()) {
+                return column;
+            }
+        }
+        // Downstream selectivity uses the original NDV too. Rebuild it without mutating the cache.
+        return column.setNdv(Math.min(estimate.ndv(), column.getCount())).setOriginal(null);
+    }
+
+    private static ConnectorSnapshotStatistics snapshotStatistics(CatalogRelation relation) {
+        // A self-join can pin different versions of the same table in the same statement.
+        Optional<MvccSnapshot> pin;
+        if (relation instanceof LogicalFileScan scan) {
+            pin = MvccUtil.getSnapshotFromContext(scan.getTable(), scan.getTableSnapshot(), scan.getScanParams());
+        } else if (relation instanceof PhysicalFileScan scan) {
+            pin = MvccUtil.getSnapshotFromContext(scan.getTable(), scan.getTableSnapshot(), scan.getScanParams());
+        } else {
+            return ConnectorSnapshotStatistics.EMPTY;
+        }
+        return pin.filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(value -> ((PluginDrivenMvccSnapshot) value).getConnectorSnapshot().getStatistics())
+                .orElse(ConnectorSnapshotStatistics.EMPTY);
     }
 
     /**

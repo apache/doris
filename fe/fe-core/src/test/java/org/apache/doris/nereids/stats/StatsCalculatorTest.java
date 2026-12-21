@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -28,8 +29,16 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.mvcc.MvccReadSelector;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
@@ -51,12 +60,14 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -64,6 +75,7 @@ import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.analysis.AnalysisManager;
+import org.apache.doris.statistics.analysis.ColStatsMeta;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.cache.StatisticsCache;
 import org.apache.doris.statistics.model.ColumnStatistic;
@@ -101,6 +113,94 @@ public class StatsCalculatorTest {
                 new LogicalProperties(Collections::emptyList, () -> DataTrait.EMPTY_TRAIT));
         group.getLogicalExpressions().remove(0);
         return group;
+    }
+
+    @Test
+    public void fileScanUsesSnapshotNdvsByColumnId() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext ctx = new ConnectContext();
+        ctx.setThreadLocalInfo();
+        ctx.setStatementContext(new StatementContext());
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            StatisticsCache cache = Mockito.mock(StatisticsCache.class);
+            AnalysisManager manager = Mockito.mock(AnalysisManager.class);
+            Mockito.when(env.getStatisticsCache()).thenReturn(cache);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+            DatabaseIf db = Mockito.mock(DatabaseIf.class);
+            Mockito.when(db.getCatalog()).thenReturn(Mockito.mock(CatalogIf.class));
+            Mockito.when(table.getDatabase()).thenReturn(db);
+            Mockito.when(table.getName()).thenReturn("t");
+            Mockito.when(table.getRowCount()).thenReturn(100L);
+            LogicalFileScan scan = Mockito.mock(LogicalFileScan.class);
+            Mockito.when(scan.getTable()).thenReturn(table);
+            Column column = new Column("k", PrimitiveType.INT);
+            column.setUniqueId(7);
+            SlotReference slot = SlotReference.fromColumn(new ExprId(1), table, column, List.of("t"));
+            Mockito.when(scan.getOutput()).thenReturn(List.of(slot));
+            ColumnStatistic analyzed = new ColumnStatisticBuilder(100).setNdv(8).setNumNulls(3)
+                    .setMinValue(1).setMaxValue(90).setAvgSizeByte(4).build();
+            Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(analyzed);
+            TableStatsMeta meta = Mockito.mock(TableStatsMeta.class);
+            Mockito.when(manager.findTableStatsStatus(0)).thenReturn(meta);
+            ColStatsMeta collected = Mockito.mock(ColStatsMeta.class);
+            collected.updatedTime = 1000;
+            Mockito.when(meta.findColumnStatsMeta("t", "k")).thenReturn(collected);
+            StatsCalculator calculator = new StatsCalculator(null);
+            Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+
+            ConnectorSnapshotStatistics stats = new ConnectorSnapshotStatistics(100,
+                    Map.of(7, new ColumnNdv(40, 2000), 8, new ColumnNdv(90, 2000)));
+            ctx.getStatementContext().setSnapshot(new MvccTableInfo(table), PluginDrivenMvccSnapshot.deferred(
+                    ConnectorMvccSnapshot.builder().snapshotId(1).statistics(stats).build()));
+            ColumnStatistic merged = calculator.computeCatalogRelation(scan).findColumnStatistics(slot);
+            Assertions.assertEquals(40, merged.ndv);
+            Assertions.assertEquals(40, merged.original.ndv);
+            Assertions.assertEquals(8, analyzed.ndv);
+            Assertions.assertEquals(3, merged.numNulls);
+            Assertions.assertEquals(90, merged.maxValue);
+            Assertions.assertEquals(4, merged.avgSizeByte);
+            for (long time : List.of(2000L, 3000L, 0L)) {
+                collected.updatedTime = time;
+                Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+            }
+            collected.updatedTime = 1000;
+            meta.userInjected = true;
+            Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+            meta.userInjected = false;
+            Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(ColumnStatistic.UNKNOWN);
+            Mockito.when(table.getRowCount()).thenReturn(-1L);
+            ColumnStatistic only = calculator.computeCatalogRelation(scan).findColumnStatistics(slot);
+            Assertions.assertFalse(only.isUnKnown);
+            Assertions.assertEquals(40, only.ndv);
+            Assertions.assertEquals(100, only.count);
+
+            // The same table at another version has a smaller population and its own NDV cap.
+            PhysicalFileScan historical = Mockito.mock(PhysicalFileScan.class);
+            Optional<TableSnapshot> version = Optional.of(TableSnapshot.versionOf("2"));
+            Mockito.when(historical.getTable()).thenReturn(table);
+            Mockito.when(historical.getTableSnapshot()).thenReturn(version);
+            Mockito.when(historical.getOutput()).thenReturn(List.of(slot));
+            String key = MvccReadSelector.of(version, Optional.empty()).getKey();
+            ConnectorSnapshotStatistics older = new ConnectorSnapshotStatistics(20, Map.of(7, new ColumnNdv(25, 500)));
+            ctx.getStatementContext().setSnapshot(new MvccTableInfo(table, key), PluginDrivenMvccSnapshot.deferred(
+                    ConnectorMvccSnapshot.builder().snapshotId(2).statistics(older).build()));
+            Assertions.assertEquals(20, calculator.computeCatalogRelation(historical).findColumnStatistics(slot).ndv);
+            Assertions.assertEquals(40, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+
+            ctx.getSessionVariable().enableStats = false;
+            Assertions.assertTrue(calculator.computeCatalogRelation(scan).findColumnStatistics(slot).isUnKnown);
+            ctx.getSessionVariable().enableStats = true;
+            ctx.getState().setPlanWithUnKnownColumnStats(true);
+            Assertions.assertTrue(calculator.computeCatalogRelation(scan).findColumnStatistics(slot).isUnKnown);
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

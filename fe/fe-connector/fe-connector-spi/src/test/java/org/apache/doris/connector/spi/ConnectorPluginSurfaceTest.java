@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 53 adds query-wide BLOB resource binding on top of the view dialect write API.
-        Assertions.assertEquals("53.0", version.getProperty("api.version"));
+        // Major 54 adds snapshot-scoped optimizer estimates.
+        Assertions.assertEquals("54.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -144,6 +144,8 @@ public class ConnectorPluginSurfaceTest {
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
+            org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.class,
+            org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
             ConnectorScanPlanProvider.class,
