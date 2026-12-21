@@ -48,6 +48,12 @@ CacheResult* QueryCacheHandle::get_cache_result() {
     return &((QueryCache::CacheValue*)(result_ptr))->result;
 }
 
+bool QueryCacheHandle::has_digests() const {
+    DCHECK(_handle);
+    auto* value = reinterpret_cast<LRUHandle*>(_handle)->value;
+    return static_cast<const QueryCache::CacheValue*>(value)->digest_bytes != nullptr;
+}
+
 int64_t QueryCacheHandle::get_cache_version() {
     DCHECK(_handle);
     auto result_ptr = reinterpret_cast<LRUHandle*>(_handle)->value;
@@ -80,7 +86,7 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     // A disabled BE uses a dummy LRU, and an entry larger than its target shard
     // can never be retained. Skip before staging blocks or copying digests.
     const size_t shard_max = max_entry_charge(key);
-    if (shard_max == 0 || entry_max_bytes <= 0 || cache_size < 0 || cache_size > entry_max_bytes) {
+    if (shard_max == 0 || entry_max_bytes <= 0 || cache_size < 0) {
         return Status::OK();
     }
     const size_t effective_max_bytes = std::min(static_cast<size_t>(entry_max_bytes), shard_max);
@@ -98,14 +104,12 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
     }
 
     CacheResult cache_result;
-    // Incremental refresh copies pinned cache rows. Share their pending views while
-    // staging, before own_cache_digests replaces them with independent snapshots.
-    QuantileState::CacheViews staging_views;
+    // Staging shares the input holders. Only own_cache_digests copies their buffers.
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());
         ScopedMutableBlock scoped_mutable_block(cache_result.back().get());
         auto& mutable_block = scoped_mutable_block.mutable_block();
-        RETURN_IF_ERROR(staging_views.merge(mutable_block, *block_data));
+        RETURN_IF_ERROR(mutable_block.merge(*block_data));
     }
 
     // Charge each retained digest once to the entry, including aliases across blocks.

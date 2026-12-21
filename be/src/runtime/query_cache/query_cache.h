@@ -89,6 +89,8 @@ public:
 
     CacheResult* get_cache_result();
 
+    bool has_digests() const;
+
     int64_t get_cache_version();
 
     // How many incremental merges have been accumulated on this entry since the

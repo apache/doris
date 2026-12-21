@@ -34,7 +34,9 @@
 
 #include "cloud/config.h"
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/metrics/doris_metrics.h"
+#include "common/status.h"
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_file.h"
@@ -311,7 +313,8 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
     {
         //lookup
         std::unique_ptr<QueryCacheHandle> handle = std::make_unique<QueryCacheHandle>();
-        EXPECT_TRUE(query_cache->lookup(cache_key, 42, handle.get()));
+        ASSERT_TRUE(query_cache->lookup(cache_key, 42, handle.get()));
+        EXPECT_FALSE(handle->has_digests());
         EXPECT_TRUE(ColumnHelper::block_equal(
                 *handle->get_cache_result()->back(),
                 ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5})));
@@ -328,6 +331,21 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
         EXPECT_EQ(handle2.get_cache_slot_orders()->size(), 3);
         EXPECT_EQ(handle2.get_cache_version(), 42);
     }
+}
+
+// A fresh source for each hit, even when the lookup returns the same cached block.
+static Block read_cache_hit(const Block& cached) {
+    auto output = MutableBlock::build_mutable_block(cached.clone_empty());
+    THROW_IF_ERROR(output.merge(cached));
+    QuantileState::CacheViews views;
+    views.prepare(output);
+    return output.to_block();
+}
+
+static QuantileState first_hit_row(const Block& cached) {
+    auto output = read_cache_hit(cached);
+    return assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column)
+            .get_element(0);
 }
 
 DORIS_TEST_CONFIG(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
@@ -394,20 +412,24 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
         {
             QueryCacheHandle handle;
             ASSERT_TRUE(cache->lookup("quantiles", 1, &handle));
+            ASSERT_TRUE(handle.has_digests());
+            const auto& cached = *handle.get_cache_result()->front();
             const auto& cached_row =
-                    assert_cast<const ColumnQuantileState&>(
-                            *handle.get_cache_result()->front()->get_by_position(0).column)
+                    assert_cast<const ColumnQuantileState&>(*cached.get_by_position(0).column)
                             .get_element(0);
-            retained = cached_row;
-            unread = cached_row;
-            // Copying pending snapshots charges the tracked reader-local views before any read.
-            const auto reader_views_bytes = reader->consumption();
-            EXPECT_GT(reader_views_bytes, 0);
+            // Plain copies (including incremental staging) keep the snapshot.
+            QuantileState copy_of_snapshot = cached_row;
+            EXPECT_EQ(cached_row._tdigest_ptr, copy_of_snapshot._tdigest_ptr);
+            retained = first_hit_row(cached);
+            unread = first_hit_row(cached);
+            EXPECT_NE(retained._tdigest_ptr, cached_row._tdigest_ptr);
+            EXPECT_NE(retained._tdigest_ptr, unread._tdigest_ptr);
+            EXPECT_EQ(0, reader->consumption());
             // First read materializes the reader-local view once under `reader`, leaving
             // the cache snapshot fixed; subsequent reads reuse it without extra allocation.
             EXPECT_EQ(4095, retained.get_value_by_percentile(1));
             const auto reader_after_first_read = reader->consumption();
-            EXPECT_GT(reader_after_first_read, reader_views_bytes);
+            EXPECT_GT(reader_after_first_read, 0);
             std::vector<uint8_t> serialized(retained.get_serialized_size());
             EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
             EXPECT_EQ(expected, serialized);
@@ -505,7 +527,7 @@ TEST_F(QueryCacheTest, DistinctSmallSnapshotBudget) {
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "processed-hit");
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
     reader->set_limit(1);
-    QuantileState copy = cached;
+    QuantileState copy = first_hit_row(*hit.get_cache_result()->front());
     EXPECT_EQ(0, copy.get_value_by_percentile(0));
     EXPECT_EQ(cached._tdigest_ptr, copy._tdigest_ptr);
     EXPECT_EQ(0, reader->consumption());
@@ -642,6 +664,28 @@ TEST_F(QueryCacheTest, SkipOverBudgetMultiDigestBeforeAllocation) {
     EXPECT_EQ(baseline, tracker->consumption());
 }
 
+static void verify_refreshed_array_aliases(const Block& previous, const Block& cached,
+                                           size_t aliases) {
+    auto rows = [](const Block& block) -> const ColumnQuantileState& {
+        const auto& column = *block.get_by_position(0).column;
+        const auto& nested = assert_cast<const ColumnArray&>(column).get_data();
+        return assert_cast<const ColumnQuantileState&>(
+                assert_cast<const ColumnNullable&>(nested).get_nested_column());
+    };
+    const auto& refreshed = rows(cached);
+    ASSERT_EQ(aliases, refreshed.size());
+    EXPECT_EQ(refreshed.get_element(0)._tdigest_ptr,
+              refreshed.get_element(aliases - 1)._tdigest_ptr);
+    EXPECT_NE(refreshed.get_element(0)._tdigest_ptr, rows(previous).get_element(0)._tdigest_ptr);
+
+    // The reader also has to find pending aliases under Array(Nullable(...)).
+    auto output = read_cache_hit(cached);
+    const auto& hits = rows(output);
+    ASSERT_EQ(aliases, hits.size());
+    EXPECT_NE(hits.get_element(0)._tdigest_ptr, refreshed.get_element(0)._tdigest_ptr);
+    EXPECT_EQ(hits.get_element(0)._tdigest_ptr, hits.get_element(aliases - 1)._tdigest_ptr);
+}
+
 DORIS_TEST_CONFIG(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
@@ -674,7 +718,7 @@ TEST_F(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
     const auto stored = tracker->consumption();
     ASSERT_GT(stored, baseline);
     {
-        // Allow another entry and scratch space for a single view, not 512 temporary views.
+        // Allow one more snapshot and bounded staging space for all 512 aliases.
         const auto limit = tracker->limit();
         Defer restore {[&] { tracker->set_limit(limit); }};
         tracker->set_limit(stored + (stored - baseline) + 4096);
@@ -688,17 +732,8 @@ TEST_F(QueryCacheTest, IncrementalRefreshReusesPendingArrayAliases) {
     QueryCacheHandle updated;
     ASSERT_TRUE(cache->lookup("array", 2, &updated));
     EXPECT_EQ(charge, updated.get_cache_total_bytes());
-    auto rows = [](QueryCacheHandle& handle) -> const ColumnQuantileState& {
-        const auto& column = *handle.get_cache_result()->front()->get_by_position(0).column;
-        const auto& nested = assert_cast<const ColumnArray&>(column).get_data();
-        return assert_cast<const ColumnQuantileState&>(
-                assert_cast<const ColumnNullable&>(nested).get_nested_column());
-    };
-    const auto& refreshed = rows(updated);
-    ASSERT_EQ(aliases, refreshed.size());
-    EXPECT_EQ(refreshed.get_element(0)._tdigest_ptr,
-              refreshed.get_element(aliases - 1)._tdigest_ptr);
-    EXPECT_NE(refreshed.get_element(0)._tdigest_ptr, rows(old).get_element(0)._tdigest_ptr);
+    verify_refreshed_array_aliases(*old.get_cache_result()->front(),
+                                   *updated.get_cache_result()->front(), aliases);
     EXPECT_EQ(2 * (stored - baseline), tracker->consumption() - baseline);
 }
 
@@ -826,13 +861,11 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
 
     QueryCacheHandle handle;
     ASSERT_TRUE(cache->lookup("pending-union", 1, &handle));
-    const auto& cached_group =
-            assert_cast<const ColumnQuantileState&>(
-                    *handle.get_cache_result()->front()->get_by_position(0).column)
-                    .get_element(0);
+    const auto& cached = *handle.get_cache_result()->front();
 
     // Hit without an intervening read preserves pending samples.
-    const auto [hit_median, hit_bytes] = union_median_and_bytes(cached_group, singleton, false);
+    const auto [hit_median, hit_bytes] =
+            union_median_and_bytes(first_hit_row(cached), singleton, false);
     EXPECT_DOUBLE_EQ(miss_median, hit_median);
     EXPECT_EQ(miss_bytes, hit_bytes);
 
@@ -840,23 +873,22 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
     const auto [miss_read_median, miss_read_bytes] = union_median_and_bytes(group, singleton, true);
     EXPECT_DOUBLE_EQ(4094.5, miss_read_median);
     const auto [hit_read_median, hit_read_bytes] =
-            union_median_and_bytes(cached_group, singleton, true);
+            union_median_and_bytes(first_hit_row(cached), singleton, true);
     EXPECT_DOUBLE_EQ(miss_read_median, hit_read_median);
     EXPECT_EQ(miss_read_bytes, hit_read_bytes);
 
     // A later independent hit without a preceding read still observes the pending snapshot.
     const auto [second_hit_median, second_hit_bytes] =
-            union_median_and_bytes(cached_group, singleton, false);
+            union_median_and_bytes(first_hit_row(cached), singleton, false);
     EXPECT_DOUBLE_EQ(miss_median, second_hit_median);
     EXPECT_EQ(miss_bytes, second_hit_bytes);
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
-static void run_concurrent_read_and_merge(const QuantileState& cached_group,
-                                          const QuantileState& singleton,
+static void run_concurrent_read_and_merge(const Block& cached, const QuantileState& singleton,
                                           const std::shared_ptr<MemTrackerLimiter>& reader) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-    QuantileState view = cached_group;
+    QuantileState view = first_hit_row(cached);
     QuantileState sibling_view = view;
     QuantileState batch_copy = view;
 
@@ -951,13 +983,10 @@ TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheView) {
 
     QueryCacheHandle handle;
     ASSERT_TRUE(cache->lookup("concurrent-view", 1, &handle));
-    const auto& cached_group =
-            assert_cast<const ColumnQuantileState&>(
-                    *handle.get_cache_result()->front()->get_by_position(0).column)
-                    .get_element(0);
+    const auto& cached = *handle.get_cache_result()->front();
 
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "conc-reader");
-    ASSERT_NO_FATAL_FAILURE(run_concurrent_read_and_merge(cached_group, singleton, reader));
+    ASSERT_NO_FATAL_FAILURE(run_concurrent_read_and_merge(cached, singleton, reader));
     EXPECT_EQ(0, reader->consumption());
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
@@ -1015,9 +1044,7 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
         {
             QueryCacheHandle handle;
             ASSERT_TRUE(cache->lookup("replace", 2, &handle));
-            retained = assert_cast<const ColumnQuantileState&>(
-                               *handle.get_cache_result()->front()->get_by_position(0).column)
-                               .get_element(0);
+            retained = first_hit_row(*handle.get_cache_result()->front());
         }
         // Shrinking capacity releases the second digest, but the first survives.
         const int64_t held = 4096 * sizeof(Centroid) + QuantileState::cache_holder_bytes();

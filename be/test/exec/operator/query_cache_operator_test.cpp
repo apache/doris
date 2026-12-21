@@ -1483,31 +1483,29 @@ TEST_F(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses_once) {
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
-DORIS_TEST_CONFIG(QueryCacheOperatorTest, PendingAliasesFitSingleViewBudget) {
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, PendingAliasesShareOneLazyView) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
-TEST_F(QueryCacheOperatorTest, PendingAliasesFitSingleViewBudget) {
+TEST_F(QueryCacheOperatorTest, PendingAliasesShareOneLazyView) {
     constexpr size_t rows = 512;
     ASSERT_NO_FATAL_FAILURE(init_pending_hit({rows}));
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "aliased-hit");
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
     const auto& cached = assert_cast<const ColumnQuantileState&>(
             *source_local_state->_hit_cache_results->front()->get_by_position(0).column);
-    {
-        QuantileState one_view = cached.get_element(0);
-        ASSERT_GT(reader->consumption(), 0);
-        reader->set_limit(cached.allocated_bytes() + reader->consumption());
-    }
-    ASSERT_EQ(0, reader->consumption());
+    reader->set_limit(cached.allocated_bytes());
     Block output;
     bool eos = false;
     auto st = source->get_block(state.get(), &output, &eos);
     ASSERT_TRUE(st.ok()) << st;
     ASSERT_EQ(rows, output.rows());
     const auto& hits = assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
-    EXPECT_EQ(hits.get_element(0)._tdigest_ptr, hits.get_element(rows - 1)._tdigest_ptr);
-    EXPECT_EQ(reader->peak_consumption(), reader->consumption());
+    EXPECT_NE(cached.get_element(0)._tdigest_ptr, hits.get_element(0)._tdigest_ptr);
+    for (size_t i = 1; i < rows; ++i) {
+        EXPECT_EQ(hits.get_element(0)._tdigest_ptr, hits.get_element(i)._tdigest_ptr);
+    }
+    EXPECT_EQ(0, reader->peak_consumption());
     output.clear();
     EXPECT_EQ(0, reader->consumption());
 }
@@ -1559,14 +1557,11 @@ TEST_F(QueryCacheOperatorTest, InterleavedAliasesOutliveFirstBlock) {
     output.clear();
     EXPECT_TRUE(even.expired());
     EXPECT_TRUE(odd.expired());
-    // allocate_shared returns the tracked control blocks only after the last weak reference.
-    even.reset();
-    odd.reset();
+    // The weak references do not keep centroid buffers alive.
     EXPECT_EQ(0, reader->consumption());
 }
 
-DORIS_TEST_CONFIG(QueryCacheOperatorTest,
-                  test_distinct_pending_hits_track_views_without_alias_map) {
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, DistinctPendingHitsAllocateBuffersOnFirstRead) {
     config::mem_tracker_consume_min_size_bytes = 1;
     config::crash_in_memory_tracker_inaccurate = true;
 }
@@ -1595,7 +1590,7 @@ static Status insert_distinct_pending_quantile_entry(
     return cache->insert(cache_key, version, to_cache, {0}, block_bytes);
 }
 
-TEST_F(QueryCacheOperatorTest, test_distinct_pending_hits_track_views_without_alias_map) {
+TEST_F(QueryCacheOperatorTest, DistinctPendingHitsAllocateBuffersOnFirstRead) {
     auto quantile_type = std::make_shared<DataTypeQuantileState>();
     auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
 
@@ -1631,14 +1626,19 @@ TEST_F(QueryCacheOperatorTest, test_distinct_pending_hits_track_views_without_al
         bool eos = false;
         ASSERT_TRUE(source->get_block(state.get(), &hit_block, &eos).ok());
         ASSERT_EQ(hit_block.rows(), kGroups);
-        // Retained cache-hit views must be charged to the reader before any scalar read,
-        // and distinct groups must not build a temporary DorisMap tree (peak == live).
-        EXPECT_GT(reader->consumption(), 0);
-        EXPECT_EQ(reader->peak_consumption(), reader->consumption());
+        EXPECT_EQ(0, reader->peak_consumption());
+        const auto& hits =
+                assert_cast<const ColumnQuantileState&>(*hit_block.get_by_position(0).column);
+        EXPECT_DOUBLE_EQ(0, hits.get_element(0).get_value_by_percentile(0));
+        const auto one_read = reader->consumption();
+        EXPECT_GT(one_read, 0);
+        EXPECT_DOUBLE_EQ(33, hits.get_element(0).get_value_by_percentile(1));
+        EXPECT_EQ(one_read, reader->consumption());
+        EXPECT_DOUBLE_EQ(100, hits.get_element(1).get_value_by_percentile(0));
+        EXPECT_GT(reader->consumption(), one_read);
     }
 
-    // Releasing the block on another thread under a different limiter must still return
-    // the view bytes to the allocating reader limiter.
+    // Even a foreign thread must release the buffers under the allocating reader.
     std::thread releaser([&] {
         ScopedInitThreadContext init_ctx;
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(stranger);

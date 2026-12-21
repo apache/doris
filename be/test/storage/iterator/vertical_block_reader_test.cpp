@@ -22,20 +22,14 @@
 #include <memory>
 #include <string>
 
-#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
-#include "core/arena.h"
 #include "core/column/column_string.h"
-#include "core/column/column_vector.h"
-#include "core/data_type/data_type_agg_state.h"
-#include "core/data_type/data_type_number.h"
-#include "core/string_buffer.hpp"
+#include "core/string_ref.h"
 #include "exprs/aggregate/aggregate_function_percentile.h"
-#include "exprs/aggregate/aggregate_function_simple_factory.h"
-#include "exprs/aggregate/aggregate_function_state_union.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "storage/rowset/rowset_meta.h"
+#include "testutil/percentile_approx.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -150,63 +144,6 @@ TEST(VerticalBlockReaderTest, GroupedIteratorInitFlagsRejectInvalidInput) {
 #endif
 }
 
-namespace vertical_block_reader_tdigest_test {
-
-AggregateFunctionPtr make_percentile_approx_union_fn() {
-    auto double_type = std::make_shared<DataTypeFloat64>();
-    auto nested = AggregateFunctionSimpleFactory::instance().get(
-            "percentile_approx", {double_type, double_type}, double_type, false,
-            BeExecVersionManager::get_newest_version(), {.column_names = {}});
-    DCHECK(nested != nullptr);
-    nested->set_version(BeExecVersionManager::get_newest_version());
-    auto state_type = std::make_shared<DataTypeAggState>(
-            DataTypes {double_type, double_type}, false, "percentile_approx",
-            BeExecVersionManager::get_newest_version(), double_type);
-    return AggregateStateUnion::create(nested, {state_type}, state_type);
-}
-
-std::string serialize_partial(double start_value, size_t count) {
-    auto double_type = std::make_shared<DataTypeFloat64>();
-    auto fn = AggregateFunctionSimpleFactory::instance().get(
-            "percentile_approx", {double_type, double_type}, double_type, false,
-            BeExecVersionManager::get_newest_version(), {.column_names = {}});
-    DCHECK(fn != nullptr);
-    fn->set_version(BeExecVersionManager::get_newest_version());
-
-    auto values = ColumnFloat64::create();
-    auto quantiles = ColumnFloat64::create();
-    for (size_t i = 0; i < count; ++i) {
-        values->insert_value(start_value + static_cast<double>(i));
-        quantiles->insert_value(0.5);
-    }
-    const IColumn* cols[] = {values.get(), quantiles.get()};
-    Arena arena;
-    AggregateFunctionGuard guard(fn.get());
-    fn->add_batch_single_place(count, guard.data(), cols, arena);
-    auto out = ColumnString::create();
-    fn->serialize_without_key_to_column(guard.data(), *out);
-    return out->get_data_at(0).to_string();
-}
-
-double finalize_serialized_state(StringRef serialized) {
-    auto double_type = std::make_shared<DataTypeFloat64>();
-    auto fn = AggregateFunctionSimpleFactory::instance().get(
-            "percentile_approx", {double_type, double_type}, double_type, false,
-            BeExecVersionManager::get_newest_version(), {.column_names = {}});
-    DCHECK(fn != nullptr);
-    fn->set_version(BeExecVersionManager::get_newest_version());
-
-    Arena arena;
-    AggregateFunctionGuard guard(fn.get());
-    VectorBufferReader reader(serialized);
-    fn->deserialize(guard.data(), reader, arena);
-    auto res = ColumnFloat64::create();
-    fn->insert_result_into(guard.data(), *res);
-    return res->get_element(0);
-}
-
-} // namespace vertical_block_reader_tdigest_test
-
 class VerticalBlockReaderAggStatePercentileTrackingTest : public testing::Test {
 protected:
     static void init_reader(VerticalBlockReader& reader, const AggregateFunctionPtr& union_fn) {
@@ -244,16 +181,15 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
        CompactionTrackerTracksCrossBatchGroupAndClose) {
     SCOPED_INIT_THREAD_CONTEXT();
     constexpr size_t kSamplesPerRow = 128;
-    const std::string p0 =
-            vertical_block_reader_tdigest_test::serialize_partial(0.0, kSamplesPerRow);
-    const std::string p1 = vertical_block_reader_tdigest_test::serialize_partial(
+    const std::string p0 = testutil::serialize_percentile_approx_partial(0.0, kSamplesPerRow);
+    const std::string p1 = testutil::serialize_percentile_approx_partial(
             static_cast<double>(kSamplesPerRow), kSamplesPerRow);
-    const std::string p2 = vertical_block_reader_tdigest_test::serialize_partial(
+    const std::string p2 = testutil::serialize_percentile_approx_partial(
             static_cast<double>(2 * kSamplesPerRow), kSamplesPerRow);
-    const std::string p3 = vertical_block_reader_tdigest_test::serialize_partial(
+    const std::string p3 = testutil::serialize_percentile_approx_partial(
             static_cast<double>(3 * kSamplesPerRow), kSamplesPerRow);
 
-    auto union_fn = vertical_block_reader_tdigest_test::make_percentile_approx_union_fn();
+    auto union_fn = testutil::make_percentile_approx_union();
     ASSERT_NE(union_fn, nullptr);
 
     auto compaction_tracker = MemTrackerLimiter::create_shared(
@@ -287,7 +223,7 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
         merged_bytes = target_columns[0]->get_data_at(0).to_string();
     }
     assert_tracker_clean(compaction_tracker);
-    EXPECT_NEAR(vertical_block_reader_tdigest_test::finalize_serialized_state(
+    EXPECT_NEAR(testutil::read_serialized_percentile_approx(
                         StringRef(merged_bytes.data(), merged_bytes.size())),
                 static_cast<double>(4 * kSamplesPerRow - 1) / 2.0, 2.0);
 }
@@ -296,12 +232,11 @@ TEST_F(VerticalBlockReaderAggStatePercentileTrackingTest,
        CompactionTrackerCleansUpDigestOnEarlyExit) {
     SCOPED_INIT_THREAD_CONTEXT();
     constexpr size_t kSamplesPerRow = 128;
-    const std::string p0 =
-            vertical_block_reader_tdigest_test::serialize_partial(0.0, kSamplesPerRow);
-    const std::string p1 = vertical_block_reader_tdigest_test::serialize_partial(
+    const std::string p0 = testutil::serialize_percentile_approx_partial(0.0, kSamplesPerRow);
+    const std::string p1 = testutil::serialize_percentile_approx_partial(
             static_cast<double>(kSamplesPerRow), kSamplesPerRow);
 
-    auto union_fn = vertical_block_reader_tdigest_test::make_percentile_approx_union_fn();
+    auto union_fn = testutil::make_percentile_approx_union();
     ASSERT_NE(union_fn, nullptr);
 
     auto compaction_tracker = MemTrackerLimiter::create_shared(

@@ -44,7 +44,6 @@
 #include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function_min_max.h"
 #include "exprs/aggregate/aggregate_function_percentile.h"
-#include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
@@ -60,6 +59,7 @@
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
+#include "testutil/percentile_approx.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -1163,46 +1163,6 @@ TEST_F(MemTableWriterFailureTest, LaterResultFailureLeavesAllStatesForRowCleanup
 
 namespace memtable_tdigest_test {
 
-std::string serialize_percentile_approx_partial(double start_value, size_t count, double quantile) {
-    auto double_type = std::make_shared<DataTypeFloat64>();
-    auto fn = AggregateFunctionSimpleFactory::instance().get(
-            "percentile_approx", {double_type, double_type}, double_type, false,
-            BeExecVersionManager::get_newest_version(), {.column_names = {}});
-    DCHECK(fn != nullptr);
-    fn->set_version(BeExecVersionManager::get_newest_version());
-
-    auto values = ColumnFloat64::create();
-    auto quantiles = ColumnFloat64::create();
-    for (size_t i = 0; i < count; ++i) {
-        values->insert_value(start_value + static_cast<double>(i));
-        quantiles->insert_value(quantile);
-    }
-    const IColumn* cols[] = {values.get(), quantiles.get()};
-    Arena arena;
-    AggregateFunctionGuard state(fn.get());
-    fn->add_batch_single_place(count, state.data(), cols, arena);
-    auto out = ColumnString::create();
-    fn->serialize_without_key_to_column(state.data(), *out);
-    return out->get_data_at(0).to_string();
-}
-
-double read_serialized_percentile_approx(StringRef serialized) {
-    auto double_type = std::make_shared<DataTypeFloat64>();
-    auto fn = AggregateFunctionSimpleFactory::instance().get(
-            "percentile_approx", {double_type, double_type}, double_type, false,
-            BeExecVersionManager::get_newest_version(), {.column_names = {}});
-    DCHECK(fn != nullptr);
-    fn->set_version(BeExecVersionManager::get_newest_version());
-
-    Arena arena;
-    AggregateFunctionGuard state(fn.get());
-    VectorBufferReader reader(serialized);
-    fn->deserialize(state.data(), reader, arena);
-    auto res_col = ColumnFloat64::create();
-    fn->insert_result_into(state.data(), *res_col);
-    return res_col->get_element(0);
-}
-
 void build_agg_state_schema(TabletSchemaPB* schema_pb, const std::string& function) {
     const bool quantile = function == "quantile_union";
     schema_pb->set_keys_type(AGG_KEYS);
@@ -1326,14 +1286,11 @@ protected:
     }
 
     static std::vector<std::string> make_three_partials(size_t samples_per_partial) {
-        return {
-                memtable_tdigest_test::serialize_percentile_approx_partial(0.0, samples_per_partial,
-                                                                           0.5),
-                memtable_tdigest_test::serialize_percentile_approx_partial(
-                        static_cast<double>(samples_per_partial), samples_per_partial, 0.5),
-                memtable_tdigest_test::serialize_percentile_approx_partial(
-                        static_cast<double>(2 * samples_per_partial), samples_per_partial, 0.5),
-        };
+        return {testutil::serialize_percentile_approx_partial(0.0, samples_per_partial),
+                testutil::serialize_percentile_approx_partial(
+                        static_cast<double>(samples_per_partial), samples_per_partial),
+                testutil::serialize_percentile_approx_partial(
+                        static_cast<double>(2 * samples_per_partial), samples_per_partial)};
     }
 
     static void destroy_and_assert_clean(MemTableBundle& bundle) {
@@ -1455,7 +1412,7 @@ TEST_F(MemTableAggStatePercentileTrackingTest, DuplicateKeyAggTracksDigestBuffer
     flusher.join();
     ASSERT_TRUE(flush_st.ok()) << flush_st;
     ASSERT_FALSE(merged_serialized.empty());
-    EXPECT_NEAR(memtable_tdigest_test::read_serialized_percentile_approx(
+    EXPECT_NEAR(testutil::read_serialized_percentile_approx(
                         StringRef(merged_serialized.data(), merged_serialized.size())),
                 static_cast<double>(3 * kSamplesPerPartial - 1) / 2.0, 2.0);
 

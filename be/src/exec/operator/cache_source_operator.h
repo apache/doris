@@ -61,7 +61,8 @@ private:
     // until QueryCache::insert() performs the single cache-owned
     // materialization, so a replacement peaks at old entry + new entry
     // instead of three full payloads.
-    Status _append_block_for_write_back(const Block& block);
+    void _append_block_for_write_back(const Block& block);
+    Status _commit_entry_if_finished(bool eos);
 
     QueryCache* _global_cache = QueryCache::instance();
 

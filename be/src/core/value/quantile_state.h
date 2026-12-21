@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -33,7 +34,6 @@ namespace doris {
 class Block;
 class MutableBlock;
 class TDigest;
-class Status;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
 const static int QUANTILE_STATE_COMPRESSION_MIN = 32;
@@ -54,33 +54,26 @@ public:
     QuantileState();
     explicit QuantileState(float compression);
     explicit QuantileState(const Slice& slice);
-    QuantileState& operator=(const QuantileState& other);
-    QuantileState(const QuantileState& other);
-    QuantileState& operator=(QuantileState&& other) noexcept = default;
-    QuantileState(QuantileState&& other) noexcept = default;
 
     // Charge the newly retained rows [first_row, end) to the current limiter.
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
 
-    // One cache source pins the snapshots and emits their rows over successive pulls.
-    // Keep a pending view only until its last alias has been copied.
-    struct CacheViews {
-        Status merge(MutableBlock& output, const Block& cached);
+    // One cache source pins the snapshots across pulls. Only pending snapshots
+    // need a reader-local view, shared until the last alias has been emitted.
+    class CacheViews {
+    public:
+        void prepare(MutableBlock& output);
 
     private:
-        friend struct TDigestHolder;
         struct Entry {
             std::shared_ptr<TDigestHolder> view;
-            size_t remaining = 0;
+            size_t remaining;
         };
-        struct OtherViews;
-        const TDigestHolder* first_source = nullptr;
-        Entry first;
-        std::shared_ptr<OtherViews> others;
+        std::map<const TDigestHolder*, Entry> _aliases;
     };
 
-    // Includes the control block allocated alongside one cached digest.
+    // Fixed cost per cached snapshot, excluding shared_ptr bookkeeping.
     static size_t cache_holder_bytes();
 
     // Check whether the compact byte total of all distinct native digests fits
@@ -121,7 +114,6 @@ public:
         throw Exception(Status::NotSupported("QuantileState::to_string() not implemented"));
     }
 #endif
-    ~QuantileState() = default;
 
 private:
     // Copies share a digest until the first sample write. Concurrent const
