@@ -2805,6 +2805,17 @@ TEST(ColumnVariantV2Test, TypedStringValidationRespectsRowBoundaries) {
     EXPECT_THROW(typed_strings(SPLIT, VISIBLE)->validate_typed_rows(), Exception);
 }
 
+TEST(ColumnVariantV2Test, TypedStringValidationHandlesLongMixedInput) {
+    const std::string prefix(65535, 'a');
+    const std::string mixed = prefix + "中文 and English";
+    constexpr std::array<uint8_t, 2> VISIBLE {0, 0};
+    const std::array<std::string_view, 2> valid {mixed, "text"};
+    EXPECT_NO_THROW(typed_strings(valid, VISIBLE)->validate_typed_rows());
+    const std::string truncated = prefix + "\xE4";
+    const std::array<std::string_view, 2> split {truncated, "\xB8\xAD"};
+    EXPECT_THROW(typed_strings(split, VISIBLE)->validate_typed_rows(), Exception);
+}
+
 TEST(ColumnVariantV2Test, TypedRowTransformsCloneAndCow) {
     constexpr std::array<int32_t, 5> VALUES {1, 2, 3, 4, 5};
     constexpr std::array<uint8_t, 5> NULLS {0, 1, 0, 0, 0};

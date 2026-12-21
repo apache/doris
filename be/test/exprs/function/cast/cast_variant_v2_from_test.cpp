@@ -390,6 +390,31 @@ TEST(CastVariantV2FromTest, TypedStringDropsPayloadUnderMatchingNulls) {
     EXPECT_EQ(strings.get_chars().size(), 5);
 }
 
+TEST(CastVariantV2FromTest, TypedStringReleasesFilteredPayload) {
+    auto values = ColumnString::create();
+    const std::string wide(1 << 20, 'x');
+    values->insert_data(wide.data(), wide.size());
+    values->insert_data("alice", 5);
+    values->insert_default();
+    IColumn::Filter keep {0, 1, 1};
+    ASSERT_EQ(values->filter(keep), 2);
+    ASSERT_GE(values->allocated_bytes(), wide.size());
+
+    auto nulls = ColumnUInt8::create(2, 0);
+    nulls->get_data()[1] = 1;
+    ColumnPtr source = ColumnVariantV2::create_typed(
+            ColumnNullable::create(std::move(values), std::move(nulls)),
+            std::make_shared<DataTypeString>());
+    constexpr std::array<NullMap::value_type, 2> MASK {0, 1};
+    CastResult result =
+            execute_from_variant(source, std::make_shared<DataTypeString>(), MASK.data());
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    const auto& nullable = nullable_result(result.column);
+    EXPECT_EQ(nullable.get_null_map_data(), (NullMap {0, 1}));
+    EXPECT_EQ(nullable.get_nested_column().get_data_at(0), StringRef("alice"));
+    EXPECT_LT(nullable.allocated_bytes(), wide.size());
+}
+
 TEST(CastVariantV2FromTest, TypedStringUsesCanonicalTimestampScale) {
     DateV2Value<DateTimeV2ValueType> value;
     value.unchecked_set_time(2024, 1, 2, 3, 4, 5, 123000);
