@@ -95,6 +95,50 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void selectsViewFsTableFromSiteDefaults(@TempDir Path tmp) throws Exception {
+        Path site = tmp.resolve("core-site.xml");
+        Files.write(site, config("fs.defaultFS", "viewfs://team.reporting"));
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = Map.of("hadoop.config.resources", site.toString(),
+                "fs.viewfs.mounttable.default.name.key", "team", mount, "hdfs://nn/reports");
+        Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+    }
+
+    @Test
+    void selectsOverloadFromSiteReference(@TempDir Path tmp) throws Exception {
+        Path site = tmp.resolve("core-site.xml");
+        Files.writeString(site, "<configuration><property><name>fs.hdfs.impl</name><value>${impl}</value></property>"
+                + "<property><name>impl</name><value>org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme"
+                + "</value></property></configuration>");
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = Map.of("hadoop.config.resources", site.toString(),
+                "fs.defaultFS", "hdfs://team.reporting:8020", "fs.viewfs.mounttable.default.name.key", "team",
+                mount, "hdfs://nn/reports");
+        Assertions.assertEquals(resource.get(mount), resolve(resource).get(mount));
+    }
+
+    @Test
+    void hdfsOverloadUsesQualifiedHaNameservice() {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> resource = new HashMap<>(Map.of(
+                "fs.hdfs.impl", "org.apache.hadoop.hdfs.ViewDistributedFileSystem",
+                "fs.defaultFS", "hdfs://team.reporting", "fs.viewfs.mounttable.default.name.key", "team",
+                "dfs.nameservices", "team.reporting", "dfs.ha.namenodes.team.reporting", "nn1,nn2",
+                "dfs.namenode.rpc-address.team.reporting.nn1", "host1:8020",
+                "dfs.namenode.rpc-address.team.reporting.nn2", "host2:8020",
+                "dfs.client.failover.proxy.provider.team.reporting",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                mount, "hdfs://nn/reports"));
+        for (String uri : new String[] {"hdfs://team.reporting/warehouse/file", "hdfs:///warehouse/file"}) {
+            resource.put("uri", uri);
+            HdfsProperties props = new HdfsProperties(resource);
+            props.initNormalizeAndCheckProps();
+            Assertions.assertEquals("hdfs://team.reporting/warehouse/file", props.validateAndNormalizeUri(uri));
+            Assertions.assertEquals(resource.get(mount), props.getBackendConfigProperties().get(mount), uri);
+        }
+    }
+
+    @Test
     void sharedViewFsConfigurationPreservesOtherMountTables() {
         String active = "fs.viewfs.mounttable.reporting.link./warehouse";
         String archived = "fs.viewfs.mounttable.archive.linkNfly.prod.link./warehouse";

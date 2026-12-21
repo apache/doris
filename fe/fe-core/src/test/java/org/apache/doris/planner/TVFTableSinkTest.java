@@ -21,6 +21,7 @@ import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.filesystem.FileSystemUtil;
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.thrift.TTVFTableSink;
 
 import org.junit.jupiter.api.Assertions;
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -143,6 +145,41 @@ class TVFTableSinkTest {
                 Map.of("fs.defaultFS", "jfs://volume", "file_path", path, "format", "csv"), List.of());
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, sink::bindDataSink);
         Assertions.assertTrue(error.getMessage().contains(expectedError), error::getMessage);
+    }
+
+    @Test
+    void preservesEscapedViewFsConnectionRoot() throws AnalysisException {
+        String root = "viewfs://team%25reporting";
+        String path = "warehouse/child/out_";
+        String mount = "fs.viewfs.mounttable.team%reporting.link./warehouse";
+        Map<String, String> props = Map.of("fs.defaultFS", root + "/base", "file_path", path, "format", "csv",
+                mount, "hdfs://nn:8020/reports");
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs", props, List.of());
+        sink.bindDataSink();
+
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(root, thrift.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(root, thrift.getHadoopConfig().get("fs.defaultFS"));
+        Assertions.assertEquals("team%reporting", URI.create(thrift.getHadoopConfig().get("fs.defaultFS"))
+                .getAuthority());
+        Assertions.assertEquals(props.get(mount), thrift.getHadoopConfig().get(mount));
+        Assertions.assertEquals(root + "/" + path, thrift.getFilePath());
+        String cleanup = TVFTableSink.normalizeSinkPath(
+                TVFTableSink.bindRemoteStorage("hdfs", new HashMap<>(props), path), path);
+        Assertions.assertEquals("viewfs://team%reporting/warehouse/child/",
+                FileSystemUtil.extractParentDirectory(cleanup));
+    }
+
+    @Test
+    void outfileKeepsMountUntilDestinationIsBound() throws UserException {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Map<String, String> options = HadoopClientOptions.forStatement(Map.of(
+                "fs.defaultFS", "viewfs://team", mount, "hdfs://nn:8020/reports"));
+        OutFileClause outfile = new OutFileClause("viewfs://team.reporting/warehouse/child/out_", "csv", options);
+        outfile.analyze(List.of(), List.of());
+        Map<String, String> backend = outfile.getBrokerDesc().getBackendConfigProperties();
+        Assertions.assertEquals("viewfs://team.reporting", backend.get("fs.defaultFS"));
+        Assertions.assertEquals("hdfs://nn:8020/reports", backend.get(mount));
     }
 
     @Test

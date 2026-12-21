@@ -238,6 +238,12 @@ public final class HadoopClientOptions {
                     || lower.startsWith("doris.fs.cache.key.")
                     || (lower.startsWith("fs.") && lower.endsWith(".support"))) {
                 throw new IllegalArgumentException("Storage property is not allowed in this statement: " + name);
+            } else if (key.startsWith(VIEWFS_MOUNT_PREFIX)) {
+                // OUTFILE and resource-backed statements can bind the actual table later.
+                // If the entry belongs to a longer table, validate it as a shared mount.
+                if (!isViewFsMountOption(key, value, table) && !isViewFsMountOption(key, value, null)) {
+                    return;
+                }
             } else if (lower.startsWith("fs.") || lower.startsWith("dfs.") || lower.startsWith("hadoop.")
                     || lower.startsWith("juicefs.")) {
                 if (!isHdfsOption(key, value, table) && !isOssClientOption(key)) {

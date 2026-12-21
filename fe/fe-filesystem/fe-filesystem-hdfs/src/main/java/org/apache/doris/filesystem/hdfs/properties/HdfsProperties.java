@@ -25,6 +25,7 @@ import org.apache.doris.foundation.property.NoPathTraversalValidator;
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.viewfs.Constants;
 import org.apache.hadoop.fs.viewfs.ViewFileSystemOverloadScheme;
@@ -32,6 +33,7 @@ import org.apache.hadoop.hdfs.DistributedFileSystem;
 import org.apache.hadoop.hdfs.ViewDistributedFileSystem;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -116,30 +118,51 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         HdfsPropertiesUtils.checkHaConfig(backendConfigProperties);
     }
 
-    private String viewFsTable(Map<String, String> site) {
-        String impl = StringUtils.trim(origProps.getOrDefault("fs.hdfs.impl", site.get("fs.hdfs.impl")));
+    private Map<String, String> viewFsOptions(Map<String, String> site) {
+        if (site.isEmpty()) {
+            return origProps;
+        }
+        // Iterating a Hadoop Configuration returns raw XML values. Expand references only
+        // for table selection, without rewriting the original configuration.
+        Configuration conf = new Configuration(false);
+        site.forEach(conf::set);
+        Map<String, String> options = new HashMap<>(origProps);
+        for (String key : Set.of("fs.hdfs.impl", HDFS_DEFAULT_FS_NAME, "dfs.nameservices",
+                Constants.CONFIG_VIEWFS_DEFAULT_MOUNT_TABLE_NAME_KEY,
+                Constants.CONFIG_VIEWFS_IGNORE_PORT_IN_MOUNT_TABLE_NAME)) {
+            if (site.containsKey(key) && !options.containsKey(key)) {
+                options.put(key, conf.get(key));
+            }
+        }
+        return options;
+    }
+
+    private String viewFsTable(Map<String, String> options) {
+        String impl = StringUtils.trim(options.get("fs.hdfs.impl"));
         if (!ViewFileSystemOverloadScheme.class.getName().equals(impl)
                 && !ViewDistributedFileSystem.class.getName().equals(impl)) {
-            return HadoopClientOptions.viewFsTable(origProps);
+            return HadoopClientOptions.viewFsTable(options);
         }
 
         // FileSystem.get uses the qualified path in preference to the configured default.
-        String location = origProps.entrySet().stream()
+        String location = options.entrySet().stream()
                 .filter(e -> "uri".equalsIgnoreCase(e.getKey()) || "file_path".equalsIgnoreCase(e.getKey()))
                 .map(Map.Entry::getValue)
-                .filter(path -> StringUtils.startsWithIgnoreCase(path, "hdfs://")
+                .filter(path -> StringUtils.startsWithIgnoreCase(path, "hdfs:/")
                         || StringUtils.startsWithIgnoreCase(path, "viewfs:/"))
-                .findFirst().orElse(StringUtils.defaultIfBlank(fsDefaultFS, site.get(HDFS_DEFAULT_FS_NAME)));
-        if (!StringUtils.startsWithIgnoreCase(location, "hdfs://")) {
-            return HadoopClientOptions.viewFsTable(origProps);
+                .findFirst().orElse(StringUtils.defaultIfBlank(fsDefaultFS, options.get(HDFS_DEFAULT_FS_NAME)));
+        if (!StringUtils.startsWithIgnoreCase(location, "hdfs:/")) {
+            return HadoopClientOptions.viewFsTable(options);
         }
         URI uri = new Path(location).toUri();
         if (uri.getAuthority() == null) {
-            return HadoopClientOptions.viewFsTable(origProps);
+            // HdfsPropertiesUtils qualifies hdfs:/// paths with the HA nameservice before listing.
+            return StringUtils.defaultIfEmpty(options.get("dfs.nameservices"),
+                    HadoopClientOptions.viewFsTable(options));
         }
         // Both overloads ignore a parsed port by default, unlike ordinary ViewFS.
         String key = Constants.CONFIG_VIEWFS_IGNORE_PORT_IN_MOUNT_TABLE_NAME;
-        String ignorePort = StringUtils.trim(origProps.getOrDefault(key, site.get(key)));
+        String ignorePort = StringUtils.trim(options.get(key));
         return uri.getPort() != -1 && !"false".equalsIgnoreCase(ignorePort) ? uri.getHost() : uri.getAuthority();
     }
 
@@ -147,7 +170,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         if (MapUtils.isEmpty(origProps)) {
             return;
         }
-        String table = viewFsTable(site);
+        String table = viewFsTable(viewFsOptions(site));
         origProps.forEach((key, value) -> {
             if (isHdfsProviderOption(key, value, table)) {
                 site.put(key, value);
