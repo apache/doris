@@ -78,7 +78,7 @@ suite("test_outfile_s3_resource", "p0") {
         String spaced = prefix + "export archive/"
         sql """CREATE RESOURCE "${spacedResource}" PROPERTIES (
             "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${spaced}",
-            "s3.credentials_provider_type" = "ENVIRONMENT",
+            "fs.s3.support" = "true", "s3.credentials_provider_type" = "ENVIRONMENT",
             "s3_validity_check" = "false", ${storage})"""
         sql """SELECT 1 INTO OUTFILE "s3://${bucket}/${spaced}part"
             PROPERTIES ("s3.resource" = "${spacedResource}", "file_suffix" = "", "success_file_name" = "_SUCCESS")"""

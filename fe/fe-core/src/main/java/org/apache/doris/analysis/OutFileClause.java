@@ -41,7 +41,9 @@ import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.datasource.property.storage.HdfsProperties;
 import org.apache.doris.datasource.property.storage.HdfsPropertiesUtils;
+import org.apache.doris.datasource.property.storage.ObjectStorageProperties;
 import org.apache.doris.datasource.property.storage.S3Properties;
+import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileFormatType;
@@ -662,6 +664,18 @@ public class OutFileClause {
         brokerDesc = new BrokerDesc(null, storage);
         if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
             throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
+        }
+        StorageProperties binding = brokerDesc.getStorageProperties();
+        // Compatible connectors also report S3, but may discard the resource's AWS provider or role.
+        if (!(binding instanceof S3Properties) && (StringUtils.isNotBlank(provider)
+                || StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN)))) {
+            throw new AnalysisException("s3.resource cannot preserve the configured AWS credentials for this endpoint");
+        }
+        // Cleanup must interpret the same literal bucket and key as the OUTFILE writer.
+        if (deleteExistingFiles && binding instanceof ObjectStorageProperties
+                && Boolean.parseBoolean(((ObjectStorageProperties) binding).getForceParsingByStandardUrl())) {
+            throw new AnalysisException("s3.resource cannot combine delete_existing_files"
+                    + " with force_parsing_by_standard_uri");
         }
         if (!filePath.startsWith("s3://")) {
             throw new AnalysisException("s3.resource requires an s3:// destination");

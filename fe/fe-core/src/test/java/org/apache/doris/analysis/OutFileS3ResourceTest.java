@@ -19,6 +19,7 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.thrift.TFileCompressType;
@@ -106,6 +107,45 @@ class OutFileS3ResourceTest extends TestWithFeService {
         TResultFileSinkOptions options = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "env_store"))
                 .toSinkOptions();
         Assertions.assertEquals("ENV", options.getBrokerProperties().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
+    @Test
+    void rejectsAmbiguousCleanupBeforeDispatch() throws Exception {
+        executeSql("CREATE RESOURCE 'standard_uri_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'force_parsing_by_standard_uri'='true', 'use_path_style'='true', 's3_validity_check'='false')");
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            assertRejected(DESTINATION, ImmutableMap.of("s3.resource", "standard_uri_store",
+                    "delete_existing_files", "true"), "force_parsing_by_standard_uri");
+            OutFileClause writeOnly = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "standard_uri_store"));
+            Assertions.assertEquals(DESTINATION, writeOnly.toSinkOptions().getFilePath());
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3.role_arn", "s3.credentials_provider_type"})
+    void rejectsDroppedAuthenticationOnCustomEndpoints(String property) throws Exception {
+        String name = property.equals("s3.role_arn") ? "custom_role_store" : "custom_env_store";
+        String value = property.equals("s3.role_arn") ? "example-role" : "ENV";
+        executeSql("CREATE RESOURCE '" + name + "' PROPERTIES ('type'='s3', 'provider'='S3',"
+                + "'s3.endpoint'='https://objects.example.org', 's3.region'='us-east-1', 's3.bucket'='example-bucket',"
+                + "'" + property + "'='" + value + "', 's3_validity_check'='false')");
+        assertRejected(DESTINATION, ImmutableMap.of("s3.resource", name), "cannot preserve the configured AWS");
+    }
+
+    @Test
+    void preservesExplicitS3BindingOnCustomEndpoint() throws Exception {
+        executeSql("CREATE RESOURCE 'explicit_store' PROPERTIES ('type'='s3', 'fs.s3.support'='true',"
+                + "'s3.endpoint'='https://objects.example.org', 's3.region'='us-east-1', 's3.bucket'='example-bucket',"
+                + "'s3.credentials_provider_type'='ENV', 's3.role_arn'='example-role', 's3_validity_check'='false')");
+        OutFileClause clause = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "explicit_store"));
+        Map<String, String> options = clause.toSinkOptions().getBrokerProperties();
+        Assertions.assertEquals("ENV", options.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("example-role", options.get("AWS_ROLE_ARN"));
     }
 
     @Test

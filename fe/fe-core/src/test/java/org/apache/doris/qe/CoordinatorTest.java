@@ -22,6 +22,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.physical.TopnFilter;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanFragmentId;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPipelineFragmentParams;
@@ -119,6 +120,22 @@ public class CoordinatorTest extends TestWithFeService {
             Assertions.assertSame(shared, localParamsList.get(i).getTopnFilterDescs(),
                     "instance " + i + " must share the same topnFilterDescs list object");
         }
+    }
+
+    @Test
+    public void testOutfileDebugOmitsStorageProperties() throws Exception {
+        executeSql("CREATE RESOURCE 'debug_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.access_key'='example-access', 's3.secret_key'='example-secret',"
+                + "'s3.session_token'='example-token', 's3_validity_check'='false')");
+        PlanFragment fragment = plan("SELECT id FROM test.tbl INTO OUTFILE 's3://example-bucket/exports/part_'"
+                + " PROPERTIES ('s3.resource'='debug_store')").getFragments().get(0);
+        Assertions.assertEquals("OUTFILE fragment " + fragment.getId(), Coordinator.fragmentForDebug(fragment));
+        Map<String, String> properties = fragment.toThrift().getOutputSink().getResultFileSink()
+                .getFileOptions().getBrokerProperties();
+        Assertions.assertEquals("example-access", properties.get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("example-secret", properties.get("AWS_SECRET_KEY"));
+        Assertions.assertEquals("example-token", properties.get("AWS_TOKEN"));
     }
 
     private NereidsPlanner plan(String sql) throws IOException {

@@ -856,6 +856,14 @@ public class Coordinator implements CoordInterface {
         }
     }
 
+    static String fragmentForDebug(PlanFragment fragment) {
+        // The Thrift file sink includes the resource credentials needed by the writer.
+        if (fragment.getSink() instanceof ResultFileSink) {
+            return "OUTFILE fragment " + fragment.getId();
+        }
+        return fragment.toThrift().toString();
+    }
+
     protected void execInternal() throws Exception {
         if (LOG.isDebugEnabled() && !scanNodes.isEmpty()) {
             LOG.debug("debug: in Coordinator::exec. query id: {}, planNode: {}",
@@ -864,7 +872,7 @@ public class Coordinator implements CoordInterface {
 
         if (LOG.isDebugEnabled() && !fragments.isEmpty()) {
             LOG.debug("debug: in Coordinator::exec. query id: {}, fragment: {}",
-                    DebugUtil.printId(queryId), fragments.get(0).toThrift());
+                    DebugUtil.printId(queryId), fragmentForDebug(fragments.get(0)));
         }
 
         processFragmentAssignmentAndParams();
