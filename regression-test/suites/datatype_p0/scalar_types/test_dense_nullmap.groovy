@@ -201,13 +201,15 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         def manifest = new File(System.getenv("DORIS_DENSE_NULLMAP_MANIFEST"))
         def be = new File(System.getProperty("DORIS_HOME"), "output/be")
         def tool = new File(be, "lib/meta_tool")
-        def dump = { File segment, List options, int expectedExit = 0 ->
-            def args = [tool.absolutePath, "--operation=show_segment_data", "--logtostderr",
-                        "--file=" + segment.absolutePath] + options
+        def runTool = { List options, int expectedExit ->
+            def args = [tool.absolutePath, "--logtostderr"] + options
             def process = new ProcessBuilder(args).redirectErrorStream(true).start()
             def output = process.inputStream.text
             assertEquals(expectedExit, process.waitFor(), output)
             return output
+        }
+        def dump = { File segment, List options, int expectedExit = 0 ->
+            runTool(["--operation=show_segment_data", "--file=" + segment.absolutePath] + options, expectedExit)
         }
         def segmentFiles = { String tableName ->
             def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName}")
@@ -225,6 +227,18 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             return segments
         }
         def scan = ["--rows=0", "--scan_segment_pages=true"]
+        def emptyDir = java.nio.file.Files.createTempDirectory(manifest.parentFile.toPath(), "empty_v2").toFile()
+        try {
+            runTool(["--operation=gen_empty_segment", "--output_path=" + emptyDir.absolutePath], 0)
+            for (def options in [[], scan]) {
+                def report = dump(new File(emptyDir, "empty.dat"), options)
+                assertTrue(report.contains("Num Rows: 0") && report.contains("Num Columns: 0"), report)
+                assertTrue(report.contains("Status: OK"), report)
+            }
+        } finally {
+            emptyDir.deleteDir()
+        }
+
         // Minimal SegmentFooterPBs with a valid trailer: the inspector must reject
         // missing metadata, not just a broken checksum. Never modify a live segment.
         def rejectFooter = { List fields, String reason ->
@@ -247,8 +261,25 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         }
         // V2, one inline INT (ColumnMetaPB.type = 5) without indexes, one row.
         rejectFooter([0x08, 1, 0x12, 2, 0x18, 5, 0x18, 1], "missing ordinal index")
+        // Only V2 with zero rows can omit all columns. V3 always needs a directory.
+        rejectFooter([0x08, 1, 0x18, 1], "no column meta found in footer")
+        rejectFooter([0x08, 2, 0x18, 0, 0x58, 1], "external meta num_columns is 0")
         // V3, one row, col_meta_region_start = 1 but no column_meta_entries.
         rejectFooter([0x08, 2, 0x18, 1, 0x58, 1], "external meta num_columns is 0")
+
+        // STRUCT, ARRAY and MAP cannot be leaves. Even for zero rows, a nullable
+        // container needs a TINYINT NULL stream after its fields or offsets.
+        def child = { int type -> [0x52, 4, 0x18, type, 0x58, 0] } // children_columns, num_rows = 0
+        def item = child(5) // INT
+        def offsets = child(8) // UNSIGNED_BIGINT
+        def containers = [(18): item, (19): item + offsets, (20): item + item + offsets]
+        containers.each { type, children ->
+            rejectFooter([0x08, 1, 0x12, 2, 0x18, type, 0x18, 1], "invalid container child count")
+            def column = [0x18, type, 0x38, 1] + children // is_nullable = true, missing NULL stream
+            rejectFooter([0x12, column.size()] + column + [0x18, 0], "invalid container child count")
+            def wrongType = column + item
+            rejectFooter([0x12, wrongType.size()] + wrongType + [0x18, 0], "invalid outer NULL stream")
+        }
 
         def inspectTable = { String tableName, List<String> expectedLayouts ->
             def segments = segmentFiles(tableName)

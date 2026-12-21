@@ -1363,14 +1363,33 @@ struct ColumnReadRange {
     uint64_t count = 0;
 };
 
+// Even an empty ARRAY or MAP needs metadata for its elements and offsets. A STRUCT
+// has no offsets but needs at least one field. Nullable containers append a NULL stream.
+Status validate_container_streams(const ColumnMetaPB& meta, int element_columns,
+                                  uint64_t num_rows) {
+    const int children = meta.children_columns_size();
+    const int required = element_columns + 1 + meta.is_nullable();
+    if (element_columns == 0 ? children < required : children != required) {
+        return Status::Corruption("invalid container child count {} for column {}", children,
+                                  meta.column_id());
+    }
+    // A regular field cannot stand in for a missing outer NULL stream. In particular,
+    // an empty item stream does not make the parent NULL stream empty.
+    if (meta.is_nullable()) {
+        const auto& nulls = meta.children_columns(children - 1);
+        if (nulls.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_TINYINT) ||
+            nulls.is_nullable() || nulls.num_rows() != num_rows) {
+            return Status::Corruption("invalid outer NULL stream for column {}", meta.column_id());
+        }
+    }
+    return Status::OK();
+}
+
 // ARRAY items and MAP keys/values share the range [offset(start), offset(end)).
 // Offsets and outer null flags themselves remain in the parent ordinal space.
 Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
                          const FileReaderSPtr& file_reader, uint64_t num_rows, ColumnReadRange rows,
                          ColumnReadRange* elements) {
-    if (meta.children_columns_size() <= offset_idx) {
-        return Status::Corruption("missing offset column for column {}", meta.column_id());
-    }
     const auto& offsets = meta.children_columns(offset_idx);
     const uint64_t items = meta.children_columns(0).num_rows();
     if (offsets.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT) ||
@@ -1525,13 +1544,18 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         }
     }
 
+    // Check the layout before deciding a column is a leaf: otherwise a container
+    // missing all children would pass a zero-row scan like a valid V2 VARIANT root.
+    int element_columns = 0;
+    if (field_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
+        element_columns = 1;
+    } else if (field_type == FieldType::OLAP_FIELD_TYPE_MAP) {
+        element_columns = 2;
+    }
+    if (element_columns != 0 || field_type == FieldType::OLAP_FIELD_TYPE_STRUCT) {
+        RETURN_IF_ERROR(validate_container_streams(column_meta, element_columns, num_segment_rows));
+    }
     if (column_meta.children_columns_size() > 0) {
-        int element_columns = 0;
-        if (field_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
-            element_columns = 1;
-        } else if (field_type == FieldType::OLAP_FIELD_TYPE_MAP) {
-            element_columns = 2;
-        }
         ColumnReadRange elements;
         if (element_columns != 0) {
             RETURN_IF_ERROR(get_element_range(column_meta, element_columns, file_reader,
@@ -1612,8 +1636,14 @@ Status show_segment_data(const std::string& file_name) {
     ColumnMetaAccessor accessor;
     RETURN_IF_ERROR(accessor.init(footer, file_reader));
     std::vector<ColumnMetaPB> column_metas;
-    RETURN_IF_ERROR(accessor.traverse_metas(
-            footer, [&](const ColumnMetaPB& meta) { column_metas.push_back(meta); }));
+    // gen_empty_segment writes a V2 short-key page with no rows or columns.
+    // Only this layout has nothing to traverse; V3 still needs its directory.
+    const bool empty_v2 = footer.version() == SEGMENT_FOOTER_VERSION_V2_BASELINE &&
+                          footer.num_rows() == 0 && footer.columns_size() == 0;
+    if (!empty_v2) {
+        RETURN_IF_ERROR(accessor.traverse_metas(
+                footer, [&](const ColumnMetaPB& meta) { column_metas.push_back(meta); }));
+    }
 
     // Print basic info
     std::cout << "\n=== Segment File Info ===" << std::endl;
