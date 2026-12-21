@@ -28,7 +28,7 @@
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_sort_test_helper.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "runtime/exec_env.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
