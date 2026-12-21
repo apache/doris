@@ -25,7 +25,8 @@ RUN dnf install -y dnf-plugins-core epel-release \
 
 # install dependencies
 RUN dnf install -y byacc patch automake libtool perf vim make which file ncurses-devel gettext-devel unzip bzip2 zip util-linux \
-    ccache wget git python2 bison java-11-openjdk-devel java-1.8.0-openjdk-devel
+    ccache wget git python2 bison java-11-openjdk-devel java-1.8.0-openjdk-devel perl-core \
+    && perl -MIPC::Cmd -MTime::Piece -MFile::Compare -MDigest::SHA -e 1
 
 # clean cache
 RUN dnf clean all

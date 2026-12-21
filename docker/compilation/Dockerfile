@@ -35,7 +35,8 @@ RUN yum install epel-release -y \
 
 # install dependencies
 RUN yum install -y byacc patch automake libtool perf vim make which file ncurses-devel gettext-devel unzip bzip2 zip util-linux \
-    wget git python2 python3 bison java-1.8.0-openjdk-devel
+    wget git python2 python3 bison java-1.8.0-openjdk-devel perl-core \
+    && perl -MIPC::Cmd -MTime::Piece -MFile::Compare -MDigest::SHA -e 1
 
 # clean cache
 RUN yum clean all
