@@ -226,54 +226,54 @@ block_for.dat uuid_block_for data_page_004 rows=37 bytes=546
 block_for.dat uuid_block_for data_page_005 rows=68 bytes=549
 block_for.dat uuid_block_for data_page_006 rows=35 bytes=547
 block_for.dat uuid_block_for data_page_007 rows=30 bytes=467
-dict.dat char_dict_plain_words data_page_000 rows=135 bytes=131
-dict.dat char_dict_plain_words data_page_001 rows=81 bytes=103
+dict.dat char_dict_plain_words data_page_000 rows=135 bytes=168
+dict.dat char_dict_plain_words data_page_001 rows=81 bytes=90
 dict.dat char_dict_plain_words data_page_002 rows=28 bytes=556
 dict.dat char_dict_plain_words data_page_003 rows=16 bytes=313
 dict.dat char_dict_plain_words dict_page bytes=541
-dict.dat char_dict_plain_v3_words data_page_000 rows=135 bytes=131
-dict.dat char_dict_plain_v3_words data_page_001 rows=85 bytes=107
+dict.dat char_dict_plain_v3_words data_page_000 rows=135 bytes=168
+dict.dat char_dict_plain_v3_words data_page_001 rows=85 bytes=94
 dict.dat char_dict_plain_v3_words data_page_002 rows=33 bytes=552
 dict.dat char_dict_plain_v3_words data_page_003 rows=7 bytes=137
 dict.dat char_dict_plain_v3_words dict_page bytes=535
-dict.dat varchar_dict_plain_words data_page_000 rows=135 bytes=131
-dict.dat varchar_dict_plain_words data_page_001 rows=78 bytes=99
+dict.dat varchar_dict_plain_words data_page_000 rows=135 bytes=168
+dict.dat varchar_dict_plain_words data_page_001 rows=78 bytes=85
 dict.dat varchar_dict_plain_words data_page_002 rows=8 bytes=996
 dict.dat varchar_dict_plain_words data_page_003 rows=24 bytes=571
 dict.dat varchar_dict_plain_words data_page_004 rows=6 bytes=1284
 dict.dat varchar_dict_plain_words data_page_005 rows=9 bytes=353
 dict.dat varchar_dict_plain_words dict_page bytes=535
-dict.dat varchar_dict_plain_v3_words data_page_000 rows=135 bytes=131
-dict.dat varchar_dict_plain_v3_words data_page_001 rows=81 bytes=103
+dict.dat varchar_dict_plain_v3_words data_page_000 rows=135 bytes=168
+dict.dat varchar_dict_plain_v3_words data_page_001 rows=81 bytes=90
 dict.dat varchar_dict_plain_v3_words data_page_002 rows=5 bytes=902
 dict.dat varchar_dict_plain_v3_words data_page_003 rows=26 bytes=574
 dict.dat varchar_dict_plain_v3_words data_page_004 rows=4 bytes=1209
 dict.dat varchar_dict_plain_v3_words data_page_005 rows=9 bytes=333
 dict.dat varchar_dict_plain_v3_words dict_page bytes=543
-dict.dat string_dict_plain_words data_page_000 rows=135 bytes=131
-dict.dat string_dict_plain_words data_page_001 rows=78 bytes=99
+dict.dat string_dict_plain_words data_page_000 rows=135 bytes=168
+dict.dat string_dict_plain_words data_page_001 rows=78 bytes=85
 dict.dat string_dict_plain_words data_page_002 rows=8 bytes=996
 dict.dat string_dict_plain_words data_page_003 rows=24 bytes=571
 dict.dat string_dict_plain_words data_page_004 rows=6 bytes=1284
 dict.dat string_dict_plain_words data_page_005 rows=9 bytes=353
 dict.dat string_dict_plain_words dict_page bytes=535
-dict.dat string_dict_plain_v3_words data_page_000 rows=135 bytes=131
-dict.dat string_dict_plain_v3_words data_page_001 rows=81 bytes=103
+dict.dat string_dict_plain_v3_words data_page_000 rows=135 bytes=168
+dict.dat string_dict_plain_v3_words data_page_001 rows=81 bytes=90
 dict.dat string_dict_plain_v3_words data_page_002 rows=5 bytes=902
 dict.dat string_dict_plain_v3_words data_page_003 rows=26 bytes=574
 dict.dat string_dict_plain_v3_words data_page_004 rows=4 bytes=1209
 dict.dat string_dict_plain_v3_words data_page_005 rows=9 bytes=333
 dict.dat string_dict_plain_v3_words dict_page bytes=543
-dict.dat jsonb_dict_plain_words data_page_000 rows=135 bytes=131
-dict.dat jsonb_dict_plain_words data_page_001 rows=74 bytes=99
+dict.dat jsonb_dict_plain_words data_page_000 rows=135 bytes=168
+dict.dat jsonb_dict_plain_words data_page_001 rows=74 bytes=81
 dict.dat jsonb_dict_plain_words data_page_002 rows=11 bytes=573
 dict.dat jsonb_dict_plain_words data_page_003 rows=1 bytes=750
 dict.dat jsonb_dict_plain_words data_page_004 rows=17 bytes=548
 dict.dat jsonb_dict_plain_words data_page_005 rows=13 bytes=1662
 dict.dat jsonb_dict_plain_words data_page_006 rows=9 bytes=457
 dict.dat jsonb_dict_plain_words dict_page bytes=533
-dict.dat jsonb_dict_plain_v3_words data_page_000 rows=135 bytes=131
-dict.dat jsonb_dict_plain_v3_words data_page_001 rows=76 bytes=99
+dict.dat jsonb_dict_plain_v3_words data_page_000 rows=135 bytes=168
+dict.dat jsonb_dict_plain_v3_words data_page_001 rows=76 bytes=83
 dict.dat jsonb_dict_plain_v3_words data_page_002 rows=10 bytes=1172
 dict.dat jsonb_dict_plain_v3_words data_page_003 rows=18 bytes=545
 dict.dat jsonb_dict_plain_v3_words data_page_004 rows=12 bytes=1593

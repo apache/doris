@@ -1268,16 +1268,13 @@ uint64_t ScalarColumnWriter::_estimate_dense_buffer_size() const {
     const bool has_open_page =
             _use_dense_page ? (_dense_nulls->row_count > 0) : (_next_rowid > _first_rowid);
     if (has_open_page) {
-        // Before finish(), BitShuffle's size() reports only the header while raw values sit
-        // in get_raw_data_size(); BinaryDict's size() covers the pending dictionary page plus
-        // the active data page header/plain buffer, so add pending codewords and the separate
-        // dictionary page's footer/checksum overhead. Plain, BinaryPlain, and RLE already
-        // include their buffered payload in size().
+        // BitShuffle reports only its header before finish(). BinaryDict includes
+        // the pending IDs or plain fallback, but its word page has a separate footer.
         size += _page_builder->size() + kEstimatedPageOverhead;
         if (enc == BIT_SHUFFLE) {
             size += _page_builder->get_raw_data_size();
         } else if (enc == DICT_ENCODING) {
-            size += _page_builder->count() * sizeof(int32_t) + kEstimatedPageOverhead;
+            size += kEstimatedPageOverhead;
         }
         if (_use_dense_page) {
             if (_dense_nulls->null_count != 0) {

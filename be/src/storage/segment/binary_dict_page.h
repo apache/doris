@@ -41,33 +41,14 @@ struct StringRef;
 
 namespace segment_v2 {
 enum EncodingTypePB : int;
-template <FieldType Type>
-class BitShufflePageDecoder;
-
 static constexpr size_t BINARY_DICT_PAGE_HEADER_SIZE = 4;
 
-// This type of page use dictionary encoding for strings.
-// There is only one dictionary page for all the data pages within a column.
-//
-// Layout for dictionary encoded data page:
-// The data page starts with a 4-byte header (EncodingTypePB) followed by the encoded data.
-// There are three possible encoding formats:
-//
-// 1. header(4 bytes) + bitshuffle encoded codeword page, when mode_ = DICT_ENCODING.
-//    The codeword page contains integer codes referencing the dictionary, compressed with bitshuffle+lz4.
-//
-// 2. header(4 bytes) + BinaryPlainPageV2, when mode_ = PLAIN_ENCODING_V2.
-//    Used as fallback when dictionary is full. Stores raw strings with varint-encoded lengths.
-//
-// 3. header(4 bytes) + BinaryPlainPage, when mode_ = PLAIN_ENCODING.
-//    Used as fallback when dictionary is full. Stores raw strings with offset array.
-//
-// Data pages start with mode_ = DICT_ENCODING. When the size of dictionary page
-// goes beyond options.dict_page_size, subsequent data pages will switch to plain
-// encoding (either PLAIN_ENCODING_V2 or PLAIN_ENCODING based on config) automatically.
-//
-// The dictionary page itself is encoded as either BinaryPlainPage (PLAIN_ENCODING) or
-// BinaryPlainPageV2 (PLAIN_ENCODING_V2), determined by config::binary_plain_encoding_default_impl.
+// A column shares one dictionary word page across its data pages.
+// DICT_ENCODING: [encoding: u32][ID width: u32][raw IDs: 1, 2 or 4 bytes each].
+// The width depends on the maximum ID referenced by this page. A later page
+// containing only IDs 0 and 1 can use one byte even after the dictionary grows.
+// Once the dictionary fills, pages contain [encoding: u32][binary plain page]
+// using the same plain encoding as the dictionary word page.
 class BinaryDictPageBuilder : public PageBuilderHelper<BinaryDictPageBuilder> {
 public:
     using Self = BinaryDictPageBuilder;
@@ -99,7 +80,9 @@ private:
     PageBuilderOptions _options;
     bool _finished;
 
-    std::unique_ptr<PageBuilder> _data_page_builder;
+    DorisVector<uint32_t> _dict_ids;
+    uint32_t _max_dict_id = 0;
+    std::unique_ptr<PageBuilder> _plain_builder;
 
     std::unique_ptr<PageBuilder> _dict_builder = nullptr;
 
@@ -136,21 +119,25 @@ public:
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override;
 
-    size_t count() const override { return _data_page_decoder->count(); }
+    size_t count() const override {
+        return is_dict_encoding() ? _num_ids : _plain_decoder->count();
+    }
 
-    size_t current_index() const override { return _data_page_decoder->current_index(); }
+    size_t current_index() const override {
+        return is_dict_encoding() ? _cur_index : _plain_decoder->current_index();
+    }
 
-    bool is_dict_encoding() const;
+    bool is_dict_encoding() const { return _encoding_type == DICT_ENCODING; }
 
     void set_dict_decoder(uint32_t num_dict_items, StringRef* dict_word_info);
-
-    ~BinaryDictPageDecoder() override;
 
 private:
     Slice _data;
     PageDecoderOptions _options;
-    std::unique_ptr<PageDecoder> _data_page_decoder;
-    BitShufflePageDecoder<FieldType::OLAP_FIELD_TYPE_INT>* _bit_shuffle_ptr = nullptr;
+    std::unique_ptr<PageDecoder> _plain_decoder;
+    uint32_t _id_width = 0;
+    size_t _num_ids = 0;
+    size_t _cur_index = 0;
     bool _parsed;
     EncodingTypePB _encoding_type;
 

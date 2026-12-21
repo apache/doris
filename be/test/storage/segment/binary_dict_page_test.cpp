@@ -26,6 +26,7 @@
 
 #include "common/config.h"
 #include "common/logging.h"
+#include "core/column/column_dictionary.h"
 #include "core/column/column_string.h"
 #include "runtime/exec_env.h"
 #include "storage/olap_common.h"
@@ -38,6 +39,7 @@
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
 #include "storage/types.h"
+#include "util/coding.h"
 #include "util/debug_util.h"
 
 namespace doris {
@@ -118,7 +120,6 @@ public:
     }
 
     // Apply pre-decode for BinaryDictPage data pages
-    // This method handles all encoding types (bitshuffle, plain V1, plain V2)
     Status apply_pre_decode(Slice& page_slice, std::unique_ptr<DataPage>& decoded_page) {
         BinaryDictPagePreDecoder</*IS_CHAR=*/false> pre_decoder;
         return pre_decoder.decode(&decoded_page, &page_slice, 0, false, PageTypePB::DATA_PAGE, "");
@@ -395,7 +396,6 @@ public:
             PageDecoderOptions decoder_options;
             Slice page_slice = results[page_idx].slice();
 
-            // First, apply pre-decode for all pages (handles bitshuffle, plain V1, plain V2)
             std::unique_ptr<DataPage> decoded_page;
             status = apply_pre_decode(page_slice, decoded_page);
             EXPECT_TRUE(status.ok()) << "Failed to apply pre-decode for page " << page_idx;
@@ -568,6 +568,122 @@ public:
 private:
     std::unique_ptr<segment_v2::EncodingInfoResolver> _resolver;
 };
+
+TEST_F(BinaryDictPageTest, RawIdWidthUsesPageMaximum) {
+    // Populate one shared dictionary, then write short pages that cross both
+    // boundaries and shrink again. ID 0 is a real empty string.
+    constexpr uint32_t num_words = 65537;
+    auto words = generate_test_data(num_words, "word");
+    words[0].clear();
+    std::vector<Slice> slices;
+    std::vector<StringRef> dict;
+    for (const auto& word : words) {
+        slices.emplace_back(word);
+        dict.emplace_back(word);
+    }
+    PageBuilderOptions options;
+    options.data_page_size = num_words * sizeof(uint32_t);
+    options.dict_page_size = 4 * 1024 * 1024;
+    auto builder = create_and_add_data(slices, options);
+    ASSERT_NE(nullptr, builder);
+    ASSERT_EQ(num_words, builder->count());
+    ASSERT_TRUE(builder->is_page_full());
+    OwnedSlice page;
+    ASSERT_TRUE(builder->finish(&page).ok());
+
+    struct Case {
+        uint32_t max_id;
+        uint32_t width;
+    };
+    for (const auto& [max_id, width] :
+         {Case {255, 1}, Case {256, 2}, Case {65535, 2}, Case {65536, 4}, Case {1, 1}}) {
+        SCOPED_TRACE(max_id);
+        ASSERT_TRUE(builder->reset().ok());
+        const Slice values[] = {slices[0], slices[max_id], slices[0]};
+        size_t n = 3;
+        ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(values), &n).ok());
+        ASSERT_EQ(3, n);
+        ASSERT_TRUE(builder->finish(&page).ok());
+        ASSERT_EQ(8 + 3 * width, page.slice().size);
+        const auto* bytes = reinterpret_cast<const uint8_t*>(page.data());
+        EXPECT_EQ(DICT_ENCODING, decode_fixed32_le(bytes));
+        EXPECT_EQ(width, decode_fixed32_le(bytes + 4));
+        for (uint32_t i = 0; i < width; ++i) {
+            EXPECT_EQ(0, bytes[8 + i]);
+            EXPECT_EQ((max_id >> (8 * i)) & 0xff, bytes[8 + width + i]);
+            EXPECT_EQ(0, bytes[8 + 2 * width + i]);
+        }
+
+        Slice body = page.slice();
+        std::unique_ptr<DataPage> decoded;
+        ASSERT_TRUE(apply_pre_decode(body, decoded).ok());
+        EXPECT_EQ(nullptr, decoded);
+        EXPECT_EQ(page.data(), body.data);
+        BinaryDictPageDecoder decoder(body, {});
+        ASSERT_TRUE(decoder.init().ok());
+        ASSERT_EQ(3, decoder.count());
+        decoder.set_dict_decoder(num_words, dict.data());
+        MutableColumnPtr codes = ColumnDictI32::create();
+        codes->reserve(3);
+        n = 1;
+        ASSERT_TRUE(decoder.next_batch(&n, codes).ok());
+        n = 3;
+        ASSERT_TRUE(decoder.next_batch(&n, codes).ok());
+        ASSERT_EQ(2, n);
+        const auto& column = assert_cast<const ColumnDictI32&>(*codes);
+        EXPECT_EQ(max_id, column.find_code(dict[max_id]));
+        const auto& ids = column.get_data();
+        ASSERT_EQ(3, ids.size());
+        EXPECT_EQ(0, ids[0]);
+        EXPECT_EQ(max_id, ids[1]);
+        EXPECT_EQ(0, ids[2]);
+
+        const rowid_t rows[] = {101, 102, 103};
+        MutableColumnPtr strings = ColumnString::create();
+        n = 3;
+        ASSERT_TRUE(decoder.read_by_rowids(rows, 100, &n, strings).ok());
+        ASSERT_EQ(2, n);
+        EXPECT_EQ(words[max_id], strings->get_data_at(0).to_string());
+        EXPECT_EQ("", strings->get_data_at(1).to_string());
+        EXPECT_EQ(3, decoder.current_index());
+
+        PageDecoderOptions offsets;
+        offsets.only_read_offsets = true;
+        BinaryDictPageDecoder lengths(body, offsets);
+        ASSERT_TRUE(lengths.init().ok());
+        lengths.set_dict_decoder(num_words, dict.data());
+        ASSERT_TRUE(lengths.seek_to_position_in_page(1).ok());
+        MutableColumnPtr result = ColumnString::create();
+        n = 1;
+        ASSERT_TRUE(lengths.next_batch(&n, result).ok());
+        n = 2;
+        ASSERT_TRUE(lengths.read_by_rowids(rows, 100, &n, result).ok());
+        ASSERT_EQ(3, result->size());
+        EXPECT_EQ(words[max_id].size(), result->get_data_at(0).size);
+        EXPECT_EQ(words[max_id].size(), result->get_data_at(1).size);
+        EXPECT_EQ(0, result->get_data_at(2).size);
+    }
+}
+
+TEST_F(BinaryDictPageTest, EmptyAndMalformedIdPages) {
+    uint8_t data[12] = {};
+    encode_fixed32_le(data, DICT_ENCODING);
+    BinaryDictPageDecoder truncated(Slice(data, 7), {});
+    EXPECT_FALSE(truncated.init().ok());
+    for (uint32_t width : {0, 3, 8}) {
+        encode_fixed32_le(data + 4, width);
+        BinaryDictPageDecoder invalid(Slice(data, 8), {});
+        EXPECT_FALSE(invalid.init().ok());
+    }
+    encode_fixed32_le(data + 4, 2);
+    BinaryDictPageDecoder partial(Slice(data, 9), {});
+    EXPECT_FALSE(partial.init().ok());
+    BinaryDictPageDecoder empty(Slice(data, 8), {});
+    ASSERT_TRUE(empty.init().ok());
+    EXPECT_EQ(0, empty.count());
+    EXPECT_TRUE(empty.seek_to_position_in_page(0).ok());
+    EXPECT_FALSE(empty.seek_to_position_in_page(1).ok());
+}
 
 // Local behavior tests - test specific config behavior
 TEST_F(BinaryDictPageTest, TestConfigUsePlainBinaryV2False) {

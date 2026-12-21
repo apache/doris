@@ -494,8 +494,6 @@ private:
     size_t _cur_index;
 
     DorisVector<std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>> _buffer;
-
-    friend class BinaryDictPageDecoder;
 };
 
 } // namespace segment_v2
