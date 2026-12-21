@@ -27,12 +27,18 @@
 // column, whose values are generated from whole rows rather than read out of the
 // block: write_block() pumps it from its generator in bounded batches.
 
+#include <gen_cpp/segment_v2.pb.h>
 #include <gtest/gtest.h>
+#include <lz4/lz4.h>
 
+#include <array>
+#include <atomic>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -40,20 +46,35 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/mem_tracker.h"
+#include "runtime/thread_context.h"
+#include "storage/data_dir.h"
 #include "storage/index/indexed_column_reader.h"
+#include "storage/index/ordinal_page_index.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/index/short_key_index.h"
 #include "storage/iterators.h"
 #include "storage/merger.h"
 #include "storage/olap_define.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/column_reader.h"
+#include "storage/segment/column_writer.h"
+#include "storage/segment/page_handle.h"
+#include "storage/segment/page_io.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
+#include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/transform/block_transform.h"
 #include "storage/utils.h"
+#include "util/bitmap.h"
+#include "util/defer_op.h"
+#include "util/slice.h"
+#include "util/uid_util.h"
 
 namespace doris::segment_v2 {
 
@@ -297,10 +318,18 @@ public:
         ASSERT_TRUE(st.ok() || st.is<ErrorCode::NOT_FOUND>()) << st;
         ASSERT_TRUE(fs->create_directory(kSegmentDir).ok());
         _saved_primary_key_data_page_size = config::primary_key_data_page_size;
+        _saved_enable_experimental_dense_nullmap = config::enable_experimental_dense_nullmap;
+        _saved_storage_flood_stage_usage_percent = config::storage_flood_stage_usage_percent;
+        _saved_storage_flood_stage_left_capacity_bytes =
+                config::storage_flood_stage_left_capacity_bytes;
     }
 
     void TearDown() override {
         config::primary_key_data_page_size = _saved_primary_key_data_page_size;
+        config::enable_experimental_dense_nullmap = _saved_enable_experimental_dense_nullmap;
+        config::storage_flood_stage_usage_percent = _saved_storage_flood_stage_usage_percent;
+        config::storage_flood_stage_left_capacity_bytes =
+                _saved_storage_flood_stage_left_capacity_bytes;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
     }
 
@@ -321,7 +350,7 @@ protected:
         // in index order, with the sequence and row id suffixes still attached
         std::string rows;
         std::vector<std::string> primary_key_entries;
-        // the short key index entries of a table without a primary key index
+        // Clustered MOW tables have both a short key and a primary key index.
         std::vector<std::string> short_key_entries;
         // the primary key index fits in one data page
         bool primary_key_index_single_page = true;
@@ -358,14 +387,18 @@ protected:
     // Opens the segment the way a reader does and pulls every row out of it,
     // plus the primary key index when the table has one.
     static void read_back(const std::string& path, const TabletSchemaSPtr& schema, bool mow,
-                          WrittenSegment* out) {
-        RowsetId rowset_id;
-        rowset_id.init(10002);
+                          WrittenSegment* out, std::vector<ColumnMetaPB>* metas = nullptr) {
+        UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
         std::shared_ptr<Segment> segment;
         ASSERT_TRUE(Segment::open(io::global_local_filesystem(), path, kTabletId,
-                                  /*segment_id=*/0, rowset_id, schema, io::FileReaderOptions {},
+                                  /*segment_id=*/0, ids.next_id(), schema, io::FileReaderOptions {},
                                   &segment)
                             .ok());
+        if (metas) {
+            ASSERT_TRUE(segment->traverse_column_meta_pbs(
+                                       [&](const ColumnMetaPB& meta) { metas->push_back(meta); })
+                                .ok());
+        }
         auto read_schema = std::make_shared<ReadSchema>(schema->columns());
         OlapReaderStatistics stats;
         StorageReadOptions read_options(stats);
@@ -403,13 +436,31 @@ protected:
             out->primary_key_index_single_page = segment->_pk_index_meta->primary_key_index()
                                                          .ordinal_index_meta()
                                                          .is_root_data_page();
-        } else {
-            ASSERT_TRUE(segment->load_index(&stats).ok());
-            const auto* short_keys = segment->get_short_key_index();
-            ASSERT_NE(short_keys, nullptr);
-            for (uint32_t i = 0; i < short_keys->num_items(); ++i) {
-                out->short_key_entries.push_back(short_keys->key(i).to_string());
+        }
+        auto collect_short_keys = [&](const ShortKeyIndexDecoder& keys) {
+            for (uint32_t i = 0; i < keys.num_items(); ++i) {
+                out->short_key_entries.push_back(keys.key(i).to_string());
             }
+        };
+        if (!mow) {
+            ASSERT_TRUE(segment->load_index(&stats).ok());
+            ASSERT_NE(segment->get_short_key_index(), nullptr);
+            collect_short_keys(*segment->get_short_key_index());
+        } else if (!schema->cluster_key_uids().empty()) {
+            // load_index() only loads the primary key when both indexes are present.
+            PageReadOptions opts(io::IOContext {});
+            opts.file_reader = segment->_file_reader.get();
+            opts.page_pointer = segment->_sk_index_page;
+            opts.stats = &stats;
+            opts.type = INDEX_PAGE;
+            PageHandle handle;
+            Slice body;
+            PageFooterPB footer;
+            ASSERT_TRUE(PageIO::read_and_decompress_page(opts, &handle, &body, &footer).ok());
+            ASSERT_EQ(footer.type(), SHORT_KEY_PAGE);
+            ShortKeyIndexDecoder short_keys;
+            ASSERT_TRUE(short_keys.parse(body, footer.short_key_page_footer()).ok());
+            collect_short_keys(short_keys);
         }
     }
 
@@ -529,6 +580,11 @@ protected:
 
 private:
     int32_t _saved_primary_key_data_page_size = 0;
+    bool _saved_enable_experimental_dense_nullmap = false;
+    decltype(config::storage_flood_stage_usage_percent) _saved_storage_flood_stage_usage_percent =
+            0;
+    decltype(config::storage_flood_stage_left_capacity_bytes)
+            _saved_storage_flood_stage_left_capacity_bytes = 0;
 };
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DupKeysColumnGroupsMatchWholeSchema) {
@@ -650,6 +706,637 @@ TEST_F(VerticalSegmentWriterWritePathsTest, KeylessDupColumnGroupsMatchWholeSche
     EXPECT_EQ(grouped.max_key, whole.max_key);
     EXPECT_EQ(grouped.rows, block.dump_data(0, block.rows()));
     EXPECT_EQ(whole.rows, block.dump_data(0, block.rows()));
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapWriterBuffers) {
+    config::enable_experimental_dense_nullmap = true;
+    config::storage_flood_stage_usage_percent = 90;
+    config::storage_flood_stage_left_capacity_bytes = 1LL << 30;
+    constexpr size_t page_bytes = 65536;
+    constexpr size_t rows = page_bytes / sizeof(int32_t);
+    auto make_half_null = [](size_t n) {
+        auto values = ColumnInt32::create();
+        auto nulls = ColumnUInt8::create();
+        values->reserve(n);
+        nulls->reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            values->insert_value(0);
+            nulls->insert_value(static_cast<uint8_t>(i & 1));
+        }
+        return ColumnNullable::create(std::move(values), std::move(nulls));
+    };
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(page_bytes);
+    StorageEngine engine({});
+    DataDir dir(engine, kSegmentDir);
+
+    // 50%-NULL page 0 seals as dense and stays in dense mode for the open tail page.
+    {
+        auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        auto& segment = *holder->writer;
+        segment._data_dir = &dir;
+        ASSERT_TRUE(segment.init({1}, false).ok());
+        auto& column = static_cast<ScalarColumnWriter&>(*segment._column_writers.front());
+        ASSERT_NE(column._dense_nulls, nullptr);
+        ASSERT_EQ(column.get_column_meta()->encoding(), BIT_SHUFFLE);
+        auto half = make_half_null(rows);
+        ASSERT_TRUE(column.append(*half, 0, rows).ok());
+        const size_t scratch = column._dense_buffer_size();
+        ASSERT_GE(scratch, page_bytes + rows);
+
+        // The compressed page fits above the watermark. Its scratch buffers would not.
+        const size_t headroom = page_bytes / 2;
+        dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + headroom);
+        EXPECT_TRUE(dir.reach_capacity_limit(scratch));
+        EXPECT_TRUE(segment._check_column_writer_disk_capacity(0).ok());
+        EXPECT_GT(segment.max_row_to_add(1), MAX_SEGMENT_SIZE - headroom);
+        const auto sealed = column.estimate_buffer_size();
+        EXPECT_LT(sealed, headroom);
+        // With one more byte than the available margin, the real check must still fail.
+        dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + sealed - 1);
+        EXPECT_FALSE(segment._check_column_writer_disk_capacity(0).ok());
+
+        ASSERT_TRUE(column.append(*half, 0, 100).ok());
+        EXPECT_GE(column.estimate_buffer_size(), sealed + 100 * sizeof(int32_t) + BitmapSize(100));
+        EXPECT_EQ(column._dense_buffer_size(), scratch);
+        ASSERT_TRUE(column.finish().ok());
+        ASSERT_TRUE(column.write_data().ok());
+        EXPECT_EQ(column._dense_buffer_size(), 0);
+        EXPECT_LT(holder->file_writer->bytes_appended(), headroom);
+        ASSERT_TRUE(holder->file_writer->close().ok());
+    }
+
+    // 100%-NULL page 0 triggers compact fallback for page 1, so trailing NULLs do not reserve
+    // dense value slots in estimate_buffer_size().
+    {
+        auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        auto& segment = *holder->writer;
+        segment._data_dir = &dir;
+        ASSERT_TRUE(segment.init({1}, false).ok());
+        auto& column = static_cast<ScalarColumnWriter&>(*segment._column_writers.front());
+        ASSERT_TRUE(column.append_nulls(rows).ok());
+        const auto sealed = column.estimate_buffer_size();
+        ASSERT_TRUE(column.append_nulls(100).ok());
+        EXPECT_LT(column.estimate_buffer_size(), sealed + 100 * sizeof(int32_t));
+        ASSERT_TRUE(column.finish().ok());
+        ASSERT_TRUE(column.write_data().ok());
+        EXPECT_EQ(column._dense_buffer_size(), 0);
+        ASSERT_TRUE(holder->file_writer->close().ok());
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapFinalAdmission) {
+    config::enable_experimental_dense_nullmap = true;
+    config::storage_flood_stage_usage_percent = 90;
+    config::storage_flood_stage_left_capacity_bytes = 1LL << 30;
+    constexpr size_t page_bytes = 65536;
+    constexpr size_t rows = page_bytes / sizeof(int32_t);
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(page_bytes);
+    schema->_compression_type = NO_COMPRESSION;
+    StorageEngine engine({});
+    DataDir dir(engine, kSegmentDir);
+    for (bool grouped : {false, true}) {
+        for (size_t count : {rows - 1, rows}) {
+            for (size_t margin : {size_t(1), page_bytes / 2}) {
+                auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+                auto& segment = *holder->writer;
+                segment._data_dir = &dir;
+                ASSERT_TRUE(segment.init({1}, false).ok());
+                auto& column = *segment._column_writers.front();
+                ASSERT_TRUE(column.append_nulls(count).ok());
+                dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + margin);
+                if (count < rows) {
+                    EXPECT_GT(column.estimate_buffer_size(), page_bytes / 2);
+                }
+                auto st = grouped ? segment._finalize_columns_data()
+                                  : segment._check_column_writer_disk_capacity(0);
+                if (margin == 1) {
+                    EXPECT_TRUE(st.is<ErrorCode::DISK_REACH_CAPACITY_LIMIT>()) << st;
+                    EXPECT_EQ(holder->file_writer->bytes_appended(), 0);
+                } else {
+                    ASSERT_TRUE(st.ok()) << st;
+                    if (!grouped) {
+                        ASSERT_TRUE(segment._finalize_column_writer_and_update_meta(0).ok());
+                    }
+                    EXPECT_GT(holder->file_writer->bytes_appended(), 0);
+                    EXPECT_LT(holder->file_writer->bytes_appended(), margin);
+                }
+                ASSERT_TRUE(holder->file_writer->close().ok());
+            }
+        }
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapSealedCapacity) {
+    config::enable_experimental_dense_nullmap = true;
+    constexpr size_t page_bytes = 65536;
+    constexpr size_t rows = page_bytes / sizeof(int32_t);
+    auto half = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+    for (size_t i = 0; i < rows; ++i) {
+        assert_cast<ColumnInt32&>(half->get_nested_column()).insert_value(0);
+        half->get_null_map_data().push_back(static_cast<uint8_t>(i & 1));
+    }
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(page_bytes);
+    for (auto codec : {NO_COMPRESSION, LZ4F}) {
+        schema->_compression_type = codec;
+        auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(holder->writer->init({1}, false).ok());
+        auto& column = static_cast<ScalarColumnWriter&>(*holder->writer->_column_writers[0]);
+        for (int p = 0; p < 4; ++p) {
+            ASSERT_TRUE(column.append(*half, 0, rows).ok());
+        }
+        ASSERT_EQ(column._pages.size(), 4);
+        for (const auto& page : column._pages) {
+            ASSERT_FALSE(page->data.empty());
+            const auto& values = page->data.front();
+            EXPECT_LT(values._capacity, page_bytes / 2);
+            if (codec == NO_COMPRESSION) {
+                ASSERT_EQ(page->data.size(), 2);
+                EXPECT_EQ(values._capacity, values.slice().size);
+            }
+        }
+        ASSERT_TRUE(column.finish().ok());
+        ASSERT_TRUE(column.write_data().ok());
+        EXPECT_TRUE(column._pages.empty());
+        ASSERT_TRUE(holder->file_writer->close().ok());
+
+        // An all-NULL stream of 4*rows collapses into 1 dense page + 1 compact page.
+        auto null_holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(null_holder->writer->init({1}, false).ok());
+        auto& null_col = static_cast<ScalarColumnWriter&>(*null_holder->writer->_column_writers[0]);
+        ASSERT_TRUE(null_col.append_nulls(4 * rows).ok());
+        ASSERT_EQ(null_col._pages.size(), 1);
+        ASSERT_TRUE(null_col.finish().ok());
+        ASSERT_EQ(null_col._pages.size(), 2);
+        EXPECT_TRUE(null_col._pages[0]->footer.data_page_footer().is_dense_null());
+        EXPECT_FALSE(null_col._pages[1]->footer.data_page_footer().is_dense_null());
+        ASSERT_TRUE(null_col.write_data().ok());
+        ASSERT_TRUE(null_holder->file_writer->close().ok());
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapPageAccounting) {
+    config::enable_experimental_dense_nullmap = true;
+    constexpr size_t page_bytes = 4096;
+    constexpr size_t rows = page_bytes / sizeof(int32_t);
+    auto half = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+    for (size_t i = 0; i < rows; ++i) {
+        assert_cast<ColumnInt32&>(half->get_nested_column()).insert_value(0);
+        half->get_null_map_data().push_back(static_cast<uint8_t>(i & 1));
+    }
+    // No zone maps or secondary indexes: after the first full page the scratch
+    // stays the same, so only the queue and the new pages can grow.
+    auto schema = create_schema(AGG_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(page_bytes);
+    schema->_compression_type = NO_COMPRESSION;
+    for (bool flush : {false, true}) {
+        auto tracker = std::make_shared<MemTracker>("dense-flush");
+        SCOPED_CONSUME_MEM_TRACKER(tracker);
+        auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(holder->writer->init({1}, false).ok());
+        auto& column = static_cast<ScalarColumnWriter&>(*holder->writer->_column_writers[0]);
+        const auto& pages = column._pages;
+        ASSERT_TRUE(column.append(*half, 0, rows).ok());
+        ASSERT_EQ(pages.size(), 1);
+        const int64_t before = tracker->consumption();
+        const size_t capacity = pages.capacity();
+        for (int p = 0; p < 16; ++p) {
+            ASSERT_TRUE(column.append(*half, 0, rows).ok());
+        }
+        ASSERT_EQ(pages.size(), 17);
+        size_t bytes = (pages.capacity() - capacity) * sizeof(pages.front());
+        for (size_t i = 1; i < pages.size(); ++i) {
+            const auto& page = *pages[i];
+            bytes += sizeof(page) + sizeof(DataPageFooterPB) +
+                     page.data.capacity() * sizeof(OwnedSlice);
+            for (const auto& data : page.data) {
+                bytes += data._capacity;
+            }
+        }
+        EXPECT_EQ(tracker->consumption() - before, bytes);
+        if (flush) {
+            ASSERT_TRUE(column.finish().ok());
+            ASSERT_TRUE(column.write_data().ok());
+            EXPECT_EQ(pages.capacity(), 0);
+            // The small ordinal index remains until the index write.
+            EXPECT_LT(tracker->consumption(), 17 * sizeof(ScalarColumnWriter::Page));
+        }
+        ASSERT_TRUE(holder->file_writer->close().ok());
+        holder.reset();
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOrdinalAdmission) {
+    config::enable_experimental_dense_nullmap = true;
+    config::storage_flood_stage_usage_percent = 90;
+    config::storage_flood_stage_left_capacity_bytes = 1LL << 30;
+    auto schema = create_schema(AGG_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(4096);
+    schema->_compression_type = NO_COMPRESSION;
+    StorageEngine engine({});
+    DataDir dir(engine, kSegmentDir);
+    for (size_t count : {1024, 32 * 1024 - 1}) {
+        auto half = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
+        for (size_t i = 0; i < count; ++i) {
+            assert_cast<ColumnInt32&>(half->get_nested_column()).insert_value(0);
+            half->get_null_map_data().push_back(static_cast<uint8_t>(i & 1));
+        }
+        auto reference = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(reference->writer->init({1}, false).ok());
+        auto& column = *reference->writer->_column_writers.front();
+        ASSERT_TRUE(column.append(*half, 0, count).ok());
+        ASSERT_TRUE(column.finish().ok());
+        const auto estimate = column.estimate_buffer_size();
+        ASSERT_TRUE(column.write_data().ok());
+        const auto data = reference->file_writer->bytes_appended();
+        ASSERT_TRUE(column.write_ordinal_index().ok());
+        const auto total = reference->file_writer->bytes_appended();
+        ASSERT_TRUE(reference->file_writer->close().ok());
+        if (count == 1024) {
+            EXPECT_EQ(total, data); // The single pointer lives in column metadata.
+            EXPECT_EQ(estimate, data);
+            continue;
+        }
+        ASSERT_GT(total, data);
+        EXPECT_GE(estimate, total);
+        for (bool grouped : {false, true}) {
+            auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+            auto& segment = *holder->writer;
+            segment._data_dir = &dir;
+            ASSERT_TRUE(segment.init({1}, false).ok());
+            ASSERT_TRUE(segment._column_writers.front()->append(*half, 0, count).ok());
+            // All data pages fit but only half of the ordinal page fits.
+            dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + data + (total - data) / 2);
+            auto st = grouped ? segment._finalize_columns_data()
+                              : segment._check_column_writer_disk_capacity(0);
+            EXPECT_TRUE(st.is<ErrorCode::DISK_REACH_CAPACITY_LIMIT>()) << st;
+            EXPECT_EQ(holder->file_writer->bytes_appended(), 0);
+            ASSERT_TRUE(holder->file_writer->close().ok());
+        }
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapStreamAllocationFailure) {
+    config::enable_experimental_dense_nullmap = true;
+    auto schema = create_schema(AGG_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->_compression_type = NO_COMPRESSION;
+    auto* sync = SyncPoint::get_instance();
+    const bool enabled = sync->get_enable();
+    sync->enable_processing();
+    Defer restore {[&] {
+        if (!enabled) {
+            sync->disable_processing();
+        }
+    }};
+    for (bool throws : {false, true}) {
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "Lz4BlockCompression::acquire",
+                [&](auto&& args) {
+                    // Force a miss even if another test has already populated the pool.
+                    *try_any_cast<bool*>(args[0]) = false;
+                    *try_any_cast<decltype(&LZ4_createStream)*>(args[1]) =
+                            throws ? +[]() -> LZ4_stream_t* { throw std::bad_alloc(); }
+                                   : +[]() -> LZ4_stream_t* { return nullptr; };
+                },
+                &guard);
+        auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(holder->writer->init({1}, false).ok());
+        auto& column = static_cast<ScalarColumnWriter&>(*holder->writer->_column_writers[0]);
+        ASSERT_TRUE(column.append_nulls(64).ok());
+        // This exact status selects the reduced batch budget in estimate_batch_size.
+        auto st = column.finish();
+        EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+        EXPECT_TRUE(column._pages.empty());
+        EXPECT_EQ(holder->file_writer->bytes_appended(), 0);
+        ASSERT_TRUE(holder->file_writer->close().ok());
+    }
+}
+
+static bool dense_enabled(const VerticalSegmentWriter& writer, size_t pos) {
+    return static_cast<const ScalarColumnWriter&>(*writer._column_writers[pos])._dense_nulls !=
+           nullptr;
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapVisibleSequenceSource) {
+    config::enable_experimental_dense_nullmap = true;
+    // The visible source of function_column.sequence_col is an ordinary value
+    // column on the BE. Only the extra stored arbiter is the sequence column.
+    auto schema = create_schema(UNIQUE_KEYS, false, true, true);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->mutable_column(3)._visible = false;
+    ASSERT_EQ(schema->sequence_col_idx(), 3);
+    auto holder = make_writer(schema, true, UniqueId::gen_uid().to_string());
+    ASSERT_TRUE(holder->writer->init({1, 3}, false).ok());
+    ASSERT_EQ(holder->writer->_footer.columns_size(), 2);
+    EXPECT_TRUE(dense_enabled(*holder->writer, 0));
+    EXPECT_FALSE(dense_enabled(*holder->writer, 1));
+    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapSequenceMapping) {
+    config::enable_experimental_dense_nullmap = true;
+    auto schema = create_schema(UNIQUE_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->_seq_col_idx_to_value_cols_idx[1] = {2};
+    auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+    ASSERT_TRUE(holder->writer->init({1, 2}, false).ok());
+    ASSERT_EQ(holder->writer->_footer.columns_size(), 2);
+    EXPECT_FALSE(dense_enabled(*holder->writer, 0));
+    EXPECT_TRUE(dense_enabled(*holder->writer, 1));
+    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {
+    const auto& field = config::Register::_s_field_map->at("enable_experimental_dense_nullmap");
+    EXPECT_STREQ("true", field.defval);
+    EXPECT_TRUE(field.valmutable);
+    for (bool mow : {false, true}) {
+        for (auto format : {TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
+                            TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
+            // In MOW the first value is a cluster key and the sequence column changes
+            // position in the vertical key group. In DUP the same value is eligible.
+            auto schema = create_schema(mow ? UNIQUE_KEYS : DUP_KEYS, mow, true, mow, !mow);
+            schema->set_storage_format(format);
+            // Compare the two legacy files byte for byte, without outer LZ4F frame variation.
+            schema->_compression_type = NO_COMPRESSION;
+            schema->mutable_column(2).set_is_bf_column(true);
+            auto big = create_child(8, FieldType::OLAP_FIELD_TYPE_BIGINT, 8);
+            schema->append_column(big);
+            auto block = create_block(schema, mow);
+            auto extra = block.get_by_position(schema->num_columns() - 1).column->assert_mutable();
+            for (size_t row = 0; row < kNumRows; ++row) {
+                if (row % 2 == 0) {
+                    extra->insert_default();
+                } else {
+                    const int64_t v = static_cast<int64_t>(row) * 1000000000;
+                    extra->insert_data(reinterpret_cast<const char*>(&v), sizeof(v));
+                }
+            }
+            block.replace_by_position(schema->num_columns() - 1, std::move(extra));
+            for (bool grouped : {false, true}) {
+                std::array<WrittenSegment, 3> segments;
+                std::array<std::string, 3> names;
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    config::enable_experimental_dense_nullmap = (i == 1);
+                    names[i] = UniqueId::gen_uid().to_string();
+                    if (grouped) {
+                        ASSERT_NO_FATAL_FAILURE(write_by_column_groups(schema, block, mow, names[i],
+                                                                       7, &segments[i]));
+                    } else {
+                        ASSERT_NO_FATAL_FAILURE(
+                                write_whole_block(schema, block, mow, names[i], &segments[i]));
+                    }
+                }
+                EXPECT_EQ(segments[0].bytes, segments[2].bytes);
+                // The switch is back off: reopen all three files, including the opt-in segment.
+                ASSERT_FALSE(config::enable_experimental_dense_nullmap);
+                for (size_t i = 0; i < segments.size(); ++i) {
+                    WrittenSegment reopened;
+                    std::vector<ColumnMetaPB> metas;
+                    ASSERT_NO_FATAL_FAILURE(
+                            read_back(fmt::format("{}/{}.dat", kSegmentDir, names[i]), schema, mow,
+                                      &reopened, &metas));
+                    EXPECT_EQ(reopened.rows, block.dump_data(0, block.rows()));
+                    EXPECT_EQ(reopened.primary_key_entries, segments[0].primary_key_entries);
+                    ASSERT_EQ(reopened.short_key_entries.size(), kNumRows / kRowsPerShortKey);
+                    EXPECT_EQ(reopened.short_key_entries, segments[0].short_key_entries);
+                    ASSERT_EQ(metas.size(), schema->num_columns());
+                    const bool v2 = format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2;
+                    const EncodingTypePB base_int_enc = v2 ? BIT_SHUFFLE : PLAIN_ENCODING;
+                    io::FileReaderSPtr file;
+                    ASSERT_TRUE(io::global_local_filesystem()
+                                        ->open_file(fmt::format("{}/{}.dat", kSegmentDir, names[i]),
+                                                    &file)
+                                        .ok());
+                    // Eligibility is observable on disk only in the data page footer.
+                    auto check_leaf = [&](const ColumnMetaPB& leaf, EncodingTypePB encoding,
+                                          bool eligible) {
+                        ASSERT_EQ(leaf.encoding(), encoding);
+                        std::shared_ptr<ColumnReader> reader;
+                        ASSERT_TRUE(ColumnReader::create(ColumnReaderOptions(), leaf,
+                                                         leaf.num_rows(), file, &reader)
+                                            .ok());
+                        OlapReaderStatistics stats;
+                        ColumnIteratorOptions opts;
+                        opts.file_reader = file.get();
+                        opts.stats = &stats;
+                        opts.type = DATA_PAGE;
+                        OrdinalPageIndexIterator it;
+                        ASSERT_TRUE(reader->seek_at_or_before(0, &it, opts).ok());
+                        PageHandle handle;
+                        Slice body;
+                        PageFooterPB footer;
+                        ASSERT_TRUE(
+                                reader->read_page(opts, it.page(), &handle, &body, &footer, nullptr)
+                                        .ok());
+                        EXPECT_EQ(footer.data_page_footer().is_dense_null(), eligible && i == 1);
+                    };
+                    for (const auto& meta : metas) {
+                        const auto uid = meta.unique_id();
+                        SCOPED_TRACE(uid);
+                        if (uid >= 4 && uid < 8) {
+                            // ARRAY<INT>, MAP<INT, INT>, STRUCT<CHAR, INT>, ARRAY<CHAR>
+                            const int fields = (uid == 5 || uid == 6) ? 2 : 1;
+                            ASSERT_GE(meta.children_columns_size(), fields);
+                            for (int c = 0; c < fields; ++c) {
+                                bool is_char = (uid == 6 || uid == 7) && c == 0;
+                                check_leaf(meta.children_columns(c),
+                                           is_char ? DICT_ENCODING : base_int_enc, !is_char);
+                            }
+                            continue;
+                        }
+                        const bool is_first_sort_key = (mow ? uid == 1 : uid == 0);
+                        const EncodingTypePB expected_enc =
+                                (!v2 && is_first_sort_key && config::enable_sort_key_block_for)
+                                        ? BLOCK_FOR_ENCODING
+                                        : base_int_enc;
+                        check_leaf(meta, expected_enc, uid == 2 || uid == 8 || (uid == 1 && !mow));
+                        if (uid == 8 || uid == 2) {
+                            EXPECT_EQ(meta.raw_data_bytes(), kNumRows * 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptInExcludesOtherValues) {
+    config::enable_experimental_dense_nullmap = true;
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->mutable_column(0).set_is_nullable(true);  // key: excluded
+    schema->mutable_column(1)._visible = false;       // hidden: excluded
+    schema->mutable_column(2).set_is_nullable(false); // non-nullable: excluded
+    // Eligible scalar value columns of diverse types and value encodings:
+    schema->append_column(create_child(3, FieldType::OLAP_FIELD_TYPE_SMALLINT, 2));
+    schema->append_column(create_child(4, FieldType::OLAP_FIELD_TYPE_BOOL, 1));
+    schema->append_column(create_child(5, FieldType::OLAP_FIELD_TYPE_VARCHAR, 32));
+    // Object / aggregate types: excluded.
+    schema->append_column(create_child(6, FieldType::OLAP_FIELD_TYPE_BITMAP, 16));
+    schema->append_column(create_child(7, FieldType::OLAP_FIELD_TYPE_HLL, 16));
+    schema->append_column(create_child(8, FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE, 16));
+    schema->append_column(create_child(9, FieldType::OLAP_FIELD_TYPE_CHAR, 4));
+    auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+    ASSERT_TRUE(holder->writer->init({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, true).ok());
+    ASSERT_EQ(holder->writer->_footer.columns_size(), 10);
+    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(2).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(3).encoding(), BIT_SHUFFLE);
+    EXPECT_EQ(holder->writer->_footer.columns(4).encoding(), RLE);
+    EXPECT_EQ(holder->writer->_footer.columns(5).encoding(), DICT_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(6).encoding(), PLAIN_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(7).encoding(), PLAIN_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(8).encoding(), PLAIN_ENCODING);
+    EXPECT_EQ(holder->writer->_footer.columns(9).encoding(), DICT_ENCODING);
+    for (size_t pos = 0; pos < 10; ++pos) {
+        EXPECT_EQ(dense_enabled(*holder->writer, pos), pos >= 3 && pos <= 5) << pos;
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapConfigSnapshotConsistentAcrossGroups) {
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+
+    // Snapshot taken at writer construction must hold across vertical column groups even if the
+    // live BE config flips between init() calls.
+    ASSERT_TRUE(config::set_config("enable_experimental_dense_nullmap", "true").ok());
+    auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+    ASSERT_TRUE(config::set_config("enable_experimental_dense_nullmap", "false").ok());
+    ASSERT_TRUE(holder->writer->init({0, 1}, true).ok());
+    EXPECT_FALSE(dense_enabled(*holder->writer, 0));
+    EXPECT_TRUE(dense_enabled(*holder->writer, 1));
+    holder->writer->clear();
+    ASSERT_TRUE(holder->writer->init({2}, false).ok());
+    ASSERT_EQ(holder->writer->_footer.columns_size(), 3);
+    EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
+    EXPECT_TRUE(dense_enabled(*holder->writer, 0));
+
+    // Concurrent config::set_config updates must not race with writer construction and every
+    // segment writer must give all its eligible columns a consistent write policy.
+    std::atomic<bool> stop {false};
+    std::thread toggler([&] {
+        bool v = false;
+        while (!stop.load(std::memory_order_relaxed)) {
+            v = !v;
+            auto st = config::set_config("enable_experimental_dense_nullmap", v ? "true" : "false");
+            EXPECT_TRUE(st.ok()) << st;
+        }
+    });
+    Defer join_toggler([&] {
+        stop.store(true, std::memory_order_relaxed);
+        if (toggler.joinable()) {
+            toggler.join();
+        }
+    });
+    for (int iter = 0; iter < 64; ++iter) {
+        auto w = make_writer(schema, false, UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(w->writer->init({0, 1}, true).ok());
+        const bool first_group = dense_enabled(*w->writer, 1);
+        w->writer->clear();
+        ASSERT_TRUE(w->writer->init({2}, false).ok());
+        ASSERT_EQ(w->writer->_footer.columns_size(), 3);
+        EXPECT_EQ(first_group, dense_enabled(*w->writer, 0));
+    }
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapDictFinalAdmission) {
+    config::enable_experimental_dense_nullmap = true;
+    config::storage_flood_stage_usage_percent = 90;
+    config::storage_flood_stage_left_capacity_bytes = 1LL << 30;
+    // A nullable VARCHAR column with 8,000 unique 4-byte strings produces ~32 KiB of raw string
+    // bytes + ~32 KiB of V1 dictionary offsets (~64 KiB dictionary page) alongside a small codeword
+    // data page. Final disk admission seals the data page first, yet must still count the full
+    // pending dictionary page (including offsets) on both admission paths.
+    constexpr size_t kUniqueStrings = 8000;
+    constexpr size_t kRows = kUniqueStrings + 2000;
+    auto col_data = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
+    auto& strings = assert_cast<ColumnString&>(col_data->get_nested_column());
+    auto& nulls = col_data->get_null_map_data();
+    nulls.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+        if (i < kUniqueStrings) {
+            char buf[4];
+            buf[0] = static_cast<char>('a' + (i % 26));
+            buf[1] = static_cast<char>('a' + ((i / 26) % 26));
+            buf[2] = static_cast<char>('a' + ((i / (26 * 26)) % 26));
+            buf[3] = static_cast<char>('0' + ((i / (26 * 26 * 26)) % 10));
+            strings.insert_data(buf, sizeof(buf));
+            nulls.push_back(0);
+        } else {
+            strings.insert_default();
+            nulls.push_back(1);
+        }
+    }
+
+    auto schema = create_schema(DUP_KEYS, false);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2);
+    schema->set_storage_page_size(65536);
+    schema->_compression_type = NO_COMPRESSION;
+    schema->append_column(create_child(3, FieldType::OLAP_FIELD_TYPE_VARCHAR, 64));
+
+    StorageEngine engine({});
+    DataDir dir(engine, kSegmentDir);
+    for (bool grouped : {false, true}) {
+        // First measure actual bytes written with generous headroom to verify estimate >= actual.
+        size_t actual_written = 0;
+        {
+            auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+            auto& segment = *holder->writer;
+            segment._data_dir = &dir;
+            ASSERT_TRUE(segment.init({3}, false).ok());
+            auto& column = static_cast<ScalarColumnWriter&>(*segment._column_writers.front());
+            ASSERT_NE(column._dense_nulls, nullptr);
+            ASSERT_EQ(column.get_column_meta()->encoding(), DICT_ENCODING);
+            ASSERT_TRUE(column.append(*col_data, 0, kRows).ok());
+            ASSERT_TRUE(column.seal_dense_pages().ok());
+            const auto est_after_seal = column.estimate_buffer_size();
+            EXPECT_GT(est_after_seal, 64 * 1024);
+
+            dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + est_after_seal + 4096);
+            if (grouped) {
+                ASSERT_TRUE(segment._finalize_columns_data().ok());
+            } else {
+                ASSERT_TRUE(segment._check_column_writer_disk_capacity(0).ok());
+                ASSERT_TRUE(segment._finalize_column_writer_and_update_meta(0).ok());
+            }
+            actual_written = holder->file_writer->bytes_appended();
+            EXPECT_GT(actual_written, 64 * 1024);
+            EXPECT_GE(est_after_seal, actual_written);
+            ASSERT_TRUE(holder->file_writer->close().ok());
+        }
+
+        // With 48 KiB headroom (above the codeword page AND above raw _arena string bytes, but
+        // below the full ~64 KiB+ dictionary page with offsets), both admission paths must reject
+        // before writing any bytes.
+        {
+            auto holder = make_writer(schema, false, UniqueId::gen_uid().to_string());
+            auto& segment = *holder->writer;
+            segment._data_dir = &dir;
+            ASSERT_TRUE(segment.init({3}, false).ok());
+            auto& column = *segment._column_writers.front();
+            ASSERT_TRUE(column.append(*col_data, 0, kRows).ok());
+            dir.set_capacity_for_test(20ULL << 30, (1ULL << 30) + 48 * 1024);
+            auto st = grouped ? segment._finalize_columns_data()
+                              : segment._check_column_writer_disk_capacity(0);
+            EXPECT_TRUE(st.is<ErrorCode::DISK_REACH_CAPACITY_LIMIT>()) << st;
+            EXPECT_EQ(holder->file_writer->bytes_appended(), 0);
+            ASSERT_TRUE(holder->file_writer->close().ok());
+        }
+    }
 }
 
 } // namespace doris::segment_v2

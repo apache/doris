@@ -20,6 +20,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -35,14 +36,17 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/pod_array.h"
 #include "core/types.h"
 #include "io/fs/file_writer.h"
+#include "runtime/thread_context.h"
 #include "storage/index/bloom_filter/bloom_filter_index_writer.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 #include "storage/index/ordinal_page_index.h"
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/olap_common.h"
 #include "storage/segment/array_index_input.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
@@ -55,12 +59,192 @@
 #include "storage/types.h"
 #include "util/bitmap.h"
 #include "util/block_compression.h"
+#include "util/coding.h"
 #include "util/debug_points.h"
 #include "util/faststring.h"
 #include "util/rle_encoding.h"
 #include "util/simd/bits.h"
+#include "util/unaligned.h"
 
 namespace doris::segment_v2 {
+
+struct DenseNullMapBuilder {
+    // Lazily materialized: stays empty while null_count == 0 on the current page.
+    PaddedPODArray<uint8_t> flags;
+    size_t row_count = 0;
+    size_t null_count = 0;
+    int64_t queued_metadata_bytes = 0;
+
+    void ensure_flags_materialized() {
+        if (flags.empty() && row_count > 0) {
+            flags.resize_fill(row_count);
+        }
+    }
+
+    void add_valid(size_t n) {
+        if (!flags.empty()) {
+            flags.resize_fill(flags.size() + n);
+        }
+        row_count += n;
+    }
+
+    void reset() {
+        flags.clear();
+        row_count = 0;
+        null_count = 0;
+    }
+
+    Status finish(OwnedSlice* result) {
+        RETURN_IF_CATCH_EXCEPTION({
+            if (null_count != 0) {
+                DCHECK_EQ(flags.size(), row_count);
+                RETURN_IF_ERROR(encode_dense_nullmap(flags.data(), row_count, result));
+            }
+            reset();
+        });
+        return Status::OK();
+    }
+};
+
+namespace {
+
+template <size_t N>
+void mask_null_values_and_normalize_flags(const uint8_t* __restrict source,
+                                          const uint8_t* __restrict map, size_t n,
+                                          uint8_t* __restrict cells, uint8_t* __restrict flags) {
+    static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16 || N == 32);
+    if constexpr (N <= 8) {
+        using Word = std::conditional_t<
+                N == 1, uint8_t,
+                std::conditional_t<N == 2, uint16_t,
+                                   std::conditional_t<N == 4, uint32_t, uint64_t>>>;
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t is_null = map[i] != 0;
+            flags[i] = is_null;
+            Word val = 0;
+            memcpy(&val, source + i * N, N);
+            val = is_null ? Word {0} : val;
+            memcpy(cells + i * N, &val, N);
+        }
+    } else {
+        constexpr size_t kWords = N / sizeof(uint64_t);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t is_null = map[i] != 0;
+            flags[i] = is_null;
+            const uint64_t keep_mask = is_null ? 0 : ~uint64_t {0};
+            for (size_t w = 0; w < kWords; ++w) {
+                uint64_t word = 0;
+                memcpy(&word, source + i * N + w * sizeof(uint64_t), sizeof(uint64_t));
+                word &= keep_mask;
+                memcpy(cells + i * N + w * sizeof(uint64_t), &word, sizeof(uint64_t));
+            }
+        }
+    }
+}
+
+void mask_null_fixed_width(const uint8_t* __restrict source, size_t width,
+                           const uint8_t* __restrict map, size_t n, uint8_t* __restrict cells,
+                           uint8_t* __restrict flags) {
+    switch (width) {
+    case 1:
+        mask_null_values_and_normalize_flags<1>(source, map, n, cells, flags);
+        return;
+    case 2:
+        mask_null_values_and_normalize_flags<2>(source, map, n, cells, flags);
+        return;
+    case 4:
+        mask_null_values_and_normalize_flags<4>(source, map, n, cells, flags);
+        return;
+    case 8:
+        mask_null_values_and_normalize_flags<8>(source, map, n, cells, flags);
+        return;
+    case 16:
+        mask_null_values_and_normalize_flags<16>(source, map, n, cells, flags);
+        return;
+    case 32:
+        mask_null_values_and_normalize_flags<32>(source, map, n, cells, flags);
+        return;
+    default:
+        // Only borrowed BitCast/FloatingPoint layouts take this out-of-place path, and
+        // all of them have power-of-two widths in {1,2,4,8,16,32}.
+        DORIS_CHECK(false) << "Unexpected borrowed fixed width: " << width;
+    }
+}
+
+void mask_null_values_in_place(uint8_t* __restrict cells, size_t width,
+                               const uint8_t* __restrict map, size_t n, uint8_t* __restrict flags) {
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t is_null = map[i] != 0;
+        flags[i] = is_null;
+        if (is_null) {
+            memset(cells + i * width, 0, width);
+        }
+    }
+}
+
+template <typename T>
+void update_zone_map_masked(ZoneMapIndexWriter* builder, const uint8_t* __restrict source,
+                            const uint8_t* __restrict flags, size_t rows) {
+    T min_val {};
+    T max_val {};
+    bool found = false;
+    for (size_t i = 0; i < rows; ++i) {
+        if (!flags[i]) {
+            const T v = unaligned_load<T>(source + i * sizeof(T));
+            if (!found) {
+                min_val = v;
+                max_val = v;
+                found = true;
+            } else if (v < min_val) {
+                min_val = v;
+            } else if (max_val < v) {
+                max_val = v;
+            }
+        }
+    }
+    if (found) {
+        const T bounds[2] = {min_val, max_val};
+        builder->add_values(reinterpret_cast<const uint8_t*>(bounds), 2);
+    }
+}
+
+// Single-pass ZoneMap update for total-order fixed-width BitCast types. Returns false
+// for FLOAT/DOUBLE (which must preserve NaN/Inf flags via ZoneMapIndexWriter::add_values),
+// V1 repacked types (DATE/DATETIME/DECIMAL), and slice types (which need string truncation).
+bool try_update_zone_map_masked(FieldType type, ZoneMapIndexWriter* builder, const uint8_t* data,
+                                const uint8_t* flags, size_t rows) {
+    switch (type) {
+#define DORIS_MASKED_ZM_CASE(FT)                                                        \
+    case FieldType::FT:                                                                 \
+        update_zone_map_masked<typename StorageTypeTraits<FieldType::FT>::StorageType>( \
+                builder, data, flags, rows);                                            \
+        return true;
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_BOOL)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_TINYINT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_SMALLINT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_INT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_BIGINT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_LARGEINT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_UNSIGNED_INT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_UNSIGNED_BIGINT)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DATEV2)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DATETIMEV2)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_TIMESTAMP_NS)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_TIMESTAMPTZ)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DECIMAL32)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DECIMAL64)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DECIMAL128I)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_DECIMAL256)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_IPV4)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_IPV6)
+        DORIS_MASKED_ZM_CASE(OLAP_FIELD_TYPE_UUID)
+#undef DORIS_MASKED_ZM_CASE
+    default:
+        return false;
+    }
+}
+
+} // namespace
 
 class NullBitmapBuilder {
 public:
@@ -161,6 +345,19 @@ inline NullMapColumnWriter* get_null_writer(const ColumnWriterOptions& opts,
 ColumnWriter::ColumnWriter(TabletColumnPtr column, bool is_nullable, ColumnMetaPB* meta)
         : _column(std::move(column)), _is_nullable(is_nullable), _column_meta(meta) {}
 
+// Only logical ARRAY/MAP/STRUCT children inherit the dense write policy. Offset and
+// NULL streams, and the internal representation of VARIANT and AGG_STATE, do not.
+static ColumnWriterOptions child_writer_options(const ColumnWriterOptions& parent,
+                                                const TabletColumn& child, int index) {
+    ColumnWriterOptions opts {};
+    opts.meta = parent.meta->mutable_children_columns(index);
+    opts.need_bloom_filter = child.is_bf_column();
+    opts.storage_format = parent.storage_format;
+    opts.enable_dense_nullmap = parent.enable_dense_nullmap && !child.is_variant_type() &&
+                                child.type() != FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    return opts;
+}
+
 Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
                                           const TabletColumn* column, io::FileWriter* file_writer,
                                           std::unique_ptr<ColumnWriter>* writer) {
@@ -173,11 +370,7 @@ Status ColumnWriter::create_struct_writer(const ColumnWriterOptions& opts,
         RETURN_IF_ERROR(sub_column.check_valid());
 
         // create sub writer
-        ColumnWriterOptions column_options;
-        column_options.meta = opts.meta->mutable_children_columns(i);
-        column_options.need_zone_map = false;
-        column_options.need_bloom_filter = sub_column.is_bf_column();
-        column_options.storage_format = opts.storage_format;
+        auto column_options = child_writer_options(opts, sub_column, i);
         std::unique_ptr<ColumnWriter> sub_column_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(column_options, &sub_column, file_writer, &sub_column_writer));
@@ -200,11 +393,7 @@ Status ColumnWriter::create_array_writer(const ColumnWriterOptions& opts,
     RETURN_IF_ERROR(item_column.check_valid());
 
     // create item writer
-    ColumnWriterOptions item_options;
-    item_options.meta = opts.meta->mutable_children_columns(0);
-    item_options.need_zone_map = false;
-    item_options.need_bloom_filter = item_column.is_bf_column();
-    item_options.storage_format = opts.storage_format;
+    auto item_options = child_writer_options(opts, item_column, 0);
     std::unique_ptr<ColumnWriter> item_writer;
     RETURN_IF_ERROR(ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
 
@@ -260,11 +449,7 @@ Status ColumnWriter::create_map_writer(const ColumnWriterOptions& opts, const Ta
         RETURN_IF_ERROR(item_column.check_valid());
 
         // create item writer
-        ColumnWriterOptions item_options;
-        item_options.meta = opts.meta->mutable_children_columns(i);
-        item_options.need_zone_map = false;
-        item_options.need_bloom_filter = item_column.is_bf_column();
-        item_options.storage_format = opts.storage_format;
+        auto item_options = child_writer_options(opts, item_column, i);
         std::unique_ptr<ColumnWriter> item_writer;
         RETURN_IF_ERROR(
                 ColumnWriter::create(item_options, &item_column, file_writer, &item_writer));
@@ -435,8 +620,7 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TabletCo
 }
 
 ScalarColumnWriter::~ScalarColumnWriter() {
-    // delete all pages
-    _pages.clear();
+    _clear_pages();
 }
 
 static bool sparse_page_encoding_enabled() {
@@ -456,12 +640,17 @@ Status ScalarColumnWriter::init() {
                 "resolve to a concrete encoding before ScalarColumnWriter::init",
                 _opts.meta->column_id(), get_column()->type());
     }
-    RETURN_IF_ERROR(
-            EncodingInfo::get(get_column()->type(), _opts.meta->encoding(), &_encoding_info));
+    const auto value_encoding = _opts.meta->encoding();
+    const bool adaptive_dense = _opts.enable_dense_nullmap && is_nullable() &&
+                                supports_dense_nulls(_storage_type, value_encoding);
+    RETURN_IF_ERROR(EncodingInfo::get(get_column()->type(), value_encoding, &_encoding_info));
     // create page builder
     PageBuilderOptions opts;
     opts.data_page_size = _opts.data_page_size;
     opts.dict_page_size = _opts.dict_page_size;
+    if (adaptive_dense) {
+        opts.dense_page_row_limit = kMaxDensePageRows;
+    }
     // V3 segments store the dictionary word page (and the dict-overflow fallback plain page)
     // with the V3 binary plain layout; pre-V3 segments keep V1.
     opts.dict_binary_plain_encoding =
@@ -471,13 +660,13 @@ Status ScalarColumnWriter::init() {
     RETURN_IF_ERROR(_encoding_info->create_page_builder(opts, &page_builder));
     if (page_builder == nullptr) {
         return Status::NotSupported("Failed to create page builder for type {} and encoding {}",
-                                    get_column()->type(), _opts.meta->encoding());
+                                    get_column()->type(), value_encoding);
     }
     VLOG_DEBUG << fmt::format(
             "[verbose] scalar column writer init, column_id={}, type={}, encoding={}, "
             "is_nullable={}",
-            _opts.meta->column_id(), get_column()->type(),
-            EncodingTypePB_Name(_opts.meta->encoding()), _opts.meta->is_nullable());
+            _opts.meta->column_id(), get_column()->type(), EncodingTypePB_Name(value_encoding),
+            _opts.meta->is_nullable());
     _page_builder.reset(page_builder);
     // Snapshot the mutable switch once: a page must collect all its rows or none.
     if (_opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
@@ -488,8 +677,13 @@ Status ScalarColumnWriter::init() {
     }
     // create ordinal builder
     _ordinal_index_builder = std::make_unique<OrdinalIndexWriter>();
-    // create null bitmap builder
-    if (is_nullable()) {
+    if (adaptive_dense) {
+        if (!is_adaptive_dense_slice_type(_storage_type) && _opts.data_page_size < cell_size()) {
+            return Status::InvalidArgument("Dense NULL pages need space for at least one value");
+        }
+        _dense_nulls = std::make_unique<DenseNullMapBuilder>();
+        _use_dense_page = true;
+    } else if (is_nullable()) {
         _null_bitmap_builder = std::make_unique<NullBitmapBuilder>();
     }
     if (_opts.need_zone_map) {
@@ -561,8 +755,25 @@ Status ScalarColumnWriter::init() {
 
 Status ScalarColumnWriter::append_nulls(size_t num_rows) {
     DCHECK(is_nullable());
+    if (num_rows == 0) {
+        return Status::OK();
+    }
+    if (_use_dense_page) {
+        size_t consumed = 0;
+        RETURN_IF_ERROR(_append_dense(nullptr, 0, nullptr, num_rows, &consumed));
+        if (consumed == num_rows) {
+            return Status::OK();
+        }
+        // The sealed dense page exceeded the NULL threshold and switched to compact mode.
+        DCHECK(!_use_dense_page);
+        num_rows -= consumed;
+    }
     _null_bitmap_builder->add_run(true, num_rows);
     _next_rowid += num_rows;
+    return _append_null_indexes(num_rows);
+}
+
+Status ScalarColumnWriter::_append_null_indexes(size_t num_rows) {
     if (_opts.need_zone_map) {
         _zone_map_index_builder->add_nulls(cast_set<uint32_t>(num_rows));
     }
@@ -603,26 +814,80 @@ Status ScalarColumnWriter::append(const IColumn& column, size_t row_pos, size_t 
         RETURN_IF_ERROR(
                 admit_storage_rows(get_column()->type(), *values, row_pos, num_rows, null_map));
     });
-    if (null_map == nullptr) {
-        return append_values(*values, row_pos, num_rows);
+    if (_dense_nulls) {
+        // When V4 sparse pages and dense null maps are both enabled, let a very sparse
+        // first batch (<= 1/32 non-NULL, the SPARSE_NULL candidate regime) start directly
+        // in compact mode so single-page sparse segments do not emit a dense page 0.
+        if (_use_dense_page && _sparse_builder && _pages.empty() && _next_rowid == _first_rowid &&
+            null_map != nullptr) {
+            const size_t non_nulls =
+                    simd::count_zero_num(reinterpret_cast<const int8_t*>(null_map), num_rows);
+            if (non_nulls > 0 && non_nulls <= num_rows / kSparseNullCandidateDenominator) {
+                if (_null_bitmap_builder == nullptr) {
+                    RETURN_IF_CATCH_EXCEPTION(
+                            { _null_bitmap_builder = std::make_unique<NullBitmapBuilder>(); });
+                }
+                _use_dense_page = false;
+            }
+        }
+        size_t pos = 0;
+        while (pos < num_rows) {
+            size_t consumed = 0;
+            const uint8_t* map = null_map != nullptr ? null_map + pos : nullptr;
+            if (_use_dense_page) {
+                RETURN_IF_ERROR(
+                        _append_dense(values, row_pos + pos, map, num_rows - pos, &consumed));
+            } else {
+                RETURN_IF_ERROR(
+                        _append_compact(values, row_pos + pos, map, num_rows - pos, &consumed));
+            }
+            DCHECK_GT(consumed, 0);
+            pos += consumed;
+        }
+        return Status::OK();
     }
-    _reserve_null_bitmap(null_map, num_rows);
+    size_t consumed = 0;
+    return _append_compact(values, row_pos, null_map, num_rows, &consumed);
+}
+
+Status ScalarColumnWriter::_append_compact(const IColumn* values, size_t row_pos,
+                                           const uint8_t* null_map, size_t num_rows,
+                                           size_t* consumed) {
+    if (null_map == nullptr) {
+        RETURN_IF_ERROR(append_values(*values, row_pos, num_rows));
+        *consumed = num_rows;
+        return Status::OK();
+    }
+    // In adaptive dense mode, compact mode may switch back to dense mid-batch, so skip
+    // whole-suffix pre-reservation to avoid repeated suffix scans and oversized RLE buffers
+    // transferred to queued uncompressed pages.
+    if (!_dense_nulls) {
+        _reserve_null_bitmap(null_map, num_rows);
+    }
     // The null bitmap is run-length encoded and a NULL row has no cell in a page, so the batch
     // is written as its alternating NULL and value runs; only the value runs are converted.
     size_t offset = 0;
-    while (offset < num_rows) {
+    while (offset < num_rows && !_use_dense_page) {
         const bool is_null = null_map[offset] != 0;
         const size_t remaining = num_rows - offset;
         const auto* run_end =
                 static_cast<const uint8_t*>(memchr(null_map + offset, is_null ? 0 : 1, remaining));
         const size_t len = run_end != nullptr ? run_end - (null_map + offset) : remaining;
         if (is_null) {
-            RETURN_IF_ERROR(append_nulls(len));
+            _null_bitmap_builder->add_run(true, len);
+            _next_rowid += len;
+            // Alternating NULLs make compact runs one row long. Inline only the per-run
+            // calls, not the same helpers in the dense index path.
+#ifdef __clang__
+            [[clang::always_inline]]
+#endif
+            RETURN_IF_ERROR(_append_null_indexes(len));
         } else {
             RETURN_IF_ERROR(append_values(*values, row_pos + offset, len));
         }
         offset += len;
     }
+    *consumed = offset;
     return Status::OK();
 }
 
@@ -645,9 +910,16 @@ Status ScalarColumnWriter::append_data(const uint8_t* cells, size_t num_rows) {
     size_t pos = 0;
     while (pos < num_rows) {
         size_t num_written = num_rows - pos;
+        if (_use_dense_page) {
+            // A compact page can recover to dense mode mid-run; keep dense pages capped
+            // at kMaxDensePageRows even for builders like RlePageBuilder<BOOL>.
+            DCHECK_LT(_dense_nulls->row_count, kMaxDensePageRows);
+            num_written = std::min(num_written, kMaxDensePageRows - _dense_nulls->row_count);
+        }
         RETURN_IF_ERROR(append_data_in_current_page(cells + pos * cell_size(), &num_written));
         pos += num_written;
-        if (_page_builder->is_page_full()) {
+        if (_page_builder->is_page_full() ||
+            (_use_dense_page && _dense_nulls->row_count >= kMaxDensePageRows)) {
             RETURN_IF_ERROR(finish_current_page());
         }
     }
@@ -657,19 +929,11 @@ Status ScalarColumnWriter::append_data(const uint8_t* cells, size_t num_rows) {
 Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* data,
                                                                  size_t* num_written) {
     RETURN_IF_ERROR(_page_builder->add(data, num_written));
-    if (_opts.need_zone_map) {
-        _zone_map_index_builder->add_values(data, *num_written);
-    }
-    if (_opts.need_inverted_index) {
-        for (const auto& builder : _inverted_index_builders) {
-            RETURN_IF_ERROR(builder->add_values(data, *num_written));
-        }
-    }
-    if (_opts.need_bloom_filter) {
-        RETURN_IF_ERROR(_bloom_filter_index_builder->add_values(data, *num_written));
-    }
-
-    if (_sparse_builder) {
+#ifdef __clang__
+    [[clang::always_inline]]
+#endif
+    RETURN_IF_ERROR(_append_value_indexes(data, *num_written));
+    if (_sparse_builder && !_use_dense_page) {
         const size_t first = _next_rowid - _first_rowid;
         if (is_nullable()) {
             // Every cell in this run is present, including a nullable false.
@@ -679,21 +943,359 @@ Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* 
         }
     }
     _next_rowid += *num_written;
-
-    // we must write null bits after write data, because we don't
-    // know how many rows can be written into current page
-    if (is_nullable()) {
+    if (_use_dense_page) {
+        _dense_nulls->add_valid(*num_written);
+    } else if (_null_bitmap_builder) {
         _null_bitmap_builder->add_run(false, *num_written);
     }
     return Status::OK();
 }
 
-uint64_t ScalarColumnWriter::estimate_buffer_size() {
-    uint64_t size = _data_size;
-    size += _page_builder->size();
-    if (is_nullable()) {
-        size += _null_bitmap_builder->size();
+Status ScalarColumnWriter::_append_value_indexes(const uint8_t* data, size_t num_rows) {
+    if (_opts.need_zone_map) {
+        _zone_map_index_builder->add_values(data, num_rows);
     }
+    if (_opts.need_inverted_index) {
+        for (const auto& builder : _inverted_index_builders) {
+            RETURN_IF_ERROR(builder->add_values(data, num_rows));
+        }
+    }
+    if (_opts.need_bloom_filter) {
+        RETURN_IF_ERROR(_bloom_filter_index_builder->add_values(data, num_rows));
+    }
+    return Status::OK();
+}
+
+Status ScalarColumnWriter::_append_dense_indexes(const uint8_t* data, const uint8_t* flags,
+                                                 size_t rows, size_t null_count) {
+    if (!_opts.need_zone_map && !_opts.need_inverted_index && !_opts.need_bloom_filter) {
+        return Status::OK();
+    }
+    const size_t width = cell_size();
+    if (!_opts.need_inverted_index) {
+        // ZoneMap and BloomFilter are order-independent within a page: record NULLs once,
+        // update ZoneMap in a single typed scan when supported, and feed only non-NULL runs
+        // to BloomFilter (and to ZoneMap for FLOAT/DOUBLE, V1 DATE/DATETIME/DECIMAL, and strings).
+        if (null_count != 0) {
+            RETURN_IF_ERROR(_append_null_indexes(null_count));
+        }
+        bool need_zm_runs = false;
+        if (_opts.need_zone_map) {
+            need_zm_runs = !try_update_zone_map_masked(_storage_type, _zone_map_index_builder.get(),
+                                                       data, flags, rows);
+        }
+        if (need_zm_runs || _opts.need_bloom_filter) {
+            for (size_t i = 0; i < rows;) {
+                if (flags[i] != 0) {
+                    const auto* next_valid =
+                            static_cast<const uint8_t*>(memchr(flags + i, 0, rows - i));
+                    if (next_valid == nullptr) {
+                        break;
+                    }
+                    i = static_cast<size_t>(next_valid - flags);
+                }
+                const auto* next_null = static_cast<const uint8_t*>(memchr(flags + i, 1, rows - i));
+                const size_t end =
+                        next_null != nullptr ? static_cast<size_t>(next_null - flags) : rows;
+                if (need_zm_runs) {
+                    _zone_map_index_builder->add_values(data + i * width, end - i);
+                }
+                if (_opts.need_bloom_filter) {
+                    RETURN_IF_ERROR(
+                            _bloom_filter_index_builder->add_values(data + i * width, end - i));
+                }
+                i = end;
+            }
+        }
+        return Status::OK();
+    }
+    // Both kinds of runs advance inverted index rowids. Never index the zero/empty
+    // placeholders, or group NULLs after the values.
+    for (size_t i = 0; i < rows;) {
+        const bool is_null = flags[i] != 0;
+        const auto* run_end =
+                static_cast<const uint8_t*>(memchr(flags + i, is_null ? 0 : 1, rows - i));
+        const size_t end = run_end != nullptr ? static_cast<size_t>(run_end - flags) : rows;
+        if (is_null) {
+            RETURN_IF_ERROR(_append_null_indexes(end - i));
+        } else {
+            RETURN_IF_ERROR(_append_value_indexes(data + i * width, end - i));
+        }
+        i = end;
+    }
+    return Status::OK();
+}
+
+const uint8_t* ScalarColumnWriter::_prepare_dense_cells(const IColumn* values, size_t row_pos,
+                                                        const uint8_t* map, size_t n, size_t valid,
+                                                        uint8_t* dst) {
+    if (is_adaptive_dense_slice_type(_storage_type)) {
+        if (valid == 0) {
+            _buffers.cells.resize(n);
+            std::fill_n(_buffers.cells.data(), n, Slice());
+            memset(dst, 1, n);
+            return reinterpret_cast<const uint8_t*>(_buffers.cells.data());
+        }
+        if (_storage_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+            // StorageLayout<CHAR> pads only non-NULL rows and leaves NULL rows as
+            // empty Slices without inspecting potentially oversized NULL payloads.
+            const uint8_t* cells =
+                    StorageLayout<FieldType::OLAP_FIELD_TYPE_CHAR>::column_to_storage(
+                            *values, row_pos, n, get_column()->length(), map, _buffers);
+            for (size_t i = 0; i < n; ++i) {
+                dst[i] = map[i] != 0;
+            }
+            return cells;
+        }
+        const uint8_t* cells = column_to_storage(_storage_type, *values, row_pos, n, _buffers);
+        auto* slices = _buffers.cells.data();
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t is_null = map[i] != 0;
+            dst[i] = is_null;
+            if (is_null) {
+                slices[i] = Slice();
+            }
+        }
+        return cells;
+    }
+
+    const size_t width = cell_size();
+    auto& cells = _buffers.bytes;
+    if (valid == 0) {
+        cells.resize(n * width);
+        memset(cells.data(), 0, cells.size());
+        memset(dst, 1, n);
+        return cells.data();
+    }
+    const uint8_t* source = column_to_storage(_storage_type, *values, row_pos, n, _buffers);
+    if (source == cells.data()) {
+        // FloatingPoint (when a NaN is present) and V1 DATE/DATETIME/DECIMAL
+        // write converted cells into _buffers.bytes; zero NULL slots in place.
+        mask_null_values_in_place(cells.data(), width, map, n, dst);
+    } else {
+        DCHECK(source < cells.data() || source >= cells.data() + cells.size());
+        cells.resize(n * width);
+        mask_null_fixed_width(source, width, map, n, cells.data(), dst);
+    }
+    return cells.data();
+}
+
+Status ScalarColumnWriter::_append_dense_prepared(const uint8_t* cells, const uint8_t* flags,
+                                                  size_t n, size_t valid, bool flags_in_place,
+                                                  size_t* consumed) {
+    const size_t width = cell_size();
+    size_t off = 0;
+    while (off < n && _use_dense_page) {
+        DCHECK_LT(_dense_nulls->row_count, kMaxDensePageRows);
+        size_t written = std::min(n - off, kMaxDensePageRows - _dense_nulls->row_count);
+        const uint8_t* slice_cells = cells + off * width;
+        const uint8_t* slice_flags = flags + off;
+        RETURN_IF_ERROR(_page_builder->add(slice_cells, &written));
+        DCHECK_GT(written, 0);
+        DCHECK(!flags_in_place || written == n);
+        const size_t written_nulls =
+                (valid == 0) ? written
+                : (written == n && off == 0)
+                        ? (n - valid)
+                        : (written -
+                           simd::count_zero_num(reinterpret_cast<const int8_t*>(slice_flags),
+                                                written));
+        if (!flags_in_place) {
+            if (written_nulls != 0) {
+                _dense_nulls->ensure_flags_materialized();
+                const size_t start = _dense_nulls->flags.size();
+                _dense_nulls->flags.resize(start + written);
+                memcpy(_dense_nulls->flags.data() + start, slice_flags, written);
+            } else if (!_dense_nulls->flags.empty()) {
+                const size_t start = _dense_nulls->flags.size();
+                _dense_nulls->flags.resize(start + written);
+                memset(_dense_nulls->flags.data() + start, 0, written);
+            }
+        }
+        if (written_nulls == written) {
+            RETURN_IF_ERROR(_append_null_indexes(written));
+        } else if (written_nulls == 0) {
+            RETURN_IF_ERROR(_append_value_indexes(slice_cells, written));
+        } else {
+            RETURN_IF_ERROR(
+                    _append_dense_indexes(slice_cells, slice_flags, written, written_nulls));
+        }
+        _dense_nulls->row_count += written;
+        _dense_nulls->null_count += written_nulls;
+        _next_rowid += written;
+        off += written;
+        if (_page_builder->is_page_full() || _dense_nulls->row_count >= kMaxDensePageRows) {
+            RETURN_IF_ERROR(finish_current_page());
+        }
+    }
+    *consumed = off;
+    return Status::OK();
+}
+
+Status ScalarColumnWriter::_append_dense(const IColumn* values, size_t row_pos,
+                                         const uint8_t* null_map, size_t num_rows,
+                                         size_t* consumed) {
+    DORIS_CHECK(is_supported_adaptive_dense_field_type(_storage_type));
+    const bool is_slice = is_adaptive_dense_slice_type(_storage_type);
+    const size_t width = cell_size();
+    const EncodingTypePB value_encoding = _encoding_info->encoding();
+    const bool fixed_slot_builder =
+            !is_slice && (value_encoding == BIT_SHUFFLE || value_encoding == PLAIN_ENCODING);
+    std::array<uint8_t, kDenseChunkRows> chunk_flags;
+    size_t pos = 0;
+    RETURN_IF_CATCH_EXCEPTION({
+        while (pos < num_rows && _use_dense_page) {
+            DCHECK_LT(_dense_nulls->row_count, kMaxDensePageRows);
+            size_t n = 0;
+            if (fixed_slot_builder) {
+                const size_t capacity = _opts.data_page_size / width;
+                DCHECK_GT(capacity, _page_builder->count());
+                n = std::min({num_rows - pos, kMaxDensePageRows - _dense_nulls->row_count,
+                              capacity - _page_builder->count()});
+            } else {
+                n = std::min(num_rows - pos, kDenseChunkRows);
+            }
+
+            const uint8_t* map = null_map ? null_map + pos : nullptr;
+            const size_t valid = map ? simd::count_zero_num(reinterpret_cast<const int8_t*>(map), n)
+                                     : (values ? n : 0);
+            if (valid == n) {
+                // Prepare the chunk once and feed it across page seals without re-converting
+                // or re-padding unconsumed rows.
+                const uint8_t* source =
+                        (_storage_type == FieldType::OLAP_FIELD_TYPE_CHAR)
+                                ? StorageLayout<FieldType::OLAP_FIELD_TYPE_CHAR>::column_to_storage(
+                                          *values, row_pos + pos, n, get_column()->length(),
+                                          /*null_map=*/nullptr, _buffers)
+                                : column_to_storage(_storage_type, *values, row_pos + pos, n,
+                                                    _buffers);
+                size_t off = 0;
+                while (off < n && _use_dense_page) {
+                    size_t written = std::min(n - off, kMaxDensePageRows - _dense_nulls->row_count);
+                    RETURN_IF_ERROR(
+                            _internal_append_data_in_current_page(source + off * width, &written));
+                    DCHECK_GT(written, 0);
+                    off += written;
+                    pos += written;
+                    if (_page_builder->is_page_full() ||
+                        _dense_nulls->row_count >= kMaxDensePageRows) {
+                        RETURN_IF_ERROR(finish_current_page());
+                    }
+                }
+            } else if (fixed_slot_builder) {
+                // Fixed-slot builders consume the entire n rows in one add() call, so write
+                // normalized flags directly into _dense_nulls->flags without an extra copy.
+                _dense_nulls->ensure_flags_materialized();
+                auto& flags = _dense_nulls->flags;
+                const size_t start = flags.size();
+                flags.resize(start + n);
+                auto* dst = flags.data() + start;
+                const uint8_t* cell_bytes =
+                        _prepare_dense_cells(values, row_pos + pos, map, n, valid, dst);
+                size_t chunk_consumed = 0;
+                RETURN_IF_ERROR(_append_dense_prepared(cell_bytes, dst, n, valid,
+                                                       /*flags_in_place=*/true, &chunk_consumed));
+                pos += chunk_consumed;
+            } else {
+                // Variable-width / RLE builders may split a chunk across multiple pages.
+                // Prepare cells and normalized flags once and reuse them across page seals.
+                const uint8_t* cell_bytes = _prepare_dense_cells(values, row_pos + pos, map, n,
+                                                                 valid, chunk_flags.data());
+                size_t chunk_consumed = 0;
+                RETURN_IF_ERROR(_append_dense_prepared(cell_bytes, chunk_flags.data(), n, valid,
+                                                       /*flags_in_place=*/false, &chunk_consumed));
+                pos += chunk_consumed;
+            }
+        }
+    });
+    *consumed = pos;
+    return Status::OK();
+}
+
+size_t ScalarColumnWriter::_dense_buffer_size() const {
+    return _dense_nulls->flags.allocated_bytes() + _buffers.bytes.allocated_bytes() +
+           _buffers.cells.allocated_bytes();
+}
+
+void ScalarColumnWriter::_push_back_page(std::unique_ptr<Page> page) {
+    const auto& stored = *_pages.emplace_back(std::move(page));
+    for (const auto& data : stored.data) {
+        _data_size += data.slice().size;
+    }
+    if (_dense_nulls) {
+        // _pages and Page::data are DorisVectors tracked by Allocator. Charge the
+        // remaining plain heap descriptors (Page + protobuf DataPageFooterPB).
+        constexpr auto kDescriptorBytes =
+                static_cast<int64_t>(sizeof(Page) + sizeof(DataPageFooterPB));
+        _dense_nulls->queued_metadata_bytes += kDescriptorBytes;
+        CONSUME_THREAD_MEM_TRACKER(kDescriptorBytes);
+        // PageIO appends the serialized footer, its length and a checksum.
+        _data_size += stored.footer.ByteSizeLong() + 2 * sizeof(uint32_t);
+    } else {
+        _data_size += kEstimatedPageOverhead;
+    }
+}
+
+void ScalarColumnWriter::_clear_pages() {
+    if (_dense_nulls) {
+        // write_block keeps the writer alive for its indexes. Free the backing
+        // array too, so DorisVector and manual descriptor charges release together.
+        decltype(_pages)().swap(_pages);
+        RELEASE_THREAD_MEM_TRACKER(_dense_nulls->queued_metadata_bytes);
+        _dense_nulls->queued_metadata_bytes = 0;
+    } else {
+        _pages.clear();
+    }
+}
+
+uint64_t ScalarColumnWriter::_estimate_dense_buffer_size() const {
+    // Disk admission and segment splitting use this estimate. Sealed pages are already in
+    // _data_size; retained scratch capacity is never written.
+    uint64_t size = _data_size;
+    // OrdinalIndexWriter only gets the pointers in write_data(), after admission. One page
+    // is inline; otherwise each entry has a length byte, an 8-byte key and varint64/32
+    // offset/size (at most 10/5 bytes).
+    if (_pages.size() > 1) {
+        constexpr size_t max_entry = 1 + sizeof(ordinal_t) + 10 + 5;
+        // Page type and size (2+6), nested leaf footer (2+6+2), length and CRC.
+        constexpr size_t max_overhead = 2 + 6 + 2 + 6 + 2 + 2 * sizeof(uint32_t);
+        size += _pages.size() * max_entry + max_overhead;
+    }
+    const EncodingTypePB enc = _encoding_info->encoding();
+    const bool has_open_page =
+            _use_dense_page ? (_dense_nulls->row_count > 0) : (_next_rowid > _first_rowid);
+    if (has_open_page) {
+        // Before finish(), BitShuffle's size() reports only the header while raw values sit
+        // in get_raw_data_size(); BinaryDict's size() covers the pending dictionary page plus
+        // the active data page header/plain buffer, so add pending codewords and the separate
+        // dictionary page's footer/checksum overhead. Plain, BinaryPlain, and RLE already
+        // include their buffered payload in size().
+        size += _page_builder->size() + kEstimatedPageOverhead;
+        if (enc == BIT_SHUFFLE) {
+            size += _page_builder->get_raw_data_size();
+        } else if (enc == DICT_ENCODING) {
+            size += _page_builder->count() * sizeof(int32_t) + kEstimatedPageOverhead;
+        }
+        if (_use_dense_page) {
+            if (_dense_nulls->null_count != 0) {
+                size += BitmapSize(_dense_nulls->row_count);
+            }
+        } else if (_null_bitmap_builder) {
+            size += _null_bitmap_builder->size();
+        }
+    } else if (enc == DICT_ENCODING) {
+        // Sealing data pages clears open rows, but write_data() still emits the pending
+        // column dictionary page; BinaryDictPageBuilder::size() includes _dict_builder->size().
+        size += _page_builder->size() + kEstimatedPageOverhead;
+    }
+    return size;
+}
+
+uint64_t ScalarColumnWriter::estimate_buffer_size() {
+    uint64_t size = _dense_nulls
+                            ? _estimate_dense_buffer_size()
+                            : _data_size + _page_builder->size() +
+                                      (_null_bitmap_builder ? _null_bitmap_builder->size() : 0);
     size += _ordinal_index_builder->size();
     if (_opts.need_zone_map) {
         size += _zone_map_index_builder->size();
@@ -720,7 +1322,7 @@ Status ScalarColumnWriter::write_data() {
         _total_uncompressed_data_pages_size += collect_uncompressed_bytes(page->footer);
         RETURN_IF_ERROR(_write_data_page(page.get()));
     }
-    _pages.clear();
+    _clear_pages();
     // write column dict
     if (_encoding_info->encoding() == DICT_ENCODING) {
         OwnedSlice dict_body;
@@ -742,6 +1344,13 @@ Status ScalarColumnWriter::write_data() {
     }
     _total_compressed_data_pages_size += _file_writer->bytes_appended() - offset;
     _page_builder.reset();
+    // write_block keeps finished writers for their indexes, not their page scratch.
+    if (_dense_nulls) {
+        _dense_nulls->flags = PaddedPODArray<uint8_t>();
+        _buffers.bytes = PaddedPODArray<uint8_t>();
+        _buffers.cells = PaddedPODArray<Slice>();
+        _null_bitmap_builder.reset();
+    }
     return Status::OK();
 }
 
@@ -801,7 +1410,26 @@ Status ScalarColumnWriter::finish_current_page() {
         RETURN_IF_ERROR(_bloom_filter_index_builder->flush());
     }
 
-    _raw_data_bytes += _page_builder->get_raw_data_size();
+    const size_t page_rows = _next_rowid - _first_rowid;
+    const bool dense_page = _use_dense_page;
+    size_t page_nulls = 0;
+    if (dense_page) {
+        DORIS_CHECK(_page_builder->count() == _dense_nulls->row_count);
+        DORIS_CHECK(_dense_nulls->row_count == page_rows);
+        page_nulls = _dense_nulls->null_count;
+        // Scan and compaction sizing use non-NULL bytes, not the physical slot count.
+        // Slice types write 0-byte empty Slices for NULLs so get_raw_data_size() already
+        // sums only non-NULL payload bytes.
+        if (is_adaptive_dense_slice_type(_storage_type)) {
+            _raw_data_bytes += _page_builder->get_raw_data_size();
+        } else {
+            _raw_data_bytes += (page_rows - page_nulls) * cell_size();
+        }
+    } else {
+        DCHECK_LE(_page_builder->count(), page_rows);
+        page_nulls = page_rows - _page_builder->count();
+        _raw_data_bytes += _page_builder->get_raw_data_size();
+    }
 
     // Finish the ordinary layout before choosing the position representation.
     OwnedSlice encoded_values;
@@ -809,8 +1437,10 @@ Status ScalarColumnWriter::finish_current_page() {
     RETURN_IF_ERROR(_page_builder->reset());
 
     OwnedSlice nullmap;
-    if (_null_bitmap_builder != nullptr) {
-        if (is_nullable() && _null_bitmap_builder->has_null()) {
+    if (dense_page) {
+        RETURN_IF_ERROR(_dense_nulls->finish(&nullmap));
+    } else if (_null_bitmap_builder) {
+        if (_null_bitmap_builder->has_null()) {
             RETURN_IF_ERROR(_null_bitmap_builder->finish(&nullmap));
         }
         _null_bitmap_builder->reset();
@@ -821,12 +1451,15 @@ Status ScalarColumnWriter::finish_current_page() {
     page->footer.set_type(DATA_PAGE);
     auto* data_page_footer = page->footer.mutable_data_page_footer();
     data_page_footer->set_first_ordinal(_first_rowid);
-    data_page_footer->set_num_values(_next_rowid - _first_rowid);
+    data_page_footer->set_num_values(page_rows);
     data_page_footer->set_nullmap_size(cast_set<uint32_t>(nullmap.slice().size));
+    if (dense_page) {
+        data_page_footer->set_is_dense_null(true);
+    }
     if (_new_page_callback != nullptr) {
         _new_page_callback->put_extra_info_in_page(data_page_footer);
     }
-    if (_sparse_builder) {
+    if (_sparse_builder && !dense_page) {
         // Replace just the Boolean stream or the null map. Nullable payloads
         // retain their normal encoding, including dictionary fallback.
         auto& flags = is_nullable() ? nullmap : encoded_values;
@@ -849,17 +1482,49 @@ Status ScalarColumnWriter::finish_current_page() {
     OwnedSlice compressed_body;
     RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving,
                                                body, &compressed_body));
-    if (compressed_body.slice().empty()) {
-        // page body is uncompressed
-        page->data.emplace_back(std::move(encoded_values));
-        page->data.emplace_back(std::move(nullmap));
-    } else {
-        // page body is compressed
-        page->data.emplace_back(std::move(compressed_body));
-    }
+    RETURN_IF_CATCH_EXCEPTION({
+        if (compressed_body.slice().empty()) {
+            // BitShuffle transfers its compression-bound allocation to the slice.
+            // Avoid queuing page-sized buffers of padding for highly compressible
+            // dense slots. Keep small savings and outer-compressed pages zero-copy.
+            if (dense_page && _encoding_info->encoding() == BIT_SHUFFLE) {
+                const size_t slot_bytes = page_rows * cell_size();
+                const size_t bytes = encoded_values.slice().size;
+                if (slot_bytes >= 4096 && bytes < slot_bytes / 2) {
+                    OwnedSlice tight(bytes);
+                    memcpy(tight.data(), encoded_values.data(), bytes);
+                    encoded_values = std::move(tight);
+                }
+            }
+            page->data.reserve(2);
+            page->data.emplace_back(std::move(encoded_values));
+            page->data.emplace_back(std::move(nullmap));
+        } else {
+            // page body is compressed
+            page->data.emplace_back(std::move(compressed_body));
+        }
 
-    _push_back_page(std::move(page));
+        _push_back_page(std::move(page));
+    });
     _first_rowid = _next_rowid;
+    if (_dense_nulls) {
+        if (dense_page) {
+            // When the finished page exceeds 80% NULLs, switch the next page back
+            // to compact RLE layout so sparse runs collapse instead of multiplying pages.
+            if (page_nulls * kAdaptiveNullDenominator > page_rows * kDenseToCompactNullNumerator) {
+                if (_null_bitmap_builder == nullptr) {
+                    RETURN_IF_CATCH_EXCEPTION(
+                            { _null_bitmap_builder = std::make_unique<NullBitmapBuilder>(); });
+                }
+                _use_dense_page = false;
+            }
+        } else if (page_nulls * kAdaptiveNullDenominator <=
+                   page_rows * kCompactToDenseNullNumerator) {
+            // Hysteresis recovery: once a compact page drops to <=60% NULLs, resume
+            // dense pages for subsequent batches.
+            _use_dense_page = true;
+        }
+    }
     return Status::OK();
 }
 
@@ -1006,6 +1671,13 @@ Status StructColumnWriter::write_ordinal_index() {
 
 Status StructColumnWriter::finish_current_page() {
     return Status::NotSupported("struct writer has no data, can not finish_current_page");
+}
+
+Status StructColumnWriter::seal_dense_pages() {
+    for (auto& column_writer : _sub_column_writers) {
+        RETURN_IF_ERROR(column_writer->seal_dense_pages());
+    }
+    return Status::OK();
 }
 
 ArrayColumnWriter::ArrayColumnWriter(const ColumnWriterOptions& opts, TabletColumnPtr column,
@@ -1156,6 +1828,10 @@ Status ArrayColumnWriter::finish_current_page() {
     return Status::NotSupported("array writer has no data, can not finish_current_page");
 }
 
+Status ArrayColumnWriter::seal_dense_pages() {
+    return _item_writer->seal_dense_pages();
+}
+
 /// ============================= MapColumnWriter =====================////
 MapColumnWriter::MapColumnWriter(const ColumnWriterOptions& opts, TabletColumnPtr column,
                                  NullMapColumnWriter* null_writer,
@@ -1263,6 +1939,13 @@ Status MapColumnWriter::write_ordinal_index() {
 
 Status MapColumnWriter::finish_current_page() {
     return Status::NotSupported("map writer has no data, can not finish_current_page");
+}
+
+Status MapColumnWriter::seal_dense_pages() {
+    for (auto& sub_writer : _kv_writers) {
+        RETURN_IF_ERROR(sub_writer->seal_dense_pages());
+    }
+    return Status::OK();
 }
 
 Status MapColumnWriter::write_inverted_index() {

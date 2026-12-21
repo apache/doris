@@ -24,6 +24,8 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -71,6 +73,7 @@
 #include "storage/segment/binary_dict_page.h" // for BinaryDictPageDecoder
 #include "storage/segment/binary_plain_page.h"
 #include "storage/segment/column_meta_accessor.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h" // for EncodingInfo
 #include "storage/segment/page_decoder.h"
 #include "storage/segment/page_handle.h" // for PageHandle
@@ -648,6 +651,7 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
         }
         value_encoding = meta->sparse_value_encoding();
     }
+    _can_read_dense_nulls = meta->is_nullable() && supports_dense_nulls(_type, value_encoding);
     RETURN_IF_ERROR(EncodingInfo::get(_type, value_encoding, &_encoding_info));
     if (meta->has_segment_zone_map()) {
         _segment_zone_map = std::make_unique<ZoneMap>();
@@ -718,8 +722,8 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                               BlockCompressionCodec* codec,
-                               io::ReadAheadRangeBuffer* read_ahead) const {
+                               BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead,
+                               DenseNullBitmapView* dense_null_view) const {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().column_reader_read_page);
     iter_opts.sanity_check();
     PageReadOptions opts(iter_opts.io_ctx);
@@ -732,6 +736,8 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.codec = codec;
     opts.stats = iter_opts.stats;
     opts.encoding_info = _encoding_info;
+    opts.allow_dense_nulls = _can_read_dense_nulls;
+    opts.dense_null_view = dense_null_view;
     opts.read_ahead = read_ahead;
 
     return PageIO::read_and_decompress_page(opts, handle, page_body, footer);
@@ -2904,68 +2910,12 @@ Status FileColumnIterator::seek_to_page_start() {
 }
 
 Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const {
-    if (page->offset_in_page == offset_in_page) {
-        // fast path, do nothing
-        return Status::OK();
-    }
-
-    ordinal_t pos_in_data = offset_in_page;
-    if (page->sparse_null) {
-        pos_in_data = page->sparse_positions.seek(cast_set<uint32_t>(offset_in_page));
-    } else if (page->has_null) {
-        ordinal_t offset_in_data = 0;
-        ordinal_t skips = offset_in_page;
-
-        if (offset_in_page > page->offset_in_page) {
-            // forward, reuse null bitmap
-            skips = offset_in_page - page->offset_in_page;
-            offset_in_data = page->data_decoder->current_index();
-        } else {
-            // rewind null bitmap, and
-            page->null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
-                                                  cast_set<int>(page->null_bitmap.size), 1);
-        }
-
-        auto skip_nulls = page->null_decoder.Skip(skips);
-        pos_in_data = offset_in_data + skips - skip_nulls;
-    }
-
-    RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(pos_in_data));
-    page->offset_in_page = offset_in_page;
-    return Status::OK();
+    return page->seek(offset_in_page, read_null_map_only());
 }
 
 Status FileColumnIterator::next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) {
     return _reader->next_batch_of_zone_map(n, dst);
 }
-
-namespace {
-
-// Runs `decode`, a page decoder call that appends values to the column it is given. The decoders
-// append to the column of the type, as ScalarColumnWriter::append peels the Nullable off before
-// the values reach a page, so a Nullable dst lends them its nested column and the rows they
-// append are marked not NULL here. A dictionary page decoder may replace the column it appends to
-// (a ColumnDictI32 becomes a ColumnString when a page falls back to plain encoding), and the
-// replacement goes back into dst.
-template <typename Decode>
-Status decode_values(MutableColumnPtr& dst, const Decode& decode) {
-    if (!is_column_nullable(*dst)) {
-        return decode(dst);
-    }
-    auto& nullable = static_cast<ColumnNullable&>(*dst);
-    MutableColumnPtr nested = nullable.get_nested_column_ptr();
-    const IColumn* const lent = nested.get();
-    const size_t rows = lent->size();
-    Status st = decode(nested);
-    nullable.push_false_to_nullmap(nested->size() - rows);
-    if (nested.get() != lent) {
-        ColumnPtr replacement = std::move(nested);
-        nullable.change_nested_column(replacement);
-    }
-    return st;
-}
-
-} // namespace
 
 Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     if (!need_to_read()) {
@@ -2981,7 +2931,6 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
                    << " in NULL_MAP_ONLY mode, reading only null map.";
         DORIS_CHECK(is_column_nullable(*dst));
         auto& nullable_col = assert_cast<ColumnNullable&>(*dst);
-        auto& null_map_data = nullable_col.get_null_map_data();
 
         size_t remaining = *n;
         *has_null = false;
@@ -2994,36 +2943,9 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
                 }
             }
 
-            size_t nrows_in_page = std::min(remaining, _page.remaining());
-            size_t nrows_to_read = nrows_in_page;
-            if (_page.sparse_null) {
-                const size_t start = null_map_data.size();
-                null_map_data.resize(start + nrows_to_read);
-                *has_null |= _page.sparse_positions.decode(null_map_data.data() + start,
-                                                           nrows_to_read, true);
-                _page.offset_in_page += nrows_to_read;
-                _current_ordinal += nrows_to_read;
-            } else if (_page.has_null) {
-                while (nrows_to_read > 0) {
-                    bool is_null = false;
-                    size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
-                    const size_t cur_size = null_map_data.size();
-                    null_map_data.resize(cur_size + this_run);
-                    memset(null_map_data.data() + cur_size, is_null ? 1 : 0, this_run);
-                    if (is_null) {
-                        *has_null = true;
-                    }
-                    nrows_to_read -= this_run;
-                    _page.offset_in_page += this_run;
-                    _current_ordinal += this_run;
-                }
-            } else {
-                const size_t cur_size = null_map_data.size();
-                null_map_data.resize(cur_size + nrows_to_read);
-                memset(null_map_data.data() + cur_size, 0, nrows_to_read);
-                _page.offset_in_page += nrows_to_read;
-                _current_ordinal += nrows_to_read;
-            }
+            const size_t nrows_in_page = std::min(remaining, _page.remaining());
+            RETURN_IF_ERROR(_page.read_batch(nrows_in_page, dst, has_null, true));
+            _current_ordinal += nrows_in_page;
             remaining -= nrows_in_page;
         }
         *n -= remaining;
@@ -3044,43 +2966,9 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
             }
         }
 
-        // number of rows to be read from this page
-        size_t nrows_in_page = std::min(remaining, _page.remaining());
-        size_t nrows_to_read = nrows_in_page;
-        if (_page.has_null) {
-            while (nrows_to_read > 0) {
-                bool is_null = false;
-                size_t this_run = _page.next_null_run(&is_null, nrows_to_read);
-                // we use num_rows only for CHECK
-                size_t num_rows = this_run;
-                if (!is_null) {
-                    RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                        return _page.data_decoder->next_batch(&num_rows, values);
-                    }));
-                    DCHECK_EQ(this_run, num_rows);
-                } else {
-                    *has_null = true;
-                    auto* null_col = check_and_get_column<ColumnNullable>(dst.get());
-                    if (null_col != nullptr) {
-                        null_col->insert_many_defaults(this_run);
-                    } else {
-                        return Status::InternalError("unexpected column type in column reader");
-                    }
-                }
-
-                nrows_to_read -= this_run;
-                _page.offset_in_page += this_run;
-                _current_ordinal += this_run;
-            }
-        } else {
-            RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->next_batch(&nrows_to_read, values);
-            }));
-            DCHECK_EQ(nrows_to_read, nrows_in_page);
-
-            _page.offset_in_page += nrows_to_read;
-            _current_ordinal += nrows_to_read;
-        }
+        const size_t nrows_in_page = std::min(remaining, _page.remaining());
+        RETURN_IF_ERROR(_page.read_batch(nrows_in_page, dst, has_null, false));
+        _current_ordinal += nrows_in_page;
         remaining -= nrows_in_page;
     }
     *n -= remaining;
@@ -3114,69 +3002,15 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
 
         size_t remaining = count;
         size_t total_read_count = 0;
-        size_t nrows_to_read = 0;
         while (remaining > 0) {
             RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
-
-            nrows_to_read = std::min(remaining, _page.remaining());
-
-            if (_page.sparse_null) {
-                const size_t read = _page.sparse_positions.gather(
-                        rowids + total_read_count, _page.first_ordinal, nrows_to_read,
-                        null_map_data.data() + base_size + total_read_count, true);
-                _page.offset_in_page = _page.sparse_positions.row();
-                total_read_count += read;
-                remaining -= read;
-            } else if (_page.has_null) {
-                size_t already_read = 0;
-                while ((nrows_to_read - already_read) > 0) {
-                    bool is_null = false;
-                    size_t this_run = std::min(nrows_to_read - already_read, _page.remaining());
-                    if (UNLIKELY(this_run == 0)) {
-                        break;
-                    }
-                    this_run = _page.null_decoder.GetNextRun(&is_null, this_run);
-
-                    size_t offset = total_read_count + already_read;
-                    size_t this_read_count = 0;
-                    rowid_t current_ordinal_in_page =
-                            cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                    for (size_t i = 0; i < this_run; ++i) {
-                        if (rowids[offset + i] - current_ordinal_in_page >= this_run) {
-                            break;
-                        }
-                        this_read_count++;
-                    }
-
-                    if (this_read_count > 0) {
-                        memset(null_map_data.data() + base_size + offset, is_null ? 1 : 0,
-                               this_read_count);
-                    }
-
-                    already_read += this_read_count;
-                    _page.offset_in_page += this_run;
-                }
-
-                nrows_to_read = already_read;
-                total_read_count += nrows_to_read;
-                remaining -= nrows_to_read;
-            } else {
-                rowid_t current_ordinal_in_page =
-                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                size_t rows_in_current_page = 0;
-                for (size_t i = 0; i < nrows_to_read; ++i) {
-                    if (rowids[total_read_count + i] - current_ordinal_in_page >= nrows_to_read) {
-                        break;
-                    }
-                    ++rows_in_current_page;
-                }
-                DCHECK_GT(rows_in_current_page, 0);
-                memset(null_map_data.data() + base_size + total_read_count, 0,
-                       rows_in_current_page);
-                _page.offset_in_page += rows_in_current_page;
-                total_read_count += rows_in_current_page;
-                remaining -= rows_in_current_page;
-            }
+            size_t nrows_to_read = remaining;
+            RETURN_IF_ERROR(
+                    _page.read_by_rowids(rowids + total_read_count, &nrows_to_read, dst,
+                                         null_map_data.data() + base_size + total_read_count));
+            _current_ordinal = _page.first_ordinal + _page.offset_in_page;
+            total_read_count += nrows_to_read;
+            remaining -= nrows_to_read;
         }
 
         null_map_data.resize(base_size + total_read_count);
@@ -3186,88 +3020,14 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
 
     size_t remaining = count;
     size_t total_read_count = 0;
-    size_t nrows_to_read = 0;
     while (remaining > 0) {
         RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
-
-        // number of rows to be read from this page
-        nrows_to_read = std::min(remaining, _page.remaining());
-
-        if (_page.has_null) {
-            size_t already_read = 0;
-            while ((nrows_to_read - already_read) > 0) {
-                bool is_null = false;
-                size_t this_run = std::min(nrows_to_read - already_read, _page.remaining());
-                if (UNLIKELY(this_run == 0)) {
-                    break;
-                }
-                size_t offset = total_read_count + already_read;
-                // A sparse trailer supports direct seek. Let the outer loop jump to
-                // the next requested row instead of stepping through an unselected gap.
-                if (_page.sparse_null &&
-                    rowids[offset] != _page.first_ordinal + _page.offset_in_page) {
-                    break;
-                }
-                this_run = _page.next_null_run(&is_null, this_run);
-                size_t this_read_count = 0;
-                rowid_t current_ordinal_in_page =
-                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                for (size_t i = 0; i < this_run; ++i) {
-                    if (rowids[offset + i] - current_ordinal_in_page >= this_run) {
-                        break;
-                    }
-                    this_read_count++;
-                }
-
-                auto origin_index = _page.data_decoder->current_index();
-                if (this_read_count > 0) {
-                    if (is_null) {
-                        auto* null_col = check_and_get_column<ColumnNullable>(dst.get());
-                        if (UNLIKELY(null_col == nullptr)) {
-                            return Status::InternalError("unexpected column type in column reader");
-                        }
-
-                        null_col->insert_many_defaults(this_read_count);
-                    } else {
-                        size_t read_count = this_read_count;
-
-                        // ordinal in nullable columns' data buffer maybe be not continuously(the data doesn't contain null value),
-                        // so we need use `page_start_off_in_decoder` to calculate the actual offset in `data_decoder`
-                        size_t page_start_off_in_decoder =
-                                _page.first_ordinal + _page.offset_in_page - origin_index;
-                        RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                            return _page.data_decoder->read_by_rowids(&rowids[offset],
-                                                                      page_start_off_in_decoder,
-                                                                      &read_count, values);
-                        }));
-                        DCHECK_EQ(read_count, this_read_count);
-                    }
-                }
-
-                if (!is_null) {
-                    RETURN_IF_ERROR(
-                            _page.data_decoder->seek_to_position_in_page(origin_index + this_run));
-                }
-
-                already_read += this_read_count;
-                _page.offset_in_page += this_run;
-                DCHECK(_page.offset_in_page <= _page.num_rows);
-            }
-
-            nrows_to_read = already_read;
-            total_read_count += nrows_to_read;
-            remaining -= nrows_to_read;
-        } else {
-            RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->read_by_rowids(
-                        &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
-            }));
-            // Some decoders advance during a gather. A later seek back to the
-            // first requested row must not mistake the old offset for a cache hit.
-            _page.offset_in_page = _page.data_decoder->current_index();
-            total_read_count += nrows_to_read;
-            remaining -= nrows_to_read;
-        }
+        size_t nrows_to_read = remaining;
+        RETURN_IF_ERROR(
+                _page.read_by_rowids(rowids + total_read_count, &nrows_to_read, dst, nullptr));
+        _current_ordinal = _page.first_ordinal + _page.offset_in_page;
+        total_read_count += nrows_to_read;
+        remaining -= nrows_to_read;
     }
     return Status::OK();
 }
@@ -3294,9 +3054,16 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     _opts.type = DATA_PAGE;
     PageDecoderOptions decoder_opts;
     decoder_opts.only_read_offsets = _opts.only_read_offsets;
+    DenseNullBitmapView bitmap;
+    auto* prepared = _reader->can_read_dense_nulls() ? &bitmap : nullptr;
     auto read_page = [&](const ColumnIteratorOptions& options, io::ReadAheadRangeBuffer* source) {
+        if (prepared) {
+            // Retire the old page before reusing its decompression buffer.
+            _page.data_decoder.reset();
+            bitmap = std::move(_page.dense_null_view);
+        }
         return _reader->read_page(options, iter.page(), &handle, &page_body, &footer,
-                                  _compress_codec, source);
+                                  _compress_codec, source, prepared);
     };
     auto retry_original = [&](const Status& status) {
         if (!context.retry_on_error) {
@@ -3327,13 +3094,13 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
 
     st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                             _reader->encoding_info(), iter.page(), iter.page_index(), &_page,
-                            decoder_opts);
+                            decoder_opts, prepared);
     if (!st.ok() && context.retry_on_error) {
         st = retry_original(st);
         if (st.ok()) {
             st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                                     _reader->encoding_info(), iter.page(), iter.page_index(),
-                                    &_page, decoder_opts);
+                                    &_page, decoder_opts, prepared);
         }
     }
     if (!st.ok()) {

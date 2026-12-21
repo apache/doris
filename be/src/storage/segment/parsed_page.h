@@ -19,98 +19,66 @@
 
 #include <gen_cpp/segment_v2.pb.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "common/status.h"
-#include "storage/segment/binary_dict_page.h"
 #include "storage/segment/common.h"
-#include "storage/segment/encoding_info.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_decoder.h"
 #include "storage/segment/page_handle.h"
 #include "storage/segment/page_pointer.h"
 #include "storage/segment/sparse_page.h"
 #include "util/rle_encoding.h"
+#include "util/slice.h"
 
 namespace doris {
 namespace segment_v2 {
+
+class EncodingInfo;
 
 // This contains information when one page is loaded, and ready for read
 // This struct can be reused, client should call reset first before reusing
 // this object
 struct ParsedPage {
+    // An eligible nullable column passes the bitmap prepared by PageIO for this read;
+    // create takes its reusable storage. Other columns must pass nullptr.
     static Status create(PageHandle handle, const Slice& body, const DataPageFooterPB& footer,
                          const EncodingInfo* encoding, const PagePointer& page_pointer,
                          uint32_t page_index, ParsedPage* result,
-                         PageDecoderOptions opts = PageDecoderOptions()) {
-        result->~ParsedPage();
-        ParsedPage* page = new (result)(ParsedPage);
-        page->page_handle = std::move(handle);
+                         PageDecoderOptions opts = PageDecoderOptions(),
+                         DenseNullBitmapView* prepared_bitmap = nullptr);
 
-        auto null_size = footer.nullmap_size();
-        auto positions_size = footer.sparse_positions_size();
-        const auto layout = footer.sparse_layout();
-        if (static_cast<uint64_t>(null_size) + positions_size > body.size ||
-            (layout != DataPageFooterPB::NO_SPARSE_LAYOUT &&
-             (null_size != 0 || footer.num_values() > UINT32_MAX)) ||
-            (layout == DataPageFooterPB::NO_SPARSE_LAYOUT && positions_size != 0)) {
-            return Status::Corruption("Invalid sparse page footer");
-        }
-        page->has_null = null_size > 0;
-        page->null_bitmap = Slice(body.data + body.size - null_size, null_size);
+    ~ParsedPage() = default;
 
-        if (page->has_null) {
-            page->null_decoder =
-                    RleDecoder<bool>((const uint8_t*)page->null_bitmap.data, null_size, 1);
-        }
+    // Seek within this page to `target_offset`. For dense pages in null_map_only
+    // mode, value decoder seeking is skipped because values are never read.
+    Status seek(ordinal_t target_offset, bool null_map_only = false);
 
-        Slice positions(body.data + body.size - positions_size, positions_size);
-        Slice data_slice(body.data, body.size - null_size - positions_size);
-        if (layout == DataPageFooterPB::SPARSE_BOOL) {
-            if (encoding->type() != FieldType::OLAP_FIELD_TYPE_BOOL || !data_slice.empty()) {
-                return Status::Corruption("Sparse BOOL page has an unexpected type or payload");
-            }
-            RETURN_IF_ERROR(create_sparse_bool_decoder(
-                    positions, cast_set<uint32_t>(footer.num_values()), &page->data_decoder));
-        } else {
-            RETURN_IF_ERROR(encoding->create_page_decoder(data_slice, opts, page->data_decoder));
-            RETURN_IF_ERROR(page->data_decoder->init());
-        }
-        if (layout == DataPageFooterPB::SPARSE_NULL) {
-            page->sparse_null = true;
-            RETURN_IF_ERROR(page->sparse_positions.init(positions,
-                                                        cast_set<uint32_t>(footer.num_values())));
-            if (page->data_decoder->count() != page->sparse_positions.size()) {
-                return Status::Corruption("Sparse non-NULL position count differs from payload");
-            }
-            page->has_null = page->sparse_positions.size() != footer.num_values();
-        }
+    // Read `count` rows (count <= remaining()) from the current position into `dst`.
+    // In null_map_only mode, appends `count` null flags to `dst`'s null map (caller
+    // inserts nested defaults after finishing the batch). Sets `*has_null = true` if
+    // any read row is NULL; does not clear `*has_null`.
+    Status read_batch(size_t count, MutableColumnPtr& dst, bool* has_null, bool null_map_only);
 
-        if (encoding->encoding() == DICT_ENCODING) {
-            auto dict_decoder = static_cast<BinaryDictPageDecoder*>(page->data_decoder.get());
-            page->is_dict_encoding = dict_decoder->is_dict_encoding();
-        }
-
-        page->first_ordinal = footer.first_ordinal();
-        page->num_rows = footer.num_values();
-
-        page->page_pointer = page_pointer;
-        page->page_index = page_index;
-
-        page->next_array_item_ordinal = footer.next_array_item_ordinal();
-
-        return Status::OK();
-    }
-
-    ~ParsedPage() { data_decoder = nullptr; }
+    // Read rows identified by `rowids[0..*count-1]` starting from `rowids[0]` (which
+    // must lie within this page; caller has already sought to `rowids[0]`). Updates
+    // `*count` to the number of rows consumed from this page. When `null_only_output`
+    // is non-null, writes 0/1 NULL flags there instead of decoding values into `dst`.
+    Status read_by_rowids(const rowid_t* rowids, size_t* count, MutableColumnPtr& dst,
+                          uint8_t* null_only_output);
 
     PageHandle page_handle;
 
-    bool has_null;
+    bool has_null = false;
+    bool dense_nulls = false;
     Slice null_bitmap;
     RleDecoder<bool> null_decoder;
     bool sparse_null = false;
     SparsePositions sparse_positions;
+    DenseNullBitmapView dense_null_view;
     std::unique_ptr<PageDecoder> data_decoder;
 
     size_t next_null_run(bool* is_null, size_t limit) {
@@ -135,7 +103,7 @@ struct ParsedPage {
 
     bool is_dict_encoding = false;
 
-    bool contains(ordinal_t ord) {
+    bool contains(ordinal_t ord) const {
         return ord >= first_ordinal && ord < (first_ordinal + num_rows);
     }
 
@@ -144,6 +112,12 @@ struct ParsedPage {
     bool has_remaining() const { return offset_in_page < num_rows; }
 
     size_t remaining() const { return num_rows - offset_in_page; }
+
+private:
+    Status _read_dense_batch(size_t count, MutableColumnPtr& dst, bool* has_null,
+                             bool null_map_only);
+    Status _read_dense_by_rowids(const rowid_t* rowids, size_t* count, MutableColumnPtr& dst,
+                                 uint8_t* null_only_output);
 };
 
 } // namespace segment_v2

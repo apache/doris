@@ -170,10 +170,12 @@ public:
     // read a page from file into a page handle
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                     BlockCompressionCodec* codec,
-                     io::ReadAheadRangeBuffer* read_ahead = nullptr) const;
+                     BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead = nullptr,
+                     DenseNullBitmapView* dense_null_view = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
+
+    bool can_read_dense_nulls() const { return _can_read_dense_nulls; }
 
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
@@ -295,6 +297,7 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
+    bool _can_read_dense_nulls = false;
     bool _use_index_page_cache;
     int _be_exec_version = -1;
 
@@ -632,6 +635,7 @@ protected:
 
 private:
     Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const;
+
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();

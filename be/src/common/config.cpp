@@ -492,6 +492,7 @@ DEFINE_mInt64(vertical_compaction_max_segment_size, "1073741824");
 DEFINE_mDouble(sparse_column_compaction_threshold_percent, "0.05");
 // Enable RLE batch Put optimization for compaction
 DEFINE_mBool(enable_rle_batch_put_optimization, "true");
+DEFINE_mBool(enable_experimental_dense_nullmap, "true");
 
 // Enable PDEP-based bit unpacking. Disable it on CPUs where PDEP is microcoded and slower than
 // the scalar implementation, such as AMD Zen+ and Zen 2.

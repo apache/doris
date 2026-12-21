@@ -22,6 +22,7 @@
 #include <parallel_hashmap/phmap.h>
 
 #include <algorithm>
+#include <mutex>
 #include <numeric>
 #include <utility>
 
@@ -107,6 +108,10 @@ VerticalSegmentWriter::VerticalSegmentWriter(io::FileWriter* file_writer, uint32
           _key_encoder(*_tablet_schema, _is_mow()) {
     CHECK_NOTNULL(file_writer);
     _num_short_key_columns = _tablet_schema->num_short_key_columns();
+    {
+        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
+        _enable_dense_nullmap = config::enable_experimental_dense_nullmap;
+    }
 }
 
 VerticalSegmentWriter::~VerticalSegmentWriter() {
@@ -165,6 +170,21 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     opts.storage_format = tablet_schema->storage_format();
 
     _init_column_meta(opts.meta, cid, column, opts, _is_first_sort_column(cid, *tablet_schema));
+
+    // Use the top-level cid, not its position in a vertical group. Exclude key columns,
+    // cluster keys, hidden/invisible columns, stored sequence arbiters, per-group sequence
+    // keys, extracted variant columns, VARIANT roots, and AGG_STATE columns. The ordinary
+    // visible source of function_column.sequence_col is still eligible.
+    const auto& cluster_keys = tablet_schema->cluster_key_uids();
+    if (_enable_dense_nullmap && column.visible() && !column.is_key() &&
+        !column.is_extracted_column() && !column.is_variant_type() &&
+        column.type() != FieldType::OLAP_FIELD_TYPE_AGG_STATE &&
+        tablet_schema->sequence_col_idx() != static_cast<int64_t>(cid) &&
+        !tablet_schema->seq_col_idx_to_value_cols_idx().contains(cid) &&
+        std::find(cluster_keys.begin(), cluster_keys.end(), column.unique_id()) ==
+                cluster_keys.end()) {
+        opts.enable_dense_nullmap = true;
+    }
 
     // now we create zone map for key columns in AGG_KEYS or all column in UNIQUE_KEYS or DUP_KEYS
     // except for columns whose type don't support zone map.
@@ -406,8 +426,14 @@ Status VerticalSegmentWriter::_append_generated_column(const DerivedColumnGenera
 }
 
 Status VerticalSegmentWriter::_check_column_writer_disk_capacity(size_t cid) {
-    if (_data_dir != nullptr &&
-        _data_dir->reach_capacity_limit(_column_writers[cid]->estimate_buffer_size())) {
+    if (_data_dir == nullptr) {
+        return Status::OK();
+    }
+    auto& writer = *_column_writers[cid];
+    if (_enable_dense_nullmap) {
+        RETURN_IF_ERROR(writer.seal_dense_pages());
+    }
+    if (_data_dir->reach_capacity_limit(cast_set<int64_t>(writer.estimate_buffer_size()))) {
         return Status::Error<DISK_REACH_CAPACITY_LIMIT>("disk {} exceed capacity limit.",
                                                         _data_dir->path_hash());
     }
@@ -692,10 +718,18 @@ void VerticalSegmentWriter::_abandon_index_staging() {
 }
 
 Status VerticalSegmentWriter::_finalize_columns_data() {
-    // check disk capacity before writing the buffered pages out
-    if (_data_dir != nullptr && _data_dir->reach_capacity_limit((int64_t)estimate_segment_size())) {
-        return Status::Error<DISK_REACH_CAPACITY_LIMIT>("disk {} exceed capacity limit, path: {}",
-                                                        _data_dir->path_hash(), _data_dir->path());
+    if (_data_dir != nullptr) {
+        // Only dense tails need sealing to replace their raw size estimates before admission.
+        if (_enable_dense_nullmap) {
+            for (auto& writer : _column_writers) {
+                RETURN_IF_ERROR(writer->seal_dense_pages());
+            }
+        }
+        if (_data_dir->reach_capacity_limit(static_cast<int64_t>(estimate_segment_size()))) {
+            return Status::Error<DISK_REACH_CAPACITY_LIMIT>(
+                    "disk {} exceed capacity limit, path: {}", _data_dir->path_hash(),
+                    _data_dir->path());
+        }
     }
     for (auto& column_writer : _column_writers) {
         RETURN_IF_ERROR(column_writer->finish());
