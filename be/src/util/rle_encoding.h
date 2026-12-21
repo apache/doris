@@ -401,8 +401,10 @@ size_t RleDecoder<T>::Skip(size_t to_skip) {
 
     size_t set_count = 0;
     while (to_skip > 0) {
-        bool result = ReadHeader();
-        DCHECK(result);
+        // Stop at EOF instead of spinning in Release builds when DCHECK is disabled.
+        if (!ReadHeader()) [[unlikely]] {
+            return set_count;
+        }
 
         if (repeat_count_ > 0) [[likely]] {
             size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
@@ -418,8 +420,14 @@ size_t RleDecoder<T>::Skip(size_t to_skip) {
             to_skip -= nskip;
             for (; nskip > 0; nskip--) {
                 T value = 0;
-                bool result1 = bit_reader_.GetValue(bit_width_, &value);
-                DCHECK(result1);
+                if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                    // Drain any trailing bits shorter than bit_width_ so later calls see EOF
+                    // instead of parsing leftover payload bytes as a new run header.
+                    literal_count_ = 0;
+                    (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) * 8 -
+                                              bit_reader_.position());
+                    return set_count;
+                }
                 if (value != 0) {
                     set_count++;
                 }
