@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "core/arena.h"
+#include "exec/common/hash_table/bucketed_string_key.h"
 #include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/hash_table/ph_hash_map.h"
@@ -60,13 +61,14 @@ using AggregatedDataWithNullableUInt32KeyPhase2 =
 using AggregatedDataWithNullableUInt64KeyPhase2 =
         DataWithNullKey<AggregatedDataWithUInt64KeyPhase2>;
 using AggregatedDataWithNullableShortStringKey = DataWithNullKey<AggregatedDataWithShortStringKey>;
-using AggregatedDataWithNullableStringKey = DataWithNullKey<AggregatedDataWithStringKey>;
+using BucketedStringHashMap =
+        PHHashMap<BucketedStringKey, AggregateDataPtr, BucketedStringKey::Hash>;
+using NullableBucketedStringHashMap = DataWithNullKey<BucketedStringHashMap>;
 
 /// Parameterized method variant for aggregation hash tables.
 /// StringData / NullableStringData control which hash map is used for string keys:
 ///   - AggregatedDataVariants uses StringHashMap (AggregatedDataWithShortStringKey)
-///   - BucketedAggDataVariants uses PHHashMap<StringRef> (AggregatedDataWithStringKey)
-///     to avoid StringHashMap's sub-table complexity and unify the emplace interface.
+///   - BucketedAggDataVariants caches the content hash in each PHMap key.
 template <typename StringData, typename NullableStringData>
 using AggMethodVariantsBase = std::variant<
         std::monostate, MethodSerialized<AggregatedDataWithStringKey>,
@@ -95,12 +97,8 @@ using AggMethodVariantsBase = std::variant<
 using AggregatedMethodVariants = AggMethodVariantsBase<AggregatedDataWithShortStringKey,
                                                        AggregatedDataWithNullableShortStringKey>;
 
-/// Bucketed agg uses PHHashMap<StringRef> for string keys instead of StringHashMap.
-/// This avoids StringHashMap's sub-table complexity and unifies the emplace interface
-/// (3-arg PHHashMap::emplace), while still using HashMethodString for correct
-/// single-column string key extraction.
 using BucketedAggMethodVariants =
-        AggMethodVariantsBase<AggregatedDataWithStringKey, AggregatedDataWithNullableStringKey>;
+        AggMethodVariantsBase<BucketedStringHashMap, NullableBucketedStringHashMap>;
 
 /// Intermediate base that adds the shared init logic for aggregation data
 /// variants.  Only the string_key case differs between AggregatedDataVariants
@@ -203,10 +201,9 @@ using AggregatedDataVariantsUPtr = std::unique_ptr<AggregatedDataVariants>;
 using ArenaUPtr = std::unique_ptr<Arena>;
 
 /// Data variants for bucketed hash aggregation.
-/// Uses BucketedAggMethodVariants (PHHashMap for string keys).
 struct BucketedAggDataVariants
-        : public AggDataVariantsBase<BucketedAggMethodVariants, AggregatedDataWithStringKey,
-                                     AggregatedDataWithNullableStringKey> {
+        : public AggDataVariantsBase<BucketedAggMethodVariants, BucketedStringHashMap,
+                                     NullableBucketedStringHashMap> {
     void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
         this->init_agg_data(data_types, type);
     }
