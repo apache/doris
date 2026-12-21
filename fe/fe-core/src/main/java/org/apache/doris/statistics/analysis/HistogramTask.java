@@ -25,8 +25,6 @@ import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
-import org.apache.commons.text.StringSubstitutor;
-
 import java.util.HashMap;
 import java.util.Map;
 
@@ -70,8 +68,8 @@ public class HistogramTask extends BaseAnalysisTask {
         params.put("sampleRate", getSampleRateFunction());
         params.put("maxBucketNum", String.valueOf(info.maxBucketNum));
 
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        StatisticsUtil.execUpdate(stringSubstitutor.replace(ANALYZE_HISTOGRAM_SQL_TEMPLATE_TABLE));
+        StatisticsUtil.execUpdate(
+                StatisticsUtil.replaceSqlTemplate(ANALYZE_HISTOGRAM_SQL_TEMPLATE_TABLE, params));
         Env.getCurrentEnv().getStatisticsCache().refreshHistogramSync(
                 tbl.getDatabase().getCatalog().getId(), tbl.getDatabase().getId(), tbl.getId(), -1, col.getName());
     }

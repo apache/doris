@@ -1147,4 +1147,96 @@ public class OlapAnalysisTaskTest {
                 "AND col_id = '" + StatisticsUtil.escapeSQL(injectedCol) + "'",
                 capturedColConditions.get(0));
     }
+
+    @Test
+    public void testDoPartitionTablePreservesLiteralColumnKeyAcrossWriteCleanupAndMerge() throws Exception {
+        String specialCol = "metric${catalogId}'x";
+        CatalogIf catalogIf = Mockito.mock(CatalogIf.class);
+        DatabaseIf databaseIf = Mockito.mock(DatabaseIf.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Partition livePartition = Mockito.mock(Partition.class);
+        MaterializedIndex baseIndex = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(catalogIf.getId()).thenReturn(0L);
+        Mockito.when(catalogIf.getName()).thenReturn("internal");
+        Mockito.when(databaseIf.getId()).thenReturn(10L);
+        Mockito.when(databaseIf.getFullName()).thenReturn("testDb");
+        Mockito.when(table.getId()).thenReturn(30001L);
+        Mockito.when(table.getName()).thenReturn("testTbl");
+        Mockito.when(table.getPartitionNames()).thenReturn(com.google.common.collect.Sets.newHashSet("p1"));
+        Mockito.when(table.getPartition("p1")).thenReturn(livePartition);
+        Mockito.when(table.getPartition(9001L)).thenReturn(null);
+        Mockito.when(livePartition.getId()).thenReturn(9002L);
+        Mockito.when(livePartition.getBaseIndex()).thenReturn(baseIndex);
+        Mockito.when(baseIndex.getRowCount()).thenReturn(10L);
+
+        ColStatsMeta colStatsMeta = new ColStatsMeta(0L, AnalysisMethod.FULL, AnalysisInfo.AnalysisType.FUNDAMENTALS,
+                JobType.MANUAL, 0L, 0L, 0L, 0L, new HashMap<>());
+        colStatsMeta.partitionUpdateRows.put(9001L, 10L);
+        TableStatsMeta tableStatsMeta = Mockito.spy(new TableStatsMeta());
+        tableStatsMeta.partitionChanged.set(true);
+        tableStatsMeta.partitionUpdateRows.put(9001L, 10L);
+        Mockito.doReturn(colStatsMeta).when(tableStatsMeta).findColumnStatsMeta("testTbl", specialCol);
+
+        Env env = Mockito.mock(Env.class);
+        AnalysisManager analysisManager = Mockito.mock(AnalysisManager.class);
+        Mockito.when(env.getAnalysisManager()).thenReturn(analysisManager);
+        Mockito.when(analysisManager.findTableStatsStatus(30001L)).thenReturn(tableStatsMeta);
+
+        OlapAnalysisTask task = Mockito.spy(new OlapAnalysisTask());
+        task.catalog = catalogIf;
+        task.db = databaseIf;
+        task.tbl = table;
+        task.col = new Column(specialCol, Type.fromPrimitiveType(PrimitiveType.STRING), true, null, null, null);
+        task.info = new AnalysisInfoBuilder()
+                .setCatalogId(0L)
+                .setDBId(10L)
+                .setTblId(30001L)
+                .setIndexId(-1L)
+                .setJobType(JobType.MANUAL)
+                .setColName(specialCol)
+                .setPartitionNames(java.util.Collections.emptySet())
+                .build();
+        task.job = Mockito.mock(AnalysisJob.class);
+        AnalysisInfo jobInfo = new AnalysisInfoBuilder().setJobId(1L).build();
+        Mockito.when(task.job.getJobInfo()).thenReturn(jobInfo);
+        Mockito.when(analysisManager.findJobInfo(1L)).thenReturn(jobInfo);
+
+        List<String> deleteSqls = new ArrayList<>();
+        List<String> insertSqls = new ArrayList<>();
+        List<String> mergeSqls = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            insertSqls.add(invocation.getArgument(0));
+            return null;
+        }).when(task).runInsert(Mockito.anyString());
+        Mockito.doAnswer(invocation -> {
+            mergeSqls.add(invocation.getArgument(0));
+            return null;
+        }).when(task).runQuery(Mockito.anyString());
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<StatisticsUtil> mockedUtil = Mockito.mockStatic(
+                        StatisticsUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            mockedEnv.when(Env::getServingEnv).thenReturn(env);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedUtil.when(() -> StatisticsUtil.execUpdate(ArgumentMatchers.anyString()))
+                    .thenAnswer(invocation -> {
+                        deleteSqls.add(invocation.getArgument(0));
+                        return null;
+                    });
+
+            task.doPartitionTable();
+        }
+
+        String escapedCol = StatisticsUtil.escapeSQL(specialCol);
+        Assertions.assertEquals(1, deleteSqls.size());
+        Assertions.assertEquals(1, insertSqls.size());
+        Assertions.assertEquals(1, mergeSqls.size());
+        Assertions.assertTrue(deleteSqls.get(0).contains("AND col_id = '" + escapedCol + "'"), deleteSqls.get(0));
+        Assertions.assertTrue(insertSqls.get(0).contains("'" + escapedCol + "' AS `col_id`"), insertSqls.get(0));
+        Assertions.assertTrue(insertSqls.get(0).contains("SUM(LENGTH(" + SqlUtils.getIdentSql(specialCol) + "))"),
+                insertSqls.get(0));
+        Assertions.assertTrue(mergeSqls.get(0).contains("AND `col_id` = '" + escapedCol + "'"), mergeSqls.get(0));
+        Assertions.assertTrue(mergeSqls.get(0).contains("CONCAT(30001, '-', -1, '-', '" + escapedCol + "')"),
+                mergeSqls.get(0));
+    }
 }

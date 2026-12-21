@@ -49,7 +49,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -508,7 +507,12 @@ public abstract class BaseAnalysisTask {
 
         // 2. Get stats of each partition
         Map<String, String> params = buildSqlParams();
-        params.put("dataSizeFunction", getDataSizeFunction(col, false));
+        String dataSizeFunction = getDataSizeFunction(col, false);
+        if (params.containsKey("colName")) {
+            dataSizeFunction = StatisticsUtil.replaceSqlTemplate(
+                    dataSizeFunction, Collections.singletonMap("colName", params.get("colName")));
+        }
+        params.put("dataSizeFunction", dataSizeFunction);
         boolean isAllPartitions = info.partitionNames.isEmpty();
         Set<String> partitionNames = isAllPartitions ? tbl.getPartitionNames() : info.partitionNames;
         List<String> sqls = Lists.newArrayList();
@@ -564,8 +568,7 @@ public abstract class BaseAnalysisTask {
             }
             params.put("partName", StatisticsUtil.quote(StatisticsUtil.escapeSQL(part)));
             params.put("partitionInfo", getPartitionInfo(part));
-            StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-            sqls.add(stringSubstitutor.replace(PARTITION_ANALYZE_TEMPLATE));
+            sqls.add(StatisticsUtil.replaceSqlTemplate(PARTITION_ANALYZE_TEMPLATE, params));
             count++;
             partNames.add(part);
             // 3. insert partition in batch
@@ -610,8 +613,7 @@ public abstract class BaseAnalysisTask {
                 params = buildSqlParams();
                 params.put("min", castToNumeric("min"));
                 params.put("max", castToNumeric("max"));
-                StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-                runQuery(stringSubstitutor.replace(MERGE_PARTITION_TEMPLATE));
+                runQuery(StatisticsUtil.replaceSqlTemplate(MERGE_PARTITION_TEMPLATE, params));
             } else {
                 job.taskDoneWithoutData(this);
             }
