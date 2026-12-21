@@ -20,7 +20,7 @@ version: "3"
 services:
 
   spark-iceberg:
-    image: apache/spark:4.0.0
+    image: apache/spark:4.0.0@sha256:a89782d90529a623fc4471cdddb0f9c32d6eed10a81b256a80207b23c3b1df00
     container_name: doris--spark-iceberg
     hostname: doris--spark-iceberg
     depends_on:
@@ -33,12 +33,13 @@ services:
       - ./data:/mnt/data
       - ./scripts:/mnt/scripts
       - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
-      - ./data/input/jars/iceberg-aws-bundle-1.10.1.jar:/opt/spark/jars/iceberg-aws-bundle-1.10.1.jar
-      - ./data/input/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar:/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar
-      - ./data/input/jars/lance-spark-bundle-4.0_2.13-0.4.0.jar:/opt/spark/jars/lance-spark-bundle-4.0_2.13-0.4.0.jar
-      - ./data/input/jars/paimon-s3-1.4.2.jar:/opt/spark/jars/paimon-s3-1.4.2.jar
-      - ./data/input/jars/paimon-spark-4.0_2.13-1.4.2.jar:/opt/spark/jars/paimon-spark-4.0_2.13-1.4.2.jar
+      - ./cache/jars/iceberg-aws-bundle-1.10.1.jar:/opt/spark/jars/iceberg-aws-bundle-1.10.1.jar:ro
+      - ./cache/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar:/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar:ro
+      - ./cache/jars/lance-spark-bundle-4.0_2.13-0.4.0.jar:/opt/spark/jars/lance-spark-bundle-4.0_2.13-0.4.0.jar:ro
+      - ./cache/jars/paimon-s3-1.4.2.jar:/opt/spark/jars/paimon-s3-1.4.2.jar:ro
+      - ./cache/jars/paimon-spark-4.0_2.13-1.4.2.jar:/opt/spark/jars/paimon-spark-4.0_2.13-1.4.2.jar:ro
     environment:
+      - ICEBERG_PREBAKE_RESTORED=${ICEBERG_PREBAKE_RESTORED:-0}
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
       - AWS_REGION=us-east-1
@@ -59,7 +60,7 @@ services:
       retries: 120
 
   postgres:
-    image: postgis/postgis:14-3.3
+    image: ${ICEBERG_POSTGRES_IMAGE:-postgis/postgis:14-3.3@sha256:b2ea11c9767c1b327f4c02252d9077fbbcea684d4d5b1369dc05f0eeebc82ff5}
     container_name: doris--iceberg-postgres
     environment:
       POSTGRES_PASSWORD: 123456
@@ -76,13 +77,13 @@ services:
       - doris--iceberg
 
   rest:
-    image: apache/iceberg-rest-fixture:1.10.0
+    image: apache/iceberg-rest-fixture:1.10.0@sha256:df2e9dd421928b7aab01557678ce8e2bb73064d0e253baebd72adad3439ffc2e
     container_name: doris--iceberg-rest
     ports:
       - ${REST_CATALOG_PORT}:8181
     volumes:
       - ./data:/mnt/data
-      - ./data/input/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar
+      - ./cache/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -107,7 +108,7 @@ services:
       - org.apache.iceberg.rest.RESTCatalogServer
 
   lance-rest:
-    image: python:3.11.9-slim-bookworm
+    image: python:3.11.9-slim-bookworm@sha256:8fb099199b9f2d70342674bd9dbccd3ed03a258f26bbd1d556822c6dfc60c317
     container_name: doris--lance-rest
     depends_on:
       mc:
@@ -168,7 +169,7 @@ services:
       retries: 30
 
   trino:
-    image: trinodb/trino:482
+    image: trinodb/trino:482@sha256:90b35b7c603eaa1f889bf03981a62b75f998ee6c0f851d9f4e341b49a57022b6
     container_name: doris--iceberg-trino
     depends_on:
       rest:
@@ -185,7 +186,7 @@ services:
       retries: 120
 
   minio:
-    image: doristhirdpartydocker/minio:RELEASE.2025-01-20T14-49-07Z
+    image: doristhirdpartydocker/minio:RELEASE.2025-01-20T14-49-07Z@sha256:ed9be66eb5f2636c18289c34c3b725ddf57815f2777c77b5938543b78a44f144
     container_name: doris--iceberg-minio
     ports:
       - ${MINIO_API_PORT}:9000
@@ -211,9 +212,10 @@ services:
     depends_on:
       minio:
         condition: service_healthy
-    image: doristhirdpartydocker/mc:RELEASE.2025-01-17T23-25-50Z
+    image: doristhirdpartydocker/mc:RELEASE.2025-01-17T23-25-50Z@sha256:b55b1283c0b81b8bb473c94133d4e00a552518c4796a954ddb04bb7b6e05927d
     container_name: doris--iceberg-mc
     environment:
+      - ICEBERG_PREBAKE_RESTORED=${ICEBERG_PREBAKE_RESTORED:-0}
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
       - AWS_REGION=us-east-1
@@ -222,30 +224,8 @@ services:
     volumes:
       - ./data:/mnt/data
       - ./scripts/preinstalled_data/:/mnt/preinstalled_data
-    # The lance fixture is mirrored, not copied: it is a Lance Directory (V2) catalog whose
-    # __manifest version is a commit count, so a rebuild can lower it (it went 35 -> 27 when
-    # the vector table matrix grew). Lance names version files u64::MAX - version so that a
-    # listing returns the newest first, which means a leftover higher-versioned manifest from
-    # an earlier fixture would win over the one just published and point readers at tables
-    # that no longer exist. This bucket is not recreated between runs, so a plain copy would
-    # merge the two catalogs. --remove makes the prefix match the committed fixture exactly.
-    # The Unicode branch uses an ASCII directory in Git for portable checkout. Restore its
-    # object keys after each mirror: Lance resolves the original name recorded in the manifests.
-    entrypoint: >
-      /bin/sh -c "
-      until (/usr/bin/mc config host add minio http://minio:9000 admin password) do echo '...waiting...' && sleep 1; done;
-      if /usr/bin/mc ls minio/warehouse > /dev/null 2>&1; then
-        echo 'minio/warehouse already exists, skipping creation and copy.';
-      else
-        echo 'Creating minio/warehouse and copying data...';
-        /usr/bin/mc mb minio/warehouse;
-        /usr/bin/mc policy set public minio/warehouse;
-        /usr/bin/mc cp -r /mnt/data/input/minio/warehouse/* minio/warehouse/;
-      fi;
-      /usr/bin/mc mirror --overwrite --remove /mnt/preinstalled_data/lance/ minio/warehouse/lance/ &&
-      /usr/bin/mc mv --recursive minio/warehouse/lance/unicode_branch.lance/tree/dev_u1c89/ minio/warehouse/lance/unicode_branch.lance/tree/devᲉ/ || exit 1;
-      /usr/bin/mc cp -r /mnt/preinstalled_data/iceberg/ minio/warehouse/wh/multi_catalog/;
-      "
+      - ./scripts/init-warehouse.sh:/mnt/init-warehouse.sh:ro
+    entrypoint: ["/bin/sh", "/mnt/init-warehouse.sh"]
 
 networks:
   doris--iceberg:
