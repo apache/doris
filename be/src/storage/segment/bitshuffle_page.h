@@ -30,6 +30,9 @@
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/column/column_decimal.h"
+#include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/types.h"
 #include "storage/olap_common.h"
@@ -160,7 +163,7 @@ public:
     }
 
     Status finish(OwnedSlice* slice) override {
-        RETURN_IF_CATCH_EXCEPTION({ *slice = _finish(SIZE_OF_TYPE); });
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(_finish(slice, bitshuffle::compress_lz4));
         return Status::OK();
     }
 
@@ -191,42 +194,41 @@ private:
     BitshufflePageBuilder(const PageBuilderOptions& options)
             : _options(options), _count(0), _remain_element_capacity(0), _finished(false) {}
 
-    OwnedSlice _finish(int final_size_of_type) {
-        _data.resize(final_size_of_type * _count);
+    template <typename Compress>
+    Status _finish(OwnedSlice* slice, Compress compress) {
+        _data.resize(SIZE_OF_TYPE * _count);
 
         // Do padding so that the input num of element is multiple of 8.
         int num_elems_after_padding = ALIGN_UP(_count, 8);
         int padding_elems = num_elems_after_padding - _count;
-        int padding_bytes = padding_elems * final_size_of_type;
-        for (int i = 0; i < padding_bytes; i++) {
+        const size_t padding_bytes = padding_elems * SIZE_OF_TYPE;
+        for (size_t i = 0; i < padding_bytes; i++) {
             _data.push_back(0);
         }
 
         // reserve enough place for compression
-        _buffer.resize(
-                BITSHUFFLE_PAGE_HEADER_SIZE +
-                bitshuffle::compress_lz4_bound(num_elems_after_padding, final_size_of_type, 0));
+        _buffer.resize(BITSHUFFLE_PAGE_HEADER_SIZE +
+                       bitshuffle::compress_lz4_bound(num_elems_after_padding, SIZE_OF_TYPE, 0));
 
-        int64_t bytes =
-                bitshuffle::compress_lz4(_data.data(), &_buffer[BITSHUFFLE_PAGE_HEADER_SIZE],
-                                         num_elems_after_padding, final_size_of_type, 0);
+        int64_t bytes = compress(_data.data(), &_buffer[BITSHUFFLE_PAGE_HEADER_SIZE],
+                                 num_elems_after_padding, SIZE_OF_TYPE, 0);
         if (bytes < 0) [[unlikely]] {
-            // This means the bitshuffle function fails.
-            // Ideally, this should not happen.
-            warn_with_bitshuffle_error(bytes);
-            // It does not matter what will be returned here,
-            // since we have logged fatal in warn_with_bitshuffle_error().
-            return OwnedSlice();
+            // A missing value stream cannot be published, even for an all-NULL page.
+            if (bytes == -1) {
+                return Status::MemoryLimitExceeded("BitShuffle failed to allocate memory");
+            }
+            return Status::InternalError("BitShuffle compression failed: {}", bytes);
         }
         // update header
         encode_fixed32_le(&_buffer[0], _count);
         encode_fixed32_le(&_buffer[4], cast_set<uint32_t>(BITSHUFFLE_PAGE_HEADER_SIZE + bytes));
         encode_fixed32_le(&_buffer[8], num_elems_after_padding);
-        encode_fixed32_le(&_buffer[12], final_size_of_type);
+        encode_fixed32_le(&_buffer[12], SIZE_OF_TYPE);
         _finished = true;
         // before build(), update buffer length to the actual compressed size
         _buffer.resize(BITSHUFFLE_PAGE_HEADER_SIZE + bytes);
-        return _buffer.build();
+        *slice = _buffer.build();
+        return Status::OK();
     }
 
     using CppType = typename TypeTraits<Type>::CppType;
@@ -414,8 +416,34 @@ public:
             return Status::OK();
         }
 
-        auto total = *n;
-        auto read_count = 0;
+        const size_t total = *n;
+        size_t read_count = 0;
+        if constexpr (Type != FieldType::OLAP_FIELD_TYPE_DATE &&
+                      Type != FieldType::OLAP_FIELD_TYPE_DATETIME &&
+                      Type != FieldType::OLAP_FIELD_TYPE_DECIMAL) {
+            using ColType = typename PrimitiveTypeTraits<storage_field_type_to_primitive_type(
+                    Type)>::ColumnType;
+            if (auto* col = check_and_get_column<ColType>(dst.get()); col != nullptr) {
+                auto& col_data = col->get_data();
+                const size_t start = col_data.size();
+                col_data.resize(start + total);
+                auto* out = col_data.data() + start;
+                static_assert(sizeof(*out) == SIZE_OF_TYPE);
+                for (size_t i = 0; i < total; ++i) {
+                    ordinal_t ord = rowids[i] - page_first_ordinal;
+                    if (UNLIKELY(ord >= _num_elements)) {
+                        break;
+                    }
+                    memcpy(out + read_count, get_data(ord), SIZE_OF_TYPE);
+                    ++read_count;
+                }
+                if (UNLIKELY(read_count < total)) {
+                    col_data.resize(start + read_count);
+                }
+                *n = read_count;
+                return Status::OK();
+            }
+        }
         _buffer.resize(total);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
@@ -465,7 +493,7 @@ private:
     int _size_of_element;
     size_t _cur_index;
 
-    std::vector<std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>> _buffer;
+    DorisVector<std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>> _buffer;
 
     friend class BinaryDictPageDecoder;
 };

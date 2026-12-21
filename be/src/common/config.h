@@ -595,6 +595,11 @@ DECLARE_mInt64(vertical_compaction_max_segment_size);
 DECLARE_mDouble(sparse_column_compaction_threshold_percent);
 // Enable RLE batch Put optimization for compaction
 DECLARE_mBool(enable_rle_batch_put_optimization);
+
+// Enable dense NULL pages for eligible nullable columns on this branch.
+// Older BEs ignore the page flag and may silently misread dense pages.
+// Disabling this switch does not rewrite existing segments or make downgrade safe.
+DECLARE_mBool(enable_experimental_dense_nullmap);
 DECLARE_Bool(enable_bmi2_optimizations);
 
 // In ordered data compaction, min segment size for input rowset

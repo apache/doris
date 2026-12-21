@@ -296,6 +296,10 @@ private:
     // true once write_block has written the open group's data pages, so
     // finalize_columns() does not write them again; clear() resets it
     bool _columns_data_flushed = false;
+
+    // Synchronized snapshot of config::enable_experimental_dense_nullmap taken at writer
+    // construction so concurrent HTTP config updates cannot race or split column groups.
+    bool _enable_dense_nullmap = false;
 };
 
 } // namespace segment_v2

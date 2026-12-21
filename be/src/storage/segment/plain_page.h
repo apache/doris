@@ -18,10 +18,12 @@
 #pragma once
 
 #include "common/cast_set.h"
+#include "core/custom_allocator.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
+#include "storage/segment/page_gather_scratch.h"
 #include "storage/storage_layout.h"
 #include "storage/types.h"
 #include "util/coding.h"
@@ -56,7 +58,14 @@ public:
         size_t to_add = std::min(_remain_element_capacity, *count);
         // This may need a large memory, should return error if could not allocated
         // successfully, to avoid BE OOM.
-        RETURN_IF_CATCH_EXCEPTION(_buffer.resize(old_size + to_add * SIZE_OF_TYPE));
+        const size_t new_size = old_size + to_add * SIZE_OF_TYPE;
+        RETURN_IF_CATCH_EXCEPTION({
+            // Compact pages can outgrow the dense reservation. Grow once, not per run.
+            if (new_size > _buffer.capacity()) [[unlikely]] {
+                _buffer.reserve(PLAIN_PAGE_HEADER_SIZE + _options.data_page_size);
+            }
+            _buffer.resize(new_size);
+        });
         memcpy(&_buffer[old_size], vals, to_add * SIZE_OF_TYPE);
         _count += to_add;
         _raw_data_size += to_add * SIZE_OF_TYPE;
@@ -73,7 +82,12 @@ public:
 
     Status reset() override {
         RETURN_IF_CATCH_EXCEPTION({
-            _buffer.reserve(_options.data_page_size);
+            // Keep the original allocation unless the row cap closes the page first.
+            // Include the header in that case to avoid 1.5x growth at the final slot.
+            const size_t row_bytes = _options.dense_page_row_limit * SIZE_OF_TYPE;
+            _buffer.reserve(row_bytes != 0 && row_bytes < _options.data_page_size
+                                    ? PLAIN_PAGE_HEADER_SIZE + row_bytes
+                                    : _options.data_page_size);
             _count = 0;
             _raw_data_size = 0;
             _buffer.clear();
@@ -222,19 +236,20 @@ public:
 
         auto total = *n;
         auto read_count = 0;
-        _buffer.resize(total);
+        PageGatherScratch<BufferType> scratch;
+        auto* buffer = scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _buffer);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
             if (UNLIKELY(ord >= _num_elems)) {
                 break;
             }
 
-            _buffer[read_count++] =
+            buffer[read_count++] =
                     unaligned_load<CppType>(&_data[PLAIN_PAGE_HEADER_SIZE + ord * SIZE_OF_TYPE]);
         }
 
         if (LIKELY(read_count > 0)) {
-            StorageLayout<Type>::storage_to_column(reinterpret_cast<const uint8_t*>(_buffer.data()),
+            StorageLayout<Type>::storage_to_column(reinterpret_cast<const uint8_t*>(buffer),
                                                    read_count, *dst);
         }
 
@@ -261,7 +276,8 @@ private:
     typedef typename TypeTraits<Type>::CppType CppType;
     static constexpr size_t SIZE_OF_TYPE = TypeTraits<Type>::size;
 
-    std::vector<std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>> _buffer;
+    using BufferType = std::conditional_t<std::is_same_v<CppType, bool>, uint8_t, CppType>;
+    DorisVector<BufferType> _buffer;
 };
 
 } // namespace segment_v2

@@ -21,6 +21,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace doris {
 namespace segment_v2 {
@@ -43,6 +44,9 @@ struct PageBuilderOptions {
     // dict-overflow fallback page (PLAIN_ENCODING / PLAIN_ENCODING_V2 / PLAIN_ENCODING_V3).
     // Consumed only by BinaryDictPageBuilder.
     EncodingTypePB dict_binary_plain_encoding = PLAIN_ENCODING;
+
+    // Allocation hint only: compact pages in an adaptive column can exceed this row count.
+    uint32_t dense_page_row_limit = 0;
 };
 
 struct PageDecoderOptions {

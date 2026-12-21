@@ -88,6 +88,11 @@ message DataPageFooterPB {
     // 65536-row boundary inside the page, then sorted uint16 offsets within
     // each block. For <= 65536 rows the directory is empty.
     optional uint32 sparse_positions_size = 6;
+    // False or absent: compact values + RLE nullmap. True: one value slot per row
+    // (zero/empty for NULL), followed by a bit-packed nullmap. nullmap_size is 0 for
+    // all-valid, ceil(num_values/8) for raw bits, or strictly smaller for a raw LZ4 block.
+    // Mutually exclusive with sparse_layout != NO_SPARSE_LAYOUT.
+    optional bool is_dense_null = 7;
 }
 
 message IndexPageFooterPB {

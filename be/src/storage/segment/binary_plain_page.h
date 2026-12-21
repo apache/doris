@@ -30,10 +30,12 @@
 
 #include "common/logging.h"
 #include "core/column/column_complex.h"
+#include "core/custom_allocator.h"
 #include "storage/olap_common.h"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
+#include "storage/segment/page_gather_scratch.h"
 #include "storage/types.h"
 #include "util/coding.h"
 #include "util/faststring.h"
@@ -255,7 +257,9 @@ public:
             // OFFSET_ONLY mode: read string lengths from page offset trailer
             // without copying actual char data. This allows length() to work.
             size_t read_count = 0;
-            _offsets.resize(total);
+            PageGatherScratch<uint32_t> scratch;
+            auto* lengths =
+                    scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _offsets);
             for (size_t i = 0; i < total; ++i) {
                 ordinal_t ord = rowids[i] - page_first_ordinal;
                 if (UNLIKELY(ord >= _num_elems)) {
@@ -263,18 +267,20 @@ public:
                 }
                 uint32_t str_start = offset(ord);
                 uint32_t str_end = offset(ord + 1);
-                _offsets[read_count] = str_end - str_start;
+                lengths[read_count] = str_end - str_start;
                 read_count++;
             }
             if (read_count > 0) {
-                dst->insert_offsets_from_lengths(_offsets.data(), read_count);
+                dst->insert_offsets_from_lengths(lengths, read_count);
             }
             *n = read_count;
             return Status::OK();
         }
 
         size_t read_count = 0;
-        _binary_data.resize(total);
+        PageGatherScratch<StringRef> scratch;
+        auto* strings =
+                scratch.prepare(rowids, total, page_first_ordinal, _num_elems, _binary_data);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
             if (UNLIKELY(ord >= _num_elems)) {
@@ -282,13 +288,13 @@ public:
             }
 
             const uint32_t start_offset = offset(ord);
-            _binary_data[read_count].data = _data.mutable_data() + start_offset;
-            _binary_data[read_count].size = offset(ord + 1) - start_offset;
+            strings[read_count].data = _data.mutable_data() + start_offset;
+            strings[read_count].size = offset(ord + 1) - start_offset;
             read_count++;
         }
 
         if (LIKELY(read_count > 0)) {
-            dst->insert_many_strings(_binary_data.data(), read_count);
+            dst->insert_many_strings(strings, read_count);
         }
 
         *n = read_count;
@@ -358,8 +364,8 @@ private:
     uint32_t _num_elems;
     uint32_t _offsets_pos;
 
-    std::vector<uint32_t> _offsets;
-    std::vector<StringRef> _binary_data;
+    DorisVector<uint32_t> _offsets;
+    DorisVector<StringRef> _binary_data;
 
     // Index of the currently seeked element in the page.
     size_t _cur_idx;
