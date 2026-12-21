@@ -392,9 +392,12 @@ TEST_F(FunctionConstantArgumentTest, date_trunc_null_unit) {
 }
 
 TEST_F(FunctionConstantArgumentTest, date_trunc_null_timestamp_ns) {
-    // Midnight on the first representable day is out of range. Only the NULL row has that date.
+    // Midnight on the first representable day is out of range. Keep the mask and swap the values.
+    const TimeStampNsValue minimum(std::numeric_limits<int64_t>::min());
     const auto timestamps = ColumnHelper::create_nullable_column_with_name<DataTypeTimeStampNs>(
-            {TimeStampNsValue(std::numeric_limits<int64_t>::min()), TimeStampNsValue(-1)}, {1, 0});
+            {minimum, TimeStampNsValue(-1)}, {1, 0});
+    const auto overflow = ColumnHelper::create_nullable_column_with_name<DataTypeTimeStampNs>(
+            {TimeStampNsValue(-1), minimum}, {1, 0});
     ColumnPtr unit = ColumnConst::create(strings({"day"}), 2);
     const ColumnWithTypeAndName day {unit, std::make_shared<DataTypeString>(), "unit"};
     for (bool unit_first : {false, true}) {
@@ -411,7 +414,38 @@ TEST_F(FunctionConstantArgumentTest, date_trunc_null_timestamp_ns) {
         ASSERT_FALSE(result.is_null_at(1));
         EXPECT_EQ(assert_cast<const ColumnTimeStampNs&>(result.get_nested_column()).get_element(1),
                   TimeStampNsValue(-TimeStampNsValue::NANOS_PER_DAY));
+
+        // A NULL in the same block must not hide a visible minimum.
+        Block overflow_block;
+        overflow_block.insert(unit_first ? day : overflow);
+        overflow_block.insert(unit_first ? overflow : day);
+        status = execute("date_trunc", overflow_block, overflow.type, constant_cols);
+        EXPECT_EQ(status.code(), ErrorCode::OUT_OF_BOUND) << status.to_string();
     }
+}
+
+TEST_F(FunctionConstantArgumentTest, date_trunc_nullable_date_with_deferred_unit) {
+    DateV2Value<DateV2ValueType> date;
+    date.unchecked_set_time(2024, 3, 15, 0, 0, 0, 0);
+    DateV2Value<DateV2ValueType> month;
+    month.unchecked_set_time(2024, 3, 1, 0, 0, 0, 0);
+    auto dates = ColumnHelper::create_nullable_column_with_name<DataTypeDateV2>({date}, {0});
+    dates.column = ColumnConst::create(dates.column, 2);
+    const auto nulls =
+            ColumnHelper::create_nullable_column_with_name<DataTypeDateV2>({date, date}, {1, 1});
+    std::vector<Block> blocks(2);
+    blocks[0].insert(nulls);
+    blocks[1].insert(dates);
+    for (auto& block : blocks) {
+        block.insert({strings({"month", "month"}), std::make_shared<DataTypeString>(), "unit"});
+    }
+    Status status = execute("date_trunc", blocks, dates.type, {nullptr, nullptr});
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_TRUE(blocks[0].get_by_position(2).column->only_null());
+    const auto& result = assert_cast<const ColumnNullable&>(*blocks[1].get_by_position(2).column);
+    ASSERT_EQ(result.size(), 2);
+    EXPECT_FALSE(result.has_null());
+    EXPECT_EQ(assert_cast<const ColumnDateV2&>(result.get_nested_column()).get_element(1), month);
 }
 
 TEST_F(FunctionConstantArgumentTest, random_seed) {
