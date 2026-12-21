@@ -89,6 +89,9 @@ protected:
     // Cached min/max bounds for a single primary key, populated during ASOF EOS
     // memory reservation and extended over any final-block rows at hash table init.
     PrimaryKeyBoundsVariant _build_key_bounds;
+    // The materialized prefix is immutable across failed EOS admissions.
+    size_t _asof_prefix_groups = 0;
+    std::vector<size_t> _asof_prefix_widths;
     std::shared_ptr<RuntimeFilterProducerHelper> _runtime_filter_producer_helper;
 
     /*
@@ -143,7 +146,8 @@ public:
     size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
                                      std::span<const int> key_ids = {},
                                      PrimaryKeyBoundsVariant* cached_bounds = nullptr,
-                                     const Block* pending_block = nullptr) const;
+                                     const Block* pending_block = nullptr,
+                                     size_t* cached_prefix_groups = nullptr) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 

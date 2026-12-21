@@ -1312,13 +1312,52 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveRecoveredAsofBuildAllocation
               base + heads + (rows + 1) * sizeof(StringRef) +
                       estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows + 1));
 
+    auto nullable_time = make_nullable(time_type);
+    // Retained composite keys are built for every slot, even with no index entries.
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(2, 2, -1, nullable_time, "t"));
+    sink->_serialize_null_into_key = {false, false};
+    sink->_build_expr_ctxs.resize(2);
+    for (const DataTypePtr& type :
+         {DataTypePtr(std::make_shared<DataTypeInt64>()), DataTypePtr(string_type)}) {
+        Block block;
+        for (int i = 0; i < 2; ++i) {
+            auto name = std::to_string(i);
+            sink->_build_expr_ctxs[i] =
+                    std::make_shared<VExprContext>(VSlotRef::create_shared(i, i, -1, type, name));
+            auto column = type->create_column();
+            column->insert_many_defaults(rows);
+            block.insert({std::move(column), type, name});
+        }
+        auto null_times = nullable_time->create_column();
+        null_times->insert_many_defaults(rows);
+        block.insert({std::move(null_times), nullable_time, "t"});
+        base = recover(std::move(block));
+        const size_t without_keys = base + heads + (rows + 1) * sizeof(uint32_t);
+        if (type == string_type) {
+            // Even an empty string serializes a four-byte length.
+            EXPECT_GE(probe->get_reserve_mem_size(state),
+                      without_keys + (rows + 1) * (sizeof(StringRef) + 2 * sizeof(uint32_t)));
+        } else {
+            EXPECT_EQ(probe->get_reserve_mem_size(state),
+                      without_keys + (rows + 1) * sizeof(UInt128));
+            // A null-safe key adds a NULL flag to the otherwise 16-byte tuple.
+            sink->_serialize_null_into_key[0] = true;
+            local->_recovered_asof = {};
+            EXPECT_EQ(probe->get_reserve_mem_size(state),
+                      without_keys + (rows + 1) * sizeof(UInt136));
+            sink->_serialize_null_into_key[0] = false;
+        }
+    }
+
+    sink->_build_expr_ctxs.resize(1);
+    sink->_serialize_null_into_key.resize(1);
     // All NULL times suppress the index, not the packed keys or bucket scratch.
     // Row zero is real here and is the only key requiring 16 bytes.
     constexpr size_t cliff = 7U << 17;
     auto keys = ColumnString::create();
     keys->insert_data("0123456789abcdef", 16);
     keys->insert_many_defaults(cliff - 1);
-    auto nullable_time = make_nullable(time_type);
     sink->_asof_build_side_expr =
             std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, nullable_time, "t"));
     auto times = nullable_time->create_column();

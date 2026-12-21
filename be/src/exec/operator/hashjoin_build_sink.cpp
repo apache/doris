@@ -25,14 +25,17 @@
 #include <type_traits>
 #include <variant>
 
+#include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/primitive_type.h"
 #include "core/string_ref.h"
 #include "exec/common/asof_grouping.h"
+#include "exec/common/hash_table/hash_key_type.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/hash_table/packed_string_join_key.h"
 #include "exec/common/join_utils.h"
@@ -77,45 +80,180 @@ size_t max_asof_direct_range(const DataTypePtr& key_type) {
     }
 }
 
-// merge_ignore_overflow expands one constant column at a time before
-// appending it to the mock row. Its stored value alone can be much smaller
-// than the copy, e.g. a 1 KiB constant repeated across a 4096-row block.
-size_t first_asof_merge_bytes(const Block& block) {
+// The last input is appended, not transferred. A 128 KiB string can arrive
+// after a one-byte prefix; the prefix's average row size cannot predict it.
+size_t asof_merge_bytes(const MutableBlock& prefix, const Block& block) {
     size_t copy = 0;
     size_t temporary = 0;
-    for (const auto& input : block) {
-        if (const auto* constant = check_and_get_column<ColumnConst>(input.column.get())) {
-            const size_t expanded = constant->get_data_column().byte_size() * block.rows();
-            copy += expanded;
-            temporary = std::max(temporary, expanded);
-        } else {
-            copy += input.column->allocated_bytes();
+    for (size_t i = 0; i < block.columns(); ++i) {
+        const auto& input = block.get_by_position(i).column;
+        const auto* constant = check_and_get_column<ColumnConst>(input.get());
+        const auto& src = constant ? constant->get_data_column() : *input;
+        const size_t repeats = constant ? block.rows() : 1;
+        const size_t bytes = constant ? src.byte_size() * repeats : src.allocated_bytes();
+        // merge_ignore_overflow expands one constant column at a time.
+        if (constant) {
+            temporary = std::max(temporary, bytes);
+        }
+        if (prefix.empty()) {
+            copy += bytes;
+            continue;
+        }
+        const auto& dst = *prefix.get_column_by_position(i);
+        if (src.is_column_string()) {
+            // Chars and offsets grow separately. Reallocation charges the new
+            // buffer before freeing the old one, even for a one-row append.
+            const size_t chars = with_join_string_column(
+                    src, [&](const auto& col) { return col.get_chars().size() * repeats; });
+            auto growth = [](const auto& buffer, size_t extra) {
+                const size_t n = buffer.size() + extra;
+                return n > buffer.capacity() ? buffer.allocated_bytes_for_elements(n) : 0;
+            };
+            copy += with_join_string_column(dst, [&](const auto& col) {
+                return growth(col.get_chars(), chars) + growth(col.get_offsets(), block.rows());
+            });
+            if (const auto* nullable = check_and_get_column<ColumnNullable>(dst)) {
+                copy += growth(nullable->get_null_map_data(), block.rows());
+            }
+        } else if (constant || !dst.has_enough_capacity(src)) {
+            copy += dst.allocated_bytes() + bytes;
+        }
+    }
+    // _do_evaluate appends the time and any computed keys after the input
+    // columns. They are not in the pending block yet; keep a growth allowance
+    // based on the materialized prefix for those columns only.
+    for (size_t i = block.columns(); i < prefix.columns(); ++i) {
+        const auto& dst = *prefix.get_column_by_position(i);
+        const size_t needed = dst.byte_size() + dst.byte_size() / prefix.rows() * block.rows();
+        if (needed > dst.allocated_bytes()) {
+            copy += std::bit_ceil(needed);
         }
     }
     return copy + temporary;
 }
 
+// Match _extract_join_column: only null-safe composite keys carry a NULL
+// flag in the packed tuple. Ordinary equality uses an external null map.
+std::vector<DataTypePtr> build_key_types(const VExprContextSPtrs& keys,
+                                         const std::vector<bool>& serialize_null) {
+    std::vector<DataTypePtr> types;
+    types.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& type = keys[i]->root()->data_type();
+        types.emplace_back(serialize_null[i] ? make_nullable(type) : remove_nullable(type));
+    }
+    return types;
+}
+
+// Key vectors outlive grouping, including rows skipped for NULL times.
+// MethodKeysFixed packs two BIGINTs into UInt128, or UInt136 with a NULL flag.
+size_t asof_composite_key_bytes(const VExprContextSPtrs& keys,
+                                const std::vector<bool>& serialize_null, size_t slots,
+                                const MutableBlock& block, std::span<const int> key_ids,
+                                const Block* pending, std::vector<size_t>& prefix_widths) {
+    const auto types = build_key_types(keys, serialize_null);
+    switch (get_hash_key_type_fixed(types)) {
+    case HashKeyType::fixed64:
+        return slots * sizeof(UInt64);
+    case HashKeyType::fixed72:
+        return slots * sizeof(UInt72);
+    case HashKeyType::fixed96:
+        return slots * sizeof(UInt96);
+    case HashKeyType::fixed104:
+        return slots * sizeof(UInt104);
+    case HashKeyType::fixed128:
+        return slots * sizeof(UInt128);
+    case HashKeyType::fixed136:
+        return slots * sizeof(UInt136);
+    case HashKeyType::fixed256:
+        return slots * sizeof(UInt256);
+    default:
+        break; // MethodSerialized
+    }
+
+    // Batch serialization reserves the sum of column maxima for EVERY
+    // slot, including the mock. Above the batch limit it writes row by row.
+    size_t row_width = 0;
+    size_t payload = 0;
+    if (!key_ids.empty() && prefix_widths.empty()) {
+        prefix_widths.resize(keys.size());
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& type = types[i];
+        if (type->have_maximum_size_of_value() && !is_complex_type(type->get_primitive_type())) {
+            row_width += type->get_size_of_value_in_memory();
+            payload += type->get_size_of_value_in_memory() * slots;
+            continue;
+        }
+        const auto& expr = keys[i]->root();
+        size_t width = 0;
+        auto observe = [&](const IColumn& column, size_t& max_bytes) {
+            const auto* c = check_and_get_column<ColumnConst>(column);
+            const IColumn& data = c ? c->get_data_column() : column;
+            const auto* nullable = check_and_get_column<ColumnNullable>(data);
+            const auto& nested = nullable ? nullable->get_nested_column() : data;
+            // get_max_row_byte_size scans string offsets. Retrying EOS must
+            // not repeat that scan on the same materialized prefix.
+            if (max_bytes == 0) {
+                max_bytes = nested.get_max_row_byte_size();
+            }
+            width = std::max(width, max_bytes);
+            payload += nested.byte_size() * (c ? column.size() : 1);
+        };
+        // The prefix already has evaluated expressions. Pending and spilled
+        // inputs expose only slots; never execute a computed key for admission.
+        if (!key_ids.empty()) {
+            observe(*block.get_column_by_position(key_ids[i]), prefix_widths[i]);
+        }
+        if (expr->is_slot_ref()) {
+            const int id = assert_cast<const VSlotRef*>(expr.get())->column_id();
+            size_t input_width = 0;
+            if (pending && !pending->empty()) {
+                observe(*pending->get_by_position(id).column, input_width);
+            } else if (key_ids.empty() && !block.empty()) {
+                observe(*block.get_column_by_position(id), input_width);
+            }
+        }
+        row_width += width + serialize_null[i];
+        payload += slots * serialize_null[i];
+    }
+    // A fresh Arena starts at 4 KiB. A larger batch also needs a page-rounded
+    // chunk (including padding). Row-wise chunks double up to 128 MiB; allow
+    // for the current row crossing a chunk without charging its width to all rows.
+    constexpr size_t page = 4096;
+    constexpr size_t linear_growth = 128UL << 20;
+    const size_t batch = row_width * slots;
+    const size_t arena =
+            batch > config::pre_serialize_keys_limit_bytes
+                    ? std::min(std::bit_ceil(payload + row_width + page), payload + linear_growth)
+                    : batch + 2 * page;
+    return slots * sizeof(StringRef) + arena;
+}
+
 // Each new key tuple after row 0 changes at least one slot. Summing slot transitions
 // can overcount (e.g. A,B,A), but bounds the number of groups without allocating a
 // distinct set during admission. Repartitioning cannot split a repeated key.
-size_t recovered_asof_group_bound(const MutableBlock& block, const VExprContextSPtrs& keys,
-                                  size_t max_groups) {
+size_t asof_group_bound(const MutableBlock& block, const VExprContextSPtrs& keys,
+                        std::span<const int> key_ids, size_t max_groups) {
+    const size_t first_row = key_ids.empty() ? 0 : 1; // skip the prefix's mock row
     size_t bound = 1;
-    for (const auto& ctx : keys) {
-        const auto& expr = ctx->root();
+    for (size_t k = 0; k < keys.size(); ++k) {
+        const auto& expr = keys[k]->root();
         const auto type = expr->data_type()->get_primitive_type();
-        // Never evaluate expressions here. Only compare slots whose comparison
-        // preserves key distinctions (e.g. floating-point NaNs may compare equal).
-        if (!expr->is_slot_ref() || !(is_string_type(type) || is_int_or_bool(type) ||
-                                      is_date_type(type) || is_decimal(type))) {
+        // Recovery has only input slots. An evaluated prefix can also bound
+        // computed keys. NaN comparisons need not preserve key distinctions.
+        if ((key_ids.empty() && !expr->is_slot_ref()) ||
+            !(is_string_type(type) || is_int_or_bool(type) || is_date_type(type) ||
+              is_decimal(type))) {
             return max_groups;
         }
-        const auto* slot = assert_cast<const VSlotRef*>(expr.get());
-        const auto& col = *block.get_column_by_position(slot->column_id());
+        const int id = key_ids.empty() ? assert_cast<const VSlotRef*>(expr.get())->column_id()
+                                       : key_ids[k];
+        const auto& col = *block.get_column_by_position(id);
         if (is_column_const(col)) {
             continue;
         }
-        for (size_t i = 1; i < col.size() && bound < max_groups; ++i) {
+        for (size_t i = first_row + 1; i < col.size() && bound < max_groups; ++i) {
             bound += col.compare_at(i, i - 1, col, 1) != 0;
         }
     }
@@ -229,6 +367,11 @@ size_t HashJoinBuildSinkOperatorX::get_recovered_asof_reserve_mem_size(
     const size_t build_slots = rows + 1;
     const size_t bytes = asof_hash_head_slots(build_slots) * sizeof(uint32_t) +
                          get_asof_reserve_mem_size(block, rows, {}, &cached_bounds);
+    if (_build_expr_ctxs.size() > 1) {
+        std::vector<size_t> widths;
+        return bytes + asof_composite_key_bytes(_build_expr_ctxs, _serialize_null_into_key,
+                                                build_slots, block, {}, nullptr, widths);
+    }
     // Both packed and unpacked single-string contexts retain keys even when
     // every timestamp is NULL. Their bucket_nums are already in the index peak.
     if (_build_expr_ctxs.size() != 1 ||
@@ -261,7 +404,8 @@ size_t HashJoinBuildSinkOperatorX::get_recovered_asof_reserve_mem_size(
 size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
                                                              std::span<const int> key_ids,
                                                              PrimaryKeyBoundsVariant* cached_bounds,
-                                                             const Block* pending_block) const {
+                                                             const Block* pending_block,
+                                                             size_t* cached_prefix_groups) const {
     DCHECK(is_asof_join(_join_op));
     DORIS_CHECK(_asof_build_side_expr);
     // Materialized build blocks pass evaluated key_ids (and start with mock row 0)
@@ -396,12 +540,17 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
                 }
             }
         }
-        // Single fixed-width keys already use cached bounds. Only scan the
-        // recovered slots for hashed keys that lack such a range.
-        if (max_groups > 1 && (_build_expr_ctxs.size() > 1 ||
-                               (key && is_string_type(key_type->get_primitive_type())))) {
-            max_groups = recovered_asof_group_bound(block, _build_expr_ctxs, max_groups);
+    }
+    // A repeated string or composite prefix may contain millions of rows
+    // but only one group. Each unmerged row can introduce at most one more.
+    if (max_groups > 1 && block.rows() > first_row &&
+        (_build_expr_ctxs.size() > 1 || (key && is_string_type(key_type->get_primitive_type())))) {
+        size_t local_groups = 0;
+        auto& groups = cached_prefix_groups ? *cached_prefix_groups : local_groups;
+        if (groups == 0) {
+            groups = asof_group_bound(block, _build_expr_ctxs, key_ids, max_groups);
         }
+        max_groups = std::min(max_groups, groups + (rows - block.rows()));
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
     const size_t index_bytes = type == TYPE_DATEV2
@@ -431,10 +580,17 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
         return 0;
     }
 
-    size_t size_to_reserve = 0;
-
     const size_t build_block_rows = _build_side_mutable_block.rows();
-    if (build_block_rows != 0) {
+    auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+    const bool asof_eos = eos && is_asof_join(p._join_op);
+    size_t size_to_reserve = 0;
+    if (asof_eos && in_block) {
+        // With an actual EOS input we know the append, including an empty
+        // final block. Do not also budget a speculative batch of prefix rows.
+        if (!in_block->empty()) {
+            size_to_reserve = asof_merge_bytes(_build_side_mutable_block, *in_block);
+        }
+    } else if (build_block_rows != 0) {
         const auto bytes = _build_side_mutable_block.bytes();
         const auto allocated_bytes = _build_side_mutable_block.allocated_bytes();
         const auto bytes_per_row = bytes / build_block_rows;
@@ -445,30 +601,33 @@ size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bo
         }
     }
 
-    if (eos) {
-        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
-        const bool is_asof = is_asof_join(p._join_op);
-        const size_t rows =
-                is_asof && in_block != nullptr
-                        ? (build_block_rows == 0 ? 1 : build_block_rows) + in_block->rows()
-                        : build_block_rows + state->batch_size();
-        // JoinHashTable::prepare_build() sizes hashed `first[]` via calc_bucket_size(num_elem + 1).
-        const auto bucket_size =
-                hash_join_table_calc_bucket_size(is_asof && in_block != nullptr ? rows + 1 : rows);
-
-        if (is_asof) {
-            // With no prefix the normal growth estimate above is empty. The
-            // first EOS block still gets copied into a mock-prefixed block.
-            if (build_block_rows == 0 && in_block && in_block->rows() > 0) {
-                size_to_reserve += first_asof_merge_bytes(*in_block);
-            }
-            size_to_reserve += asof_hash_head_slots(rows) * sizeof(uint32_t);
-            size_to_reserve += p.get_asof_reserve_mem_size(
-                    _build_side_mutable_block, rows, _build_col_ids, &_build_key_bounds, in_block);
-        } else {
-            size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-            size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
+    if (asof_eos) {
+        const size_t rows = in_block ? std::max<size_t>(1, build_block_rows) + in_block->rows()
+                                     : build_block_rows + state->batch_size();
+        size_to_reserve += asof_hash_head_slots(rows) * sizeof(uint32_t);
+        size_to_reserve +=
+                p.get_asof_reserve_mem_size(_build_side_mutable_block, rows, _build_col_ids,
+                                            &_build_key_bounds, in_block, &_asof_prefix_groups);
+        // _hash_table_init runs after admission. Its variant is still empty;
+        // account for retained keys directly, not bucket_nums a second time.
+        if (p._build_expr_ctxs.size() > 1) {
+            size_to_reserve += asof_composite_key_bytes(
+                    p._build_expr_ctxs, p._serialize_null_into_key, rows, _build_side_mutable_block,
+                    _build_col_ids, in_block, _asof_prefix_widths);
+        } else if (p._build_expr_ctxs.size() == 1 &&
+                   is_string_type(
+                           p._build_expr_ctxs.front()->root()->data_type()->get_primitive_type())) {
+            // StringRef also covers the widest packed key without another scan.
+            size_to_reserve += rows * sizeof(StringRef);
         }
+        return size_to_reserve + _evaluate_mem_usage;
+    }
+
+    if (eos) {
+        const size_t rows = build_block_rows + state->batch_size();
+        const auto bucket_size = hash_join_table_calc_bucket_size(rows);
+        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
+        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
         if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||
             p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
             size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
@@ -890,20 +1049,7 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
                                                      const ColumnRawPtrs& raw_ptrs,
                                                      const uint8_t* key_null_map) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
-    std::vector<DataTypePtr> data_types;
-    for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
-        auto& ctx = _build_expr_ctxs[i];
-        auto data_type = ctx->root()->data_type();
-
-        /// For 'null safe equal' join,
-        /// the build key column maybe be converted to nullable from non-nullable.
-        if (p._serialize_null_into_key[i]) {
-            data_types.emplace_back(make_nullable(data_type));
-        } else {
-            // in this case, we use nullmap to represent null value
-            data_types.emplace_back(remove_nullable(data_type));
-        }
-    }
+    const auto data_types = build_key_types(_build_expr_ctxs, p._serialize_null_into_key);
     if (_build_expr_ctxs.size() == 1) {
         p._should_keep_hash_key_column = true;
     }

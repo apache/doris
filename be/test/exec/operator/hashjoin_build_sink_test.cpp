@@ -38,11 +38,13 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
+#include "core/column/column_string.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/string_ref.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
@@ -763,6 +765,21 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
                                              repeats),
                          std::make_shared<DataTypeString>(), "payload"});
         EXPECT_GE(empty_local.get_reserve_mem_size(state, true, &repeated), 2 * repeats * 1024);
+
+        // A narrow prefix cannot predict the last row's payload. Conversely, a
+        // destination with spare capacity does not need to copy the whole prefix.
+        Block narrow = ColumnHelper::create_block<DataTypeInt32>({0, 5});
+        narrow.insert({ColumnHelper::create_column<DataTypeDateTimeV2>(
+                               std::vector<DataTypeDateTimeV2::FieldType>(2)),
+                       std::make_shared<DataTypeDateTimeV2>(), "time"});
+        narrow.insert({ColumnHelper::create_column<DataTypeString>({"", "x"}),
+                       std::make_shared<DataTypeString>(), "payload"});
+        empty_local._build_side_mutable_block = MutableBlock(std::move(narrow));
+        empty_local._build_col_ids = {0};
+        EXPECT_GE(empty_local.get_reserve_mem_size(state, true, &wide), 128 * 1024);
+        auto& payload = empty_local._build_side_mutable_block.get_column_by_position(2);
+        assert_cast<ColumnString&>(*payload).get_chars().reserve(256 * 1024);
+        EXPECT_LT(empty_local.get_reserve_mem_size(state, true, &wide), 64 * 1024);
     }
 
     // Exact hashed bucket-size cliff: rows = 7 * 2^17 has calc_bucket_size(rows) == 2^20,
@@ -796,6 +813,99 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
                               sizeof(uint32_t) +
                       estimate_asof_index_bytes<uint64_t>(compact_total_rows, 3, false,
                                                           compact_total_rows));
+}
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofStringPrefixAtEos) {
+    auto* state = _helper.runtime_state.get();
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN,
+                                              {TPrimitiveType::VARCHAR}, {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    auto type = std::make_shared<DataTypeString>();
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, type, "k")));
+    sink->_serialize_null_into_key = {false};
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
+    auto shared = HashJoinSharedState::create_shared();
+    shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
+    shared->build_exprs_size = 1;
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    local._build_expr_ctxs = sink->_build_expr_ctxs;
+    local._build_col_ids = {0};
+    constexpr size_t slots = 4097;
+    std::vector<std::string> keys(slots, std::string(64, 'a'));
+    keys[0].clear(); // mock row is not another group
+    local._build_side_mutable_block =
+            MutableBlock(ColumnHelper::create_block<DataTypeString>(keys));
+    Block empty;
+    const size_t expected = (hash_join_table_calc_bucket_size(slots + 1) + 2) * sizeof(uint32_t) +
+                            slots * sizeof(StringRef) +
+                            estimate_asof_index_bytes<uint64_t>(slots, 1, false, slots);
+    EXPECT_EQ(local.get_reserve_mem_size(state, true, &empty), expected);
+    // Change one byte to detect a second prefix scan, then restore it.
+    auto& chars =
+            assert_cast<ColumnString&>(*local._build_side_mutable_block.get_column_by_position(0))
+                    .get_chars();
+    chars[0] = 'z';
+    EXPECT_EQ(local.get_reserve_mem_size(state, true, &empty), expected);
+    chars[0] = 'a';
+
+    // Pending rows may introduce two more groups even if the prefix is constant.
+    auto pending = ColumnHelper::create_block<DataTypeString>({"b", "c"});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(local._build_side_mutable_block, slots + 2,
+                                              local._build_col_ids, nullptr, &pending),
+              estimate_asof_index_bytes<uint64_t>(slots + 2, 3, false, slots + 2));
+}
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofSerializedKeysAtFirstEos) {
+    auto* state = _helper.runtime_state.get();
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN,
+                                              {TPrimitiveType::VARCHAR, TPrimitiveType::VARCHAR},
+                                              {false, false}, {false, false});
+    auto [probe, sink] = _helper.create_operators(node);
+    auto type = std::make_shared<DataTypeString>();
+    sink->_serialize_null_into_key = {false, false};
+    auto shared = HashJoinSharedState::create_shared();
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    Block input;
+    constexpr size_t width = 60 * 1024;
+    for (int i = 0; i < 2; ++i) {
+        auto name = std::to_string(i);
+        sink->_build_expr_ctxs.push_back(
+                std::make_shared<VExprContext>(VSlotRef::create_shared(i, i, -1, type, name)));
+        input.insert({ColumnHelper::create_column<DataTypeString>({std::string(width, 'k')}), type,
+                      name});
+    }
+    local._build_expr_ctxs = sink->_build_expr_ctxs;
+    auto time_type = std::make_shared<DataTypeDateTimeV2>();
+    sink->_asof_build_side_expr =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(2, 2, -1, time_type, "t"));
+    input.insert(
+            {ColumnHelper::create_column<DataTypeDateTimeV2>({DataTypeDateTimeV2::FieldType {}}),
+             time_type, "t"});
+    // Batch serialization uses the maximum width even for the synthetic row.
+    const size_t arena = 2 * 2 * (width + sizeof(uint32_t));
+    EXPECT_GE(local.get_reserve_mem_size(state, true, &input),
+              input.allocated_bytes() + arena + 2 * sizeof(StringRef));
+
+    // With a prefix, the same outlier would exceed the batch serialization
+    // limit. Row-wise serialization only stores the actual lengths.
+    constexpr size_t prefix_rows = 512;
+    Block prefix;
+    for (const auto& col : input) {
+        auto data = col.type->create_column();
+        data->insert_many_defaults(prefix_rows);
+        prefix.insert({std::move(data), col.type, col.name});
+    }
+    local._build_side_mutable_block = MutableBlock(std::move(prefix));
+    local._build_col_ids = {0, 1};
+    ASSERT_GT((prefix_rows + 1) * 2 * width, config::pre_serialize_keys_limit_bytes);
+    const auto rowwise = local.get_reserve_mem_size(state, true, &input);
+    EXPECT_GE(rowwise, 4 * width); // both the merge and serialization
+    EXPECT_LT(rowwise, 1024 * 1024);
+    EXPECT_EQ(local.get_reserve_mem_size(state, true, &input), rowwise);
 }
 
 TEST_F(HashJoinBuildSinkTest, ReserveAsofUnseenNullableDirectHeads) {
