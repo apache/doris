@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
+#include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
@@ -1539,6 +1540,7 @@ Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
         _external_meta_loaded.load(std::memory_order_acquire)) {
         return Status::OK();
     }
+    TEST_SYNC_POINT("VariantColumnReader::load_external_meta_once:before_lock");
     std::unique_lock lock(_subcolumns_meta_mutex);
     if (_external_meta_loaded.load(std::memory_order_relaxed)) {
         return Status::OK();
@@ -1550,6 +1552,7 @@ Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
             variant_util::should_record_variant_path_stats(root_col) ? _statistics.get() : nullptr;
     Status retryable;
     RETURN_IF_ERROR(_load_with_health_check([&] {
+        TEST_SYNC_POINT("VariantColumnReader::load_external_meta_once:before_merge");
         bool merge_started = false;
         auto st = _ext_meta_reader->load_all(_subcolumns_meta_info.get(), variant_stats, stats,
                                              source_io_ctx, &merge_started);

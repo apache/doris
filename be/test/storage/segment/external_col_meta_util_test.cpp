@@ -25,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -53,6 +54,7 @@
 #include "storage/types.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 
@@ -674,12 +676,14 @@ TEST_F(VariantExternalMetaReaderTest, EscapedPathsUseMergedTree) {
     auto st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
     ASSERT_TRUE(st.ok()) << st;
     ASSERT_NE(type, nullptr);
+    EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
     reset_recording("#cold");
     recording_fr->fail_next_read_with_allocation_error();
     type.reset();
     st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
     EXPECT_TRUE(st.ok()) << st;
-    EXPECT_NE(type, nullptr);
+    ASSERT_NE(type, nullptr);
+    EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
     EXPECT_TRUE(recording_fr->records().empty());
 }
 
@@ -785,6 +789,32 @@ TEST_F(VariantExternalMetaBatchTest, FirstBatchLimitAllowsAnotherQueryToRetry) {
     ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
     ASSERT_NO_FATAL_FAILURE(init_cache());
     auto reader = std::static_pointer_cast<VariantColumnReader>(cached);
+    constexpr auto before_lock = "VariantColumnReader::load_external_meta_once:before_lock";
+    constexpr auto before_merge = "VariantColumnReader::load_external_meta_once:before_merge";
+    auto* sync = SyncPoint::get_instance();
+    CountDownLatch paused(1);
+    CountDownLatch resume(1);
+    const auto waiter = std::this_thread::get_id();
+    DEFER({
+        sync->disable_processing();
+        sync->clear_call_back(before_lock);
+        sync->clear_call_back(before_merge);
+    });
+    sync->set_call_back(before_merge, [&](auto&&) {
+        if (std::this_thread::get_id() != waiter) {
+            paused.count_down();
+            EXPECT_TRUE(resume.wait_for(std::chrono::seconds(30)));
+        }
+    });
+    sync->set_call_back(before_lock, [&](auto&&) {
+        if (std::this_thread::get_id() == waiter) {
+            std::shared_lock probe(reader->_subcolumns_meta_mutex, std::try_to_lock);
+            EXPECT_FALSE(probe.owns_lock());
+            resume.count_down();
+        }
+    });
+    sync->enable_processing();
+
     auto limited = std::async(std::launch::async, [&] {
         SCOPED_INIT_THREAD_CONTEXT();
         auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "limited");
@@ -793,12 +823,14 @@ TEST_F(VariantExternalMetaBatchTest, FirstBatchLimitAllowsAnotherQueryToRetry) {
         tracker->set_limit(512 << 10);
         return reader->load_external_meta_once();
     });
+    DEFER(resume.count_down());
+    ASSERT_TRUE(paused.wait_for(std::chrono::seconds(10)));
+    // The waiting query releases the limited loader only after observing lock contention.
+    auto retry = reader->load_external_meta_once();
     auto status = limited.get();
     ASSERT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    ASSERT_TRUE(retry.ok()) << retry;
     EXPECT_TRUE(reader->healthy_status().ok());
-    EXPECT_EQ(reader->get_subcolumn_meta_by_path(PathInData("k0")), nullptr);
-    status = reader->load_external_meta_once();
-    ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(reader->get_stats()->subcolumns_non_null_size.size(), 4);
 }
 
