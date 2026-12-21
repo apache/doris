@@ -104,7 +104,7 @@ public:
 
     Status update_late_arrival_runtime_filter(RuntimeState* state, int& arrived_rf_num);
 
-    Status clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts);
+    Status clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts, int& applied_rf_num);
 
 protected:
     friend class ScannerContext;
@@ -136,6 +136,8 @@ protected:
     RuntimeProfile::Counter* _scan_cpu_timer = nullptr;
     // time of filter output block from scanner
     RuntimeProfile::Counter* _filter_timer = nullptr;
+    RuntimeProfile::Counter* _projection_init_timer = nullptr;
+    RuntimeProfile::Counter* _projection_init_scanner_count = nullptr;
     // rows read from the scanner (including those discarded by (pre)filters)
     RuntimeProfile::Counter* _rows_read_counter = nullptr;
 

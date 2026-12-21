@@ -44,8 +44,10 @@
 #include "exec/scan/scanner_scheduler.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/runtime_profile_counter_names.h"
 #include "storage/iterator/block_reader.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_writer.h"
@@ -60,14 +62,16 @@
 
 namespace doris {
 
-// Minimal concrete Scanner so the abstract base can be instantiated. The
-// behavior under test (`Scanner::try_append_late_arrival_runtime_filter`) lives
-// entirely in the base class and never calls `_get_block_impl`.
+// Feed source blocks through the real Scanner filtering and projection paths.
 class TestScanner final : public Scanner {
 public:
     TestScanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t limit,
                 RuntimeProfile* profile, bool allow_padding = true)
-            : Scanner(state, local_state, limit, profile), _allow_padding(allow_padding) {}
+            : Scanner(state, local_state, limit, profile), _allow_padding(allow_padding) {
+        local_state->_projection_init_timer = ADD_TIMER(profile, profile::PROJECTION_INIT_TIME);
+        local_state->_projection_init_scanner_count =
+                ADD_COUNTER(profile, profile::PROJECTION_INIT_SCANNER_COUNT, TUnit::UNIT);
+    }
 
     void add_block(Block block) { _blocks.push_back(std::move(block)); }
     size_t unread_blocks() const { return _blocks.size(); }
@@ -75,6 +79,12 @@ public:
     void set_after_read_hook(std::function<void()> hook) { _after_read_hook = std::move(hook); }
 
 protected:
+    Status _prepare_impl() override {
+        // OLAP makes its segment LIMIT decision at this point.
+        EXPECT_EQ(_conjuncts.size(), _local_state->_conjuncts.size());
+        return Scanner::_prepare_impl();
+    }
+
     bool _can_merge_padding_blocks(const Block& /*left*/, const Block& /*right*/) const override {
         return _allow_padding;
     }
@@ -320,6 +330,12 @@ protected:
         _state->set_task_execution_context(_task_context);
         ASSERT_TRUE(_scan->open(_state).ok());
         ASSERT_EQ(_scan->_scanners.size(), 2);
+        // The mock scheduler never runs these scanners. Take the same initial
+        // predicate snapshot as the real scheduler before checking filter order.
+        for (const auto& delegate : _scan->_scanners) {
+            ASSERT_TRUE(delegate->_scanner->_conjuncts.empty());
+            ASSERT_TRUE(delegate->_scanner->prepare().ok());
+        }
     }
 
     void add_conjuncts(std::span<const VExprSPtr> exprs) {
@@ -487,9 +503,13 @@ TEST_F(ScannerLateArrivalRfTest, applied_rf_num_advances_after_late_arrival) {
     ASSERT_TRUE(local_state->_helper.init(_runtime_states[0].get(), true, 0, 0, rf_dependencies, "")
                         .ok());
 
+    ASSERT_TRUE(local_state->_helper
+                        .acquire_runtime_filter(_runtime_states[0].get(), local_state->_conjuncts,
+                                                row_desc)
+                        .ok());
     auto scanner = std::make_unique<TestScanner>(_runtime_states[0].get(), local_state.get(),
                                                  -1 /*limit*/, &_profile);
-    ASSERT_TRUE(scanner->init(_runtime_states[0].get(), {}).ok());
+    ASSERT_TRUE(scanner->prepare().ok());
     ASSERT_EQ(scanner->_total_rf_num, 2);
     ASSERT_EQ(scanner->_applied_rf_num, 0);
 
@@ -503,15 +523,22 @@ TEST_F(ScannerLateArrivalRfTest, applied_rf_num_advances_after_late_arrival) {
     // the fix this stayed at 0 because the assignment was missing.
     ASSERT_TRUE(scanner->try_append_late_arrival_runtime_filter().ok());
     ASSERT_EQ(scanner->_applied_rf_num, 2);
-
-    // Second call: must hit the fast-path early return without re-cloning.
-    // We clear `_conjuncts` and verify the function does NOT repopulate them;
-    // if `_applied_rf_num` were still 0 the function would call
-    // `clone_conjunct_ctxs` and overwrite the cleared vector.
-    scanner->_conjuncts.clear();
+    ASSERT_EQ(scanner->_conjuncts.size(), 2);
+    auto first = scanner->_conjuncts[0];
     ASSERT_TRUE(scanner->try_append_late_arrival_runtime_filter().ok());
-    ASSERT_EQ(scanner->_applied_rf_num, 2);
-    ASSERT_TRUE(scanner->_conjuncts.empty());
+    EXPECT_EQ(scanner->_conjuncts[0], first);
+
+    // A scanner scheduled later sees those same filters during prepare. The
+    // pre-open check must not immediately replace the newly cloned contexts.
+    TestScanner later(_runtime_states[0].get(), local_state.get(), -1, &_profile);
+    EXPECT_TRUE(later._conjuncts.empty());
+    ASSERT_TRUE(later.prepare().ok());
+    ASSERT_EQ(later._applied_rf_num, 2);
+    ASSERT_EQ(later._conjuncts.size(), 2);
+    auto snapshot = later._conjuncts[0];
+    EXPECT_NE(snapshot, first);
+    ASSERT_TRUE(later.try_append_late_arrival_runtime_filter().ok());
+    EXPECT_EQ(later._conjuncts[0], snapshot);
 }
 
 TEST_F(ScannerLateArrivalRfTest, bucket_pruning_after_probe_tasks_start) {
@@ -589,7 +616,6 @@ TEST_F(ScannerLateArrivalRfTest, bucket_pruning_after_probe_tasks_start) {
         auto scanner = std::make_shared<LateBucketScanner>(
                 state, local_state.get(), bucket_seq, bucket_num, bucket_seq == selected_bucket,
                 &scan_profile, &prepare_started, &filter_published);
-        ASSERT_TRUE(scanner->init(state, {}).ok());
         scanners.push_back(scanner);
         ScannerSPtr scanner_base = scanner;
         scanner_delegates.push_back(std::make_shared<ScannerDelegate>(scanner_base));
@@ -724,8 +750,6 @@ TEST_F(ScannerLateArrivalRfTest, bounded_concurrency_prunes_scanner_before_first
     auto pending_scanner = std::make_shared<LateBucketScanner>(
             state, local_state.get(), pending_bucket, bucket_num, false, &scan_profile,
             &prepare_started, &filter_published);
-    ASSERT_TRUE(active_scanner->init(state, {}).ok());
-    ASSERT_TRUE(pending_scanner->init(state, {}).ok());
 
     ScannerSPtr pending_scanner_base = pending_scanner;
     ScannerSPtr active_scanner_base = active_scanner;
@@ -975,6 +999,128 @@ TEST_F(ScannerLateArrivalRfTest, olap_scanner_releases_resources_before_open) {
     prepared_scanner->update_realtime_counters();
 }
 
+class ScannerProjectionInitTest : public testing::Test {
+protected:
+    void SetUp() override {
+        auto type = std::make_shared<DataTypeUInt8>();
+        _state._batch_size = 8;
+        _op._row_descriptor = MockRowDescriptor({type}, &_pool);
+        auto& projection = _op.set_projection_for_test(MockRowDescriptor({type}, &_pool));
+        _op._output_tuple_desc = projection.output_row_descriptor.tuple_descriptors()[0];
+        auto slot = VExprContext::create_shared(VSlotRef::create_shared(0, 0, 0, type, "flag"));
+        ASSERT_TRUE(slot->prepare(&_state, _op._row_descriptor).ok());
+        ASSERT_TRUE(slot->open(&_state).ok());
+        _local._conjuncts = {slot};
+        _local._intermediate_projections = {{slot}, {slot}};
+        _local._projections = {slot};
+    }
+
+    void read_filtered_tail(TestScanner& scanner, std::latch& start) {
+        start.arrive_and_wait();
+        ASSERT_TRUE(scanner.prepare().ok());
+        ASSERT_EQ(scanner._conjuncts.size(), 1);
+        EXPECT_TRUE(scanner._projections.empty());
+        EXPECT_TRUE(scanner._intermediate_projections.empty());
+        scanner.add_block(ColumnHelper::create_block<DataTypeUInt8>({0, 1, 1}));
+        Block output;
+        bool done = false;
+        ASSERT_TRUE(scanner.get_block_after_projects(&_state, &output, &done).ok());
+        EXPECT_TRUE(done);
+        ASSERT_EQ(output.rows(), 2);
+        EXPECT_EQ(output.get_by_position(0).column->get_int(0), 1);
+        ASSERT_EQ(scanner._projections.size(), 1);
+        ASSERT_EQ(scanner._intermediate_projections.size(), 2);
+        ASSERT_EQ(scanner._intermediate_projections[1].size(), 1);
+    }
+
+    ObjectPool _pool;
+    MockRuntimeState _state;
+    MockScanOperatorX _op;
+    RuntimeProfile _profile {"scanner"};
+    MockScanLocalState _local {&_state, &_op};
+};
+
+TEST_F(ScannerProjectionInitTest, pruned_before_prepare_skips_all_contexts) {
+    TestScanner pending(&_state, &_local, -1, &_profile);
+    EXPECT_TRUE(pending._conjuncts.empty());
+    EXPECT_TRUE(pending._projections.empty());
+    EXPECT_TRUE(pending._intermediate_projections.empty());
+    pending.release_unopened_resources();
+    EXPECT_EQ(_local._projection_init_scanner_count->value(), 0);
+}
+
+TEST_F(ScannerProjectionInitTest, fully_filtered_scanner_only_clones_conjuncts) {
+    TestScanner filtered(&_state, &_local, -1, &_profile);
+    ASSERT_TRUE(filtered.prepare().ok());
+    ASSERT_EQ(filtered._conjuncts.size(), 1);
+    EXPECT_NE(filtered._conjuncts[0], _local._conjuncts[0]);
+    filtered.add_block(ColumnHelper::create_block<DataTypeUInt8>({0, 0}));
+    Block empty;
+    bool eos = false;
+    ASSERT_TRUE(filtered.get_block_after_projects(&_state, &empty, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(empty.rows(), 0);
+    EXPECT_TRUE(filtered._projections.empty());
+    EXPECT_TRUE(filtered._intermediate_projections.empty());
+    EXPECT_EQ(_local._projection_init_scanner_count->value(), 0);
+}
+
+TEST_F(ScannerProjectionInitTest, concurrent_scanners_clone_independent_contexts_on_padded_eos) {
+    TestScanner left(&_state, &_local, -1, &_profile);
+    TestScanner right(&_state, &_local, -1, &_profile);
+    std::latch start(2);
+    std::thread worker([&] { read_filtered_tail(left, start); });
+    read_filtered_tail(right, start);
+    worker.join();
+    ASSERT_FALSE(HasFatalFailure());
+    EXPECT_NE(left._conjuncts[0], right._conjuncts[0]);
+    EXPECT_NE(left._projections[0], right._projections[0]);
+    EXPECT_NE(left._intermediate_projections[1][0], right._intermediate_projections[1][0]);
+    EXPECT_EQ(_local._projection_init_scanner_count->value(), 2);
+}
+
+TEST(ScannerProjectionTest, intermediate_clone_failure_is_not_published) {
+    class FailingSlot final : public VSlotRef {
+    public:
+        using VSlotRef::VSlotRef;
+        Status open(RuntimeState* state, VExprContext* context,
+                    FunctionContext::FunctionStateScope scope) override {
+            if (scope == FunctionContext::FunctionStateScope::THREAD_LOCAL) {
+                return Status::InternalError("injected projection clone failure");
+            }
+            return VSlotRef::open(state, context, scope);
+        }
+    };
+
+    ObjectPool pool;
+    auto type = std::make_shared<DataTypeInt32>();
+    MockRuntimeState state;
+    MockScanOperatorX op;
+    op._row_descriptor = MockRowDescriptor({type}, &pool);
+    auto& projection = op.set_projection_for_test(MockRowDescriptor({type}, &pool));
+    op._output_tuple_desc = projection.output_row_descriptor.tuple_descriptors()[0];
+    MockScanLocalState local(&state, &op);
+    auto failing = VExprContext::create_shared(std::make_shared<FailingSlot>(0, 0, 0, type, "id"));
+    ASSERT_TRUE(failing->prepare(&state, op._row_descriptor).ok());
+    ASSERT_TRUE(failing->open(&state).ok());
+    local._projections = MockSlotRef::create_mock_contexts(0, type);
+    local._intermediate_projections = {{failing}};
+
+    RuntimeProfile profile("scanner");
+    TestScanner scanner(&state, &local, -1, &profile);
+    ASSERT_TRUE(scanner.prepare().ok());
+    scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({1}));
+    Block output;
+    bool eos = false;
+    auto st = scanner.get_block_after_projects(&state, &output, &eos);
+    EXPECT_NE(st.to_string().find("injected projection clone failure"), std::string::npos);
+    EXPECT_FALSE(scanner._projections_initialized);
+    EXPECT_TRUE(scanner._projections.empty());
+    EXPECT_TRUE(scanner._intermediate_projections.empty());
+    EXPECT_EQ(local._projection_init_scanner_count->value(), 0);
+    EXPECT_EQ(output.rows(), 0);
+}
+
 // Admission does not look at the shared LIMIT, so a pending scanner is still scheduled after its
 // peers have exhausted it. The scanner returns an empty block on that call instead of reading its
 // range, and does not report EOS: the scan operator decides that from the LIMIT.
@@ -998,7 +1144,7 @@ TEST(ScannerProjectionTest, shared_limit_exhausted_before_call_returns_empty_blo
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({2, 3, 4}));
 
@@ -1012,6 +1158,8 @@ TEST(ScannerProjectionTest, shared_limit_exhausted_before_call_returns_empty_blo
     EXPECT_EQ(output.rows(), 0);
     EXPECT_EQ(scanner.unread_blocks(), 2);
     EXPECT_EQ(op->_shared_scan_limit.load(), 0);
+    EXPECT_TRUE(scanner._projections.empty());
+    EXPECT_EQ(local_state->_projection_init_scanner_count->value(), 0);
 }
 
 TEST(ScannerProjectionTest, merges_padding_block_when_limit_eos_without_extra_flag) {
@@ -1033,7 +1181,7 @@ TEST(ScannerProjectionTest, merges_padding_block_when_limit_eos_without_extra_fl
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), 7, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({2, 3, 4, 5, 6}));
 
@@ -1063,7 +1211,7 @@ TEST(ScannerProjectionTest, publishes_shared_column_and_reuses_output_block) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
 
     Block first_input = ColumnHelper::create_block<DataTypeInt32>({1, 2});
     const auto* first_column = first_input.get_by_position(0).column.get();
@@ -1077,6 +1225,8 @@ TEST(ScannerProjectionTest, publishes_shared_column_and_reuses_output_block) {
     bool eos = false;
     ASSERT_TRUE(scanner.get_block_after_projects(&state, &output, &eos).ok());
     EXPECT_FALSE(eos);
+    ASSERT_EQ(scanner._projections.size(), 1);
+    auto first_ctx = scanner._projections[0];
     EXPECT_EQ(output.get_by_position(0).column.get(), first_column);
     EXPECT_EQ(output.get_by_position(0).column->get_int(0), 1);
     EXPECT_EQ(output.get_by_position(0).column->get_int(1), 2);
@@ -1084,6 +1234,8 @@ TEST(ScannerProjectionTest, publishes_shared_column_and_reuses_output_block) {
     output.clear_column_data();
     ASSERT_TRUE(scanner.get_block_after_projects(&state, &output, &eos).ok());
     EXPECT_FALSE(eos);
+    EXPECT_EQ(scanner._projections[0], first_ctx);
+    EXPECT_EQ(local_state->_projection_init_scanner_count->value(), 1);
     EXPECT_EQ(output.get_by_position(0).column.get(), second_column);
     EXPECT_EQ(output.get_by_position(0).column->get_int(0), 3);
     EXPECT_EQ(output.get_by_position(0).column->get_int(1), 4);
@@ -1108,7 +1260,7 @@ TEST(ScannerProjectionTest, projects_incompatible_blocks_before_reading_the_next
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile, false);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({2, 3, 4}));
 
@@ -1152,7 +1304,7 @@ TEST(ScannerProjectionTest, shared_limit_counts_only_emitted_rows) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     // The first block is below the padding threshold and is held while the second block, which
     // reaches the threshold on its own, is emitted.
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0}));
@@ -1170,7 +1322,7 @@ TEST(ScannerProjectionTest, shared_limit_counts_only_emitted_rows) {
     // A peer returns four more rows. Counting the held row before it is produced would let the
     // context finish at nine output rows instead of scheduling this scanner again.
     TestScanner peer(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(peer.init(&state, {}).ok());
+    ASSERT_TRUE(peer.prepare().ok());
     peer.add_block(ColumnHelper::create_block<DataTypeInt32>({6, 7, 8, 9}));
     Block peer_output;
     bool peer_eos = false;
@@ -1211,7 +1363,7 @@ TEST(ScannerProjectionTest, shared_limit_drops_padding_after_peer_satisfies_limi
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5}));
     Block first_output;
@@ -1221,7 +1373,7 @@ TEST(ScannerProjectionTest, shared_limit_drops_padding_after_peer_satisfies_limi
     ASSERT_EQ(op->_shared_scan_limit.load(), 5);
 
     TestScanner peer(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(peer.init(&state, {}).ok());
+    ASSERT_TRUE(peer.prepare().ok());
     peer.add_block(ColumnHelper::create_block<DataTypeInt32>({6, 7, 8, 9, 10}));
     Block peer_output;
     bool peer_eos = false;
@@ -1258,7 +1410,7 @@ TEST(ScannerProjectionTest, shared_limit_flushes_padding_before_reading_more) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5}));
 
@@ -1294,7 +1446,7 @@ TEST(ScannerProjectionTest, shared_limit_flushes_merged_padding_at_limit) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({1}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({2, 3, 4, 5}));
@@ -1325,7 +1477,7 @@ TEST(ScannerProjectionTest, shared_limit_counts_returned_rows_without_projection
     auto local_state = std::make_shared<MockScanLocalState>(&state, op.get());
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1, 2}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({3}));
 
@@ -1357,7 +1509,7 @@ TEST(ScannerProjectionTest, shared_limit_counts_returned_rows_without_padding) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile, false);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1, 2}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({3}));
 
@@ -1393,7 +1545,7 @@ TEST(ScannerProjectionTest, shared_limit_keeps_padding_small_blocks) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     for (int i = 0; i < 6; ++i) {
         scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({i}));
     }
@@ -1441,7 +1593,7 @@ TEST(ScannerProjectionTest, shared_limit_observed_by_scanner_initialized_under_n
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     ASSERT_EQ(scanner._shared_scan_limit, &op->_shared_scan_limit);
 
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1, 2}));
@@ -1475,7 +1627,7 @@ TEST(ScannerProjectionTest, no_shared_limit_without_sql_limit) {
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     EXPECT_EQ(scanner._shared_scan_limit, nullptr);
 }
 
@@ -1502,7 +1654,7 @@ TEST(ScannerProjectionTest, shared_limit_exhausted_by_own_rows_stops_reading_wit
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({0, 1, 2, 3, 4}));
     scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({5, 6, 7, 8, 9}));
 
@@ -1544,7 +1696,7 @@ TEST(ScannerProjectionTest, shared_limit_exhausted_by_peer_mid_read_returns_held
 
     RuntimeProfile profile("scanner");
     TestScanner scanner(&state, local_state.get(), -1, &profile);
-    ASSERT_TRUE(scanner.init(&state, {}).ok());
+    ASSERT_TRUE(scanner.prepare().ok());
     for (int i = 0; i < 5; ++i) {
         scanner.add_block(ColumnHelper::create_block<DataTypeInt32>({i}));
     }

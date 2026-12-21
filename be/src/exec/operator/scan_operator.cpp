@@ -98,13 +98,18 @@ Status ScanLocalStateBase::update_late_arrival_runtime_filter(RuntimeState* stat
     return _on_runtime_filter_update(new_conjuncts);
 }
 
-Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts) {
-    // Lock needed because _conjuncts can be accessed concurrently by multiple scanner threads
-    LockGuard lock(_conjuncts_lock);
-    scanner_conjuncts.resize(_conjuncts.size());
-    for (size_t i = 0; i != _conjuncts.size(); ++i) {
-        RETURN_IF_ERROR(_conjuncts[i]->clone(_state, scanner_conjuncts[i]));
+Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts,
+                                               int& applied_rf_num) {
+    DCHECK(scanner_conjuncts.empty());
+    if (_helper.runtime_filter_nums() == 0) {
+        // No scanner can append or reorder predicates in this case.
+        return VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts);
     }
+    // Another scanner may already have appended filters before this scanner's first
+    // prepare. Capture the count with the predicates so open won't clone them again.
+    LockGuard lock(_conjuncts_lock);
+    RETURN_IF_ERROR(VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts));
+    applied_rf_num = _helper.applied_rf_num();
     return Status::OK();
 }
 
@@ -1083,6 +1088,9 @@ Status ScanLocalState<Derived>::_init_profile() {
     _scan_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_GET_BLOCK_TIME);
     _scan_cpu_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_CPU_TIME);
     _filter_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_FILTER_TIME);
+    _projection_init_timer = ADD_TIMER(_scanner_profile, profile::PROJECTION_INIT_TIME);
+    _projection_init_scanner_count =
+            ADD_COUNTER(_scanner_profile, profile::PROJECTION_INIT_SCANNER_COUNT, TUnit::UNIT);
 
     // time of scan thread to wait for worker thread of the thread pool
     _scanner_wait_worker_timer = ADD_TIMER(custom_profile(), profile::SCANNER_WORKER_WAIT_TIME);

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "exec/pipeline/dependency.h"
@@ -52,6 +53,7 @@ public:
     void collect_realtime_profile(RuntimeProfile* parent_operator_profile);
 
     size_t runtime_filter_nums() const { return _runtime_filter_descs.size(); }
+    int applied_rf_num() const { return _applied_rf_num.load(std::memory_order_acquire); }
 
 private:
     // Append late-arrival runtime filters to the vconjunct_ctx.
@@ -65,8 +67,8 @@ private:
 
     std::vector<TRuntimeFilterDesc> _runtime_filter_descs;
 
-    // True means all runtime filters are applied to scanners
-    bool _is_all_rf_applied = true;
+    // Count filters, not expressions: e.g. a disabled filter contributes no conjunct.
+    std::atomic<int> _applied_rf_num {0};
 
     std::unique_ptr<RuntimeProfile::Counter> _acquire_runtime_filter_timer =
             std::make_unique<RuntimeProfile::Counter>(TUnit::TIME_NS, 0);

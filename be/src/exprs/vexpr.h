@@ -455,6 +455,14 @@ public:
     virtual uint64_t get_digest(uint64_t seed) const;
 
 protected:
+    // Clones share the expression tree. A scanner opening its first block can race
+    // with another scanner executing that tree, even if both would write true.
+    void _mark_open_finished(FunctionContext::FunctionStateScope scope) {
+        if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+            _open_finished = true;
+        }
+    }
+
     TExprNode clone_texpr_node() const;
 
     /// Simple debug string that provides no expr subclass-specific information

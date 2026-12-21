@@ -55,7 +55,7 @@ public:
                 FunctionContext::FunctionStateScope scope) override {
         DCHECK(_prepare_finished);
         RETURN_IF_ERROR(VExpr::open(state, context, scope));
-        _open_finished = true;
+        _mark_open_finished(scope);
         return Status::OK();
     }
 

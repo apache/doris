@@ -27,6 +27,7 @@
 #include "core/column/column_nothing.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/scan_node.h"
+#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
@@ -43,7 +44,7 @@ Scanner::Scanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t l
           _profile(profile),
           _output_tuple_desc(_local_state->output_tuple_desc()),
           _has_projection(_local_state->_parent->has_projection()),
-          _has_prepared(false) {
+          _shared_scan_limit(local_state->shared_scan_limit_ptr()) {
     if (_has_projection) {
         _projection_output_row_descriptor.emplace(
                 _local_state->_parent->operator_row_desc_after_projection());
@@ -52,40 +53,28 @@ Scanner::Scanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t l
     DorisMetrics::instance()->scanner_cnt->increment(1);
 }
 
-Status Scanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
-    // All scanners share a remaining-limit counter so a LIMIT query can
-    // stop once enough rows have been collected across scanners.
-    // Key TopN scans have no ordinary scan LIMIT, so each scanner can
-    // independently produce its full local top-N.
-    _shared_scan_limit = _local_state->shared_scan_limit_ptr();
+Status Scanner::prepare() {
+    SCOPED_RAW_TIMER(&_per_scanner_timer);
+    SCOPED_RAW_TIMER(&_per_scanner_prepare_timer);
+    // Only scheduled scanners need predicate contexts. OLAP checks residual predicates
+    // in _prepare_impl() before deciding whether it can push LIMIT down to segments.
+    RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(_conjuncts, _applied_rf_num));
+    return _prepare_impl();
+}
 
-    if (!conjuncts.empty()) {
-        _conjuncts.resize(conjuncts.size());
-        for (size_t i = 0; i != conjuncts.size(); ++i) {
-            RETURN_IF_ERROR(conjuncts[i]->clone(state, _conjuncts[i]));
-        }
+Status Scanner::_init_projections() {
+    SCOPED_TIMER(_local_state->_projection_init_timer);
+    VExprContextSPtrs projections;
+    RETURN_IF_ERROR(VExpr::clone_if_not_exists(_local_state->_projections, _state, projections));
+    const auto& intermediate = _local_state->_intermediate_projections;
+    std::vector<VExprContextSPtrs> layers(intermediate.size());
+    for (size_t i = 0; i < intermediate.size(); ++i) {
+        RETURN_IF_ERROR(VExpr::clone_if_not_exists(intermediate[i], _state, layers[i]));
     }
-
-    const auto& projections = _local_state->_projections;
-    if (!projections.empty()) {
-        _projections.resize(projections.size());
-        for (size_t i = 0; i != projections.size(); ++i) {
-            RETURN_IF_ERROR(projections[i]->clone(state, _projections[i]));
-        }
-    }
-
-    const auto& intermediate_projections = _local_state->_intermediate_projections;
-    if (!intermediate_projections.empty()) {
-        _intermediate_projections.resize(intermediate_projections.size());
-        for (int i = 0; i < intermediate_projections.size(); i++) {
-            _intermediate_projections[i].resize(intermediate_projections[i].size());
-            for (int j = 0; j < intermediate_projections[i].size(); j++) {
-                RETURN_IF_ERROR(intermediate_projections[i][j]->clone(
-                        state, _intermediate_projections[i][j]));
-            }
-        }
-    }
-
+    _projections = std::move(projections);
+    _intermediate_projections = std::move(layers);
+    _projections_initialized = true;
+    COUNTER_UPDATE(_local_state->_projection_init_scanner_count, 1);
     return Status::OK();
 }
 
@@ -230,7 +219,6 @@ Status Scanner::_filter_output_block(Block* block) {
 
 Status Scanner::_do_projections(Block* origin_block, Block* output_block) {
     SCOPED_RAW_TIMER(&_per_scanner_timer);
-    SCOPED_RAW_TIMER(&_projection_timer);
     DORIS_CHECK(_projection_output_row_descriptor.has_value());
 
     const size_t rows = origin_block->rows();
@@ -238,6 +226,13 @@ Status Scanner::_do_projections(Block* origin_block, Block* output_block) {
         return Status::OK();
     }
 
+    // A scanner can be rescheduled on another worker, but only one task processes
+    // it at a time. Keep its contexts across batches, including a final padded block.
+    if (UNLIKELY(!_projections_initialized)) {
+        RETURN_IF_ERROR(_init_projections());
+    }
+
+    SCOPED_RAW_TIMER(&_projection_timer);
     {
         Block input_block = *origin_block;
 
@@ -299,10 +294,11 @@ Status Scanner::try_append_late_arrival_runtime_filter() {
         return Status::OK();
     }
 
-    // avoid conjunct destroy in used by storage layer
-    _conjuncts.clear();
-    RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(_conjuncts));
-    _applied_rf_num = arrived_rf_num;
+    // The scheduler can continue after a failed late-filter update. Keep the
+    // previous predicates until the replacement has been cloned successfully.
+    VExprContextSPtrs refreshed;
+    RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(refreshed, _applied_rf_num));
+    _conjuncts.swap(refreshed);
     return Status::OK();
 }
 
