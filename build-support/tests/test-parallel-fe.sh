@@ -93,7 +93,7 @@ ninja() {
         if [[ "$CASE" != serial ]]; then
             await_file frontend.started
             if [[ "$CASE" == be-failure ]]; then return 33; fi
-            if [[ "$CASE" != native-first ]]; then await_file frontend.done; fi
+            if [[ "$CASE" != native-first && "$CASE" != late-failure ]]; then await_file frontend.done; fi
         fi
     elif [[ "$PWD" == */cloud/* && "$1" == install ]]; then
         touch "$DORIS_HOME/native.done"
