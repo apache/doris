@@ -15,10 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Own one daemonized BE until the restart launcher closes the control pipe."""
+"""Own a BE or regression process group until shutdown or suite completion."""
 
 import ctypes
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -26,8 +27,7 @@ import time
 from pathlib import Path
 
 
-def reap_daemon():
-    pidfile = Path("output/be/bin/be.pid")
+def reap_children(pidfile):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         try:
@@ -39,10 +39,10 @@ def reap_daemon():
             continue
         # Config initialization can fail after writing be.pid. Check the file
         # while the exited child's PID still belongs to us, before reaping it.
-        if pidfile.exists() and pidfile.read_text().strip() == str(child.si_pid):
+        if pidfile is not None and pidfile.exists() and pidfile.read_text().strip() == str(child.si_pid):
             pidfile.unlink()
         os.waitpid(child.si_pid, 0)
-    raise TimeoutError("BE children did not exit after SIGKILL")
+    raise TimeoutError("Children did not exit after SIGKILL")
 
 
 def main():
@@ -56,17 +56,24 @@ def main():
     if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
-    launcher = subprocess.Popen(
-        ["output/be/bin/start_be.sh", "--daemon"], stdin=subprocess.DEVNULL, start_new_session=True
-    )
+    suite = sys.argv[1:2] == ["--suite"]
+    command = sys.argv[2:] if suite else ["output/be/bin/start_be.sh", "--daemon"]
+    launcher = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        sys.stdin.buffer.read()
+        if suite:
+            # Either the suite finishes or the shell closes the only writer.
+            # Leave the leader waitable until the process group is cleaned up.
+            while not select.select([sys.stdin], [], [], 0.1)[0]:
+                if os.waitid(os.P_PID, launcher.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    break
+        else:
+            sys.stdin.buffer.read()
     finally:
         # Do not poll/wait the session leader until AFTER the last signal.
         # Its unreaped PID pins the group even if the daemon already exited.
         os.killpg(launcher.pid, signal.SIGKILL)
         launcher.wait(timeout=30)
-        reap_daemon()
+        reap_children(None if suite else Path("output/be/bin/be.pid"))
     sys.exit(launcher.returncode)
 
 

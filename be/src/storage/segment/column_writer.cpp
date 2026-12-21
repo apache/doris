@@ -45,6 +45,7 @@
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/olap_common.h"
 #include "storage/segment/array_index_input.h"
+#include "storage/segment/binary_dict_page.h"
 #include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/options.h"
@@ -1062,7 +1063,13 @@ Status ScalarColumnWriter::_append_dense_prepared(const uint8_t* cells, const ui
         size_t written = std::min(n - off, kMaxDensePageRows - _dense_nulls->row_count);
         const uint8_t* slice_cells = cells + off * width;
         const uint8_t* slice_flags = flags + off;
-        RETURN_IF_ERROR(_page_builder->add(slice_cells, &written));
+        // Only a dictionary needs to distinguish NULL placeholders from real empty words.
+        if (_encoding_info->encoding() == DICT_ENCODING) {
+            auto* dict = assert_cast<BinaryDictPageBuilder*>(_page_builder.get());
+            RETURN_IF_ERROR(dict->add(slice_cells, &written, slice_flags));
+        } else {
+            RETURN_IF_ERROR(_page_builder->add(slice_cells, &written));
+        }
         DCHECK_GT(written, 0);
         DCHECK(!flags_in_place || written == n);
         const size_t written_nulls =
@@ -1218,6 +1225,12 @@ uint64_t ScalarColumnWriter::_estimate_dense_buffer_size() const {
         size += _pages.size() * max_entry + max_overhead;
     }
     const EncodingTypePB enc = _encoding_info->encoding();
+    // The optional NULL-only code adds a one-byte tag and up to five varint bytes
+    // to the dictionary footer, including after all data pages have been sealed.
+    if (enc == DICT_ENCODING &&
+        assert_cast<const BinaryDictPageBuilder*>(_page_builder.get())->null_only_code()) {
+        size += 6;
+    }
     const bool has_open_page =
             _use_dense_page ? (_dense_nulls->row_count > 0) : (_next_rowid > _first_rowid);
     if (has_open_page) {
@@ -1289,7 +1302,12 @@ Status ScalarColumnWriter::write_data() {
         PageFooterPB footer;
         footer.set_type(DICTIONARY_PAGE);
         footer.set_uncompressed_size(cast_set<uint32_t>(dict_body.slice().get_size()));
-        footer.mutable_dict_page_footer()->set_encoding(dict_word_page_encoding);
+        auto* dict_footer = footer.mutable_dict_page_footer();
+        dict_footer->set_encoding(dict_word_page_encoding);
+        const auto* dict = assert_cast<const BinaryDictPageBuilder*>(_page_builder.get());
+        if (auto code = dict->null_only_code()) {
+            dict_footer->set_null_only_code(*code);
+        }
         _total_uncompressed_data_pages_size += collect_uncompressed_bytes(footer);
 
         PagePointer dict_pp;

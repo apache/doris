@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
 #include "core/arena.h"
@@ -77,7 +78,15 @@ public:
 
     bool is_page_full() override;
 
-    Status add(const uint8_t* vals, size_t* count) override;
+    Status add(const uint8_t* vals, size_t* count) override { return add(vals, count, nullptr); }
+    Status add(const uint8_t* vals, size_t* count, const uint8_t* nulls);
+
+    std::optional<uint32_t> null_only_code() const {
+        if (_has_empty && !_has_real_empty) {
+            return _empty_code;
+        }
+        return std::nullopt;
+    }
 
     Status finish(OwnedSlice* slice) override;
 
@@ -120,6 +129,7 @@ private:
     uint64_t _raw_data_size = 0;
 
     bool _has_empty = false;
+    bool _has_real_empty = false;
     uint32_t _empty_code = 0;
 };
 

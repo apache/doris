@@ -643,6 +643,36 @@ Status ColumnReader::resolve_value_encoding(const ColumnMetaPB& meta,
     return EncodingInfo::get(type, value_encoding, encoding);
 }
 
+Status ColumnReader::resolve_indexes(const ColumnMetaPB& meta, uint64_t num_rows,
+                                     const io::FileReaderSPtr& file, StreamIndexes* indexes) {
+    *indexes = {};
+    for (const auto& index : meta.indexes()) {
+        switch (index.type()) {
+        case BITMAP_INDEX:
+        case NESTED_OFFSETS_INDEX:
+            break;
+        case ORDINAL_INDEX:
+            indexes->ordinal = &index.ordinal_index();
+            break;
+        case ZONE_MAP_INDEX:
+            indexes->zone_map = &index.zone_map_index();
+            break;
+        case BLOOM_FILTER_INDEX:
+            indexes->bloom_filter = &index.bloom_filter_index();
+            break;
+        default:
+            return Status::Corruption("Bad file {}: invalid column index type {}",
+                                      file->path().native(), index.type());
+        }
+    }
+    // Empty array item streams have no pages and may omit the ordinal index.
+    if (indexes->ordinal == nullptr && num_rows != 0) {
+        return Status::Corruption("Bad file {}: missing ordinal index for column {}",
+                                  file->path().native(), meta.column_id());
+    }
+    return Status::OK();
+}
+
 Status ColumnReader::init(const ColumnMetaPB* meta) {
     _type = (FieldType)meta->type();
 
@@ -653,41 +683,22 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
     _can_read_dense_nulls = meta->encoding() == ADAPTIVE_DENSE_NULLS;
     RETURN_IF_ERROR(resolve_value_encoding(*meta, &_encoding_info));
 
-    for (int i = 0; i < meta->indexes_size(); i++) {
-        const auto& index_meta = meta->indexes(i);
-        switch (index_meta.type()) {
-        case BITMAP_INDEX:
-            break;
-        case ORDINAL_INDEX:
-            _ordinal_index.reset(
-                    new OrdinalIndexReader(_file_reader, _num_rows, index_meta.ordinal_index()));
-            break;
-        case ZONE_MAP_INDEX:
-            _segment_zone_map =
-                    std::make_unique<ZoneMapPB>(index_meta.zone_map_index().segment_zone_map());
-            _zone_map_index.reset(new ZoneMapIndexReader(
-                    _file_reader, index_meta.zone_map_index().page_zone_maps()));
-            break;
-        case BLOOM_FILTER_INDEX:
-            _bloom_filter_index.reset(
-                    new BloomFilterIndexReader(_file_reader, index_meta.bloom_filter_index()));
-            break;
-        case NESTED_OFFSETS_INDEX:
-            break;
-        default:
-            return Status::Corruption("Bad file {}: invalid column index type {}",
-                                      _file_reader->path().native(), index_meta.type());
-        }
+    StreamIndexes indexes;
+    RETURN_IF_ERROR(resolve_indexes(*meta, _num_rows, _file_reader, &indexes));
+    if (indexes.ordinal) {
+        _ordinal_index =
+                std::make_unique<OrdinalIndexReader>(_file_reader, _num_rows, *indexes.ordinal);
+    }
+    if (indexes.zone_map) {
+        _segment_zone_map = std::make_unique<ZoneMapPB>(indexes.zone_map->segment_zone_map());
+        _zone_map_index = std::make_unique<ZoneMapIndexReader>(_file_reader,
+                                                               indexes.zone_map->page_zone_maps());
+    }
+    if (indexes.bloom_filter) {
+        _bloom_filter_index =
+                std::make_shared<BloomFilterIndexReader>(_file_reader, *indexes.bloom_filter);
     }
     update_metadata_size();
-
-    // ArrayColumnWriter writes a single empty array and flushes. In this scenario,
-    // the item writer doesn't write any data and the corresponding ordinal index is empty.
-    if (_ordinal_index == nullptr && !is_empty()) {
-        return Status::Corruption("Bad file {}: missing ordinal index for column {}",
-                                  _file_reader->path().native(), meta->column_id());
-    }
-
     return Status::OK();
 }
 
@@ -3221,6 +3232,17 @@ Status FileColumnIterator::_read_dict_data() {
 
     _dict_word_info.reset(new StringRef[_dict_decoder->count()]);
     RETURN_IF_ERROR(_dict_decoder->get_dict_word_info(_dict_word_info.get()));
+    const auto& footer = dict_footer.dict_page_footer();
+    // A bad marker must not exclude a real word or split the dictionary out of bounds.
+    if (footer.has_null_only_code()) {
+        const auto code = footer.null_only_code();
+        if (!_reader->can_read_dense_nulls() || code >= _dict_decoder->count() ||
+            _dict_word_info[code].size != 0) {
+            return Status::Corruption("Invalid NULL-only dictionary code {} in {}", code,
+                                      _opts.file_reader->path().native());
+        }
+        _null_only_code = code;
+    }
     return Status::OK();
 }
 
@@ -3255,7 +3277,13 @@ Status FileColumnIterator::get_row_ranges_by_dict(const AndBlockColumnPredicate*
         CHECK_NOTNULL(_dict_decoder);
     }
 
-    if (!col_predicates->evaluate_and(_dict_word_info.get(), _dict_decoder->count())) {
+    // For ['a', NULL, 'b'], the empty word must not satisfy NOT IN ('a', 'b').
+    // Keep the original codebook for decoding and check both real-word ranges.
+    const auto* words = _dict_word_info.get();
+    const size_t count = _dict_decoder->count();
+    const size_t split = _null_only_code ? *_null_only_code : count;
+    if (!col_predicates->evaluate_and(words, split) &&
+        (split == count || !col_predicates->evaluate_and(words + split + 1, count - split - 1))) {
         row_ranges->clear();
     }
     return Status::OK();

@@ -173,6 +173,14 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
     }
     if (phase == "write") {
         // Physical page inspection only: no need for these fixtures on a shared cluster.
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_decimal"
+        sql """
+            CREATE TABLE test_dense_nullmap_decimal (
+                id INT NOT NULL, d32 DECIMAL(9, 2) NULL, d64 DECIMAL(18, 2) NOT NULL
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql "INSERT INTO test_dense_nullmap_decimal VALUES (1, 12.34, -1234567890.12), (2, NULL, 0.01)"
         sql "set enable_agg_state=true"
         sql "DROP TABLE IF EXISTS test_dense_nullmap_agg"
         sql """
@@ -305,7 +313,8 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         def pointer = field(0x0a, [8, 0, 16, emptyPage.length])
         def ordinal = field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, 1])))
         def emptyInt = field(0x52, [0x18, 5, 0x28, 6, 0x38, 1, 0x58, 0])
-        def offsetStream = field(0x52, [0x18, 8, 0x28, 6, 0x58, 1] + ordinal)
+        def noCompression = [0x30, 2]
+        def offsetStream = field(0x52, [0x18, 8, 0x28, 6, 0x58, 1] + noCompression + ordinal)
         for (def column in [[0x18, 19] + emptyInt + offsetStream,
                             [0x18, 20] + emptyInt + emptyInt + offsetStream]) {
             inspectFooter(oneRow(column), null, emptyPage, scan)
@@ -316,6 +325,19 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         inspectFooter(oneRow([0x18, 5] + ordinal), "fail to find valid type encoding", emptyPage, scan)
         inspectFooter(oneRow([0x18, 5, 0x28, 10, 0x38, 1] + ordinal),
                       "Invalid ADAPTIVE_DENSE_NULLS", emptyPage, scan)
+
+        def scalar = [0x18, 5, 0x28, 6] + ordinal
+        inspectFooter(oneRow(scalar), "unknown compression type", emptyPage, scan)
+        inspectFooter(oneRow(scalar + noCompression + field(0x42, [8, 0])),
+                      "invalid column index type", emptyPage, scan)
+        // A VARIANT (35) with no keys still needs one MAP offset per root row.
+        def variantRoot = [0x18, 35, 0x28, 5] + noCompression + ordinal
+        def bucket = { int count, List stream ->
+            field(0x52, [0x18, 20, 0x58, count] + emptyInt + emptyInt + stream)
+        }
+        inspectFooter(oneRow(variantRoot + bucket(0, field(0x52, [0x18, 8, 0x28, 6, 0x58, 0]))),
+                      "VARIANT MAP", emptyPage, scan)
+        inspectFooter(oneRow(variantRoot + bucket(1, offsetStream)), null, emptyPage, scan)
 
         // AGG_STATE (36), function_name (19). Only a nullable argument selects
         // ARRAY storage here. The real avg state below is the scalar counterpart.
@@ -388,6 +410,13 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         }
         inspectTable("test_dense_nullmap_agg", ["PLAIN", "PLAIN_ENCODING_V3", "dense:PLAIN"])
 
+        def decimals = segmentFiles("test_dense_nullmap_decimal")
+        assertEquals(1, decimals.size())
+        def values = dump(decimals[0], ["--rows=-1"])
+        for (def expected in ["[0] 12.34", "[1] NULL", "[0] -1234567890.12", "[1] 0.01"]) {
+            assertTrue(values.readLines().any { it.trim() == expected }, values)
+        }
+
         // V2 stores the sparse stream after the VARIANT root, not under it.
         def v2 = segmentFiles("test_dense_nullmap_pages_V2")
         assertEquals(1, v2.size())
@@ -405,6 +434,8 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
 
         def files = segmentFiles("test_dense_nullmap_pages_V3")
         assertEquals(1, files.size())
+        def v3Display = dump(files[0], ["--rows=1"], 1)
+        assertTrue(v3Display.contains("cannot display values") && v3Display.contains("VARIANT"), v3Display)
         def report = dump(files[0], scan)
         assertTrue(report.contains("__DORIS_VARIANT_SPARSE__"), report)
         // The empty element dictionary has no ordinal index. The VARIANT root has

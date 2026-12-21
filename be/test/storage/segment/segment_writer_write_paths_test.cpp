@@ -39,13 +39,16 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "common/consts.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_string.h"
 #include "core/field.h"
+#include "core/string_ref.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/memory/mem_tracker.h"
@@ -58,6 +61,8 @@
 #include "storage/iterators.h"
 #include "storage/merger.h"
 #include "storage/olap_define.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
@@ -1050,6 +1055,91 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapSequenceMapping) {
     EXPECT_TRUE(dense_enabled(*holder->writer, 1));
     EXPECT_EQ(holder->writer->_footer.columns(0).encoding(), BIT_SHUFFLE);
     EXPECT_EQ(holder->writer->_footer.columns(1).encoding(), BIT_SHUFFLE);
+}
+
+TEST_F(VerticalSegmentWriterWritePathsTest, DenseDictionaryPruning) {
+    test::set_config(config::enable_low_cardinality_optimize, true);
+    for (auto format : {TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
+                        TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
+        auto schema = create_schema(DUP_KEYS, false);
+        schema->append_column(create_child(3, FieldType::OLAP_FIELD_TYPE_VARCHAR, 32));
+        schema->set_storage_format(format);
+        schema->set_storage_page_size(4096);
+        for (bool dense : {false, true}) {
+            test::set_config(config::enable_experimental_dense_nullmap, dense);
+            // The NULL slot shares a code with a real empty string, even if that
+            // string first appears on a later page. Only the latter matches NOT IN.
+            // Also keep a match after the skipped code when there is no real ''.
+            for (auto [match_row, match] : {std::pair {-1, ""}, {0, ""}, {2048, ""}, {2047, "z"}}) {
+                SCOPED_TRACE(fmt::format("format={} dense={} match_row={}", int(format), dense,
+                                         match_row));
+                MutableBlock input(schema->create_storage_block());
+                for (int i = 0; i < 2049; ++i) {
+                    for (int cid = 0; cid < 3; ++cid) {
+                        input.get_column_by_position(cid)->insert_data(
+                                reinterpret_cast<const char*>(&i), sizeof(i));
+                    }
+                    auto& str = input.get_column_by_position(3);
+                    if (i == match_row) {
+                        const StringRef word(match);
+                        str->insert_data(word.data, word.size);
+                    } else if (i % 3 == 1) {
+                        str->insert_default();
+                    } else {
+                        str->insert_data(i % 3 == 0 ? "a" : "b", 1);
+                    }
+                }
+                auto block = input.to_block();
+                WrittenSegment written;
+                auto name = UniqueId::gen_uid().to_string();
+                ASSERT_NO_FATAL_FAILURE(write_whole_block(schema, block, false, name, &written));
+                UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
+                std::shared_ptr<Segment> segment;
+                ASSERT_TRUE(Segment::open(io::global_local_filesystem(),
+                                          fmt::format("{}/{}.dat", kSegmentDir, name), kTabletId, 0,
+                                          ids.next_id(), schema, io::FileReaderOptions {}, &segment)
+                                    .ok());
+                std::vector<ColumnMetaPB> metas;
+                ASSERT_TRUE(segment->traverse_column_meta_pbs(
+                                           [&](const ColumnMetaPB& meta) { metas.push_back(meta); })
+                                    .ok());
+                ASSERT_EQ(metas.size(), schema->num_columns());
+                ASSERT_EQ(metas.back().encoding(), dense ? ADAPTIVE_DENSE_NULLS : DICT_ENCODING);
+                auto set = build_set<TYPE_STRING>();
+                for (const auto& value : {StringRef("a", 1), StringRef("b", 1)}) {
+                    set->insert(&value);
+                }
+                OlapReaderStatistics stats;
+                StorageReadOptions opts(stats);
+                opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+                opts.column_predicates = {create_in_list_predicate<PredicateType::NOT_IN_LIST>(
+                        3, "3", std::make_shared<DataTypeString>(), set, false)};
+                auto predicates = AndBlockColumnPredicate::create_shared();
+                predicates->add_column_predicate(
+                        SingleColumnBlockPredicate::create_unique(opts.column_predicates.front()));
+                opts.col_id_to_predicates.emplace(3, std::move(predicates));
+                auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+                std::unique_ptr<RowwiseIterator> iterator;
+                ASSERT_TRUE(segment->new_iterator(read_schema, opts, &iterator).ok());
+                std::vector<int> matches;
+                while (true) {
+                    auto batch = schema->create_storage_block();
+                    auto st = iterator->next_batch(&batch);
+                    if (st.is<ErrorCode::END_OF_FILE>()) {
+                        break;
+                    }
+                    ASSERT_TRUE(st.ok()) << st;
+                    for (size_t i = 0; i < batch.rows(); ++i) {
+                        matches.push_back(
+                                static_cast<int>(batch.get_by_position(0).column->get_int(i)));
+                    }
+                }
+                EXPECT_EQ(stats.segment_dict_filtered, match_row == -1 ? 1 : 0);
+                EXPECT_EQ(matches,
+                          match_row == -1 ? std::vector<int>() : std::vector<int> {match_row});
+            }
+        }
+    }
 }
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapOptIn) {

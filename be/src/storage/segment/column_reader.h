@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -134,6 +135,15 @@ public:
                storage_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE;
     }
     static Status resolve_value_encoding(const ColumnMetaPB& meta, const EncodingInfo** encoding);
+
+    // Borrowed views into ColumnMetaPB, valid only while the metadata is alive.
+    struct StreamIndexes {
+        const OrdinalIndexPB* ordinal = nullptr;
+        const ZoneMapIndexPB* zone_map = nullptr;
+        const BloomFilterIndexPB* bloom_filter = nullptr;
+    };
+    static Status resolve_indexes(const ColumnMetaPB& meta, uint64_t num_rows,
+                                  const io::FileReaderSPtr& file, StreamIndexes* indexes);
 
     static Status create_array(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                                const io::FileReaderSPtr& file_reader,
@@ -680,6 +690,7 @@ private:
     bool _is_all_dict_encoding = false;
 
     std::unique_ptr<StringRef[]> _dict_word_info;
+    std::optional<uint32_t> _null_only_code;
 
     bool _enable_prefetch {false};
     std::unique_ptr<SegmentPrefetcher> _prefetcher;

@@ -83,7 +83,7 @@ bool BinaryDictPageBuilder::is_page_full() {
     return false;
 }
 
-Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
+Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count, const uint8_t* nulls) {
     if (_encoding_type == DICT_ENCODING) {
         DCHECK(!_finished);
         DCHECK_GT(*count, 0);
@@ -132,6 +132,11 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
             if (add_count == 0) {
                 // current data page is full, stop processing remaining inputs
                 break;
+            }
+            // NULL and '' share one code. A real empty word on any page (including
+            // a later compact page) makes that code eligible for dictionary pruning.
+            if (src->empty() && (!nulls || !nulls[i])) {
+                _has_real_empty = true;
             }
             // Track raw data size: the original string size
             _raw_data_size += src->size;

@@ -45,8 +45,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
-#include "core/decimal12.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
 #include "core/types.h"
 #include "core/value/large_int_value.h"
@@ -74,6 +76,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "storage/types.h"
+#include "util/block_compression.h"
 #include "util/coding.h"
 #include "util/mem_info.h"
 #include "util/unaligned.h"
@@ -500,7 +503,7 @@ std::string get_compression_string(doris::segment_v2::CompressionTypePB compress
 
 // Helper function to format a single value from a column
 std::string format_column_value(const doris::IColumn& column, size_t row,
-                                doris::FieldType field_type) {
+                                doris::FieldType field_type, const IDataType& data_type) {
     try {
         switch (field_type) {
         case FieldType::OLAP_FIELD_TYPE_BOOL: {
@@ -606,15 +609,10 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
         case FieldType::OLAP_FIELD_TYPE_DECIMAL:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL64:
-        case FieldType::OLAP_FIELD_TYPE_DECIMAL128I: {
-            const StringRef& data = column.get_data_at(row);
-            if (data.size == sizeof(__int128)) {
-                // data.data may not be 16-byte aligned; use unaligned_load to avoid UB.
-                __int128 val = unaligned_load<__int128>(data.data);
-                return doris::LargeIntValue::to_string(val);
-            }
-            return "<invalid decimal>";
-        }
+        case FieldType::OLAP_FIELD_TYPE_DECIMAL128I:
+        case FieldType::OLAP_FIELD_TYPE_DECIMAL256:
+            // The column holds a scaled integer of the declared width, not always Int128.
+            return data_type.to_string(column, row, DataTypeSerDe::get_default_format_options());
         default:
             return "<unsupported type>";
         }
@@ -1299,6 +1297,7 @@ Status print_column_data_values(const doris::segment_v2::ColumnMetaPB& column_me
                   << (row_start + rows_to_read) << ") of " << num_segment_rows << "):" << std::endl;
     }
 
+    const auto value_type = remove_nullable(data_type);
     uint64_t decoded_rows = 0;
     uint64_t batches = 0;
     while (decoded_rows < rows_to_read) {
@@ -1337,10 +1336,10 @@ Status print_column_data_values(const doris::segment_v2::ColumnMetaPB& column_me
                         std::cout << "NULL";
                     } else {
                         const doris::IColumn& nested_col = nullable_col.get_nested_column();
-                        std::cout << format_column_value(nested_col, i, field_type);
+                        std::cout << format_column_value(nested_col, i, field_type, *value_type);
                     }
                 } else {
-                    std::cout << format_column_value(*dst_column, i, field_type);
+                    std::cout << format_column_value(*dst_column, i, field_type, *value_type);
                 }
                 std::cout << std::endl;
             }
@@ -1572,12 +1571,18 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         // A zero-row scan skips ColumnReader::init, not the physical stream contract.
         // Empty item streams can omit their ordinal index but still have a codec.
         if (ColumnReader::has_value_stream(field_type)) {
-            if (ordinal == nullptr && num_segment_rows != 0) {
-                return Status::Corruption("missing ordinal index for column {}",
-                                          column_meta.column_id());
-            }
+            ColumnReader::StreamIndexes indexes;
+            RETURN_IF_ERROR(ColumnReader::resolve_indexes(column_meta, num_segment_rows,
+                                                          file_reader, &indexes));
+            ordinal = indexes.ordinal;
             const EncodingInfo* encoding = nullptr;
             RETURN_IF_ERROR(ColumnReader::resolve_value_encoding(column_meta, &encoding));
+            // An empty item stream has no data pages to decompress. Otherwise
+            // reject unknown codecs just as FileColumnIterator::init does.
+            if (num_segment_rows != 0) {
+                BlockCompressionCodec* codec = nullptr;
+                RETURN_IF_ERROR(get_block_compression_codec(column_meta.compression(), &codec));
+            }
         }
         if (ordinal != nullptr || column_meta.has_dict_page()) {
             RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
@@ -1590,6 +1595,12 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
                 column_meta.column_id(), column_meta.children_columns_size());
     }
 
+    // A V3 VARIANT can have both root values and sparse children. Displaying
+    // just its MAPs would silently omit scalar rows stored only in the root.
+    if (field_type == FieldType::OLAP_FIELD_TYPE_VARIANT && rows.count != 0) {
+        return Status::NotSupported("cannot display values for column {} with type VARIANT",
+                                    column_meta.column_id());
+    }
     // Scalar states have no stored children to visit after scanning the root.
     if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
         if (rows.count != 0) {
@@ -1619,12 +1630,17 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         std::cout << indent << "Sub-columns: " << column_meta.children_columns_size() << std::endl;
         for (int i = 0; i < column_meta.children_columns_size(); ++i) {
             const auto& child = column_meta.children_columns(i);
-            // STRUCT fields share the parent row space. A short field can fit the
-            // requested prefix (especially zero rows) but still omit stored rows.
-            if (field_type == FieldType::OLAP_FIELD_TYPE_STRUCT &&
+            // STRUCT fields and VARIANT sparse/DOC buckets have one entry per
+            // parent row, even when a bucket contributes no keys. The MAP's key
+            // and value streams below it have their own element count.
+            const bool variant_map =
+                    field_type == FieldType::OLAP_FIELD_TYPE_VARIANT &&
+                    child.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP);
+            if ((field_type == FieldType::OLAP_FIELD_TYPE_STRUCT || variant_map) &&
                 child.num_rows() != num_segment_rows) {
-                return Status::Corruption("STRUCT field {} of column {} has {} rows, expected {}",
-                                          i, column_meta.column_id(), child.num_rows(),
+                return Status::Corruption("{} {} of column {} has {} rows, expected {}",
+                                          variant_map ? "VARIANT MAP" : "STRUCT field", i,
+                                          column_meta.column_id(), child.num_rows(),
                                           num_segment_rows);
             }
             const uint64_t child_rows = child.has_num_rows() || i < element_columns

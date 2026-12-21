@@ -41,7 +41,10 @@ fi
 query_port=$(awk -F= '/^[[:space:]]*query_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' output/fe/conf/fe.conf | tail -n 1)
 heartbeat=$(awk -F= '/^[[:space:]]*heartbeat_service_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' "$conf" | tail -n 1)
 [[ $query_port =~ ^[0-9]+$ && $heartbeat =~ ^[0-9]+$ ]]
-[[ -f $2 && -x output/be/lib/meta_tool ]]
+# Config.groovy looks for overrides in the config's parent directory.
+regression_conf=$2
+[[ $regression_conf == /* ]] || regression_conf="$PWD/$regression_conf"
+[[ -f $regression_conf && -x output/be/lib/meta_tool ]]
 # The framework merges regression-conf-custom.groovy before applying --jdbc.
 # Pin both phases to the FE checked below, including database creation at startup.
 jdbc="jdbc:mysql://127.0.0.1:$query_port/?useLocalSessionState=true&allowLoadLocalInfile=true&zeroDateTimeBehavior=round"
@@ -67,6 +70,7 @@ backend() {
 
 tmp=$(mktemp -d)
 supervisor=
+suite=
 owns_be() {
     [[ -s $pidfile ]] && read -r pid < "$pidfile" && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
         [[ $(ps -o ppid= -p "$pid" | tr -d ' ') == "$supervisor" ]] &&
@@ -80,7 +84,12 @@ owns_port() {
 stop_be() {
     # EOF requests shutdown even when startup has not published a PID yet.
     local rc=0
-    exec 8>&-
+    exec 7<&- 8>&-
+    if [[ -n $suite ]]; then
+        # Cancellation interrupted wait: reap the suite supervisor before unlocking.
+        wait "$suite" || :
+        suite=
+    fi
     wait "$supervisor" || rc=$?
     supervisor=
     [[ $rc == 0 && ! -e $pidfile ]]
@@ -116,7 +125,11 @@ for phase in write reopen; do
     done
     [[ $alive == false ]]
     previous=$last
-    exec 8> >(exec python3 regression-test/script/dense_nullmap_be.py)
+    # A directly launched child is waitable even in Bash 4.2. Open the read
+    # end before spawning so cancellation cannot strand a child opening the FIFO.
+    mkfifo "$tmp/$phase.pipe"
+    exec 8<>"$tmp/$phase.pipe" 7<"$tmp/$phase.pipe"
+    python3 regression-test/script/dense_nullmap_be.py <&7 7<&- 8>&- &
     supervisor=$!
     for ((i = 0; i < 90; ++i)); do
         # A failed daemon stays waitable by the supervisor until shutdown.
@@ -141,10 +154,16 @@ for phase in write reopen; do
         # A failed run cannot leave the next startup opted in.
         curl -qfsS --max-time 30 --noproxy '*' -X POST "http://127.0.0.1:$http/api/update_config?$setting=true&persist=false"
     fi
+    # Both supervisors observe EOF when the launcher exits. Unlike a foreground
+    # command, wait lets the signal traps start cleanup while the suite is blocked.
     DORIS_DENSE_NULLMAP_MANIFEST="$tmp/$phase" DORIS_DENSE_NULLMAP_BE_ID="$be_id" \
         LD_LIBRARY_PATH="$JAVA_HOME/lib/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        DORIS_DENSE_NULLMAP_PHASE="$phase" ./run-regression-test.sh --conf "$2" --run \
-        --jdbc "$jdbc" -d datatype_p0/scalar_types -s test_dense_nullmap 8>&- 9>&-
+        DORIS_DENSE_NULLMAP_PHASE="$phase" python3 regression-test/script/dense_nullmap_be.py \
+        --suite ./run-regression-test.sh --conf "$regression_conf" --run --jdbc "$jdbc" \
+        -d datatype_p0/scalar_types -s test_dense_nullmap <&7 7<&- 8>&- &
+    suite=$!
+    wait "$suite"
+    suite=
     [[ -s "$tmp/$phase" ]]
     owns_be
     stop_be

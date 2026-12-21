@@ -103,6 +103,9 @@ message IndexPageFooterPB {
 message DictPageFooterPB {
     // required: encoding for dictionary
     optional EncodingTypePB encoding = 1;
+    // Empty word referenced only by dense NULL slots. Absent if any non-NULL
+    // row uses the code, or if the writer cannot make that guarantee.
+    optional uint32 null_only_code = 2;
 }
 
 message ShortKeyFooterPB {
