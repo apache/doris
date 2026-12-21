@@ -39,6 +39,8 @@
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
+#include "exec/operator/partitioned_hash_join_probe_operator.h"
+#include "exec/operator/partitioned_hash_join_sink_operator.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/descriptors.h"
@@ -741,6 +743,70 @@ TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
 
     st = setup.sink_op->close(non_builder_state, Status::OK());
     ASSERT_TRUE(st.ok()) << st.to_string();
+}
+
+TEST_F(HashJoinBuildSinkTest, EmptyPartitionedJoinBypassesLowerShuffleWait) {
+    auto* state = _helper.runtime_state.get();
+    state->set_enable_spill(true);
+    auto node = _helper.create_test_plan_node(TJoinOp::INNER_JOIN, {TPrimitiveType::INT}, {false},
+                                              {false});
+    node.hash_join_node.__set_is_broadcast_join(false);
+    node.hash_join_node.__set_dist_type(TJoinDistributionType::PARTITIONED);
+    auto [inner_probe, inner_sink] = _helper.create_operators(node);
+    ASSERT_TRUE(inner_probe->init(node, state).ok());
+    ASSERT_TRUE(inner_probe->prepare(state).ok());
+    ASSERT_TRUE(inner_sink->init(node, state).ok());
+    ASSERT_TRUE(inner_sink->prepare(state).ok());
+
+    auto* pool = _helper.obj_pool.get();
+    auto lower =
+            std::make_shared<PartitionedHashJoinProbeOperatorX>(pool, node, -1, state->desc_tbl());
+    auto upper =
+            std::make_shared<PartitionedHashJoinProbeOperatorX>(pool, node, -2, state->desc_tbl());
+    auto sink = std::make_shared<PartitionedHashJoinSinkOperatorX>(pool, -3, -2, node,
+                                                                   state->desc_tbl());
+    lower->set_inner_operators(inner_sink, inner_probe);
+    upper->set_inner_operators(inner_sink, inner_probe);
+    ASSERT_TRUE(lower->init(node, state).ok());
+    sink->set_inner_operators(inner_sink, inner_probe);
+    ASSERT_TRUE(upper->init(node, state).ok());
+    ASSERT_TRUE(sink->init(node, state).ok());
+    auto first = PartitionedHashJoinSharedState::create_shared();
+    auto second = PartitionedHashJoinSharedState::create_shared();
+    auto* profile = _helper.runtime_profile.get();
+    LocalStateInfo first_info {profile, {}, first.get(), {}, 0};
+    LocalStateInfo second_info {profile, {}, second.get(), {}, 0};
+    ASSERT_TRUE(lower->setup_local_state(state, first_info).ok());
+    ASSERT_TRUE(upper->setup_local_state(state, second_info).ok());
+    LocalSinkStateInfo sink_info {0, profile, 0, second.get(), {}, {}};
+    ASSERT_TRUE(sink->setup_local_state(state, sink_info).ok());
+
+    auto filter = Dependency::create_shared(1, 1, "Exchange RF");
+    auto& task = _helper.pipeline_task;
+    task->_task_profile = std::make_unique<RuntimeProfile>("probe");
+    task->_operators = {lower, upper};
+    for (const auto& op : task->_operators) {
+        state->get_local_state(op->operator_id())->register_probe_rf_dependencies({filter});
+    }
+    task->_read_dependencies = {{first->source_deps[0].get()}, {second->source_deps[0].get()}};
+    task->_execution_dependencies.push_back(filter.get());
+    task->_exec_state = PipelineTask::State::RUNNABLE;
+    state->get_query_ctx()->get_execution_dependency()->set_ready();
+    ASSERT_TRUE(task->_wait_to_start());
+    ASSERT_EQ(task->_blocked_dep, filter.get());
+
+    Block empty;
+    ASSERT_TRUE(sink->sink(state, &empty, true).ok());
+    ASSERT_FALSE(second->_is_spilled);
+    ASSERT_TRUE(second->_inner_shared_state->short_circuit_for_probe);
+    ASSERT_TRUE(filter->always_ready());
+    EXPECT_FALSE(task->_wait_to_start());
+    EXPECT_FALSE(task->_is_blocked());
+    bool eos = false;
+    ASSERT_TRUE(upper->get_block_impl(state, &empty, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_FALSE(first->source_deps[0]->ready());
+    ASSERT_TRUE(sink->close(state, Status::OK()).ok());
 }
 
 TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {

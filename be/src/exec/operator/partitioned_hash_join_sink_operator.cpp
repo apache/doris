@@ -555,7 +555,15 @@ Status PartitionedHashJoinSinkOperatorX::sink_impl(RuntimeState* state, Block* i
             RETURN_IF_ERROR(local_state._force_flush_partitions(state));
             RETURN_IF_ERROR(local_state._finish_spilling(state));
         }
-        local_state._shared_state->set_ready_to_read();
+        auto& shared = *local_state._shared_state;
+        // Only the in-memory join sees the whole build. An empty spilled partition says
+        // nothing about the other partitions and must not release the probe's source waits.
+        const bool short_circuit =
+                !shared._is_spilled && shared._inner_shared_state->short_circuit_for_probe;
+        shared.set_ready_to_read();
+        if (short_circuit) {
+            shared.release_probe_rf_waits(0);
+        }
     }
     return Status::OK();
 }
