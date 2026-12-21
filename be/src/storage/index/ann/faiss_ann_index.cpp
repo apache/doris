@@ -889,6 +889,11 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         result.distances = std::shared_ptr<float[]>(new float[0]);
         return Status::OK();
     }
+    // Filtered disk IVF bypasses Faiss's k > 0 check. Its scanner reads the heap root
+    // on the first matching row, so reject an empty heap before allocating the buffers.
+    if (k <= 0) {
+        return Status::InvalidArgument("ANN TopN requires a positive k, got {}", k);
+    }
     const int64_t cache_hit_cnt_before = g_ivf_on_disk_cache_stats.hit_cnt;
     const int64_t cache_miss_cnt_before = g_ivf_on_disk_cache_stats.miss_cnt;
     std::unique_ptr<float[]> distances_ptr;

@@ -320,9 +320,14 @@ TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
         EXPECT_FALSE(reader.can_search_by_list(5));
         params.nprobe = 1;
         if (type == Type::IVF_ON_DISK) {
+            params.roaring = &one_per_list;
+            // Every list has a hit, so scanning with k=0 would access an empty heap.
+            IndexSearchResult zero_limit;
+            auto status = reader.ann_topn_search(query, 0, params, zero_limit);
+            ASSERT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>());
+
             // Exactly one eligible ID per list. A lost selector or probing every
             // represented list would return two rows instead of one.
-            params.roaring = &one_per_list;
             IndexSearchResult single;
             ASSERT_TRUE(reader.ann_topn_search(query, 2, params, single).ok());
             ASSERT_EQ(single.row_ids->size(), 1);
