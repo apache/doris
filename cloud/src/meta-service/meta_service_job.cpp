@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 
 #include "common/bvars.h"
@@ -923,8 +924,12 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         const auto& holder = recorded_compaction->has_delete_bitmap_lock_initiator()
                                      ? *recorded_compaction
                                      : compaction;
+        // Schema change registers its STOP_TOKEN as a compaction job.
+        const auto lock_id = recorded_compaction->type() == TabletCompactionJobPB::STOP_TOKEN
+                                     ? SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID
+                                     : COMPACTION_DELETE_BITMAP_LOCK_ID;
         if (holder.has_delete_bitmap_lock_initiator() &&
-            !release_aborted_job_lock(*txn, instance_id, table_id, COMPACTION_DELETE_BITMAP_LOCK_ID,
+            !release_aborted_job_lock(*txn, instance_id, table_id, lock_id,
                                       holder.delete_bitmap_lock_initiator(), code, msg)) {
             return;
         }
@@ -1539,11 +1544,11 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         return;
     }
 
-    // MUST check initiator to let the retried BE commit this schema_change job.
+    // FE cancels by job ID. A BE or Recycler also identifies the registered BE.
+    const bool abort_by_id =
+            request->action() == FinishTabletJobRequest::ABORT && !schema_change.has_initiator();
     if (schema_change.id() != recorded_schema_change.id() ||
-        (schema_change.initiator() != recorded_schema_change.initiator() &&
-         request->action() != FinishTabletJobRequest::ABORT)) {
-        // abort is from FE, so initiator differ from the original one, just skip this check
+        (!abort_by_id && schema_change.initiator() != recorded_schema_change.initiator())) {
         SS << "unmatched job id or initiator, recorded_id=" << recorded_schema_change.id()
            << " given_id=" << schema_change.id()
            << " recorded_job=" << proto_to_json(recorded_schema_change)
@@ -1596,55 +1601,48 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
     //                               Abort
     //==========================================================================
     if (request->action() == FinishTabletJobRequest::ABORT) {
-        if (schema_change.new_tablet_idx().index_id() ==
-                    recorded_schema_change.new_tablet_idx().index_id() &&
-            schema_change.new_tablet_idx().tablet_id() ==
-                    recorded_schema_change.new_tablet_idx().tablet_id()) {
-            // A BE can supply the initiator when registration preceded locking.
-            // Use it only for the same execution of the schema-change job.
-            const auto& holder = recorded_schema_change.has_delete_bitmap_lock_initiator()
-                                         ? recorded_schema_change
-                                         : schema_change;
-            if (holder.has_delete_bitmap_lock_initiator() &&
-                schema_change.initiator() == recorded_schema_change.initiator() &&
-                !release_aborted_job_lock(*txn, instance_id, new_table_id,
-                                          SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
-                                          holder.delete_bitmap_lock_initiator(), code, msg)) {
-                return;
-            }
-            // remove schema change
-            recorded_job.clear_schema_change();
-            auto job_val = recorded_job.SerializeAsString();
-            txn->put(job_key, job_val);
-            if (!new_tablet_job_val.empty()) {
-                auto& compactions = *new_recorded_job.mutable_compaction();
-                auto origin_size = compactions.size();
-                compactions.erase(
-                        std::remove_if(
-                                compactions.begin(), compactions.end(),
-                                [&](auto& c) {
-                                    return c.has_delete_bitmap_lock_initiator() &&
-                                           c.delete_bitmap_lock_initiator() ==
-                                                   schema_change.delete_bitmap_lock_initiator();
-                                }),
-                        compactions.end());
-                if (compactions.size() < origin_size) {
-                    INSTANCE_LOG(INFO)
-                            << "remove " << (origin_size - compactions.size())
-                            << " STOP_TOKEN for schema_change job tablet_id=" << tablet_id
-                            << " delete_bitmap_lock_initiator="
-                            << schema_change.delete_bitmap_lock_initiator()
-                            << " key=" << hex(job_key);
-                }
-                new_recorded_job.clear_schema_change();
-                new_tablet_job_val = new_recorded_job.SerializeAsString();
-                txn->put(new_tablet_job_key, new_tablet_job_val);
-            }
-            INSTANCE_LOG(INFO) << "remove schema_change job tablet_id=" << tablet_id
-                               << " key=" << hex(job_key);
-
-            need_commit = true;
+        if (new_index_id != recorded_schema_change.new_tablet_idx().index_id() ||
+            new_tablet_id != recorded_schema_change.new_tablet_idx().tablet_id()) {
+            return;
         }
+        std::optional<int64_t> lock_initiator;
+        if (recorded_schema_change.has_delete_bitmap_lock_initiator()) {
+            lock_initiator = recorded_schema_change.delete_bitmap_lock_initiator();
+        } else if (!abort_by_id && schema_change.has_delete_bitmap_lock_initiator()) {
+            lock_initiator = schema_change.delete_bitmap_lock_initiator();
+        }
+
+        // BE registers a STOP_TOKEN on the new tablet before locking. FE and
+        // Recycler can abort without the lock initiator, so use the matching token.
+        if (new_recorded_job.schema_change().id() == recorded_schema_change.id()) {
+            auto& compactions = *new_recorded_job.mutable_compaction();
+            auto token = std::ranges::find_if(compactions, [&](const auto& c) {
+                return c.type() == TabletCompactionJobPB::STOP_TOKEN &&
+                       c.initiator() == recorded_schema_change.initiator() &&
+                       c.has_delete_bitmap_lock_initiator();
+            });
+            if (token != compactions.end()) {
+                if (lock_initiator && *lock_initiator != token->delete_bitmap_lock_initiator()) {
+                    code = MetaServiceCode::LOCK_EXPIRED;
+                    msg = "schema change lock initiator does not match the STOP_TOKEN";
+                    return;
+                }
+                lock_initiator = token->delete_bitmap_lock_initiator();
+                compactions.erase(token);
+            }
+            new_recorded_job.clear_schema_change();
+            txn->put(new_tablet_job_key, new_recorded_job.SerializeAsString());
+        }
+        if (lock_initiator && !release_aborted_job_lock(*txn, instance_id, new_table_id,
+                                                        SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID,
+                                                        *lock_initiator, code, msg)) {
+            return;
+        }
+        recorded_job.clear_schema_change();
+        txn->put(job_key, recorded_job.SerializeAsString());
+        INSTANCE_LOG(INFO) << "remove schema_change job tablet_id=" << tablet_id
+                           << " key=" << hex(job_key);
+        need_commit = true;
         return;
     }
 

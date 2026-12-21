@@ -4507,6 +4507,15 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
                                            const UpdateDeleteBitmapRequest* request,
                                            UpdateDeleteBitmapResponse* response,
                                            ::google::protobuf::Closure* done) {
+    std::optional<DeleteBitmapLockProtocol> protocol;
+    update_delete_bitmap(controller, request, response, done, protocol);
+}
+
+void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* controller,
+                                           const UpdateDeleteBitmapRequest* request,
+                                           UpdateDeleteBitmapResponse* response,
+                                           ::google::protobuf::Closure* done,
+                                           std::optional<DeleteBitmapLockProtocol>& protocol) {
     RPC_PREPROCESS(update_delete_bitmap, get, put, del);
     std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
     if (cloud_unique_id.empty()) {
@@ -4558,8 +4567,6 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         return;
     }
 
-    // Later batches check the initial holder protocol even if the MS target changes.
-    std::optional<DeleteBitmapLockProtocol> protocol;
     RPC_RATE_LIMIT(update_delete_bitmap)
 
     uint64_t fdb_txn_size = 0;
@@ -5523,19 +5530,6 @@ void MetaServiceImpl::get_delete_bitmap_update_lock(google::protobuf::RpcControl
                       << " target_version=" << delete_bitmap_lock_protocol_name(target_protocol);
             break;
         }
-        if (err == TxnErrorCode::TXN_MAYBE_COMMITTED) {
-            // The first transaction may have granted the lock. Check it in a
-            // fresh transaction before returning success or letting the caller retry.
-            std::unique_ptr<Transaction> check_txn;
-            std::optional<DeleteBitmapLockProtocol> protocol = granted_protocol;
-            std::string check_msg;
-            if (txn_kv_->create_txn(&check_txn) == TxnErrorCode::TXN_OK &&
-                check_delete_bitmap_lock(*check_txn, instance_id, request->table_id(),
-                                         request->lock_id(), request->initiator(), check_msg,
-                                         &protocol) == MetaServiceCode::OK) {
-                break;
-            }
-        }
         if (err == TxnErrorCode::TXN_CONFLICT) {
             g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
             if (first_retry &&
@@ -5545,6 +5539,8 @@ void MetaServiceImpl::get_delete_bitmap_update_lock(google::protobuf::RpcControl
                 continue;
             }
         }
+        // Let the proxy retry an ambiguous grant. An existing holder may still
+        // have its old lease if this renewal did not commit.
         code = cast_as<ErrCategory::COMMIT>(err);
         if (request->lock_id() > 0 && code == MetaServiceCode::KV_TXN_CONFLICT) {
             // Load uses the FE lock retry policy instead of the MS RPC backoff.

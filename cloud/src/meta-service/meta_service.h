@@ -24,6 +24,7 @@
 #include <google/protobuf/service.h>
 
 #include <chrono>
+#include <optional>
 #include <random>
 #include <type_traits>
 
@@ -338,6 +339,11 @@ public:
                               const UpdateDeleteBitmapRequest* request,
                               UpdateDeleteBitmapResponse* response,
                               ::google::protobuf::Closure* done) override;
+    void update_delete_bitmap(google::protobuf::RpcController* controller,
+                              const UpdateDeleteBitmapRequest* request,
+                              UpdateDeleteBitmapResponse* response,
+                              ::google::protobuf::Closure* done,
+                              std::optional<DeleteBitmapLockProtocol>& protocol);
     void get_delete_bitmap(google::protobuf::RpcController* controller,
                            const GetDeleteBitmapRequest* request, GetDeleteBitmapResponse* response,
                            ::google::protobuf::Closure* done) override;
@@ -1108,11 +1114,19 @@ private:
         std::string req_name = req->GetDescriptor()->name();
         int32_t retry_times = 0;
         uint64_t duration_ms = 0, retry_drift_ms = 0;
+        // UPDATE can commit fragments before a retry. The same holder may have
+        // reacquired the lock under a different protocol in the meantime.
+        std::optional<DeleteBitmapLockProtocol> bitmap_lock_protocol;
         while (true) {
             resp->Clear(); // reset the response message in case it is reused for retry
             TEST_SYNC_POINT_RETURN_WITH_VOID("MetaServiceProxy::call_impl::inject_ms_too_busy",
                                              &retry_times, resp->mutable_status(), &req_name);
-            (impl_.get()->*method)(ctrl, req, resp, brpc::DoNothing());
+            if constexpr (std::is_same_v<Request, UpdateDeleteBitmapRequest>) {
+                impl_->update_delete_bitmap(ctrl, req, resp, brpc::DoNothing(),
+                                            bitmap_lock_protocol);
+            } else {
+                (impl_.get()->*method)(ctrl, req, resp, brpc::DoNothing());
+            }
             MetaServiceCode code = resp->status().code();
             if (code != MetaServiceCode::KV_TXN_STORE_GET_RETRYABLE &&
                 code != MetaServiceCode::KV_TXN_STORE_COMMIT_RETRYABLE &&

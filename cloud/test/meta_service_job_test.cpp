@@ -1789,6 +1789,25 @@ TEST(MetaServiceJobTest, StopTokenSkipsStaleTabletCacheCheck) {
     }
 }
 
+static void register_stop_token(MetaService* meta_service, int64_t tablet_id,
+                                const std::string& job_id, int64_t initiator,
+                                StartTabletJobResponse& res) {
+    brpc::Controller cntl;
+    StartTabletJobRequest req;
+    req.mutable_job()->mutable_idx()->set_tablet_id(tablet_id);
+    auto* compaction = req.mutable_job()->add_compaction();
+    compaction->set_id(job_id);
+    compaction->set_initiator("ip:port");
+    compaction->set_type(TabletCompactionJobPB::STOP_TOKEN);
+    compaction->set_base_compaction_cnt(0);
+    compaction->set_cumulative_compaction_cnt(0);
+    long now = time(nullptr);
+    compaction->set_expiration(now + 12);
+    compaction->set_lease(now + 80);
+    compaction->set_delete_bitmap_lock_initiator(initiator);
+    meta_service->start_tablet_job(&cntl, &req, &res, nullptr);
+}
+
 // A STOP_TOKEN left behind by a schema change run whose BE
 // died before unregistering it stays valid until its lease expires. The re-sent ALTER task
 // registers a new STOP_TOKEN with a fresh delete_bitmap_lock_initiator; it must replace the
@@ -1831,23 +1850,6 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
     }
 
-    auto register_stop_token = [&](const std::string& job_id, int64_t initiator,
-                                   StartTabletJobResponse& res) {
-        brpc::Controller cntl;
-        StartTabletJobRequest req;
-        req.mutable_job()->mutable_idx()->set_tablet_id(tablet_id);
-        auto* compaction = req.mutable_job()->add_compaction();
-        compaction->set_id(job_id);
-        compaction->set_initiator("ip:port");
-        compaction->set_type(TabletCompactionJobPB::STOP_TOKEN);
-        compaction->set_base_compaction_cnt(0);
-        compaction->set_cumulative_compaction_cnt(0);
-        long now = time(nullptr);
-        compaction->set_expiration(now + 12);
-        compaction->set_lease(now + 80);
-        compaction->set_delete_bitmap_lock_initiator(initiator);
-        meta_service->start_tablet_job(&cntl, &req, &res, nullptr);
-    };
     auto read_tablet_job = [&]() {
         TabletJobInfoPB job_pb;
         std::unique_ptr<Transaction> txn;
@@ -1864,7 +1866,8 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
     // The dead run registered its STOP_TOKEN and still holds the schema change lock.
     {
         StartTabletJobResponse res;
-        register_stop_token("stale_stop_token", stale_initiator, res);
+        register_stop_token(meta_service.get(), tablet_id, "stale_stop_token", stale_initiator,
+                            res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
     }
     {
@@ -1892,7 +1895,7 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
     // dead run's schema change lock is released.
     {
         StartTabletJobResponse res;
-        register_stop_token("new_stop_token", new_initiator, res);
+        register_stop_token(meta_service.get(), tablet_id, "new_stop_token", new_initiator, res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK)
                 << "new STOP_TOKEN must replace the stale one; got: " << res.status().msg();
         auto job_pb = read_tablet_job();
@@ -1906,7 +1909,7 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
     // Re-registering the same STOP_TOKEN (RPC retry) is idempotent.
     {
         StartTabletJobResponse res;
-        register_stop_token("new_stop_token", new_initiator, res);
+        register_stop_token(meta_service.get(), tablet_id, "new_stop_token", new_initiator, res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
         auto job_pb = read_tablet_job();
         ASSERT_EQ(job_pb.compaction_size(), 1);
@@ -1921,6 +1924,19 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
                              res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::JOB_TABLET_BUSY);
     }
+
+    // Unregister goes through compaction ABORT, but the token holds the schema change lock.
+    ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id,
+                                     SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID, new_initiator, 120),
+              MetaServiceCode::OK);
+    FinishTabletJobResponse aborted;
+    finish_compaction_job(meta_service.get(), tablet_id, "new_stop_token", "ip:port", 0, 0,
+                          TabletCompactionJobPB::STOP_TOKEN, aborted,
+                          FinishTabletJobRequest::ABORT);
+    ASSERT_EQ(aborted.status().code(), MetaServiceCode::OK) << aborted.status().msg();
+    EXPECT_EQ(update_delete_bitmap(meta_service.get(), table_id, partition_id, tablet_id,
+                                   SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID, new_initiator),
+              MetaServiceCode::LOCK_EXPIRED);
 }
 
 class MetaServiceDeleteBitmapLockTest : public testing::Test {
@@ -2018,14 +2034,28 @@ TEST_F(MetaServiceDeleteBitmapLockTest, SchemaChangeAbortReleasesTheGrantedProto
         StartTabletJobResponse started;
         ASSERT_NO_FATAL_FAILURE(start_schema_change_job(service_.get(), table_id, index_id,
                                                         partition_id, tablet_id, new_tablet_id,
-                                                        "schema_change", "be1", started));
+                                                        "schema_change", "ip:port", started));
+        StartTabletJobResponse registered;
+        register_stop_token(service_.get(), new_tablet_id, "token", initiator, registered);
+        ASSERT_EQ(registered.status().code(), MetaServiceCode::OK) << registered.status().msg();
         set_target(protocol);
         ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, schema_change, initiator, 120),
                   MetaServiceCode::OK);
         set_target(target);
+        // FE cancels the job without either the BE address or the lock initiator.
+        brpc::Controller cntl;
+        FinishTabletJobRequest abort;
+        abort.set_action(FinishTabletJobRequest::ABORT);
+        abort.mutable_job()->mutable_idx()->set_tablet_id(tablet_id);
+        auto* sc = abort.mutable_job()->mutable_schema_change();
+        sc->set_id("schema_change");
+        sc->mutable_new_tablet_idx()->set_tablet_id(new_tablet_id);
         FinishTabletJobResponse aborted;
-        finish_schema_change_job(service_.get(), tablet_id, new_tablet_id, "schema_change", "be1",
-                                 {}, aborted, FinishTabletJobRequest::ABORT, initiator);
+        sc->set_initiator("stale-be");
+        service_->finish_tablet_job(&cntl, &abort, &aborted, nullptr);
+        ASSERT_EQ(aborted.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        sc->clear_initiator();
+        service_->finish_tablet_job(&cntl, &abort, &aborted, nullptr);
         ASSERT_EQ(aborted.status().code(), MetaServiceCode::OK) << aborted.status().msg();
         EXPECT_EQ(update_delete_bitmap(service_.get(), table_id, partition_id, new_tablet_id,
                                        schema_change, initiator),
@@ -2041,6 +2071,7 @@ TEST_F(MetaServiceDeleteBitmapLockTest, SchemaChangeAbortReleasesTheGrantedProto
             TabletJobInfoPB job;
             ASSERT_TRUE(job.ParseFromString(value));
             EXPECT_FALSE(job.has_schema_change());
+            EXPECT_TRUE(job.compaction().empty());
         }
         ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, COMPACTION_DELETE_BITMAP_LOCK_ID,
                                          initiator, 120),
@@ -2135,59 +2166,41 @@ TEST_F(MetaServiceDeleteBitmapLockTest, InvalidTableLockFailsClosed) {
     EXPECT_EQ(value, original_job);
 }
 
-TEST_F(MetaServiceDeleteBitmapLockTest, MaybeCommittedGrantChecksTheGrantedProtocol) {
+TEST_F(MetaServiceDeleteBitmapLockTest, MaybeCommittedRenewalRetriesGrant) {
+    constexpr int64_t table_id = 1001;
     constexpr int64_t initiator = 101;
     constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
-    auto* sp = SyncPoint::get_instance();
-    for (bool replaced : {false, true}) {
-        SCOPED_TRACE(replaced);
-        const int64_t table_id = replaced ? 1002 : 1001;
-        set_target(DeleteBitmapUpdateLockPB::V2);
-        int ambiguous_grants = 0;
-        int retries = 0;
-        sp->set_call_back("MetaServiceProxy::call_impl:2", [&retries](auto&&) { ++retries; });
-        sp->set_call_back("get_delete_bitmap_update_lock:commit:conflict", [&](auto&& args) {
-            auto* err = try_any_cast<TxnErrorCode*>(args[2]);
-            ASSERT_EQ(*err, TxnErrorCode::TXN_OK);
-            ++ambiguous_grants;
-            if (replaced) {
-                // The same lock ID and initiator can reappear under another protocol.
-                std::unique_ptr<Transaction> txn;
-                ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
-                std::string msg;
-                ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id, table_id, compaction,
-                                                     initiator, msg),
-                          MetaServiceCode::OK)
-                        << msg;
-                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-                ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
-                const auto* request =
-                        try_any_cast<const GetDeleteBitmapUpdateLockRequest*>(args[1]);
-                DeleteBitmapLockProtocol granted;
-                bool new_group = false;
-                ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id, *request,
-                                                     DeleteBitmapUpdateLockPB::V1, granted,
-                                                     new_group, msg),
-                          MetaServiceCode::OK)
-                        << msg;
-                ASSERT_EQ(granted, DeleteBitmapUpdateLockPB::V1);
-                ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-                set_target(DeleteBitmapUpdateLockPB::V1);
-            }
-            *err = TxnErrorCode::TXN_MAYBE_COMMITTED;
-        });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("MetaServiceProxy::call_impl:2");
-            sp->clear_call_back("get_delete_bitmap_update_lock:commit:conflict");
-        };
+    set_target(DeleteBitmapUpdateLockPB::V2);
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, compaction, initiator, 10),
+              MetaServiceCode::OK);
+    const auto key = mow_tablet_job_key({instance_id, table_id, initiator});
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string old_lease;
+    ASSERT_EQ(txn->get(key, &old_lease), TxnErrorCode::TXN_OK);
 
-        ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, compaction, initiator, 120),
-                  MetaServiceCode::OK);
-        EXPECT_EQ(ambiguous_grants, 1);
-        EXPECT_EQ(retries, replaced ? 1 : 0);
-        check_table_lock(table_id, compaction,
-                         replaced ? DeleteBitmapUpdateLockPB::V1 : DeleteBitmapUpdateLockPB::V2);
-    }
+    int attempts = 0;
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("get_delete_bitmap_update_lock:commit:conflict", [&](auto&& args) {
+        if (++attempts != 1) {
+            return;
+        }
+        // Simulate an ambiguous renewal that left only the old lease in FDB.
+        ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, old_lease);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        *try_any_cast<TxnErrorCode*>(args[2]) = TxnErrorCode::TXN_MAYBE_COMMITTED;
+    });
+    const auto deadline = time(nullptr) + 120;
+    ASSERT_EQ(get_delete_bitmap_lock(service_.get(), table_id, compaction, initiator, 120),
+              MetaServiceCode::OK);
+    EXPECT_EQ(attempts, 2);
+    ASSERT_EQ(service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    ASSERT_EQ(txn->get(key, &value), TxnErrorCode::TXN_OK);
+    MowTabletJobPB job;
+    ASSERT_TRUE(job.ParseFromString(value));
+    EXPECT_GE(job.expiration(), deadline);
 }
 
 TEST(MetaServiceJobTest, DeleteBitmapUpdateLockCompatibilityTest) {

@@ -337,6 +337,8 @@ protected:
         }
     }
 
+    void check_protocol_switch(TxnErrorCode commit_result);
+
     int64_t old_limit_ = 0;
     std::string old_cluster_file_;
     std::shared_ptr<TxnKv> kv_;
@@ -659,18 +661,17 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2JoinAndReleaseConflictRanges) {
     }
 }
 
-TEST_P(LargeDeleteBitmapTest, ProtocolSwitchStopsFragmentsUnderReacquiredLock) {
+void LargeDeleteBitmapTest::check_protocol_switch(TxnErrorCode commit_result) {
     const auto original_white_list = config::delete_bitmap_lock_v2_white_list;
     DORIS_CLOUD_DEFER {
         config::delete_bitmap_lock_v2_white_list = original_white_list;
     };
     config::delete_bitmap_lock_v2_white_list = "";
     constexpr int64_t lock_id = COMPACTION_DELETE_BITMAP_LOCK_ID;
-    ASSERT_NO_FATAL_FAILURE(lock(lock_id));
+    lock(lock_id);
     size_t commits = 0;
-    bool switched = false;
     auto* sp = SyncPoint::get_instance();
-    sp->set_call_back("update_delete_bitmap:commit:err", [&](auto&&) {
+    sp->set_call_back("update_delete_bitmap:commit:err", [&](auto&& args) {
         if (++commits != 2) {
             return;
         }
@@ -682,15 +683,28 @@ TEST_P(LargeDeleteBitmapTest, ProtocolSwitchStopsFragmentsUnderReacquiredLock) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         config::delete_bitmap_lock_v2_white_list = "*";
-        ASSERT_NO_FATAL_FAILURE(lock(lock_id));
-        switched = true;
+        lock(lock_id);
+        *try_any_cast<TxnErrorCode*>(args[2]) = commit_result;
     });
     sp->enable_processing();
     auto res = update(request(large_value(), lock_id));
-    ASSERT_TRUE(switched);
     ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED) << res.status().msg();
     EXPECT_EQ(res.status().msg(), "delete bitmap lock protocol changed");
     EXPECT_EQ(commits, 2);
+}
+
+TEST_P(LargeDeleteBitmapTest, ProtocolSwitchStopsFragmentsUnderReacquiredLock) {
+    check_protocol_switch(TxnErrorCode::TXN_OK);
+}
+
+TEST_P(LargeDeleteBitmapTest, ProtocolSwitchStopsRetriedUpdate) {
+    // A conflict causes the proxy to restart the entire UPDATE.
+    const bool old_retry = config::enable_retry_txn_conflict;
+    config::enable_retry_txn_conflict = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_retry_txn_conflict = old_retry;
+    };
+    check_protocol_switch(TxnErrorCode::TXN_CONFLICT);
 }
 
 TEST_P(LargeDeleteBitmapTest, ExplicitSubTransactionPreservesEarlierBitmaps) {
