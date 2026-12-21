@@ -200,7 +200,7 @@ Status PaimonFixedBucketPartitionFunction::get_partitions(
     for (size_t i = 0; i < _field_expr_ctxs.size(); ++i) {
         ColumnWithTypeAndName field;
         RETURN_IF_ERROR(_field_expr_ctxs[i]->execute(block, field));
-        field.name = _convertor->arrow_schema()->field(i)->name();
+        field.name = _convertor->arrow_schema()->fields()[i]->name();
         keys.insert(std::move(field));
     }
     ArrowMemoryPool<> pool;
