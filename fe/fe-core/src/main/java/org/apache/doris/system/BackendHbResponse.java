@@ -53,8 +53,6 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private boolean supportsPaimonRustReader;
-    @SerializedName("supportsIcebergInt96Instant")
-    private boolean supportsIcebergInt96Instant;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -156,16 +154,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
         return beMemory;
     }
 
-    public boolean isIcebergInt96InstantSupported() {
-        return supportsIcebergInt96Instant;
-    }
-
     public boolean isPaimonRustReaderSupported() {
         return supportsPaimonRustReader;
-    }
-
-    public void setIcebergInt96InstantSupported(boolean supported) {
-        this.supportsIcebergInt96Instant = supported;
     }
 
     public void setPaimonRustReaderSupported(boolean supported) {

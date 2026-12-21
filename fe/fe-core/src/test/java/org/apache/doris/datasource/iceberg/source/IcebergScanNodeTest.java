@@ -76,9 +76,7 @@ import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
-import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
-import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.thrift.TAccessPathType;
 import org.apache.doris.thrift.TColumnAccessPath;
 import org.apache.doris.thrift.TDataAccessPath;
@@ -486,35 +484,6 @@ public class IcebergScanNodeTest {
                 node.enableAndGetIcebergScanSemanticsVersion());
     }
 
-    private static BackendHbResponse heartbeat() {
-        return new BackendHbResponse(1, 9060, 8040, 8060, 1000, 1000, "test-version", Tag.VALUE_MIX,
-                0, 0, false, 8070);
-    }
-
-    private static Backend instantBackend() {
-        Backend backend = new Backend(1, "127.0.0.1", 9050);
-        BackendHbResponse response = heartbeat();
-        response.setIcebergInt96InstantSupported(true);
-        backend.handleHbResponse(response, true);
-        Assert.assertTrue(backend.isIcebergInt96InstantSupported());
-        return backend;
-    }
-
-    @Test
-    public void mixedWorkersKeepLegacyTimestampSemantics() throws Exception {
-        Schema schema = new Schema(Types.NestedField.optional(1, "event_time", Types.TimestampType.withZone()));
-        Table table = Mockito.mock(Table.class);
-        Mockito.when(table.properties()).thenReturn(Collections.emptyMap());
-        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
-        setIcebergTable(node, table);
-        Backend downgraded = instantBackend();
-        downgraded.handleHbResponse(heartbeat(), true);
-        Assert.assertFalse(downgraded.isIcebergInt96InstantSupported());
-        node.selectTimestampSemantics(ImmutableList.of(instantBackend(), downgraded));
-        TSchema info = node.initializeAndGetIcebergSchemaInfo(schema).getHistorySchemaInfo().get(0);
-        Assert.assertFalse(info.getRootField().getFields().get(0).getFieldPtr().isSetTimestampIsAdjustedToUtc());
-    }
-
     @Test
     public void testIcebergInstantMarkersSurviveBothTimestampMappings() throws Exception {
         Schema scan = new Schema(
@@ -528,7 +497,6 @@ public class IcebergScanNodeTest {
         for (boolean mapped : new boolean[] {false, true}) {
             TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable(), false, mapped, false);
             setIcebergTable(node, table);
-            node.selectTimestampSemantics(Collections.singletonList(instantBackend()));
             TSchema schema = node.initializeAndGetIcebergSchemaInfo(scan).getHistorySchemaInfo().get(0);
             TField instant = schema.getRootField().getFields().get(0).getFieldPtr();
             TField wall = schema.getRootField().getFields().get(1).getFieldPtr();
@@ -2156,7 +2124,6 @@ public class IcebergScanNodeTest {
         setPrivateField(node, "orderedPartitionMetadataKeys", Collections.emptyList());
 
         DeleteFile droppedKeyDelete = equalityDeleteFile(7, "file:///tmp/delete.parquet");
-        node.selectTimestampSemantics(Collections.singletonList(instantBackend()));
         Mockito.when(droppedKeyDelete.equalityFieldIds()).thenReturn(ImmutableList.of(7, 8, 9, 10));
         FileScanTask droppedKeyTask = fileScanTask(
                 "file:///tmp/data.parquet", droppedKeyDelete);

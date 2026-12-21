@@ -251,7 +251,6 @@ public class IcebergScanNode extends FileQueryScanNode {
     // result to split dispatch instead of planning the same scan a second time.
     private List<FileScanTask> preplannedFileScanTasks;
     private Schema plannedScanSchema;
-    private boolean markInt96Instants;
     private Optional<Map<Integer, List<String>>> plannedNameMapping = Optional.empty();
     private final Map<Set<Integer>, TSchema> equalityDeleteSchemaCache = new HashMap<>();
 
@@ -713,7 +712,6 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (!isSystemTable) {
             ConnectContext context = Preconditions.checkNotNull(ConnectContext.get(),
                     "Connect context is required for Iceberg scan planning");
-            selectTimestampSemantics(backendPolicy.getBackends());
             checkFileScannerV1BackendCompatibility(
                     context.getSessionVariable().enableFileScannerV2, backendPolicy.getBackends());
             boolean batchMode = isBatchMode();
@@ -769,31 +767,14 @@ public class IcebergScanNode extends FileQueryScanNode {
         params.addToHistorySchemaInfo(buildIcebergSchema(scanColumns, schemaFields, nameMapping));
     }
 
-    @VisibleForTesting
-    void selectTimestampSemantics(Iterable<Backend> backends) {
-        // Pin one interpretation before planning any splits. Older readers ignore the marker,
-        // so even upgraded readers must use legacy INT96 semantics in a mixed scan.
-        boolean supported = false;
-        for (Backend backend : backends) {
-            supported = backend.isIcebergInt96InstantSupported();
-            if (!supported) {
-                break;
-            }
-        }
-        markInt96Instants = supported;
-    }
-
     private TSchema buildIcebergSchema(List<Column> columns, List<NestedField> fields,
             Optional<Map<Integer, List<String>>> nameMapping) {
         TSchema schema = ExternalUtil.createSchemaInfoForAllColumn(-1L, columns,
                 nameMapping.orElse(Collections.emptyMap()), nameMapping.isPresent(),
                 IcebergUtils.getSerializedInitialDefaults(fields, getEnableMappingTimestampTz()),
                 IcebergUtils.getBinaryLikeFieldIds(fields), IcebergUtils.getRequiredFieldIds(fields));
-        if (!markInt96Instants) {
-            return schema;
-        }
-        // Parquet INT96 carries no UTC annotation. The Iceberg type identifies instants even
-        // when the catalog maps them to DATETIMEV2 and the key is absent from the projection.
+        // Parquet INT96 has no UTC annotation. Use the Iceberg field type for both scan and
+        // split schemas so hidden equality keys and projected values represent the same instant.
         Map<Integer, NestedField> byId = TypeUtil.indexById(Types.StructType.of(fields));
         if (schema.getRootField().isSetFields()) {
             schema.getRootField().getFields().forEach(ptr -> markTimestampInstants(ptr.getFieldPtr(), byId));
