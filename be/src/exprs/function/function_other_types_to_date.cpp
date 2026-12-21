@@ -462,6 +462,9 @@ struct DateTrunc {
         bool is_auto_partition_boundary = false;
     };
 
+    // Truncating a NULL slot that still holds the minimum TIMESTAMP_NS to midnight would overflow.
+    static bool need_replace_null_data_to_default() { return PType == TYPE_TIMESTAMP_NS; }
+
     static bool is_variadic() { return true; }
 
     static size_t get_number_of_arguments() { return 2; }
@@ -1323,6 +1326,15 @@ public:
             return Impl::use_default_implementation_for_nulls();
         } else {
             return true;
+        }
+    }
+
+    bool need_replace_null_data_to_default() const override {
+        // Only implementations that can fail on the hidden value need to replace it.
+        if constexpr (requires { Impl::need_replace_null_data_to_default(); }) {
+            return Impl::need_replace_null_data_to_default();
+        } else {
+            return IFunction::need_replace_null_data_to_default();
         }
     }
 

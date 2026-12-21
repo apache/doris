@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -36,6 +37,8 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_timestamp_ns.h"
+#include "core/value/timestamp_ns_value.h"
 #include "core/value/vdatetime_value.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
@@ -385,6 +388,29 @@ TEST_F(FunctionConstantArgumentTest, date_trunc_null_unit) {
         ASSERT_EQ(result.size(), 2);
         EXPECT_TRUE(result.is_null_at(0));
         EXPECT_TRUE(result.is_null_at(1));
+    }
+}
+
+TEST_F(FunctionConstantArgumentTest, date_trunc_null_timestamp_ns) {
+    // Midnight on the first representable day is out of range. Only the NULL row has that date.
+    const auto timestamps = ColumnHelper::create_nullable_column_with_name<DataTypeTimeStampNs>(
+            {TimeStampNsValue(std::numeric_limits<int64_t>::min()), TimeStampNsValue(-1)}, {1, 0});
+    ColumnPtr unit = ColumnConst::create(strings({"day"}), 2);
+    const ColumnWithTypeAndName day {unit, std::make_shared<DataTypeString>(), "unit"};
+    for (bool unit_first : {false, true}) {
+        Block block;
+        block.insert(unit_first ? day : timestamps);
+        block.insert(unit_first ? timestamps : day);
+        std::vector<std::shared_ptr<ConstantExprResult>> constant_cols(2);
+        constant_cols[unit_first ? 0 : 1] = constant(unit);
+        Status status = execute("date_trunc", block, timestamps.type, constant_cols);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        ASSERT_EQ(result.size(), 2);
+        EXPECT_TRUE(result.is_null_at(0));
+        ASSERT_FALSE(result.is_null_at(1));
+        EXPECT_EQ(assert_cast<const ColumnTimeStampNs&>(result.get_nested_column()).get_element(1),
+                  TimeStampNsValue(-TimeStampNsValue::NANOS_PER_DAY));
     }
 }
 
