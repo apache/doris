@@ -240,7 +240,7 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
 
     for (const std::string func_name : {"mod", "pmod"}) {
         // Masked INT64_MIN under NULL with constant divisor -1 must not fail FPE check, and
-        // shared input storage must remain untouched via COW.
+        // shared input storage must remain untouched.
         {
             auto left_nested = ColumnHelper::create_column<DataTypeInt64>({10, min_int64, -7});
             ColumnPtr left_col = ColumnNullable::create(
@@ -262,6 +262,78 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
             EXPECT_FALSE(res.is_null_at(2));
             EXPECT_EQ(res_data[2], 0);
             EXPECT_EQ(assert_cast<const ColumnInt64&>(*left_nested).get_data()[1], min_int64);
+        }
+
+        // A non-NULL nullable constant has only one mask byte. The result must share
+        // the full left mask even when the divisor's type is nullable.
+        {
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({-7, 15, 7}, {0, 1, 0});
+            ColumnPtr right = ColumnConst::create(
+                    ColumnHelper::create_nullable_column<DataTypeInt64>({3}, {0}), 3);
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, nullable_int64_type, right, nullable_int64_type,
+                                   nullable_int64_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                      block.get_by_position(0).get_nullable_null_map_column().get());
+            EXPECT_EQ(res.get_nested_column().get_int(0), func_name == "mod" ? -1 : 2);
+            EXPECT_TRUE(res.is_null_at(1));
+            EXPECT_EQ(res.get_nested_column().get_int(1), 0);
+            EXPECT_EQ(res.get_nested_column().get_int(2), 1);
+        }
+
+        // A constant dividend must not see the -1 hidden by the divisor's mask.
+        {
+            ColumnPtr left =
+                    ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({min_int64}), 3);
+            auto right = ColumnHelper::create_nullable_column<DataTypeInt64>({-1, 0, 3}, {1, 0, 0});
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, int64_type, right, nullable_int64_type,
+                                   nullable_int64_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            EXPECT_TRUE(res.is_null_at(0));
+            EXPECT_TRUE(res.is_null_at(1));
+            EXPECT_FALSE(res.is_null_at(2));
+            EXPECT_EQ(res.get_nested_column().get_int(0), 0);
+            EXPECT_EQ(res.get_nested_column().get_int(1), 0);
+            EXPECT_EQ(res.get_nested_column().get_int(2), func_name == "mod" ? -2 : 1);
+            EXPECT_FALSE(right->is_null_at(1));
+        }
+
+        // A zero in the divisor vector adds a NULL without modifying the input mask.
+        {
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({min_int64, 7, 7},
+                                                                            {1, 0, 0});
+            auto right = ColumnHelper::create_column<DataTypeInt64>({-1, 0, -3});
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, nullable_int64_type, right, int64_type,
+                                   nullable_int64_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            EXPECT_TRUE(res.is_null_at(0));
+            EXPECT_TRUE(res.is_null_at(1));
+            EXPECT_FALSE(res.is_null_at(2));
+            EXPECT_EQ(res.get_nested_column().get_int(2), func_name == "mod" ? 1 : -2);
+            EXPECT_FALSE(left->is_null_at(1));
+        }
+
+        {
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({1, 2}, {0, 1});
+            ColumnPtr null_divisor = ColumnConst::create(
+                    ColumnHelper::create_nullable_column<DataTypeInt64>({0}, {1}), 2);
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, nullable_int64_type, null_divisor,
+                                   nullable_int64_type, nullable_int64_type, block)
+                                .ok());
+            EXPECT_TRUE(block.get_by_position(2).column->only_null());
+
+            auto empty = ColumnHelper::create_nullable_column<DataTypeInt64>({}, {});
+            ASSERT_TRUE(run_binary(func_name, empty, nullable_int64_type, empty,
+                                   nullable_int64_type, nullable_int64_type, block)
+                                .ok());
+            EXPECT_EQ(block.get_by_position(2).column->size(), 0);
         }
 
         // Vector divisor: right-NULL hiding -1 paired with non-NULL INT64_MIN must not trigger FPE.
@@ -315,6 +387,27 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
             Status st = run_binary(func_name, left_col, nullable_int64_type, right_col, int64_type,
                                    nullable_int64_type, block);
             EXPECT_FALSE(st.ok()) << func_name;
+        }
+
+        // The same batch can contain both a masked and an actual overflow.
+        {
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({min_int64, min_int64},
+                                                                            {1, 0});
+            auto right = ColumnHelper::create_column<DataTypeInt64>({-1, -1});
+            Block block;
+            auto st = run_binary(func_name, left, nullable_int64_type, right, int64_type,
+                                 nullable_int64_type, block);
+            EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+
+            ColumnPtr zero = ColumnConst::create(ColumnInt64::create(1, 0), 2);
+            ASSERT_TRUE(run_binary(func_name, left, nullable_int64_type, zero, int64_type,
+                                   nullable_int64_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            for (size_t i = 0; i < 2; ++i) {
+                EXPECT_TRUE(res.is_null_at(i));
+                EXPECT_EQ(res.get_nested_column().get_int(i), 0);
+            }
         }
 
         // Floating-point nullable batch with masked NaN/0 payloads and constant 0.0 divisor.

@@ -27,8 +27,10 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
@@ -104,6 +106,42 @@ ColumnPtr make_int64_bench_column(size_t rows, uint64_t seed) {
     }
     return col;
 }
+
+// Keep the input shared, as in SELECT x, x % 7. The zero-density case is a
+// nullable column with no NULLs. A negative density selects a plain column.
+void BM_integer_modulo(benchmark::State& state, const char* name, bool const_divisor) {
+    auto type = std::make_shared<DataTypeInt64>();
+    auto nullable = make_nullable(type);
+    auto values = make_int64_bench_column(kBinaryArithmeticRows, 0x6001);
+    ColumnPtr left = values;
+    const auto density = state.range(0);
+    if (density >= 0) {
+        auto mask = ColumnUInt8::create(kBinaryArithmeticRows);
+        std::mt19937_64 rng(0x6002);
+        std::bernoulli_distribution is_null(density / 100.0);
+        for (auto& flag : mask->get_data()) {
+            flag = is_null(rng);
+        }
+        left = ColumnNullable::create(values, std::move(mask));
+    }
+    ColumnPtr right;
+    if (const_divisor) {
+        right = ColumnConst::create(ColumnInt64::create(1, 7), kBinaryArithmeticRows);
+    } else {
+        right = make_int64_bench_column(kBinaryArithmeticRows, 0x6003);
+    }
+    BinaryArithmeticRunner runner(name, left, density >= 0 ? nullable : type, std::move(right),
+                                  type, nullable);
+    for ([[maybe_unused]] auto _ : state) {
+        runner.run_once(kBinaryArithmeticRows);
+    }
+    state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
+}
+
+BENCHMARK_CAPTURE(BM_integer_modulo, mod_const, "mod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_modulo, mod_vector, "mod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_modulo, pmod_const, "pmod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_modulo, pmod_vector, "pmod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
 
 // BIGINT * BIGINT -> BIGINT, vector_vector.
 void BM_multiply_int64_vec_vec(benchmark::State& state) {
