@@ -402,6 +402,8 @@ TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitWithZeroBudget) {
     EXPECT_EQ(consumers[0]->stage(), 3);
     EXPECT_TRUE(_local_state->execution_dependencies().empty());
     ASSERT_TRUE(_local_state->open(state).ok());
+    EXPECT_EQ(consumers.front()->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+    EXPECT_FALSE(consumers.front()->_reached_timeout);
     feed({1, 2, 3});
     bool eos = false;
     Block block;
@@ -427,6 +429,8 @@ TEST_F(ExchangeRuntimeFilterTest, BucketReceiverWithoutSendersSkipsPendingFilter
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
     EXPECT_TRUE(eos);
     EXPECT_TRUE(block.empty());
+    EXPECT_EQ(consumers.front()->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+    EXPECT_FALSE(consumers.front()->_reached_timeout);
     ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
 }
 
