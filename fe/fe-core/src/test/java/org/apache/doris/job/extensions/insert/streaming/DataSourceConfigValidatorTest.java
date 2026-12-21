@@ -62,6 +62,31 @@ public class DataSourceConfigValidatorTest {
         }
     }
 
+    @Test
+    public void testUnsafeJdbcUrlProperties() {
+        String[] names = {"allowLoadLocalInfile", "allowLoadLocalInfileInPath", "allowUrlInLocalInfile",
+                "autoDeserialize", "queryInterceptors", "exceptionInterceptors", "connectionLifecycleInterceptors",
+                "propertiesTransform", "socketFactory", "allowLocalInfile", "initSql", "InItSqL", "init%53ql"};
+        for (String name : names) {
+            String url = "jdbc:mysql://localhost/test?useSSL=false&" + name + "=value";
+            IllegalArgumentException error = Assert.assertThrows(IllegalArgumentException.class,
+                    () -> DataSourceConfigValidator.validateSource(
+                            Collections.singletonMap(DataSourceConfigKeys.JDBC_URL, url), DataSourceType.MYSQL.name()));
+            Assert.assertTrue(error.getMessage().contains("not allowed"));
+        }
+    }
+
+    @Test
+    public void testJdbcUrlValidationScope() {
+        DataSourceConfigValidator.validateSource(Collections.singletonMap(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:postgresql://localhost/test?socketFactory=custom"), DataSourceType.POSTGRES.name());
+        DataSourceConfigValidator.validateSource(Collections.singletonMap(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:mysql://localhost/test?useSSL=true&label=initSql"), DataSourceType.MYSQL.name());
+        Assert.assertThrows(IllegalArgumentException.class, () -> DataSourceConfigValidator.validateSource(
+                Collections.singletonMap(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost/test?bad%=value"),
+                DataSourceType.OCEANBASE.name()));
+    }
+
     private static Map<String, String> sslModeInput(String value) {
         Map<String, String> input = new HashMap<>();
         input.put(DataSourceConfigKeys.SSL_MODE, value);
