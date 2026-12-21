@@ -520,7 +520,11 @@ public:
     bool is_wildcard() const { return _is_wildcard; }
     bool is_supper_wildcard() const { return _is_supper_wildcard; }
 
-    void clean() { leg_vector.clear(); }
+    void clean() {
+        leg_vector.clear();
+        _is_wildcard = false;
+        _is_supper_wildcard = false;
+    }
 
 private:
     std::vector<std::unique_ptr<leg_info>> leg_vector;
