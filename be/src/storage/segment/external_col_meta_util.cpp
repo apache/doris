@@ -59,7 +59,12 @@ Status ExternalColMetaUtil::parse_external_meta_pointers(
         return Status::Corruption("external meta num_columns is 0");
     }
 
-    // Compute region_end = region_start + sum(length_i) with overflow guards.
+    // Compute [pos, pos + length_i) for every entry and region_end = region_start + sum(length_i)
+    // with overflow guards. The table is built here, once per footer, instead of re-summing the
+    // preceding lengths on each read_col_meta() call: reading column i used to cost O(i) footer
+    // accesses and reading all N columns O(N^2).
+    out->entries.clear();
+    out->entries.reserve(out->num_columns);
     uint64_t region_size = 0;
     for (int i = 0; i < footer.column_meta_entries_size(); ++i) {
         const auto& entry = footer.column_meta_entries(i);
@@ -70,6 +75,8 @@ Status ExternalColMetaUtil::parse_external_meta_pointers(
         if (region_size + len < region_size) {
             return Status::Corruption("region_size overflow at column_meta_entries[{}]", i);
         }
+        out->entries.push_back(
+                {.pos = out->region_start + region_size, .size = static_cast<uint32_t>(len)});
         region_size += len;
     }
 
@@ -115,25 +122,16 @@ bool ExternalColMetaUtil::is_valid_meta_slice(uint64_t pos, uint64_t size,
 }
 
 Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
-                                          const SegmentFooterPB& footer,
-                                          const ExternalColMetaUtil::ExternalMetaPointers& p,
-                                          uint32_t col_id, ColumnMetaPB* out_meta,
-                                          OlapReaderStatistics* stats,
+                                          const ExternalMetaPointers& p, uint32_t col_id,
+                                          ColumnMetaPB* out_meta, OlapReaderStatistics* stats,
                                           const io::IOContext* source_io_ctx) {
     if (col_id >= p.num_columns) {
         return Status::Corruption("col_id {} out of range {}", col_id, p.num_columns);
     }
-    if (footer.column_meta_entries_size() != p.num_columns) {
-        return Status::Corruption("column_meta_entries size mismatch: entries={}, num_columns={}",
-                                  footer.column_meta_entries_size(), p.num_columns);
-    }
-    // compute meta offset via prefix-sum of entry lengths.
-    // TODO: prepare position and size in advance, and then read the meta.
-    uint64_t pos = p.region_start;
-    for (uint32_t i = 0; i < col_id; ++i) {
-        pos += static_cast<uint64_t>(footer.column_meta_entries(i).length());
-    }
-    const auto size = static_cast<uint64_t>(footer.column_meta_entries(col_id).length());
+    DCHECK_EQ(p.entries.size(), p.num_columns);
+    // Position and size were prepared by parse_external_meta_pointers().
+    const uint64_t pos = p.entries[col_id].pos;
+    const uint64_t size = p.entries[col_id].size;
     if (!ExternalColMetaUtil::is_valid_meta_slice(pos, size, p)) {
         return Status::Corruption(
                 "invalid ColumnMetaPB bounds: col_id={}, pos={}, size={}, region_start={}, "

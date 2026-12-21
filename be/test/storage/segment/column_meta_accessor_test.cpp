@@ -27,9 +27,15 @@
 #include "common/consts.h"
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/cache_manager.h"
+#include "storage/iterators.h"
+#include "storage/schema.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
 #include "storage/segment/vertical_segment_writer.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
 
 using namespace doris;
@@ -151,6 +157,9 @@ TEST(ColumnMetaAccessorTest, V2_BasicInlineColumns) {
 
     ColumnMetaAccessor accessor;
     ASSERT_TRUE(accessor.init(footer, nullptr).ok());
+
+    // V2 segments have no external Column Meta Region: no shared offset table is exposed.
+    EXPECT_EQ(accessor.external_meta_pointers(), nullptr);
 
     // Test get_column_meta_by_column_ordinal_id
     ColumnMetaPB meta;
@@ -329,6 +338,16 @@ TEST(ColumnMetaAccessorTest, V3_ExternalMetaRegion) {
 
     ColumnMetaAccessor accessor;
     ASSERT_TRUE(accessor.init(loaded_footer, fr).ok());
+
+    // The accessor exposes one offset per column, and bytes_used() reflects the table capacity.
+    const auto& ext_ptrs = accessor.external_meta_pointers();
+    ASSERT_NE(ext_ptrs, nullptr);
+    EXPECT_EQ(ext_ptrs->entries.size(), 2);
+    EXPECT_EQ(ext_ptrs->num_columns, 2);
+    EXPECT_EQ(ext_ptrs->bytes_used(),
+              ext_ptrs->entries.capacity() *
+                      sizeof(ExternalColMetaUtil::ExternalMetaPointers::Entry));
+    EXPECT_GT(ext_ptrs->bytes_used(), 0);
 
     // Test get_column_meta_by_column_ordinal_id
     ColumnMetaPB meta;
@@ -693,6 +712,93 @@ TEST(ColumnMetaAccessorTest, FooterSizeWithManyColumnsExternalVsInline) {
     EXPECT_LT(external_footer_size, inline_footer_size / 10);
 }
 
+// The first column iterator loads the external metadata table after cache insertion.
+TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentCache) {
+    constexpr int kNumColumns = 64;
+    constexpr int kNumRowsPerColumn = 32;
+
+    const test::ScopedTempDirectory segment_dir("external_meta_cache_charge");
+
+    std::vector<TabletColumnPtr> columns;
+    columns.reserve(kNumColumns);
+    for (int i = 0; i < kNumColumns; ++i) {
+        auto col = std::make_shared<TabletColumn>();
+        col->set_unique_id(i);
+        col->set_name(fmt::format("c{}", i));
+        col->set_type(FieldType::OLAP_FIELD_TYPE_INT);
+        col->set_is_key(i == 0);
+        col->set_is_nullable(true);
+        col->set_length(4);
+        col->set_index_length(4);
+        columns.emplace_back(std::move(col));
+    }
+    TabletSchemaSPtr external_schema = create_schema(columns, UNIQUE_KEYS);
+    external_schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+
+    VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = false;
+    auto generator = [](size_t rid, int cid, Field& field) {
+        field = Field::create_field<TYPE_INT>(int32_t(rid * 10 + cid));
+    };
+
+    std::shared_ptr<Segment> external_segment;
+    std::string external_segment_path;
+    build_segment(opts, external_schema,
+                  /*segment_id=*/0, external_schema, kNumRowsPerColumn, generator,
+                  &external_segment, segment_dir.path().string(), &external_segment_path);
+    ASSERT_NE(external_segment, nullptr);
+
+    // Construct with a dummy backing cache to avoid replacing the global cache's metrics.
+    // BE_TEST temporarily replaces the policy registration even for a dummy cache.
+    SegmentCache cache(0, 0);
+    CacheManager::instance()->register_cache(SegmentLoader::instance()->_segment_cache.get());
+    cache._cache = std::shared_ptr<Cache>(new ShardedLRUCache("external_meta_cache_charge", 1 << 20,
+                                                              LRUCacheType::SIZE, 1, 0, true));
+
+    const SegmentCache::CacheKey key(external_segment->rowset_id(), external_segment->id());
+    const auto baseline_metadata = external_segment->meta_mem_usage();
+    {
+        SegmentCacheHandle handle;
+        cache.insert(key, *new SegmentCache::CacheValue(external_segment), &handle);
+    }
+    ASSERT_EQ(cache.get_element_count(), 1);
+    const auto baseline_usage = cache.get_usage();
+    const auto baseline_tracked = cache.mem_consumption();
+    ASSERT_EQ(cache.value_mem_consumption(), baseline_metadata);
+
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    ColumnIteratorUPtr iter;
+    Status st =
+            external_segment->new_column_iterator(external_schema->column(0), &iter, &read_options);
+    ASSERT_TRUE(st.ok()) << st.to_json();
+
+    // Independently derive the expected resident bytes from the on-disk footer.
+    auto fs = io::global_local_filesystem();
+    io::FileReaderSPtr fr;
+    io::FileReaderOptions reader_opts;
+    ASSERT_TRUE(fs->open_file(external_segment_path, &fr, &reader_opts).ok());
+    SegmentFooterPB external_footer;
+    ASSERT_TRUE(read_footer_from_file(fr, &external_footer).ok());
+    ExternalColMetaUtil::ExternalMetaPointers ptrs;
+    ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(external_footer, &ptrs).ok());
+    ASSERT_GT(ptrs.entries.size(), 0);
+
+    const auto table_bytes = static_cast<int64_t>(ptrs.bytes_used());
+    ASSERT_GT(table_bytes, 0);
+
+    EXPECT_EQ(external_segment->meta_mem_usage(), baseline_metadata + table_bytes);
+    EXPECT_EQ(cache.get_usage(), baseline_usage + table_bytes);
+    EXPECT_EQ(cache.mem_consumption(), baseline_tracked + table_bytes);
+    EXPECT_EQ(cache.value_mem_consumption(), baseline_metadata + table_bytes);
+
+    cache.erase(key);
+    EXPECT_EQ(cache.get_element_count(), 0);
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(cache.mem_consumption(), 0);
+    EXPECT_EQ(cache.value_mem_consumption(), 0);
+}
+
 TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {
     constexpr int32_t kRowStoreUid = 1;
 
@@ -746,8 +852,7 @@ TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {
     ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs).ok());
     ColumnMetaPB row_store_meta;
     ASSERT_TRUE(
-            ExternalColMetaUtil::read_col_meta(reader, footer, ptrs, /*col_id=*/1, &row_store_meta)
-                    .ok());
+            ExternalColMetaUtil::read_col_meta(reader, ptrs, /*col_id=*/1, &row_store_meta).ok());
     EXPECT_EQ(kRowStoreUid, row_store_meta.unique_id());
     EXPECT_EQ(static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRING), row_store_meta.type());
     EXPECT_EQ(PLAIN_ENCODING_V3, row_store_meta.encoding());

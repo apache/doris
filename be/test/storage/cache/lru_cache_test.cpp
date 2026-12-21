@@ -23,6 +23,7 @@
 
 #include <future>
 #include <iosfwd>
+#include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -470,6 +471,248 @@ TEST_F(CacheTest, UpdateChargePreservesOtherOutstandingHandles) {
     ASSERT_EQ(_deleted_keys.size(), 1);
     EXPECT_EQ(_deleted_keys.front(), 1);
     EXPECT_EQ(cache.get_usage(), 0);
+}
+
+namespace {
+
+// insert() charges handle_size + charge in SIZE mode, so a plain LRUCache charges
+// `charge + 99` for the 4-byte keys used below.
+constexpr size_t kHandleSize = sizeof(LRUHandle) - 1 + 4;
+
+// Lets update_charge_if_resident() grow a resident value's tracked memory.
+std::pair<std::shared_ptr<MemTrackerLimiter>, std::shared_ptr<MemTracker>> MakeTrackers() {
+    return {MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE, "UTCacheValue"),
+            std::make_shared<MemTracker>("UTCacheValueMem")};
+}
+
+int64_t TrackedMemory(const std::shared_ptr<MemTrackerLimiter>& tracker) {
+    return tracker == nullptr ? 0 : tracker->consumption();
+}
+
+int64_t TrackedMemory(const std::shared_ptr<MemTracker>& tracker) {
+    return tracker == nullptr ? 0 : tracker->consumption();
+}
+
+} // namespace
+
+TEST_F(CacheTest, UpdateChargeIfResidentGrowsChargeAndSkipsOlderSnapshot) {
+    for (bool check_timestamp : {false, true}) {
+        // Check that charge updates behave the same with and without timestamp checks.
+        LRUCache cache(LRUCacheType::SIZE, false);
+        cache.set_capacity(4096);
+        cache.set_cache_value_time_extractor([](const void* value) -> int64_t {
+            return DecodeValue(static_cast<const CacheValue*>(value)->value);
+        });
+        cache.set_cache_value_check_timestamp(check_timestamp);
+        CacheKey key("grow");
+        cache.release(cache.insert(key, 1, new CacheValue(EncodeValue(7)), 100));
+        const auto usage = cache.get_usage();
+        ASSERT_EQ(cache.get_element_count(), 1);
+        auto matches = [](const void* value) {
+            return DecodeValue(static_cast<const CacheValue*>(value)->value) == 7;
+        };
+
+        cache.update_charge_if_resident(key, 1, matches, 300, 0, false);
+        EXPECT_EQ(cache.get_usage(), usage + 200);
+        EXPECT_EQ(cache.get_element_count(), 1);
+
+        // Growth only: an older snapshot published by a concurrent lazy initializer is ignored.
+        cache.update_charge_if_resident(key, 1, matches, 200, 0, false);
+        EXPECT_EQ(cache.get_usage(), usage + 200);
+
+        // Re-publishing the current weight changes nothing.
+        cache.update_charge_if_resident(key, 1, matches, 300, 0, false);
+        EXPECT_EQ(cache.get_usage(), usage + 200);
+        EXPECT_EQ(cache.get_element_count(), 1);
+    }
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentAppliesTrackerDeltaOnlyToMatchingValue) {
+    LRUCache cache(LRUCacheType::SIZE, false);
+    cache.set_capacity(4096);
+    const size_t key_hash = 7;
+    CacheKey key("trk0");
+
+    // Build a value the way LRUCachePolicy::insert() does, so its destructor drains the trackers.
+    auto [mem_tracker, value_mem_tracker] = MakeTrackers();
+    const int64_t handle_tracking = kHandleSize + 100;
+    auto* value = new CacheValue(EncodeValue(1));
+    value->set_tracking_bytes(handle_tracking, mem_tracker, 100, value_mem_tracker);
+    cache.release(cache.insert(key, key_hash, value, 100));
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking);
+
+    // Keep the tracker handles alive: the tracker state is updated while the entry is resident.
+    auto matching = [&](const void* entry_value) { return entry_value == value; };
+    auto other = [&](const void*) { return false; };
+
+    cache.update_charge_if_resident(key, key_hash, other, 400, 60, false);
+    EXPECT_EQ(cache.get_usage(), 100 + kHandleSize);
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 100);
+
+    cache.update_charge_if_resident(key, key_hash, matching, 400, 50, false);
+    EXPECT_EQ(cache.get_usage(), 400 + kHandleSize);
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 50);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 150);
+
+    // The PK publisher can arrive first with a larger total and no metadata delta.
+    cache.update_charge_if_resident(key, key_hash, matching, 500, 0, false);
+    EXPECT_EQ(cache.get_usage(), 500 + kHandleSize);
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 50);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 150);
+
+    // An older V3 total must still contribute its metadata bytes to both trackers.
+    cache.update_charge_if_resident(key, key_hash, matching, 450, 25, false);
+    EXPECT_EQ(cache.get_usage(), 500 + kHandleSize);
+    EXPECT_EQ(TrackedMemory(mem_tracker), handle_tracking + 75);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 175);
+
+    cache.erase(key, key_hash);
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(TrackedMemory(mem_tracker), 0);
+    EXPECT_EQ(TrackedMemory(value_mem_tracker), 0);
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentDetachesWhenChargeOutgrowsCapacity) {
+    // The method holds no handle, so only the cache reference pins the entry and it is dropped.
+    LRUCache cache(LRUCacheType::SIZE, false);
+    cache.set_capacity(1024);
+    CacheKey key("detach");
+    cache.release(cache.insert(key, 1, new CacheValue(EncodeValue(1)), 100));
+    auto matches = [](const void*) { return true; };
+    cache.update_charge_if_resident(key, 1, matches, 2048, 0, false);
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(cache.get_element_count(), 0);
+    EXPECT_EQ(cache.lookup(key, 1), nullptr);
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentDetachesEntryPinnedByHandle) {
+    LRUCache cache(LRUCacheType::SIZE, false);
+    cache.set_capacity(1024);
+    CacheKey key("pinned");
+    auto* handle = cache.insert(key, 1, new CacheValue(EncodeValue(1)), 100);
+    auto matches = [](const void*) { return true; };
+    cache.update_charge_if_resident(key, 1, matches, 2048, 0, false);
+    // The reader's own handle keeps the value alive, but the cache drops its entry.
+    EXPECT_EQ(cache.get_usage(), 0);
+    EXPECT_EQ(cache.get_element_count(), 0);
+    EXPECT_EQ(cache.lookup(key, 1), nullptr);
+    cache.release(handle);
+    EXPECT_EQ(cache.get_usage(), 0);
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentDoesNotEvictGrowingEntry) {
+    for (bool check_timestamp : {false, true}) {
+        LRUCache cache(LRUCacheType::SIZE, false);
+        cache.set_capacity(1024);
+        cache.set_cache_value_time_extractor([](const void* value) -> int64_t {
+            return DecodeValue(static_cast<const CacheValue*>(value)->value);
+        });
+        cache.set_cache_value_check_timestamp(check_timestamp);
+        CacheKey idle("idle"), growing("grow");
+        // The growing entry is oldest by insertion order and by timestamp.
+        cache.release(cache.insert(growing, 2, new CacheValue(EncodeValue(1)), 100));
+        cache.release(cache.insert(idle, 1, new CacheValue(EncodeValue(2)), 100));
+        ASSERT_EQ(cache.get_element_count(), 2);
+
+        auto matches = [](const void*) { return true; };
+        cache.update_charge_if_resident(growing, 2, matches, 900, 0, false);
+        EXPECT_EQ(cache.get_usage(), 900 + kHandleSize);
+        auto* idle_handle = cache.lookup(idle, 1);
+        EXPECT_EQ(idle_handle, nullptr);
+        cache.release(idle_handle);
+        auto* growing_handle = cache.lookup(growing, 2);
+        EXPECT_NE(growing_handle, nullptr);
+        cache.release(growing_handle);
+    }
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentDropsGrowingEntryWhenOtherEntryIsPinned) {
+    for (bool check_timestamp : {false, true}) {
+        LRUCache cache(LRUCacheType::SIZE, false);
+        cache.set_capacity(1024);
+        cache.set_cache_value_time_extractor([](const void* value) -> int64_t {
+            return DecodeValue(static_cast<const CacheValue*>(value)->value);
+        });
+        cache.set_cache_value_check_timestamp(check_timestamp);
+        CacheKey pinned("hold"), growing("grow");
+        auto* pinned_handle = cache.insert(pinned, 1, new CacheValue(EncodeValue(1)), 100);
+        cache.release(cache.insert(growing, 2, new CacheValue(EncodeValue(2)), 100));
+        EXPECT_EQ(cache.get_element_count(), 2);
+        EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
+
+        // Each entry can fit on its own. With the other entry held, growth must evict
+        // the growing entry itself to restore the shard's byte budget.
+        auto matches = [](const void*) { return true; };
+        cache.update_charge_if_resident(growing, 2, matches, 900, 0, false);
+        EXPECT_EQ(cache.get_usage(), 100 + kHandleSize);
+        EXPECT_EQ(cache.get_element_count(), 1);
+        auto* growing_handle = cache.lookup(growing, 2);
+        EXPECT_EQ(growing_handle, nullptr);
+        cache.release(growing_handle);
+        cache.release(pinned_handle);
+        auto* retained = cache.lookup(pinned, 1);
+        EXPECT_NE(retained, nullptr);
+        cache.release(retained);
+    }
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentRefreshesLruKAdmission) {
+    LRUCache cache(LRUCacheType::SIZE, true);
+    cache.set_capacity(1024);
+    CacheKey resident("fill"), first("keyA"), second("keyB"), newcomer("keyC");
+    cache.release(cache.insert(resident, 1, new CacheValue(EncodeValue(1)), 800));
+
+    // The resident makes all three candidates miss admission on their first insert.
+    // The history has room for two of their weights. Observe admission only after
+    // the newcomer arrives so ordinary lookups cannot refresh a candidate.
+    cache.release(cache.insert(first, 2, new CacheValue(EncodeValue(2)), 350));
+    cache.release(cache.insert(second, 3, new CacheValue(EncodeValue(3)), 350));
+    ASSERT_EQ(cache.get_usage(), 800 + kHandleSize);
+    ASSERT_EQ(cache.get_element_count(), 1);
+    auto matches = [](const void*) { return true; };
+    cache.update_charge_if_resident(first, 2, matches, 4096, 128, true);
+    EXPECT_EQ(cache.get_usage(), 800 + kHandleSize);
+    EXPECT_EQ(cache.get_element_count(), 1);
+
+    cache.release(cache.insert(newcomer, 4, new CacheValue(EncodeValue(4)), 350));
+    cache.release(cache.insert(first, 2, new CacheValue(EncodeValue(2)), 350));
+    auto* admitted = cache.lookup(first, 2);
+    EXPECT_NE(admitted, nullptr);
+    cache.release(admitted);
+    EXPECT_EQ(cache.get_usage(), 350 + kHandleSize);
+    auto* evicted = cache.lookup(resident, 1);
+    EXPECT_EQ(evicted, nullptr);
+    cache.release(evicted);
+}
+
+TEST_F(CacheTest, UpdateChargeIfResidentTouchesReplacementWithoutChargingIt) {
+    LRUCache cache(LRUCacheType::SIZE, false);
+    cache.set_capacity(1024);
+    cache.set_element_count_capacity(2);
+    CacheKey replaced("keyA"), other("keyB"), newcomer("keyC");
+    cache.release(cache.insert(replaced, 1, new CacheValue(EncodeValue(1)), 100));
+    auto* replacement = new CacheValue(EncodeValue(2));
+    cache.release(cache.insert(replaced, 1, replacement, 100));
+    cache.release(cache.insert(other, 2, new CacheValue(EncodeValue(3)), 100));
+    ASSERT_EQ(cache.get_element_count(), 2);
+
+    // Completion for the old value refreshes the current key without changing its weight.
+    auto matches_old_value = [](const void* entry) {
+        return DecodeValue(static_cast<const CacheValue*>(entry)->value) == 1;
+    };
+    cache.update_charge_if_resident(replaced, 1, matches_old_value, 900, 0, true);
+    EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
+    cache.release(cache.insert(newcomer, 3, new CacheValue(EncodeValue(4)), 100));
+
+    auto* victim = cache.lookup(other, 2);
+    EXPECT_EQ(victim, nullptr);
+    cache.release(victim);
+    auto* retained = cache.lookup(replaced, 1);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(reinterpret_cast<LRUHandle*>(retained)->value, replacement);
+    cache.release(retained);
+    EXPECT_EQ(cache.get_usage(), 2 * (100 + kHandleSize));
 }
 
 TEST_F(CacheTest, Usage) {
