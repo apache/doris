@@ -150,6 +150,31 @@ The standalone entry points use this file for SQL readiness checks, follower
 and BE registration, and BE initialization SQL. Leave the option unset to
 retain passwordless root for clusters that already permit it.
 
+## Credentials for Kubernetes node registration
+
+For a new cluster, supply the same management login to the Operator and to
+all FE and BE Pods. For example, set `spec.authSecret` to the name of a
+Kubernetes basic-auth Secret with `username` set to `root` and a nonempty
+`password`. The entrypoints read the files in `/etc/basic_auth` before
+starting. These files take precedence over `USER` and `PASSWD`.
+
+When FE-0 starts without metadata and finds no existing cluster, it uses
+that root password to prepare the MySQL native hash in its private copy of
+`fe.conf`. An explicit `initial_root_password` takes precedence. Supply the
+matching login password in the Secret. Joining and restarting FEs leave
+stored passwords unchanged. Updating the Secret alone does not rotate them.
+
+Without a root password, a new FE still restricts empty-password root to
+local initialization. Connect over MySQL TCP to `127.0.0.1` inside FE-0,
+set a nonempty root password and update the management login before retrying
+registration. To use a dedicated account, create it and grant `NODE_PRIV`
+before switching credentials. Its password never initializes root.
+
+Pods can still join older clusters that permit passwordless root. A rejected
+management login stops registration. The MySQL retry reads regular option
+files and skips the implicit `.mylogin.cnf`. Keep required connection options
+in `.my.cnf` or a system option file.
+
 ## Runtime changes
 
 - The MySQL CLI comes from Ubuntu's `mysql-client-core` (MySQL 8.4) or
