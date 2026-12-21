@@ -67,6 +67,8 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/segment/options.h"
+#include "storage/segment/page_builder.h"
 #include "storage/segment/page_io.h"
 #include "storage/segment/parsed_page.h"
 #include "storage/tablet/tablet_schema.h"
@@ -242,6 +244,7 @@ struct Layout {
         opts.file_reader = col.file.get();
         opts.type = DATA_PAGE;
         opts.pre_decode = false;
+        opts.encoding_info = col.reader->encoding_info();
         opts.allow_dense_nulls = col.reader->can_read_dense_nulls();
         ASSERT_TRUE(get_block_compression_codec(col.meta.compression(), &opts.codec).ok());
         size_t pos = 0;
@@ -1114,22 +1117,15 @@ TEST(DenseNullMapTest, FormatContract) {
     invalid = meta;
     invalid.set_nullmap_size(2);
     EXPECT_FALSE(parse(body, invalid).ok());
-    // Replace only the tail of a writer-produced page. PageIO recomputes the
-    // checksum so the error must come from dense validation, before cache admission.
-    auto check_invalid_map = [&](const ColumnFile& file, Slice map, size_t rows,
-                                 std::string_view detail = {}) {
+    // Recompute the checksum so rejection must come from dense validation in PageIO.
+    auto check_invalid_page = [&](const EncodingInfo* encoding, Slice values, Slice map,
+                                  size_t rows, std::string_view detail) {
         PageReadOptions read(io::IOContext {});
         read.stats = &stats;
         read.type = DATA_PAGE;
-        read.file_reader = file.file.get();
-        read.page_pointer = pages.page();
-        read.pre_decode = false;
-        read.allow_dense_nulls = true;
-        PageHandle raw;
-        Slice values;
         PageFooterPB disk;
-        ASSERT_TRUE(PageIO::read_and_decompress_page(read, &raw, &values, &disk).ok());
-        values.size -= disk.data_page_footer().nullmap_size();
+        disk.set_type(DATA_PAGE);
+        disk.mutable_data_page_footer()->set_first_ordinal(0);
         disk.mutable_data_page_footer()->set_num_values(rows);
         disk.mutable_data_page_footer()->set_nullmap_size(static_cast<uint32_t>(map.size));
         disk.mutable_data_page_footer()->set_is_dense_null(true);
@@ -1146,7 +1142,7 @@ TEST(DenseNullMapTest, FormatContract) {
         read.file_reader = in.get();
         read.pre_decode = true;
         read.use_page_cache = true;
-        read.encoding_info = file.reader->encoding_info();
+        read.encoding_info = encoding;
         read.allow_dense_nulls = true;
         PageHandle rejected;
         Slice unused;
@@ -1157,6 +1153,23 @@ TEST(DenseNullMapTest, FormatContract) {
             EXPECT_NE(st.msg().find(detail), std::string_view::npos) << st;
             EXPECT_EQ(st.msg().find("decoded 64 bytes"), std::string_view::npos) << st;
         }
+    };
+    auto check_invalid_map = [&](const ColumnFile& file, Slice map, size_t rows,
+                                 std::string_view detail = {}) {
+        PageReadOptions read(io::IOContext {});
+        read.stats = &stats;
+        read.type = DATA_PAGE;
+        read.file_reader = file.file.get();
+        read.page_pointer = pages.page();
+        read.pre_decode = false;
+        read.encoding_info = file.reader->encoding_info();
+        read.allow_dense_nulls = true;
+        PageHandle raw;
+        Slice values;
+        PageFooterPB disk;
+        ASSERT_TRUE(PageIO::read_and_decompress_page(read, &raw, &values, &disk).ok());
+        values.size -= disk.data_page_footer().nullmap_size();
+        ASSERT_NO_FATAL_FAILURE(check_invalid_page(read.encoding_info, values, map, rows, detail));
     };
     // 0: all-zero byte; 2 and 3: non-zero trailing padding bits for 1-row page.
     for (uint8_t flag : {0, 2, 3}) {
@@ -1181,12 +1194,40 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_TRUE(parse(body, meta).ok());
 
     // A valid flag, but the footer claims two rows for a one-slot BitShuffle page:
-    // ParsedPage::create rejects the slot-count mismatch.
+    // reject both directly and on a cache miss before returning a pre-decoded page.
     {
         auto mismatch = meta;
         mismatch.set_num_values(2);
         auto st = parse(body, mismatch);
         EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+        ASSERT_NO_FATAL_FAILURE(
+                check_invalid_map(col, Slice(two_bytes, 1), 2, "1 slots for 2 rows"));
+    }
+
+    // The first value fills the dictionary. After reset the count moves from
+    // the codeword header to the binary trailer, even with no NULL bitmap.
+    const EncodingInfo* dict = nullptr;
+    ASSERT_TRUE(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_VARCHAR, DICT_ENCODING, &dict).ok());
+    ASSERT_NO_FATAL_FAILURE(
+            check_invalid_page(dict, Slice(), Slice(two_bytes, 1), 1, "Missing value count"));
+    for (auto fallback : {PLAIN_ENCODING, PLAIN_ENCODING_V2, PLAIN_ENCODING_V3}) {
+        PageBuilderOptions options;
+        options.dict_page_size = 16;
+        options.dict_binary_plain_encoding = fallback;
+        std::unique_ptr<PageBuilder> builder;
+        ASSERT_TRUE(dict->create_page_builder(options, builder).ok());
+        const Slice value("longer than the dictionary");
+        for (auto tag : {DICT_ENCODING, fallback}) {
+            size_t count = 1;
+            ASSERT_TRUE(builder->add(reinterpret_cast<const uint8_t*>(&value), &count).ok());
+            ASSERT_EQ(count, 1);
+            OwnedSlice encoded;
+            ASSERT_TRUE(builder->finish(&encoded).ok());
+            ASSERT_EQ(decode_fixed32_le(reinterpret_cast<const uint8_t*>(encoded.data())), tag);
+            ASSERT_NO_FATAL_FAILURE(
+                    check_invalid_page(dict, encoded.slice(), Slice(), 2, "1 slots for 2 rows"));
+            ASSERT_TRUE(builder->reset().ok());
+        }
     }
 
     // A valid LZ4 block of the wrong expanded packed length is not a valid dense map.
@@ -1207,6 +1248,7 @@ TEST(DenseNullMapTest, FormatContract) {
     ASSERT_TRUE(
             all_null.reader->read_page(opts, pages.page(), &handle, &body, &footer, nullptr).ok());
     ASSERT_TRUE(parse(body, footer.data_page_footer()).ok());
+    ASSERT_NO_FATAL_FAILURE(check_invalid_map(all_null, Slice(), 511, "512 slots for 511 rows"));
     ASSERT_NO_FATAL_FAILURE(check_invalid_map(all_null, Slice(block.data(), block.size()), 512,
                                               "decoded 63 bytes, expected 64"));
 
@@ -1395,6 +1437,7 @@ void verify_generic_column(FieldType type, int32_t length, int32_t precision, in
         popts.file_reader = out_col->file.get();
         popts.type = DATA_PAGE;
         popts.pre_decode = false;
+        popts.encoding_info = out_col->reader->encoding_info();
         popts.allow_dense_nulls = out_col->reader->can_read_dense_nulls();
         *dense_page_cnt = 0;
         *compact_page_cnt = 0;

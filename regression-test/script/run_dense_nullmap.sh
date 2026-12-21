@@ -25,6 +25,12 @@ if [[ $# != 2 || $1 != --isolated ]]; then
     exit 2
 fi
 conf=output/be/conf/be.conf
+# Both BE scripts honor PID_DIR. The preflight and EXIT trap below must see
+# the same pid file even if the write phase fails before its explicit stop.
+if grep -Eq '^[[:space:]]*PID_DIR[[:space:]]*=' "$conf"; then
+    echo "The isolated restart test requires the default BE PID directory; unset PID_DIR in $conf" >&2
+    exit 2
+fi
 query_port=$(awk -F= '/^[[:space:]]*query_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' output/fe/conf/fe.conf | tail -n 1)
 heartbeat=$(awk -F= '/^[[:space:]]*heartbeat_service_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' "$conf" | tail -n 1)
 [[ $query_port =~ ^[0-9]+$ && $heartbeat =~ ^[0-9]+$ ]]

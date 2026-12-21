@@ -41,6 +41,7 @@
 #include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
 #include "storage/olap_common.h"
+#include "storage/segment/binary_dict_page.h"
 #include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/page_handle.h"
@@ -131,7 +132,31 @@ std::string file_cache_key_str(const std::string& seg_path) {
     return file_cache_key_from_path(seg_path).to_string();
 }
 
+static Status validate_dense_value_count(const Slice& values, const EncodingInfo& encoding,
+                                         uint64_t rows) {
+    const bool dict = encoding.encoding() == DICT_ENCODING;
+    const size_t prefix = dict ? BINARY_DICT_PAGE_HEADER_SIZE : 0;
+    // A truncated stream must not borrow the count from the dictionary tag or NULL map.
+    if (values.size < prefix + sizeof(uint32_t)) {
+        return Status::Corruption("Missing value count in dense NULL page");
+    }
+    // Fixed-width PLAIN, RLE and BitShuffle start with the count. Binary PLAIN
+    // (V1/V2/V3) ends with it. A dictionary column can switch from BitShuffle
+    // codewords to inline binary values, so consult the tag on this page.
+    const auto* data = reinterpret_cast<const uint8_t*>(values.data);
+    const bool binary_plain = is_adaptive_dense_slice_type(encoding.type()) &&
+                              (!dict || decode_fixed32_le(data) != DICT_ENCODING);
+    const size_t offset = binary_plain ? values.size - sizeof(uint32_t) : prefix;
+    const uint32_t slots = decode_fixed32_le(data + offset);
+    // Pre-decoders size their buffers from this count, before ParsedPage exists.
+    if (slots != rows) {
+        return Status::Corruption("Dense NULL page has {} slots for {} rows", slots, rows);
+    }
+    return Status::OK();
+}
+
 static Status validate_dense_null_page(const Slice& body, const PageFooterPB& footer,
+                                       const EncodingInfo& encoding,
                                        DenseNullBitmapView* prepared) {
     const auto& data_footer = footer.data_page_footer();
     RETURN_IF_ERROR(validate_dense_page_rows(data_footer.num_values()));
@@ -139,6 +164,9 @@ static Status validate_dense_null_page(const Slice& body, const PageFooterPB& fo
         return Status::Corruption("Invalid dense NULL page: {} rows, {} map bytes, {} body bytes",
                                   data_footer.num_values(), data_footer.nullmap_size(), body.size);
     }
+    RETURN_IF_ERROR(
+            validate_dense_value_count(Slice(body.data, body.size - data_footer.nullmap_size()),
+                                       encoding, data_footer.num_values()));
     if (data_footer.nullmap_size() > 0) {
         const Slice encoded_nullmap(body.data + body.size - data_footer.nullmap_size(),
                                     data_footer.nullmap_size());
@@ -287,14 +315,15 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
     const bool footer_is_dense =
             footer->has_data_page_footer() && footer->data_page_footer().is_dense_null();
     if (footer_is_dense) {
-        if (footer->type() != DATA_PAGE || !opts.allow_dense_nulls) {
+        // Without the column codec even a raw read cannot locate the dense slot count.
+        if (footer->type() != DATA_PAGE || !opts.allow_dense_nulls || !opts.encoding_info) {
             return Status::Corruption(
                     "Dense NULL page flag set on ineligible page (type={}, file={})",
                     footer->type(), opts.file_reader->path().native());
         }
         RETURN_IF_ERROR(
                 validate_dense_null_page(Slice(page_slice.data, page_slice.size - footer_size - 4),
-                                         *footer, opts.dense_null_view));
+                                         *footer, *opts.encoding_info, opts.dense_null_view));
     }
 
     if (opts.pre_decode) {
