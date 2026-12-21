@@ -1334,8 +1334,46 @@ TEST(MathFunctionTest, log_unary_null_payload_test) {
         // NaN preserves existing behavior (non-NULL NaN).
         EXPECT_FALSE(res.is_null_at(5));
         EXPECT_TRUE(std::isnan(res_data[5]));
-        // Shared nested input column must be preserved by COW.
+        // The shared input must be preserved.
         EXPECT_DOUBLE_EQ(assert_cast<const ColumnFloat64&>(*nested).get_data()[1], 100.0);
+    }
+}
+
+TEST(MathFunctionTest, log_constant_base_test) {
+    auto type = make_nullable(std::make_shared<DataTypeFloat64>());
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    auto values = ColumnHelper::create_nullable_column<DataTypeFloat64>({8.0, 4.0, -1.0, 0.0, nan},
+                                                                        {0, 1, 0, 0, 0});
+    for (double base : {2.0, 0.5, 1.0, 1.0 + 5e-10, 0.0, -2.0, nan}) {
+        ColumnPtr bases = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({base}, {0}), values->size());
+        Block block;
+        block.insert({bases, type, "base"});
+        block.insert({values, type, "x"});
+        auto func = SimpleFunctionFactory::instance().get_function(
+                "log", block.get_columns_with_type_and_name(), type);
+        ASSERT_NE(func, nullptr);
+        block.insert({nullptr, type, "result"});
+        ASSERT_TRUE(func->execute(nullptr, block, {0, 1}, 2, block.rows()).ok());
+        const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& out = assert_cast<const ColumnFloat64&>(result.get_nested_column()).get_data();
+        for (size_t i = 1; i <= 3; ++i) {
+            EXPECT_TRUE(result.is_null_at(i));
+            EXPECT_DOUBLE_EQ(out[i], 0.0);
+        }
+        if (std::isnan(base)) {
+            EXPECT_FALSE(result.is_null_at(0));
+            EXPECT_TRUE(std::isnan(out[0]));
+        } else if (base == 2.0 || base == 0.5) {
+            EXPECT_FALSE(result.is_null_at(0));
+            EXPECT_NEAR(out[0], base == 2.0 ? 3.0 : -3.0, 1e-12);
+            EXPECT_FALSE(result.is_null_at(4));
+            EXPECT_TRUE(std::isnan(out[4]));
+        } else {
+            EXPECT_TRUE(result.is_null_at(0));
+            EXPECT_TRUE(result.is_null_at(4));
+            EXPECT_DOUBLE_EQ(out[0], 0.0);
+        }
     }
 }
 
@@ -1358,7 +1396,7 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         return func->execute(nullptr, block, {0, 1}, 2, block.rows());
     };
 
-    // atan2 and log with masked NaN/Inf payloads under NULL and shared input column COW check.
+    // Skip masked NaN/Inf inputs and preserve shared input columns.
     {
         const double nan = std::numeric_limits<double>::quiet_NaN();
         const double inf = std::numeric_limits<double>::infinity();
@@ -1380,11 +1418,13 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         EXPECT_TRUE(res.is_null_at(1));
         EXPECT_DOUBLE_EQ(res_data[1], 0.0);
         EXPECT_TRUE(res.is_null_at(2));
+        // Replacing just the masked second operand would compute atan2(1, 0).
+        EXPECT_DOUBLE_EQ(res_data[2], 0.0);
         EXPECT_TRUE(std::isnan(assert_cast<const ColumnFloat64&>(*left_nested).get_data()[1]));
     }
 
     {
-        // The masked positive base would pass the domain check and yield 2 without replacement.
+        // The masked positive base would pass the domain check and yield 2 if evaluated.
         auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
                 {10.0, -5.0, 10.0, 10.0}, {0, 1, 0, 1});
         auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
@@ -1405,6 +1445,33 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         EXPECT_DOUBLE_EQ(res_data[2], 0.0);
         EXPECT_TRUE(res.is_null_at(3));
         EXPECT_DOUBLE_EQ(res_data[3], 0.0);
+    }
+
+    {
+        auto bases =
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({2.0, 4.0, 1.0}, {0, 1, 0});
+        ColumnPtr value = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({8.0}, {0}), 3);
+        Block block;
+        ASSERT_TRUE(run_binary("log", bases, nullable_double_type, value, nullable_double_type,
+                               nullable_double_type, block)
+                            .ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_NEAR(assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data()[0], 3.0,
+                    1e-12);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_TRUE(res.is_null_at(2));
+
+        ColumnPtr null_base = ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeFloat64>({2.0}, {1}), 3);
+        for (const auto* name : {"log", "atan2"}) {
+            ASSERT_TRUE(run_binary(name, null_base, nullable_double_type, bases,
+                                   nullable_double_type, nullable_double_type, block)
+                                .ok());
+            EXPECT_EQ(block.get_by_position(2).column->size(), 3);
+            EXPECT_TRUE(block.get_by_position(2).get_nullable_column_info().only_null);
+        }
     }
 
     // gcd and lcm skip NULL rows directly so neither masked INT64_MIN under NULL nor a valid

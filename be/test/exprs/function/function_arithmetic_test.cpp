@@ -472,27 +472,81 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
     }
 }
 
+static Status run_int_div(ColumnPtr left_col, DataTypePtr left_type, ColumnPtr right_col,
+                          DataTypePtr right_type, Block& out_block) {
+    const auto nullable_int64_type = make_nullable(std::make_shared<DataTypeInt64>());
+    out_block.clear();
+    out_block.insert({std::move(left_col), left_type, "a"});
+    out_block.insert({std::move(right_col), right_type, "b"});
+    FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+            "int_divide", out_block.get_columns_with_type_and_name(), nullable_int64_type);
+    EXPECT_NE(func, nullptr);
+    out_block.insert({nullptr, nullable_int64_type, "result"});
+    FunctionUtils fn_utils(nullable_int64_type, {left_type, right_type}, false);
+    return func->execute(fn_utils.get_fn_ctx(), out_block, {0, 1}, 2, out_block.rows());
+}
+
+TEST(function_arithmetic_test, int_divide_constant_divisor_test) {
+    auto type = std::make_shared<DataTypeInt64>();
+    auto nullable = make_nullable(type);
+    const auto min = std::numeric_limits<int64_t>::min();
+    auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({-15, 91, min}, {0, 1, 0});
+    auto constant = [](int64_t x) -> ColumnPtr {
+        return ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeInt64>({x}, {0}),
+                                   3);
+    };
+    Block block;
+    for (int64_t b : {1, 7, -7}) {
+        ASSERT_TRUE(run_int_div(left, nullable, constant(b), nullable, block).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  block.get_by_position(0).get_nullable_null_map_column().get());
+        EXPECT_EQ(res.get_nested_column().get_int(0), -15 / b);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(res.get_nested_column().get_int(1), 0);
+        EXPECT_EQ(res.get_nested_column().get_int(2), min / b);
+    }
+
+    // -1 can introduce a new NULL for MIN and must leave the input mask untouched.
+    ASSERT_TRUE(run_int_div(left, nullable, constant(-1), nullable, block).ok());
+    const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+    EXPECT_EQ(result.get_nested_column().get_int(0), 15);
+    EXPECT_TRUE(result.is_null_at(1));
+    EXPECT_TRUE(result.is_null_at(2));
+    EXPECT_EQ(result.get_nested_column().get_int(2), 0);
+    EXPECT_FALSE(left->is_null_at(2));
+
+    auto plain = ColumnHelper::create_column<DataTypeInt64>({-15, 91, min});
+    ASSERT_TRUE(run_int_div(plain, type, constant(1), nullable, block).ok());
+    const auto& identity = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+    EXPECT_EQ(identity.get_nested_column_ptr().get(), plain.get());
+
+    auto clean = ColumnHelper::create_nullable_column<DataTypeInt64>({-15, 91, min}, {0, 0, 0});
+    ASSERT_TRUE(run_int_div(clean, nullable, constant(1), nullable, block).ok());
+    EXPECT_EQ(block.get_by_position(2).column.get(), clean.get());
+
+    ColumnPtr null_divisor =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeInt64>({-1}, {1}), 3);
+    ASSERT_TRUE(run_int_div(left, nullable, null_divisor, nullable, block).ok());
+    EXPECT_EQ(block.get_by_position(2).column->size(), 3);
+    EXPECT_TRUE(block.get_by_position(2).get_nullable_column_info().only_null);
+
+    auto vector = ColumnHelper::create_nullable_column<DataTypeInt64>({-1, 0, 2}, {1, 0, 0});
+    ASSERT_TRUE(run_int_div(constant(min), nullable, vector, nullable, block).ok());
+    const auto& quot = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+    EXPECT_TRUE(quot.is_null_at(0));
+    EXPECT_TRUE(quot.is_null_at(1));
+    EXPECT_EQ(quot.get_nested_column().get_int(2), min / 2);
+}
+
 TEST(function_arithmetic_test, int_divide_null_payload_and_zero_divisor_test) {
     auto int64_type = std::make_shared<DataTypeInt64>();
     auto nullable_int64_type = make_nullable(int64_type);
     const auto min_int64 = std::numeric_limits<int64_t>::min();
 
-    auto run_int_div = [&](ColumnPtr left_col, DataTypePtr left_type, ColumnPtr right_col,
-                           DataTypePtr right_type, Block& out_block) {
-        out_block.clear();
-        out_block.insert({std::move(left_col), left_type, "a"});
-        out_block.insert({std::move(right_col), right_type, "b"});
-        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
-                "int_divide", out_block.get_columns_with_type_and_name(), nullable_int64_type);
-        EXPECT_NE(func, nullptr);
-        out_block.insert({nullptr, nullable_int64_type, "result"});
-        FunctionUtils fn_utils(nullable_int64_type, {left_type, right_type}, false);
-        return func->execute(fn_utils.get_fn_ctx(), out_block, {0, 1}, 2, out_block.rows());
-    };
-
-    // Mixed nullable vector-vector with shared nested column preserved by COW.
+    // Mixed nullable vector-vector must preserve the shared nested column.
     {
-        // Unlike the guarded INT64_MIN / -1, a masked 9 / -1 would produce -9 without replacement.
+        // Unlike the guarded INT64_MIN / -1, a masked 9 / -1 would produce -9 if evaluated.
         auto left_nested = ColumnHelper::create_column<DataTypeInt64>({10, min_int64, -7, 9});
         ColumnPtr left_col = ColumnNullable::create(
                 left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 1}));

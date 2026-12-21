@@ -553,30 +553,13 @@ struct PowImpl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "pow";
     static constexpr bool need_replace_null_data_to_default = true;
-    static constexpr bool is_nullable = false;
     static inline double apply(double a, double b) { return std::pow(a, b); }
-};
-struct LogImpl {
-    static constexpr PrimitiveType type = TYPE_DOUBLE;
-    static constexpr auto name = "log";
-    static constexpr bool need_replace_null_data_to_default = true;
-    static constexpr bool is_nullable = true;
-    static constexpr double EPSILON = 1e-9;
-    static inline double apply(double a, double b, UInt8& is_null) {
-        is_null = a <= 0 || b <= 0 || std::fabs(a - 1.0) < EPSILON;
-        // Skip libm log for invalid/NULL-default inputs and write 0.0 so output NULL slots stay
-        // initialized without dividing by log(0.0) or log(1.0).
-        if (is_null) {
-            return 0.0;
-        }
-        return std::log(b) / std::log(a);
-    }
 };
 struct Atan2Impl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "atan2";
-    static constexpr bool need_replace_null_data_to_default = true;
-    static constexpr bool is_nullable = false;
+    static constexpr bool use_default_implementation_for_nulls = false;
+    static constexpr bool need_replace_null_data_to_default = false;
     static inline double apply(double a, double b) { return std::atan2(a, b); }
 };
 
@@ -611,9 +594,6 @@ public:
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         auto res = std::make_shared<DataTypeNumber<Impl::type>>();
-        if constexpr (Impl::is_nullable) {
-            return make_nullable(std::move(res));
-        }
         if constexpr (!use_default_nulls) {
             for (const auto& arg : arguments) {
                 if (arg->is_nullable()) {
@@ -701,7 +681,7 @@ private:
             }
         } else {
             for (size_t i = 0; i < input_rows_count; ++i) {
-                // Never pass a masked payload or INT_MIN paired with NULL to gcd/lcm.
+                // Skip masked pairs before calling libm or checking gcd/lcm overflow.
                 if (left_view.is_null_at(i) || right_view.is_null_at(i)) {
                     res_data[i] = cpp_type {};
                     continue;
@@ -725,46 +705,34 @@ private:
         const auto* column_left_ptr = assert_cast<const column_type*>(column_left.get());
         auto column_result = column_type::create(column_left->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_left->size(), 0);
-            auto& a = column_left_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>(), n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& a = column_left_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = a.size();
-            if constexpr (std::is_same_v<Impl, PowImpl>) {
-                if (column_right_ptr->template get_value<Impl::type>() == 2.0 &&
-                    std::fegetround() == FE_TONEAREST) {
-                    // Integer bases up to 2^26 have exact binary64 squares (at most 2^52).
-                    // Other bases can differ by one ULP between multiplication and libm.
-                    // Stop checking at the first unsafe value rather than checking the whole block.
-                    const auto exact_end = std::ranges::find_if_not(a, [](double value) {
-                        return std::abs(value) <= 0x1p26 && value == std::trunc(value);
-                    });
-                    const auto exact_rows = static_cast<size_t>(exact_end - a.begin());
-                    for (size_t i = 0; i < exact_rows; ++i) {
-                        c[i] = a[i] * a[i];
-                    }
-                    // Keep the remaining rows on libm, not compiler-folded pow(x, 2).
-                    volatile double exponent = 2.0;
-                    for (size_t i = exact_rows; i < size; ++i) {
-                        c[i] = Impl::apply(a[i], exponent);
-                    }
-                    return column_result;
+        auto& a = column_left_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = a.size();
+        if constexpr (std::is_same_v<Impl, PowImpl>) {
+            if (column_right_ptr->template get_value<Impl::type>() == 2.0 &&
+                std::fegetround() == FE_TONEAREST) {
+                // Integer bases up to 2^26 have exact binary64 squares (at most 2^52).
+                // Other bases can differ by one ULP between multiplication and libm.
+                // Stop checking at the first unsafe value rather than checking the whole block.
+                const auto exact_end = std::ranges::find_if_not(a, [](double value) {
+                    return std::abs(value) <= 0x1p26 && value == std::trunc(value);
+                });
+                const auto exact_rows = static_cast<size_t>(exact_end - a.begin());
+                for (size_t i = 0; i < exact_rows; ++i) {
+                    c[i] = a[i] * a[i];
                 }
+                // Keep the remaining rows on libm, not compiler-folded pow(x, 2).
+                volatile double exponent = 2.0;
+                for (size_t i = exact_rows; i < size; ++i) {
+                    c[i] = Impl::apply(a[i], exponent);
+                }
+                return column_result;
             }
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>());
-            }
-            return column_result;
         }
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>());
+        }
+        return column_result;
     }
 
     ColumnPtr constant_vector(ColumnPtr column_left, ColumnPtr column_right) const {
@@ -773,25 +741,13 @@ private:
         const auto* column_right_ptr = assert_cast<const column_type*>(column_right.get());
         auto column_result = column_type::create(column_right->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_right->size(), 0);
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = b.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i], n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = b.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i]);
-            }
-            return column_result;
+        auto& b = column_right_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = b.size();
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i]);
         }
+        return column_result;
     }
 
     ColumnPtr vector_vector(ColumnPtr column_left, ColumnPtr column_right) const {
@@ -800,27 +756,14 @@ private:
 
         auto column_result = column_type::create(column_left->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_result->size(), 0);
-            auto& a = column_left_ptr->get_data();
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], b[i], n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& a = column_left_ptr->get_data();
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], b[i]);
-            }
-            return column_result;
+        auto& a = column_left_ptr->get_data();
+        auto& b = column_right_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = a.size();
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(a[i], b[i]);
         }
+        return column_result;
     }
 };
 
@@ -931,7 +874,6 @@ struct GcdImpl {
     // when the non-NULL operand is INT_MIN.
     static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = false;
 
     static DataTypes get_variadic_argument_types() {
         using datatype = typename PrimitiveTypeTraits<A>::DataType;
@@ -953,7 +895,6 @@ struct LcmImpl {
     // when the non-NULL operand is INT_MIN.
     static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = false;
 
     static DataTypes get_variadic_argument_types() {
         using datatype = typename PrimitiveTypeTraits<A>::DataType;
@@ -1037,7 +978,7 @@ void register_function_math(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionAsinh>();
     factory.register_function<FunctionAtan>();
     factory.register_function<FunctionAtanh>();
-    factory.register_function<FunctionMathBinary<LogImpl>>();
+    factory.register_function<FunctionMathLog<ImplLog>>();
     factory.register_function<FunctionMathBinary<PowImpl>>();
     factory.register_function<FunctionMathBinary<Atan2Impl>>();
     factory.register_function<FunctionCos>();

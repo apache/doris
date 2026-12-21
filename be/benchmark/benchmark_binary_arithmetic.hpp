@@ -107,41 +107,98 @@ ColumnPtr make_int64_bench_column(size_t rows, uint64_t seed) {
     return col;
 }
 
-// Keep the input shared, as in SELECT x, x % 7. The zero-density case is a
-// nullable column with no NULLs. A negative density selects a plain column.
-void BM_integer_modulo(benchmark::State& state, const char* name, bool const_divisor) {
+// Share the input as in SELECT x, x DIV 7. A negative density selects a
+// plain column and zero selects a nullable column with no NULLs.
+ColumnPtr nullable_bench_input(const ColumnPtr& values, int64_t density) {
+    if (density < 0) {
+        return values;
+    }
+    auto mask = ColumnUInt8::create(values->size());
+    std::mt19937_64 rng(0x6002);
+    std::bernoulli_distribution is_null(density / 100.0);
+    for (auto& flag : mask->get_data()) {
+        flag = is_null(rng);
+    }
+    return ColumnNullable::create(values, std::move(mask));
+}
+
+void BM_integer_div_mod(benchmark::State& state, const char* name, bool const_divisor) {
     auto type = std::make_shared<DataTypeInt64>();
     auto nullable = make_nullable(type);
     auto values = make_int64_bench_column(kBinaryArithmeticRows, 0x6001);
-    ColumnPtr left = values;
-    const auto density = state.range(0);
-    if (density >= 0) {
-        auto mask = ColumnUInt8::create(kBinaryArithmeticRows);
-        std::mt19937_64 rng(0x6002);
-        std::bernoulli_distribution is_null(density / 100.0);
-        for (auto& flag : mask->get_data()) {
-            flag = is_null(rng);
-        }
-        left = ColumnNullable::create(values, std::move(mask));
-    }
+    auto left = nullable_bench_input(values, state.range(0));
     ColumnPtr right;
     if (const_divisor) {
         right = ColumnConst::create(ColumnInt64::create(1, 7), kBinaryArithmeticRows);
     } else {
         right = make_int64_bench_column(kBinaryArithmeticRows, 0x6003);
     }
-    BinaryArithmeticRunner runner(name, left, density >= 0 ? nullable : type, std::move(right),
-                                  type, nullable);
+    BinaryArithmeticRunner runner(name, left, state.range(0) >= 0 ? nullable : type,
+                                  std::move(right), type, nullable);
     for ([[maybe_unused]] auto _ : state) {
         runner.run_once(kBinaryArithmeticRows);
     }
     state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
 }
 
-BENCHMARK_CAPTURE(BM_integer_modulo, mod_const, "mod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
-BENCHMARK_CAPTURE(BM_integer_modulo, mod_vector, "mod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
-BENCHMARK_CAPTURE(BM_integer_modulo, pmod_const, "pmod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
-BENCHMARK_CAPTURE(BM_integer_modulo, pmod_vector, "pmod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, mod_const, "mod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, mod_vector, "mod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, pmod_const, "pmod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, pmod_vector, "pmod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, div_const, "int_divide", true)
+        ->Arg(-1)
+        ->Arg(0)
+        ->Arg(1)
+        ->Arg(50);
+BENCHMARK_CAPTURE(BM_integer_div_mod, div_vector, "int_divide", false)
+        ->Arg(-1)
+        ->Arg(0)
+        ->Arg(1)
+        ->Arg(50);
+
+void BM_nullable_math(benchmark::State& state, const std::string& name, bool const_base = false) {
+    const size_t size = kBinaryArithmeticRows;
+    auto type = std::make_shared<DataTypeFloat64>();
+    auto nullable = make_nullable(type);
+    auto data = ColumnFloat64::create(size);
+    std::mt19937_64 rng(0x6004);
+    std::uniform_real_distribution<double> dist(2.0, 1000.0);
+    for (auto& x : data->get_data()) {
+        x = dist(rng);
+    }
+    ColumnPtr values = std::move(data);
+    Block block;
+    ColumnNumbers args;
+    if (name == "log" || name == "atan2") {
+        ColumnPtr first = values;
+        if (const_base) {
+            first = ColumnConst::create(ColumnFloat64::create(1, 10.0), size);
+        }
+        args.push_back(0);
+        block.insert({std::move(first), type, "a"});
+    }
+    args.push_back(block.columns());
+    auto input_type = state.range(0) < 0 ? type : nullable;
+    block.insert({nullable_bench_input(values, state.range(0)), input_type, "x"});
+    auto result_type = name == "atan2" ? input_type : nullable;
+    auto func = SimpleFunctionFactory::instance().get_function(
+            name, block.get_columns_with_type_and_name(), result_type);
+    const auto result = block.columns();
+    block.insert({nullptr, result_type, "result"});
+    for ([[maybe_unused]] auto _ : state) {
+        auto st = func->execute(nullptr, block, args, result, size);
+        if (!st.ok()) {
+            throw std::runtime_error(st.to_string());
+        }
+        benchmark::DoNotOptimize(block.get_by_position(result).column);
+    }
+    state.SetItemsProcessed(state.iterations() * size);
+}
+
+BENCHMARK_CAPTURE(BM_nullable_math, ln, "ln")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_nullable_math, log_const, "log", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_nullable_math, log_vector, "log")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_nullable_math, atan2, "atan2")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
 
 // BIGINT * BIGINT -> BIGINT, vector_vector.
 void BM_multiply_int64_vec_vec(benchmark::State& state) {
