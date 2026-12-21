@@ -371,34 +371,9 @@ trap 'record_launcher_failure "$?" launcher' EXIT
 
 JUICEFS_LOCAL_BIN="${JUICEFS_RUNTIME_ROOT}/bin/juicefs"
 
-find_juicefs_hadoop_jar() {
-    local -a jar_globs=(
-        "${JUICEFS_RUNTIME_ROOT}/lib/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/thirdparty/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/output/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/output/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "${DORIS_ROOT}/../../../clusterEnv/*/Cluster*/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/fe/lib/juicefs/juicefs-hadoop-[0-9]*.jar"
-        "/mnt/ssd01/pipline/OpenSourceDoris/clusterEnv/*/Cluster*/be/lib/java_extensions/juicefs/juicefs-hadoop-[0-9]*.jar"
-    )
-    juicefs_find_hadoop_jar_by_globs "${jar_globs[@]}"
-}
-
-detect_juicefs_version() {
-    local juicefs_jar
-    juicefs_jar=$(find_juicefs_hadoop_jar || true)
-    juicefs_detect_hadoop_version "${juicefs_jar}" "${JUICEFS_DEFAULT_VERSION}"
-}
-
-download_juicefs_hadoop_jar() {
-    local juicefs_version="$1"
-    local cache_dir="${JUICEFS_RUNTIME_ROOT}/lib"
-    juicefs_download_hadoop_jar_to_cache "${juicefs_version}" "${cache_dir}"
-}
-
 install_juicefs_cli() {
-    local juicefs_version="$1"
+    . "${ROOT}/docker-compose/hive/scripts/fixture-lib.sh"
+    local juicefs_version="$HIVE_JUICEFS_VERSION"
     local cache_dir="${JUICEFS_RUNTIME_ROOT}/bin"
     local archive_name
     local -a download_urls=()
@@ -408,15 +383,22 @@ install_juicefs_cli() {
     archive_name=$(juicefs_cli_archive_name "${juicefs_version}")
     mkdir -p "${cache_dir}"
     tmp_dir=$(mktemp -d "${cache_dir}/tmp.XXXXXX")
+    if [[ -n "${HIVE_FIXTURE_URL_PREFIX:-}" ]]; then
+        JUICEFS_DEFAULT_THIRDPARTY_REPOSITORY_URL="${HIVE_FIXTURE_URL_PREFIX%/}/regression/datalake/thirdparty/juicefs"
+    fi
     mapfile -t download_urls < <(juicefs_cli_archive_download_urls "${juicefs_version}")
 
-    if ! juicefs_download_file "${tmp_dir}/${archive_name}" "JuiceFS CLI ${juicefs_version}" "${download_urls[@]}"; then
+    if ! hive_download_verified "${tmp_dir}/${archive_name}" \
+        eb67a7be5d174b420cb3734d441971b3a462ab522b78ad2a6ed993e7deddcd44 "${download_urls[@]}"; then
         rm -rf "${tmp_dir}"
         echo "ERROR: failed to download JuiceFS CLI ${juicefs_version}" >&2
         return 1
     fi
 
-    tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"
+    if ! tar -xzf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
     extracted_bin=$(find "${tmp_dir}" -maxdepth 2 -type f -name juicefs | head -n 1)
     if [[ -z "${extracted_bin}" ]]; then
         rm -rf "${tmp_dir}"
@@ -424,13 +406,14 @@ install_juicefs_cli() {
         return 1
     fi
 
-    install -m 0755 "${extracted_bin}" "${JUICEFS_LOCAL_BIN}"
+    if ! chmod 0755 "${extracted_bin}" || ! mv -f "${extracted_bin}" "${JUICEFS_LOCAL_BIN}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
     rm -rf "${tmp_dir}"
 }
 
 resolve_juicefs_cli() {
-    local juicefs_version
-
     if command -v juicefs >/dev/null 2>&1; then
         command -v juicefs
         return 0
@@ -441,8 +424,7 @@ resolve_juicefs_cli() {
         return 0
     fi
 
-    juicefs_version=$(detect_juicefs_version)
-    install_juicefs_cli "${juicefs_version}" || return 1
+    install_juicefs_cli || return 1
     echo "${JUICEFS_LOCAL_BIN}"
 }
 
@@ -524,40 +506,6 @@ run_juicefs_cli() {
         return 1
     fi
     "${juicefs_cli}" "$@"
-}
-
-ensure_juicefs_hadoop_jar_for_hive() {
-    local auxlib_dir="${ROOT}/docker-compose/hive/scripts/auxlib"
-    local source_jar
-    local juicefs_version
-    local target_jar
-    local source_realpath
-    local target_realpath
-
-    source_jar=$(find_juicefs_hadoop_jar || true)
-    if [[ -z "${source_jar}" ]]; then
-        juicefs_version=$(detect_juicefs_version)
-        source_jar=$(download_juicefs_hadoop_jar "${juicefs_version}" || true)
-    fi
-
-    if [[ -z "${source_jar}" ]]; then
-        echo "WARN: skip syncing juicefs-hadoop jar for hive, not found and download failed."
-        return 0
-    fi
-
-    mkdir -p "${auxlib_dir}"
-    target_jar="${auxlib_dir}/$(basename "${source_jar}")"
-    source_realpath=$(realpath "${source_jar}")
-    if [[ -e "${target_jar}" ]]; then
-        target_realpath=$(realpath "${target_jar}")
-        if [[ "${source_realpath}" == "${target_realpath}" ]]; then
-            echo "JuiceFS Hadoop jar already present in hive auxlib: $(basename "${source_jar}")"
-            return 0
-        fi
-    fi
-
-    cp -f "${source_jar}" "${target_jar}"
-    echo "Synced JuiceFS Hadoop jar to hive auxlib: $(basename "${source_jar}")"
 }
 
 prepare_juicefs_meta_for_hive() {
@@ -1076,12 +1024,21 @@ start_kafka() {
     fi
 }
 
-start_hive2() {
-    start_hive_stack "hive2"
+prepare_hive_data() {
+    local groups=()
+    if (( RUN_HIVE2 )); then groups+=("$(hive_bootstrap_groups_for hive2)"); fi
+    if (( RUN_HIVE3 )); then groups+=("$(hive_bootstrap_groups_for hive3)"); fi
+    HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${groups[@]}")" \
+        bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
 }
 
-start_hive3() {
-    start_hive_stack "hive3"
+launch_hive_jobs() {
+    if (( RUN_HIVE2 )); then
+        launch_component hive2 "${LOG_ROOT}/start_hive2.log" start_hive_stack hive2
+    fi
+    if (( RUN_HIVE3 )); then
+        launch_component hive3 "${LOG_ROOT}/start_hive3.log" start_hive_stack hive3
+    fi
 }
 
 hive_volume_prefix_for() {
@@ -1118,117 +1075,50 @@ reset_hive_volumes() {
     done
 }
 
-hive_volume_is_populated() {
-    local prefix="$1"
-    docker_cli run --rm \
-        -v "${prefix}-namenode:/vol:ro" \
-        alpine test -f /vol/current/VERSION 2>/dev/null
-}
-
 maybe_restore_baseline_to_volumes() {
     local prefix="$1"
     local hive_version="${2:-hive3}"
-    local baseline_cache="${HIVE_BASELINE_TARBALL_CACHE}"
-    local cache_file="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local extracted_dir="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
-    local extracted_ready_file="${extracted_dir}/.extract.ready"
-    local remote_path="hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local download_url=""
-    local tmp_cache_file=""
-    local tmp_extract_dir=""
+    local extracted_dir="${HIVE_BASELINE_TARBALL_CACHE}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
+    local mounts=() suffix status start
+    for suffix in "${HIVE_VOLUME_SUFFIXES[@]}"; do
+        mounts+=(-v "${prefix}-${suffix}:/restore/${suffix}")
+    done
 
     HIVE_BASELINE_RESTORE_RESULT="missing"
-
-    if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
-        download_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/${remote_path}"
+    # Refresh always creates new volumes. Fast must never overwrite a partial
+    # user stack, even if its NameNode VERSION file is absent.
+    if [[ "$HIVE_MODE" == fast ]]; then
+        if docker_cli run --rm --network none "${mounts[@]}" alpine sh -ec '
+            if [ -s /restore/namenode/current/VERSION ] && [ -s /restore/datanode/current/VERSION ] &&
+               [ -s /restore/pgdata/PG_VERSION ]; then exit 0; fi
+            for dir in /restore/*; do
+                [ -z "$(ls -A "$dir")" ] || { echo "Incomplete Hive volumes, refusing fast restore" >&2; exit 2; }
+            done
+            exit 3'; then
+            HIVE_BASELINE_RESTORE_RESULT="existing"
+            echo "[baseline] volumes already populated, skip restore"
+            return 0
+        else
+            status=$?
+            [[ $status == 3 ]] || return "$status"
+        fi
     fi
 
-    # Nothing to do if the named volumes already hold a populated baseline.
-    if hive_volume_is_populated "${prefix}"; then
-        echo "[baseline] volumes already populated, skip restore"
-        HIVE_BASELINE_RESTORE_RESULT="existing"
+    if ! bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-baseline.sh" "$hive_version"; then
+        echo "[baseline] missing or invalid $hive_version baseline" >&2
         return 0
     fi
 
-    # Ensure a local tarball is available: prefer an intact cache, otherwise
-    # download to a temporary file and atomically replace the cache. This avoids
-    # persisting truncated tarballs when curl is interrupted on CI hosts.
-    if [[ -f "${cache_file}" ]]; then
-        if tar -tzf "${cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] using cached tarball: ${cache_file}"
-        else
-            echo "[baseline] cached tarball is corrupt, removing: ${cache_file}"
-            rm -f "${cache_file}"
-        fi
+    start=$(date +%s)
+    if ! docker_cli run --rm --network none -v "${extracted_dir}:/baseline:ro" "${mounts[@]}" \
+        alpine sh -ec 'set -o pipefail; cd /baseline; tar cf - namenode datanode pgdata state | tar xf - -C /restore'; then
+        echo "[baseline] restore failed, discarding partially restored volumes" >&2
+        reset_hive_volumes "$prefix" || return 1
+        ensure_hive_volumes "$prefix" || return 1
+        return 0
     fi
-
-    if [[ ! -f "${cache_file}" ]]; then
-        if [[ -z "${download_url}" ]]; then
-            echo "[baseline] no baseline tarball available, will do full init"
-            return 0
-        fi
-        mkdir -p "${baseline_cache}"
-        tmp_cache_file="$(mktemp "${cache_file}.tmp.XXXXXX")"
-        echo "[baseline] downloading baseline from ${download_url}"
-        if ! curl -fSL -o "${tmp_cache_file}" "${download_url}"; then
-            rm -f "${tmp_cache_file}"
-            return 1
-        fi
-        if ! tar -tzf "${tmp_cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] downloaded tarball is corrupt: ${download_url}" >&2
-            rm -f "${tmp_cache_file}"
-            return 1
-        fi
-        mv -f "${tmp_cache_file}" "${cache_file}"
-    fi
-
-    # Cache the extracted baseline tree on disk so repeated refresh runs can
-    # restore directly from files instead of paying the tar.gz decompression
-    # cost every time.
-    if [[ -f "${extracted_ready_file}" ]] \
-        && [[ -d "${extracted_dir}/namenode" ]] \
-        && [[ -d "${extracted_dir}/datanode" ]] \
-        && [[ -d "${extracted_dir}/pgdata" ]] \
-        && [[ -d "${extracted_dir}/state" ]]; then
-        echo "[baseline] using cached extracted baseline: ${extracted_dir}"
-    else
-        if [[ -d "${extracted_dir}" ]]; then
-            echo "[baseline] extracted baseline cache is incomplete, removing: ${extracted_dir}"
-            rm -rf "${extracted_dir}"
-        fi
-        mkdir -p "${baseline_cache}"
-        tmp_extract_dir="$(mktemp -d "${extracted_dir}.tmp.XXXXXX")"
-        echo "[baseline] extracting baseline tarball to cache dir: ${extracted_dir}"
-        if ! tar -xzf "${cache_file}" -C "${tmp_extract_dir}"; then
-            rm -rf "${tmp_extract_dir}"
-            return 1
-        fi
-        if [[ ! -d "${tmp_extract_dir}/namenode" ]] \
-            || [[ ! -d "${tmp_extract_dir}/datanode" ]] \
-            || [[ ! -d "${tmp_extract_dir}/pgdata" ]] \
-            || [[ ! -d "${tmp_extract_dir}/state" ]]; then
-            echo "[baseline] extracted baseline cache is incomplete: ${cache_file}" >&2
-            rm -rf "${tmp_extract_dir}"
-            return 1
-        fi
-        touch "${tmp_extract_dir}/.extract.ready"
-        mv "${tmp_extract_dir}" "${extracted_dir}"
-    fi
-
-    # Restore into all 4 volumes in a single alpine container so data streams
-    # directly from the extracted cache tree into the volume mounts.
-    echo "[baseline] restoring volumes from extracted baseline cache..."
-    local _t0
-    _t0=$(date +%s)
-    docker_cli run --rm \
-        -v "${extracted_dir}:/baseline:ro" \
-        -v "${prefix}-namenode:/restore/namenode" \
-        -v "${prefix}-datanode:/restore/datanode" \
-        -v "${prefix}-pgdata:/restore/pgdata" \
-        -v "${prefix}-state:/restore/state" \
-        alpine sh -c 'cd /baseline && tar cf - namenode datanode pgdata state | tar xf - -C /restore'
     HIVE_BASELINE_RESTORE_RESULT="restored"
-    echo "[baseline] restore done took=$(( $(date +%s) - _t0 ))s"
+    echo "[baseline] restore done took=$(( $(date +%s) - start ))s"
 }
 
 hive_compose_file_for() {
@@ -1281,6 +1171,7 @@ render_hive_compose() {
     env_file="$(hive_env_file_for "${hive_version}")"
     env_tpl="$(hive_env_template_for "${hive_version}")"
 
+    export JFS_BUCKET_DIR="${JFS_BUCKET_DIR:-/tmp/jfs-bucket}"
     envsubst <"${compose_tpl}" >"${compose_file}"
     envsubst <"${ROOT}/docker-compose/hive/hadoop-hive.env.tpl" >"${env_file}"
     envsubst <"${env_tpl}" >>"${env_file}"
@@ -1354,6 +1245,7 @@ start_hive_stack() {
     . "$(hive_settings_env_for "${hive_version}")"
     volume_prefix="$(hive_volume_prefix_for "${hive_version}")"
     export HIVE_VOLUME_PREFIX="${volume_prefix}"
+    export HIVE_RUNTIME_DIR="./cache"
     log_hive_volumes "${hive_version}" "${volume_prefix}"
 
     if [[ "${STOP}" -eq 1 ]]; then
@@ -1367,7 +1259,7 @@ start_hive_stack() {
     require_rootless_host_network
     ensure_hosts_alias "${HIVE_HOST_ALIAS}" "${IP_HOST}"
 
-    bash "$ROOT/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version"
+    HIVE_RUNTIME_DIR=$(bash "$ROOT/docker-compose/hive/scripts/prepare-hive-runtime.sh" "$hive_version")
 
     # refresh/rebuild: tear down the stack and clear volumes first.
     # fast: keep existing volumes and only restore the baseline when they are empty.
@@ -1771,36 +1663,6 @@ trap finish_launcher EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Ensure hive data is downloaded before starting hive2/hive3, but only once
-need_prepare_hive_data=0
-if [[ "${STOP}" -ne 1 && "$NEED_LOAD_DATA" -eq 1 ]]; then
-    if [[ "${RUN_HIVE2}" -eq 1 ]] || [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        if [[ "${HIVE_MODE}" == "refresh" || "${HIVE_MODE}" == "rebuild" ]]; then
-            need_prepare_hive_data=1
-        fi
-    fi
-fi
-
-if [[ $need_prepare_hive_data -eq 1 ]]; then
-    prepare_hive_bootstrap_groups=()
-    if [[ "${RUN_HIVE2}" -eq 1 ]]; then
-        prepare_hive_bootstrap_groups+=("$(hive_bootstrap_groups_for "hive2")")
-    fi
-    if [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        prepare_hive_bootstrap_groups+=("$(hive_bootstrap_groups_for "hive3")")
-    fi
-    export HIVE_BOOTSTRAP_GROUPS="$(bootstrap_merge_groups "${prepare_hive_bootstrap_groups[@]}")"
-    echo "prepare hive2/hive3 data"
-    echo "Prepare hive selected bootstrap files: ${HIVE_BOOTSTRAP_GROUPS}"
-    bash "${ROOT}/docker-compose/hive/scripts/prepare-hive-data.sh"
-fi
-
-if [[ "${STOP}" -ne 1 ]]; then
-    if [[ "${RUN_HIVE2}" -eq 1 ]] || [[ "${RUN_HIVE3}" -eq 1 ]]; then
-        ensure_juicefs_hadoop_jar_for_hive
-    fi
-fi
-
 if [[ "${RUN_ES}" -eq 1 ]]; then
     launch_component "es" "${LOG_ROOT}/start_es.log" start_es
 fi
@@ -1835,14 +1697,6 @@ fi
 
 if [[ "${RUN_KAFKA}" -eq 1 ]]; then
     launch_component "kafka" "${LOG_ROOT}/start_kafka.log" start_kafka
-fi
-
-if [[ "${RUN_HIVE2}" -eq 1 ]]; then
-    launch_component "hive2" "${LOG_ROOT}/start_hive2.log" start_hive2
-fi
-
-if [[ "${RUN_HIVE3}" -eq 1 ]]; then
-    launch_component "hive3" "${LOG_ROOT}/start_hive3.log" start_hive3
 fi
 
 if [[ "${RUN_ICEBERG}" -eq 1 ]]; then
@@ -1880,6 +1734,16 @@ fi
 if [[ "${RUN_RANGER}" -eq 1 ]]; then
     launch_component "ranger" "${LOG_ROOT}/start_ranger.log" start_ranger
 fi
+if (( RUN_HIVE2 || RUN_HIVE3 )); then
+    if (( !STOP && NEED_LOAD_DATA )) && [[ "$HIVE_MODE" != fast ]]; then
+        # Prepare the union once while unrelated components start. Start the
+        # Hive jobs only after extraction succeeds, so neither reads partial data.
+        launch_component hive-prepare "${LOG_ROOT}/start_hive_prepare.log" prepare_hive_data
+        wait_for_started_jobs hive-prepare || exit 1
+    fi
+    launch_hive_jobs
+fi
+
 echo "waiting all dockers starting done"
 
 if ! wait_for_started_jobs; then
