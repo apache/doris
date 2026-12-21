@@ -449,13 +449,12 @@ bool QuantileState::own_cache_digests(std::vector<std::unique_ptr<Block>>& block
     return true;
 }
 
-size_t QuantileState::reclaimable_digest_bytes(size_t local_refs) const {
-    // A shared input can still be in the sink block or a sibling MemTable.
-    if (_type != TDIGEST || _tdigest_ptr.use_count() != local_refs) {
-        return 0;
+QuantileState::DigestMemory QuantileState::digest_memory() const {
+    if (_type != TDIGEST) {
+        return {};
     }
     std::shared_lock lock(_tdigest_ptr->mutex);
-    return _tdigest_ptr->digest.allocated_bytes();
+    return {_tdigest_ptr, _tdigest_ptr->digest.allocated_bytes()};
 }
 
 QuantileState QuantileState::copy_for_result() const {

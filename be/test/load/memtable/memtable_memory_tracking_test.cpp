@@ -73,7 +73,7 @@ DORIS_TEST_CONFIG(MemTableQuantileStateTest, SharedRowsAndMergedDigestUseTaskLim
 }
 
 static Status insert_shared_quantiles(const TupleDescriptor& tuple, MemTable& table,
-                                      MemTable& sibling) {
+                                      MemTable& sibling, bool separate_batches = false) {
     Block input;
     for (const auto* slot : tuple.slots()) {
         input.insert(ColumnWithTypeAndName(slot->get_empty_mutable_column(), slot->type(),
@@ -92,7 +92,12 @@ static Status insert_shared_quantiles(const TupleDescriptor& tuple, MemTable& ta
     TabletAddRowsPayload rows;
     rows.row_idxs = {0};
     RETURN_IF_ERROR(sibling.insert(&input, rows));
-    rows.row_idxs = {0, 1};
+    if (separate_batches) {
+        RETURN_IF_ERROR(table.insert(&input, rows));
+        rows.row_idxs = {1};
+    } else {
+        rows.row_idxs = {0, 1};
+    }
     RETURN_IF_ERROR(table.insert(&input, rows));
     const auto& source = assert_cast<const ColumnQuantileState&>(*input.get_by_position(1).column);
     for (auto* writer : {&table, &sibling}) {
@@ -123,11 +128,12 @@ struct SharedQuantileFixture {
     std::shared_ptr<MemTrackerLimiter> load;
     std::shared_ptr<ResourceContext> resource;
     ObjectPool pool;
+    const TupleDescriptor* tuple = nullptr;
     std::unique_ptr<MemTable> table;
     std::unique_ptr<MemTable> sibling;
 };
 
-static void init_shared_quantile_fixture(const std::string& label, SharedQuantileFixture& fx) {
+static void init_quantile_tables(const std::string& label, SharedQuantileFixture& fx) {
     fx.load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label);
     fx.resource = ResourceContext::create_shared();
     fx.resource->memory_context()->set_mem_tracker(fx.load);
@@ -154,8 +160,13 @@ static void init_shared_quantile_fixture(const std::string& label, SharedQuantil
                                           fx.resource, false);
     fx.sibling = std::make_unique<MemTable>(2, schema, &tuple->slots(), tuple, false, nullptr,
                                             fx.resource, false);
+    fx.tuple = tuple;
+}
+
+static void init_shared_quantile_fixture(const std::string& label, SharedQuantileFixture& fx) {
+    ASSERT_NO_FATAL_FAILURE(init_quantile_tables(label, fx));
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
-    ASSERT_TRUE(insert_shared_quantiles(*tuple, *fx.table, *fx.sibling).ok());
+    ASSERT_TRUE(insert_shared_quantiles(*fx.tuple, *fx.table, *fx.sibling).ok());
 }
 
 static void flush_shared_quantiles(SharedQuantileFixture& fx, bool sibling_first) {
@@ -234,6 +245,84 @@ TEST(MemTableQuantileStateTest, LoadAndFlushSampleDetachedDigestOnce) {
     EXPECT_EQ(shared, fx.load->consumption());
 }
 
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, DistinctInputsTriggerFlushAfterBatchRelease) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::enable_adaptive_write_buffer_size = false;
+}
+
+TEST(MemTableQuantileStateTest, DistinctInputsTriggerFlushAfterBatchRelease) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_quantile_tables("quantile-inputs", fx));
+    auto& table = *fx.table;
+    for (int batch = 0; batch < 2; ++batch) {
+        const auto before = fx.load->consumption();
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+            Block input;
+            auto keys = ColumnInt32::create();
+            auto values = ColumnQuantileState::create();
+            // First batch: two aliases per digest. Second: four independent digests.
+            const int copies = batch == 0 ? 2 : 1;
+            for (int i = 0; i < 4; i += copies) {
+                QuantileState value;
+                for (int j = 0; j < 4096; ++j) {
+                    value.add_value(j + i);
+                }
+                for (int row = i; row < i + copies; ++row) {
+                    keys->insert_value(4 * batch + row);
+                    values->insert_value(value);
+                }
+            }
+            input.insert({std::move(keys), fx.tuple->slots()[0]->type(), "k"});
+            input.insert({std::move(values), fx.tuple->slots()[1]->type(), "q"});
+            TabletAddRowsPayload rows;
+            rows.row_idxs = {0, 1, 2, 3};
+            ASSERT_TRUE(table.insert(&input, rows).ok());
+            // The current batch is still pinned outside the table.
+            EXPECT_EQ(before, table.task_memory_usage());
+        }
+        const auto bytes = fx.load->consumption();
+        ASSERT_GT(bytes, before);
+        // The table now owns every reference to the digests, without any shrink.
+        EXPECT_EQ(bytes, table.task_memory_usage());
+        const auto total = table.write_memory_usage() + bytes;
+        test::set_config(config::write_buffer_size, total + 1);
+        EXPECT_FALSE(table.need_flush());
+        test::set_config(config::write_buffer_size, total);
+        EXPECT_TRUE(table.need_flush());
+    }
+    table.shrink_memtable_by_agg();
+    EXPECT_EQ(8, table._row_in_blocks->size());
+    EXPECT_EQ(fx.load->consumption(), table.task_memory_usage());
+    fx.table.reset();
+    fx.sibling.reset();
+    EXPECT_EQ(0, fx.load->consumption());
+    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
+}
+
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, LastTableCountsAliasesAcrossBatchesOnce) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(MemTableQuantileStateTest, LastTableCountsAliasesAcrossBatchesOnce) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_quantile_tables("quantile-aliases", fx));
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fx.load);
+        ASSERT_TRUE(insert_shared_quantiles(*fx.tuple, *fx.table, *fx.sibling,
+                                            /*separate_batches=*/true)
+                            .ok());
+    }
+    EXPECT_EQ(0, fx.table->task_memory_usage());
+    EXPECT_EQ(0, fx.sibling->task_memory_usage());
+    fx.sibling.reset();
+    ASSERT_GT(fx.load->consumption(), 0);
+    EXPECT_EQ(fx.load->consumption(), fx.table->task_memory_usage());
+    fx.table.reset();
+    EXPECT_EQ(0, fx.load->consumption());
+    EXPECT_EQ(0, fx.load->write_tracker()->consumption());
+}
+
 DORIS_TEST_CONFIG(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
     config::mem_tracker_consume_min_size_bytes = 1;
     config::enable_adaptive_write_buffer_size = false;
@@ -246,13 +335,18 @@ TEST(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
     ASSERT_GT(shared, 0);
     // Two input rows and a sibling table still share the same task-owned input.
     EXPECT_EQ(fx.table->mem_tracker()->consumption(), fx.table->memory_usage());
+    EXPECT_EQ(fx.sibling->mem_tracker()->consumption(), fx.sibling->memory_usage());
     fx.table->shrink_memtable_by_agg();
     const int64_t detached = fx.load->consumption() - shared;
     ASSERT_GT(detached, 0);
     // The result column and the reinitialized accumulator reference the same new digest.
     const int64_t total = fx.table->mem_tracker()->consumption() + detached;
     EXPECT_EQ(total, fx.table->memory_usage());
-    EXPECT_EQ(fx.sibling->mem_tracker()->consumption(), fx.sibling->memory_usage());
+    // Detaching leaves the original input reclaimable by the sibling alone.
+    const auto& original = assert_cast<const ColumnQuantileState&>(
+            *fx.sibling->_input_mutable_block.get_column_by_position(1));
+    ASSERT_EQ(1, original.get_element(0)._tdigest_ptr.use_count());
+    EXPECT_EQ(fx.sibling->mem_tracker()->consumption() + shared, fx.sibling->memory_usage());
     test::set_config(config::write_buffer_size, total + 1);
     EXPECT_FALSE(fx.table->need_flush());
     test::set_config(config::write_buffer_size, total);

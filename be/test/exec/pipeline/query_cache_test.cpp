@@ -51,6 +51,7 @@
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "json2pb/json_to_pb.h"
+#include "runtime/memory/cache_policy.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "storage/data_dir.h"
@@ -65,6 +66,7 @@
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/lru_cache.h"
 #include "util/tdigest.h"
 #include "util/uid_util.h"
 
@@ -431,6 +433,35 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
     }
     EXPECT_EQ(0, reader->consumption());
     EXPECT_EQ(baseline, cache_tracker->consumption());
+}
+
+TEST_F(QueryCacheTest, ResidentQuantilesTriggerStaleSweep) {
+    auto cache = std::unique_ptr<QueryCache>(
+            QueryCache::create_global_cache(2 * CACHE_MIN_PRUNE_SIZE, 1));
+    CacheResult input;
+    auto column = ColumnQuantileState::create();
+    auto& value = column->get_data().emplace_back();
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    auto block = Block::create_unique();
+    block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    input.emplace_back(std::move(block));
+    // Supply a logical block charge just below the threshold. Only the digest
+    // pushes resident usage over it; no 64 MiB test block is necessary.
+    ASSERT_TRUE(cache->insert("stale", 1, input, {0}, CACHE_MIN_PRUNE_SIZE - 1024).ok());
+    ASSERT_LT(cache->mem_consumption(), CACHE_MIN_PRUNE_SIZE);
+    ASSERT_GT(cache->get_usage(), CACHE_MIN_PRUNE_SIZE);
+    cache->prune_stale();
+    EXPECT_EQ(1, cache->get_element_count());
+    {
+        QueryCacheHandle handle;
+        ASSERT_TRUE(cache->lookup("stale", 1, &handle));
+        reinterpret_cast<LRUHandle*>(handle._handle)->last_visit_time = 0;
+    }
+    cache->prune_stale();
+    EXPECT_EQ(0, cache->get_usage());
+    EXPECT_EQ(0, cache->mem_consumption());
 }
 
 DORIS_TEST_CONFIG(QueryCacheTest, SkipUncacheableQuantilesBeforeAllocation) {

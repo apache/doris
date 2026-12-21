@@ -32,7 +32,9 @@
 
 #include "arrow/type_fwd.h"
 #include "common/config.h"
+#include "common/exception.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
@@ -198,6 +200,12 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
         if constexpr (std::is_same_v<InBlockType, Block>) {
             num_rows = cast_set<int>(result->rows());
             batch_size = result->bytes();
+            // A waiting Flight RPC serializes synchronously and can borrow the producer's
+            // digests. Only queued rows need to outlive it, including appends to the tail.
+            RETURN_IF_CATCH_EXCEPTION({
+                ScopedMutableBlock batch(result.get());
+                QuantileState::own_batch_digests(batch.mutable_block(), 0);
+            });
         } else if constexpr (std::is_same_v<InBlockType, TFetchDataResult>) {
             num_rows = cast_set<int>(result->result_batch.rows.size());
             for (const auto& row : result->result_batch.rows) {

@@ -91,9 +91,12 @@ public:
     static bool own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
                                   std::shared_ptr<std::atomic<size_t>>& digest_bytes);
 
-    // Estimate what dropping all local references would release, not the size of
-    // shared inputs that another consumer still pins.
-    size_t reclaimable_digest_bytes(size_t local_refs) const;
+    // Observe retained capacity without pinning the digest or forcing a COW detach.
+    struct DigestMemory {
+        std::weak_ptr<void> holder;
+        size_t bytes = 0;
+    };
+    DigestMemory digest_memory() const;
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;

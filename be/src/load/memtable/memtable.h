@@ -184,7 +184,7 @@ public:
 
     int64_t tablet_id() const { return _tablet_id; }
     int64_t write_memory_usage() const { return _mem_tracker->consumption(); }
-    int64_t task_memory_usage() const { return _quantile_bytes.load(std::memory_order_relaxed); }
+    int64_t task_memory_usage() const;
     size_t memory_usage() const { return write_memory_usage() + task_memory_usage(); }
     size_t get_flush_reserve_memory_size() const;
     // insert tuple from (row_pos) to (row_pos+num_rows)
@@ -251,9 +251,9 @@ private:
     std::shared_ptr<ResourceContext> _resource_ctx;
 
     std::shared_ptr<MemTracker> _mem_tracker;
-    // Task-owned buffers outside the consumer. Pressure sampling runs concurrently with writes.
-    std::atomic<size_t> _quantile_bytes {0};
-    size_t _reclaimable_quantile_bytes() const;
+    struct QuantileMemory;
+    std::unique_ptr<QuantileMemory> _quantile_memory;
+    void _track_quantiles(size_t first_row);
 
     // Only the rows will be inserted into block can allocate memory from _arena.
     // In this way, we can make MemTable::memory_usage() to be more accurate, and eventually

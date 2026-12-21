@@ -430,6 +430,48 @@ TEST_F(ArrowResultBlockBufferTest, QuantileResultOnlyRetainedForSend) {
     }
 }
 
+TEST_F(ArrowResultBlockBufferTest, WaitingFetchReusesProcessedQuantile) {
+    MockRuntimeState state;
+    auto input = quantile_result_block();
+    const auto& q = input->get_by_position(0);
+    const auto& source = assert_cast<const ColumnQuantileState&>(*q.column).get_element(0);
+    ASSERT_EQ(10, source.get_value_by_percentile(0.5));
+    ASSERT_EQ(2, source._tdigest_ptr.use_count());
+    VExprContextSPtrs exprs {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, q.type, "q"))};
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] {
+        ++calls;
+        // Both input rows and both rows being serialized still share the digest.
+        EXPECT_EQ(4, source._tdigest_ptr.use_count());
+    });
+    auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+    ASSERT_TRUE(buffer->get_batch(ctx).ok());
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(result.has_block());
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_EQ(2, source._tdigest_ptr.use_count());
+
+    // With no waiter both a fresh queue entry and a batch appended to it must detach.
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    const auto& queued = assert_cast<const ColumnQuantileState&>(
+            *buffer->_result_batch_queue.front()->get_by_position(0).column);
+    ASSERT_EQ(4, queued.size());
+    for (int i : {0, 2}) {
+        EXPECT_NE(source._tdigest_ptr, queued.get_element(i)._tdigest_ptr);
+        EXPECT_EQ(queued.get_element(i)._tdigest_ptr, queued.get_element(i + 1)._tdigest_ptr);
+    }
+}
+
 DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, RetainsNestedQuantileUntilFetch) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }

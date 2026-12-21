@@ -39,6 +39,7 @@
 #include "io/fs/file_system.h"
 #include "io/fs/path.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_policy.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
 #include "util/lru_cache.h"
@@ -254,6 +255,10 @@ public:
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
         return LRUCachePolicy::reset_initial_capacity(adjust_weighted);
     }
+
+    // The manual tracker excludes allocator-owned digests. Use the same resident
+    // charge as eviction, or a cache full of expired digests can skip every sweep.
+    bool exceed_prune_limit() override { return get_usage() > CACHE_MIN_PRUNE_SIZE; }
 
     void prune_all(bool force) override {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
