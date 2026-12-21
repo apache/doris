@@ -5710,6 +5710,25 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedPlaceholderKeyParsesTextDefaultInT
     }
 }
 
+TEST(IcebergV2ReaderTest, IcebergPresentTimestampTzNsKeyRejectsLossyComparison) {
+    const auto keys = [](const std::vector<std::optional<int64_t>>& nanos) {
+        arrow::TimestampBuilder builder(arrow::timestamp(arrow::TimeUnit::NANO, "UTC"),
+                                        arrow::default_memory_pool());
+        return build_nullable_array(&builder, nanos);
+    };
+    // Only id 1 matches. Comparing the decoded microseconds would also discard id 2.
+    std::vector<std::vector<int32_t>> ids;
+    const auto status = read_ids_after_key_equality_delete(
+            "doris_iceberg_present_timestamptz_ns", {{.ids = {1, 2}, .keys = keys({0, 100})}},
+            keys({0}),
+            external_schema_field("k", 1, {}, std::nullopt,
+                                  external_primitive_type(TPrimitiveType::UNSUPPORTED), false,
+                                  true),
+            &ids, 1, true);
+    ASSERT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("timestamptz_ns"), std::string::npos) << status;
+}
+
 // A timestamptz_ns `payload.k` behind the STRING placeholder: its Parquet tombstones are read as
 // TIMESTAMPTZ(6), the nanoseconds floored, so a non-NULL default cannot be compared exactly and the
 // scan fails. Parsing the default instead deleted the rows for the default `...0000001` against an

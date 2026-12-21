@@ -941,7 +941,9 @@ public class IcebergScanNode extends FileQueryScanNode {
             Preconditions.checkState(icebergTable instanceof HasTableOperations,
                     "Iceberg table does not expose metadata schema history: %s", icebergTable.name());
             List<Schema> lineage = new ArrayList<>();
-            boolean complete = collectFieldSchemaHistory(scanSchema, lineage);
+            // A cherry-picked append contributes only its added files. Its source ancestors
+            // cannot promote a dropped key on this branch. The BE widens actual file pairs.
+            boolean complete = collectFieldSchemaHistory(scanSchema, lineage, false);
             TableMetadata metadata = ((HasTableOperations) icebergTable).operations().current();
             equalityHistory = new EqualitySchemaHistory(metadata, scanSchema, lineage, complete);
         }
@@ -967,10 +969,11 @@ public class IcebergScanNode extends FileQueryScanNode {
     @VisibleForTesting
     Optional<List<Schema>> getRequiredFieldSchemaHistory(Schema scanSchema) throws UserException {
         List<Schema> schemas = new ArrayList<>();
-        return collectFieldSchemaHistory(scanSchema, schemas) ? Optional.of(schemas) : Optional.empty();
+        return collectFieldSchemaHistory(scanSchema, schemas, true) ? Optional.of(schemas) : Optional.empty();
     }
 
-    private boolean collectFieldSchemaHistory(Schema scanSchema, List<Schema> schemas) throws UserException {
+    private boolean collectFieldSchemaHistory(Schema scanSchema, List<Schema> schemas,
+            boolean includeCherryPickedSources) throws UserException {
         Set<Integer> schemaIds = new HashSet<>();
         schemas.add(scanSchema);
         schemaIds.add(scanSchema.schemaId());
@@ -1003,6 +1006,9 @@ public class IcebergScanNode extends FileQueryScanNode {
                     // Visit the direct parent chain before any cherry-picked source branches.
                     snapshots.addFirst(parent);
                 }
+            }
+            if (!includeCherryPickedSources) {
+                continue;
             }
             String sourceSnapshotId =
                     snapshotSummary(snapshot).get(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP);

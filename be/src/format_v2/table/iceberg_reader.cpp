@@ -1281,6 +1281,16 @@ static Status equality_delete_comparison_type(int field_id, const DataTypePtr& d
     DORIS_CHECK(data_type != nullptr);
     DORIS_CHECK(table_type != nullptr);
     DORIS_CHECK(comparison_type != nullptr);
+    // A hidden timestamptz_ns uses the STRING placeholder. Equal decoded types do not
+    // imply equal instants: 0 ns and 100 ns both become TIMESTAMPTZ(6) at the epoch.
+    if (remove_nullable(table_type)->get_primitive_type() == TYPE_STRING &&
+        (remove_nullable(delete_type)->get_primitive_type() == TYPE_TIMESTAMPTZ ||
+         remove_nullable(data_type)->get_primitive_type() == TYPE_TIMESTAMPTZ)) {
+        return Status::NotSupported(
+                "Iceberg equality delete field id {} is a timestamptz_ns key in data file {} "
+                "and cannot be compared exactly at microsecond precision",
+                field_id, data_file_path);
+    }
     if (is_equality_delete_widening(delete_type, data_type)) {
         *comparison_type = remove_nullable(data_type);
         return Status::OK();

@@ -2807,6 +2807,40 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void cherryPickedAppendDoesNotPromoteDroppedKeyFromSourceParent() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema original = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.DateType.get())));
+        Schema nanos = new Schema(2, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampNanoType.withoutZone())));
+        Schema target = new Schema(3, ImmutableList.of(id));
+        Snapshot common = mockSnapshot(100L, original, null);
+        Snapshot delete = mockSnapshot(101L, original, 100L);
+        Snapshot side = mockSnapshot(102L, nanos, 100L);
+        Snapshot append = mockSnapshot(103L, target, 102L);
+        Snapshot selected = mockSnapshot(104L, target, 101L);
+        Mockito.when(selected.summary()).thenReturn(ImmutableMap.of(SnapshotSummary.SOURCE_SNAPSHOT_ID_PROP, "103"));
+        TableMetadata metadata = Mockito.mock(TableMetadata.class);
+        Mockito.when(metadata.schemas()).thenReturn(ImmutableList.of(original, nanos, target));
+        Mockito.when(metadata.schemasById()).thenReturn(ImmutableMap.of(1, original, 2, nanos, 3, target));
+        List<Snapshot> snapshots = ImmutableList.of(common, delete, side, append, selected);
+        Mockito.when(metadata.snapshots()).thenReturn(snapshots);
+        for (Snapshot snapshot : snapshots) {
+            Mockito.when(metadata.snapshot(snapshot.snapshotId())).thenReturn(snapshot);
+        }
+        TableOperations operations = Mockito.mock(TableOperations.class);
+        Mockito.when(operations.current()).thenReturn(metadata);
+        TableScan scan = Mockito.mock(TableScan.class);
+        Mockito.when(scan.snapshot()).thenReturn(selected);
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable());
+        setIcebergTable(node, new BaseTable(operations, "test"));
+        node.setTableScan(scan);
+
+        Assert.assertTrue(node.getRequiredFieldSchemaHistory(target).get().contains(nanos));
+        Assert.assertEquals(Types.DateType.get(), node.getSchemaFieldsForScan(target, ImmutableSet.of(7))
+                .get(1).type());
+    }
+
+    @Test
     public void testDroppedEqualityKeyKeepsLineageNameAndSchemaOnlyPromotion() throws Exception {
         Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
         Schema scan = new Schema(100, ImmutableList.of(id));
