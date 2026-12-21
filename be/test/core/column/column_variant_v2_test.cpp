@@ -2785,13 +2785,26 @@ TEST(ColumnVariantV2Test, TypedEnsureEncodedAllScalarMappings) {
     masked->ensure_encoded();
     validate_encoded_column(*masked);
     EXPECT_TRUE(masked->get_value_ref(1).is_null());
+}
 
-    constexpr std::array<std::string_view, 2> INVALID_UTF8_ROWS {"ok", "\xFF"};
-    constexpr std::array<uint8_t, 2> INVALID_UTF8_VISIBLE {0, 0};
-    constexpr std::array<uint8_t, 2> INVALID_UTF8_HIDDEN {0, 1};
-    EXPECT_THROW(typed_strings(INVALID_UTF8_ROWS, INVALID_UTF8_VISIBLE)->validate_typed_rows(),
-                 Exception);
-    EXPECT_NO_THROW(typed_strings(INVALID_UTF8_ROWS, INVALID_UTF8_HIDDEN)->validate_typed_rows());
+TEST(ColumnVariantV2Test, TypedStringsCheckVisibleUtf8AtConstruction) {
+    constexpr std::array<uint8_t, 2> VISIBLE {0, 0};
+    constexpr std::array<uint8_t, 2> MASKED {0, 1};
+    constexpr std::array<std::string_view, 2> INVALID {"中文abc", "\xff"};
+    // Concatenating these rows would hide the invalid boundary.
+    constexpr std::array<std::string_view, 2> SPLIT {"\xc3", "\xa9"};
+    EXPECT_THROW(typed_strings(INVALID, VISIBLE), Exception);
+    EXPECT_THROW(typed_strings(SPLIT, VISIBLE), Exception);
+
+    auto values = typed_strings(INVALID, MASKED);
+    SipHash typed_hash;
+    values->update_hash_with_value(0, typed_hash);
+    values->ensure_encoded();
+    EXPECT_EQ(values->get_value_ref(0).get_string(), StringRef("中文abc"));
+    EXPECT_TRUE(values->get_value_ref(1).is_null());
+    SipHash encoded_hash;
+    values->update_hash_with_value(0, encoded_hash);
+    EXPECT_EQ(typed_hash.get64(), encoded_hash.get64());
 }
 
 TEST(ColumnVariantV2Test, TypedRowTransformsCloneAndCow) {

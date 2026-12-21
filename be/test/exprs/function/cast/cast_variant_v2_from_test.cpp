@@ -390,6 +390,26 @@ TEST(CastVariantV2FromTest, TypedStringDropsPayloadUnderMatchingNulls) {
     EXPECT_EQ(strings.get_chars().size(), 5);
 }
 
+TEST(CastVariantV2FromTest, TypedStringDropsInvalidBytesUnderNonzeroNulls) {
+    auto values = ColumnString::create();
+    values->insert_data("ok", 2);
+    values->insert_data("\xff", 1);
+    values->insert_default();
+    auto nulls = ColumnUInt8::create();
+    constexpr std::array<uint8_t, 3> MASK {0, 2, 1};
+    nulls->get_data().insert(MASK.begin(), MASK.end());
+    ColumnPtr source = ColumnVariantV2::create_typed(
+            ColumnNullable::create(std::move(values), std::move(nulls)),
+            std::make_shared<DataTypeString>());
+
+    auto result = execute_from_variant(source, std::make_shared<DataTypeString>(), MASK.data());
+    ASSERT_TRUE(result.status.ok()) << result.status;
+    const auto& output = nullable_result(result.column);
+    EXPECT_TRUE(output.is_null_at(1));
+    EXPECT_TRUE(output.is_null_at(2));
+    EXPECT_EQ(assert_cast<const ColumnString&>(output.get_nested_column()).get_chars().size(), 2);
+}
+
 TEST(CastVariantV2FromTest, TypedStringReleasesFilteredPayload) {
     auto values = ColumnString::create();
     const std::string wide(1 << 20, 'x');

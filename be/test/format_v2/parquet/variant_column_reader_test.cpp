@@ -4296,7 +4296,7 @@ TEST(VariantColumnReaderTest, ScalarIntermediateResolvesFromItsOwnResidual) {
               5);
 }
 
-TEST(VariantColumnReaderTest, DirectStringLeafDefersUtf8Validation) {
+TEST(VariantColumnReaderTest, DirectStringLeafRejectsInvalidUtf8AtExtraction) {
     auto schema = shredded_binary_object_schema();
     schema.children.back()->children[0]->children[0]->type_descriptor.is_string_annotation = true;
 
@@ -4321,13 +4321,8 @@ TEST(VariantColumnReaderTest, DirectStringLeafDefersUtf8Validation) {
     const auto& variants = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
     ColumnPtr extracted;
     const Status status = extract_object_path(nullable, {StringRef("a")}, &extracted);
-    ASSERT_TRUE(status.ok()) << status;
-    const auto& extracted_variants = assert_cast<const ColumnVariantV2&>(
-            assert_cast<const ColumnNullable&>(*extracted).get_nested_column());
-    ASSERT_TRUE(extracted_variants.is_typed());
-    const auto& typed = assert_cast<const ColumnNullable&>(extracted_variants.typed_column());
-    EXPECT_EQ(assert_cast<const ColumnString&>(typed.get_nested_column()).get_data_at(0),
-              StringRef(invalid_utf8.data(), invalid_utf8.size()));
+    EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(extracted.get(), nullptr);
 
     // Complete Variant materialization still enforces Variant's UTF-8 requirement.
     EXPECT_THROW(static_cast<void>(variants.get_value_ref(0)), Exception);
