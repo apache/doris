@@ -1052,21 +1052,25 @@ DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTy
 }
 
 UInt32 variant_decimal_precision(const IColumn& column) {
-    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-        return variant_decimal_precision(nullable->get_nested_column());
-    }
-    if (const auto* array = check_and_get_column<ColumnArray>(column)) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    const auto& nested = nullable ? nullable->get_nested_column() : column;
+    if (const auto* array = check_and_get_column<ColumnArray>(nested)) {
         return variant_decimal_precision(array->get_data());
     }
-    const auto* decimal = check_and_get_column<ColumnDecimal128V3>(column);
+    const auto* decimal = check_and_get_column<ColumnDecimal128V3>(nested);
     if (!decimal) {
         return 0;
     }
-    // Compact builders store zero for null array elements. Measure the final unscaled
-    // values once, including any integers promoted to decimal in earlier chunks.
+    // Scale promotion can leave the payload of NULL array elements uninitialized.
+    const auto& data = decimal->get_data();
+    const auto* null_map = nullable ? nullable->get_null_map_data().data() : nullptr;
     __int128 magnitude = 0;
-    for (const auto& item : decimal->get_data()) {
-        magnitude = std::max(magnitude, item.value < 0 ? -item.value : item.value);
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (null_map && null_map[i]) {
+            continue;
+        }
+        const auto value = data[i].value;
+        magnitude = std::max(magnitude, value < 0 ? -value : value);
     }
     UInt32 precision = std::max<UInt32>(1, decimal->get_scale());
     while (magnitude > DataTypeDecimal128::get_max_digits_number(precision)) {
