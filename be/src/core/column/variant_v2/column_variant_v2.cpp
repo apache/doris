@@ -17,8 +17,6 @@
 
 #include "core/column/variant_v2/column_variant_v2.h"
 
-#include <simdutf.h>
-
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -710,23 +708,6 @@ void ColumnVariantV2::validate_typed_rows() const {
     case TYPE_IPV4:
     case TYPE_IPV6:
         return;
-    case TYPE_CHAR:
-    case TYPE_VARCHAR:
-    case TYPE_STRING: {
-        const auto& nullable = assert_cast<const ColumnNullable&>(*_typed);
-        if (has_hidden_string_bytes(nullable)) {
-            break;
-        }
-        // Stop at the first non-ASCII byte. Only ASCII is valid at every row
-        // boundary, so other strings still need the per-row UTF-8 checks below.
-        const auto& chars =
-                assert_cast<const ColumnString&>(nullable.get_nested_column()).get_chars();
-        if (simdutf::validate_ascii_with_errors(chars.raw_data(), chars.size()).error ==
-            simdutf::SUCCESS) {
-            return;
-        }
-        break;
-    }
     default:
         break;
     }

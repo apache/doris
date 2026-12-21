@@ -3227,8 +3227,8 @@ Status SegmentIterator::_convert_column_to_expected_type(ColumnId column_id) {
     if (!file_column_type->equals(*expected_type)) {
         ColumnPtr expected;
         ColumnPtr original = _current_columns[column_id]->assert_mutable()->get_ptr();
-        RETURN_IF_ERROR(variant_util::cast_column({original, file_column_type, ""}, expected_type,
-                                                  &expected));
+        RETURN_IF_ERROR(cast_segment_column(*column_desc, {original, file_column_type, ""},
+                                            expected_type, &expected));
         _current_columns[column_id] = expected->assert_mutable();
         VLOG_DEBUG << fmt::format("Convert {} from materialization type {} to {}, num_rows {}",
                                   column_desc->path_info_ptr() == nullptr

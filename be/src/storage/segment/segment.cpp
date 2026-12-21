@@ -35,6 +35,8 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
@@ -87,6 +89,23 @@
 #include "util/slice.h" // Slice
 
 namespace doris::segment_v2 {
+
+Status cast_segment_column(const TabletColumn& column, const ColumnWithTypeAndName& source,
+                           const DataTypePtr& target, ColumnPtr* result) {
+    // Materialized string leaves come from parsed Variant values. A legacy root can
+    // contain arbitrary bytes, so keep it on the validating CAST path.
+    if (source.type->get_primitive_type() == TYPE_STRING && source.type->is_nullable() &&
+        column.is_extracted_column() && !column.path_info_ptr()->get_relative_path().empty() &&
+        target->is_nullable() &&
+        typeid_cast<const DataTypeVariantV2*>(remove_nullable(target).get())) {
+        const auto& strings = assert_cast<const ColumnNullable&>(*source.column);
+        auto typed = ColumnVariantV2::create_typed(source.column, remove_nullable(source.type));
+        *result = ColumnNullable::create(
+                std::move(typed), strings.get_null_map_column().clone_resized(strings.size()));
+        return Status::OK();
+    }
+    return variant_util::cast_column(source, target, result);
+}
 
 namespace {
 
@@ -1439,7 +1458,8 @@ Status Segment::seek_and_read_by_rowid(const TabletColumn& read_column, SlotDesc
                 iterator_hint->read_by_rowids(row_ids.data(), row_ids.size(), file_storage_column));
         ColumnPtr source_ptr;
         // storage may have different type with schema, so we need to cast the column
-        RETURN_IF_ERROR(variant_util::cast_column(
+        RETURN_IF_ERROR(cast_segment_column(
+                column,
                 ColumnWithTypeAndName(file_storage_column->get_ptr(), storage_type, column.name()),
                 slot->type(), &source_ptr));
         // An empty Variant V2 destination has no representation to preserve. Adopt the cast

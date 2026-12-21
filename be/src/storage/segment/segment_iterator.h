@@ -65,6 +65,9 @@ class SharedPredicate;
 
 namespace segment_v2 {
 
+Status cast_segment_column(const TabletColumn& column, const ColumnWithTypeAndName& source,
+                           const DataTypePtr& target, ColumnPtr* result);
+
 class ColumnIterator;
 class RowRanges;
 class IndexIterator;
@@ -239,9 +242,10 @@ private:
                 RETURN_IF_ERROR(copy_column_data_by_selector(_current_columns[ordinal].get(), tmp,
                                                              sel_rowid_idx, select_size,
                                                              _opts.block_row_max));
-                RETURN_IF_ERROR(variant_util::cast_column({tmp->get_ptr(), file_column_type, ""},
-                                                          block->get_by_position(ordinal).type,
-                                                          &block->get_by_position(ordinal).column));
+                RETURN_IF_ERROR(cast_segment_column(*_schema->column(ordinal),
+                                                    {tmp->get_ptr(), file_column_type, ""},
+                                                    block->get_by_position(ordinal).type,
+                                                    &block->get_by_position(ordinal).column));
             } else {
                 MutableColumnPtr output_column =
                         block->get_by_position(ordinal).column->assert_mutable();
