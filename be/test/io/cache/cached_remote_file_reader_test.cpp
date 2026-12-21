@@ -411,7 +411,7 @@ TEST_F(AsyncCachedRemoteFileReaderTest, builds_consumed_range_writeback_context)
     EXPECT_EQ(writeback->_options.file_size, reader->size());
     EXPECT_EQ(writeback->_options.block_size, 1_mb);
     EXPECT_EQ(writeback->_options.admission_ctx.query_id, query_id);
-    EXPECT_EQ(writeback->_options.admission_ctx.cache_type, FileCacheType::TTL);
+    EXPECT_EQ(writeback->_options.admission_ctx.cache_type, FileCacheType::NORMAL);
     EXPECT_EQ(writeback->_options.admission_ctx.expiration_time, 789);
     EXPECT_EQ(writeback->_options.admission_ctx.tablet_id, 10086);
     EXPECT_TRUE(writeback->_options.admission_ctx.is_warmup);

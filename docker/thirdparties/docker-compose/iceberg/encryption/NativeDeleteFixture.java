@@ -212,12 +212,12 @@ public final class NativeDeleteFixture {
         }
     }
 
-    private static void encryptRetainedDeleteManifests(Table table) throws Exception {
+    static void encryptRetainedDeleteManifests(Table table) throws Exception {
         RewriteManifests rewrite = table.rewriteManifests();
         for (ManifestFile manifest : table.currentSnapshot().deleteManifests(table.io())) {
             String output = table.location() + "/metadata/delete-rewrite-" + UUID.randomUUID() + ".avro";
-            ManifestWriter<DeleteFile> writer = ManifestFiles.writeDeleteManifest(3,
-                    table.specs().get(manifest.partitionSpecId()),
+            ManifestWriter<DeleteFile> writer = ManifestFiles.writeDeleteManifest(
+                    ((HasTableOperations) table).operations().current().formatVersion(), table.specs().get(manifest.partitionSpecId()),
                     table.encryption().encrypt(table.io().newOutputFile(output)), null);
             try (writer; ManifestReader<DeleteFile> reader = ManifestFiles.readDeleteManifest(
                     manifest, table.io(), table.specs())) {

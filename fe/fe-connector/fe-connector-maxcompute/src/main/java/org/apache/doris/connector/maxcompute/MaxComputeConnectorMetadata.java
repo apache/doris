@@ -508,6 +508,10 @@ public class MaxComputeConnectorMetadata implements ConnectorMetadata {
         if (partitionSpec == null) {
             return names;
         }
+        // The connector receives only partition fields, so accepting values would silently discard them.
+        if (partitionSpec.hasExplicitPartitionValues()) {
+            throw new DorisConnectorException("MaxCompute does not support explicit partition definitions");
+        }
         for (ConnectorPartitionField field : partitionSpec.getFields()) {
             if (!"identity".equalsIgnoreCase(field.getTransform())) {
                 throw new DorisConnectorException(

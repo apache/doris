@@ -92,6 +92,25 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
         stmt_read.setByte(1, (byte) 2)
         qe_stmt_read1_2 stmt_read
 
+        // Check the metadata before execution: clients can cache these column definitions at prepare time.
+        stmt_read = prepareStatement """select k2 as first_alias, k3, k2 + 1 as expr_alias, k2 as second_alias
+            from tbl_prepared_stmt_metadata where k1 = ? order by k1"""
+        md = stmt_read.getMetaData()
+        assertEquals(4, md.getColumnCount())
+        assertEquals(["first_alias", "k3", "expr_alias", "second_alias"],
+                (1..4).collect { md.getColumnLabel(it) })
+        assertEquals("k2", md.getColumnName(1))
+        assertEquals("k3", md.getColumnName(2))
+        assertEquals("k2", md.getColumnName(4))
+        assertEquals("SMALLINT", md.getColumnTypeName(1))
+        assertEquals("INT", md.getColumnTypeName(2))
+        assertEquals("SMALLINT", md.getColumnTypeName(4))
+        stmt_read.setByte(1, (byte) 2)
+        qe_stmt_read_alias_first stmt_read
+        stmt_read.setByte(1, (byte) 3)
+        qe_stmt_read_alias_second stmt_read
+        stmt_read.close()
+
         //        stmt_read = prepareStatement "select * from tbl_prepared_stmt_metadata WHERE `k1` > 0 order by k1 limit ?"
         //        md = stmt_read.getMetaData()
         //        columnCount = md.getColumnCount()

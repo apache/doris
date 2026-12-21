@@ -18,6 +18,7 @@
 package org.apache.doris.connector.cache;
 
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -28,9 +29,37 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 class MetaCacheRetentionTest {
+    @Test
+    void differentAccessTtlsShareOneCacheAndResetOnReadAndReplacement() {
+        AtomicLong clock = new AtomicLong();
+        ScopePath path = ScopePath.table("db", "table");
+        try (ScopedMetaCacheRegistry registry = new ScopedMetaCacheRegistry();
+                ScopedMetaCache<String, Long> cache = new ScopedMetaCache<>(
+                        registry, "schema", CacheSpec.of(true, 60, 10), clock::get,
+                        null, null, null, null, () -> { }, () -> { }, () -> { },
+                        null, null, value -> true, Long::longValue)) {
+            cache.put("short", path, 2L);
+            cache.put("long", path, 60L);
+            cache.put("unbounded", path, -1L);
+            clock.set(TimeUnit.SECONDS.toNanos(1));
+            Assertions.assertEquals(2L, cache.getIfPresent("short", path));
+            clock.set(TimeUnit.MILLISECONDS.toNanos(2500));
+            Assertions.assertEquals(2L, cache.getIfPresent("short", path));
+            clock.set(TimeUnit.SECONDS.toNanos(5));
+            Assertions.assertNull(cache.getIfPresent("short", path));
+            Assertions.assertEquals(60L, cache.getIfPresent("long", path));
+            cache.put("long", path, 1L);
+            clock.set(TimeUnit.SECONDS.toNanos(7));
+            Assertions.assertNull(cache.getIfPresent("long", path));
+            clock.set(TimeUnit.HOURS.toNanos(1));
+            Assertions.assertEquals(-1L, cache.getIfPresent("unbounded", path));
+        }
+    }
+
     private static CacheSpec spec(boolean weighted) {
         return weighted ? CacheSpec.ofWeight(true, 60, 10, 10000) : CacheSpec.of(true, 60, 10);
     }

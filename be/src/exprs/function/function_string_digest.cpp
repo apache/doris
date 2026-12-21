@@ -125,12 +125,9 @@ private:
                 }
                 digest.update(data_ref.data, data_ref.size);
             }
-            if constexpr (std::is_same_v<Impl, MD5Sum>) {
-                if (!digest.digest()) {
-                    return Status::InternalError("MD5 calculation failed");
-                }
-            } else {
-                digest.digest();
+            digest.digest();
+            if (digest.hex().empty()) {
+                return Status::InternalError("{} calculation failed", Impl::name);
             }
             StringOP::push_value_string(digest.hex(), i, res_data, res_offset);
         }

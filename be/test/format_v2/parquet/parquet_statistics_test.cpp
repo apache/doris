@@ -154,7 +154,8 @@ public:
             : BloomInExpr(probe, hybrid_set_from_fields(probe->data_type(), values)) {}
 
     BloomInExpr(VExprSPtr probe, std::shared_ptr<HybridSetBase> values)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _values(std::move(values)) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::IN_PRED),
+              _values(std::move(values)) {
         add_child(std::move(probe));
     }
 
@@ -183,7 +184,7 @@ private:
 class BloomEqExpr final : public VExpr {
 public:
     BloomEqExpr(int column_id, DataTypePtr data_type, Field value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot(VSlotRef::create_shared(0, column_id, -1, std::move(data_type), "c0")),
               _value(std::move(value)) {}
 
@@ -216,7 +217,7 @@ public:
     enum class Mode { EQ, IN, NE, GT, GE, REVERSED_LT, REVERSED_LE, NOT_IN };
 
     MetadataFloatingEqualityExpr(int column_id, DataTypePtr data_type, Field nan_value, Mode mode)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot(VSlotRef::create_shared(0, column_id, -1, data_type, "c0")),
               _nan_literal(VLiteral::create_shared(create_texpr_node_from(
                       nan_value, remove_nullable(data_type)->get_primitive_type(), 0, 0))),
@@ -301,7 +302,7 @@ private:
 class MetadataAccessorExpr final : public VExpr {
 public:
     MetadataAccessorExpr(DataTypePtr result_type, VExprSPtr parent, VExprSPtr selector)
-            : VExpr(std::move(result_type), false) {
+            : VExpr(std::move(result_type), TExprNodeType::FUNCTION_CALL) {
         _fn.name.function_name = "element_at";
         add_child(std::move(parent));
         add_child(std::move(selector));
@@ -321,7 +322,7 @@ private:
 class MetadataArrayContainsExpr final : public VExpr {
 public:
     MetadataArrayContainsExpr(DataTypePtr array_type, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL) {
         _fn.name.function_name = "array_contains";
         add_child(VSlotRef::create_shared(0, 0, -1, std::move(array_type), "items"));
         add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
@@ -353,7 +354,7 @@ private:
 
 class DictionaryStringInExpr final : public VExpr {
 public:
-    DictionaryStringInExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    DictionaryStringInExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     const std::string& expr_name() const override { return _expr_name; }
 
@@ -377,7 +378,7 @@ private:
 class MetadataInt32GreaterThanExpr final : public VExpr {
 public:
     explicit MetadataInt32GreaterThanExpr(int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(value) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE), _value(value) {
         _fn.name.function_name = "gt";
         add_child(VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "c0"));
         add_child(VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
@@ -411,7 +412,7 @@ private:
 
 class MetadataIsNullExpr final : public VExpr {
 public:
-    MetadataIsNullExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    MetadataIsNullExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL) {}
 
     const std::string& expr_name() const override { return _expr_name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -435,7 +436,7 @@ private:
 class MetadataSlotInt32GreaterThanExpr final : public VExpr {
 public:
     MetadataSlotInt32GreaterThanExpr(int slot_index, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _slot_index(slot_index),
               _value(value) {}
 
@@ -470,7 +471,7 @@ private:
 class MetadataBoundsProbeExpr final : public VExpr {
 public:
     explicit MetadataBoundsProbeExpr(bool require_false_boolean = false)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _require_false_boolean(require_false_boolean) {}
 
     const std::string& expr_name() const override { return _expr_name; }
@@ -503,9 +504,7 @@ class VariantPathTestExpr final : public VExpr {
 public:
     VariantPathTestExpr(std::string name, DataTypePtr type,
                         TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL)
-            : VExpr(std::move(type), false), _name(std::move(name)) {
-        set_node_type(node_type);
-    }
+            : VExpr(std::move(type), node_type), _name(std::move(name)) {}
 
     const std::string& expr_name() const override { return _name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -626,7 +625,7 @@ VExprContextSPtr variant_path_string_gt_conjunct(std::string literal_value) {
 
 class UnsafeMetadataExpr final : public VExpr {
 public:
-    UnsafeMetadataExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+    UnsafeMetadataExpr() : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE) {}
 
     const std::string& expr_name() const override { return _expr_name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
@@ -2830,7 +2829,9 @@ TEST(NativeParquetStatisticsTest, DateInteriorLeapDayInvalidatesPhysicalNullStat
 class DateStatisticsPredicate final : public VExpr {
 public:
     explicit DateStatisticsPredicate(bool is_null, int slot = 0)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _is_null(is_null), _slot(slot) {}
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
+              _is_null(is_null),
+              _slot(slot) {}
     const std::string& expr_name() const override { return _name; }
     Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
                                ColumnPtr&) const override {

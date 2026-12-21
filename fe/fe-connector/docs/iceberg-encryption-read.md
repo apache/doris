@@ -26,6 +26,7 @@ The read matrix is:
 | Catalog | HMS or REST with the SDK standard encryption manager and an operator-configured KMS | Both use the same native reader, protected transport and per-file validation |
 | Table format | Iceberg v3 and v4 | Other versions are rejected for encrypted reads |
 | Parquet data and legacy delete files | `AES_GCM_V1` and `AES_GCM_CTR_V1`, encrypted or signed plaintext footer | Independent data, position-delete and equality-delete keys; optional independent column keys |
+| Avro data and legacy delete files | SDK AGS1 authenticated streams | Independent AES-128/192/256 data, position-delete and equality-delete keys; trusted ciphertext size and logical OCF ranges |
 | Puffin deletion vectors | SDK AGS1 authenticated streams, v3 and v4 | Logical byte ranges, independent file keys and shared Puffin files |
 | Manifest/list files | SDK-managed encrypted Avro and Parquet manifests; encrypted Avro manifest lists | V4 relative descriptors preserve their encryption chain; no plaintext fallback |
 | Metadata tables | FE-authenticated, bounded detached rows | File-key metadata is removed before JNI serialization; `$position_deletes` retains the native reader |
@@ -44,8 +45,8 @@ files. File format, algorithm, key metadata and AAD must be validated on the
 actual data/delete tasks. Imported files with per-file keys but no table-level
 declaration still pass the full deployment, HMS/REST v3/v4 and standard-manager check
 when encountered. Unsupported encrypted file formats fail explicitly. Encrypted
-Avro data and encrypted ORC data remain unsupported. Plaintext ORC data with
-encrypted Parquet deletes or Puffin DVs uses protected transport and physical COUNT.
+ORC data remains unsupported. Plaintext Avro or ORC data with encrypted
+Parquet/Avro deletes or Puffin DVs uses protected transport and physical COUNT.
 
 ## Failure classification
 

@@ -201,7 +201,7 @@ int64_t counter_value(RuntimeProfile* profile, const std::string& name) {
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
     NullableIntGreaterThanExpr(size_t block_position, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _value(value) {}
 
@@ -243,7 +243,7 @@ private:
 class StructIntChildGreaterThanExpr final : public VExpr {
 public:
     StructIntChildGreaterThanExpr(size_t block_position, size_t child_index, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _child_index(child_index),
               _value(value) {}
@@ -346,7 +346,7 @@ TEST_F(TextV2ReaderTest, SchemaUsesSlotTypesAndColumnIdxs) {
 
 // Scenario: FE slot types for Hive text are table target types. CHAR/VARCHAR length is not stored
 // in the text file, so the file schema must expose bounded strings as unbounded STRING. Otherwise
-// TableReader believes the file value already satisfies the table length and skips truncation.
+// NativeTableReader believes the file value already satisfies the table length and skips truncation.
 TEST_F(TextV2ReaderTest, SchemaTreatsCharVarcharSlotsAsUnboundedFileStrings) {
     auto slots = build_char_varchar_slots(&_pool);
     auto reader = create_reader(_file_path, &_params, slots, &_state, &_profile);
@@ -706,7 +706,7 @@ TEST_F(TextV2ReaderTest, EmptyFileLocalProjectionStillReportsRows) {
     EXPECT_FALSE(eof);
 }
 
-// Scenario: stream load/http_stream text input is not backed by a filesystem. If TableReader fails
+// Scenario: stream load/http_stream text input is not backed by a filesystem. If NativeTableReader fails
 // to preserve the stream load id, the v2 reader should report that directly instead of calling the
 // generic FileFactory path and returning "unsupported file reader type: 2".
 TEST_F(TextV2ReaderTest, StreamInputRequiresLoadIdBeforeOpeningPipe) {
@@ -1021,7 +1021,7 @@ TEST_F(TextV2ReaderTest, NonFirstCompressedSplitReturnsError) {
     EXPECT_FALSE(reader->open(request).ok());
 }
 
-// Scenario: FileScanRequest is a TableReader-to-FileReader contract. Unknown TEXT ordinals,
+// Scenario: FileScanRequest is a NativeTableReader-to-FileReader contract. Unknown TEXT ordinals,
 // out-of-range block positions, and sparse block-position maps must fail during reader open.
 TEST_F(TextV2ReaderTest, InvalidScanRequestReturnsError) {
     {

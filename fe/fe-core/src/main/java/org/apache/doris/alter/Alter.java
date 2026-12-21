@@ -276,6 +276,7 @@ public class Alter {
                     "Can not set UNIQUE KEY table that enables Merge-On-write"
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
+            ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, currentStoragePolicy);
             olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
@@ -709,6 +710,8 @@ public class Alter {
                 OlapTable olapTable = (OlapTable) tableIf;
                 checkModifyPartitionStoragePolicyResource(
                         olapTable, partitionNames, properties, clause.isTempPartition());
+                ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, partitionNames,
+                        properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
                 ((SchemaChangeHandler) schemaChangeHandler).updatePartitionsProperties(
                         db, tableName, partitionNames, properties);
                 olapTable.writeLockOrDdlException();

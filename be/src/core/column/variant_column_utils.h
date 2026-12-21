@@ -39,4 +39,7 @@ bool is_variant_sparse_row_sorted(const ColumnString& sparse_paths, size_t start
 // readers share this rule when deciding whether a materialized nested value contributes a path.
 bool is_variant_jsonb_value_semantically_empty(const JsonbValue* value);
 
+// Appending a different physical type would interpret another column's memory as Variant V2.
+[[noreturn]] void throw_incompatible_variant_layout();
+
 } // namespace doris

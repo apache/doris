@@ -26,6 +26,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "exec/operator/operator.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/schema_table_descriptor.h"
 #include "util/string_util.h"
 
 namespace doris {

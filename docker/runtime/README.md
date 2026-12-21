@@ -39,14 +39,17 @@ bash docker/runtime/docker-build-ubi9.sh -v 4.1.5
 
 The script downloads the archive and its SHA512 checksum over HTTPS, verifies
 the archive before extracting it, builds the base, and passes that same base
-image to each component build. A checksum failure stops the build. The host
+image to each component build. A checksum failure stops the build. A download
+that stays below 1 KiB/s for 60 seconds is retried and continues the partial
+`.part` file, also in a later run. The host
 needs Docker with BuildKit, Bash, curl, tar, and either sha512sum or shasum.
 
 The default working directories are `output/runtime-images/ubuntu26.04/` and
 `output/runtime-images/ubi9/`. Extracted build
 contexts are temporary and are removed on exit; source resource directories
 are not modified. The downloaded archive and component image inspection JSON
-are retained there. Output tags remain `doris.fe:<version>`,
+are retained there; each inspection record is named after its image, for
+example `doris.be-4.1.5-arm64.image.json`. Output tags remain `doris.fe:<version>`,
 `doris.be:<version>` and `doris.ms:<version>`. Releases without MS build only
 FE and BE. UBI tags append `-ubi9`, for example `doris.be:4.1.5-ubi9`, so
 building both distributions does not overwrite either image family.
@@ -145,6 +148,16 @@ Do not use `--pull` on a component build that consumes a locally built base.
   them from the pinned doris-operator source. For `dorisctl preflight`, use the
   standalone CLI from the Operator release that matches the target CRDs and
   controller.
+
+## Running FE and BE with docker run or docker compose
+
+Without Kubernetes, the FE and BE images start through `init_fe.sh` and
+`entry_point.sh`, which register the node from `FE_SERVERS`, `FE_ID` and
+`BE_ADDR`. When these addresses are host names, such as compose service names,
+the cluster runs in FQDN mode, and no container IP has to be pinned.
+`FE_CONFIG_EXTRA`, `BE_CONFIG_EXTRA` and `FE_HEAP` set configuration from the
+environment. For a three-FE, three-BE compose file and its details, see
+[docker-compose-demo/build-cluster](docker-compose-demo/build-cluster/README.md).
 
 ## Running FE, BE and Meta Service without root
 

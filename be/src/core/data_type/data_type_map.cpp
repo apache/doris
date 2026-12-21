@@ -18,6 +18,7 @@
 #include "core/data_type/data_type_map.h"
 
 #include <ctype.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
@@ -157,5 +158,15 @@ void DataTypeMap::to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* sc
     key_type->to_protobuf(ptype);
     value_type->to_protobuf(ptype);
 }
+
+#ifdef BE_TEST
+void DataTypeMap::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    node.type = TTypeNodeType::MAP;
+    node.contains_nulls.push_back(key_type->is_nullable());
+    node.contains_nulls.push_back(value_type->is_nullable());
+    key_type->to_thrift(thrift_type);
+    value_type->to_thrift(thrift_type);
+}
+#endif
 
 } // namespace doris
