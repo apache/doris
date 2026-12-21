@@ -20,6 +20,7 @@ package org.apache.doris.planner;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.filesystem.FileSystemUtil;
 import org.apache.doris.thrift.TTVFTableSink;
 
 import org.junit.jupiter.api.Assertions;
@@ -54,6 +55,8 @@ class TVFTableSinkTest {
     @ParameterizedTest
     @CsvSource({
             "hdfs://nn:8020, data/out_, hdfs://nn:8020",
+            "hdfs://[2001:db8::10]:8020, data/out_, hdfs://[2001:db8::10]:8020",
+            "hdfs://[2001:db8::10]:8020, /data/report #1_%, hdfs://[2001:db8::10]:8020",
             "jfs://volume, data/out_, jfs://volume",
             "jfs://volume, /data/out_, jfs://volume",
             "jfs://volume/, /data/out_, jfs://volume/",
@@ -88,6 +91,7 @@ class TVFTableSinkTest {
         String prefix = expectedRoot.endsWith("/") ? expectedRoot : expectedRoot + "/";
         String fileName = path.substring(path.lastIndexOf('/') + 1);
         Assertions.assertEquals(prefix + "data/" + fileName, thrift.getFilePath());
+        Assertions.assertEquals(prefix + "data/", FileSystemUtil.extractParentDirectory(thrift.getFilePath()));
     }
 
     @Test

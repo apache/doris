@@ -66,6 +66,7 @@ class HadoopClientOptionsTest {
             "cluster.linkMergeSlash, 'hdfs://nn/root,2026'",
             "cluster.linkRegex.^/warehouse/(?<dir>[^/]+), hdfs://nn/data/${dir}",
             "cluster.linkRegex.^/warehouse/(.*), hdfs://nn/data/$1",
+            "cluster.linkMerge./data, 'hdfs://one/data,,hdfs://two/data,'",
             "cluster.linkNfly.minReplication=2./data, 'hdfs://one/data,hdfs://two/data'"
     })
     void preservesViewFsMountSyntax(String suffix, String value) {
@@ -80,6 +81,8 @@ class HadoopClientOptionsTest {
             "cluster.link./data.homedir, relative",
             "cluster.linkRegex.^/warehouse/(.*), relative/$1",
             "cluster.linkNfly.minReplication=2./data, 'hdfs://one/data,relative'",
+            "cluster.linkNfly.minReplication=2./data, ',,'",
+            "cluster.linkMerge./data, 'hdfs://one/data,,relative,'",
             "cluster.linkFallback, relative",
             "cluster.linkMergeSlash, relative"
     })
@@ -154,10 +157,28 @@ class HadoopClientOptionsTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"hdfs:///", "jfs:///", "oss:///"})
+    @ValueSource(strings = {"hdfs:///", "jfs:///", "oss:///", " hdfs:/// "})
     void requiresAuthorityForOtherDefaultFilesystems(String defaultFs) {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> HadoopClientOptions.forStatement(Map.of("fs.defaultFS", defaultFs)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "fs.defaultFS, fs.defaultFS, hdfs://nn:8020",
+            "BROKER.FS.DEFAULTFS, broker.fs.defaultFS, viewfs://Reporting/",
+            "oss.hdfs.fs.defaultFS, oss.hdfs.fs.defaultFS, oss://bucket"
+    })
+    void trimsTypedDefaultFilesystems(String key, String expectedKey, String root) {
+        Map<String, String> input = Map.of(key, " " + root + " ", "file_path", "data/out_ ");
+        Assertions.assertEquals(Map.of(expectedKey, root, "file_path", "data/out_ "),
+                HadoopClientOptions.forStatement(input));
+    }
+
+    @Test
+    void selectsViewFsTableFromPaddedDefaultFilesystem() {
+        Assertions.assertEquals("Reporting", HadoopClientOptions.viewFsTable(
+                Map.of("FS.DEFAULTFS", " viewfs://Reporting/ ")));
     }
 
     @Test

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.StringTokenizer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -140,7 +141,7 @@ public final class HadoopClientOptions {
             if (!path && !"fs.defaultFS".equalsIgnoreCase(name) && !"broker.fs.defaultFS".equalsIgnoreCase(name)) {
                 continue;
             }
-            Matcher authority = VIEWFS_AUTHORITY.matcher(option.getValue());
+            Matcher authority = VIEWFS_AUTHORITY.matcher(path ? option.getValue() : option.getValue().trim());
             if (authority.find()) {
                 if (path) {
                     return authority.group(1);
@@ -184,8 +185,13 @@ public final class HadoopClientOptions {
                 return true;
             case "linkMerge":
             case "linkNfly":
-                for (String target : value.split(",", -1)) {
-                    if (remoteUri(target.trim(), HDFS_SCHEMES) == null) {
+                // Hadoop's StringUtils.getStrings ignores empty fields between delimiters.
+                StringTokenizer targets = new StringTokenizer(value, ",");
+                if (!targets.hasMoreTokens()) {
+                    return false;
+                }
+                while (targets.hasMoreTokens()) {
+                    if (remoteUri(targets.nextToken().trim(), HDFS_SCHEMES) == null) {
                         return false;
                     }
                 }
@@ -221,6 +227,7 @@ public final class HadoopClientOptions {
                 name = broker ? "broker." + key : key;
             }
             if (lower.equals("fs.defaultfs") || lower.equals("oss.hdfs.fs.defaultfs")) {
+                value = value.trim();
                 URI uri = remoteUri(value, REMOTE_SCHEMES);
                 if (uri == null || (uri.getRawAuthority() == null && !"viewfs".equalsIgnoreCase(uri.getScheme()))) {
                     throw new IllegalArgumentException("Default filesystem must have a remote scheme and authority"

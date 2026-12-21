@@ -237,6 +237,13 @@ public class TVFTableSink extends DataSink {
             String defaultFs = adapter.getBackendConfigProperties().get("fs.defaultFS");
             if (StringUtils.isNotBlank(defaultFs)) {
                 filePath = Location.of(defaultFs).resolve(filePath).uri();
+                // The HDFS normalizer encodes IPv6 brackets and mistakes the NameNode for a directory.
+                // Validate the bound root separately so the writer and cleanup keep the literal path.
+                if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")
+                        && adapter.getSpiProperties().getSupportedSchemes().contains("hdfs")
+                        && HadoopClientOptions.isRemoteHadoopUri(defaultFs)) {
+                    return filePath;
+                }
             }
         }
         if (adapter.getType() == StorageTypeId.OSS_HDFS) {

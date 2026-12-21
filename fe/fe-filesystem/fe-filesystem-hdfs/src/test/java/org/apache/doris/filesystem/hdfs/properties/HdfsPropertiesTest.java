@@ -77,6 +77,17 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void preservesNflyTargetsWithTrailingCommaInViewFsResource() {
+        String prefix = "fs.viewfs.mounttable.reporting.";
+        Map<String, String> resource = Map.of(
+                "fs.defaultFS", "viewfs://reporting/",
+                prefix + "linkFallback", "hdfs://nn1:8020/shared",
+                prefix + "linkNfly.minReplication=2./warehouse", "hdfs://nn1:8020/data,hdfs://nn2:8020/data,");
+        Map<String, String> resolved = resolve(resource);
+        resource.forEach((key, value) -> Assertions.assertEquals(value, resolved.get(key)));
+    }
+
+    @Test
     void rejectsUnrecognizedViewFsImplementations() {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> resolve(Map.of("fs.hdfs.impl", "test.Unconfigured")));
