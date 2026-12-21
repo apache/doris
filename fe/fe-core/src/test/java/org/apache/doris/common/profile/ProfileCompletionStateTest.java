@@ -194,6 +194,27 @@ public class ProfileCompletionStateTest {
     }
 
     @Test
+    public void renderingDoesNotWaitForProfileMonitor() throws Exception {
+        Profile profile = profile();
+        ExecutionProfile execution = profile.getExecutionProfiles().get(0);
+        execution.addFragmentBackend(new PlanFragmentId(0), 1L);
+        profile.markQueryFinished();
+        report(execution, "127.0.0.1", true);
+        ExecutorService renderer = Executors.newSingleThreadExecutor();
+        try {
+            // Profile state is guarded by a private lock, independent of the public monitor.
+            synchronized (profile) {
+                Future<String> rendered = renderer.submit(profile::getProfileByLevel);
+                Assert.assertTrue(rendered.get(10, TimeUnit.SECONDS)
+                        .contains("Profile Completion State: COMPLETE"));
+            }
+        } finally {
+            renderer.shutdownNow();
+            Assert.assertTrue(renderer.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     public void persistsTerminalStateBeforeReleasingReports() throws Exception {
         for (boolean complete : new boolean[] {false, true}) {
             Profile profile = profile();
