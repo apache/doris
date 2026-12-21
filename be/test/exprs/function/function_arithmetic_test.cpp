@@ -448,6 +448,8 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
             EXPECT_FALSE(res.is_null_at(0));
             EXPECT_DOUBLE_EQ(res_data[0], 1.5);
             EXPECT_TRUE(res.is_null_at(1));
+            // A hidden NaN must be replaced before taking the remainder.
+            EXPECT_DOUBLE_EQ(res_data[1], 0.0);
             EXPECT_TRUE(res.is_null_at(2));
         }
 

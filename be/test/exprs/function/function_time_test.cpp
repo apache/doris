@@ -2259,7 +2259,7 @@ TEST(VTimestampFunctionsTest, months_between_null_payload_test) {
     // nullable round_off.
     {
         auto date1_nested = ColumnHelper::create_column<DataTypeDateV2>(
-                {d_2020_02_01, d_bad_m15, d_2020_01_01, d_2020_02_01, d_bad_m13, d_2020_03_15});
+                {d_2020_02_01, d_bad_m15, d_2020_01_01, d_2020_03_15, d_bad_m13, d_2020_03_15});
         ColumnPtr date1_col = ColumnNullable::create(
                 date1_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 0, 1, 0}));
         auto date2_col = ColumnHelper::create_nullable_column<DataTypeDateV2>(
@@ -2284,6 +2284,8 @@ TEST(VTimestampFunctionsTest, months_between_null_payload_test) {
         EXPECT_TRUE(res.is_null_at(1));
         EXPECT_TRUE(res.is_null_at(2));
         EXPECT_TRUE(res.is_null_at(3));
+        // The hidden true flag must become false. Whole months would hide rounding.
+        EXPECT_NEAR(res_data[3], 2.0 + 14.0 / 31.0, 1e-12);
         EXPECT_TRUE(res.is_null_at(4));
         EXPECT_FALSE(res.is_null_at(5));
         EXPECT_NEAR(res_data[5], 2.0 + 14.0 / 31.0, 1e-12);
