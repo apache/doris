@@ -314,6 +314,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
         return st;
     }
 
+    // Every inner match retains its probe key, even when a probe row matches many build rows.
+    if (_join_op == TJoinOp::INNER_JOIN && !temp_block.empty()) {
+        temp_block.set_applied_runtime_filters(local_state._probe_block.applied_runtime_filters());
+    }
     local_state._estimate_memory_usage += temp_block.allocated_bytes();
     // if left_semi_direct_return is true,
     // here does not increase the output rows count(just same as `_probe_block`'s rows count).

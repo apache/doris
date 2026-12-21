@@ -47,6 +47,7 @@
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/partitioned_hash_join_probe_operator.h"
+#include "exec/operator/operator_helper.h"
 #include "exec/pipeline/shared_state.h"
 #include "exec/sort/sort_block.h"
 #include "exprs/vslot_ref.h"
@@ -141,11 +142,21 @@ public:
         int64_t limit {-1};
     };
 
-    // NOLINTNEXTLINE(readability-function-*)
     void run_test(const JoinParams& join_params, const std::vector<TPrimitiveType::type>& key_types,
                   const std::vector<bool>& left_keys_nullable,
                   const std::vector<bool>& right_keys_nullable, std::vector<Block>& build_blocks,
                   std::vector<Block>& probe_blocks, Block& output_block) {
+        run_join(_helper, join_params, key_types, left_keys_nullable, right_keys_nullable,
+                 build_blocks, probe_blocks, output_block);
+    }
+
+    // NOLINTNEXTLINE(readability-function-*)
+    static void run_join(HashJoinTestHelper& _helper, const JoinParams& join_params,
+                         const std::vector<TPrimitiveType::type>& key_types,
+                         const std::vector<bool>& left_keys_nullable,
+                         const std::vector<bool>& right_keys_nullable,
+                         std::vector<Block>& build_blocks, std::vector<Block>& probe_blocks,
+                         Block& output_block) {
         auto tnode = _helper.create_test_plan_node(
                 join_params.join_op_type, key_types, left_keys_nullable, right_keys_nullable,
                 join_params.is_mark_join, join_params.mark_join_conjuncts_size,
@@ -415,6 +426,32 @@ TEST_F(HashJoinProbeOperatorTest, ClassifiesPreparedResidualAndMarkPredicates) {
             EXPECT_EQ(residual_blocks || mark_blocks, partitioned_probe.is_blockable(&outer_state));
         }
     }
+}
+
+TEST_F(HashJoinProbeOperatorTest, InnerJoinPreservesProbeFilterOnDuplicateMatches) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1, 1, 2})};
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 2, 3})};
+    build.front().set_applied_runtime_filters({2});
+    probe.front().set_applied_runtime_filters({5});
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({TJoinOp::INNER_JOIN}, {TPrimitiveType::BIGINT}, {false},
+                                     {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+
+    const std::vector<int64_t> upper_keys {1, 2, 3};
+    std::vector<Block> upper_probe(1);
+    ASSERT_NO_FATAL_FAILURE(OperatorHelper::check_exchange_filter(output, 0, upper_keys, 3, 3,
+                                                                  &upper_probe.front()));
+    HashJoinTestHelper upper;
+    upper.SetUp();
+    std::vector<Block> upper_build {ColumnHelper::create_block<DataTypeInt64>(upper_keys)};
+    Block result;
+    ASSERT_NO_FATAL_FAILURE(run_join(upper, {TJoinOp::INNER_JOIN}, {TPrimitiveType::BIGINT},
+                                     {false}, {false}, upper_build, upper_probe, result));
+    EXPECT_TRUE(ColumnHelper::block_equal_with_sort(
+            result, ColumnHelper::create_block<DataTypeInt64>({1, 1, 2}, {1, 1, 2})));
+    upper.TearDown();
 }
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoin) {
@@ -749,12 +786,15 @@ TEST_F(HashJoinProbeOperatorTest, FullOuterJoin) {
     probe_block.insert(
             ColumnHelper::create_column_with_name<DataTypeString>({"a", "b", "c", "d", "e"}));
 
+    // Unmatched build rows have no corresponding probe key.
+    probe_block.set_applied_runtime_filters({1});
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
     run_test({TJoinOp::FULL_OUTER_JOIN}, {TPrimitiveType::INT, TPrimitiveType::STRING},
              {true, false}, {false, true}, build_blocks, probe_blocks, output_block);
 
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 0);
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
     ASSERT_EQ(output_block.rows(), 8);
