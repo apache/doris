@@ -30,6 +30,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -49,53 +50,74 @@ final class IcebergPuffinStatistics {
             if (files.isEmpty()) {
                 return ConnectorSnapshotStatistics.EMPTY;
             }
-            Map<Long, StatisticsFile> bySnapshot = new HashMap<>();
-            for (StatisticsFile file : files) {
-                bySnapshot.put(file.snapshotId(), file);
-            }
-            // A replace rewrites files without changing the rows. Any other operation breaks inheritance.
-            Map<Long, Long> sourceTimes = new HashMap<>();
-            StatisticsFile nearest = null;
-            for (Snapshot current = snapshot; current != null; current = table.snapshot(current.parentId())) {
-                if (sourceTimes.put(current.snapshotId(), current.timestampMillis()) != null) {
-                    return ConnectorSnapshotStatistics.EMPTY;
-                }
-                if (nearest == null) {
-                    nearest = bySnapshot.get(current.snapshotId());
-                }
-                if (!DataOperations.REPLACE.equals(current.operation()) || current.parentId() == null) {
-                    break;
-                }
-            }
-            if (nearest == null) {
-                return ConnectorSnapshotStatistics.EMPTY;
-            }
             Map<Integer, ColumnNdv> ndvs = new HashMap<>();
-            for (BlobMetadata blob : nearest.blobMetadata()) {
-                if (!StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1.equals(blob.type())
-                        || blob.fields().size() != 1) {
-                    continue;
-                }
-                // A writer can copy a sketch into a newer file. Only its own source dates the estimate.
-                Long timestamp = sourceTimes.get(blob.sourceSnapshotId());
-                String value = blob.properties().get("ndv");
-                if (timestamp == null || value == null) {
-                    continue;
-                }
-                try {
-                    long ndv = Long.parseLong(value);
-                    if (ndv > 0) {
-                        ndvs.put(blob.fields().get(0), new ColumnNdv(ndv, timestamp));
+            // Most pins cannot inherit. Looking up just this file also keeps refs-only REST history lazy:
+            // resolving an unreferenced parent would fetch the entire snapshot list.
+            if (!DataOperations.REPLACE.equals(snapshot.operation()) || snapshot.parentId() == null
+                    || !IcebergCacheSizeEstimator.areSnapshotsLoaded(table)) {
+                for (StatisticsFile file : files) {
+                    if (file.snapshotId() == snapshot.snapshotId()) {
+                        collect(file, Map.of(snapshot.snapshotId(), snapshot.timestampMillis()), ndvs);
+                        break;
                     }
-                } catch (NumberFormatException ignored) {
-                    // Ignore a malformed optional property without losing other columns.
                 }
+            } else {
+                collectRewrites(table, snapshot, files, ndvs);
             }
             return ndvs.isEmpty() ? ConnectorSnapshotStatistics.EMPTY
                     : new ConnectorSnapshotStatistics(IcebergConnectorMetadata.computeRowCount(snapshot), ndvs);
         } catch (RuntimeException e) {
             LOG.debug("Cannot read optional statistics for snapshot {}", snapshot.snapshotId(), e);
             return ConnectorSnapshotStatistics.EMPTY;
+        }
+    }
+
+    private static void collectRewrites(Table table, Snapshot snapshot, List<StatisticsFile> files,
+            Map<Integer, ColumnNdv> ndvs) {
+        // Keep only the data-preserving chain, newest first. The first data change ends inheritance.
+        Map<Long, Long> sourceTimes = new LinkedHashMap<>();
+        for (Snapshot current = snapshot; current != null; current = table.snapshot(current.parentId())) {
+            if (sourceTimes.put(current.snapshotId(), current.timestampMillis()) != null) {
+                return;
+            }
+            if (!DataOperations.REPLACE.equals(current.operation()) || current.parentId() == null) {
+                break;
+            }
+        }
+        Map<Long, StatisticsFile> eligible = new HashMap<>();
+        for (StatisticsFile file : files) {
+            if (sourceTimes.containsKey(file.snapshotId())) {
+                eligible.put(file.snapshotId(), file);
+            }
+        }
+        for (Long id : sourceTimes.keySet()) {
+            StatisticsFile file = eligible.get(id);
+            if (file != null) {
+                collect(file, sourceTimes, ndvs);
+            }
+        }
+    }
+
+    private static void collect(StatisticsFile file, Map<Long, Long> sourceTimes, Map<Integer, ColumnNdv> ndvs) {
+        for (BlobMetadata blob : file.blobMetadata()) {
+            if (!StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1.equals(blob.type()) || blob.fields().size() != 1) {
+                continue;
+            }
+            // A copied sketch keeps the timestamp of the snapshot it actually measured.
+            Long timestamp = sourceTimes.get(blob.sourceSnapshotId());
+            String value = blob.properties().get("ndv");
+            if (timestamp == null || value == null) {
+                continue;
+            }
+            try {
+                long ndv = Long.parseLong(value);
+                if (ndv > 0) {
+                    // A partial rewrite file supersedes only the fields for which it has valid sketches.
+                    ndvs.putIfAbsent(blob.fields().get(0), new ColumnNdv(ndv, timestamp));
+                }
+            } catch (NumberFormatException ignored) {
+                // A malformed optional property must not mask a valid inherited estimate.
+            }
         }
     }
 }

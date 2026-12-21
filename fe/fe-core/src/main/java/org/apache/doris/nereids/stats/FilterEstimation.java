@@ -1037,7 +1037,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             return outputStats;
         }
         double outputRowCount = Math.min(childColStats.numNulls, context.statistics.getRowCount());
-        if (!isOnBase(isNull.child(), context)) {
+        if (childColStats.nullCountUnknown) {
+            // An NDV-only estimate still lets us derive the filtered column and its IS NOT NULL complement.
+            outputRowCount = context.statistics.getRowCount() * DEFAULT_ISNULL_SELECTIVITY;
+        } else if (!isOnBase(isNull.child(), context)) {
             // for is null on base table, use the numNulls, otherwise
             // nulls will be generated such as outer join and then we do a protection
             Expression child = isNull.child();

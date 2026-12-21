@@ -229,6 +229,7 @@ public class IcebergConnectorMetadataMvccTest {
         for (ConnectorTimeTravelSpec spec : List.of(ConnectorTimeTravelSpec.snapshotId(String.valueOf(f.s1)),
                 ConnectorTimeTravelSpec.tag("tag1"))) {
             ConnectorMvccSnapshot pin = md.resolveTimeTravel(null, handle(), spec).orElseThrow();
+            Assertions.assertEquals(1, pin.getStatistics().rowCount());
             Assertions.assertEquals(Map.of(2, new ColumnNdv(1, f.table.snapshot(f.s1).timestampMillis())),
                     pin.getStatistics().columnNdvs());
         }
@@ -247,9 +248,29 @@ public class IcebergConnectorMetadataMvccTest {
         Map<Integer, ColumnNdv> expected = Map.of(1, new ColumnNdv(2, f.tsS2));
         Assertions.assertEquals(expected, md.beginQuerySnapshot(null, handle()).orElseThrow()
                 .getStatistics().columnNdvs());
+        // Only the copied descriptor can supply the estimate now. Its source snapshot still exists.
+        f.table.updateStatistics().removeStatistics(f.s2).commit();
         setStatistics(f.table, f.table.currentSnapshot().snapshotId(), theta(f.table, f.s2, "2", 1));
         Assertions.assertEquals(expected, md.beginQuerySnapshot(null, handle()).orElseThrow()
                 .getStatistics().columnNdvs());
+    }
+
+    @Test
+    public void rewriteInheritsMissingAndMalformedFieldsOnly() {
+        Fixture f = fixture();
+        setStatistics(f.table, f.s2, theta(f.table, f.s2, "1", 1), theta(f.table, f.s2, "2", 2));
+        f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                .addFile(dataFile("rewritten.parquet")).commit();
+        long rewrite = f.table.currentSnapshot().snapshotId();
+        BlobMetadata current = theta(f.table, rewrite, "2", 1);
+        Map<Integer, ColumnNdv> expected = Map.of(1, new ColumnNdv(2, f.table.snapshot(rewrite).timestampMillis()),
+                2, new ColumnNdv(2, f.tsS2));
+        setStatistics(f.table, rewrite, current);
+        Assertions.assertEquals(expected,
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs());
+        setStatistics(f.table, rewrite, current, theta(f.table, rewrite, "broken", 2));
+        Assertions.assertEquals(expected,
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs());
     }
 
     @Test

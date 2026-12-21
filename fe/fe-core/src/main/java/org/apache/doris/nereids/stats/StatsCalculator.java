@@ -35,6 +35,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -145,6 +146,7 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.analysis.ColStatsMeta;
@@ -1456,7 +1458,10 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         ConnectorSnapshotStatistics snapshot = useStats
                 ? snapshotStatistics(catalogRelation) : ConnectorSnapshotStatistics.EMPTY;
         TableIf table = catalogRelation.getTable();
-        TableStatsMeta meta = snapshot.columnNdvs().isEmpty() ? null
+        // The table cache describes the latest data. Its absolute counts and bounds cannot be
+        // combined with a different snapshot, including columns without a sketch in that snapshot.
+        boolean versioned = !snapshot.columnNdvs().isEmpty() && hasVersionSelector(catalogRelation);
+        TableStatsMeta meta = versioned || snapshot.columnNdvs().isEmpty() ? null
                 : Env.getCurrentEnv().getAnalysisManager().findTableStatsStatus(table.getId());
         if (meta != null && meta.userInjected) {
             snapshot = ConnectorSnapshotStatistics.EMPTY;
@@ -1471,10 +1476,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         }
         Set<SlotReference> slotSet = slotSetBuilder.build();
         if (tableRowCount <= 0) {
-            // try to get row count from col stats
-            for (SlotReference slot : slotSet) {
-                ColumnStatistic cache = getColumnStatsFromTableCache(catalogRelation, slot);
-                tableRowCount = Math.max(cache.count, tableRowCount);
+            if (!versioned) {
+                for (SlotReference slot : slotSet) {
+                    ColumnStatistic cache = getColumnStatsFromTableCache(catalogRelation, slot);
+                    tableRowCount = Math.max(cache.count, tableRowCount);
+                }
             }
             if (tableRowCount <= 1) {
                 // The fallback population of one row cannot support a meaningful snapshot NDV.
@@ -1483,10 +1489,13 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             }
         }
         for (SlotReference slot : slotSet) {
-            ColumnStatistic cache = useStats ? getColumnStatsFromTableCache(catalogRelation, slot)
+            ColumnStatistic cache = useStats && !versioned ? getColumnStatsFromTableCache(catalogRelation, slot)
                     : ColumnStatistic.UNKNOWN;
             ColumnStatisticBuilder column = new ColumnStatisticBuilder(cache, tableRowCount);
             if (!snapshot.columnNdvs().isEmpty()) {
+                if (!cache.isUnKnown && cache.count != tableRowCount && slot.nullable()) {
+                    column.setNullCountUnknown();
+                }
                 column = applySnapshotNdv(column, slot, snapshot, meta, table);
             }
             builder.putColumnStatistics(slot, column.build());
@@ -1508,17 +1517,33 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         if (column.isUnknown()) {
             column = new ColumnStatisticBuilder(column.getCount());
             column.normalizeAvgSizeByte(slot.getDataType());
+            if (slot.nullable()) {
+                column.setNullCountUnknown();
+            }
         } else {
-            // External ANALYZE uses the table name as the index name. An unknown collection time cannot
-            // establish that the snapshot estimate is newer.
+            // Job creation can precede the actual scan by hours. Use the cached SQL result's
+            // second-precision collection time, in the internal ANALYZE session's time zone.
             ColStatsMeta analyzed = meta == null ? null : meta.findColumnStatsMeta(table.getName(), slot.getName());
-            long collectedAt = analyzed == null ? 0 : analyzed.updatedTime;
-            if (collectedAt <= 0 || collectedAt >= estimate.sourceTimestampMillis()) {
+            if (analyzed == null || analyzed.userInjected || column.getUpdatedTime() == null) {
+                return column;
+            }
+            long collectedAt = TimeUtils.timeStringToLong(column.getUpdatedTime(),
+                    TimeUtils.getOrSystemTimeZone(VariableMgr.getDefaultSessionVariable().getTimeZone()));
+            long sourceTime = TimeUtils.convertToSecondTimestamp(estimate.sourceTimestampMillis());
+            if (collectedAt <= 0 || collectedAt >= sourceTime) {
                 return column;
             }
         }
         // Downstream selectivity uses the original NDV too. Rebuild it without mutating the cache.
         return column.setNdv(Math.min(estimate.ndv(), column.getCount())).setOriginal(null);
+    }
+
+    private static boolean hasVersionSelector(CatalogRelation relation) {
+        if (relation instanceof LogicalFileScan scan) {
+            return scan.getTableSnapshot().isPresent() || scan.getScanParams().isPresent();
+        }
+        return relation instanceof PhysicalFileScan scan
+                && (scan.getTableSnapshot().isPresent() || scan.getScanParams().isPresent());
     }
 
     private static ConnectorSnapshotStatistics snapshotStatistics(CatalogRelation relation) {

@@ -33,6 +33,9 @@ public class ColStatsMeta {
     @SerializedName("updateTime")
     public long updatedTime;
 
+    @SerializedName("userInjected")
+    public volatile boolean userInjected;
+
     @SerializedName("method")
     public AnalysisMethod analysisMethod;
 

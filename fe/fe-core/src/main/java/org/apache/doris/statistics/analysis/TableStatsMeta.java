@@ -245,6 +245,14 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
         lastAnalyzeTime = analyzedJob.createTime;
         if (analyzedJob.userInject) {
             userInjected = true;
+            // ALTER replaces the cached value without collecting it. An ANALYZE of another column
+            // clears the table flag, so the earlier analysis of this column must stay marked as overridden.
+            if (tableIf != null && !(tableIf instanceof OlapTable) && analyzedJob.colName != null) {
+                ColStatsMeta overridden = findColumnStatsMeta(tableIf.getName(), analyzedJob.colName);
+                if (overridden != null) {
+                    overridden.userInjected = true;
+                }
+            }
         }
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);
@@ -254,6 +262,7 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                         analyzedJob.updateRows, analyzedJob.tableVersion,
                         analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null));
             } else {
+                colStatsMeta.userInjected = analyzedJob.userInject;
                 colStatsMeta.updatedTime = analyzedJob.createTime;
                 colStatsMeta.analysisType = analyzedJob.analysisType;
                 colStatsMeta.analysisMethod = analyzedJob.analysisMethod;

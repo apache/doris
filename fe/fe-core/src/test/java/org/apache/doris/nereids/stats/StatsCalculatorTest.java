@@ -29,6 +29,7 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
@@ -47,6 +48,8 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -74,8 +77,9 @@ import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.analysis.AnalysisInfo;
+import org.apache.doris.statistics.analysis.AnalysisInfoBuilder;
 import org.apache.doris.statistics.analysis.AnalysisManager;
-import org.apache.doris.statistics.analysis.ColStatsMeta;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.cache.StatisticsCache;
 import org.apache.doris.statistics.model.ColumnStatistic;
@@ -101,6 +105,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public class StatsCalculatorTest {
     private final LogicalOlapScan scan1 = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
@@ -138,21 +143,27 @@ public class StatsCalculatorTest {
             Mockito.when(scan.getTable()).thenReturn(table);
             Column column = new Column("k", PrimitiveType.INT);
             column.setUniqueId(7);
+            column.setIsAllowNull(true);
             SlotReference slot = SlotReference.fromColumn(new ExprId(1), table, column, List.of("t"));
             Mockito.when(scan.getOutput()).thenReturn(List.of(slot));
+            String collectedAt = "2025-01-01 00:00:00";
+            long publishedAt = TimeUtils.timeStringToLong(collectedAt) + 1500;
+            ctx.getSessionVariable().setTimeZone("+03:00");
             ColumnStatistic analyzed = new ColumnStatisticBuilder(100).setNdv(8).setNumNulls(3)
+                    .setUpdatedTime(collectedAt)
                     .setMinValue(1).setMaxValue(90).setAvgSizeByte(4).build();
             Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(analyzed);
-            TableStatsMeta meta = Mockito.mock(TableStatsMeta.class);
+            TableStatsMeta meta = new TableStatsMeta();
             Mockito.when(manager.findTableStatsStatus(0)).thenReturn(meta);
-            ColStatsMeta collected = Mockito.mock(ColStatsMeta.class);
-            collected.updatedTime = 1000;
-            Mockito.when(meta.findColumnStatsMeta("t", "k")).thenReturn(collected);
+            AnalysisInfo job = new AnalysisInfoBuilder().setJobType(AnalysisInfo.JobType.MANUAL)
+                    .setJobColumns(Set.of(Pair.of("t", "k"))).build();
+            meta.update(job, table);
+            meta.findColumnStatsMeta("t", "k").updatedTime = publishedAt - 2000;
             StatsCalculator calculator = new StatsCalculator(null);
             Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
 
             ConnectorSnapshotStatistics stats = new ConnectorSnapshotStatistics(100,
-                    Map.of(7, new ColumnNdv(40, 2000), 8, new ColumnNdv(90, 2000)));
+                    Map.of(7, new ColumnNdv(40, publishedAt), 8, new ColumnNdv(90, publishedAt)));
             ctx.getStatementContext().setSnapshot(new MvccTableInfo(table), PluginDrivenMvccSnapshot.deferred(
                     ConnectorMvccSnapshot.builder().snapshotId(1).statistics(stats).build()));
             ColumnStatistic merged = calculator.computeCatalogRelation(scan).findColumnStatistics(slot);
@@ -162,20 +173,40 @@ public class StatsCalculatorTest {
             Assertions.assertEquals(3, merged.numNulls);
             Assertions.assertEquals(90, merged.maxValue);
             Assertions.assertEquals(4, merged.avgSizeByte);
-            for (long time : List.of(2000L, 3000L, 0L)) {
-                collected.updatedTime = time;
+            // The job was queued before the snapshot, but the SQL collection can start later.
+            for (String time : List.of("2025-01-01 00:00:01", "2025-01-01 00:00:02", "", "invalid")) {
+                ColumnStatistic later = new ColumnStatisticBuilder(analyzed).setUpdatedTime(time).build();
+                Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(later);
                 Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
             }
-            collected.updatedTime = 1000;
-            meta.userInjected = true;
+            Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(analyzed);
+            meta.update(new AnalysisInfoBuilder().setUserInject(true).setColName("k")
+                    .setJobType(AnalysisInfo.JobType.MANUAL).setJobColumns(Set.of()).build(), table);
             Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
-            meta.userInjected = false;
+            meta.update(new AnalysisInfoBuilder().setJobType(AnalysisInfo.JobType.MANUAL)
+                    .setJobColumns(Set.of(Pair.of("t", "other"))).build(), table);
+            Assertions.assertFalse(meta.userInjected);
+            Assertions.assertEquals(8, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+            meta.update(job, table);
+            meta.findColumnStatsMeta("t", "k").updatedTime = publishedAt - 2000;
+            Assertions.assertEquals(40, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
             Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(ColumnStatistic.UNKNOWN);
             Mockito.when(table.getRowCount()).thenReturn(-1L);
             ColumnStatistic only = calculator.computeCatalogRelation(scan).findColumnStatistics(slot);
             Assertions.assertFalse(only.isUnKnown);
             Assertions.assertEquals(40, only.ndv);
             Assertions.assertEquals(100, only.count);
+
+            FilterEstimation filter = new FilterEstimation();
+            IsNull isNull = new IsNull(slot);
+            Statistics withoutNullCount = calculator.computeCatalogRelation(scan);
+            Statistics nulls = filter.estimate(isNull, withoutNullCount);
+            Assertions.assertEquals(0.5, nulls.getRowCount());
+            Assertions.assertEquals(0, nulls.findColumnStatistics(slot).ndv);
+            Assertions.assertEquals(99.5, filter.estimate(new Not(isNull), withoutNullCount).getRowCount());
+            Statistics limited = calculator.computeCatalogRelation(scan).withRowCountAndEnforceValid(10);
+            Assertions.assertTrue(limited.findColumnStatistics(slot).nullCountUnknown);
+            Assertions.assertEquals(0.05, filter.estimate(isNull, limited).getRowCount());
 
             // The same table at another version has a smaller population and its own NDV cap.
             PhysicalFileScan historical = Mockito.mock(PhysicalFileScan.class);
@@ -189,6 +220,20 @@ public class StatsCalculatorTest {
                     ConnectorMvccSnapshot.builder().snapshotId(2).statistics(older).build()));
             Assertions.assertEquals(20, calculator.computeCatalogRelation(historical).findColumnStatistics(slot).ndv);
             Assertions.assertEquals(40, calculator.computeCatalogRelation(scan).findColumnStatistics(slot).ndv);
+
+            // A populated latest cache must not shadow a historical NDV or supply another field's null count.
+            Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "k", ctx)).thenReturn(analyzed);
+            Assertions.assertEquals(20, calculator.computeCatalogRelation(historical).findColumnStatistics(slot).ndv);
+            Column other = new Column("v", PrimitiveType.INT);
+            other.setIsAllowNull(true);
+            other.setUniqueId(8);
+            SlotReference v = SlotReference.fromColumn(new ExprId(2), table, other, List.of("t"));
+            Mockito.when(historical.getOutput()).thenReturn(List.of(slot, v));
+            Mockito.when(cache.getColumnStatistics(0, 0, 0, -1, "v", ctx))
+                    .thenReturn(new ColumnStatisticBuilder(100).setNdv(5).setNumNulls(90).build());
+            Statistics historic = calculator.computeCatalogRelation(historical);
+            Assertions.assertTrue(historic.findColumnStatistics(v).isUnKnown);
+            Assertions.assertEquals(20, filter.estimate(new Not(new IsNull(v)), historic).getRowCount());
 
             ctx.getSessionVariable().enableStats = false;
             Assertions.assertTrue(calculator.computeCatalogRelation(scan).findColumnStatistics(slot).isUnKnown);
