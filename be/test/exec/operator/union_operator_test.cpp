@@ -219,6 +219,23 @@ TEST_F(UnionOperatorTest, test_sink_and_source) {
         }
     }
 
+    // Materialized children may see both pre-publication and already filtered blocks.
+    Block materialized;
+    for (const uint64_t mask : {1, 0}) {
+        auto input = ColumnHelper::create_block<DataTypeInt64>({1, 2}, {3, 4});
+        input.set_applied_runtime_filters({mask});
+        ASSERT_TRUE(sink_ops[1]
+                            ->materialize_child_block(sink_state[1].get(), 1, &input, &materialized)
+                            .ok());
+        EXPECT_EQ(materialized.applied_runtime_filters().bits, mask);
+        if (mask == 1) {
+            OperatorHelper::check_exchange_filter(materialized, 0, {1, 2}, 2, 2);
+        } else {
+            OperatorHelper::check_exchange_filter(materialized, 0, {2}, 1, 0);
+        }
+        materialized.clear_column_data();
+    }
+
     {
         Block block = ColumnHelper::create_block<DataTypeInt64>({1, 2}, {3, 4});
         EXPECT_TRUE(sink_ops[0]->sink(sink_state[0].get(), &block, false));
