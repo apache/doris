@@ -35,6 +35,8 @@
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/revokable_task.h"
+#include "exec/pipeline/task_queue.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/spill/spill_file.h"
 #include "load/stream_load/new_load_stream_mgr.h"
@@ -833,6 +835,250 @@ TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE)
     EXPECT_EQ(blockable_checks.load(std::memory_order_relaxed), 0);
     scheduler.stop();
     EXPECT_TRUE(task->finalize().ok());
+}
+
+TEST(SubTaskQueueTest, RuntimeFloorPreservesWorkerUpdates) {
+    SubTaskQueue queue;
+    queue.set_level_factor(2);
+    queue.inc_runtime(200);
+    ASSERT_DOUBLE_EQ(queue.get_vruntime(), 100);
+
+    // The worker advances the queue past the pending floor of 101 before it is applied.
+    queue.inc_runtime(6);
+    queue.adjust_runtime(101);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 103);
+
+    // In the opposite order the worker adds its time on top of the adjusted runtime.
+    queue.adjust_runtime(105);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 105);
+    queue.inc_runtime(6);
+    EXPECT_DOUBLE_EQ(queue.get_vruntime(), 108);
+}
+
+class SchedulerAccountingTask : public PipelineTask {
+public:
+    SchedulerAccountingTask() { _core_change_times = &_core_changes; }
+
+private:
+    RuntimeProfile::Counter _core_changes {TUnit::UNIT};
+};
+
+TEST_F(PipelineTaskTest, TEST_BUSY_REVOCATION_YIELDS_TO_READY_TASK) {
+    // Stop after each acquisition attempt so a broken retry policy fails without spinning.
+    struct SingleAttemptTask final : SchedulerAccountingTask {
+        explicit SingleAttemptTask(TaskScheduler& scheduler) : _scheduler(scheduler) {}
+
+        bool set_running(bool running) override {
+            _scheduler._need_to_stop = true;
+            return PipelineTask::set_running(running);
+        }
+
+        Status execute(bool* /*done*/) override {
+            executed = true;
+            return Status::OK();
+        }
+
+        TaskScheduler& _scheduler;
+        bool executed = false;
+    };
+
+    TaskScheduler scheduler(1, "retry_penalty", nullptr);
+    auto run_once = [&]() {
+        scheduler._need_to_stop = false;
+        scheduler._do_work(0);
+    };
+    auto owner = std::make_shared<SingleAttemptTask>(scheduler);
+    ASSERT_FALSE(owner->set_running(true));
+    auto revoke = std::make_shared<RevokableTask>(owner, nullptr);
+    auto peer = std::make_shared<SingleAttemptTask>(scheduler);
+    peer->_fragment_context = _context;
+    // Even at the last level the busy wrapper wins every comparison against
+    // the level-1 peer if failed attempts go straight back to the runnable queue.
+    constexpr uint64_t runtime = 301'000'000'000;
+    revoke->inc_runtime_ns(runtime);
+    peer->inc_runtime_ns(2'000'000'000);
+    auto& queue = scheduler._task_queue._prio_task_queues[0];
+    queue.inc_sub_queue_runtime(1, 1'000'000);
+    ASSERT_TRUE(scheduler.submit(peer).ok());
+    ASSERT_TRUE(scheduler.submit(revoke).ok());
+
+    run_once();
+    ASSERT_EQ(queue._penalty_queue.size(), 1);
+    ASSERT_EQ(queue._penalty_queue.front(), revoke);
+    EXPECT_FALSE(peer->executed);
+    EXPECT_FALSE(owner->is_penalized());
+    EXPECT_EQ(revoke->get_runtime_ns(), runtime);
+    EXPECT_DOUBLE_EQ(queue._sub_queues[5].get_vruntime(), 0);
+
+    // Control the batch deadline directly so preemption cannot make the test flaky.
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::max();
+    run_once();
+    ASSERT_TRUE(peer->executed);
+    EXPECT_TRUE(owner->is_running());
+
+    // The owner can finish before the wrapper is eligible for another attempt.
+    owner->_exec_state = PipelineTask::State::FINALIZED;
+    owner->set_running(false);
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::min();
+    run_once();
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    EXPECT_EQ(queue._total_task_size.load(), 0);
+    EXPECT_FALSE(revoke->is_penalized());
+    EXPECT_FALSE(owner->is_running());
+}
+
+TEST(SubTaskQueueTest, RetryBecomesRunnableWithoutAnotherPush) {
+    PriorityTaskQueue queue;
+    auto task = std::make_shared<SchedulerAccountingTask>();
+    task->set_penalized(true);
+    const auto before = std::chrono::steady_clock::now();
+    ASSERT_TRUE(queue.push(task).ok());
+    const auto deadline = queue._penalty_deadline;
+    EXPECT_GE(deadline, before + std::chrono::milliseconds(1));
+    EXPECT_LE(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+
+    PipelineTaskSPtr next;
+    // Allow spurious wake-ups and bound the wait even if promotion is broken.
+    do {
+        next = queue.take(MultiCoreTaskQueue::WAIT_CORE_TASK_TIMEOUT_MS);
+    } while (!next && std::chrono::steady_clock::now() < deadline + std::chrono::seconds(1));
+    ASSERT_EQ(next, task);
+    next->pop_out_runnable_queue();
+    EXPECT_GE(std::chrono::steady_clock::now(), deadline);
+    EXPECT_EQ(next->get_queue_level(), 0);
+}
+
+TEST(SubTaskQueueTest, RetryBatchUsesCurrentRuntimeAndKeepsQueueAccounting) {
+    PriorityTaskQueue queue;
+    auto first = std::make_shared<SchedulerAccountingTask>();
+    auto second = std::make_shared<SchedulerAccountingTask>();
+    first->set_penalized(true);
+    ASSERT_TRUE(queue.push(first).ok());
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::max();
+    second->set_penalized(true);
+    ASSERT_TRUE(queue.push(second).ok());
+    ASSERT_EQ(queue._penalty_queue.size(), 2);
+    EXPECT_EQ(queue._penalty_deadline, std::chrono::steady_clock::time_point::max());
+    EXPECT_EQ(queue.try_take(false), nullptr);
+    EXPECT_EQ(queue.try_take(true), nullptr);
+
+    // The original worker finishes charging its time slice before a thief retries.
+    first->inc_runtime_ns(2'000'000'000);
+    queue._penalty_deadline = std::chrono::steady_clock::time_point::min();
+    ASSERT_EQ(queue.try_take(true), second);
+    second->pop_out_runnable_queue();
+    EXPECT_EQ(second->get_queue_level(), 0);
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    EXPECT_EQ(queue._total_task_size.load(), 1);
+    ASSERT_EQ(queue.try_take(false), first);
+    first->pop_out_runnable_queue();
+    EXPECT_EQ(first->get_queue_level(), 1);
+    EXPECT_EQ(first->_schedule_time, 1);
+    EXPECT_EQ(second->_schedule_time, 1);
+    EXPECT_EQ(queue._total_task_size.load(), 0);
+
+    // A later ordinary wake-up must bypass the penalty queue.
+    ASSERT_TRUE(queue.push(first).ok());
+    EXPECT_TRUE(queue._penalty_queue.empty());
+    second->set_penalized(true);
+    ASSERT_TRUE(queue.push(second).ok());
+    std::weak_ptr<PipelineTask> delayed = second;
+    second.reset();
+    queue.close();
+    EXPECT_TRUE(delayed.expired());
+    EXPECT_EQ(queue._total_task_size.load(), 0);
+}
+
+TEST_F(PipelineTaskTest, TEST_ENQUEUE_DURING_RUNTIME_ACCOUNTING) {
+    MultiCoreTaskQueue queue(2);
+    auto task = std::make_shared<SchedulerAccountingTask>();
+    ASSERT_FALSE(task->set_running(true));
+
+    // Leave the affinity and runtime reads unordered with respect to the worker's writes
+    // so TSan can detect a regression even if the two threads run back to back.
+    std::thread wake_up([&]() { EXPECT_TRUE(queue.push_back(task).ok()); });
+    task->begin_dispatch(1);
+    queue.update_statistics(task.get(), 42);
+    task->set_running(false);
+    wake_up.join();
+
+    EXPECT_EQ(task->get_thread_id(2), 1);
+    EXPECT_EQ(task->get_runtime_ns(), 42);
+    queue.close();
+}
+
+TEST(SubTaskQueueTest, RevocationChargesItsOwnDispatch) {
+    MultiCoreTaskQueue queue(2);
+    auto owner = std::make_shared<SchedulerAccountingTask>();
+    auto revoke = std::make_shared<RevokableTask>(owner, nullptr);
+    ASSERT_TRUE(queue.push_back(revoke, 0).ok());
+    auto task = queue._steal_take(1);
+    ASSERT_EQ(task, revoke);
+    task->pop_out_runnable_queue();
+    ASSERT_FALSE(task->set_running(true));
+    task->begin_dispatch(1);
+    queue.update_statistics(task.get(), 42);
+    task->set_running(false);
+
+    // Affinity belongs to the owner, but the stolen work ran on worker 1.
+    EXPECT_EQ(owner->get_thread_id(2), 1);
+    EXPECT_EQ(owner->get_runtime_ns(), 0);
+    EXPECT_EQ(revoke->get_runtime_ns(), 42);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[0]._runtime.load(), 42);
+    EXPECT_EQ(queue._prio_task_queues[0]._sub_queues[0]._runtime.load(), 0);
+}
+
+TEST_F(PipelineTaskTest, TEST_SCHEDULER_ACCOUNTS_FOR_STOLEN_TASK_BEFORE_RELEASE) {
+    struct RequeuedTask final : SchedulerAccountingTask {
+        Status execute(bool* /*done*/) override {
+            on_execute();
+            // Give the timer a measurable interval even on a microsecond clock.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return Status::OK();
+        }
+
+        bool set_running(bool running) override {
+            if (!running) {
+                runtime_at_release = get_runtime_ns();
+            }
+            return PipelineTask::set_running(running);
+        }
+
+        std::function<void()> on_execute;
+        uint64_t runtime_at_release = 0;
+    };
+
+    TaskScheduler scheduler(2, "accounting", nullptr);
+    auto& queue = scheduler._task_queue;
+    auto task = std::make_shared<RequeuedTask>();
+    task->_fragment_context = _context;
+
+    // A previous slice requeued at the level-0 limit, then crossed it before releasing.
+    constexpr uint64_t level_limit = 1'000'000'000;
+    task->inc_runtime_ns(level_limit);
+    ASSERT_TRUE(queue.push_back(task, 0).ok());
+    task->inc_runtime_ns(1);
+    const auto initial_runtime = task->get_runtime_ns();
+    task->on_execute = [&]() {
+        scheduler._need_to_stop = true; // Run a single dispatch synchronously.
+        EXPECT_EQ(task->get_thread_id(2), 1);
+        ASSERT_TRUE(scheduler.submit(task).ok());
+        // Worker 0 steals the next slice before worker 1 has finished the current one.
+        auto next = queue._steal_take(0);
+        ASSERT_EQ(next, task);
+        next->pop_out_runnable_queue();
+        EXPECT_EQ(next->get_queue_level(), 1);
+        EXPECT_TRUE(next->set_running(true));
+    };
+    scheduler._do_work(1);
+
+    EXPECT_FALSE(task->is_running());
+    EXPECT_GE(task->runtime_at_release, initial_runtime + 1'000'000);
+    EXPECT_EQ(task->get_runtime_ns(), task->runtime_at_release);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[0]._runtime.load(),
+              task->get_runtime_ns() - initial_runtime);
+    EXPECT_EQ(queue._prio_task_queues[1]._sub_queues[1]._runtime.load(), 0);
+    EXPECT_EQ(queue._prio_task_queues[0]._sub_queues[0]._runtime.load(), 0);
 }
 
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {

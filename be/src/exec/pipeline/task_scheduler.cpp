@@ -43,7 +43,6 @@
 #include "runtime/thread_context.h"
 #include "util/thread.h"
 #include "util/threadpool.h"
-#include "util/time.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -102,11 +101,10 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        // The task is already running, maybe block in now dependency wake up by other thread
-        // but the block thread still hold the task, so put it back to the queue, until the hold
-        // thread set task->set_running(false)
-        // set_running return the old value
+        // An early wake-up can race the previous worker. An immediate retry could
+        // keep winning even at the last level because it consumes no execution time.
         if (task->set_running(true)) {
+            task->set_penalized(true);
             static_cast<void>(_task_queue.push_back(task, index));
             continue;
         }
@@ -123,13 +121,15 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        task->set_thread_id(index);
+        task->begin_dispatch(index);
 
         bool done = false;
         auto status = Status::OK();
         int64_t exec_ns = 0;
-        SCOPED_RAW_TIMER(&exec_ns);
         Defer task_running_defer {[&]() {
+            // A wake-up may already have queued this task for another worker. Charge this
+            // dispatch before releasing the running flag on either exit path.
+            _task_queue.update_statistics(task.get(), exec_ns);
             // If fragment is finished, fragment context will be de-constructed with all tasks in it.
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();
@@ -139,8 +139,9 @@ void TaskScheduler::_do_work(int index) {
             } else {
                 task->set_running(false);
             }
-            _task_queue.update_statistics(task.get(), exec_ns);
         }};
+        // Destroy the timer first so the deferred accounting sees the elapsed time.
+        SCOPED_RAW_TIMER(&exec_ns);
         bool canceled = fragment_context->is_canceled();
 
         // Close task if canceled

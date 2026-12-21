@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -69,13 +70,14 @@ public:
     virtual std::weak_ptr<PipelineFragmentContext>& fragment_context() { return _fragment_context; }
 
     int get_thread_id(int num_threads) const {
-        return _thread_id == -1 ? _thread_id : _thread_id % num_threads;
+        const int thread_id = _thread_id.load(std::memory_order_relaxed);
+        return thread_id == -1 ? thread_id : thread_id % num_threads;
     }
 
     virtual PipelineTask& set_thread_id(int thread_id) {
-        if (thread_id != _thread_id) {
+        if (thread_id != _thread_id.load(std::memory_order_relaxed)) {
             COUNTER_UPDATE(_core_change_times, 1);
-            _thread_id = thread_id;
+            _thread_id.store(thread_id, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -139,15 +141,29 @@ public:
     // inside execute() on the worker thread because operator state is not thread-safe.
     void unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline = std::nullopt);
 
-    // 1 used for update priority queue
-    // note(wb) an ugly implementation, need refactor later
-    // 1.1 pipeline task
-    void inc_runtime_ns(uint64_t delta_time) { this->_runtime += delta_time; }
-    uint64_t get_runtime_ns() const { return this->_runtime; }
+    void inc_runtime_ns(uint64_t delta_time) {
+        _runtime.fetch_add(delta_time, std::memory_order_relaxed);
+    }
+    uint64_t get_runtime_ns() const { return _runtime.load(std::memory_order_relaxed); }
 
-    // 1.2 priority queue's queue level
-    void update_queue_level(int queue_level) { this->_queue_level = queue_level; }
-    int get_queue_level() const { return this->_queue_level; }
+    void update_queue_level(int level) { _queue_level.store(level, std::memory_order_relaxed); }
+    int get_queue_level() const { return _queue_level.load(std::memory_order_relaxed); }
+
+    struct Dispatch {
+        int worker_id;
+        int queue_level;
+    };
+
+    // Only the worker holding the running flag records and charges a dispatch.
+    // RevokableTask forwards set_thread_id() to its owner but has its own runtime.
+    void begin_dispatch(int worker_id) {
+        _dispatch = {worker_id, get_queue_level()};
+        set_thread_id(worker_id);
+    }
+    Dispatch current_dispatch() const { return _dispatch; }
+
+    bool is_penalized() const { return _penalized.load(std::memory_order_acquire); }
+    void set_penalized(bool penalized) { _penalized.store(penalized, std::memory_order_release); }
 
     void put_in_runnable_queue() {
         _schedule_time++;
@@ -223,21 +239,21 @@ private:
     PipelinePtr _pipeline;
     bool _opened;
     RuntimeState* _state = nullptr;
-    int _thread_id = -1;
+    // A wake-up can read the worker affinity while the task is still running.
+    std::atomic<int> _thread_id {-1};
     uint32_t _schedule_time = 0;
     std::unique_ptr<Block> _block;
 
     std::weak_ptr<PipelineFragmentContext> _fragment_context;
 
-    // used for priority queue
-    // it may be visited by different thread but there is no race condition
-    // so no need to add lock
-    uint64_t _runtime = 0;
-    // it's visited in one thread, so no need to thread synchronization
-    // 1 get task, (set _queue_level/_core_id)
-    // 2 exe task
-    // 3 update task statistics(update _queue_level/_core_id)
-    int _queue_level = 0;
+    // An early enqueue may use the runtime from the previous slice to choose a level.
+    std::atomic<uint64_t> _runtime {0};
+    // A thief can dequeue the next slice at level 1 while level 0 is still executing.
+    std::atomic<int> _queue_level {0};
+    Dispatch _dispatch {-1, 0};
+    // The next push consumes this flag. A revocation has its own flag even though
+    // it shares the running state with the underlying task.
+    std::atomic<bool> _penalized {false};
 
     RuntimeProfile* _parent_profile = nullptr;
     std::unique_ptr<RuntimeProfile> _task_profile;
