@@ -80,6 +80,8 @@ services:
       - "${HIVE_HOST_ALIAS}:${IP_HOST}"
     volumes:
       - ./scripts:/mnt/scripts
+      - ./cache/tez/tez-api-0.9.1.jar:/opt/hive/lib/tez-api-0.9.1.jar:ro
+      - ./cache/tez/tez-dag-0.9.1.jar:/opt/hive/lib/tez-dag-0.9.1.jar:ro
     depends_on:
       datanode:
         condition: service_healthy
