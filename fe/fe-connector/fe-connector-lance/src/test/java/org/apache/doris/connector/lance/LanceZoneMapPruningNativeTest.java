@@ -20,8 +20,10 @@ package org.apache.doris.connector.lance;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
@@ -81,6 +83,75 @@ import java.util.stream.Collectors;
 class LanceZoneMapPruningNativeTest {
     @TempDir
     Path warehouse;
+
+    @Test
+    void missingZoneMapPayloadExplainsHowToRetryWithPruningDisabled() throws Exception {
+        LanceNativeTestSupport.requireNativeLibraries();
+        String uri = warehouse.resolve("failure.lance").toString();
+        long version;
+        Path payload;
+        try (BufferAllocator allocator = new RootAllocator()) {
+            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, 10, 20, 30, 100, 20, 30);
+            new FragmentOperation.Overwrite(fragments, valueSchema())
+                    .commit(allocator, uri, Optional.empty(), Collections.emptyMap()).close();
+            try (Dataset indexed = Dataset.open(uri, allocator)) {
+                indexed.createIndex(Collections.singletonList("value"), IndexType.ZONEMAP,
+                        Optional.of("value_zonemap"), IndexParams.builder()
+                                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":3}"))
+                                .build(), true);
+                version = indexed.version();
+                payload = Paths.get(uri).resolve("_indices").resolve(indexed.getIndexes().get(0).uuid().toString())
+                        .resolve("zonemap.lance");
+            }
+        }
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "lance");
+        properties.put("warehouse", warehouse.toString());
+        try (LanceCatalogClient client = new LanceCatalogClient(LanceCatalogProperties.of(properties),
+                Collections::emptyList, () -> LanceConf.DEFAULT_ARROW_MEMORY_LIMIT_BYTES,
+                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES)) {
+            LanceTestSession session = new LanceTestSession();
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            LanceTableHandle handle = new LanceTableHandle("default", "failure").withVersion(version);
+            ConnectorIsNull predicate = new ConnectorIsNull(
+                    new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), true);
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .filter(Optional.of(predicate)).build();
+            session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
+            List<Integer> expected = scanFragments(provider.planScan(session, request));
+            Assertions.assertEquals(2, expected.size());
+            Path hiddenPayload = warehouse.resolve("saved-zonemap.lance");
+            Files.move(payload, hiddenPayload);
+            try {
+                session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, request));
+                session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
+                List<ConnectorScanRange> retried = provider.planScan(session, request);
+                Assertions.assertEquals(expected, scanFragments(retried));
+                for (ConnectorScanRange range : retried) {
+                    Assertions.assertTrue(((LanceScanRange) range).isScalarIndexDisabled());
+                }
+                try (Dataset readable = Dataset.open(uri)) {
+                    Assertions.assertEquals(Collections.singletonList(100L), scanMatchingValues(readable, expected));
+                }
+                LanceTestSession missingSession = new LanceTestSession();
+                missingSession.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+                ConnectorScanRequest missingSnapshot = ConnectorScanRequest.builder(handle.withVersion(version + 10_000),
+                        Collections.emptyList()).filter(Optional.of(predicate)).build();
+                DorisConnectorException requiredFailure = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(missingSession, missingSnapshot));
+                Assertions.assertFalse(requiredFailure.getMessage().contains("SET enable_lance_zonemap_pruning"),
+                        requiredFailure.getMessage());
+                Assertions.assertTrue(failure.getMessage().contains("zonemap.lance"), failure.getMessage());
+                Assertions.assertTrue(failure.getMessage().contains("SET enable_lance_zonemap_pruning = false"),
+                        failure.getMessage());
+                Assertions.assertNotNull(failure.getCause());
+            } finally {
+                Files.move(hiddenPayload, payload);
+            }
+        }
+    }
 
     @Test
     void typedZoneMapsAreReadAndUsedForWholeFragmentPruning() {
