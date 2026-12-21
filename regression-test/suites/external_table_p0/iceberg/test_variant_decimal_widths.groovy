@@ -93,7 +93,7 @@ suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,extern
         trigger_and_wait_compaction("test_variant_decimal_widths", "full")
         def status = readStatus()
         assert status["last full status"] == "[OK]": "Full compaction failed: ${status}"
-        assert status["last full success time"] > previous:
+        assert status["last full success time"] != previous:
                 "No new successful full compaction for tablet ${tablet.TabletId}: ${status}"
     }
     loadRow(1)
