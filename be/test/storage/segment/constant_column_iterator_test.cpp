@@ -362,6 +362,45 @@ TEST_F(ConstantColumnIteratorTest, DefaultFieldUsesImplicitNullForNullableColumn
     EXPECT_EQ(column.type(), reader.get_meta_type());
 }
 
+TEST_F(ConstantColumnIteratorTest, StringNullLiteralIsDistinctFromAbsentDefault) {
+    for (FieldType type : {FieldType::OLAP_FIELD_TYPE_CHAR, FieldType::OLAP_FIELD_TYPE_VARCHAR,
+                           FieldType::OLAP_FIELD_TYPE_STRING}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        TabletColumn column;
+        column.set_type(type);
+        column.set_length(8);
+        column.set_is_nullable(true);
+
+        Field field;
+        auto st = Segment::get_default_value_field(column, &field);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_TRUE(field.is_null());
+
+        for (const std::string value : {"NULL", "null"}) {
+            column.set_default_value(value);
+            st = Segment::get_default_value_field(column, &field);
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_NO_FATAL_FAILURE(
+                    expect_same_field(Field::create_field<TYPE_STRING>(value), field));
+            ASSERT_NO_FATAL_FAILURE(assert_constant_pipeline(column, field));
+        }
+    }
+}
+
+TEST_F(ConstantColumnIteratorTest, GeneratedVariantPathKeepsNullSentinel) {
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    column.set_parent_unique_id(1);
+    column.set_path_info(PathInData("v.s"));
+    column.set_is_nullable(true);
+    column.set_default_value("NULL");
+
+    Field field;
+    auto st = Segment::get_default_value_field(column, &field);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(field.is_null());
+}
+
 TEST_F(ConstantColumnIteratorTest, DefaultFieldRejectsMissingNonNullableDefault) {
     // Case: adding a non-nullable column without a default cannot synthesize historical values.
     TabletColumn column;
