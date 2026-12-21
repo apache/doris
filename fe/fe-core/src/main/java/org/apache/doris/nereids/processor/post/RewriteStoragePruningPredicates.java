@@ -41,12 +41,12 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 /**
- * Add bare-column predicates that storage min/max indexes can consume for OLAP scans, external
+ * Derive bare-column ranges for OLAP short keys and storage min/max indexes on OLAP scans, external
  * catalog file scans, and external-file table-valued functions. This post-processor runs after CBO
  * and partition-predicate removal, so the extra predicates improve scan pruning without changing
  * cardinality estimation, join planning, or materialized-view matching.
  */
-public class AddMonotonicFunctionPruningPredicates extends PlanPostProcessor {
+public class RewriteStoragePruningPredicates extends PlanPostProcessor {
 
     @Override
     public Plan visitPhysicalFilter(PhysicalFilter<? extends Plan> filter, CascadesContext context) {
@@ -59,6 +59,10 @@ public class AddMonotonicFunctionPruningPredicates extends PlanPostProcessor {
         Set<Expression> rewrittenConjuncts = new LinkedHashSet<>();
         for (Expression conjunct : filter.getConjuncts()) {
             Expression rewritten = InferPredicateFromMonotonicFunction.inferForPruning(conjunct);
+            if (child instanceof PhysicalOlapScan
+                    && context.getConnectContext().getSessionVariable().enableShortKeyStringPrefixPruning) {
+                rewritten = StringPrefixRange.rewrite(rewritten, (PhysicalOlapScan) child, filter.getConjuncts());
+            }
             rewrittenConjuncts.addAll(ExpressionUtils.extractConjunction(rewritten));
         }
         if (rewrittenConjuncts.equals(filter.getConjuncts())) {
