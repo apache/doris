@@ -3511,6 +3511,13 @@ TEST_F(ParquetScanTest, PrefetchNeedsBothCachesToSkipWholeChunk) {
     config::disable_storage_page_cache = true;
     check(true, true, true);
     config::disable_storage_page_cache = false;
+    // A live singleton can still have a dummy data-page cache.
+    StoragePageCache index_only(64 * 1024 * 1024, 100, 0, StoragePageCache::kDefaultNumShards);
+    ExecEnv::GetInstance()->set_storage_page_cache(&index_only);
+    check(true, true, true);
+    StoragePageCache too_small(1, 0, 0, StoragePageCache::kDefaultNumShards);
+    ExecEnv::GetInstance()->set_storage_page_cache(&too_small);
+    check(true, true, true);
     ExecEnv::GetInstance()->set_storage_page_cache(nullptr);
     check(true, true, true);
 }
