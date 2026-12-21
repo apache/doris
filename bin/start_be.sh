@@ -468,31 +468,20 @@ CUR_DATE=$(date +%Y%m%d-%H%M%S)
 LOG_PATH="-DlogPath=${DORIS_HOME}/log/jni.log"
 COMMON_OPTS="-Dsun.java.command=DorisBE -XX:-CriticalJNINatives"
 
-if [[ "${java_version}" -eq 17 ]]; then
-    if [[ -z ${JAVA_OPTS_FOR_JDK_17} ]]; then
-        JAVA_OPTS_FOR_JDK_17="-Xmx1024m ${LOG_PATH} -Xlog:gc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} ${COMMON_OPTS} --add-opens=java.base/java.net=ALL-UNNAMED"
-    fi
-    final_java_opt="${JAVA_OPTS_FOR_JDK_17}"
-elif [[ "${java_version}" -eq 21 ]]; then
-    # JDK 21 falls back to the JDK 17 options when no dedicated line is configured
-    if [[ -z ${JAVA_OPTS_FOR_JDK_21} ]]; then
-        JAVA_OPTS_FOR_JDK_21="${JAVA_OPTS_FOR_JDK_17:--Xmx1024m ${LOG_PATH} -Xlog:gc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} ${COMMON_OPTS} --add-opens=java.base/java.net=ALL-UNNAMED}"
-    fi
-    final_java_opt="${JAVA_OPTS_FOR_JDK_21}"
-else
-    echo "ERROR: The jdk_version is ${java_version}, it must be 17 or 21." >>"${LOG_DIR}/be.out"
+if [[ "${java_version}" -ne 21 ]]; then
+    echo "ERROR: The jdk_version is ${java_version}, it must be 21." >>"${LOG_DIR}/be.out"
     exit 1
 fi
+
+# Keep existing JVM settings when there is no JDK 21-specific configuration.
+default_java_opts="-Xmx1024m ${LOG_PATH} -Xlog:gc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} ${COMMON_OPTS} --add-opens=java.base/java.net=ALL-UNNAMED"
+final_java_opt="${JAVA_OPTS_FOR_JDK_21:-${JAVA_OPTS_FOR_JDK_17:-${default_java_opts}}}"
 
 if [[ "${MACHINE_OS}" == "Darwin" ]]; then
     max_fd_limit='-XX:-MaxFDLimit'
 
     if ! echo "${final_java_opt}" | grep "${max_fd_limit/-/\\-}" >/dev/null; then
         final_java_opt="${final_java_opt} ${max_fd_limit}"
-    fi
-
-    if [[ -n "${JAVA_OPTS_FOR_JDK_17}" ]] && ! echo "${JAVA_OPTS_FOR_JDK_17}" | grep "${max_fd_limit/-/\\-}" >/dev/null; then
-        export JAVA_OPTS="${JAVA_OPTS_FOR_JDK_17} ${max_fd_limit}"
     fi
 fi
 
@@ -602,7 +591,7 @@ add_java_opt_if_missing "-Djol.skipHotspotSAAttach=true"
 add_java_opt_if_missing "-Djavax.security.auth.useSubjectCredsOnly=false"
 add_java_opt_if_missing "-Dsun.security.krb5.debug=true"
 add_java_opt_if_missing "-Dfile.encoding=UTF-8"
-# UDF resource checks must not make JDK 17 replace common-pool workers with innocuous workers,
+# UDF resource checks must not make the JVM replace common-pool workers with innocuous workers,
 # which cannot install the context classloaders that JNI scanner plugins require.
 add_java_opt_if_missing "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory"
 add_java_opt_if_missing "--add-opens=java.base/java.lang=ALL-UNNAMED"
@@ -622,10 +611,10 @@ add_java_opt_if_missing "--add-opens=java.security.jgss/sun.security.krb5=ALL-UN
 add_java_opt_if_missing "--add-opens=java.management/sun.management=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/jdk.internal.ref=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.xml/com.sun.org.apache.xerces.internal.jaxp=ALL-UNNAMED"
-if [[ "${java_version}" -ge 21 ]]; then
-    # Same as start_fe.sh: Gson reaches jdk.internal.vm.Continuation through java.lang.Thread on JDK 21.
-    add_java_opt_if_missing "--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED"
-fi
+# Let Doris install the configured UDF permission manager when restrictions are enabled.
+add_java_opt_if_missing "-Djava.security.manager=allow"
+# Gson can reach Continuation through Thread while binding metadata lock fields.
+add_java_opt_if_missing "--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED"
 
 # Where the hadoop on this class path - the one C++ libhdfs uses - sends its logging.
 #

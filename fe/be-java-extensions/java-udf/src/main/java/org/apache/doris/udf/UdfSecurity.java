@@ -97,7 +97,7 @@ final class UdfSecurity {
         } catch (RuntimeException e) {
             Policy.setPolicy(previous);
             throw new IllegalStateException("Java UDF resource restrictions require a JVM that supports "
-                    + "SecurityManager installation (JDK 17)", e);
+                    + "SecurityManager installation (-Djava.security.manager=allow on JDK 21)", e);
         }
     }
 
