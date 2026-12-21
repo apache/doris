@@ -162,20 +162,22 @@ void BM_nullable_math(benchmark::State& state, const std::string& name, bool con
     const size_t size = kBinaryArithmeticRows;
     auto type = std::make_shared<DataTypeFloat64>();
     auto nullable = make_nullable(type);
-    auto data = ColumnFloat64::create(size);
-    std::mt19937_64 rng(0x6004);
-    std::uniform_real_distribution<double> dist(2.0, 1000.0);
-    for (auto& x : data->get_data()) {
-        x = dist(rng);
-    }
-    ColumnPtr values = std::move(data);
+    auto make_values = [](uint64_t seed) -> ColumnPtr {
+        auto data = ColumnFloat64::create(kBinaryArithmeticRows);
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<double> dist(2.0, 1000.0);
+        for (auto& x : data->get_data()) {
+            x = dist(rng);
+        }
+        return data;
+    };
+    const auto values = make_values(0x6004);
     Block block;
     ColumnNumbers args;
     if (name == "log" || name == "atan2") {
-        ColumnPtr first = values;
-        if (const_base) {
-            first = ColumnConst::create(ColumnFloat64::create(1, 10.0), size);
-        }
+        // Use independent buffers and values for the two vector operands.
+        ColumnPtr first = const_base ? ColumnConst::create(ColumnFloat64::create(1, 10.0), size)
+                                     : make_values(0x6005);
         args.push_back(0);
         block.insert({std::move(first), type, "a"});
     }
