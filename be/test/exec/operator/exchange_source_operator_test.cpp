@@ -30,6 +30,8 @@
 #include "exec/common/partition_sort_utils.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/mock_operator.h"
+#include "exec/operator/multi_cast_data_stream_source.h"
+#include "exec/operator/multi_cast_data_streamer.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/operator/spill_sort_test_helper.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
@@ -354,6 +356,39 @@ protected:
     std::unique_ptr<RuntimeProfile::HighWaterMarkCounter> _counter =
             std::make_unique<RuntimeProfile::HighWaterMarkCounter>(TUnit::UNIT, 0, "test");
 };
+
+TEST_F(ExchangeRuntimeFilterTest, MultiCastProjectionKeepsAppliedFilters) {
+    auto* state = _runtime_states[0].get();
+    TDataStreamSink sink;
+    sink.__set_output_exprs({slot_expr(9)});
+    RowDescriptor input(_tbl, {0});
+    MultiCastSharedState shared(&_pool, 1, 17);
+    MultiCastDataStreamerSourceOperatorX source(17, 0, &_pool, sink, input, -1);
+    ASSERT_TRUE(source.prepare(state).ok());
+    state->resize_op_id_to_local_state(-2);
+    LocalStateInfo info {.parent_profile = &_profile,
+                         .scan_ranges = {},
+                         .shared_state = &shared,
+                         .shared_state_map = {},
+                         .task_idx = 0};
+    ASSERT_TRUE(source.setup_local_state(state, info).ok());
+    auto& local = source.get_local_state(state);
+    ASSERT_TRUE(local.open(state).ok());
+    Block marked = ColumnHelper::create_block<DataTypeInt64>({10, 20}, {1, 2});
+    marked.set_applied_runtime_filters({5});
+    {
+        LockGuard lock(shared.multi_cast_data_streamer->_mutex);
+        shared.multi_cast_data_streamer->_cached_blocks[0].push_back(std::move(marked));
+    }
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(source.get_block_impl(state, &output, &eos).ok());
+    ASSERT_EQ(output.columns(), 1);
+    EXPECT_EQ(output.get_by_position(0).column->get_int(0), 1);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+    ASSERT_TRUE(local.close(state).ok());
+    state->_op_id_to_local_state.clear();
+}
 
 TEST_F(ExchangeRuntimeFilterTest, DoesNotWaitWithZeroBudget) {
     _context->set_rec_cte_stage(3);
