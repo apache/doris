@@ -65,11 +65,6 @@ public:
 
     AnnIndexMetric get_metric_type() const { return _metric_type; }
 
-    bool may_search_by_list() const;
-    bool can_search_by_list(size_t candidates) const {
-        return _vector_index->can_search_by_list(candidates);
-    }
-
     size_t get_dimension() const;
 
     Int64 get_num_rows_in_index() const;

@@ -33,7 +33,6 @@
 
 namespace doris::segment_v2 {
 class AnnIndexInput;
-class IvfRowIdMap;
 struct IndexSearchParameters;
 struct IVFSearchParameters;
 struct IndexSearchResult;
@@ -241,8 +240,6 @@ public:
      */
     int effective_ivf_nprobe(const IVFSearchParameters& params) const;
 
-    bool can_search_by_list(size_t candidates) const override;
-
     /// Real nlist of the built or loaded IVF index (0 if not IVF).
     int64_t ivf_nlist() const;
 
@@ -326,13 +323,10 @@ private:
     void _reset_row_metadata();
     // Cache the full segment, independent of the query filter.
     Status _init_row_metadata(size_t rows_of_segment, const io::IOContext* io_ctx);
-    Status _search_by_list(const float* query, int k, const IndexSearchParameters& params,
-                           float* distances, faiss::idx_t* labels);
 
-    // Publish the optional IVF map and the sparse segment's indexed rows together.
+    // Only sparse range complements need this bitmap. Release the map input once it is built.
     std::mutex _row_metadata_mutex;
     std::unique_ptr<AnnIndexInput> _ivf_map_input;
-    std::unique_ptr<const IvfRowIdMap> _ivf_map;
     std::unique_ptr<roaring::Roaring> _indexed_rows;
     std::unique_ptr<faiss::Index> _index = nullptr; ///< Underlying FAISS index instance
     std::unique_ptr<faiss::Index> _quantizer = nullptr;

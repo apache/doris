@@ -186,7 +186,6 @@ TEST(AnnTopNLimitTest, BoundsWideLimitsBeforeSearchingRealIndexes) {
                              : type == FaissBuildParameter::IndexType::IVF
                                      ? AnnIndexType::IVF
                                      : AnnIndexType::IVF_ON_DISK;
-        EXPECT_EQ(reader.may_search_by_list(), type == FaissBuildParameter::IndexType::IVF);
         for (bool filtered : {false, true}) {
             for (size_t limit : limits) {
                 SCOPED_TRACE(limit);

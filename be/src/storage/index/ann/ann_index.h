@@ -139,8 +139,6 @@ public:
     // Includes trailing empty arrays, which have no entry in the inverted lists.
     void set_segment_rows(size_t rows) { _segment_rows = rows; }
 
-    virtual bool can_search_by_list(size_t candidates) const { return false; }
-
     void set_metric(AnnIndexMetric metric) { _metric = metric; }
 
     void set_type(AnnIndexType type) { _index_type = type; }

@@ -70,12 +70,6 @@ AnnIndexReader::AnnIndexReader(const TabletIndex* index_meta,
     _dim = std::stoi(it->second);
 }
 
-bool AnnIndexReader::may_search_by_list() const {
-    // An on-disk iterator fetches the entire list even for one matching row.
-    // Let small filters fall back before loading that index.
-    return _index_type == AnnIndexType::IVF;
-}
-
 Status AnnIndexReader::new_iterator(std::unique_ptr<IndexIterator>* iterator) {
     *iterator = AnnIndexIterator::create_unique(shared_from_this());
     return Status::OK();

@@ -1210,9 +1210,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     const auto& user_params = _ann_topn_runtime->user_params();
-    const bool small =
-            user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment);
-    const auto fallback_small = [&]() {
+    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
         VLOG_DEBUG << fmt::format(
                 "Ann topn predicate input rows {} reach small candidate threshold, "
                 "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
@@ -1225,11 +1223,6 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         _opts.stats->ann_topn_fallback_by_small_candidate_cnt += 1;
         _opts.stats->ann_topn_fallback_small_candidate_rows += pre_size;
         return Status::OK();
-    };
-    // Only in-memory IVF can preassign lists. Other index kinds can fall back
-    // without loading the ANN index.
-    if (small && (pre_size == rows_of_segment || !ann_index_reader->may_search_by_list())) {
-        return fallback_small();
     }
     IColumn::MutablePtr result_column;
     std::shared_ptr<std::vector<uint64_t>> result_row_ids;
@@ -1262,10 +1255,6 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
                 static_cast<double>(ann_index_stats.load_index_costs_ns.value()) / 1000000.0;
         DorisMetrics::instance()->ann_index_load_costs_ms->increment(
                 static_cast<int64_t>(load_costs_ms));
-    }
-
-    if (small && !ann_index_reader->can_search_by_list(pre_size)) {
-        return fallback_small();
     }
 
     // The remaining ANN path ranks indexed nonempty vectors only. The fallback above
