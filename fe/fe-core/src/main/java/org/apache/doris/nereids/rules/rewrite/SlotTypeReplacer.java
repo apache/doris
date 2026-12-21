@@ -314,12 +314,9 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
         }
         Pair<Boolean, List<Slot>> replacedGeneratorOutput
                 = replaceExpressions(generate.getGeneratorOutput(), false, false);
-        // ON can reference both child slots and the generator outputs registered above.
-        Pair<Boolean, List<Expression>> replacedConjuncts
-                = replaceExpressions(generate.getConjuncts(), false, false);
-        if (replacedGenerators.first || replacedGeneratorOutput.first || replacedConjuncts.first) {
+        if (replacedGenerators.first || replacedGeneratorOutput.first) {
             return new LogicalGenerate<>(replacedGenerators.second, replacedGeneratorOutput.second,
-                    generate.getExpandColumnAlias(), replacedConjuncts.second, generate.child());
+                    generate.getExpandColumnAlias(), generate.child());
         }
         return generate;
     }

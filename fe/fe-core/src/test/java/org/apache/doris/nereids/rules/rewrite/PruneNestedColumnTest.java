@@ -41,7 +41,6 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
@@ -1140,33 +1139,6 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                         + " join unnest(t.a) u(y) on array_contains(t.indexes, 7)"
                         + " cross join unnest(t.indexes) v(x)",
                 ImmutableList.of(path("indexes")), ImmutableList.of(metaPath("indexes", "OFFSET")));
-    }
-
-    @Test
-    public void testUnnestRewritesPredicateWithGeneratedSlot() throws Exception {
-        // Only ON reads the generated struct. Removing str_field changes both the
-        // generator output type and the type of the slot inside element_at.
-        PhysicalPlan plan = collectComplexSlots("select count(*) from nested_container_tbl t"
-                + " join unnest(t.s.arr) u(x) on element_at(x, 'int_field') = 7").first;
-        PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan.collectFirst(PhysicalGenerate.class::isInstance).get();
-        Assertions.assertEquals(1, generate.getConjuncts().size());
-        Slot output = generate.getGeneratorOutput().get(0);
-        Slot input = generate.getConjuncts().get(0).getInputSlots().iterator().next();
-        Assertions.assertEquals("STRUCT<int_field:INT>", output.getDataType().toSql());
-        Assertions.assertEquals(output.getExprId(), input.getExprId());
-        Assertions.assertEquals(output.getDataType(), input.getDataType());
-    }
-
-    @Test
-    public void testUnnestRewritesOnlyPredicateInput() throws Exception {
-        // The constant array and its output keep their types. Only the child slot
-        // in ON changes when pruning drops the unused fields of s.
-        PhysicalPlan plan = collectComplexSlots("select count(*) from tbl t"
-                + " join unnest([1]) u(x) on element_at(t.s, 'city') = 'abc'").first;
-        PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan.collectFirst(PhysicalGenerate.class::isInstance).get();
-        Assertions.assertEquals(1, generate.getConjuncts().size());
-        Slot input = generate.getConjuncts().get(0).getInputSlots().iterator().next();
-        Assertions.assertEquals("STRUCT<city:TEXT>", input.getDataType().toSql());
     }
 
     @Test
