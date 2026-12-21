@@ -1411,41 +1411,106 @@ time_prebake_step() {
     return "$rc"
 }
 
-start_iceberg() {
-    # iceberg
-    ICEBERG_DIR=${ROOT}/docker-compose/iceberg
-    LANCE_SPARK_VERSION=0.4.0
-    LANCE_SPARK_JAR="lance-spark-bundle-4.0_2.13-${LANCE_SPARK_VERSION}.jar"
-    LANCE_SPARK_JAR_PATH="${ICEBERG_DIR}/data/input/jars/${LANCE_SPARK_JAR}"
-    LANCE_SPARK_JAR_URL="${MAVEN_REPOSITORY_URL}/org/lance/lance-spark-bundle-4.0_2.13/${LANCE_SPARK_VERSION}/${LANCE_SPARK_JAR}"
-    render_uid_template "${ROOT}/docker-compose/iceberg/iceberg.yaml.tpl" "${ROOT}/docker-compose/iceberg/iceberg.yaml"
-    render_uid_template "${ROOT}/docker-compose/iceberg/entrypoint.sh.tpl" "${ROOT}/docker-compose/iceberg/entrypoint.sh"
-    cp "${ROOT}/docker-compose/iceberg/entrypoint.sh" "${ROOT}/docker-compose/iceberg/scripts/entrypoint.sh"
-    compose_down_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" --remove-orphans
-    if [[ "${STOP}" -ne 1 ]]; then
-        if [[ ! -d "${ICEBERG_DIR}/data" ]]; then
-            echo "${ICEBERG_DIR}/data does not exist"
-            (
-                cd "${ICEBERG_DIR}" || exit 1
-                rm -f iceberg_data*.zip
-                wget -P "${ROOT}/docker-compose/iceberg" "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip"
-                unzip iceberg_data_spark40_paimon142.zip
-                mv iceberg_data data
-                rm -rf iceberg_data_spark40_paimon142.zip
-            )
-        else
-            echo "${ICEBERG_DIR}/data exists, continue !"
-        fi
-
-        if [[ ! -s "${LANCE_SPARK_JAR_PATH}" ]]; then
-            echo "Downloading ${LANCE_SPARK_JAR}"
-            mkdir -p "$(dirname "${LANCE_SPARK_JAR_PATH}")"
-            wget -O "${LANCE_SPARK_JAR_PATH}.tmp" "${LANCE_SPARK_JAR_URL}"
-            mv "${LANCE_SPARK_JAR_PATH}.tmp" "${LANCE_SPARK_JAR_PATH}"
-        fi
-
-        compose_up_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" -d --wait
+reset_iceberg_stack() {
+    local dir="$1"
+    compose_down_stack "$dir/iceberg.yaml" "$dir/iceberg.env" --volumes --remove-orphans || return 1
+    if [[ -d "$dir/data" ]]; then
+        reset_data_dirs "$dir/data" || return 1
+        rmdir "$dir/data" || return 1
     fi
+}
+
+start_restored_iceberg() {
+    local dir="$1"
+    summary_reason=restore
+    time_prebake_step restore_s bash "$dir/prebake.sh" restore "${ICEBERG_PREBAKE_CANDIDATE:-}" || return $?
+    export ICEBERG_PREBAKE_RESTORED=1
+    summary_reason=runtime
+    bash "$dir/prepare-jars.sh" || return $?
+    summary_reason=up
+    time_prebake_step up_s compose_up_stack "$dir/iceberg.yaml" "$dir/iceberg.env" -d --wait || return $?
+    summary_reason=verify
+    time_prebake_step verify_s bash "$dir/scripts/verify-fixture.sh" --mode full
+}
+
+start_iceberg() {
+    local iceberg_dir="${ROOT}/docker-compose/iceberg"
+    local compose_file="${iceberg_dir}/iceberg.yaml"
+    local env_file="${iceberg_dir}/iceberg.env"
+    local clean_reset="${ICEBERG_CLEAN_RESET:-0}"
+    local prebake="${THIRD_PARTY_PREBAKE_ENABLED:-0}" status
+    export ICEBERG_PREBAKE_RESTORED=0
+    if [[ "$HOST_OS" == Linux ]] && command -v flock >/dev/null; then
+        lock_iceberg_dir "$iceberg_dir" || return 1
+    fi
+
+    if [[ "${HOST_OS}" == "Darwin" ]]; then
+        export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059}"
+    fi
+    render_uid_template "${compose_file}.tpl" "${compose_file}"
+    render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
+
+    if [[ "${STOP}" -eq 1 ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+        return
+    fi
+
+    # Compose and reset both use ./data. Only standalone prepare-data.sh
+    # supports extraction elsewhere. Normalize an explicit default for restore.
+    if [[ -n "${ICEBERG_DATA_DIR:-}" && "${ICEBERG_DATA_DIR%/}" != "$iceberg_dir/data" ]]; then
+        echo "ERROR: ICEBERG_DATA_DIR must match the launcher's $iceberg_dir/data" >&2
+        return 1
+    fi
+    unset ICEBERG_DATA_DIR
+    start_prebake_summary iceberg
+    if [[ -f "$iceberg_dir/prebake.py" ]]; then
+        summary_fp=$(python3 "$iceberg_dir/prebake.py" fingerprint 2>/dev/null) || summary_fp=""
+    fi
+    if [[ "$prebake" == 1 && "$clean_reset" == 0 ]]; then summary_reason=preserve; fi
+    if [[ "${clean_reset}" != "0" && "${clean_reset}" != "1" ]]; then
+        echo "ERROR: Invalid ICEBERG_CLEAN_RESET='${clean_reset}' (expected 0 or 1)" >&2
+        return 1
+    fi
+
+    if [[ "$prebake" != 0 && "$prebake" != 1 ]]; then
+        echo "ERROR: Invalid THIRD_PARTY_PREBAKE_ENABLED (expected 0 or 1)" >&2
+        return 1
+    fi
+    if [[ "$clean_reset" == 1 ]]; then
+        reset_iceberg_stack "$iceberg_dir" || return 1
+        if [[ "$prebake" == 1 ]]; then
+            if start_restored_iceberg "$iceberg_dir"; then
+                summary_result=hit
+                summary_reason=ok
+                echo "Iceberg prebake hit"
+                prebake_summary
+                return 0
+            else
+                status=$?
+            fi
+            # Never continue from a failed cleanup or an interrupted restore.
+            if [[ $status == 70 || $status -ge 128 ]]; then
+                echo "Iceberg restore cleanup failed or interrupted (exit $status)" >&2
+                return "$status"
+            fi
+            summary_result=fallback
+            summary_reason="${summary_reason}_$status"
+            export ICEBERG_PREBAKE_RESTORED=0
+            reset_iceberg_stack "$iceberg_dir" || return 1
+            echo "Iceberg prebake failed (exit $status), falling back to clean build" >&2
+        fi
+    fi
+
+    bash "${iceberg_dir}/prepare-data.sh" || return 1
+    bash "${iceberg_dir}/prepare-jars.sh" || return 1
+    if [[ "${clean_reset}" != "1" ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans || return 1
+    fi
+    time_prebake_step up_s compose_up_stack "${compose_file}" "${env_file}" -d --wait || return 1
+    if [[ "$prebake" == 1 && "$clean_reset" == 1 ]]; then
+        time_prebake_step verify_s bash "$iceberg_dir/scripts/verify-fixture.sh" --mode full || return 1
+    fi
+    prebake_summary
 }
 
 start_hudi() {

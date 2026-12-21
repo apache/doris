@@ -1,0 +1,24 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Format: <Maven repository path> <SHA-256>
+org/apache/iceberg/iceberg-aws-bundle/1.10.1/iceberg-aws-bundle-1.10.1.jar 86bf20892ea5b4c17688f19b075399885f6aa5303f6b2dc9f491e76ceef9633b
+org/apache/iceberg/iceberg-spark-runtime-4.0_2.13/1.10.1/iceberg-spark-runtime-4.0_2.13-1.10.1.jar 2192a0881ed0f5773b5a83a8820d2b0b2069beec203028643a1c338551007f09
+org/lance/lance-spark-bundle-4.0_2.13/0.4.0/lance-spark-bundle-4.0_2.13-0.4.0.jar 058a41c0ba8a51759161c36907c8500c79b074aadc9257332e0660a6e613159c
+org/apache/paimon/paimon-s3/1.4.2/paimon-s3-1.4.2.jar dc701f0c5b2790680032ec8961dfbb857e968f9f023563a7077fffd0750d0a67
+org/apache/paimon/paimon-spark-4.0_2.13/1.4.2/paimon-spark-4.0_2.13-1.4.2.jar 770fe838523b023f0dceb774bcd6c8c849d9cc6aa5a51c826a315a5ab1e75317
+org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar 188976721ead8e8627eb6d8389d500dccc0c9bebd885268a3047180274a6031e

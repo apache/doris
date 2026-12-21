@@ -141,7 +141,7 @@ unset DOCKER_HOST DOCKER_CONTEXT CONTAINER_UID
 printf '#!/bin/sh\necho Linux\n' >"$TEST_DIR/bin/uname"
 chmod +x "$TEST_DIR/bin/uname"
 cp "$ROOT"/{docker-command.sh,prebake-common.sh,custom_settings.env} "$TEST_DIR/"
-for component in hive; do
+for component in hive iceberg; do
     fixture="$TEST_DIR/docker-compose/$component"
     mkdir -p "$fixture/scripts"
     cp "$ROOT/docker-compose/$component/prebake.sh" "$fixture/"
@@ -150,7 +150,7 @@ printf '%s|%s|%s|%s\n' "${DOCKER_HOST-}" "${DOCKER_CONTEXT-}" "${CONTAINER_UID-u
 EOF
     verify=(bash "$fixture/prebake.sh" verify)
     if [[ $component == hive ]]; then verify+=(hive2); fi
-    verify+=(--mode restore)
+    if [[ $component == hive ]]; then verify+=(--mode restore); else verify+=(--mode full); fi
     : >"$TEST_LOG"
     if "${verify[@]}" 2>/dev/null || [[ -s $TEST_LOG ]]; then fail "$component skipped Docker access check"; fi
     # Fingerprints are available even when the Docker probe fails.
@@ -168,6 +168,10 @@ EOF
             grep -Fxq '|review-rootless||hive2 --mode restore' "$TEST_LOG"
             CONTAINER_UID=custom- DOCKER_HOST=unix:///explicit.sock bash "$fixture/prebake.sh" verify hive3 --mode export
             grep -Fxq 'unix:///explicit.sock||custom-|hive3 --mode export' "$TEST_LOG" ;;
+        iceberg)
+            grep -Fxq "unix://$XDG_RUNTIME_DIR/docker.sock||unset|--mode full" "$TEST_LOG"
+            DOCKER_CONTEXT=review-rootless "${verify[@]}"
+            grep -Fxq '|review-rootless|unset|--mode full' "$TEST_LOG" ;;
     esac
     export DOCKER_INFO_EXIT=17
 done
