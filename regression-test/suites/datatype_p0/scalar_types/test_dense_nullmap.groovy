@@ -225,6 +225,31 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             return segments
         }
         def scan = ["--rows=0", "--scan_segment_pages=true"]
+        // Minimal SegmentFooterPBs with a valid trailer: the inspector must reject
+        // missing metadata, not just a broken checksum. Never modify a live segment.
+        def rejectFooter = { List fields, String reason ->
+            byte[] footer = fields as byte[]
+            def crc = new java.util.zip.CRC32C()
+            crc.update(footer)
+            def segment = File.createTempFile("dense_nullmap_footer", ".dat", manifest.parentFile)
+            try {
+                // One padding byte gives the V3 metadata region a nonzero start.
+                segment.bytes = java.nio.ByteBuffer.allocate(1 + footer.length + 12)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .put((byte) 0).put(footer).putInt(footer.length).putInt((int) crc.value)
+                        .put("D0R1".getBytes("US-ASCII")).array()
+                def failure = dump(segment, scan, 1)
+                assertTrue(failure.contains(reason), failure)
+                assertFalse(failure.contains("Status: OK"), failure)
+            } finally {
+                segment.delete()
+            }
+        }
+        // V2, one inline INT (ColumnMetaPB.type = 5) without indexes, one row.
+        rejectFooter([0x08, 1, 0x12, 2, 0x18, 5, 0x18, 1], "missing ordinal index")
+        // V3, one row, col_meta_region_start = 1 but no column_meta_entries.
+        rejectFooter([0x08, 2, 0x18, 1, 0x58, 1], "external meta num_columns is 0")
+
         def inspectTable = { String tableName, List<String> expectedLayouts ->
             def segments = segmentFiles(tableName)
             segments.each { segment ->

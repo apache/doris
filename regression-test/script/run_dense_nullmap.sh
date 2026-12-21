@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Run from the repository root on a disposable Linux installation (flock, setsid, ss).
+# Run from the repository root on a disposable Linux installation (flock, Python 3, ss).
 # Register exactly one stopped BE at 127.0.0.1 on the local FE. Requires JAVA_HOME,
 # build.sh --be --meta-tool and the default storage and PID directories. Never share this BE.
 set -euo pipefail
@@ -29,7 +29,7 @@ pidfile=output/be/bin/be.pid
 # Serialize the whole restart, including preflight and failure cleanup. Never edit be.conf.
 exec 9<"$conf"
 flock -n 9 || { echo "Another restart test owns $conf" >&2; exit 2; }
-# start_be.sh sources palo_env.sh after be.conf, but stop_be.sh does not.
+# The supervisor expects start_be.sh to use the stock PID path.
 if [[ -e output/be/bin/palo_env.sh ]] || grep -Eq '^[[:space:]]*PID_DIR[[:space:]]*=' "$conf"; then
     echo "Use a stock BE without palo_env.sh or a PID_DIR override" >&2
     exit 2
@@ -66,9 +66,10 @@ backend() {
 }
 
 tmp=$(mktemp -d)
+supervisor=
 owns_be() {
     [[ -s $pidfile ]] && read -r pid < "$pidfile" && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
-        [[ $(ps -o pgid= -p "$pid" | tr -d ' ') == "$(<"$tmp/group")" ]] &&
+        [[ $(ps -o ppid= -p "$pid" | tr -d ' ') == "$supervisor" ]] &&
         [[ /proc/$pid/exe -ef output/be/lib/doris_be ]]
 }
 owns_port() {
@@ -76,19 +77,19 @@ owns_port() {
         !index($0, owner) { exit 1 }
         END { if (!NR) exit 1 }'
 }
+stop_be() {
+    # EOF requests shutdown even when startup has not published a PID yet.
+    local rc=0
+    exec 8>&-
+    wait "$supervisor" || rc=$?
+    supervisor=
+    [[ $rc == 0 && ! -e $pidfile ]]
+}
 cleanup() {
-    local rc=$? group
+    local rc=$?
     trap '' HUP INT TERM
-    if [[ -s $tmp/group ]]; then
-        group=$(<"$tmp/group")
-        # The daemon may not have published be.pid yet. Its process group is
-        # recorded synchronously before start_be.sh can launch the child.
-        if owns_be; then
-            output/be/bin/stop_be.sh || rc=1
-        fi
-        if kill -0 -- "-$group" 2>/dev/null; then
-            kill -KILL -- "-$group"
-        fi
+    if [[ -n $supervisor ]]; then
+        stop_be || rc=1
     fi
     rm -rf "$tmp"
     exit "$rc"
@@ -99,7 +100,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 for phase in write reopen; do
-    [[ ! -e $pidfile ]]
+    # A daemon can exit and be reaped by start_be.sh itself before adoption.
+    # Let the stock startup script discard a stale file, never a live PID.
+    if [[ -s $pidfile ]]; then
+        read -r pid < "$pidfile"
+        [[ $pid =~ ^[1-9][0-9]*$ && ! -e /proc/$pid ]]
+    fi
     listeners=$(ss -H -lnt "sport = :$heartbeat")
     [[ -z $listeners ]]
     # FE can still report Alive for a few heartbeats after the previous stop.
@@ -110,8 +116,15 @@ for phase in write reopen; do
     done
     [[ $alive == false ]]
     previous=$last
-    setsid --wait bash -ec 'echo "$$" > "$1"; exec output/be/bin/start_be.sh --daemon' _ "$tmp/group" 9<&-
+    exec 8> >(exec python3 regression-test/script/dense_nullmap_be.py)
+    supervisor=$!
     for ((i = 0; i < 90; ++i)); do
+        # A failed daemon stays waitable by the supervisor until shutdown.
+        if [[ -s $pidfile ]] && read -r pid < "$pidfile" && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+            [[ $(ps -o stat= -p "$pid") == Z* ]]; then
+            echo "BE exited during startup" >&2
+            exit 1
+        fi
         backend
         if [[ $alive == true && -n $last && $last != "$previous" && $http =~ ^[0-9]+$ ]] &&
             owns_be && owns_port "$heartbeat" && owns_port "$http"; then
@@ -131,10 +144,9 @@ for phase in write reopen; do
     DORIS_DENSE_NULLMAP_MANIFEST="$tmp/$phase" DORIS_DENSE_NULLMAP_BE_ID="$be_id" \
         LD_LIBRARY_PATH="$JAVA_HOME/lib/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         DORIS_DENSE_NULLMAP_PHASE="$phase" ./run-regression-test.sh --conf "$2" --run \
-        --jdbc "$jdbc" -d datatype_p0/scalar_types -s test_dense_nullmap
+        --jdbc "$jdbc" -d datatype_p0/scalar_types -s test_dense_nullmap 8>&- 9>&-
     [[ -s "$tmp/$phase" ]]
     owns_be
-    output/be/bin/stop_be.sh
-    rm "$tmp/group"
+    stop_be
 done
 cmp "$tmp/write" "$tmp/reopen"

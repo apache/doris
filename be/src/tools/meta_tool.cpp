@@ -1488,9 +1488,18 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         std::cout << std::endl;
     }
 
-    if (FLAGS_scan_segment_pages && (ordinal != nullptr || column_meta.has_dict_page())) {
-        RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
-                                                    num_segment_rows, indent_level));
+    if (FLAGS_scan_segment_pages) {
+        // A zero-row scan skips ColumnReader::init. A nonempty value stream (including
+        // a VARIANT root) still needs its index, unlike an empty ARRAY item stream.
+        if (ordinal == nullptr && num_segment_rows != 0 &&
+            (is_scalar_type(field_type) || field_type == FieldType::OLAP_FIELD_TYPE_VARIANT)) {
+            return Status::Corruption("missing ordinal index for column {}",
+                                      column_meta.column_id());
+        }
+        if (ordinal != nullptr || column_meta.has_dict_page()) {
+            RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
+                                                        num_segment_rows, indent_level));
+        }
     }
     if (FLAGS_check_only && !is_scalar_type(field_type)) {
         return Status::NotSupported(
@@ -1598,15 +1607,13 @@ Status show_segment_data(const std::string& file_name) {
     uint64_t rows_to_read = 0;
     RETURN_IF_ERROR(validate_segment_data_options(footer.num_rows(), &rows_to_read));
 
+    // Select by footer version as Segment does. An absent V3 directory is corruption,
+    // not an empty scan or a reason to fall back to inline V2 metadata.
+    ColumnMetaAccessor accessor;
+    RETURN_IF_ERROR(accessor.init(footer, file_reader));
     std::vector<ColumnMetaPB> column_metas;
-    if (footer.columns_size() > 0) {
-        column_metas.assign(footer.columns().begin(), footer.columns().end());
-    } else if (footer.column_meta_entries_size() > 0) {
-        ColumnMetaAccessor accessor;
-        RETURN_IF_ERROR(accessor.init(footer, file_reader));
-        RETURN_IF_ERROR(accessor.traverse_metas(
-                footer, [&](const ColumnMetaPB& meta) { column_metas.push_back(meta); }));
-    }
+    RETURN_IF_ERROR(accessor.traverse_metas(
+            footer, [&](const ColumnMetaPB& meta) { column_metas.push_back(meta); }));
 
     // Print basic info
     std::cout << "\n=== Segment File Info ===" << std::endl;
