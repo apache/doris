@@ -294,6 +294,10 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, SinkEosAndSpill) {
     ASSERT_TRUE(st.ok()) << "Sink failed: " << st.to_string();
 
     ASSERT_EQ(read_dependency->_ready.load(), false);
+    // Once partitioned, the inner table no longer represents all build rows.
+    auto filter = Dependency::create_shared(1, 1, "Exchange RF");
+    shared_state->probe_rf_dependencies.front().emplace_back(filter);
+    shared_state->_inner_shared_state->short_circuit_for_probe = true;
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "Sink failed: " << st.to_string();
 
@@ -302,6 +306,7 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, SinkEosAndSpill) {
     }
 
     ASSERT_TRUE(sink_local_state->_dependency->_ready.load());
+    EXPECT_FALSE(filter->ready());
 }
 
 TEST_F(PartitionedHashJoinSinkOperatorTest, RevokeMemoryEmpty) {

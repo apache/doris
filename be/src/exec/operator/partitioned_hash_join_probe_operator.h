@@ -95,6 +95,11 @@ public:
     Status open(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
 
+    void register_probe_rf_dependencies(const std::vector<DependencySPtr>& filters) override {
+        auto& dependencies = _shared_state->probe_rf_dependencies.front();
+        dependencies.assign(filters.begin(), filters.end());
+    }
+
     Status spill_probe_blocks(RuntimeState* state, bool flush_all);
 
     /// Revoke in-memory build data by repartitioning it and pushing the result back onto

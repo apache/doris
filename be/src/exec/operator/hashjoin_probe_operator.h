@@ -56,7 +56,7 @@ public:
     Status open(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
 
-    void register_probe_rf_dependencies(const std::vector<DependencySPtr>& filters) {
+    void register_probe_rf_dependencies(const std::vector<DependencySPtr>& filters) override {
         auto& channels = _shared_state->probe_rf_dependencies;
         auto& dependencies = channels[channels.size() == 1 ? 0 : _task_idx];
         dependencies.assign(filters.begin(), filters.end());

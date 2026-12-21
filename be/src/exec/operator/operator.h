@@ -276,6 +276,8 @@ public:
     virtual Dependency* finishdependency() { return nullptr; }
     //  override in Scan  MultiCastSink
     virtual std::vector<Dependency*> execution_dependencies() { return {}; }
+    // Joins that can finish without reading their probe may bypass the source's RF waits.
+    virtual void register_probe_rf_dependencies(const std::vector<DependencySPtr>&) {}
 
     Status filter_block(const VExprContextSPtrs& expr_contexts, Block* block);
 
