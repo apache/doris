@@ -77,7 +77,7 @@ protected:
         runtime.is_ann_range_search = true;
         runtime.dim = 4;
         runtime.metric_type = AnnIndexMetric::L2;
-        runtime.user_params.ann_index_candidate_rows_percent_threshold = 0;
+        runtime.user_params.ann_index_max_distance_computations = 0;
         roaring::Roaring candidates;
         candidates.addRange(0, 10);
         const auto original_candidates = candidates;
@@ -123,7 +123,7 @@ protected:
         iter._ann_topn_runtime = std::make_shared<AnnTopNRuntime>(true, 5, order_ctx);
         iter._ann_topn_runtime->_src_column_idx = 0;
         iter._ann_topn_runtime->_metric_type = AnnIndexMetric::L2;
-        iter._ann_topn_runtime->_user_params.ann_index_candidate_rows_percent_threshold = 0;
+        iter._ann_topn_runtime->_user_params.ann_index_max_distance_computations = 0;
         // Model prepare()'s non-empty query so the test reaches index loading, not NULL fallback.
         iter._ann_topn_runtime->_query_array = ColumnFloat32::create(4, 0.0f);
 
@@ -357,7 +357,7 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                         runtime->_src_column_idx = 0;
                         runtime->_dest_column_idx = 1;
                         runtime->_metric_type = l2 ? AnnIndexMetric::L2 : AnnIndexMetric::IP;
-                        runtime->_user_params.ann_index_candidate_rows_percent_threshold = 0;
+                        runtime->_user_params.ann_index_max_distance_computations = 0;
                         runtime->_user_params.hnsw_ef_search = 256;
                         auto query = ColumnFloat32::create(4, 0.0f);
                         query->get_data()[0] = l2 ? 0.0f : 1.0f;
