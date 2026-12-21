@@ -61,6 +61,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -668,6 +669,35 @@ public class IcebergNestedColumnEvolutionTest {
     }
 
     @Test
+    public void sameUuidRestoreInvalidatesStaleDrop(@TempDir Path warehouse) throws Exception {
+        try (DorisHadoopCatalog hadoop = new DorisHadoopCatalog()) {
+            hadoop.setConf(new Configuration(false));
+            hadoop.initialize("restore", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouse.toUri().toString()));
+            hadoop.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "restored");
+            Table stale = hadoop.createTable(id, flatNestedSchema());
+            TableOperations ops = ((HasTableOperations) stale).operations();
+            TableMetadata original = ops.current();
+            TableMetadata backup = TableMetadata.buildFrom(original).setProperties(Map.of("restored", "true")).build();
+            String location = warehouse.resolve("backup.metadata.json").toUri().toString();
+            TableMetadataParser.write(backup, ops.io().newOutputFile(location));
+            Assertions.assertTrue(hadoop.dropTable(id, true));
+            Table restored = hadoop.registerTable(id, location);
+            TableMetadata replacement = ((HasTableOperations) restored).operations().current();
+            Assertions.assertEquals(original.uuid(), replacement.uuid());
+            Assertions.assertEquals(original.metadataFileLocation(), replacement.metadataFileLocation());
+
+            Assertions.assertThrows(CommitFailedException.class,
+                    () -> IcebergNestedColumnEvolution.dropTopLevelColumn(stale, "arr"));
+            Table current = hadoop.loadTable(id);
+            Assertions.assertEquals("true", current.properties().get("restored"));
+            Assertions.assertNotNull(current.schema().findField("arr"));
+            IcebergNestedColumnEvolution.dropTopLevelColumn(current, "arr");
+            Assertions.assertNull(hadoop.loadTable(id).schema().findField("arr"));
+        }
+    }
+
+    @Test
     public void uuidlessHadoopReplacementCannotBeDropped(@TempDir Path warehouse) throws Exception {
         try (HadoopCatalog catalog = new HadoopCatalog(new Configuration(false), warehouse.toUri().toString())) {
             catalog.createNamespace(Namespace.of("db"));
@@ -778,6 +808,20 @@ public class IcebergNestedColumnEvolutionTest {
 
     // Both authorities address the same temporary directory without requiring a live NameNode.
     public static final class LocalHdfs extends RawLocalFileSystem {
+        private static final Set<LocalHdfs> KEY_CLIENTS = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public String getCanonicalServiceName() {
+            KEY_CLIENTS.add(this);
+            return super.getCanonicalServiceName();
+        }
+
+        @Override
+        public void close() throws IOException {
+            KEY_CLIENTS.remove(this);
+            super.close();
+        }
+
         @Override
         public URI getUri() {
             return URI.create("hdfs://localhost");
@@ -796,6 +840,7 @@ public class IcebergNestedColumnEvolutionTest {
 
     public static final class PublicationLock implements LockManager {
         private static final Map<String, String> OWNERS = new ConcurrentHashMap<>();
+        private static final Map<String, Runnable> ON_CONTENTION = new ConcurrentHashMap<>();
         private static final Map<String, Runnable> BEFORE_RENAME = new ConcurrentHashMap<>();
 
         @Override
@@ -805,7 +850,12 @@ public class IcebergNestedColumnEvolutionTest {
         @Override
         public boolean acquire(String key, String owner) {
             if (OWNERS.putIfAbsent(key, owner) != null) {
-                return false;
+                Runnable waitForOwner = ON_CONTENTION.remove(key);
+                if (waitForOwner == null) {
+                    return false;
+                }
+                waitForOwner.run();
+                return OWNERS.putIfAbsent(key, owner) == null;
             }
             Runnable hook = BEFORE_RENAME.remove(key);
             if (hook != null) {
@@ -865,7 +915,27 @@ public class IcebergNestedColumnEvolutionTest {
                 Future<?> append = executor.submit(tx::commitTransaction);
                 try {
                     Assertions.assertTrue(publishing.await(10, TimeUnit.SECONDS));
+                    Assertions.assertThrows(CommitFailedException.class, () -> second.dropTable(id, true));
                     Assertions.assertThrows(CommitFailedException.class, () -> contender.commit(base, plain));
+                    // Let a waiting writer acquire the lock after gzip v2 is visible. A refresh
+                    // before acquisition still sees v1 and would publish a second, plain v2.
+                    String key = PublicationLock.OWNERS.keySet().stream()
+                            .filter(k -> k.endsWith(warehouse + "/db/overlap/metadata/version-hint.text"))
+                            .findFirst().orElseThrow();
+                    PublicationLock.ON_CONTENTION.put(key, () -> {
+                        resume.countDown();
+                        try {
+                            append.get(20, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    });
+                    try {
+                        Assertions.assertThrows(CommitFailedException.class, () -> contender.commit(base, plain));
+                        Assertions.assertFalse(PublicationLock.ON_CONTENTION.containsKey(key));
+                    } finally {
+                        PublicationLock.ON_CONTENTION.remove(key);
+                    }
                 } finally {
                     resume.countDown();
                 }
@@ -878,10 +948,12 @@ public class IcebergNestedColumnEvolutionTest {
             Table result = second.loadTable(id);
             Assertions.assertEquals(1L, result.currentSnapshot().addedDataFiles(result.io()).iterator().next()
                     .recordCount());
+            Assertions.assertEquals(2, LocalHdfs.KEY_CLIENTS.size());
             Assertions.assertTrue(contender.io().newInputFile(target).exists());
             Assertions.assertFalse(contender.io().newInputFile(contender.metadataFileLocation("v2.metadata.json"))
                     .exists());
         }
+        Assertions.assertTrue(LocalHdfs.KEY_CLIENTS.isEmpty());
     }
 
     @Test

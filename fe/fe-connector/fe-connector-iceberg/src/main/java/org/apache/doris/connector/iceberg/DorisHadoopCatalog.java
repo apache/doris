@@ -17,11 +17,14 @@
 
 package org.apache.doris.connector.iceberg;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.LockManager;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
@@ -29,20 +32,31 @@ import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopTableOperations;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.util.LockManagers;
+import org.apache.iceberg.util.PropertyUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /** Serialize Hadoop metadata publication across codecs for all writers using this catalog. */
 public final class DorisHadoopCatalog extends HadoopCatalog {
     private static final Logger LOG = LogManager.getLogger(DorisHadoopCatalog.class);
 
+    // Iceberg's default lease heartbeat can outlive release and overwrite the next owner
+    // of a reused table key. Hold a strong reference while waiting and through unlock.
+    private static final Cache<String, ReentrantLock> LOCAL_LOCKS = Caffeine.newBuilder().weakValues().build();
+
     private LockManager locks;
+    private FileSystem publicationFs;
+    private long acquireTimeoutMs;
 
     @Override
     public void initialize(String name, Map<String, String> properties) {
@@ -53,14 +67,24 @@ public final class DorisHadoopCatalog extends HadoopCatalog {
         catalogProperties.put(CatalogProperties.LOCK_IMPL, BorrowedLockManager.class.getName());
         super.initialize(name, catalogProperties);
         try {
+            // Own one client for key qualification even when Hadoop disables its filesystem cache.
+            Path warehouse = new Path(properties.get(CatalogProperties.WAREHOUSE_LOCATION));
+            publicationFs = FileSystem.newInstance(warehouse.toUri(), getConf());
             locks = LockManagers.from(properties);
-        } catch (RuntimeException e) {
+            if (locks == LockManagers.defaultLockManager()) {
+                acquireTimeoutMs = PropertyUtil.propertyAsLong(properties, CatalogProperties.LOCK_ACQUIRE_TIMEOUT_MS,
+                        CatalogProperties.LOCK_ACQUIRE_TIMEOUT_MS_DEFAULT);
+            }
+        } catch (IOException | RuntimeException e) {
             try {
-                super.close();
+                close();
             } catch (IOException closeError) {
                 e.addSuppressed(closeError);
             }
-            throw e;
+            if (e instanceof IOException) {
+                throw new UncheckedIOException((IOException) e);
+            }
+            throw (RuntimeException) e;
         }
     }
 
@@ -86,55 +110,102 @@ public final class DorisHadoopCatalog extends HadoopCatalog {
         }
     }
 
-    @Override
-    protected TableOperations newTableOps(TableIdentifier id) {
-        FileIO io = super.newTableOps(id).io();
-        return new HadoopTableOperations(new Path(defaultWarehouseLocation(id)), io, getConf(), locks) {
-            private String publicationKey(Path hint) {
-                FileSystem fs = getFileSystem(hint, getConf());
-                Path qualified = fs.makeQualified(hint);
-                URI uri = qualified.toUri();
-                if ("hdfs".equalsIgnoreCase(uri.getScheme())) {
-                    // HDFS canonicalizes the default RPC port and knows about logical HA nameservices.
-                    String service = fs.getCanonicalServiceName();
-                    if (service != null) {
-                        return "hdfs://" + service + uri.getRawPath();
-                    }
-                }
-                return qualified.toString();
+    private String publicationKey(TableIdentifier id) {
+        Path hint = new Path(defaultWarehouseLocation(id), "metadata/version-hint.text");
+        Path qualified = publicationFs.makeQualified(hint);
+        URI uri = qualified.toUri();
+        if ("hdfs".equalsIgnoreCase(uri.getScheme())) {
+            // HDFS canonicalizes the default RPC port and knows about logical HA nameservices.
+            String service = publicationFs.getCanonicalServiceName();
+            if (service != null) {
+                return "hdfs://" + service + uri.getRawPath();
             }
+        }
+        return qualified.toString();
+    }
 
-            @Override
-            public void commit(TableMetadata base, TableMetadata metadata) {
-                // Iceberg locks only the final filename. Two codecs can publish the same version
-                // under different names. Refresh all codecs under the same lock through the rename.
-                String key = publicationKey(new Path(metadataFileLocation("version-hint.text")));
-                String owner = UUID.randomUUID().toString();
-                if (!locks.acquire(key, owner)) {
+    private <T> T withPublicationLock(TableIdentifier id, Supplier<T> action) {
+        String key = publicationKey(id);
+        if (locks == LockManagers.defaultLockManager()) {
+            ReentrantLock lock = LOCAL_LOCKS.get(key, ignored -> new ReentrantLock());
+            try {
+                if (!lock.tryLock(acquireTimeoutMs, TimeUnit.MILLISECONDS)) {
                     throw new CommitFailedException("Cannot lock Hadoop metadata for %s", id);
                 }
-                try {
-                    if (base != refresh()) {
-                        throw new CommitFailedException("Hadoop metadata advanced for %s", id);
-                    }
-                    super.commit(base, metadata);
-                } finally {
-                    // A failed unlock must not turn a published commit into a retryable write.
-                    try {
-                        if (!locks.release(key, owner)) {
-                            LOG.warn("Could not release Hadoop metadata lock for {}", id);
-                        }
-                    } catch (RuntimeException e) {
-                        LOG.warn("Failed to release Hadoop metadata lock for {}", id, e);
-                    }
-                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CommitFailedException(e, "Interrupted locking Hadoop metadata for %s", id);
             }
-        };
+            try {
+                return action.get();
+            } finally {
+                lock.unlock();
+            }
+        }
+        String owner = UUID.randomUUID().toString();
+        if (!locks.acquire(key, owner)) {
+            throw new CommitFailedException("Cannot lock Hadoop metadata for %s", id);
+        }
+        try {
+            return action.get();
+        } finally {
+            // A failed unlock must not turn a published commit into a retryable write.
+            try {
+                if (!locks.release(key, owner)) {
+                    LOG.warn("Could not release Hadoop metadata lock for {}", id);
+                }
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to release Hadoop metadata lock for {}", id, e);
+            }
+        }
+    }
+
+    @Override
+    public boolean dropTable(TableIdentifier id, boolean purge) {
+        // Deletion can free the entire version namespace while a schema commit is publishing.
+        return withPublicationLock(id, () -> super.dropTable(id, purge));
+    }
+
+    @Override
+    protected TableOperations newTableOps(TableIdentifier id) {
+        return new DorisTableOperations(id, super.newTableOps(id).io());
+    }
+
+    static boolean sameGeneration(TableMetadata expected, TableMetadata persisted) {
+        // Registration can reuse both UUID and version, even when snapshots or properties differ.
+        return TableMetadataParser.toJson(expected).equals(TableMetadataParser.toJson(persisted));
+    }
+
+    final class DorisTableOperations extends HadoopTableOperations {
+        private final TableIdentifier id;
+
+        private DorisTableOperations(TableIdentifier id, FileIO io) {
+            super(new Path(defaultWarehouseLocation(id)), io, DorisHadoopCatalog.this.getConf(), locks);
+            this.id = id;
+        }
+
+        @Override
+        public void commit(TableMetadata base, TableMetadata metadata) {
+            withPublicationLock(id, () -> {
+                // A writer using another codec may have committed while we waited.
+                if (base != refresh()) {
+                    throw new CommitFailedException("Hadoop metadata advanced for %s", id);
+                }
+                // Refresh returns the cached object on same-version restores. Check the
+                // actual generation inside the publication lock before changing the schema.
+                if (base != null && base.currentSchemaId() != metadata.currentSchemaId()
+                        && !sameGeneration(base, TableMetadataParser.read(io(), base.metadataFileLocation()))) {
+                    throw new CommitFailedException("Hadoop metadata replaced for %s", id);
+                }
+                super.commit(base, metadata);
+                return null;
+            });
+        }
     }
 
     @Override
     public void close() throws IOException {
-        try {
+        try (FileSystem owned = publicationFs) {
             if (locks != null && locks != LockManagers.defaultLockManager()) {
                 locks.close();
             }

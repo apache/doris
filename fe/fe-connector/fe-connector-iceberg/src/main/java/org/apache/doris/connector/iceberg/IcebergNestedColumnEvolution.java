@@ -133,22 +133,25 @@ public final class IcebergNestedColumnEvolution {
         // against exactly the field IDs and partition history that we just validated.
         CapturingTableOperations capture = new CapturingTableOperations(operations, base);
         new BaseTable(capture, table.name()).updateSchema().deleteColumn(resolvedPath.getFullPath()).commit();
-        // Hadoop can reuse the same version and metadata path after a drop/recreate. Its refresh
-        // can then return the cached object even though the file belongs to another table.
-        TableMetadata persisted = TableMetadataParser.read(operations.io(), base.metadataFileLocation());
-        // A metastore can register the same v1 filename but commits through its own metadata pointer.
         TableOperations raw = operations;
         while (raw instanceof IcebergAuthenticatedTableOperations) {
             raw = ((IcebergAuthenticatedTableOperations) raw).delegate();
         }
-        if ((raw instanceof HadoopTableOperations && base.uuid() == null)
-                || !Objects.equals(base.uuid(), persisted.uuid())) {
+        if (raw instanceof HadoopTableOperations && base.uuid() == null) {
             throw concurrentDropTargetChange(table.name(), path);
         }
-        // A stock Hadoop handle may also be supplied directly, outside the Doris catalog.
-        if (base.metadataFileLocation().matches(".*/metadata/v[0-9]+[.](gz[.])?metadata[.]json([.]gz)?")
-                && operations.refresh() != base) {
-            throw new CommitFailedException("Hadoop metadata advanced for %s", table.name());
+        // Doris checks the persisted generation under its publication lock. A stock Hadoop
+        // handle has no such lock, so check its full metadata here before calling the SDK.
+        if (!(raw instanceof DorisHadoopCatalog.DorisTableOperations)) {
+            TableMetadata persisted = TableMetadataParser.read(operations.io(), base.metadataFileLocation());
+            if (!Objects.equals(base.uuid(), persisted.uuid())
+                    || (raw instanceof HadoopTableOperations && !DorisHadoopCatalog.sameGeneration(base, persisted))) {
+                throw concurrentDropTargetChange(table.name(), path);
+            }
+            if (base.metadataFileLocation().matches(".*/metadata/v[0-9]+[.](gz[.])?metadata[.]json([.]gz)?")
+                    && operations.refresh() != base) {
+                throw new CommitFailedException("Hadoop metadata advanced for %s", table.name());
+            }
         }
         operations.commit(base, capture.committed());
     }
