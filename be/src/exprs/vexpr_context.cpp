@@ -90,6 +90,13 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
         }
         ancestor.resize(dot);
     }
+    // Avoid a fallible key-index read when the loaded metadata already rules out absence.
+    if (in_doc || stats->has_nested_group || reader->is_exceeded_sparse_column_limit() ||
+        reader->exist_in_sparse_column(relative_path) ||
+        reader->get_subcolumn_meta_by_path(relative_path) != nullptr) {
+        *absent = false;
+        return Status::OK();
+    }
     // Without escaped keys the key `a.b` and the path a -> b are stored alike, and the read plan
     // reads FE's component ['a.b'] through the split path. For example, a stored `a.b.c` gives
     // `v['a.b']` the value {"c":...}, so the split path must count as a prefix too.
@@ -101,10 +108,7 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
                                                 _column_iter_opts.stats,
                                                 &_column_iter_opts.io_ctx));
     }
-    // Truncated sparse statistics cannot prove absence, nor can an existing unindexed path.
-    *absent = reader->get_subcolumn_meta_by_path(relative_path) == nullptr && !has_prefix &&
-              !reader->exist_in_sparse_column(relative_path) &&
-              !reader->is_exceeded_sparse_column_limit() && !in_doc && !stats->has_nested_group;
+    *absent = !has_prefix;
     return Status::OK();
 }
 
