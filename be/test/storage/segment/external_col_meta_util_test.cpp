@@ -32,13 +32,16 @@
 #include "common/exception.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
+#include "exprs/vexpr_context.h"
 #include "gtest/gtest.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "storage/index/index_iterator.h"
 #include "storage/iterators.h"
+#include "storage/schema.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
@@ -122,9 +125,6 @@ std::string make_test_file_path(const std::string& file_name) {
     return std::string(kTestDir) + "/" + file_name;
 }
 
-// Helper to write a simple "segment-like" footer trailer. Current tests do not call
-// Segment::_parse_footer, so the exact magic value is not important as long as the
-// layout is self‑consistent.
 Status append_footer_trailer(io::FileWriter* fw, SegmentFooterPB* footer) {
     std::string footer_buf;
     if (!footer->SerializeToString(&footer_buf)) {
@@ -589,14 +589,10 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ColumnReaderOptions column_opts;
     column_opts.tablet_schema = std::make_shared<TabletSchema>();
     column_opts.tablet_schema->append_column(std::move(tablet_column));
-    ColumnMetaAccessor accessor;
-    ASSERT_TRUE(accessor.init(*footer_sp, recording_fr).ok());
-    ColumnReaderCache cache(&accessor, column_opts.tablet_schema, recording_fr, footer.num_rows(),
-                            [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
-                                const io::IOContext*) {
-                                out = footer_sp;
-                                return Status::OK();
-                            });
+    Segment segment(0, RowsetId {}, column_opts.tablet_schema);
+    segment._file_reader = recording_fr;
+    ASSERT_TRUE(segment._create_column_meta_once(&reader_stats, &io_ctx).ok());
+    auto& cache = *segment._column_reader_cache;
     std::shared_ptr<ColumnReader> cached;
     ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
     auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
@@ -660,6 +656,34 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(st.ok()) << st.to_json();
     expect_recorded_reads_with_limiter("has_prefix");
     EXPECT_TRUE(has);
+
+    // MATCH and SEARCH must only consult the key index when absence is still possible.
+    std::vector<std::unique_ptr<segment_v2::IndexIterator>> no_indexes;
+    std::vector<IndexFieldNameAndTypePair> types;
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+    ColumnIteratorOptions iter_opts;
+    iter_opts.stats = &reader_stats;
+    iter_opts.io_ctx = io_ctx;
+    auto schema = std::make_shared<ReadSchema>(
+            std::vector<TabletColumnPtr> {std::make_shared<TabletColumn>(parent)});
+    IndexExecContext ctx(no_indexes, types, status_map, nullptr, &segment, iter_opts, schema);
+    reset_recording("#absence");
+    recording_fr->fail_next_read_with_allocation_error();
+    bool absent = true;
+    const PathInData missing("b");
+    st = ctx.is_variant_path_absent(0, missing, &absent);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_FALSE(absent);
+    replacement->_variant_sparse_column_statistics_size = 2;
+    for (const auto& path : {PathInData("a"), key_path}) {
+        ASSERT_TRUE(ctx.is_variant_path_absent(0, path, &absent).ok());
+        EXPECT_FALSE(absent);
+    }
+    EXPECT_TRUE(recording_fr->records().empty());
+    st = ctx.is_variant_path_absent(0, missing, &absent);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+    ASSERT_TRUE(ctx.is_variant_path_absent(0, missing, &absent).ok());
+    EXPECT_TRUE(absent);
 }
 
 class VariantExternalMetaBatchTest : public testing::Test {
@@ -774,19 +798,16 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
     const auto injected = Status::IOError("injected failure reading second V3 metadata batch");
     {
         constexpr auto read_point = "ExternalColMetaUtil::read_col_meta:read_status";
-        constexpr auto lookup_point = "VariantColumnReader::get_subcolumn_meta_by_path:before_lock";
         auto* sync = SyncPoint::get_instance();
         std::atomic<int> reads {0};
-        std::promise<void> lookup_started;
+        std::promise<bool> contended;
         std::promise<void> second_read;
         std::promise<void> resume_read;
         auto resume = resume_read.get_future();
         DEFER({
             sync->disable_processing();
             sync->clear_call_back(read_point);
-            sync->clear_call_back(lookup_point);
         });
-        sync->set_call_back(lookup_point, [&](auto&&) { lookup_started.set_value(); });
         sync->set_call_back(read_point, [&](auto&& args) {
             if (++reads == 2) {
                 second_read.set_value();
@@ -824,11 +845,17 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
             // This reader takes the shared lock without going through DorisCallOnce.
             lookup = std::async(std::launch::async, [&] {
                 SCOPED_INIT_THREAD_CONTEXT();
+                auto& mutex = failed->_subcolumns_meta_mutex;
+                const bool acquired = mutex.try_lock_shared();
+                if (acquired) {
+                    mutex.unlock_shared();
+                }
+                contended.set_value(!acquired);
                 return failed->get_subcolumn_meta_by_path(PathInData("k0")) != nullptr;
             });
-            ASSERT_EQ(lookup_started.get_future().wait_for(std::chrono::seconds(10)),
-                      std::future_status::ready);
-            EXPECT_EQ(lookup.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+            auto result = contended.get_future();
+            ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+            EXPECT_TRUE(result.get());
             EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
         }
 
