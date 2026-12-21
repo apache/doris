@@ -46,6 +46,7 @@ import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
 import org.apache.doris.mysql.authenticate.plugin.AuthenticationPluginAuthenticator;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.privilege.User;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
@@ -98,6 +99,23 @@ class AuthenticatorManagerTest {
             envMockedStatic.close();
         }
         resetAuthenticatorManagerState();
+    }
+
+    @Test
+    void testSingleStepAuthenticationHonorsBootstrapPolicy() throws Exception {
+        AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager("default"));
+        Authenticator primary = Mockito.mock(Authenticator.class);
+        Mockito.when(primary.acceptsSingleStepRequest()).thenReturn(true);
+        Mockito.when(primary.authenticate(Mockito.any())).thenReturn(new AuthenticateResponse(true, UserIdentity.ROOT));
+        Mockito.doReturn(primary).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
+        Mockito.when(auth.isSecureInitialization()).thenReturn(true);
+        Mockito.when(auth.checkBootstrapAuthentication(UserIdentity.ROOT, REMOTE_IP, AuthenticationProtocol.OTHER))
+                .thenThrow(new AuthenticationException(ErrorCode.ERR_ACCESS_DENIED_ERROR, USER_NAME, "NO"));
+
+        Assertions.assertFalse(manager.authenticate(clearCredential(), false).isSuccess());
+
+        Mockito.when(auth.isSecureInitialization()).thenReturn(false);
+        Assertions.assertTrue(manager.authenticate(clearCredential(), false).isSuccess());
     }
 
     @Test

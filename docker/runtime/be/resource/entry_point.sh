@@ -50,6 +50,16 @@ log_error() {
     exit 1
 }
 
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
+    fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
 # Check whether it is a source file call
 is_sourced() {
     [ "${#FUNCNAME[@]}" -ge 2 ] && 
@@ -258,7 +268,7 @@ node_alive() {
         frontends) port_column="EditLogPort" ;;
         backends) port_column="HeartbeatPort" ;;
     esac
-    output=$(mysql -uroot -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
+    output=$(mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
     awk -F'\t' -v host="$3" -v port="$4" -v port_column="$port_column" '
         NR == 1 { for (i = 1; i <= NF; i++) column[$i] = i; next }
         $column["Host"] == host && $column[port_column] == port { print $column["Alive"]; exit }' <<< "$output"
@@ -301,11 +311,11 @@ process_init_files() {
                 ;;
             *.sql)    
                 log_info "Executing SQL file $f"
-                mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
+                mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" < "$f"
                 ;;
             *.sql.gz)  
                 log_info "Executing compressed SQL file $f"
-                gunzip -c "$f" | mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
+                gunzip -c "$f" | mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}"
                 ;;
             *)         
                 log_warn "Ignoring $f"
