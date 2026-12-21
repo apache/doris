@@ -84,6 +84,7 @@ import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.thrift.TTabletCommitInfo;
+import org.apache.doris.thrift.TWaitingTxnStatusRequest;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.SubTransactionState;
 import org.apache.doris.transaction.TabletCommitInfo;
@@ -109,6 +110,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.OngoingStubbing;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
@@ -1191,6 +1193,97 @@ public class CloudGlobalTransactionMgrTest {
             Assertions.assertEquals(4, partition.getVisibleVersion());
             Assertions.assertEquals(4, getCloudTable(partition).getVisibleVersion());
             Assertions.assertEquals(4, partition.getCachedVisibleVersion());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TXN_ID_NOT_FOUND", "KV_TXN_GET_ERR", "MAX_QPS_LIMIT", RPC_ERROR})
+    public void testMowPrecheckReportsOnlyMissingTxnAsNotFound(String code) throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> proxyMock = Mockito.mockStatic(MetaServiceProxy.class)) {
+            proxyMock.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            stubLookupFailure(Mockito.when(proxy.getTxn(Mockito.any())), code,
+                    status -> Cloud.GetTxnResponse.newBuilder().setStatus(status).build());
+            Method check = CloudGlobalTransactionMgr.class.getDeclaredMethod("checkTransactionStateBeforeCommit",
+                    long.class, long.class);
+            check.setAccessible(true);
+            InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> check.invoke(masterTransMgr, CatalogTestUtil.testDbId1, 123533L));
+            TransactionCommitFailedException e = (TransactionCommitFailedException) failure.getCause();
+            if (code.equals("TXN_ID_NOT_FOUND")) {
+                Assertions.assertTrue(e.getMessage().contains("txn does not exist"), e.getMessage());
+            } else {
+                Assertions.assertFalse(e.getMessage().contains("does not exist"), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains("before commit"), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains(code.equals(RPC_ERROR) ? "unavailable" : code),
+                        e.getMessage());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"empty_response", "missing_txn_info"})
+    public void testMowPrecheckRejectsIncompleteLookupResponse(String responseKind) throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> proxyMock = Mockito.mockStatic(MetaServiceProxy.class)) {
+            proxyMock.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            if (responseKind.equals("missing_txn_info")) {
+                Mockito.when(proxy.getTxn(Mockito.any())).thenReturn(Cloud.GetTxnResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                        .build());
+            }
+            Method check = CloudGlobalTransactionMgr.class.getDeclaredMethod("checkTransactionStateBeforeCommit",
+                    long.class, long.class);
+            check.setAccessible(true);
+            InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> check.invoke(masterTransMgr, CatalogTestUtil.testDbId1, 123533L));
+            TransactionCommitFailedException e = (TransactionCommitFailedException) failure.getCause();
+            Assertions.assertFalse(e.getMessage().contains("does not exist"), e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains(responseKind.equals("empty_response")
+                    ? "empty response" : "no transaction info"), e.getMessage());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TXN_ID_NOT_FOUND", "KV_TXN_GET_ERR", "MAX_QPS_LIMIT", RPC_ERROR})
+    public void testShowSingleTranInfoReportsLookupFailure(String code) throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> proxyMock = Mockito.mockStatic(MetaServiceProxy.class)) {
+            proxyMock.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            stubLookupFailure(Mockito.when(proxy.getTxn(Mockito.any())), code,
+                    status -> Cloud.GetTxnResponse.newBuilder().setStatus(status).build());
+            AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                    () -> masterTransMgr.getSingleTranInfo(CatalogTestUtil.testDbId1, 123533L));
+            if (code.equals("TXN_ID_NOT_FOUND")) {
+                Assertions.assertTrue(e.getMessage().contains("does not exist"), e.getMessage());
+            } else {
+                Assertions.assertFalse(e.getMessage().contains("does not exist"), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains(code.equals(RPC_ERROR) ? "unavailable" : code),
+                        e.getMessage());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TXN_ID_NOT_FOUND", "KV_TXN_GET_ERR", RPC_ERROR})
+    public void testWaitingTxnStatusReportsLookupFailure(String code) throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> proxyMock = Mockito.mockStatic(MetaServiceProxy.class)) {
+            proxyMock.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            stubLookupFailure(Mockito.when(proxy.getTxn(Mockito.any())), code,
+                    status -> Cloud.GetTxnResponse.newBuilder().setStatus(status).build());
+            TWaitingTxnStatusRequest request = new TWaitingTxnStatusRequest();
+            request.setDbId(CatalogTestUtil.testDbId1);
+            request.setTxnId(123533L);
+            AnalysisException e = Assertions.assertThrows(AnalysisException.class,
+                    () -> masterTransMgr.getWaitingTxnStatus(request));
+            if (code.equals("TXN_ID_NOT_FOUND")) {
+                Assertions.assertTrue(e.getMessage().contains("txn does not exist"), e.getMessage());
+            } else {
+                Assertions.assertFalse(e.getMessage().contains("does not exist"), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains(code.equals(RPC_ERROR) ? "unavailable" : code),
+                        e.getMessage());
+            }
         }
     }
 
