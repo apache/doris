@@ -60,6 +60,26 @@ TEST(function_arithmetic_test, function_arithmetic_mod_test) {
     }
 }
 
+TEST(function_arithmetic_test, pmod_signed_remainder_test) {
+    const auto min = std::numeric_limits<int64_t>::min();
+    const auto max = std::numeric_limits<int64_t>::max();
+    InputTypeSet types = {TYPE_BIGINT, TYPE_BIGINT};
+    DataSet cases = {{{int64_t {1}, max}, int64_t {1}},
+                     {{int64_t {-1}, min}, int64_t {-1}},
+                     {{int64_t {-7}, int64_t {3}}, int64_t {2}},
+                     {{int64_t {7}, int64_t {-3}}, int64_t {-2}},
+                     {{int64_t {-7}, int64_t {-3}}, int64_t {-1}},
+                     {{int64_t {6}, int64_t {-3}}, int64_t {0}},
+                     {{min, int64_t {3}}, int64_t {1}},
+                     {{int64_t {1}, min}, min + 1},
+                     {{int64_t {-1}, max}, max - 1}};
+    static_cast<void>(check_function<DataTypeInt64, true>("pmod", types, cases));
+
+    InputTypeSet constant = {TYPE_BIGINT, Consted {TYPE_BIGINT}};
+    DataSet constant_cases = {{{int64_t {1}, max}, int64_t {1}}};
+    static_cast<void>(check_function<DataTypeInt64, true>("pmod", constant, constant_cases));
+}
+
 TEST(function_arithmetic_test, function_arithmetic_divide_test) {
     std::string func_name = "divide";
 

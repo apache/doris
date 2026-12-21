@@ -591,7 +591,10 @@ struct PModuloNumericImpl {
 
     static ArgA apply_nonzero(ArgA a, ArgB b) {
         throw_if_division_leads_to_FPE(a, b);
-        return (a % b + b) % b;
+        const auto remainder = a % b;
+        // The result follows the divisor's sign. Adding only for opposite signs
+        // avoids overflow even when b is the smallest or largest BIGINT.
+        return remainder != 0 && ((remainder < 0) != (b < 0)) ? remainder + b : remainder;
     }
 
     static void apply(const typename ColumnType::Container& a, ArgB b,

@@ -34,6 +34,11 @@ suite("test_mod") {
         SELECT * from test_mod order by 1;
     """
 
+    qt_pmod_bigint_bounds """
+        SELECT pmod(k1, 9223372036854775807), pmod(-k1, -9223372036854775808)
+        FROM test_mod WHERE k1 = 1 ORDER BY 1;
+    """
+
     test {
         sql "select mod(-9223372036854775808,-1); "
         exception "Division of minimal signed number by minus one is an undefined"
