@@ -17,11 +17,17 @@
 
 package org.apache.doris.qe.runtime;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdf;
+import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.CoordinatorContext;
@@ -85,21 +91,46 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
     }
 
     @Test
-    void matchingStringAliasOnlyWinsWhenPreferred() throws Exception {
+    void existingStringAliasesKeepTheirThreeArgumentCalls() throws Exception {
         boolean previous = connectContext.getSessionVariable().preferUdfOverBuiltin;
-        createFunction("CREATE ALIAS FUNCTION match_all(STRING,STRING,STRING) "
-                + "WITH PARAMETER(x,y,z) AS concat(x,y,z)");
         try {
-            String sql = "SELECT match_all(body,'app','{\"search_analyzer\":\"standard\"}') FROM docs";
-            for (boolean preferUdf : List.of(false, true)) {
-                connectContext.getSessionVariable().preferUdfOverBuiltin = preferUdf;
-                NereidsPlanner planner = PlanChecker.from(connectContext).plan(sql);
-                Assertions.assertEquals(preferUdf, planner.getStatementContext().hasAliasUdf());
-                Assertions.assertEquals(!preferUdf, planner.getStatementContext().hasSearchAnalyzerOptions());
+            for (String name : List.of("match_any", "match_all")) {
+                createFunction("CREATE ALIAS FUNCTION " + name + "(STRING,STRING,STRING) "
+                        + "WITH PARAMETER(x,y,z) AS concat(x,y,z)");
+                for (boolean preferUdf : List.of(false, true)) {
+                    connectContext.getSessionVariable().preferUdfOverBuiltin = preferUdf;
+                    for (String arg : List.of("{\"search_analyzer\":\"standard\"}", "suffix")) {
+                        String sql = "SELECT " + name + "(body,'app','" + arg + "') FROM docs";
+                        NereidsPlanner planner = PlanChecker.from(connectContext).plan(sql);
+                        Assertions.assertTrue(planner.getStatementContext().hasAliasUdf(), sql);
+                        Assertions.assertFalse(planner.getStatementContext().hasSearchAnalyzerOptions(), sql);
+                    }
+                }
             }
         } finally {
             connectContext.getSessionVariable().preferUdfOverBuiltin = previous;
-            executeSql("DROP FUNCTION IF EXISTS match_all(STRING,STRING,STRING)");
+            for (String name : List.of("match_any", "match_all")) {
+                executeSql("DROP FUNCTION IF EXISTS " + name + "(STRING,STRING,STRING)");
+            }
+        }
+    }
+
+    @Test
+    void expandedMatchOptionsReachTheCallingStatement() {
+        // A saved alias can outlive the global UDF referenced by its unqualified function name.
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        String db = connectContext.getDatabase();
+        String name = "wrapped_match";
+        AliasUdf alias = new AliasUdf(name, List.of(StringType.INSTANCE),
+                new NereidsParser().parseExpression("not match_any(x,'app','{\"search_analyzer\":\"standard\"}')"),
+                List.of("x"), connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+        registry.addUdf(db, name, new AliasUdfBuilder(alias));
+        try {
+            NereidsPlanner planner = plan(name + "(body)");
+            Assertions.assertTrue(planner.getStatementContext().hasAliasUdf());
+            Assertions.assertTrue(planner.getStatementContext().hasSearchAnalyzerOptions());
+        } finally {
+            registry.dropUdf(db, name, alias.getArgTypes(), false);
         }
     }
 

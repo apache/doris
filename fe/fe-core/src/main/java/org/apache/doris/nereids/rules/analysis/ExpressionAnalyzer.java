@@ -603,12 +603,12 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         List<Object> arguments = constructUnboundFunctionArguments(unboundFunction);
         String dbName = unboundFunction.getDbName();
         if (StringUtils.isEmpty(dbName)) {
-            if (isMatchFunction(unboundFunction)) {
-                Expression match = tryBindMatchFunction(original, unboundFunction, arguments,
-                        functionRegistry, context);
-                if (match != null) {
-                    return match;
-                }
+            // Before MATCH options existed, a three-argument call could already resolve to a UDF.
+            // Preserve that binding even when the third argument also looks like valid options.
+            if (isMatchFunction(unboundFunction)
+                    && functionRegistry.findUdfBuilder(dbName, unboundFunction.getName()).stream()
+                            .noneMatch(candidate -> candidate.canApply(arguments))) {
+                return bindMatchFunction(original, unboundFunction, context);
             }
             // we will change arithmetic function like add(), subtract(), bitnot()
             // to the corresponding objects rather than BoundFunction.
@@ -680,10 +680,12 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 sqlCacheContext.get().setCannotProcessExpression(true);
             }
             // The alias body was bound without the caller's statement context. Inspect it after substitution.
-            if (context != null && buildResult.first.containsType(Search.class)) {
+            if (context != null && buildResult.first.containsType(Search.class, Match.class)) {
                 buildResult.first.foreach(node -> {
                     if (node instanceof Search) {
                         recordSearchOptions((Search) node, context);
+                    } else if (node instanceof Match && ((Match) node).getOptions() != null) {
+                        context.cascadesContext.getStatementContext().recordSearchAnalyzerOptions();
                     }
                 });
             }
@@ -1124,23 +1126,13 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 && !((SlotReference) left).hasSubColPath();
     }
 
-    // Return null to let the regular registry bind an existing overload, including alias UDFs.
-    private Expression tryBindMatchFunction(UnboundFunction original, UnboundFunction function,
-            List<Object> arguments, FunctionRegistry registry, ExpressionRewriteContext context) {
+    private Expression bindMatchFunction(UnboundFunction original, UnboundFunction function,
+            ExpressionRewriteContext context) {
         Expression left = function.child(0);
         Expression right = function.child(1);
         Expression argument = original.child(2);
         boolean prepare = context != null && context.cascadesContext.getStatementContext().isPrepareStage()
                 && argument.anyMatch(Placeholder.class::isInstance);
-        boolean preferUdf = ConnectContext.get() != null
-                && ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
-        boolean applicable = !function.isDistinct() && isMatchColumn(left)
-                && (right.getDataType().isStringLikeType() || right.getDataType().isNullType())
-                && (prepare || (function.child(2).isConstant() && function.child(2).getDataType().isStringLikeType()));
-        if ((preferUdf || !applicable) && registry.findUdfBuilder(function.getDbName(), function.getName())
-                .stream().anyMatch(builder -> builder.canApply(arguments))) {
-            return null;
-        }
         if (function.isDistinct()) {
             throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
