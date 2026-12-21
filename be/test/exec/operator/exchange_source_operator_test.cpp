@@ -40,6 +40,7 @@
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
+#include "exec/sort/heap_sorter.h"
 #include "exec/sort/sorter.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
@@ -859,6 +860,35 @@ static void spill_and_restore_sorted_block(Block& sorted, Block& restored) {
     bool eos = false;
     ASSERT_TRUE(reader->read(&restored, &eos).ok());
     EXPECT_FALSE(eos);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, HeapSortPreservesAppliedFiltersAtMergingReceiver) {
+    auto* state = _runtime_states[0].get();
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, true, true));
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({1, 2, 3}));
+    ASSERT_TRUE(_local_state->open(state).ok());
+    auto sorter = HeapSorter::create_unique(_local_state->ordering_expr_ctxs, state, -1, 0, &_pool,
+                                            _op->_is_asc_order, _op->_nulls_first,
+                                            _op->operator_row_desc_before_projection());
+    sorter->init_profile(&_profile);
+    auto input = ColumnHelper::create_block<DataTypeInt64>({30, 10, 20}, {3, 1, 2});
+    input.set_applied_runtime_filters({5});
+    ASSERT_TRUE(sorter->append_block(&input).ok());
+    ASSERT_TRUE(sorter->prepare_for_read(false).ok());
+    Block sorted;
+    bool eos = false;
+    ASSERT_TRUE(sorter->get_next(state, &sorted, &eos).ok());
+    EXPECT_EQ(sorted.applied_runtime_filters().bits, 5);
+    _local_state->stream_recvr->add_block(&sorted, 0, true);
+    _local_state->stream_recvr->remove_sender(0, 0, Status::OK());
+    Block output;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(
+            output, ColumnHelper::create_block<DataTypeInt64>({10, 20, 30}, {1, 2, 3})));
+    ASSERT_TRUE(_local_state->close(state).ok());
+    check_already_applied_rows(*_local_state, 3);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, SpilledFullSortKeepsAppliedFilters) {

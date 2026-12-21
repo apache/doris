@@ -182,7 +182,6 @@ Status Sorter::partial_sort(Block& src_block, Block& dest_block, bool reversed) 
         sort_block(src_block, dest_block, _sort_description, _hybrid_sorter, limit);
     }
 
-    dest_block.set_applied_runtime_filters(src_block.applied_runtime_filters());
     src_block.clear_column_data(num_cols);
     return Status::OK();
 }

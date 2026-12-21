@@ -138,4 +138,26 @@ TEST_F(HeapSorterTest, RuntimeFilterBoundWaitsForLimitPlusOffset) {
                                           ColumnHelper::create_block<DataTypeInt64>({3, 4, 5})));
 }
 
+TEST_F(HeapSorterTest, PrefilteredRunsKeepCommonFilters) {
+    DataTypes types {std::make_shared<DataTypeInt64>()};
+    MockRowDescriptor desc(types, &pool);
+    ordering_expr_ctxs = MockSlotRef::create_mock_contexts(types);
+    sorter = HeapSorter::create_unique(ordering_expr_ctxs, &_state, 3, 0, &pool, is_asc_order,
+                                       nulls_first, desc, false);
+    sorter->init_profile(&_profile);
+    auto first = ColumnHelper::create_block<DataTypeInt64>({4, 1, 3});
+    first.set_applied_runtime_filters({5});
+    auto second = ColumnHelper::create_block<DataTypeInt64>({2, 5});
+    second.set_applied_runtime_filters({3});
+    ASSERT_TRUE(sorter->append_block(&first).ok());
+    ASSERT_TRUE(sorter->append_block(&second).ok());
+    ASSERT_TRUE(sorter->prepare_for_read(false).ok());
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(sorter->get_next(&_state, &output, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(output,
+                                          ColumnHelper::create_block<DataTypeInt64>({1, 2, 3})));
+    EXPECT_EQ(output.applied_runtime_filters().bits, 1);
+}
+
 } // namespace doris
