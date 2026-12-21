@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,6 +40,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_jsonb.h"
@@ -351,10 +353,12 @@ bool nullable_is_null_at(const IColumn& column, size_t row) {
 
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
-    NullableIntGreaterThanExpr(size_t block_position, int32_t value)
+    NullableIntGreaterThanExpr(size_t block_position, int32_t value,
+                               std::optional<size_t> child = std::nullopt)
             : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
-              _value(value) {}
+              _value(value),
+              _child(child) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -363,8 +367,12 @@ public:
     Status execute_column_impl(VExprContext*, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override {
         DORIS_CHECK(block != nullptr);
+        const auto& root = block->get_by_position(_block_position).get_nullable_column();
         const auto& nullable =
-                assert_cast<const ColumnNullable&>(*block->get_by_position(_block_position).column);
+                _child ? assert_cast<const ColumnNullable&>(
+                                 assert_cast<const ColumnStruct&>(root.get_nested_column())
+                                         .get_column(*_child))
+                       : root;
         const auto& data = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
 
         auto result = ColumnUInt8::create();
@@ -372,8 +380,8 @@ public:
         result_data.resize(count);
         for (size_t row = 0; row < count; ++row) {
             const auto source_row = selector == nullptr ? row : (*selector)[row];
-            result_data[row] =
-                    !nullable.is_null_at(source_row) && data.get_element(source_row) > _value;
+            result_data[row] = !root.is_null_at(source_row) && !nullable.is_null_at(source_row) &&
+                               data.get_element(source_row) > _value;
         }
         result_column = std::move(result);
         return Status::OK();
@@ -381,13 +389,15 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = std::make_shared<NullableIntGreaterThanExpr>(_block_position, _value);
+        *cloned_expr =
+                std::make_shared<NullableIntGreaterThanExpr>(_block_position, _value, _child);
         return Status::OK();
     }
 
 private:
     size_t _block_position;
     int32_t _value;
+    std::optional<size_t> _child;
     const std::string _name = "NullableIntGreaterThanExpr";
 };
 
@@ -896,6 +906,52 @@ TEST(JsonReaderTest, StructPresencePreservesSiblingPositionAndEmptyEof) {
     EXPECT_EQ(rows, 0);
     EXPECT_EQ(empty.rows(), 0);
     EXPECT_TRUE(empty.get_by_position(0).type->equals(*projected.type));
+}
+
+TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto payload_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {int_type, int_type}, Strings {"hidden", "kept"}));
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, payload_type, "payload")};
+    const auto file_path = write_json_file("partial_struct_projection.jsonl",
+                                           R"({"payload":{"hidden":100,"kept":1}})"
+                                           "\n"
+                                           R"({"payload":{"hidden":2,"kept":7}})"
+                                           "\n");
+    auto params = json_scan_params();
+    auto range = file_range(file_path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(file_path.string());
+    RuntimeProfile profile("json_partial_struct_projection");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+
+    auto request = std::make_shared<FileScanRequest>();
+    auto payload = LocalColumnIndex::partial_local(0);
+    payload.children.push_back(LocalColumnIndex::local(1));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_predicate_column(payload).ok());
+    request->conjuncts = {prepared_conjunct(
+            &state, std::make_shared<NullableIntGreaterThanExpr>(0, 5, /*child=*/0))};
+    ASSERT_TRUE(reader.open(request).ok());
+
+    const auto projected_type =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"kept"}));
+    Block block;
+    block.insert({projected_type->create_column(), projected_type, "payload"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    ASSERT_EQ(block.rows(), 1);
+    const auto& root = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    const auto& tuple = assert_cast<const ColumnStruct&>(root.get_nested_column());
+    ASSERT_EQ(tuple.tuple_size(), 1);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected_type));
+    EXPECT_EQ(nullable_int_at(tuple.get_column(0), 0), 7);
+    EXPECT_FALSE(eof);
 }
 
 TEST(JsonReaderTest, SynthesizesComplexFileSchemaFromSlotTypes) {

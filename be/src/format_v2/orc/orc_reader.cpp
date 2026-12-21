@@ -924,6 +924,7 @@ struct OrcReaderScanState {
     std::unique_ptr<::orc::ColumnVectorBatch> batch;
 
     std::vector<format::LocalColumnId> read_columns;
+    DataTypes read_types;
     std::map<format::LocalColumnId, size_t> column_to_selected_batch_index;
 
     uint64_t current_batch_first_row = 0;
@@ -1572,7 +1573,21 @@ int64_t OrcReader::get_total_rows() const {
     return 0;
 }
 
-DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type,
+                                              const format::LocalColumnIndex* projection) const {
+    switch (type.getKind()) {
+    case ::orc::TypeKind::LIST:
+        return make_nullable(_convert_list_to_doris_type(type, projection));
+    case ::orc::TypeKind::MAP:
+        return make_nullable(_convert_map_to_doris_type(type, projection));
+    case ::orc::TypeKind::STRUCT:
+        return make_nullable(_convert_struct_to_doris_type(type, projection));
+    default:
+        return make_nullable(_convert_primitive_to_doris_type(type));
+    }
+}
+
+DataTypePtr OrcReader::_convert_primitive_to_doris_type(const ::orc::Type& type) const {
     DataTypePtr data_type;
     switch (type.getKind()) {
     case ::orc::TypeKind::BOOLEAN:
@@ -1645,48 +1660,56 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
                 type.getPrecision() == 0 ? DECIMAL_SCALE_FOR_HIVE11
                                          : cast_set<int>(type.getScale()));
         break;
-    case ::orc::TypeKind::LIST:
-        data_type = _convert_list_to_doris_type(type);
-        break;
-    case ::orc::TypeKind::MAP:
-        data_type = _convert_map_to_doris_type(type);
-        break;
-    case ::orc::TypeKind::STRUCT:
-        if (type.getSubtypeCount() == 0) {
-            data_type = std::make_shared<DataTypeUInt8>();
-        } else {
-            data_type = _convert_struct_to_doris_type(type);
-        }
-        break;
     default:
         throw doris::Exception(
                 Status::NotSupported("ORC type {} is not supported by new ORC reader",
                                      static_cast<int>(type.getKind())));
     }
-    return make_nullable(data_type);
+    return data_type;
 }
 
-DataTypePtr OrcReader::_convert_list_to_doris_type(const ::orc::Type& type) const {
+// A null projection means schema inference. A full read also requests every
+// descendant, including children without an explicit entry in the request.
+static const format::LocalColumnIndex* orc_child_projection(
+        const format::LocalColumnIndex* projection, int32_t index) {
+    return is_full_projection(projection) ? projection : find_child_projection(projection, index);
+}
+
+DataTypePtr OrcReader::_convert_list_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::LIST);
     DORIS_CHECK(type.getSubtypeCount() == 1);
     const auto* element_type = type.getSubtype(0);
     DORIS_CHECK(element_type != nullptr);
-    return std::make_shared<DataTypeArray>(_convert_to_doris_type(*element_type));
+    return std::make_shared<DataTypeArray>(
+            _convert_to_doris_type(*element_type, orc_child_projection(projection, 0)));
 }
 
-DataTypePtr OrcReader::_convert_map_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_map_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::MAP);
     DORIS_CHECK(type.getSubtypeCount() == 2);
     const auto* key_type = type.getSubtype(0);
     const auto* value_type = type.getSubtype(1);
     DORIS_CHECK(key_type != nullptr);
     DORIS_CHECK(value_type != nullptr);
-    return std::make_shared<DataTypeMap>(_convert_to_doris_type(*key_type),
-                                         _convert_to_doris_type(*value_type));
+    return std::make_shared<DataTypeMap>(
+            _convert_to_doris_type(*key_type, orc_child_projection(projection, 0)),
+            _convert_to_doris_type(*value_type, orc_child_projection(projection, 1)));
 }
 
-DataTypePtr OrcReader::_convert_struct_to_doris_type(const ::orc::Type& type) const {
+DataTypePtr OrcReader::_convert_struct_to_doris_type(
+        const ::orc::Type& type, const format::LocalColumnIndex* projection) const {
     DORIS_CHECK(type.getKind() == ::orc::TypeKind::STRUCT);
+    // A footer can contain a real STRUCT<>. Only an explicit presence request
+    // uses UInt8, and ColumnStruct needs a first child to represent row counts.
+    if (projection != nullptr && projection->is_null_only()) {
+        return std::make_shared<DataTypeUInt8>();
+    }
+    if (projection != nullptr && type.getSubtypeCount() == 0) {
+        throw doris::Exception(Status::NotSupported(
+                "Cannot materialize empty ORC STRUCT at column id {}", type.getColumnId()));
+    }
     DataTypes child_types;
     Strings child_names;
     child_types.reserve(type.getSubtypeCount());
@@ -1694,7 +1717,11 @@ DataTypePtr OrcReader::_convert_struct_to_doris_type(const ::orc::Type& type) co
     for (uint64_t child_idx = 0; child_idx < type.getSubtypeCount(); ++child_idx) {
         const auto* child_type = type.getSubtype(child_idx);
         DORIS_CHECK(child_type != nullptr);
-        child_types.push_back(_convert_to_doris_type(*child_type));
+        const auto* child = orc_child_projection(projection, cast_set<int32_t>(child_idx));
+        if (projection != nullptr && child == nullptr) {
+            continue;
+        }
+        child_types.push_back(_convert_to_doris_type(*child_type, child));
         child_names.push_back(type.getFieldName(child_idx));
     }
     return std::make_shared<DataTypeStruct>(child_types, child_names);
@@ -1863,6 +1890,7 @@ Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
     _state->orc_lazy_read_enabled = _can_apply_orc_lazy_callback();
 
     RETURN_IF_ERROR(_configure_row_reader_projection());
+    RETURN_IF_ERROR(_init_read_types());
     RETURN_IF_ERROR(set_orc_reader_timezone(_state->timezone, &_state->row_reader_options));
     _state->row_reader_options.setEnableLazyDecoding(_state->orc_lazy_read_enabled ||
                                                      !_string_dict_filter->empty());
@@ -1906,6 +1934,25 @@ Status OrcReader::open(std::shared_ptr<format::FileScanRequest> request) {
         }
     }
     _eof = get_total_rows() == 0;
+    return Status::OK();
+}
+
+Status OrcReader::_init_read_types() {
+    // Bind once in file-block order so lazy filters and regular decodes use the same layout.
+    _state->read_types.assign(_request->local_positions.size(), nullptr);
+    for (const auto id : _state->read_columns) {
+        if (is_virtual_column(id)) {
+            continue;
+        }
+        const auto position = _request->local_positions.at(id).value();
+        if (position >= _state->read_types.size()) {
+            return Status::InvalidArgument("ORC scan local position {} is out of range {}",
+                                           position, _state->read_types.size());
+        }
+        const auto* type = _state->root_type->getSubtype(id.value());
+        RETURN_IF_CATCH_EXCEPTION(_state->read_types[position] = _convert_to_doris_type(
+                                          *type, find_request_projection(*_request, id)));
+    }
     return Status::OK();
 }
 
@@ -2712,15 +2759,7 @@ Status OrcReader::_init_lazy_predicate_block() {
             filter_block.insert({field.type->create_column(), field.type, field.name});
             continue;
         }
-        const auto batch_index_it = _state->column_to_selected_batch_index.find(file_column_id);
-        DORIS_CHECK(batch_index_it != _state->column_to_selected_batch_index.end());
-        const auto* selected_type = _state->selected_type->getSubtype(batch_index_it->second);
-        DORIS_CHECK(selected_type != nullptr);
-        auto column_type = _convert_to_doris_type(*selected_type);
-        if (column_type == nullptr) {
-            return Status::NotSupported("ORC type {} is not supported by new ORC reader",
-                                        static_cast<int>(selected_type->getKind()));
-        }
+        const auto& column_type = _state->read_types[position];
         filter_block.insert({column_type->create_column(), column_type,
                              _state->root_type->getFieldName(file_column_id.value())});
     }
@@ -2818,12 +2857,12 @@ Status OrcReader::_materialize_dictionary_selection(const ::orc::StructVectorBat
 }
 
 Status OrcReader::_decode_column(const ::orc::Type& file_type, const ::orc::Type& selected_type,
-                                 const ::orc::ColumnVectorBatch& batch, MutableColumnPtr& column,
+                                 const ::orc::ColumnVectorBatch& batch,
+                                 const DataTypePtr& column_type, MutableColumnPtr& column,
                                  size_t rows, const std::vector<size_t>* selected_rows) const {
     DBUG_EXECUTE_IF("OrcReader::_decode_column", DBUG_RUN_CALLBACK());
     DORIS_CHECK(file_type.getKind() == selected_type.getKind());
     DORIS_CHECK(column->is_nullable());
-    const auto column_type = _convert_to_doris_type(selected_type);
     OrcDecodedColumnView view;
     view.file_type = &file_type;
     view.selected_type = &selected_type;
@@ -3251,8 +3290,9 @@ Status OrcReader::_decode_column_into_block(const ::orc::StructVectorBatch& stru
     const auto* selected_type = _state->selected_type->getSubtype(selected_batch_idx);
     DORIS_CHECK(selected_type != nullptr);
     auto column = file_block->get_by_position(block_position.value()).column->assert_mutable();
-    auto status = _decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
-                                 column, rows, selected_rows);
+    auto status =
+            _decode_column(*type, *selected_type, *struct_batch.fields[selected_batch_idx],
+                           _state->read_types[block_position.value()], column, rows, selected_rows);
     if (!status.ok()) {
         // The decoders work on a bare value buffer and cannot name the column themselves; without
         // this the user only learns that some DATE/TIMESTAMP in some file is unrepresentable.

@@ -74,10 +74,13 @@ class FileBlockProjector {
     };
 
 public:
-    using Plan = std::vector<ProjectedColumn>;
+    struct Plan {
+        std::vector<ProjectedColumn> columns;
+        Block spare;
+    };
     static Status build_plan(const FileReader& reader, const FileScanRequest& request, Plan* plan);
 
-    FileBlockProjector(const Plan& plan, Block* output);
+    FileBlockProjector(Plan& plan, Block* output);
     Block* decode_block() { return _decoded ? &*_decoded : _output; }
 
     // Call after the decoder releases its column guards and before applying file-local
@@ -85,7 +88,7 @@ public:
     void project();
 
 private:
-    const Plan& _plan;
+    Plan& _plan;
     Block* _output;
     std::optional<Block> _decoded;
 };

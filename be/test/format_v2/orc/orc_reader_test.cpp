@@ -13250,6 +13250,56 @@ void check_list_presence(const Block& block) {
     }
 }
 
+TEST_F(NewOrcReaderTest, PhysicalEmptyStructRequiresExplicitPresenceProjection) {
+    auto type = ::orc::createStructType();
+    type->addStructField("empty", ::orc::createStructType());
+    type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
+    MemoryOutputStream stream(1024 * 1024);
+    ::orc::WriterOptions options;
+    auto writer = ::orc::createWriter(*type, &stream, options);
+    auto batch = writer->createRowBatch(2);
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    root.numElements = 2;
+    auto& empty = *root.fields[0];
+    empty.numElements = 2;
+    empty.hasNulls = true;
+    empty.notNull[0] = 1;
+    empty.notNull[1] = 0;
+    auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+    ids.numElements = 2;
+    ids.data[0] = 1;
+    ids.data[1] = 2;
+    writer->add(*batch);
+    writer->close();
+    const auto path = (_test_dir / "empty_struct.orc").string();
+    std::ofstream(path, std::ios::binary)
+            .write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader_for_path(path);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 2);
+    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_STRUCT);
+    EXPECT_TRUE(schema[0].children.empty());
+    auto full = std::make_shared<format::FileScanRequest>();
+    full->non_predicate_columns = {field_projection(0)};
+    EXPECT_TRUE(reader->open(full).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+
+    auto presence = std::make_shared<format::FileScanRequest>();
+    presence->non_predicate_columns = {format::LocalColumnIndex::nullability_only(0)};
+    ASSERT_TRUE(reader->open(presence).ok());
+    Block block;
+    block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "empty"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 2);
+    EXPECT_FALSE(block.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(1));
+}
+
 TEST_F(NewOrcReaderTest, ReadListElementStructPresence) {
     const auto complex_file_path = (_test_dir / "list_presence.orc").string();
     ASSERT_NO_FATAL_FAILURE(write_complex_orc_file(complex_file_path));

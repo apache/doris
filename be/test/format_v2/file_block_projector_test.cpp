@@ -21,6 +21,7 @@
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "format_v2/materialized_reader_util.h"
 
@@ -92,7 +93,7 @@ TEST(FileBlockProjectorTest, FullRequestClearsOldPlanAndSkipsSchemaLookup) {
                         .add_non_predicate_column(LocalColumnIndex::nullability_only(5))
                         .ok());
     ASSERT_TRUE(FileBlockProjector::build_plan(reader, partial, &plan).ok());
-    ASSERT_EQ(plan.size(), 1);
+    ASSERT_EQ(plan.columns.size(), 1);
     FileScanRequest full;
     ASSERT_TRUE(FileScanRequestBuilder(&full).add_non_predicate_column(LocalColumnId(5)).ok());
     ASSERT_TRUE(FileBlockProjector::build_plan(reader, full, &plan).ok());
@@ -108,6 +109,37 @@ TEST(FileBlockProjectorTest, FullRequestClearsOldPlanAndSkipsSchemaLookup) {
                         .add_non_predicate_column(LocalColumnIndex::nullability_only(6))
                         .ok());
     EXPECT_FALSE(FileBlockProjector::build_plan(reader, unknown, &plan).ok());
+}
+
+TEST(FileBlockProjectorTest, ReusesFullColumnBufferBesidePartialProjection) {
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    ProjectionTestReader reader(properties, description, nullptr, nullptr);
+    FileScanRequest request;
+    ASSERT_TRUE(FileScanRequestBuilder(&request)
+                        .add_non_predicate_column(LocalColumnIndex::nullability_only(5))
+                        .ok());
+    ASSERT_TRUE(FileScanRequestBuilder(&request).add_non_predicate_column(LocalColumnId(6)).ok());
+    FileBlockProjector::Plan plan;
+    ASSERT_TRUE(FileBlockProjector::build_plan(reader, request, &plan).ok());
+
+    Block output;
+    output.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "s"});
+    output.insert({make_nullable(std::make_shared<DataTypeString>()), "full"});
+    output.get_by_position(0).column->assert_mutable()->insert_default();
+    output.get_by_position(1).column->assert_mutable()->insert_data("previous", 8);
+    const auto* full_column = output.get_by_position(1).column.get();
+    const auto* nulls = output.get_by_position(1).get_nullable_column().get_null_map_data().data();
+    {
+        FileBlockProjector first(plan, &output);
+        first.project();
+    }
+    FileBlockProjector second(plan, &output);
+    EXPECT_EQ(second.decode_block()->get_by_position(1).column.get(), full_column);
+    EXPECT_EQ(second.decode_block()->get_by_position(1).column->size(), 0);
+    second.project();
+    EXPECT_EQ(output.get_by_position(1).column.get(), full_column);
+    EXPECT_EQ(output.get_by_position(1).get_nullable_column().get_null_map_data().data(), nulls);
 }
 
 } // namespace

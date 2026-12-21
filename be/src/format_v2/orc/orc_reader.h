@@ -140,12 +140,17 @@ private:
     void _init_profile() override;
     void _collect_profile() const;
 
-    DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
+    DataTypePtr _convert_to_doris_type(const ::orc::Type& type,
+                                       const format::LocalColumnIndex* projection = nullptr) const;
     Status _apply_output_bindings(const ::orc::Type& root,
                                   const std::vector<format::FileColumnReadBinding>& bindings);
-    DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
-    DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
-    DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;
+    DataTypePtr _convert_primitive_to_doris_type(const ::orc::Type& type) const;
+    DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type,
+                                            const format::LocalColumnIndex* projection) const;
+    DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type,
+                                           const format::LocalColumnIndex* projection) const;
+    DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type,
+                                              const format::LocalColumnIndex* projection) const;
     Status _fill_schema_field(const ::orc::Type& type, int32_t local_id,
                               const std::string& field_name,
                               format::ColumnDefinition* const field) const;
@@ -158,6 +163,7 @@ private:
 
     // RowReader setup, SARG pruning, and ORC lazy callback.
     Status _configure_row_reader_projection();
+    Status _init_read_types();
     bool _can_apply_orc_lazy_callback() const;
     Status _init_search_argument_from_local_filters();
     // Translate the split's byte range (_file_description->range_start_offset/range_size)
@@ -188,8 +194,9 @@ private:
                                              size_t* rows);
 
     Status _decode_column(const ::orc::Type& file_type, const ::orc::Type& selected_type,
-                          const ::orc::ColumnVectorBatch& batch, MutableColumnPtr& column,
-                          size_t rows, const std::vector<size_t>* selected_rows = nullptr) const;
+                          const ::orc::ColumnVectorBatch& batch, const DataTypePtr& column_type,
+                          MutableColumnPtr& column, size_t rows,
+                          const std::vector<size_t>* selected_rows = nullptr) const;
     Status _decode_column_into_block(const ::orc::StructVectorBatch& struct_batch,
                                      format::LocalColumnId file_column_id, size_t rows,
                                      Block* file_block,

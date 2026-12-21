@@ -22,6 +22,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type_serde/orc_timestamp_decode_context.h"
 
 namespace doris::orc_serde_utils {
@@ -206,7 +207,13 @@ Status read_orc_column(const DataTypeSerDeSPtr& serde, MutableColumnPtr& column,
     // A NULL_ONLY projection has a nullable UInt8 destination but a StructVectorBatch.
     // There is no boolean stream to decode. Append placeholders and copy only PRESENT
     // in the caller's selection order, which may refer to elements rather than rows.
-    auto& nullable = assert_cast<ColumnNullable&>(*column);
+    auto* nullable_column = check_and_get_column<ColumnNullable>(*column);
+    if (nullable_column == nullptr ||
+        check_and_get_column<ColumnUInt8>(nullable_column->get_nested_column()) == nullptr) {
+        return Status::NotSupported(
+                "ORC empty STRUCT can only be materialized as a NULL_ONLY presence carrier");
+    }
+    auto& nullable = *nullable_column;
     const size_t offset = nullable.size();
     const size_t count = orc_decode_row_count(view.rows, view.selected_rows);
     nullable.insert_not_null_elements(count);

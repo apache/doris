@@ -217,7 +217,7 @@ static ColumnPtr project_materialized_column(const ColumnPtr& column, const Colu
 
 Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRequest& request,
                                       Plan* plan) {
-    plan->clear();
+    *plan = {};
     std::vector<ColumnDefinition> schema;
     auto add = [&](const LocalColumnIndex& projection, bool predicate) -> Status {
         if (projection.is_full()) {
@@ -238,7 +238,7 @@ Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRe
         const auto id = projection.column_id();
         const auto position =
                 predicate ? request.local_positions.at(id) : request.non_predicate_position(id);
-        plan->push_back({position.value(), *field, projection, projected.type});
+        plan->columns.push_back({position.value(), *field, projection, projected.type});
         return Status::OK();
     };
     for (const auto& projection : request.predicate_columns) {
@@ -250,15 +250,20 @@ Status FileBlockProjector::build_plan(const FileReader& reader, const FileScanRe
     return Status::OK();
 }
 
-FileBlockProjector::FileBlockProjector(const Plan& plan, Block* output)
-        : _plan(plan), _output(output) {
-    if (plan.empty()) {
+FileBlockProjector::FileBlockProjector(Plan& plan, Block* output) : _plan(plan), _output(output) {
+    if (plan.columns.empty()) {
         return;
     }
-    // Parse a complete physical field even if a filter refers only to its second child.
-    // Filters use the projected ordinals, so the physical layout must stay private.
-    _decoded.emplace(output->clone_empty());
-    for (const auto& item : plan) {
+    // Rotate the previous output back into the decoder. Full columns keep their
+    // buffers while a failed decode can still discard the entire private block.
+    if (plan.spare.columns() == 0) {
+        _decoded.emplace(output->clone_empty());
+    } else {
+        _decoded.emplace();
+        _decoded->swap(plan.spare);
+        _decoded->clear_column_data();
+    }
+    for (const auto& item : plan.columns) {
         auto& slot = _decoded->get_by_position(item.position);
         slot = ColumnWithTypeAndName(item.field.type, slot.name);
     }
@@ -268,12 +273,17 @@ void FileBlockProjector::project() {
     if (!_decoded) {
         return;
     }
-    for (const auto& item : _plan) {
+    for (const auto& item : _plan.columns) {
         auto& slot = _decoded->get_by_position(item.position);
         slot.column = project_materialized_column(slot.column, item.field, item.projection);
         slot.type = item.output_type;
     }
     _output->swap(*_decoded);
+    _plan.spare.swap(*_decoded);
+    // Narrowed slots cannot be reused for whole-field decoding.
+    for (const auto& item : _plan.columns) {
+        _plan.spare.get_by_position(item.position).column = nullptr;
+    }
 }
 
 } // namespace doris::format
