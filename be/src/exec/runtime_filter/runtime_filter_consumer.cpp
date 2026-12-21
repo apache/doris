@@ -68,7 +68,8 @@ Status RuntimeFilterConsumer::publish_remote(
             first = consumer.get();
         }
         std::lock_guard lock(consumer->_rmtx);
-        if (consumer->_rf_state == State::READY || consumer->_rf_state == State::APPLIED) {
+        const auto state = consumer->_rf_state.load();
+        if (state == State::READY || state == State::APPLIED) {
             continue;
         }
         if (consumer.get() == first) {

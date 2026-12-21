@@ -545,7 +545,7 @@ Status RuntimeState::register_consumer_runtime_filter(
         DORIS_CHECK(pfc);
         stage = pfc->rec_cte_stage();
     }
-    return mgr->register_consumer_filter(this, desc, node_id, stage, consumer_filter);
+    return mgr->register_consumer_filter(this, desc, node_id, consumer_filter, stage);
 }
 
 bool RuntimeState::is_nereids() const {

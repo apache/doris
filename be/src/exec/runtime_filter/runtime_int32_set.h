@@ -30,10 +30,8 @@
 #include "common/exception.h"
 #include "core/allocator.h"
 #include "core/pod_array.h"
-#include "cpp/sync_point.h"
 #include "exprs/hybrid_set.h"
 #include "runtime/thread_context.h"
-#include "util/simd/bits.h"
 
 namespace doris {
 
@@ -64,7 +62,6 @@ public:
     void clear() override {
         _invalidate_indexes();
         _short_probe_rows.store(0, std::memory_order_relaxed);
-        _typed_probe_rows.store(0, std::memory_order_relaxed);
         Base::clear();
     }
 
@@ -94,7 +91,26 @@ public:
     void find_batch_raw_fixed(
             const uint8_t* values, size_t rows, size_t value_width,
             uint8_t* matches) const override { // NOLINT(readability-non-const-parameter)
-        if (value_width != sizeof(Key) || !_bitmap_available(rows)) {
+        const size_t keys = this->size();
+        if (rows == 0 || value_width != sizeof(Key) || keys < 64) {
+            Base::find_batch_raw_fixed(values, rows, value_width, matches);
+            return;
+        }
+        if (!_bitmap_ready.load(std::memory_order_acquire)) {
+            // Selective readers probe several small spans. Count their rows together so that
+            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
+            // One full 4096-row batch also qualifies when the build set is larger than a batch.
+            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
+            const size_t build_after_rows = std::min<size_t>(keys, 4096);
+            if (rows < build_after_rows &&
+                _short_probe_rows.fetch_add(rows, std::memory_order_relaxed) + rows <
+                        build_after_rows) {
+                Base::find_batch_raw_fixed(values, rows, value_width, matches);
+                return;
+            }
+            _prepare_bitmap(rows);
+        }
+        if (!_bitmap.words) {
             Base::find_batch_raw_fixed(values, rows, value_width, matches);
             return;
         }
@@ -141,52 +157,12 @@ private:
         std::unique_ptr<uint64_t[], BitmapDeleter> words {nullptr, BitmapDeleter {}};
     };
 
-    template <bool typed = false>
-    bool _bitmap_available(size_t rows, const uint8_t* filter = nullptr) const {
-        const size_t keys = this->size();
-        if (rows == 0 || keys < 64) {
-            return false;
-        }
-        if (!_bitmap_ready.load(std::memory_order_acquire)) {
-            if constexpr (typed) {
-                // Typed probes do not know the size of the remaining projected columns.
-                // Only build with a scanner reservation, and leave that budget intact.
-                if (_typed_rejected.load(std::memory_order_relaxed)) {
-                    return false;
-                }
-                SCOPED_INIT_THREAD_CONTEXT();
-                if (std::cmp_less(thread_context()->thread_mem_tracker_mgr->reserved_mem(),
-                                  PaddedPODArray<Key>::allocated_bytes_for_elements(rows))) {
-                    return false;
-                }
-            }
-            // Selective readers probe several small spans. Count their rows together so that
-            // fragmentation cannot leave a frequently used set on the hash path for the whole scan.
-            // One full 4096-row batch also qualifies when the build set is larger than a batch.
-            // The relaxed counter only selects a build attempt. _bitmap_ready publishes the data.
-            const size_t build_after_rows = std::min<size_t>(keys, 4096);
-            const size_t probes =
-                    filter ? rows - simd::count_zero_num(reinterpret_cast<const int8_t*>(filter),
-                                                         rows)
-                           : rows;
-            // A rejected typed build must not cause a short raw read to build early.
-            auto& seen = typed ? _typed_probe_rows : _short_probe_rows;
-            if (probes == 0 ||
-                (probes < build_after_rows &&
-                 seen.fetch_add(probes, std::memory_order_relaxed) + probes < build_after_rows)) {
-                return false;
-            }
-            return _prepare_bitmap(rows, typed);
-        }
-        return _bitmap.words != nullptr;
-    }
-
-    // Typed IN writes a new result, unlike the raw probe that intersects an existing mask.
-    // Preserve inactive rows and let the RF wrapper apply null-aware semantics afterwards.
+    // Only the existing raw path builds a bitmap. A typed scan cannot predict how
+    // much memory the following columns need or how many more batches it will read.
     template <bool nullable>
     void _probe_column(const IColumn& column, size_t rows, const NullMap* null_map,
                        ColumnUInt8::Container& results, const uint8_t* __restrict filter) {
-        if (!_bitmap_available<true>(rows, filter)) {
+        if (!_bitmap_ready.load(std::memory_order_acquire) || !_bitmap.words) {
             Base::template _find_batch<nullable, false>(column, rows, null_map, results, filter);
             return;
         }
@@ -207,7 +183,6 @@ private:
 
     void _invalidate_indexes() {
         _digest_count = 0;
-        _typed_rejected.store(false, std::memory_order_relaxed);
         // As with the hash set, inserts and clear require exclusive access. Published runtime
         // filters can be probed by multiple scanners, so lazy bitmap construction is synchronized.
         if (_bitmap_ready.load(std::memory_order_relaxed)) {
@@ -216,32 +191,16 @@ private:
         }
     }
 
-    bool _prepare_bitmap(size_t rows, bool typed) const {
-        std::unique_lock lock(_bitmap_mutex, std::defer_lock);
-        if (typed) {
-            // A concurrent build is optional. Probe the immutable hash set rather than wait.
-            if (!lock.try_lock()) {
-                return false;
-            }
-        } else {
-            lock.lock();
-        }
+    void _prepare_bitmap(size_t rows) const {
+        std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
-            if (typed && _typed_rejected.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            _bitmap = _build_bitmap(rows, typed);
-            // A typed rejection must not disable the original raw probe's build opportunity.
-            if (typed && !_bitmap.words) {
-                _typed_rejected.store(true, std::memory_order_relaxed);
-                return false;
-            }
+            _bitmap = _build_bitmap(rows);
+            // Cache rejections so later probes do not repeat the key traversal or admission check.
             _bitmap_ready.store(true, std::memory_order_release);
         }
-        return _bitmap.words != nullptr;
     }
 
-    Bitmap _build_bitmap(size_t rows, bool typed) const {
+    Bitmap _build_bitmap(size_t rows) const {
         Key min = std::numeric_limits<Key>::max();
         Key max = std::numeric_limits<Key>::min();
         this->any_match_raw(Type, [&](const char* bytes, size_t) {
@@ -277,12 +236,8 @@ private:
         // Different runtime filters can build their indexes against the same query limiter.
         const size_t output_bytes = PaddedPODArray<Key>::allocated_bytes_for_elements(rows);
         const size_t required_bytes = bytes + output_bytes;
-        const auto previous_reservation = memory.reserved_mem();
-        if (typed) {
-            if (!memory.try_reserve(bytes).ok()) {
-                return {};
-            }
-        } else if (previous_reservation == 0) {
+        const bool reserve_here = memory.reserved_mem() == 0;
+        if (reserve_here) {
             if (!memory.try_reserve(required_bytes).ok()) {
                 return {};
             }
@@ -290,8 +245,9 @@ private:
             return {};
         }
         Defer release_unused_reservation([&] {
-            // A failed allocation returns the bytes to this thread, not to the query.
-            memory.shrink_reserved_to(previous_reservation);
+            if (reserve_here) {
+                memory.shrink_reserved();
+            }
         });
 
         uint64_t* data;
@@ -299,13 +255,6 @@ private:
             // The allocation consumes the existing reservation. Rechecking it would count the
             // same memory twice and could wait for GC with the bitmap mutex held.
             SCOPED_SKIP_MEMORY_CHECK();
-#ifdef BE_TEST
-            bool fail = false;
-            TEST_SYNC_POINT_CALLBACK("RuntimeIntegerSet::allocate_bitmap", &fail);
-            if (fail) {
-                throw Exception(ErrorCode::MEM_ALLOC_FAILED, "injected bitmap allocation failure");
-            }
-#endif
             data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
         } catch (const Exception& e) {
             if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
@@ -336,9 +285,7 @@ private:
     size_t _digest_count = 0;
     mutable std::mutex _bitmap_mutex;
     mutable std::atomic<size_t> _short_probe_rows {0};
-    mutable std::atomic<size_t> _typed_probe_rows {0};
     mutable std::atomic<bool> _bitmap_ready {false};
-    mutable std::atomic<bool> _typed_rejected {false};
     mutable Bitmap _bitmap;
 };
 

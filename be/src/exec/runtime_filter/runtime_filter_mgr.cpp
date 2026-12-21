@@ -265,9 +265,10 @@ std::vector<std::shared_ptr<RuntimeFilterConsumer>> RuntimeFilterMgr::get_consum
     return iter->second;
 }
 
-Status RuntimeFilterMgr::register_consumer_filter(
-        const RuntimeState* state, const TRuntimeFilterDesc& desc, int node_id, uint32_t stage,
-        std::shared_ptr<RuntimeFilterConsumer>* consumer) {
+Status RuntimeFilterMgr::register_consumer_filter(const RuntimeState* state,
+                                                  const TRuntimeFilterDesc& desc, int node_id,
+                                                  std::shared_ptr<RuntimeFilterConsumer>* consumer,
+                                                  uint32_t stage) {
     SCOPED_CONSUME_MEM_TRACKER(_tracker.get());
     int32_t key = desc.filter_id;
 

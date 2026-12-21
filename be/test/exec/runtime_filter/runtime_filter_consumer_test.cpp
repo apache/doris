@@ -69,7 +69,7 @@ TEST_F(RuntimeFilterConsumerTest, RemoteRetryPreservesPublishedSet) {
     for (int i = 0; i < 2; ++i) {
         std::shared_ptr<RuntimeFilterConsumer> consumer;
         ASSERT_TRUE(
-                mgr.register_consumer_filter(_runtime_states[0].get(), desc, 0, 2, &consumer).ok());
+                mgr.register_consumer_filter(_runtime_states[0].get(), desc, 0, &consumer, 2).ok());
     }
     auto filters = mgr.get_consume_filters(desc.filter_id);
     ASSERT_EQ(filters.size(), 2);
