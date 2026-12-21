@@ -20,6 +20,7 @@
 #include <fmt/core.h>
 #include <gen_cpp/Partitions_types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
@@ -159,10 +160,14 @@ Status ExchangeLocalState::init(RuntimeState* state, LocalStateInfo& info) {
 }
 
 bool ExchangeLocalState::waits_for_runtime_filters() const {
-    const auto& p = _parent->cast<ExchangeSourceOperatorX>();
-    // A bucket receiver with no channel returns EOS on its first read.
+    auto& p = _parent->cast<ExchangeSourceOperatorX>();
+    // Unassigned receivers finish immediately. An explicit zero budget also disables waiting
+    // for that filter even when the session allows it. An unset budget inherits the default.
     return _runtime_filter_consumer_helper && _state->runtime_filter_wait_time_ms() > 0 &&
-           !p.is_bucket_shuffle_orphan_instance(local_task_idx);
+           !p.is_bucket_shuffle_orphan_instance(local_task_idx) &&
+           std::ranges::any_of(p.runtime_filter_descs(), [](const auto& desc) {
+               return !desc.__isset.wait_time_ms || desc.wait_time_ms > 0;
+           });
 }
 
 Status ExchangeLocalState::init_runtime_filters(

@@ -441,6 +441,33 @@ TEST_F(ExchangeRuntimeFilterTest, BucketOwnerWaitsForPendingFilter) {
     EXPECT_TRUE(_local_state->waits_for_runtime_filters());
 }
 
+TEST_F(ExchangeRuntimeFilterTest, NoWaitForAllZeroDescriptorBudgets) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_runtime_filter_wait_time_ms(1000);
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    _desc.__set_wait_time_ms(0);
+    auto second = _desc;
+    second.__set_filter_id(1);
+    _op->_runtime_filter_descs = {_desc, second};
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    EXPECT_FALSE(_local_state->waits_for_runtime_filters());
+    EXPECT_EQ(_local_state->custom_profile()->get_info_string("RuntimeFilterWaitEnabled"), nullptr);
+    EXPECT_EQ(state->global_runtime_filter_mgr()->get_consume_filters(0).size(), 1);
+    EXPECT_EQ(state->global_runtime_filter_mgr()->get_consume_filters(1).size(), 1);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, WaitsWhenOnlyOneDescriptorHasABudget) {
+    _runtime_states[0]->_query_options.__set_runtime_filter_wait_time_ms(1000);
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    _desc.__set_wait_time_ms(0);
+    auto second = _desc;
+    second.__set_filter_id(1);
+    second.__set_wait_time_ms(10);
+    _op->_runtime_filter_descs = {_desc, second};
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    EXPECT_TRUE(_local_state->waits_for_runtime_filters());
+}
+
 TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTimeout) {
     auto* state = _runtime_states[0].get();
     state->_query_options.__set_runtime_filter_wait_time_ms(20);
@@ -463,6 +490,10 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
     auto start = Dependency::create_shared(1, 1, "execution");
     auto build = Dependency::create_shared(2, 2, "build");
     ASSERT_TRUE(_local_state->init_runtime_filters(state, {start, build}).ok());
+    const auto* enabled =
+            _local_state->custom_profile()->get_info_string("RuntimeFilterWaitEnabled");
+    ASSERT_NE(enabled, nullptr);
+    EXPECT_EQ(*enabled, "true");
     const auto& dependencies = _local_state->runtime_filter_dependencies();
     ASSERT_EQ(dependencies.size(), 1);
     const auto& filter_dependency = dependencies.front();
