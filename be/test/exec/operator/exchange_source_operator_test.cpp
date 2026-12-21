@@ -25,6 +25,7 @@
 #include <thread>
 
 #include "core/block/block.h"
+#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/common/partition_sort_utils.h"
@@ -43,6 +44,7 @@
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
 #include "testutil/column_helper.h"
+#include "testutil/creators.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "util/defer_op.h"
@@ -82,6 +84,99 @@ struct MockExchangeSourceLocalState : public ExchangeLocalState {
             : ExchangeLocalState(state, parent) {}
     void create_stream_recvr(RuntimeState* state) override {}
 };
+
+static Status publish_exchange_filter(RuntimeState* state, TRuntimeFilterDesc& desc,
+                                      const std::vector<int64_t>& keys,
+                                      RuntimeFilterWrapper::State filter_state) {
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    RETURN_IF_ERROR(RuntimeFilterProducer::create(state->get_query_ctx(), &desc, &producer));
+    RETURN_IF_ERROR(producer->init(keys.size()));
+    RETURN_IF_ERROR(producer->insert(ColumnHelper::create_column<DataTypeInt64>(keys), 0));
+    producer->set_wrapper_state_and_ready_to_publish(filter_state);
+    return producer->_send_to_local_targets(state, producer.get(), desc.has_remote_targets);
+}
+
+static void check_already_applied_rows(ExchangeLocalState& receiver, int64_t expected) {
+    auto* skipped = receiver.custom_profile()->get_counter("RF0 AlreadyAppliedRows");
+    ASSERT_NE(skipped, nullptr);
+    EXPECT_EQ(skipped->value(), expected);
+}
+
+void OperatorHelper::check_exchange_filter(const Block& input, size_t key_index,
+                                           const std::vector<int64_t>& accepted_keys,
+                                           size_t expected_rows, int64_t expected_skipped,
+                                           Block* result) {
+    // Project the preserved key to a uniform BIGINT slot, retaining the operator's actual mask.
+    std::vector<int64_t> keys;
+    const auto& key = input.get_by_position(key_index).column;
+    const auto values = remove_nullable(key);
+    for (size_t i = 0; i < input.rows(); ++i) {
+        ASSERT_FALSE(key->is_null_at(i));
+        keys.push_back(values->get_int(i));
+    }
+    ObjectPool pool;
+    DescriptorTbl* tbl = nullptr;
+    auto desc = testutil::create_descriptor_table({{.type = TYPE_BIGINT, .column_name = "k"}});
+    ASSERT_TRUE(DescriptorTbl::create(&pool, desc, &tbl).ok());
+    auto options = TQueryOptionsBuilder().build();
+    options.__set_runtime_filter_wait_time_ms(0);
+    auto query = generate_one_query(options);
+    query->runtime_filter_mgr()->set_runtime_filter_params(TRuntimeFilterParamsBuilder().build());
+    auto context = std::make_shared<PipelineFragmentContext>(
+            TUniqueId(), TPipelineFragmentParams(), query, ExecEnv::GetInstance(), nullptr);
+    RuntimeProfile profile("receiver");
+    RuntimeProfile::HighWaterMarkCounter counter(TUnit::UNIT, 0, "test");
+    auto expr = TRuntimeFilterDescBuilder::get_default_expr();
+    expr.nodes[0].type.types[0].scalar_type.__set_type(TPrimitiveType::BIGINT);
+    expr.nodes[0].__set_is_nullable(false);
+    auto rf = TRuntimeFilterDescBuilder(0, expr)
+                      .set_type(TRuntimeFilterType::IN)
+                      .set_mode(false)
+                      .add_planId_to_target_expr(17, expr)
+                      .build();
+    TExchangeNode exchange;
+    auto node = TPlanNodeBuilder(17, TPlanNodeType::EXCHANGE_NODE, 0, -1)
+                        .append_row_tuples(0, false)
+                        .set_exchange_node(exchange)
+                        .append_runtime_filters(rf)
+                        .build();
+    ExchangeSourceOperatorX op(&pool, node, -1, *tbl, 1);
+    RuntimeFilterMgr mgr(false);
+    RuntimeState state(query->query_id(), 0, options, TQueryGlobals {}, ExecEnv::GetInstance(),
+                       query.get());
+    state.set_task_execution_context(context);
+    state.set_runtime_filter_mgr(&mgr);
+    state.set_desc_tbl(tbl);
+    state.resize_op_id_to_local_state(-2);
+    ASSERT_TRUE(op.init(node, &state).ok());
+    ASSERT_TRUE(op.prepare(&state).ok());
+    auto recvr = std::make_shared<MOCKVDataStreamRecvr>(&state, &counter, &profile, 1, false);
+    auto local = std::make_unique<MockExchangeSourceLocalState>(&state, &op);
+    local->stream_recvr = recvr;
+    LocalStateInfo info {.parent_profile = &profile,
+                         .scan_ranges = {},
+                         .shared_state = nullptr,
+                         .shared_state_map = {},
+                         .task_idx = 0};
+    ASSERT_TRUE(local->init(&state, info).ok());
+    state.emplace_local_state(-1, std::move(local));
+    auto& receiver = op.get_local_state(&state);
+    ASSERT_TRUE(receiver.open(&state).ok());
+    ASSERT_TRUE(
+            publish_exchange_filter(&state, rf, accepted_keys, RuntimeFilterWrapper::State::READY)
+                    .ok());
+    recvr->set_block(keys);
+    recvr->_block.set_applied_runtime_filters(input.applied_runtime_filters());
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(op.get_block_after_projects(&state, &output, &eos).ok());
+    EXPECT_EQ(output.rows(), expected_rows);
+    ASSERT_TRUE(receiver.close(&state).ok());
+    check_already_applied_rows(receiver, expected_skipped);
+    if (result != nullptr) {
+        result->swap(output);
+    }
+}
 
 struct ExchangeSourceOperatorXTest : public ::testing::Test {
     void SetUp() override {
@@ -327,14 +422,8 @@ protected:
     void publish_filter(
             const std::vector<int64_t>& keys,
             RuntimeFilterWrapper::State filter_state = RuntimeFilterWrapper::State::READY) {
-        std::shared_ptr<RuntimeFilterProducer> producer;
-        ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &_desc, &producer).ok());
-        ASSERT_TRUE(producer->init(keys.size()).ok());
-        ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt64>(keys), 0).ok());
-        producer->set_wrapper_state_and_ready_to_publish(filter_state);
-        ASSERT_TRUE(producer->_send_to_local_targets(_runtime_states[0].get(), producer.get(),
-                                                     _desc.has_remote_targets)
-                            .ok());
+        ASSERT_TRUE(
+                publish_exchange_filter(_runtime_states[0].get(), _desc, keys, filter_state).ok());
     }
 
     void feed(const std::vector<int64_t>& keys, bool eos = false) {
