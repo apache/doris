@@ -684,60 +684,71 @@ static void run_concurrent_read_and_merge(const QuantileState& cached_group,
     QuantileState sibling_view = view;
     QuantileState batch_copy = view;
 
+    constexpr auto timeout = std::chrono::seconds(10);
     std::promise<void> entered_compress;
+    std::promise<void> entered_detach;
+    std::promise<void> entered_probe;
     std::promise<void> release_compress;
     auto release_future = release_compress.get_future();
     std::atomic<bool> signaled {false};
 
     auto* sync = SyncPoint::get_instance();
-    SyncPoint::CallbackGuard guard;
+    SyncPoint::CallbackGuard compress_guard;
+    SyncPoint::CallbackGuard detach_guard;
+    SyncPoint::CallbackGuard probe_guard;
     sync->set_call_back(
             "QuantileState::read_processed:compress",
             [&](auto&&) {
                 if (!signaled.exchange(true)) {
                     entered_compress.set_value();
-                    release_future.wait();
+                    EXPECT_EQ(std::future_status::ready, release_future.wait_for(3 * timeout));
                 }
             },
-            &guard);
+            &compress_guard);
+    sync->set_call_back(
+            "QuantileState::detach:before_lock", [&](auto&&) { entered_detach.set_value(); },
+            &detach_guard);
+    sync->set_call_back(
+            "QuantileState::uses_current_limiter:before_lock",
+            [&](auto&&) { entered_probe.set_value(); }, &probe_guard);
     sync->enable_processing();
     Defer disable_sync {[&] { sync->disable_processing(); }};
 
     double read_min = -1.0;
-    std::thread reader_thread([&] {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-        read_min = view.get_value_by_percentile(0.0);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              entered_compress.get_future().wait_for(std::chrono::seconds(10)));
+    double merged_median = -1.0;
+    {
+        std::jthread reader_thread;
+        std::jthread merge_thread;
+        std::jthread retain_thread;
+        // Release the writer lock before joining any started threads, even on ASSERT timeout.
+        Defer release {[&] { release_compress.set_value(); }};
+        reader_thread = std::jthread([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+            read_min = view.get_value_by_percentile(0.0);
+        });
+        ASSERT_EQ(std::future_status::ready, entered_compress.get_future().wait_for(timeout));
 
-    // Overlap native merge and batch ownership probe with the first-read materialization.
-    std::promise<double> merge_done;
-    auto merge_future = merge_done.get_future();
-    std::thread merge_thread([&] {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-        QuantileState acc = singleton;
-        acc.merge(sibling_view);
-        merge_done.set_value(acc.get_value_by_percentile(0.5));
-    });
-    std::thread retain_thread([&] {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-        auto col = ColumnQuantileState::create();
-        col->get_data().push_back(batch_copy);
-        Block b;
-        b.insert({std::move(col), std::make_shared<DataTypeQuantileState>(), "q"});
-        MutableBlock mb(std::move(b));
-        QuantileState::own_batch_digests(mb, 0);
-    });
-
-    release_compress.set_value();
-    reader_thread.join();
-    merge_thread.join();
-    retain_thread.join();
-
+        merge_thread = std::jthread([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+            QuantileState acc = singleton;
+            acc.merge(sibling_view);
+            merged_median = acc.get_value_by_percentile(0.5);
+        });
+        retain_thread = std::jthread([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+            auto col = ColumnQuantileState::create();
+            col->get_data().push_back(batch_copy);
+            Block b;
+            b.insert({std::move(col), std::make_shared<DataTypeQuantileState>(), "q"});
+            MutableBlock mb(std::move(b));
+            QuantileState::own_batch_digests(mb, 0);
+        });
+        ASSERT_EQ(std::future_status::ready, entered_detach.get_future().wait_for(timeout));
+        ASSERT_EQ(std::future_status::ready, entered_probe.get_future().wait_for(timeout));
+    }
     EXPECT_DOUBLE_EQ(0.0, read_min);
-    const double merged_median = merge_future.get();
-    EXPECT_TRUE(merged_median == 4094.5 || merged_median == 4095.0) << merged_median;
+    // The writer already held the lock when both readers arrived.
+    EXPECT_DOUBLE_EQ(4094.5, merged_median);
 }
 
 TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheView) {

@@ -28,8 +28,12 @@
 
 #include "bvar/bvar.h"
 #include "common/config.h"
+#include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_complex.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/value/quantile_state.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "load/delta_writer/delta_writer_context.h"
@@ -40,6 +44,7 @@
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
 #include "storage/field_type.h"
+#include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
@@ -806,6 +811,31 @@ void MemTable::_aggregate_for_flexible_partial_update_with_seq_col(
     }
 }
 
+size_t MemTable::_reclaimable_quantile_bytes() const {
+    size_t bytes = 0;
+    for (size_t cid = _tablet_schema->num_key_columns(); cid < _num_columns; ++cid) {
+        // Serialized AGG_STATE buffers already belong to the write consumer.
+        if (_tablet_schema->column(cid).aggregation() !=
+            FieldAggregationMethod::OLAP_FIELD_AGGREGATION_QUANTILE_UNION) {
+            continue;
+        }
+        const IColumn* column = _input_mutable_block.get_column_by_position(cid).get();
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(*column)) {
+            column = &nullable->get_nested_column();
+        }
+        const auto& states = assert_cast<const ColumnQuantileState&>(*column);
+        for (const auto& row : *_row_in_blocks) {
+            // After _finalize_one_row<false>, a detached result has exactly two local
+            // references: the new input row and the accumulator refilled from it.
+            // The old input block has been released by _aggregate at this point.
+            if (row->has_init_agg()) {
+                bytes += states.get_element(row->_row_pos).reclaimable_digest_bytes(2);
+            }
+        }
+    }
+    return bytes;
+}
+
 void MemTable::shrink_memtable_by_agg() {
     ScopedInitThreadContext init_thread_context;
     auto* tracker_mgr = thread_context()->thread_mem_tracker_mgr.get();
@@ -832,6 +862,8 @@ void MemTable::shrink_memtable_by_agg() {
     size_t same_keys_num = _sort();
     if (same_keys_num != 0) {
         (_skip_bitmap_col_idx == -1) ? _aggregate<false, false>() : _aggregate<false, true>();
+        // Recompute rather than accumulate: another shrink can replace an earlier digest.
+        _quantile_bytes.store(_reclaimable_quantile_bytes(), std::memory_order_relaxed);
     }
     _last_agg_pos = memory_usage();
 }

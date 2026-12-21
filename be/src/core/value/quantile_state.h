@@ -33,6 +33,7 @@ namespace doris {
 class Block;
 class MutableBlock;
 class TDigest;
+class Status;
 
 const static int QUANTILE_STATE_EXPLICIT_MAX_NUM = 2048;
 const static int QUANTILE_STATE_COMPRESSION_MIN = 32;
@@ -47,6 +48,8 @@ enum QuantileStateType {
 };
 
 class QuantileState {
+    struct TDigestHolder;
+
 public:
     QuantileState();
     explicit QuantileState(float compression);
@@ -60,9 +63,22 @@ public:
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
 
-    // Deduplicate reader-local views of the same cached pending digest within a hit block
-    // so aliased rows compress once and observe the same state.
-    static void share_cache_views(MutableBlock& block);
+    // One cache source pins the snapshots and emits their rows over successive pulls.
+    // Keep a pending view only until its last alias has been copied.
+    struct CacheViews {
+        Status merge(MutableBlock& output, const Block& cached);
+
+    private:
+        friend struct TDigestHolder;
+        struct Entry {
+            std::shared_ptr<TDigestHolder> view;
+            size_t remaining = 0;
+        };
+        struct OtherViews;
+        const TDigestHolder* first_source = nullptr;
+        Entry first;
+        std::shared_ptr<OtherViews> others;
+    };
 
     // Check whether the compact byte total of all distinct native digests fits
     // the remaining entry budget without copying any digest buffers.
@@ -74,6 +90,10 @@ public:
     // that keep a snapshot alive after eviction.
     static bool own_cache_digests(std::vector<std::unique_ptr<Block>>& blocks, size_t budget,
                                   std::shared_ptr<std::atomic<size_t>>& digest_bytes);
+
+    // Estimate what dropping all local references would release, not the size of
+    // shared inputs that another consumer still pins.
+    size_t reclaimable_digest_bytes(size_t local_refs) const;
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;
@@ -100,7 +120,6 @@ public:
 private:
     // Copies share a digest until the first sample write. Concurrent const
     // operations are supported; mutating the same state requires exclusive access.
-    struct TDigestHolder;
     struct DigestCopies;
     TDigest& _mutable_tdigest();
     void _add_to_digest(TDigest& digest, double value) const;

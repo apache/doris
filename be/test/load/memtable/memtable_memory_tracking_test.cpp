@@ -188,6 +188,49 @@ TEST(MemTableQuantileStateTest, SharedRowsAndMergedDigestUseTaskLimiter) {
     ASSERT_NO_FATAL_FAILURE(check_shared_quantile_release(false));
 }
 
+DORIS_TEST_CONFIG(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+    config::enable_adaptive_write_buffer_size = false;
+}
+
+TEST(MemTableQuantileStateTest, DetachedDigestTriggersFlush) {
+    SharedQuantileFixture fx;
+    ASSERT_NO_FATAL_FAILURE(init_shared_quantile_fixture("quantile-flush", fx));
+    const int64_t shared = fx.load->consumption();
+    ASSERT_GT(shared, 0);
+    // Two input rows and a sibling table still share the same task-owned input.
+    EXPECT_EQ(fx.table->mem_tracker()->consumption(), fx.table->memory_usage());
+    fx.table->shrink_memtable_by_agg();
+    const int64_t detached = fx.load->consumption() - shared;
+    ASSERT_GT(detached, 0);
+    // The result column and the reinitialized accumulator reference the same new digest.
+    const int64_t total = fx.table->mem_tracker()->consumption() + detached;
+    EXPECT_EQ(total, fx.table->memory_usage());
+    EXPECT_EQ(fx.sibling->mem_tracker()->consumption(), fx.sibling->memory_usage());
+    test::set_config(config::write_buffer_size, total + 1);
+    EXPECT_FALSE(fx.table->need_flush());
+    test::set_config(config::write_buffer_size, total);
+    EXPECT_TRUE(fx.table->need_flush());
+
+    // Grow the same group again. Only its replacement, not both generations, is live.
+    Block input;
+    auto keys = ColumnInt32::create();
+    keys->insert_default();
+    auto values = ColumnQuantileState::create();
+    values->get_data().emplace_back().add_value(4096);
+    auto& retained = fx.table->_input_mutable_block;
+    input.insert({std::move(keys), retained.get_datatype_by_position(0), "k"});
+    input.insert({std::move(values), retained.get_datatype_by_position(1), "q"});
+    TabletAddRowsPayload rows;
+    rows.row_idxs = {0};
+    ASSERT_TRUE(fx.table->insert(&input, rows).ok());
+    fx.table->shrink_memtable_by_agg();
+    EXPECT_EQ(fx.table->mem_tracker()->consumption() + fx.load->consumption() - shared,
+              fx.table->memory_usage());
+    flush_shared_quantiles(fx, false);
+    EXPECT_EQ(0, fx.load->consumption());
+}
+
 DORIS_TEST_CONFIG(MemTableQuantileStateTest,
                   ShrinkAggUsesAdoptedTaskReservationUnderProcessPressure) {
     config::mem_tracker_consume_min_size_bytes = 1;
