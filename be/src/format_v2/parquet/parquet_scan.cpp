@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -65,7 +66,7 @@ namespace detail {
 // The bitmap is a prefilter. All present rows still pass through the
 // original predicates. A partial or unavailable cache cannot reject this batch.
 uint16_t select_cached_rows(const ConditionCacheContext& ctx, int64_t first_row, uint16_t count,
-                            SelectionVector* selection, IColumn::Filter* mask) {
+                            SelectionVector* selection) {
     if (!ctx.matching_rows || !ctx.filter_result || count == 0 || first_row < 0 ||
         first_row > std::numeric_limits<uint32_t>::max() - (count - 1)) {
         return count;
@@ -76,18 +77,46 @@ uint16_t select_cached_rows(const ConditionCacheContext& ctx, int64_t first_row,
                                ctx.filter_result->size())) {
         return count;
     }
-    auto it = ctx.matching_rows->begin();
-    it.equalorlarger(static_cast<uint32_t>(first_row));
-    const auto end = ctx.matching_rows->end();
-    if (it == end || *it > last) {
-        return 0;
+    const size_t start = first_row - ctx.base_granule * ConditionCacheContext::GRANULE_SIZE;
+    const size_t end = start + count;
+    if (end > ctx.matching_rows->capacity * 8) {
+        return count;
     }
-    mask->resize(count);
-    memset(mask->data(), 0, count);
-    for (; it != end && *it <= last; ++it) {
-        (*mask)[*it - first_row] = 1;
+    // Check whole words before materializing a selection. The end is exclusive.
+    const auto* words = reinterpret_cast<const uint64_t*>(ctx.matching_rows->ptr);
+    const size_t first_word = start / 64;
+    const size_t last_word = (end - 1) / 64;
+    const auto covered_word = [&](size_t word) {
+        uint64_t bits = words[word];
+        if (word == first_word) {
+            bits &= ~uint64_t {0} << (start % 64);
+        }
+        if (word == last_word) {
+            bits &= ~uint64_t {0} >> (63 - (end - 1) % 64);
+        }
+        return bits;
+    };
+    size_t matches = std::popcount(covered_word(first_word));
+    if (first_word != last_word) {
+        matches += std::popcount(covered_word(last_word));
+        for (size_t word = first_word + 1; word < last_word; ++word) {
+            matches += std::popcount(words[word]);
+        }
     }
-    return cast_set<uint16_t>(selection->compact_with_selection_filter(mask->data(), count));
+    if (matches == count || matches == 0) {
+        return cast_set<uint16_t>(matches);
+    }
+    // The cache runs first on an implicit selection. Write only surviving
+    // positions instead of expanding and then compacting a byte per input row.
+    selection->resize(matches);
+    size_t output = 0;
+    for (size_t word = first_word; word <= last_word; ++word) {
+        for (auto bits = covered_word(word); bits; bits &= bits - 1) {
+            selection->set_index(output++,
+                                 static_cast<uint16_t>(word * 64 + std::countr_zero(bits) - start));
+        }
+    }
+    return cast_set<uint16_t>(output);
 }
 
 std::vector<size_t> order_adaptive_predicates(
@@ -1272,9 +1301,6 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
         const auto span = static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule);
         _condition_cache_ctx->num_granules = span;
         _condition_cache_ctx->filter_result->resize(span, false);
-        if (span > ConditionCacheContext::MAX_ROW_GRANULES) {
-            _condition_cache_ctx->matching_rows.reset();
-        }
         return;
     }
 
@@ -3003,8 +3029,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         _condition_cache_ctx->matching_rows) {
         const auto start = _current_row_group_first_row + _current_row_group_rows_read;
         *selected_rows =
-                detail::select_cached_rows(*_condition_cache_ctx, start, *selected_rows, selection,
-                                           &_predicate_compaction_filter_scratch);
+                detail::select_cached_rows(*_condition_cache_ctx, start, *selected_rows, selection);
         _condition_cache_filtered_rows += batch_rows - *selected_rows;
         if (*selected_rows == 0) {
             // No column was read. Advance each cursor once and keep the empty block compact.
@@ -3343,13 +3368,13 @@ void ParquetScanScheduler::mark_condition_cache_granules(const SelectionVector& 
     auto& cache = *_condition_cache_ctx->filter_result;
     for (uint16_t selection_idx = 0; selection_idx < selected_rows; ++selection_idx) {
         const int64_t file_row = batch_first_file_row + selection.get_index(selection_idx);
-        if (_condition_cache_ctx->matching_rows && std::in_range<uint32_t>(file_row)) {
-            _condition_cache_ctx->matching_rows->add(static_cast<uint32_t>(file_row));
-        }
         const int64_t granule = file_row / ConditionCacheContext::GRANULE_SIZE;
         const int64_t cache_idx = granule - _condition_cache_ctx->base_granule;
         if (cache_idx >= 0 && static_cast<size_t>(cache_idx) < cache.size()) {
             cache[static_cast<size_t>(cache_idx)] = true;
+            if (_condition_cache_ctx->matching_rows && std::in_range<uint32_t>(file_row)) {
+                _condition_cache_ctx->mark_row(file_row);
+            }
         }
     }
 }

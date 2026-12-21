@@ -752,12 +752,15 @@ bitmap coverage remain candidates. On a miss, granules containing surviving rows
 trading granularity for reuse and smaller cache entries.
 
 Version 2 stores a coarse bitmap for immutable Parquet objects with an explicit S3
-endpoint. The key includes the effective predicates. Filter readiness and the number
-of surviving rows do not change the version. A planning reader counts fully pruned
+endpoint. The key includes the FE storage identity, routing settings and effective
+predicates. Without a stable storage identity, bypass both kinds of pruning.
+Filter readiness and the number of surviving rows do not change the version. A planning reader counts fully pruned
 groups. The reader that consumes the plan counts partial pruning once.
 Optional matching row numbers require a complete split, all runtime filters present
-and only runtime predicates safe for selected-row evaluation. If the merged span exceeds 8192
-granules, publish the coarse bitmap without row positions. Serial and split readers
+and only runtime predicates safe for selected-row evaluation. Track one bit per
+row relative to the first granule while building and merging. Keep only coarse
+bits if the span exceeds 8192 granules, the query cannot reserve the buffer,
+or the entry exceeds the shard capacity. Serial and split readers
 use the same source key for the coarse bitmap. Only split children collect or apply
 exact positions.
 Delete filters and row-ID reads are excluded. Publish the union only after all children

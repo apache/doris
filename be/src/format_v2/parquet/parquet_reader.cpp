@@ -1055,6 +1055,10 @@ Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     const auto raw_rows_read_before = _state->scheduler.raw_rows_read();
     Status st = _state->scheduler.read_next_batch(_state->file_context, _state->file_schema,
                                                   file_block, rows, eof);
+    if (_io_ctx != nullptr) {
+        _io_ctx->condition_cache_filtered_rows +=
+                _state->scheduler.condition_cache_filtered_rows() - cache_before;
+    }
     if (!st.ok()) {
         if (_io_ctx != nullptr && _io_ctx->should_stop) {
             *rows = 0;
@@ -1065,8 +1069,6 @@ Status ParquetReader::get_block(Block* file_block, size_t* rows, bool* eof) {
     }
     _sync_page_cache_profile();
     if (_io_ctx != nullptr) {
-        _io_ctx->condition_cache_filtered_rows +=
-                _state->scheduler.condition_cache_filtered_rows() - cache_before;
         _io_ctx->predicate_filtered_rows +=
                 _state->scheduler.predicate_filtered_rows() - predicate_filtered_rows_before;
     }

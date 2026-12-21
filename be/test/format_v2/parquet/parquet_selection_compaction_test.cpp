@@ -32,7 +32,7 @@ namespace {
 TEST(ParquetSelectionCompactionTest, RowMaskPrunesEmptyGranulesWithoutFragmentingSurvivors) {
     auto ctx = std::make_shared<ConditionCacheContext>();
     ctx->is_hit = true;
-    ctx->matching_rows = std::make_shared<roaring::Roaring>();
+    ctx->matching_rows = ConditionCacheContext::allocate_rows(4);
     ctx->base_granule = 1;
     ctx->filter_result = std::make_shared<std::vector<bool>>(4, false);
     auto plan = std::make_shared<RowGroupScanPlan>();
@@ -44,8 +44,8 @@ TEST(ParquetSelectionCompactionTest, RowMaskPrunesEmptyGranulesWithoutFragmentin
     // edges of the group extend beyond the cached rows and must survive.
     (*ctx->filter_result)[1] = true;
     (*ctx->filter_result)[2] = true;
-    ctx->matching_rows->add(6143);
-    ctx->matching_rows->add(6144);
+    ctx->mark_row(6143);
+    ctx->mark_row(6144);
     ParquetScanScheduler scheduler;
     scheduler.set_plan(plan);
     scheduler.set_condition_cache_context(ctx);
@@ -93,7 +93,7 @@ TEST(ParquetSelectionCompactionTest, SparseRowGroupsKeepLastSurvivorAcrossCacheH
         // Two retained groups and one guard bit. The middle group was pruned.
         ctx->filter_result = std::make_shared<std::vector<bool>>(2049, false);
         if (exact) {
-            ctx->matching_rows = std::make_shared<roaring::Roaring>();
+            ctx->matching_rows = ConditionCacheContext::allocate_rows(3072);
         }
         ParquetScanScheduler writer;
         writer.set_plan(make_plan());
@@ -118,7 +118,9 @@ TEST(ParquetSelectionCompactionTest, SparseRowGroupsKeepLastSurvivorAcrossCacheH
         EXPECT_EQ(ctx->num_granules, 3072);
         if (exact) {
             ASSERT_NE(ctx->matching_rows, nullptr);
-            EXPECT_TRUE(ctx->matching_rows->contains(static_cast<uint32_t>(3 * rows - 1)));
+            SelectionVector check(2);
+            EXPECT_EQ(1, detail::select_cached_rows(*ctx, 3 * rows - 2, 2, &check));
+            EXPECT_EQ(1, check.get_index(0));
         }
     }
 }
@@ -137,7 +139,7 @@ TEST(ParquetSelectionCompactionTest, EmptyCachedBatchSkipsOnceWithoutRefiltering
     ParquetScanScheduler scheduler;
     auto ctx = std::make_shared<ConditionCacheContext>();
     ctx->is_hit = true;
-    ctx->matching_rows = std::make_shared<roaring::Roaring>();
+    ctx->matching_rows = ConditionCacheContext::allocate_rows(1);
     ctx->filter_result = std::make_shared<std::vector<bool>>(32, false);
     scheduler._condition_cache_ctx = ctx;
     FileScanRequest request;
@@ -167,23 +169,25 @@ TEST(ParquetSelectionCompactionTest, CachedSelectionUsesFileCoordinatesAndKeepsU
     ctx.is_hit = true;
     ctx.base_granule = 10003;
     ctx.filter_result = std::make_shared<std::vector<bool>>(20, true);
-    IColumn::Filter scratch;
     SelectionVector selection;
     for (const uint16_t count : std::array<uint16_t, 6> {1, 31, 32, 255, 8192, 32768}) {
         const int64_t first = ctx.base_granule * granule + 61;
         for (size_t stride : {0, 1, 7, 103}) {
-            ctx.matching_rows = std::make_shared<roaring::Roaring>();
+            ctx.matching_rows = ConditionCacheContext::allocate_rows(20);
             std::vector<size_t> expected;
             for (size_t row = 0; row < count; ++row) {
                 const bool keep = stride && row % stride == 0;
                 if (keep) {
-                    ctx.matching_rows->add(static_cast<uint32_t>(first + row));
+                    ctx.mark_row(static_cast<uint32_t>(first + row));
                     expected.push_back(row);
                 }
             }
             selection.resize(count);
-            const auto kept = detail::select_cached_rows(ctx, first, count, &selection, &scratch);
+            const auto kept = detail::select_cached_rows(ctx, first, count, &selection);
             ASSERT_EQ(kept, expected.size());
+            if (kept == count) {
+                EXPECT_FALSE(selection.is_set());
+            }
             for (size_t i = 0; i < kept; ++i) {
                 EXPECT_EQ(selection.get_index(i), expected[i]);
             }
@@ -192,39 +196,36 @@ TEST(ParquetSelectionCompactionTest, CachedSelectionUsesFileCoordinatesAndKeepsU
              {ctx.base_granule * granule - 1, (ctx.base_granule + 20) * granule + 1 - count,
               (int64_t {1} << 32) + 1 - count}) {
             selection.resize(count);
-            EXPECT_EQ(detail::select_cached_rows(ctx, start, count, &selection, &scratch), count);
+            EXPECT_EQ(detail::select_cached_rows(ctx, start, count, &selection), count);
             EXPECT_FALSE(selection.is_set());
         }
     }
 }
 
-TEST(ParquetSelectionCompactionTest, CachedRowsMergeChildrenAndKeepLastUint32) {
+TEST(ParquetSelectionCompactionTest, CachedRowsKeepLastUint32) {
     auto ctx = std::make_shared<ConditionCacheContext>();
     ctx->base_granule = UINT32_MAX / ConditionCacheContext::GRANULE_SIZE;
     ctx->filter_result = std::make_shared<std::vector<bool>>(1, false);
-    ctx->matching_rows = std::make_shared<roaring::Roaring>();
+    ctx->matching_rows = ConditionCacheContext::allocate_rows(1);
     ParquetScanScheduler scheduler;
     scheduler._condition_cache_ctx = ctx;
     SelectionVector selection(3);
     scheduler.mark_condition_cache_granules(selection, 3, UINT32_MAX - 2);
     ASSERT_TRUE(ctx->filter_result->front());
-    roaring::Roaring other;
-    other.add(UINT32_MAX - 8);
-    other.add(UINT32_MAX - 2);
-    *ctx->matching_rows |= other;
+    ctx->mark_row(UINT32_MAX - 8);
+    ctx->mark_row(UINT32_MAX - 2);
     ctx->is_hit = true;
-    IColumn::Filter scratch;
     selection.resize(9);
-    ASSERT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 8, 9, &selection, &scratch), 4);
+    ASSERT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 8, 9, &selection), 4);
     EXPECT_EQ(selection.get_index(0), 0);
     EXPECT_EQ(selection.get_index(1), 6);
     EXPECT_EQ(selection.get_index(2), 7);
     EXPECT_EQ(selection.get_index(3), 8);
     selection.resize(9);
-    EXPECT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 7, 9, &selection, &scratch), 9);
+    EXPECT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 7, 9, &selection), 9);
     EXPECT_FALSE(selection.is_set());
     ctx->matching_rows.reset();
-    EXPECT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 8, 9, &selection, &scratch), 9);
+    EXPECT_EQ(detail::select_cached_rows(*ctx, UINT32_MAX - 8, 9, &selection), 9);
     EXPECT_FALSE(selection.is_set());
 }
 

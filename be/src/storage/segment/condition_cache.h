@@ -26,8 +26,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <roaring/roaring.hh>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -37,6 +37,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
+#include "util/byte_buffer.h"
 #include "util/lru_cache.h"
 #include "util/slice.h"
 #include "util/time.h"
@@ -52,10 +53,20 @@ struct ConditionCacheContext {
     int64_t base_granule = 0;                         // global granule index of filter_result[0]
     size_t num_granules = 0; // authoritative bitmap length; excludes allocation-only guard bits
     static constexpr int GRANULE_SIZE = 2048;
-    // Optional absolute file row IDs for immutable splits. Keep the coarse
-    // bitmap as the coverage boundary and fallback for every reader.
+    // One bit per file row relative to base_granule. Use tracked storage during
+    // collection and merging, including buffers released by another scanner.
     static constexpr size_t MAX_ROW_GRANULES = 8192;
-    std::shared_ptr<roaring::Roaring> matching_rows;
+    static constexpr size_t BYTES_PER_GRANULE = GRANULE_SIZE / 8;
+    static ByteBufferPtr allocate_rows(size_t granules);
+
+    void mark_row(int64_t file_row) {
+        const size_t bit = file_row - base_granule * GRANULE_SIZE;
+        if (bit < matching_rows->capacity * 8) {
+            auto* words = reinterpret_cast<uint64_t*>(matching_rows->ptr);
+            words[bit / 64] |= uint64_t {1} << (bit % 64);
+        }
+    }
+    ByteBufferPtr matching_rows;
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
@@ -70,7 +81,10 @@ struct ConditionCacheSplitContext {
     std::optional<std::string> encoded_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
-    std::shared_ptr<roaring::Roaring> merged_rows;
+    // Keep disjoint child buffers on their query trackers until publication.
+    using RowMasks = std::vector<std::pair<int64_t, ByteBufferPtr>>;
+    RowMasks row_masks;
+    size_t mask_bytes = 0;
 };
 
 namespace segment_v2 {
@@ -102,7 +116,7 @@ public:
     class CacheValue : public LRUCacheValueBase {
     public:
         std::shared_ptr<std::vector<bool>> filter_result;
-        std::shared_ptr<roaring::Roaring> matching_rows;
+        ByteBufferPtr matching_rows;
         // The bitmap coordinate system is part of the cached result. A later scan may prune a
         // different first row group, so it must not derive this origin from its current plan.
         int64_t base_granule = 0;
@@ -162,15 +176,23 @@ public:
             : LRUCachePolicy(CachePolicy::CacheType::CONDITION_CACHE, capacity, LRUCacheType::SIZE,
                              config::inverted_index_cache_stale_sweep_time_sec, num_shards,
                              /*element_count_capacity*/ 0, /*enable_prune*/ true,
-                             /*is_lru_k*/ false) {}
+                             /*is_lru_k*/ false),
+              _num_shards(num_shards) {}
+
+    size_t shard_capacity() {
+        const auto capacity = get_capacity();
+        return capacity / _num_shards + (capacity % _num_shards != 0);
+    }
 
     template <typename KeyType>
     bool lookup(const KeyType& key, ConditionCacheHandle* handle);
 
     template <typename KeyType>
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
-                int64_t base_granule = 0,
-                std::shared_ptr<roaring::Roaring> matching_rows = nullptr);
+                int64_t base_granule = 0, const ConditionCacheSplitContext::RowMasks& masks = {});
+
+private:
+    const uint32_t _num_shards;
 };
 
 class ConditionCacheHandle {
@@ -207,7 +229,7 @@ public:
         return ((ConditionCache::CacheValue*)_cache->value(_handle))->filter_result;
     }
 
-    std::shared_ptr<roaring::Roaring> get_matching_rows() const {
+    ByteBufferPtr get_matching_rows() const {
         DORIS_CHECK(_cache != nullptr);
         return static_cast<ConditionCache::CacheValue*>(_cache->value(_handle))->matching_rows;
     }

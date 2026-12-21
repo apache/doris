@@ -1506,16 +1506,35 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         }
     }
     using Key = segment_v2::ConditionCache::ExternalCacheKey;
-    const int64_t total_rows = _data_reader.reader->get_total_rows();
-    // An immutable object path identifies bytes only within its storage namespace.
-    // Do not cache exact row ordinals without an explicit object-store endpoint.
     const auto& properties = _system_properties->properties;
-    const auto endpoint = properties.find("AWS_ENDPOINT");
-    const bool scoped = _system_properties->system_type == TFileType::FILE_S3 &&
-                        endpoint != properties.end() && !endpoint->second.empty();
+    auto property = [&](const char* name) -> std::string_view {
+        auto it = properties.find(name);
+        return it == properties.end() ? std::string_view {} : it->second;
+    };
+    const bool s3 = _system_properties->system_type == TFileType::FILE_S3;
+    const bool scoped = s3 && !property("AWS_ENDPOINT").empty();
+    const bool row_mask_format = s3 && _format == FileFormat::PARQUET && file.is_immutable &&
+                                 !file_request.row_ids.has_value();
+    if (row_mask_format) {
+        // The FE fingerprints the storage definition, including vended credentials.
+        // A bucket and endpoint alone need not identify a tenant. A coarse hit
+        // is unsafe too if the SDK chooses the endpoint or credentials at runtime.
+        const auto identity = property("doris.fs.cache.key");
+        const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
+        const bool fixed_auth =
+                (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
+                property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
+        if (!scoped || !fixed_auth || (!override_endpoint.empty() && override_endpoint != "true") ||
+            identity.size() != 32 ||
+            identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+            _condition_cache_split_invalid = _condition_cache_split_participating;
+            return Status::OK();
+        }
+        cache_digest = HashUtil::xxHash64WithSeed(identity.data(), identity.size(), cache_digest);
+    }
     if (scoped) {
-        for (const char* key :
-             {"provider", "AWS_REGION", "AWS_ENDPOINT", "AWS_NEED_OVERRIDE_ENDPOINT"}) {
+        for (const char* key : {"provider", "AWS_REGION", "AWS_ENDPOINT",
+                                "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
             if (auto it = properties.find(key); it != properties.end()) {
                 cache_digest = HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(),
                                                           cache_digest);
@@ -1526,8 +1545,6 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     }
     // The version describes the source's cache format. The localized digest above
     // identifies the effective predicates, regardless of when filters arrived.
-    const bool row_mask_format = scoped && _format == FileFormat::PARQUET && file.is_immutable &&
-                                 !file_request.row_ids.has_value();
     _condition_cache_key =
             Key(file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
                 row_mask_format ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
@@ -1536,7 +1553,7 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     // Exact positions are optional. Reader-local eligibility must not change the
     // coarse key, even when a child has no surviving row groups.
     const bool use_row_mask =
-            row_mask_format && _condition_cache_split_participating && total_rows > 0 &&
+            row_mask_format && _condition_cache_split_participating &&
             _all_runtime_filters_applied_for_split &&
             std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
                 // RF wrappers keep the predicate outside VExpr::_children. Check the
@@ -1552,6 +1569,11 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         _condition_cache = handle.get_filter_result();
         ++_condition_cache_hit_count;
     } else {
+        if (cache->get_capacity() == 0) {
+            _condition_cache_split_invalid = _condition_cache_split_participating;
+            return Status::OK();
+        }
+        const int64_t total_rows = _data_reader.reader->get_total_rows();
         if (total_rows <= 0) {
             return Status::OK();
         }
@@ -1566,14 +1588,8 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     if (_condition_cache != nullptr) {
         _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
         _condition_cache_ctx->is_hit = condition_cache_hit;
-        if (use_row_mask) {
-            if (condition_cache_hit) {
-                _condition_cache_ctx->matching_rows = handle.get_matching_rows();
-            } else if (std::cmp_less_equal(total_rows,
-                                           ConditionCacheContext::MAX_ROW_GRANULES *
-                                                   ConditionCacheContext::GRANULE_SIZE)) {
-                _condition_cache_ctx->matching_rows = std::make_shared<roaring::Roaring>();
-            }
+        if (use_row_mask && condition_cache_hit) {
+            _condition_cache_ctx->matching_rows = handle.get_matching_rows();
         }
         _condition_cache_ctx->filter_result = _condition_cache;
         _condition_cache_ctx->num_granules = _condition_cache->size();
@@ -1581,6 +1597,13 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             _condition_cache_ctx->base_granule = handle.get_base_granule();
         }
         _data_reader.reader->set_condition_cache_context(_condition_cache_ctx);
+        if (use_row_mask && !condition_cache_hit) {
+            // The reader now knows the file-relative span, including pruned gaps.
+            const size_t span = _condition_cache_ctx->num_granules;
+            if (span <= cache->shard_capacity() / ConditionCacheContext::BYTES_PER_GRANULE) {
+                _condition_cache_ctx->matching_rows = ConditionCacheContext::allocate_rows(span);
+            }
+        }
     }
     return Status::OK();
 }
@@ -1592,7 +1615,7 @@ void TableReader::_finalize_reader_condition_cache() {
         const bool complete_miss = _condition_cache_initialized &&
                                    !_condition_cache_split_invalid && _current_reader_reached_eof;
         std::shared_ptr<std::vector<bool>> published_filter;
-        std::shared_ptr<roaring::Roaring> published_rows;
+        ConditionCacheSplitContext::RowMasks published_rows;
         int64_t published_base_granule = 0;
         {
             std::lock_guard lock(_condition_cache_split_context->lock);
@@ -1644,13 +1667,16 @@ void TableReader::_finalize_reader_condition_cache() {
                 // A partial row mask would reject valid rows. Once the span exceeds
                 // the budget, keep merging coarse bits only, including later children.
                 auto& rows = _condition_cache_ctx->matching_rows;
-                if (!rows || split_context.merged_filter_result.size() >
-                                     ConditionCacheContext::MAX_ROW_GRANULES) {
-                    split_context.merged_rows.reset();
-                } else if (first) {
-                    split_context.merged_rows = std::move(rows);
-                } else if (split_context.merged_rows) {
-                    *split_context.merged_rows |= *rows;
+                auto& masks = split_context.row_masks;
+                constexpr auto max_bytes = ConditionCacheContext::MAX_ROW_GRANULES *
+                                           ConditionCacheContext::BYTES_PER_GRANULE;
+                if (!rows || split_context.mask_bytes + rows->capacity > max_bytes ||
+                    split_context.merged_filter_result.size() >
+                            ConditionCacheContext::MAX_ROW_GRANULES) {
+                    masks.clear();
+                } else if (first || !masks.empty()) {
+                    split_context.mask_bytes += rows->capacity;
+                    masks.emplace_back(local_base, std::move(rows));
                 }
                 for (size_t index = 0; index < local_size; ++index) {
                     const auto merged_index =
@@ -1667,7 +1693,7 @@ void TableReader::_finalize_reader_condition_cache() {
                 !split_context.cache_hit_seen && !split_context.merged_filter_result.empty()) {
                 // A source-level entry is visible only after every physical child reaches EOF;
                 // publishing an earlier partial MISS would let a sibling HIT skip valid rows.
-                published_rows = std::move(split_context.merged_rows);
+                published_rows = std::move(split_context.row_masks);
                 published_base_granule = split_context.base_granule;
                 published_filter = std::make_shared<std::vector<bool>>(
                         std::move(split_context.merged_filter_result));
@@ -1676,7 +1702,7 @@ void TableReader::_finalize_reader_condition_cache() {
         if (published_filter != nullptr) {
             if (auto* cache = segment_v2::ConditionCache::instance(); cache != nullptr) {
                 cache->insert(_condition_cache_key, std::move(published_filter),
-                              published_base_granule, std::move(published_rows));
+                              published_base_granule, published_rows);
             }
         }
         _condition_cache = nullptr;
