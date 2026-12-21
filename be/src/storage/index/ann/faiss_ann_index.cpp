@@ -710,15 +710,13 @@ void FaissVectorIndex::build(const FaissBuildParameter& params) {
                         faiss::ScalarQuantizer::QT_8bit, faiss::METRIC_INNER_PRODUCT);
             }
         } else if (params.quantizer == FaissBuildParameter::Quantizer::PQ) {
-            if (params.metric_type == FaissBuildParameter::MetricType::L2) {
-                ivf_index = std::make_unique<faiss::IndexIVFPQ>(_quantizer.get(), params.dim,
-                                                                params.ivf_nlist, params.pq_m,
-                                                                params.pq_nbits, faiss::METRIC_L2);
-            } else {
-                ivf_index = std::make_unique<faiss::IndexIVFPQ>(
-                        _quantizer.get(), params.dim, params.ivf_nlist, params.pq_m,
-                        params.pq_nbits, faiss::METRIC_INNER_PRODUCT);
-            }
+            auto pq = std::make_unique<faiss::IndexIVFPQ>(_quantizer.get(), params.dim,
+                                                          params.ivf_nlist, params.pq_m,
+                                                          params.pq_nbits, _quantizer->metric_type);
+            // Match IO_FLAG_SKIP_PRECOMPUTE_TABLE on reload. Precomputed residual L2
+            // scoring requires centroid distances that _search_by_list omits for PQ.
+            pq->use_precomputed_table = -1;
+            ivf_index = std::move(pq);
         } else {
             throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
                                    "Unsupported quantizer for IVF: {}",
@@ -808,7 +806,7 @@ Status FaissVectorIndex::_search_by_list(const float* query, int k,
         lists.push_back(list);
     }
 
-    // IVF load skips PQ precomputed tables. Only residual SQ/IP needs
+    // Both training and loading skip PQ precomputed tables. Only residual SQ/IP needs
     // the caller to supply q dot centroid for each selected list.
     const bool ip = ivf->metric_type == faiss::METRIC_INNER_PRODUCT;
     std::vector<float> coarse(lists.size(), 0.0f);

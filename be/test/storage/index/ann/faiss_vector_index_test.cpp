@@ -19,6 +19,7 @@
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/IndexIVFPQ.h>
 #include <faiss/impl/IDSelector.h>
 #include <faiss/impl/io.h>
 #include <faiss/index_io.h>
@@ -306,6 +307,27 @@ TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
         }
         params.roaring = &candidates;
 
+        // Check both sides of serialization. Training can enable PQ tables even when
+        // the loader skips them, changing preassigned L2 scores only on the writer.
+        auto check_topn = [&](FaissVectorIndex& index) {
+            if (quantizer == Quantizer::PQ) {
+                const auto* pq = dynamic_cast<const faiss::IndexIVFPQ*>(index._index.get());
+                ASSERT_NE(pq, nullptr);
+                EXPECT_EQ(pq->precomputed_table.size(), 0);
+            }
+            IndexSearchResult result;
+            ASSERT_TRUE(index.ann_topn_search(query, 2, params, result).ok());
+            ASSERT_EQ(result.row_ids->size(), 2);
+            for (size_t i = 0; i < 2; ++i) {
+                EXPECT_EQ((*result.row_ids)[i], cast_set<uint64_t>(expected_ids[i]));
+                EXPECT_TRUE(result.roaring->contains(cast_set<uint32_t>(expected_ids[i])));
+                const float expected =
+                        metric == Metric::L2 ? std::sqrt(expected_scores[i]) : expected_scores[i];
+                EXPECT_NEAR(result.distances[i], expected, 1e-5f);
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(check_topn(writer));
+
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
         ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
         ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
@@ -348,8 +370,7 @@ TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
             params.nprobe = 4;
             EXPECT_EQ(reader._ivf_map, nullptr);
         }
-        IndexSearchResult result;
-        ASSERT_TRUE(reader.ann_topn_search(query, 2, params, result).ok());
+        ASSERT_NO_FATAL_FAILURE(check_topn(reader));
         EXPECT_EQ(reader._indexed_rows, nullptr);
         auto check_lists = [&](const IvfRowIdMap& map) {
             for (uint32_t row = 0; row < n; ++row) {
@@ -366,14 +387,6 @@ TEST_F(VectorSearchTest, IvfMapPreassignmentOnlyForInMemoryTopN) {
             IvfRowIdMap map;
             ASSERT_TRUE(map.load(*reader._ivf_map_input, n, build.ivf_nlist, nullptr).ok());
             check_lists(map);
-        }
-        ASSERT_EQ(result.row_ids->size(), 2);
-        for (size_t i = 0; i < 2; ++i) {
-            EXPECT_EQ((*result.row_ids)[i], cast_set<uint64_t>(expected_ids[i]));
-            EXPECT_TRUE(result.roaring->contains(cast_set<uint32_t>(expected_ids[i])));
-            const float expected =
-                    metric == Metric::L2 ? std::sqrt(expected_scores[i]) : expected_scores[i];
-            EXPECT_NEAR(result.distances[i], expected, 1e-5f);
         }
 
         // Reuse the reader with a different filter spanning both ends of a byte,
