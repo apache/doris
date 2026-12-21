@@ -77,6 +77,7 @@ import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -396,6 +397,8 @@ public class AnalysisManagerTest {
                 .setAnalysisType(AnalysisType.FUNDAMENTALS).build();
         // Tasks share the job's partitionUpdateRows map.
         Assertions.assertSame(job.partitionUpdateRows, taskInfo.partitionUpdateRows);
+        job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC);
+        Assertions.assertNotNull(job.collectionTime("k"));
 
         BaseAnalysisTask task = Mockito.mock(BaseAnalysisTask.class);
         task.info = taskInfo;
@@ -426,6 +429,9 @@ public class AnalysisManagerTest {
         }
         MoreFieldsThread.removeConnectContext();
         Assertions.assertEquals(AnalysisState.FAILED, job.state);
+        Assertions.assertNull(job.collectionTime("k"));
+        job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC);
+        Assertions.assertNull(job.collectionTime("late"));
         Assertions.assertTrue(partitionRows.isEmpty(),
                 "shared map must be cleared when a running job is killed");
     }

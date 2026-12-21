@@ -83,6 +83,7 @@ public class ColumnStatistic {
     @SerializedName("numNulls")
     public final double numNulls;
     // A sketch can supply NDV alone. Keep the numeric field usable for arithmetic without asserting zero nulls.
+    @SerializedName("nullCountUnknown")
     public final boolean nullCountUnknown;
     @SerializedName("dataSize")
     public final double dataSize;
@@ -257,7 +258,7 @@ public class ColumnStatistic {
                 builder.setNdv(this.ndv);
             }
         }
-        builder.setNumNulls((long) Math.ceil(numNulls * selectivity));
+        builder.setDerivedNullCount((long) Math.ceil(numNulls * selectivity), nullCountUnknown);
         return builder.build();
     }
 

@@ -28,14 +28,17 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.GenericBlobMetadata;
 import org.apache.iceberg.GenericStatisticsFile;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -45,6 +48,8 @@ import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.List;
@@ -212,6 +217,32 @@ public class IcebergConnectorMetadataMvccTest {
         // The file deliberately does not exist. All estimates must come from table metadata alone.
         table.updateStatistics().setStatistics(new GenericStatisticsFile(snapshot,
                 "unused.puffin", 100, 10, List.of(blobs))).commit();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void readsAllStatisticsFilesForAppendAndRewrite(boolean rewrite) {
+        Fixture f = fixture();
+        if (rewrite) {
+            f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                    .addFile(dataFile("rewritten.parquet")).commit();
+        }
+        // The Java writer replaces statistics for a snapshot. A reader can receive a list
+        // with multiple descriptors, including unrelated or malformed blobs.
+        Table table = new BaseTable(((HasTableOperations) f.table).operations(), "multi") {
+            @Override
+            public List<StatisticsFile> statisticsFiles() {
+                long id = currentSnapshot().snapshotId();
+                return List.of(
+                        new GenericStatisticsFile(id, "first.puffin", 100, 10,
+                                List.of(theta(this, id, "1", 1), theta(this, id, "bad", 2))),
+                        new GenericStatisticsFile(id, "second.puffin", 100, 10,
+                                List.of(theta(this, id, "2", 2))));
+            }
+        };
+        long time = table.currentSnapshot().timestampMillis();
+        Assertions.assertEquals(Map.of(1, new ColumnNdv(1, time), 2, new ColumnNdv(2, time)),
+                IcebergPuffinStatistics.read(table, table.currentSnapshot()).columnNdvs());
     }
 
     @Test

@@ -29,6 +29,7 @@ import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,14 +52,15 @@ final class IcebergPuffinStatistics {
                 return ConnectorSnapshotStatistics.EMPTY;
             }
             Map<Integer, ColumnNdv> ndvs = new HashMap<>();
-            // Most pins cannot inherit. Looking up just this file also keeps refs-only REST history lazy:
+            // Most pins cannot inherit. Stay on this snapshot to keep refs-only REST history lazy:
             // resolving an unreferenced parent would fetch the entire snapshot list.
             if (!DataOperations.REPLACE.equals(snapshot.operation()) || snapshot.parentId() == null
                     || !IcebergCacheSizeEstimator.areSnapshotsLoaded(table)) {
+                // Different descriptors for the same snapshot can cover disjoint sets of fields.
+                Map<Long, Long> source = Map.of(snapshot.snapshotId(), snapshot.timestampMillis());
                 for (StatisticsFile file : files) {
                     if (file.snapshotId() == snapshot.snapshotId()) {
-                        collect(file, Map.of(snapshot.snapshotId(), snapshot.timestampMillis()), ndvs);
-                        break;
+                        collect(file, source, ndvs);
                     }
                 }
             } else {
@@ -84,15 +86,14 @@ final class IcebergPuffinStatistics {
                 break;
             }
         }
-        Map<Long, StatisticsFile> eligible = new HashMap<>();
+        Map<Long, List<StatisticsFile>> eligible = new HashMap<>();
         for (StatisticsFile file : files) {
             if (sourceTimes.containsKey(file.snapshotId())) {
-                eligible.put(file.snapshotId(), file);
+                eligible.computeIfAbsent(file.snapshotId(), ignored -> new ArrayList<>()).add(file);
             }
         }
         for (Long id : sourceTimes.keySet()) {
-            StatisticsFile file = eligible.get(id);
-            if (file != null) {
+            for (StatisticsFile file : eligible.getOrDefault(id, List.of())) {
                 collect(file, sourceTimes, ndvs);
             }
         }

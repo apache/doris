@@ -556,6 +556,7 @@ public class AnalysisManager implements Writable {
             if (allFinished) {
                 if (hasFailure) {
                     job.markFailed();
+                    job.clearCollectionTimes();
                     if (MetricRepo.isInit) {
                         MetricRepo.COUNTER_STATISTICS_FAILED_ANALYZE_JOB.increase(1L);
                     }
@@ -597,6 +598,7 @@ public class AnalysisManager implements Writable {
                 logCreateTableStats(tableStats);
             }
         } finally {
+            jobInfo.clearCollectionTimes();
             if (jobInfo.jobColumns != null) {
                 jobInfo.jobColumns.clear();
             }
@@ -1020,6 +1022,7 @@ public class AnalysisManager implements Writable {
         // eviction time (see replayCreateAnalysisJob), so skip the job-level update.
         if (job != null) {
             logKilled(job);
+            job.clearCollectionTimes();
         }
         for (BaseAnalysisTask taskInfo : analysisTaskMap.values()) {
             taskInfo.cancel();

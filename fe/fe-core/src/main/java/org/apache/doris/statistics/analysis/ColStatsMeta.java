@@ -23,6 +23,13 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 
 import com.google.gson.annotations.SerializedName;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -33,8 +40,48 @@ public class ColStatsMeta {
     @SerializedName("updateTime")
     public long updatedTime;
 
-    @SerializedName("userInjected")
-    public volatile boolean userInjected;
+    // Only a completed ANALYZE can establish provenance. A manual value or a pre-upgrade
+    // record has no such proof, even after another column clears the table-wide override.
+    @SerializedName("collectionTime")
+    volatile CollectionTime collectionTime;
+
+    /** The cached SQL DATETIME and its instant, published together for one column. */
+    static final class CollectionTime {
+        private static final DateTimeFormatter FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
+                .withResolverStyle(ResolverStyle.STRICT);
+
+        @SerializedName("local")
+        private final String local;
+        @SerializedName("millis")
+        private final long millis;
+
+        private CollectionTime(String local, long millis) {
+            this.local = local;
+            this.millis = millis;
+        }
+
+        static CollectionTime from(String value, ZoneId zone) {
+            if (value == null) {
+                return null;
+            }
+            try {
+                LocalDateTime local = LocalDateTime.parse(value, FORMAT);
+                List<ZoneOffset> offsets = zone.getRules().getValidOffsets(local);
+                // A local time in a DST gap or overlap cannot identify a unique instant.
+                return offsets.size() == 1
+                        ? new CollectionTime(value, local.toInstant(offsets.get(0)).toEpochMilli()) : null;
+            } catch (DateTimeParseException e) {
+                return null;
+            }
+        }
+    }
+
+    /** Cache refresh and metadata replay are independent. Only compare matching results. */
+    public boolean collectedBefore(String cachedTime, long sourceMillis) {
+        CollectionTime time = collectionTime;
+        return time != null && cachedTime != null && cachedTime.equals(time.local)
+                && time.millis > 0 && time.millis / 1000 < sourceMillis / 1000;
+    }
 
     @SerializedName("method")
     public AnalysisMethod analysisMethod;

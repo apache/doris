@@ -100,7 +100,7 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
     public AtomicBoolean partitionChanged = new AtomicBoolean(false);
 
     @SerializedName("userInjected")
-    public boolean userInjected;
+    public volatile boolean userInjected;
 
     @SerializedName("pur")
     public ConcurrentMap<Long, Long> partitionUpdateRows = new ConcurrentHashMap<>();
@@ -250,19 +250,19 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
             if (tableIf != null && !(tableIf instanceof OlapTable) && analyzedJob.colName != null) {
                 ColStatsMeta overridden = findColumnStatsMeta(tableIf.getName(), analyzedJob.colName);
                 if (overridden != null) {
-                    overridden.userInjected = true;
+                    overridden.collectionTime = null;
                 }
             }
         }
         for (Pair<String, String> colPair : analyzedJob.jobColumns) {
             ColStatsMeta colStatsMeta = colToColStatsMeta.get(colPair);
             if (colStatsMeta == null) {
-                colToColStatsMeta.put(colPair, new ColStatsMeta(analyzedJob.createTime, analyzedJob.analysisMethod,
+                colStatsMeta = new ColStatsMeta(analyzedJob.createTime, analyzedJob.analysisMethod,
                         analyzedJob.analysisType, analyzedJob.jobType, 0, analyzedJob.rowCount,
                         analyzedJob.updateRows, analyzedJob.tableVersion,
-                        analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null));
+                        analyzedJob.enablePartition ? analyzedJob.partitionUpdateRows : null);
+                colToColStatsMeta.put(colPair, colStatsMeta);
             } else {
-                colStatsMeta.userInjected = analyzedJob.userInject;
                 colStatsMeta.updatedTime = analyzedJob.createTime;
                 colStatsMeta.analysisType = analyzedJob.analysisType;
                 colStatsMeta.analysisMethod = analyzedJob.analysisMethod;
@@ -276,6 +276,9 @@ public class TableStatsMeta implements Writable, GsonPostProcessable {
                     }
                     colStatsMeta.partitionUpdateRows.putAll(analyzedJob.partitionUpdateRows);
                 }
+            }
+            if (!(tableIf instanceof OlapTable)) {
+                colStatsMeta.collectionTime = analyzedJob.collectionTime(colPair.second);
             }
         }
         jobType = analyzedJob.jobType;

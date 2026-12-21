@@ -161,11 +161,8 @@ public class Statistics {
             numNulls = Math.max(1, Math.min(numNulls, rowCount - ndv));
         }
         // Capping a sketch after LIMIT supplies no information about the number of nulls.
-        ColumnStatisticBuilder builder = new ColumnStatisticBuilder(columnStatistic).setNdv(ndv);
-        if (!columnStatistic.nullCountUnknown) {
-            builder.setNumNulls(numNulls);
-        }
-        return builder.build();
+        return new ColumnStatisticBuilder(columnStatistic).setNdv(ndv)
+                .setDerivedNullCount(numNulls, columnStatistic.nullCountUnknown).build();
     }
 
     public boolean checkColumnStatsValid(ColumnStatistic columnStatistic, double rowCount) {

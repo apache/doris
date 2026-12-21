@@ -100,6 +100,15 @@ public class ColumnStatisticBuilder {
         return this;
     }
 
+    public boolean isNullCountUnknown() {
+        return nullCountUnknown;
+    }
+
+    /** A numeric placeholder from an NDV-only input cannot establish a measured zero. */
+    public ColumnStatisticBuilder setDerivedNullCount(double value, boolean unknown) {
+        return unknown ? setNullCountUnknown() : setNumNulls(value);
+    }
+
     public ColumnStatisticBuilder setNumNulls(double numNulls) {
         this.numNulls = numNulls;
         this.nullCountUnknown = false;

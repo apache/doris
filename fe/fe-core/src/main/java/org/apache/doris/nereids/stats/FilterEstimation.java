@@ -218,7 +218,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                             .setMaxValue(union.getHigh()).setMaxExpr(union.getHighExpr())
                             .setNdv(union.getDistinctValues());
                     double maxNumNulls = Math.max(leftColStats.numNulls, rightColStats.numNulls);
-                    colBuilder.setNumNulls(Math.min(colBuilder.getCount(), maxNumNulls));
+                    colBuilder.setDerivedNullCount(Math.min(colBuilder.getCount(), maxNumNulls),
+                            leftColStats.nullCountUnknown || rightColStats.nullCountUnknown);
                     orStats.addColumnStats(slot, colBuilder.build());
                 }
             }
@@ -1115,7 +1116,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             intersectBuilder.setNdv(Math.min(leftStats.ndv, rightStats.ndv));
         }
         double numNull = keepNull ? Math.min(leftStats.numNulls, rightStats.numNulls) : 0;
-        intersectBuilder.setNumNulls(numNull);
+        intersectBuilder.setDerivedNullCount(numNull,
+                keepNull && (leftStats.nullCountUnknown || rightStats.nullCountUnknown));
 
         // TODO: consider notNullSelectivity
         //double origRowCount = context.statistics.getRowCount();
