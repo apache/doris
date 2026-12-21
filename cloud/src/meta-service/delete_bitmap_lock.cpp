@@ -113,11 +113,15 @@ static bool expired(int64_t expiration, int64_t now) {
     return expiration > 0 && expiration < now;
 }
 
-static MetaServiceCode check_v2_job_group_drained(Transaction& txn,
-                                                  const std::pair<std::string, std::string>& range,
-                                                  int64_t now, bool& drained, std::string& msg) {
+enum class V2JobGroupState { UNCHECKED, EMPTY, ALL_EXPIRED, ACTIVE };
+
+static MetaServiceCode read_v2_job_group_state(Transaction& txn,
+                                               const std::pair<std::string, std::string>& range,
+                                               int64_t now, V2JobGroupState& state,
+                                               std::string& msg) {
     auto begin = range.first;
     RangeGetOptions options {.batch_limit = 1};
+    state = V2JobGroupState::EMPTY;
     for (;;) {
         std::unique_ptr<RangeGetIterator> iter;
         // A normal range read protects even an empty prefix against an insertion.
@@ -134,12 +138,12 @@ static MetaServiceCode check_v2_job_group_drained(Transaction& txn,
                 return MetaServiceCode::PROTOBUF_PARSE_ERR;
             }
             if (!expired(job.expiration(), now)) {
-                drained = false;
+                state = V2JobGroupState::ACTIVE;
                 return MetaServiceCode::OK;
             }
+            state = V2JobGroupState::ALL_EXPIRED;
         }
         if (!iter->more()) {
-            drained = true;
             return MetaServiceCode::OK;
         }
         if (iter->size() == 0) {
@@ -176,6 +180,7 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
     };
 
     auto protocol = target_protocol;
+    auto v2_jobs = V2JobGroupState::UNCHECKED;
     if (code == MetaServiceCode::OK) {
         const auto current_protocol = lock.protocol_version();
         const bool same_lock_id = lock.lock_id() == lock_id;
@@ -193,11 +198,12 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
 
             // Switching protocols requires a drain check even during urgent takeover.
             if (current_protocol != target_protocol || !can_preempt) {
-                code = check_v2_job_group_drained(
-                        txn, mow_tablet_job_key_range(instance_id, table_id), now, drained, msg);
+                code = read_v2_job_group_state(txn, mow_tablet_job_key_range(instance_id, table_id),
+                                               now, v2_jobs, msg);
                 if (code != MetaServiceCode::OK) {
                     return code;
                 }
+                drained = v2_jobs != V2JobGroupState::ACTIVE;
             }
             if (!drained && same_lock_id) {
                 put_job_lock();
@@ -233,8 +239,9 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
     granted_protocol = protocol;
     new_v2_job_group =
             protocol == DeleteBitmapUpdateLockPB::V2 && is_job_delete_bitmap_lock_id(lock_id);
-    if (is_v2_job_lock(lock) || new_v2_job_group) {
-        // Revoke old or orphaned job keys before publishing this grant.
+    // Only a non-snapshot read in this transaction proves the prefix is empty.
+    // Unchecked prefixes can still contain preempted or orphaned jobs.
+    if ((is_v2_job_lock(lock) || new_v2_job_group) && v2_jobs != V2JobGroupState::EMPTY) {
         const auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
         txn.remove(begin, end);
     }
