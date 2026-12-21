@@ -30,6 +30,7 @@ suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,extern
     def conf = context.config.otherConfigs
     def endpoint = "http://${conf.get('externalEnvIp')}:${conf.get('iceberg_minio_port')}"
     def key = "doris-regression/iceberg-variant/variant_decimal_widths.parquet"
+    def arrayKey = "doris-regression/iceberg-variant/variant_decimal_null_array.parquet"
     def client = AmazonS3ClientBuilder.standard()
             .withEndpointConfiguration(new EndpointConfiguration(endpoint, "us-east-1"))
             .withPathStyleAccessEnabled(true)
@@ -37,6 +38,7 @@ suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,extern
             .build()
     try {
         client.putObject("warehouse", key, new File(context.dataPath, "variant_decimal_widths.parquet"))
+        client.putObject("warehouse", arrayKey, new File(context.dataPath, "variant_decimal_null_array.parquet"))
     } finally {
         client.shutdown()
     }
@@ -111,4 +113,15 @@ suite("test_variant_decimal_widths", "p0,external,iceberg,external_docker,extern
     qt_repeat values
     qt_index_repeat indexed
     qt_equality_repeat equality
+
+    // Write [1.23, null] and [2.3400] in one segment so the first array is rescaled.
+    sql """
+        INSERT INTO test_variant_decimal_widths
+        SELECT id + 10, v FROM s3("uri"="${endpoint}/warehouse/${arrayKey}", "s3.endpoint"="${endpoint}",
+            "s3.region"="us-east-1", "s3.access_key"="admin", "s3.secret_key"="password",
+            "use_path_style"="true", "format"="parquet") ORDER BY id
+    """
+    qt_null_array """
+        SELECT id, cast(v['n'] AS STRING) FROM test_variant_decimal_widths WHERE id > 10 ORDER BY id
+    """
 }

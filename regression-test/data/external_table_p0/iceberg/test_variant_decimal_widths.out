@@ -37,3 +37,7 @@
 -- !equality_repeat --
 2
 
+-- !null_array --
+11	[1.2300,null]
+12	[2.3400]
+

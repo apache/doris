@@ -32,6 +32,7 @@
 
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -528,6 +529,19 @@ TEST(VariantPathBuilderTest, PromotesCompatibleDecimalScalesInEitherOrderAndInsi
         verify(reverse, false);
         verify(reverse, true);
     }
+}
+
+TEST(VariantPathBuilderTest, DecimalPrecisionIgnoresHiddenNullPayload) {
+    // CAST can leave arbitrary payloads in NULL slots. Make the regression deterministic
+    // even when the allocator happens to return zero-filled memory.
+    auto values = ColumnDecimal128V3::create(3, 4);
+    values->get_data()[0] = Decimal128V3(12300);
+    values->get_data()[1] = Decimal128V3(123456789);
+    values->get_data()[2] = Decimal128V3(-23400);
+    auto nulls = ColumnUInt8::create(3, 0);
+    nulls->get_data()[1] = 1;
+    auto column = ColumnNullable::create(std::move(values), std::move(nulls));
+    EXPECT_EQ(segment_v2::variant_decimal_precision(*column), 5);
 }
 
 TEST(VariantPathBuilderTest, EqualFullTypeDoesNotPromoteButDifferentDecimalScaleDoes) {
@@ -10104,6 +10118,9 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
             auto array = row.start_array();
             const bool high_scale = (index == 1) != reverse;
             row.add_decimal(high_scale ? 12345 : 123, high_scale ? 4 : 2, 16);
+            if (!high_scale) {
+                row.add_null();
+            }
             array.finish();
             row.finish();
         }
