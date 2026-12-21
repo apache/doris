@@ -5150,6 +5150,49 @@ TEST(ColumnMapperTest, EagerLocalizedPredicatesKeepRealCountCarrierValues) {
     EXPECT_TRUE(request.count_star_placeholder_columns.empty());
 }
 
+TEST(ColumnMapperTest, DemotedMissingChildKeepsIndependentConjunctAfterReconciliation) {
+    const auto number = make_nullable(i64());
+    auto added = field_id_col("x", 5, number);
+    added.default_expr =
+            VExprContext::create_shared(literal(number, Field::create_field<TYPE_BIGINT>(9)));
+    auto parent = struct_col("s", 1, {field_id_col("keep", 4, i32()), added});
+    parent.type = make_nullable(parent.type);
+    parent.has_predicate_access_paths = true;
+    parent.predicate_children = {added};
+    const auto key = field_id_col("k", 2, number);
+    // The old x has the same name but a different field ID. Only k can run in the file reader.
+    auto file_parent = struct_col(
+            "s", 1, {field_id_col("x", 3, number, 0), field_id_col("keep", 4, i32(), 1)}, 0);
+    file_parent.type = make_nullable(file_parent.type);
+    auto positive = [&](const VExprSPtr& value) {
+        return VExprContext::create_shared(binary_predicate(
+                TExprOpcode::GT, value, literal(number, Field::create_field<TYPE_BIGINT>(0))));
+    };
+    TableFilter nested {
+            .conjunct = positive(element_at(table_slot(0, 0, parent.type, "s"), number, "x")),
+            .global_indices = {GlobalIndex(0)}};
+    TableFilter scalar {.conjunct = positive(table_slot(1, 1, number, "k")),
+                        .global_indices = {GlobalIndex(1)}};
+    auto check = [&](const std::vector<TableFilter>& filters, size_t safe_prefix) {
+        auto mapper = make_parquet_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping({parent, key}, {},
+                                           {file_parent, field_id_col("k", 2, number, 1)})
+                            .ok());
+        FileScanRequest request;
+        ASSERT_TRUE(mapper->create_scan_request(filters, {parent, key}, &request).ok());
+        ASSERT_EQ(request.conjuncts.size(), 1) << request.debug_string();
+        EXPECT_FALSE(request.is_predicate_column(LocalColumnId(0)));
+        EXPECT_TRUE(request.is_predicate_column(LocalColumnId(1)));
+        const auto localized = request.conjuncts;
+        ASSERT_TRUE(mapper->reconcile_scan_request_after_customization(&request).ok());
+        EXPECT_EQ(request.conjuncts, localized) << request.debug_string();
+        EXPECT_EQ(request.metadata_pruning_safe_conjunct_count, safe_prefix);
+    };
+    // A residual predicate ends the safe pruning prefix even if k can still run in the reader.
+    check({scalar, nested}, 1);
+    check({nested, scalar}, 0);
+}
+
 TEST(ColumnMapperTest, RejectedMissingStructPredicateKeepsOnlyOutputChildren) {
     auto table_renamed = field_id_col("renamed", 2, i64());
     auto table_keep = field_id_col("keep", 3, i64());

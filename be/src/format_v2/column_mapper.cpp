@@ -2884,12 +2884,20 @@ Status TableColumnMapper::reconcile_scan_request_after_customization(
     for (auto* mappings : {&_mappings, &_predicate_mappings, &_hidden_mappings}) {
         const bool is_output = mappings == &_mappings;
         for (auto& mapping : *mappings) {
-            if (!mapping.file_local_id.has_value() ||
-                !file_request->local_positions.contains(LocalColumnId(*mapping.file_local_id))) {
+            if (!mapping.file_local_id.has_value()) {
                 continue;
             }
-            if (is_output &&
-                file_request->is_count_star_placeholder(LocalColumnId(*mapping.file_local_id))) {
+            const auto id = LocalColumnId(*mapping.file_local_id);
+            if (!file_request->local_positions.contains(id)) {
+                continue;
+            }
+            // After a missing s.x predicate is demoted, only the output slot for s remains.
+            // Comparing that slot to the discarded predicate shape would invalidate an
+            // unrelated filter on k and prevent its condition-cache bitmap from being reused.
+            if (mappings == &_predicate_mappings && !file_request->is_predicate_column(id)) {
+                continue;
+            }
+            if (is_output && file_request->is_count_star_placeholder(id)) {
                 // The table output is synthesized after filtering. Its original full child tree
                 // must not be rebound to the narrower physical equality-key projection.
                 continue;
@@ -2903,8 +2911,7 @@ Status TableColumnMapper::reconcile_scan_request_after_customization(
                                    !same_projected_file_shape(previous_file_children,
                                                               mapping.projected_file_children);
             if (is_output) {
-                rebuild_projection(&mapping, file_request->non_predicate_position(
-                                                     LocalColumnId(*mapping.file_local_id)));
+                rebuild_projection(&mapping, file_request->non_predicate_position(id));
             }
         }
     }
