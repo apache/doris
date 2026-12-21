@@ -1111,6 +1111,9 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                         ctx, rf.getBuilderNode(), rf.getSrcExpr(), producerTargetExpression,
                         rf.getType(), rf.gettMinMaxType(),
                         !rf.isBloomFilterSizeCalculatedByNdv(), rf.getBuildSideNdv(), rf.getExprOrder())
+                        // A shuffle above a UNION uses the union output slots, even after the scan
+                        // target moves to the producer. Keep its original boundary expression.
+                        .withExchangeTargets(rf.getExchangeTargets())
                         .withNonBlocking(nonBlocking);
         if (pushDownContext.isValid()) {
             return new RuntimeFilterPushDownVisitor().pushDown(inputPlanNode, pushDownContext);

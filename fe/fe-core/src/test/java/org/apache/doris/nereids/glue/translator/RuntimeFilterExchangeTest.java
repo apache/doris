@@ -38,6 +38,7 @@ import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
+import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TRuntimeFilterDesc;
@@ -230,6 +231,30 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
             Assertions.assertTrue(plan.exchangeTargets().isEmpty());
         } finally {
             connectContext.getSessionVariable().enableCTEMaterialize = oldMaterialize;
+        }
+    }
+
+    @Test
+    void testPromotedCteFilterKeepsUnionReceiver() {
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean materialize = session.enableCTEMaterialize;
+        try {
+            session.enableCTEMaterialize = true;
+            // The constant arm requires a shuffle above the union. Both consumers use the same key.
+            TranslatedPlan plan = translate("with t as (select lo_custkey as k from lineorder)"
+                    + " select u.k from (select k from t union all select k from t union all select -1) u"
+                    + " join [shuffle] customer on u.k = c_custkey");
+            Assertions.assertEquals(1, plan.filters.getNereidsRuntimeFilter().size());
+            Assertions.assertFalse(plan.filters.getNereidsRuntimeFilter().get(0).getTargetScan()
+                    instanceof PhysicalCTEConsumer);
+            // The two consumer exchanges are also eligible after their sink filters move to the
+            // producer. They must not mask the absence of the distinct shuffle above the union.
+            Assertions.assertEquals(2, plan.filters.getPlanNodeIdToCTEDataSinkMap().size());
+            Assertions.assertEquals(1, plan.exchangeTargets().stream()
+                    .filter(target -> target.exchange.getChild(0) instanceof UnionNode).count());
+            plan.checkExchangeBindings();
+        } finally {
+            session.enableCTEMaterialize = materialize;
         }
     }
 
