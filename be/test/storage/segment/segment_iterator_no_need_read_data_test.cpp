@@ -16,8 +16,12 @@
 // under the License.
 
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_variant.h"
 #include "exec/common/variant_util.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/virtual_slot_ref.h"
+#include "exprs/vslot_ref.h"
 #include "gtest/gtest.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/segment/segment_iterator.h"
@@ -164,6 +168,114 @@ TEST(SegmentIteratorNoNeedReadDataTest, zonemap_always_true_predicate_column) {
 
     iter._opts.push_down_agg_type_opt = TPushAggOp::COUNT_ON_INDEX;
     EXPECT_FALSE(iter._need_read_data(1));
+}
+
+namespace {
+
+class StubExpr final : public VExpr {
+public:
+    explicit StubExpr(const DataTypePtr& type,
+                      TExprNodeType::type node_type = TExprNodeType::FUNCTION_CALL)
+            : VExpr(type, node_type) {}
+
+    const std::string& expr_name() const override {
+        static const std::string kName = "stub_expr";
+        return kName;
+    }
+
+    Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result_column) const override {
+        return Status::OK();
+    }
+};
+
+} // namespace
+
+TEST(SegmentIteratorNoNeedReadDataTest,
+     calculate_common_expr_index_exec_status_multi_level_and_virtual_slot) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    for (int i = 0; i < 4; ++i) {
+        auto* col = schema_pb.add_column();
+        col->set_unique_id(i + 1);
+        col->set_name("c" + std::to_string(i));
+        col->set_type("INT");
+        col->set_is_key(i == 0);
+        col->set_is_nullable(false);
+    }
+
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+    auto read_schema = std::make_shared<ReadSchema>(tablet_schema->columns());
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    SegmentIterator iter(std::make_shared<MockSegment>(tablet_schema), read_schema, read_options);
+
+    auto int_type = std::make_shared<DataTypeInt32>();
+
+    // Multi-level regular branch: root -> branch_a -> {slot0, nested_a -> slot1}
+    auto slot0 = std::make_shared<VSlotRef>(0, 0, 1, int_type, "c0");
+    auto slot1 = std::make_shared<VSlotRef>(1, 1, 2, int_type, "c1");
+    auto nested_a = std::make_shared<StubExpr>(int_type);
+    nested_a->add_child(slot1);
+    auto branch_a = std::make_shared<StubExpr>(int_type);
+    branch_a->add_child(slot0);
+    branch_a->add_child(nested_a);
+
+    // Virtual slot branch: root -> branch_b -> vir_slot_ref -> vir_root -> {slot3, vir_inner -> slot2}
+    auto slot2 = std::make_shared<VSlotRef>(2, 2, 3, int_type, "c2");
+    auto slot3 = std::make_shared<VSlotRef>(3, 3, 4, int_type, "c3");
+    auto vir_inner = std::make_shared<StubExpr>(int_type);
+    vir_inner->add_child(slot2);
+    auto vir_root = std::make_shared<StubExpr>(int_type);
+    vir_root->add_child(slot3);
+    vir_root->add_child(vir_inner);
+
+    TExprNode vir_node;
+    vir_node.__set_node_type(TExprNodeType::VIRTUAL_SLOT_REF);
+    TSlotRef tslot;
+    tslot.__set_slot_id(10);
+    tslot.__set_is_virtual_slot(true);
+    vir_node.__set_slot_ref(tslot);
+    TTypeDesc tdesc;
+    TTypeNode tnode;
+    TScalarType stype;
+    stype.__set_type(TPrimitiveType::INT);
+    tnode.__set_type(TTypeNodeType::SCALAR);
+    tnode.__set_scalar_type(stype);
+    tdesc.types.push_back(tnode);
+    vir_node.__set_type(tdesc);
+
+    auto vir_slot_ref = std::make_shared<VirtualSlotRef>(vir_node);
+    vir_slot_ref->set_virtual_column_expr(vir_root);
+
+    auto branch_b = std::make_shared<StubExpr>(int_type, TExprNodeType::BINARY_PRED);
+    branch_b->add_child(vir_slot_ref);
+
+    auto root = std::make_shared<StubExpr>(int_type, TExprNodeType::COMPOUND_PRED);
+    root->add_child(branch_a);
+    root->add_child(branch_b);
+
+    auto root_ctx = std::make_shared<VExprContext>(root);
+    iter._common_expr_ctxs_push_down.push_back(root_ctx);
+
+    iter._calculate_common_expr_index_exec_status();
+
+    ASSERT_EQ(iter._common_expr_index_exec_status[0].count(branch_a.get()), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[0][branch_a.get()]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[1].count(nested_a.get()), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[1][nested_a.get()]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[2].count(branch_b.get()), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[2][branch_b.get()]);
+    ASSERT_EQ(iter._common_expr_index_exec_status[3].count(branch_b.get()), 1);
+    EXPECT_FALSE(iter._common_expr_index_exec_status[3][branch_b.get()]);
+
+    ASSERT_EQ(iter._common_expr_to_slotref_map.count(root_ctx.get()), 1);
+    const auto& slot_map = iter._common_expr_to_slotref_map[root_ctx.get()];
+    EXPECT_EQ(slot_map.at(0), branch_a.get());
+    EXPECT_EQ(slot_map.at(1), nested_a.get());
+    EXPECT_EQ(slot_map.at(2), branch_b.get());
+    EXPECT_EQ(slot_map.at(3), branch_b.get());
 }
 
 } // namespace doris::segment_v2
