@@ -22,12 +22,14 @@
 #include <glog/logging.h>
 
 #include <ostream>
+#include <typeinfo>
 #include <utility>
 
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "exprs/function/cast/cast_base.h"
+#include "exprs/json_string_extract.h"
 #include "exprs/vexpr_context.h"
 
 namespace doris::format {
@@ -92,6 +94,17 @@ Status Cast::_do_execute(VExprContext* context, const Block* block, const Select
     if (is_const_and_have_executed()) { // const have executed in open function
         result_column = get_result_from_const(count);
         return Status::OK();
+    }
+
+    if (!selector && _data_type->get_primitive_type() == TYPE_STRING && _data_type->is_nullable() &&
+        _children[0]->node_type() == TExprNodeType::FUNCTION_CALL &&
+        typeid(*this) == typeid(Cast)) {
+        ColumnPtr direct;
+        RETURN_IF_ERROR(try_extract_json_string(*this, context, block, count, direct));
+        if (direct) {
+            result_column = std::move(direct);
+            return result_column->column_self_check();
+        }
     }
 
     ColumnPtr input_column;

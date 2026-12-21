@@ -34,6 +34,7 @@
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "exprs/function/cast/cast_base.h"
+#include "exprs/json_string_extract.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
@@ -113,7 +114,16 @@ Status VCastExpr::execute_column_impl(VExprContext* context, const Block* block,
         result_column = get_result_from_const(count);
         return Status::OK();
     }
-    // for each child call execute
+
+    if (!selector && _data_type->get_primitive_type() == TYPE_STRING && _data_type->is_nullable() &&
+        _children[0]->node_type() == TExprNodeType::FUNCTION_CALL) {
+        ColumnPtr direct;
+        RETURN_IF_ERROR(try_extract_json_string(*this, context, block, count, direct));
+        if (direct) {
+            result_column = std::move(direct);
+            return Status::OK();
+        }
+    }
 
     ColumnPtr from_column;
     RETURN_IF_ERROR(_children[0]->execute_column(context, block, selector, count, from_column));
