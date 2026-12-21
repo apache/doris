@@ -1269,6 +1269,12 @@ Status NestedLoopJoinProbeOperatorX::pull(RuntimeState* state, Block* block, boo
                               local_state._matched_rows_done
                     : local_state._matched_rows_done);
 
+    // Inner and cross joins can emit several batches for the same probe block.
+    if ((_join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::CROSS_JOIN) &&
+        !local_state._join_block.empty()) {
+        local_state._join_block.set_applied_runtime_filters(
+                local_state._child_block->applied_runtime_filters());
+    }
     size_t join_block_column_size = local_state._join_block.columns();
     {
         {

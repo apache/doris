@@ -39,6 +39,7 @@
 #include "exec/operator/join_test_helper.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptor_helper.h"
+#include "exec/operator/operator_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -119,8 +120,27 @@ TEST_F(NLJPredicateBlockableTest, ClassifiesPreparedJoinAndMarkPredicates) {
     }
 }
 
+static void check_expanded_probe_batches(NestedLoopJoinProbeOperatorX& op, RuntimeState& state) {
+    auto& probe = *op.get_local_state(&state)._child_block;
+    probe = Block {{ColumnInt32::create(3, 7), std::make_shared<DataTypeInt32>(), "probe"}};
+    probe.set_applied_runtime_filters({5});
+    ASSERT_TRUE(op.push(&state, &probe, true).ok());
+    // Three probe rows times three build rows with a batch size of eight.
+    bool eos = false;
+    Block output;
+    for (const size_t rows : {6, 3}) {
+        ASSERT_FALSE(eos);
+        ASSERT_TRUE(op.pull(&state, &output, &eos).ok());
+        ASSERT_EQ(output.rows(), rows);
+        EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+        OperatorHelper::check_exchange_filter(output, 0, {7}, rows, rows);
+        output.clear_column_data();
+    }
+    EXPECT_TRUE(eos);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest assertions inflate it.
-TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
+static void check_cross_join_batches(size_t build_rows) {
     constexpr int operator_id = -1;
     constexpr int batch_size = 8;
     const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
@@ -145,7 +165,10 @@ TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
 
     RuntimeProfile profile("ScalarCrossJoinTest");
     NestedLoopJoinSharedState shared;
-    shared.build_blocks.emplace_back(Block {{ColumnInt32::create(1, 29), int_type, "build"}});
+    shared.join_op_variants = std::integral_constant<TJoinOp::type, TJoinOp::CROSS_JOIN> {};
+    shared.build_blocks.emplace_back(
+            Block {{ColumnInt32::create(build_rows, 29), int_type, "build"}});
+    shared.build_blocks.front().set_applied_runtime_filters({2});
     TQueryOptions options;
     options.__set_batch_size(batch_size);
     options.__set_query_type(TQueryType::SELECT);
@@ -164,12 +187,19 @@ TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
     ASSERT_TRUE(local_state.open(&state).ok());
 
     Block output;
+    if (build_rows > 1) {
+        check_expanded_probe_batches(op, state);
+        ASSERT_TRUE(local_state.close(&state).ok());
+        return;
+    }
     for (int batch = 0; batch < 3; ++batch) {
         SCOPED_TRACE(batch);
         const bool final_batch = batch == 2;
         const size_t rows = final_batch ? 3 : batch_size;
         auto& probe = *local_state._child_block;
         probe = Block {{ColumnInt32::create(rows, batch + 1), int_type, "probe"}};
+        const uint64_t mask = batch == 1 ? 0 : 5;
+        probe.set_applied_runtime_filters({mask});
         ASSERT_TRUE(op.need_more_input_data(&state));
         ASSERT_TRUE(op.push(&state, &probe, final_batch).ok());
         ASSERT_FALSE(op.need_more_input_data(&state));
@@ -177,6 +207,7 @@ TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
         ASSERT_TRUE(op.pull(&state, &output, &eos).ok());
         EXPECT_EQ(eos, final_batch);
         ASSERT_EQ(output.rows(), rows);
+        EXPECT_EQ(output.applied_runtime_filters().bits, mask);
         EXPECT_EQ(output.get_by_position(0).column.get(), probe.get_by_position(0).column.get());
         for (size_t row = 0; row < rows; ++row) {
             EXPECT_EQ(output.get_by_position(0).column->get_int(row), batch + 1);
@@ -186,6 +217,14 @@ TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
     }
     EXPECT_FALSE(op.need_more_input_data(&state));
     ASSERT_TRUE(local_state.close(&state).ok());
+}
+
+TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
+    check_cross_join_batches(1);
+}
+
+TEST(NestedLoopJoinProbeTest, CrossJoinPreservesProbeFilterAcrossBatches) {
+    check_cross_join_batches(3);
 }
 
 TEST(NestedLoopJoinProbeTest, ScalarCrossJoinReferencesProbeColumnsAndBroadcastsBuildRow) {
