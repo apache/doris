@@ -19,6 +19,7 @@
 
 #include <gen_cpp/DataSinks_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gmock/gmock-actions.h>
@@ -37,9 +38,11 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
@@ -625,6 +628,41 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
               estimate_asof_index_bytes<uint64_t>(3, 3, false, rows + 1));
 }
 
+TEST_F(HashJoinBuildSinkTest, TinyAsofBuildReleasesBucketScratchBeforeProbe) {
+    auto* state = _helper.runtime_state.get();
+    state->_batch_size = 65535;
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_INNER_JOIN, {TPrimitiveType::INT},
+                                              {false}, {false});
+    auto [probe, sink] = _helper.create_operators(node);
+    auto shared = HashJoinSharedState::create_shared();
+    auto& ctx = shared->hash_table_variant_vector.front()
+                        ->method_variant.emplace<DirectPrimaryTypeHashTableContext<UInt32>>(5, 5);
+    ctx.hash_table->prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(2, state->batch_size(), false,
+                                                                 ctx.direct_mapping_range());
+    const std::array<UInt32, 2> keys {0, 5};
+    ctx.hash_table->init_asof_build(keys.data(), false);
+    ctx.bucket_nums = {0, 1};
+
+    RuntimeProfile::Counter timer(TUnit::TIME_NS);
+    RuntimeProfile::Counter ht_mem(TUnit::BYTES);
+    RuntimeProfile::HighWaterMarkCounter used_mem(TUnit::BYTES, 1, "");
+    HashJoinBuildSinkLocalState local(sink.get(), state);
+    local._shared_state = shared.get();
+    local._hash_table_memory_usage = &ht_mem;
+    local._memory_used_counter = &used_mem;
+    local._asof_index_total_timer = &timer;
+    local._asof_index_group_timer = &timer;
+    local._asof_index_sort_timer = &timer;
+    local._asof_build_col_id = 0;
+    Block block = ColumnHelper::create_block<DataTypeDateTimeV2>(
+            std::vector<DataTypeDateTimeV2::FieldType>(2));
+    ASSERT_TRUE(local.build_asof_index(block).ok());
+    EXPECT_EQ(ctx.bucket_nums.capacity(), 0U);
+    const auto& groups = std::get<AsofIndexGroups<uint64_t>>(shared->asof_index_groups);
+    ASSERT_EQ(groups.size(), 1U);
+    EXPECT_EQ(groups.front().row_indexes, (DorisVector<uint32_t> {1}));
+}
+
 TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
     auto* state = _helper.runtime_state.get();
     auto key_type = std::make_shared<DataTypeInt32>();
@@ -693,8 +731,8 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
         const size_t empty_reserved = empty_local.get_reserve_mem_size(state, true, &empty_eos);
         EXPECT_LT(empty_reserved, 1024U);
         const size_t single_batch_rows = 1 + compact_eos.rows();
-        const size_t single_batch_heads =
-                hash_join_table_calc_bucket_size(single_batch_rows + 1) * sizeof(uint32_t);
+        // Keys [0, 5] need six direct heads plus out-of-range, NULL and miss slots.
+        constexpr size_t single_batch_heads = (6 + 3) * sizeof(uint32_t);
         EXPECT_EQ(empty_local.get_reserve_mem_size(state, true, &compact_eos),
                   single_batch_heads + estimate_asof_index_bytes<uint64_t>(
                                                single_batch_rows, 2, false, single_batch_rows));
@@ -729,6 +767,43 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexInspectsPendingEosBlock) {
                                             local._build_col_ids, &local._build_key_bounds,
                                             &compact_eos),
             estimate_asof_index_bytes<uint64_t>(compact_total_rows, 3, false, compact_total_rows));
+}
+
+TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexBoundsRecoveredStringAndCompositeGroups) {
+    auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN,
+                                              {TPrimitiveType::VARCHAR}, {true}, {true});
+    auto [probe, sink] = _helper.create_operators(node);
+    auto key_type = make_nullable(std::make_shared<DataTypeString>());
+    auto int_type = std::make_shared<DataTypeInt32>();
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, key_type, "k")));
+    sink->_asof_build_side_expr = std::make_shared<VExprContext>(
+            VSlotRef::create_shared(2, 2, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
+    sink->_is_null_safe_eq_join = {true};
+
+    constexpr size_t rows = 8;
+    auto repeated = ColumnHelper::create_nullable_column<DataTypeString>(
+            std::vector<std::string>(rows, "a"), std::vector<uint8_t>(rows, 0));
+    MutableBlock single(Block {{repeated, key_type, "k"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(single, rows),
+              estimate_asof_index_bytes<uint64_t>(rows, 1, false));
+
+    // NULL and the empty string are different keys, and the second slot splits
+    // the empty-string run into two groups.
+    auto strings = ColumnHelper::create_nullable_column<DataTypeString>(
+            std::vector<std::string>(rows, ""), {1, 1, 1, 1, 0, 0, 0, 0});
+    auto ints = ColumnHelper::create_column<DataTypeInt32>({1, 1, 1, 1, 1, 1, 2, 2});
+    MutableBlock composite(Block {{strings, key_type, "k"}, {ints, int_type, "n"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(composite, rows),
+              estimate_asof_index_bytes<uint64_t>(rows, 2, false));
+    sink->_build_expr_ctxs.push_back(
+            std::make_shared<VExprContext>(VSlotRef::create_shared(1, 1, -1, int_type, "n")));
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(composite, rows),
+              estimate_asof_index_bytes<uint64_t>(rows, 3, false));
+    sink->_build_expr_ctxs.back() = std::make_shared<VExprContext>(
+            std::make_shared<testing::StrictMock<MockAsofBuildExpr>>(int_type));
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(composite, rows),
+              estimate_asof_index_bytes<uint64_t>(rows, rows, false));
 }
 
 TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexExcludesNullTimestampsOnRecovery) {

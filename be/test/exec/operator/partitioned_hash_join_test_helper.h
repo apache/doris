@@ -217,6 +217,8 @@ public:
 
         _memory_used_counter =
                 _common_profile->AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES, "", 1);
+        _memory_usage_reserved =
+                ADD_COUNTER_WITH_LEVEL(custom_profile(), "MemoryUsageReserved", TUnit::BYTES, 1);
 
         _operator_profile->add_child(_custom_profile, true);
         _operator_profile->add_child(_common_profile, true);

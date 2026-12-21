@@ -27,7 +27,9 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/template_helpers.hpp"
@@ -46,6 +48,33 @@ bool hash_table_built(const HashJoinSharedState* shared_state) {
     DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
     return !std::holds_alternative<std::monostate>(
             shared_state->hash_table_variant_vector.front()->method_variant);
+}
+
+// Each new key tuple after row 0 changes at least one slot. Summing slot transitions
+// can overcount (e.g. A,B,A), but bounds the number of groups without allocating a
+// distinct set during admission. Repartitioning cannot split a repeated key.
+size_t recovered_asof_group_bound(const MutableBlock& block, const VExprContextSPtrs& keys,
+                                  size_t max_groups) {
+    size_t bound = 1;
+    for (const auto& ctx : keys) {
+        const auto& expr = ctx->root();
+        const auto type = expr->data_type()->get_primitive_type();
+        // Never evaluate expressions here. Only compare slots whose comparison
+        // preserves key distinctions (e.g. floating-point NaNs may compare equal).
+        if (!expr->is_slot_ref() || !(is_string_type(type) || is_int_or_bool(type) ||
+                                      is_date_type(type) || is_decimal(type))) {
+            return max_groups;
+        }
+        const auto* slot = assert_cast<const VSlotRef*>(expr.get());
+        const auto& col = *block.get_column_by_position(slot->column_id());
+        if (is_column_const(col)) {
+            continue;
+        }
+        for (size_t i = 1; i < col.size() && bound < max_groups; ++i) {
+            bound += col.compare_at(i, i - 1, col, 1) != 0;
+        }
+    }
+    return bound;
 }
 } // namespace
 
@@ -285,6 +314,12 @@ size_t HashJoinBuildSinkOperatorX::get_asof_reserve_mem_size(const MutableBlock&
                     max_groups = std::min(max_groups, eligible_rows);
                 }
             }
+        }
+        // Single fixed-width keys already use cached bounds. Only scan the
+        // recovered slots for hashed keys that lack such a range.
+        if (max_groups > 1 && (_build_expr_ctxs.size() > 1 ||
+                               (key && is_string_type(key_type->get_primitive_type())))) {
+            max_groups = recovered_asof_group_bound(block, _build_expr_ctxs, max_groups);
         }
     }
     const auto type = _asof_build_side_expr->root()->data_type()->get_primitive_type();
@@ -558,9 +593,9 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
                         ctx.bucket_nums, time_nulls,
                         [&](uint32_t row) { return data[row].to_date_int_val(); }, groups);
                 table_growth = table.get_byte_size() - before;
-                // Release the per-row scratch space before sorting the groups.
-                ctx.bucket_nums.resize(_state->batch_size());
-                ctx.bucket_nums.shrink_to_fit();
+                // Probe initializes its own bucket numbers for each input block. Release
+                // build scratch before sorting, never grow a tiny EOS block to a full batch.
+                DorisVector<uint32_t>().swap(ctx.bucket_nums);
             };
             std::visit(
                     Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},

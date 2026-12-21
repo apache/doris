@@ -842,6 +842,13 @@ Status PartitionedHashJoinProbeOperatorX::_pull_from_spill_queue(
                 print_id(state->query_id()), node_id(), state->task_id(),
                 local_state._current_partition.level);
         local_state.update_profile_from_inner();
+        // The next partition reserves its ASOF index before setup replaces these
+        // owners. Drop the finished index now, destroying local states before the
+        // shared state they reference, in the same order as setup.
+        if (is_asof_join(_join_op)) {
+            local_state._shared_state->_inner_runtime_state.reset();
+            local_state._in_mem_shared_state_sptr.reset();
+        }
         local_state._current_partition.probe_finished = true;
 
         // Reset for next queue entry — default-constructed partition has

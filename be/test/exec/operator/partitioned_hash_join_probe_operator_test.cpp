@@ -1716,6 +1716,38 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, PullMultiplePartitions) {
     ASSERT_TRUE(eos) << "Should reach eos after all partitions are processed";
 }
 
+TEST_F(PartitionedHashJoinProbeOperatorTest, ReleaseAsofPartitionBeforeNextAdmission) {
+    auto* state = _helper.runtime_state.get();
+    auto node = _helper.create_test_plan_node();
+    node.hash_join_node.join_op = TJoinOp::ASOF_LEFT_OUTER_JOIN;
+    auto probe = std::make_shared<PartitionedHashJoinProbeOperatorX>(_helper.obj_pool.get(), node,
+                                                                     0, state->desc_tbl());
+    auto [mock, sink] = _helper.create_operators();
+    probe->set_inner_operators(mock->_inner_sink_operator, mock->_inner_probe_operator);
+    probe->_partition_count = 2;
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared;
+    auto* local = _helper.create_probe_local_state(state, probe.get(), shared);
+    local->_child_eos = true;
+    local->_spill_queue_initialized = true;
+    local->_need_to_setup_queue_partition = true;
+    local->_spill_partition_queue.emplace_back(nullptr, nullptr, 0);
+    local->_spill_partition_queue.emplace_back(nullptr, nullptr, 0);
+
+    Block output;
+    bool eos = false;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(probe->pull(state, &output, &eos).ok());
+        ASSERT_FALSE(eos);
+        ASSERT_NE(shared->_inner_runtime_state, nullptr);
+        ASSERT_NE(local->_in_mem_shared_state_sptr, nullptr);
+        std::weak_ptr<BasicSharedState> owner = local->_in_mem_shared_state_sptr;
+        ASSERT_TRUE(probe->pull(state, &output, &eos).ok());
+        EXPECT_EQ(eos, i == 1);
+        EXPECT_TRUE(owner.expired());
+        EXPECT_EQ(shared->_inner_runtime_state, nullptr);
+    }
+}
+
 TEST_F(PartitionedHashJoinProbeOperatorTest, PullWithDiskRecovery) {
     auto [probe_operator, sink_operator] = _helper.create_operators();
     std::shared_ptr<MockPartitionedHashJoinSharedState> shared_state;

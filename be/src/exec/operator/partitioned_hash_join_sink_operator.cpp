@@ -24,6 +24,7 @@
 
 #include "common/logging.h"
 #include "common/status.h"
+#include "exec/common/join_op_utils.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_utils.h"
 #include "exec/pipeline/pipeline_task.h"
@@ -74,11 +75,13 @@ Status PartitionedHashJoinSinkLocalState::close(RuntimeState* state, Status exec
     if (PipelineXSpillSinkLocalState::_closed) {
         return Status::OK();
     }
-    DCHECK(_shared_state->_inner_runtime_state != nullptr);
     VLOG_DEBUG << "Query:" << print_id(state->query_id())
                << ", hash join sink:" << _parent->node_id() << ", task:" << state->task_id()
                << ", close";
     auto& p = _parent->cast<PartitionedHashJoinSinkOperatorX>();
+    // After spill, the probe may already have retired a finished ASOF partition.
+    DCHECK((_shared_state->_is_spilled && is_asof_join(p._join_op)) ||
+           _shared_state->_inner_runtime_state != nullptr);
     if (!_shared_state->_is_spilled && _shared_state->_inner_runtime_state) {
         RETURN_IF_ERROR(p._inner_sink_operator->close(_shared_state->_inner_runtime_state.get(),
                                                       exec_status));
