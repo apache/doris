@@ -92,6 +92,47 @@ std::optional<uint64_t> build_predicate_snapshot_digest(const VExprContextSPtrs&
     return digest;
 }
 
+// The namespace must be the same for both coarse and fine readers, even
+// when runtime filters are still pending on one of them.
+bool add_stable_s3_identity(const io::FileSystemProperties& fs, uint64_t& cache_digest) {
+    if (fs.system_type != TFileType::FILE_S3) return false;
+    const auto& properties = fs.properties;
+    auto property = [&](const char* name) -> std::string_view {
+        auto it = properties.find(name);
+        return it == properties.end() ? std::string_view {} : it->second;
+    };
+    // Different tenants can share a bucket and endpoint. Use the FE fingerprint
+    // only when both credentials and routing are fixed.
+    const auto identity = property("doris.fs.cache.key");
+    const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
+    const bool fixed_auth =
+            (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
+            property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
+    if (property("AWS_ENDPOINT").empty() || !fixed_auth ||
+        (!override_endpoint.empty() && override_endpoint != "true") || identity.size() != 32 ||
+        identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+        return false;
+    }
+    for (const char* key : {"doris.fs.cache.key", "provider", "AWS_REGION", "AWS_ENDPOINT",
+                            "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
+        if (auto it = properties.find(key); it != properties.end()) {
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(), cache_digest);
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->second.data(), it->second.size(), cache_digest);
+        }
+    }
+    return true;
+}
+
+bool supports_fine_filter(const FileScanRequest& request) {
+    return std::ranges::all_of(request.conjuncts, [](const auto& ctx) {
+        const auto& root = ctx->root();
+        const auto impl = root->get_impl();
+        return root->is_rf_wrapper() && impl && impl->is_safe_to_execute_on_selected_rows();
+    });
+}
+
 void extend_format_split_id_range(PhysicalFileSplit* destination, const PhysicalFileSplit& source) {
     DORIS_CHECK(destination != nullptr);
     DORIS_CHECK(destination->format_split_id >= 0 && source.format_split_id >= 0);
@@ -1469,13 +1510,15 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     _condition_cache = nullptr;
     _condition_cache_ctx = nullptr;
     const auto localized_digest = _condition_cache_localized_digest(file_request);
-    auto skip_cache = [&] {
+    if (!localized_digest.has_value()) {
         _condition_cache_split_invalid = _condition_cache_split_participating;
         return Status::OK();
-    };
+    }
+
     auto* cache = segment_v2::ConditionCache::instance();
-    if (!localized_digest || !cache) {
-        return skip_cache();
+    if (cache == nullptr) {
+        _condition_cache_split_invalid = _condition_cache_split_participating;
+        return Status::OK();
     }
     const auto& file = *_current_file_description;
     const auto cache_start = _condition_cache_source_range.has_value()
@@ -1503,99 +1546,47 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
                     HashUtil::xxHash64WithSeed(timezone->data(), timezone->size(), cache_digest);
         }
     }
-    using Key = segment_v2::ConditionCache::ExternalCacheKey;
-    // Filter readiness affects mask eligibility, never the source format version.
-    const bool row_mask_format = _format == FileFormat::PARQUET && file.is_immutable &&
-                                 !file_request.row_ids &&
-                                 _system_properties->system_type == TFileType::FILE_S3;
-    if (row_mask_format) {
-        const auto& properties = _system_properties->properties;
-        auto property = [&](const char* name) -> std::string_view {
-            auto it = properties.find(name);
-            return it == properties.end() ? std::string_view {} : it->second;
-        };
-        // Different tenants can share a bucket and endpoint. Use the FE fingerprint
-        // only when both credentials and routing are fixed.
-        const auto identity = property("doris.fs.cache.key");
-        const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
-        const bool fixed_auth =
-                (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
-                property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
-        if (property("AWS_ENDPOINT").empty() || !fixed_auth ||
-            (!override_endpoint.empty() && override_endpoint != "true") || identity.size() != 32 ||
-            identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
-            return skip_cache();
-        }
-        for (const char* key : {"doris.fs.cache.key", "provider", "AWS_REGION", "AWS_ENDPOINT",
-                                "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
-            if (auto it = properties.find(key); it != properties.end()) {
-                cache_digest = HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(),
-                                                          cache_digest);
-                cache_digest = HashUtil::xxHash64WithSeed(it->second.data(), it->second.size(),
-                                                          cache_digest);
-            }
-        }
-    }
-    _condition_cache_key =
-            Key(file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
-                row_mask_format ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
+    const bool fine = _format == FileFormat::PARQUET && file.is_immutable &&
+                      !file_request.row_ids &&
+                      add_stable_s3_identity(*_system_properties, cache_digest) &&
+                      _all_runtime_filters_applied_for_split && supports_fine_filter(file_request);
+    _condition_cache_key = segment_v2::ConditionCache::ExternalCacheKey(
+            file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
+            segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
     _condition_cache_initialized = true;
 
-    // Exact positions are optional. Reader-local eligibility must not change the
-    // coarse key, even when a child has no surviving row groups.
-    const bool use_row_mask =
-            row_mask_format && _condition_cache_split_participating &&
-            _all_runtime_filters_applied_for_split &&
-            std::ranges::all_of(file_request.conjuncts, [](const auto& ctx) {
-                // RF wrappers keep the predicate outside VExpr::_children. Check the
-                // actual expression before omitting rows that could raise an error.
-                const auto& root = ctx->root();
-                const auto impl = root->get_impl();
-                return root->is_rf_wrapper() && impl && impl->is_safe_to_execute_on_selected_rows();
-            });
-
     segment_v2::ConditionCacheHandle handle;
-    auto ctx = std::make_shared<ConditionCacheContext>();
-    ctx->is_hit = cache->lookup(_condition_cache_key, &handle);
-    if (ctx->is_hit) {
-        ctx->filter_result = handle.get_filter_result();
-        ctx->base_granule = handle.get_base_granule();
-        if (use_row_mask) {
-            ctx->matching_rows = handle.get_matching_rows();
-        }
+    const bool condition_cache_hit = cache->lookup(_condition_cache_key, &handle);
+    if (condition_cache_hit) {
+        _condition_cache = handle.get_filter_result();
         ++_condition_cache_hit_count;
     } else {
-        if (_format == FileFormat::PARQUET) {
-            ctx->max_granules = cache->max_granules(_condition_cache_key);
-            if (ctx->max_granules == 0) {
-                return skip_cache();
-            }
-        } else if (cache->get_capacity() == 0) {
-            return skip_cache();
-        }
-        const auto total_rows = _data_reader.reader->get_total_rows();
+        const int64_t total_rows = _data_reader.reader->get_total_rows();
         if (total_rows <= 0) {
             return Status::OK();
         }
-        // One guard for a split starting inside a granule.
-        const size_t capacity = (total_rows - 1) / ConditionCacheContext::GRANULE_SIZE + 2;
-        if (capacity > ctx->max_granules) {
-            return skip_cache();
+        // Add one guard granule for split ranges that start in the middle of a granule. A guard
+        // false bit beyond the real range never overlaps real rows, but avoids boundary overflow
+        // when a reader marks the last partial granule.
+        const size_t num_granules = (total_rows + ConditionCacheContext::GRANULE_SIZE - 1) /
+                                    ConditionCacheContext::GRANULE_SIZE;
+        _condition_cache = std::make_shared<std::vector<bool>>(num_granules + 1, false);
+    }
+
+    if (_condition_cache != nullptr) {
+        _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
+        _condition_cache_ctx->is_hit = condition_cache_hit;
+        _condition_cache_ctx->filter_result = _condition_cache;
+        _condition_cache_ctx->num_granules = _condition_cache->size();
+        _condition_cache_ctx->allow_fine = fine;
+        if (condition_cache_hit) {
+            _condition_cache_ctx->base_granule = handle.get_base_granule();
+            if (fine) _condition_cache_ctx->fine = handle.get_fine();
+        } else if (fine && _condition_cache_split_context) {
+            _condition_cache_ctx->fine = _condition_cache_split_context->fine;
         }
-        ctx->filter_result = std::make_shared<std::vector<bool>>(capacity, false);
+        _data_reader.reader->set_condition_cache_context(_condition_cache_ctx);
     }
-    ctx->num_granules = ctx->filter_result->size();
-    _data_reader.reader->set_condition_cache_context(ctx);
-    if (!ctx->filter_result) {
-        // Physical planning found a gap too large for the source cache entry.
-        return skip_cache();
-    }
-    if (use_row_mask && !ctx->is_hit &&
-        ctx->num_granules <= cache->shard_capacity() / ConditionCacheContext::BYTES_PER_GRANULE) {
-        ctx->matching_rows = ConditionCacheContext::allocate_rows(ctx->num_granules);
-    }
-    _condition_cache = ctx->filter_result;
-    _condition_cache_ctx = std::move(ctx);
     return Status::OK();
 }
 
@@ -1606,7 +1597,6 @@ void TableReader::_finalize_reader_condition_cache() {
         const bool complete_miss = _condition_cache_initialized &&
                                    !_condition_cache_split_invalid && _current_reader_reached_eof;
         std::shared_ptr<std::vector<bool>> published_filter;
-        ConditionCacheSplitContext::RowMasks published_rows;
         int64_t published_base_granule = 0;
         {
             std::lock_guard lock(_condition_cache_split_context->lock);
@@ -1627,8 +1617,39 @@ void TableReader::_finalize_reader_condition_cache() {
                 split_context.cache_hit_seen = true;
             } else if (!complete_miss) {
                 split_context.valid = false;
-            } else if (split_context.valid && _condition_cache_ctx) {
-                split_context.merge(*_condition_cache_ctx);
+            } else if (_condition_cache_ctx != nullptr && _condition_cache != nullptr) {
+                DORIS_CHECK(_condition_cache_ctx->num_granules <= _condition_cache->size());
+                const int64_t local_base = _condition_cache_ctx->base_granule;
+                const size_t local_size = _condition_cache_ctx->num_granules;
+                if (split_context.merged_filter_result.empty()) {
+                    split_context.base_granule = local_base;
+                    split_context.merged_filter_result.assign(local_size, false);
+                } else {
+                    const int64_t merged_end =
+                            split_context.base_granule +
+                            cast_set<int64_t>(split_context.merged_filter_result.size());
+                    const int64_t local_end = local_base + cast_set<int64_t>(local_size);
+                    const int64_t combined_base = std::min(split_context.base_granule, local_base);
+                    const int64_t combined_end = std::max(merged_end, local_end);
+                    if (combined_base != split_context.base_granule || combined_end != merged_end) {
+                        std::vector<bool> combined(cast_set<size_t>(combined_end - combined_base),
+                                                   false);
+                        for (size_t index = 0; index < split_context.merged_filter_result.size();
+                             ++index) {
+                            combined[cast_set<size_t>(split_context.base_granule - combined_base) +
+                                     index] = split_context.merged_filter_result[index];
+                        }
+                        split_context.base_granule = combined_base;
+                        split_context.merged_filter_result = std::move(combined);
+                    }
+                }
+                for (size_t index = 0; index < local_size; ++index) {
+                    const auto merged_index =
+                            cast_set<size_t>(local_base - split_context.base_granule) + index;
+                    split_context.merged_filter_result[merged_index] =
+                            split_context.merged_filter_result[merged_index] ||
+                            (*_condition_cache)[index];
+                }
             }
 
             DORIS_CHECK(split_context.remaining_children > 0);
@@ -1637,7 +1658,6 @@ void TableReader::_finalize_reader_condition_cache() {
                 !split_context.cache_hit_seen && !split_context.merged_filter_result.empty()) {
                 // A source-level entry is visible only after every physical child reaches EOF;
                 // publishing an earlier partial MISS would let a sibling HIT skip valid rows.
-                published_rows = std::move(split_context.row_masks);
                 published_base_granule = split_context.base_granule;
                 published_filter = std::make_shared<std::vector<bool>>(
                         std::move(split_context.merged_filter_result));
@@ -1646,7 +1666,7 @@ void TableReader::_finalize_reader_condition_cache() {
         if (published_filter != nullptr) {
             if (auto* cache = segment_v2::ConditionCache::instance(); cache != nullptr) {
                 cache->insert(_condition_cache_key, std::move(published_filter),
-                              published_base_granule, published_rows);
+                              published_base_granule, _condition_cache_split_context->fine);
             }
         }
         _condition_cache = nullptr;
@@ -2008,6 +2028,12 @@ Status TableReader::build_physical_splits(const FileScanSplit& source_split,
     if (physical_splits.size() > 1) {
         condition_cache_split_context =
                 std::make_shared<ConditionCacheSplitContext>(physical_splits.size());
+        if (_condition_cache_ctx && !_condition_cache_ctx->is_hit &&
+            _condition_cache_ctx->allow_fine && _runtime_state->get_query_ctx()) {
+            condition_cache_split_context->fine = FineFilter::create(
+                    _condition_cache_ctx->base_granule, _condition_cache_ctx->num_granules,
+                    _runtime_state->query_mem_tracker());
+        }
     }
     splits->reserve(physical_splits.size());
     for (auto& physical_split : physical_splits) {

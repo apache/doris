@@ -17,7 +17,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -63,60 +62,54 @@ namespace doris::format::parquet {
 
 namespace detail {
 
+// One writer per complete 2048-row granule. Leave bytes crossing a batch
+// boundary untouched. Each byte covers eight groups of 16 rows.
+void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
+                       int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
+    constexpr int sparse_ratio = 16;
+    if (selected_rows * sparse_ratio >= rows) return;
+    constexpr int64_t coarse = ConditionCacheContext::GRANULE_SIZE;
+    constexpr int64_t width = FineFilter::BYTE_ROWS;
+    const auto first = std::max((group_start + coarse - 1) / coarse * (coarse / width),
+                                (start + width - 1) / width);
+    const auto end = std::min((group_start + group_rows) / coarse * (coarse / width),
+                              (start + rows) / width);
+    if (first >= end || first < fine.first_byte ||
+        std::cmp_greater(end - fine.first_byte, fine.bytes))
+        return;
+    memset(fine.keep.get() + (first - fine.first_byte), 0, end - first);
+    for (uint16_t i = 0; i < selected_rows; ++i) {
+        const auto row = start + selection.get_index(i);
+        const auto byte = row / width;
+        if (byte >= first && byte < end) {
+            fine.keep[byte - fine.first_byte] |= 1u << (row / FineFilter::ROWS % 8);
+        }
+    }
+}
+
 // The bitmap is a prefilter. All present rows still pass through the
-// original predicates. A partial or unavailable cache cannot reject this batch.
-uint16_t select_cached_rows(const ConditionCacheContext& ctx, int64_t first_row, uint16_t count,
-                            SelectionVector* selection) {
-    if (!ctx.matching_rows || !ctx.filter_result || count == 0 || first_row < 0 ||
-        first_row > std::numeric_limits<uint32_t>::max() - (count - 1)) {
-        return count;
-    }
-    const int64_t last = first_row + count - 1;
-    if (first_row / ConditionCacheContext::GRANULE_SIZE < ctx.base_granule ||
-        std::cmp_greater_equal(last / ConditionCacheContext::GRANULE_SIZE - ctx.base_granule,
-                               ctx.filter_result->size())) {
-        return count;
-    }
-    const size_t start = first_row - ctx.base_granule * ConditionCacheContext::GRANULE_SIZE;
-    const size_t end = start + count;
-    if (end > ctx.matching_rows->capacity * 8) {
-        return count;
-    }
-    // Check whole words before materializing a selection. The end is exclusive.
-    const auto* words = reinterpret_cast<const uint64_t*>(ctx.matching_rows->ptr);
-    const size_t first_word = start / 64;
-    const size_t last_word = (end - 1) / 64;
-    const auto covered_word = [&](size_t word) {
-        uint64_t bits = words[word];
-        if (word == first_word) {
-            bits &= ~uint64_t {0} << (start % 64);
+// original predicates. A group outside the cached span always survives.
+uint16_t select_cached_groups(const FineFilter& fine, int64_t first_row, uint16_t count,
+                              SelectionVector* selection) {
+    constexpr int grain = FineFilter::ROWS;
+    // The first and last group may be partial. Missing coverage always keeps candidates.
+    uint16_t kept = 0;
+    for (int pos = 0; pos < count;) {
+        const auto row = first_row + pos;
+        const auto index = row / FineFilter::BYTE_ROWS - fine.first_byte;
+        const auto end = std::min<int64_t>(count, pos + grain - row % grain);
+        if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
+            (fine.keep[index] & (1u << (row / grain % 8)))) {
+            if (kept == pos) {
+                kept = static_cast<uint16_t>(end);
+            } else {
+                for (int i = pos; i < end; ++i)
+                    selection->set_index(kept++, static_cast<uint16_t>(i));
+            }
         }
-        if (word == last_word) {
-            bits &= ~uint64_t {0} >> (63 - (end - 1) % 64);
-        }
-        return bits;
-    };
-    size_t matches = std::popcount(covered_word(first_word));
-    if (first_word != last_word) {
-        matches += std::popcount(covered_word(last_word));
-        for (size_t word = first_word + 1; word < last_word; ++word) {
-            matches += std::popcount(words[word]);
-        }
+        pos = static_cast<int>(end);
     }
-    if (matches == count || matches == 0) {
-        return cast_set<uint16_t>(matches);
-    }
-    // The cache runs first on an implicit selection. Write only surviving
-    // positions instead of expanding and then compacting a byte per input row.
-    selection->resize(matches);
-    size_t output = 0;
-    for (size_t word = first_word; word <= last_word; ++word) {
-        for (auto bits = covered_word(word); bits; bits &= bits - 1) {
-            selection->set_index(output++,
-                                 static_cast<uint16_t>(word * 64 + std::countr_zero(bits) - start));
-        }
-    }
-    return cast_set<uint16_t>(output);
+    return kept;
 }
 
 std::vector<size_t> order_adaptive_predicates(
@@ -1274,7 +1267,6 @@ void ParquetScanScheduler::set_plan(std::shared_ptr<RowGroupScanPlan> plan) {
     _enable_bloom_filter = plan->enable_bloom_filter;
     _scan_plan = std::move(plan);
     _condition_cache_filtered_rows = 0;
-    _pending_cache_filtered_rows = 0;
     _predicate_filtered_rows = 0;
     _remaining_plans_need_replanning = false;
     _requested_leaf_ids_need_refresh = false;
@@ -1295,23 +1287,9 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                                      ConditionCacheContext::GRANULE_SIZE - 1) /
                                     ConditionCacheContext::GRANULE_SIZE;
         DORIS_CHECK(end_granule > _condition_cache_ctx->base_granule);
-        // The initial allocation counts surviving rows. File-relative indexes also
-        // span pruned groups between them. Truncating this span would turn a later
-        // survivor into a false bit when another split extends the merged bitmap.
-        const auto span = static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule);
-        if (span > _condition_cache_ctx->max_granules) {
-            _condition_cache_ctx->filter_result.reset();
-            _condition_cache_ctx.reset();
-            return;
-        }
-        _condition_cache_ctx->num_granules = span;
-        auto& bits = *_condition_cache_ctx->filter_result;
-        // Avoid geometric growth beyond the shard budget. No rows have been marked yet.
-        if (span > bits.capacity()) {
-            bits = std::vector<bool>(span, false);
-        } else {
-            bits.resize(span, false);
-        }
+        _condition_cache_ctx->num_granules =
+                std::min(_condition_cache_ctx->filter_result->size(),
+                         static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule));
         return;
     }
 
@@ -1323,12 +1301,8 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
                 plan.selected_ranges, *_condition_cache_ctx->filter_result, plan.first_file_row,
                 _condition_cache_ctx->base_granule);
         const int64_t new_rows = count_range_rows(plan.selected_ranges);
-        if (plan.selected_ranges.empty()) {
-            _condition_cache_filtered_rows += old_rows;
-        } else {
-            // A planning reader may hand surviving groups to children that replan
-            // them. Only the reader that consumes the plan owns partial pruning.
-            _pending_cache_filtered_rows += old_rows - new_rows;
+        _condition_cache_filtered_rows += old_rows - new_rows;
+        if (!plan.selected_ranges.empty()) {
             filtered_plans.push_back(std::move(plan));
         }
     }
@@ -3036,13 +3010,11 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
-    if (_condition_cache_ctx && _condition_cache_ctx->is_hit &&
-        _condition_cache_ctx->matching_rows) {
+    if (_condition_cache_ctx && _condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
         const auto start = _current_row_group_first_row + _current_row_group_rows_read;
-        *selected_rows =
-                detail::select_cached_rows(*_condition_cache_ctx, start, *selected_rows, selection);
-        _condition_cache_filtered_rows += batch_rows - *selected_rows;
-        update_counter_if_not_null(_scan_profile.condition_cache_exact_filtered_rows,
+        *selected_rows = detail::select_cached_groups(*_condition_cache_ctx->fine, start,
+                                                      *selected_rows, selection);
+        update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
                                    batch_rows - *selected_rows);
         if (*selected_rows == 0) {
             // No column was read. Advance each cursor once and keep the empty block compact.
@@ -3181,6 +3153,11 @@ Status ParquetScanScheduler::read_current_row_group_batch(
                                         &conjunct_filtered_rows, &predicate_columns_filtered));
     _predicate_filtered_rows += conjunct_filtered_rows;
     mark_condition_cache_granules(selection, selected_rows, batch_first_file_row);
+    if (_condition_cache_ctx && !_condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+        detail::mark_sparse_batch(*_condition_cache_ctx->fine, _current_row_group_first_row,
+                                  _current_row_group_rows, batch_first_file_row, batch_rows,
+                                  selection, selected_rows);
+    }
 
     const bool need_filter_output = selected_rows != batch_rows;
     const double batch_survival = static_cast<double>(selected_rows) / batch_rows;
@@ -3385,9 +3362,6 @@ void ParquetScanScheduler::mark_condition_cache_granules(const SelectionVector& 
         const int64_t cache_idx = granule - _condition_cache_ctx->base_granule;
         if (cache_idx >= 0 && static_cast<size_t>(cache_idx) < cache.size()) {
             cache[static_cast<size_t>(cache_idx)] = true;
-            if (_condition_cache_ctx->matching_rows && std::in_range<uint32_t>(file_row)) {
-                _condition_cache_ctx->mark_row(file_row);
-            }
         }
     }
 }
@@ -3397,7 +3371,6 @@ Status ParquetScanScheduler::read_next_batch(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema, Block* file_block,
         size_t* rows, bool* eof) {
     DORIS_CHECK(_active_request != nullptr);
-    _condition_cache_filtered_rows += std::exchange(_pending_cache_filtered_rows, 0);
     *rows = 0;
     if (!_pending_predicate_selection.empty()) {
         RETURN_IF_ERROR(materialize_pending_predicate_batch(*_active_request, file_block, rows));

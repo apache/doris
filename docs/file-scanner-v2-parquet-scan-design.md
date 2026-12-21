@@ -747,17 +747,9 @@ sequenceDiagram
   end
 ```
 
-A granule hit removes only granules explicitly proven unnecessary by the bitmap. Rows outside
+On a hit, only granules explicitly proven unnecessary by the bitmap are removed. Rows outside
 bitmap coverage remain candidates. On a miss, granules containing surviving rows are marked,
 trading granularity for reuse and smaller cache entries.
-
-For immutable Parquet objects with a stable S3 identity and route, a versioned
-entry can also narrow rows inside a granule. Only split children with safe,
-fully applied runtime filters use exact positions. Publish only after all
-children reach EOF under the same key. Recheck survivors and retain uncovered
-rows. If exact masks exceed the budget, keep coarse bits. If even those do
-not fit, skip publication. `ConditionCacheExactFilteredRows` is included in
-`ConditionCacheFilteredRows`.
 
 ### 10.2 Adaptive Batches
 

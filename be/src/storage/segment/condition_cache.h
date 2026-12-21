@@ -26,8 +26,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <roaring/roaring.hh>
+#include <shared_mutex>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -37,12 +38,34 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
-#include "util/byte_buffer.h"
 #include "util/lru_cache.h"
 #include "util/slice.h"
 #include "util/time.h"
 
 namespace doris {
+
+// Optional source-local Parquet hint. A set bit means "must check", including
+// every unknown or partial range. The coarse result remains authoritative.
+struct FineFilter {
+    static constexpr int ROWS = 16;
+    static constexpr int BYTE_ROWS = ROWS * 8;
+    int64_t first_byte;
+    size_t bytes;
+    std::unique_ptr<uint8_t[]> keep;
+    std::shared_ptr<MemTrackerLimiter> tracker;
+
+    static std::shared_ptr<FineFilter> create(int64_t base, size_t count,
+                                              const std::shared_ptr<MemTrackerLimiter>& tracker);
+    bool adds_pruning(const std::vector<bool>& coarse, int64_t base) const;
+    void transfer_to(const std::shared_ptr<MemTrackerLimiter>& cache_tracker) {
+        cache_tracker->consume(bytes);
+        tracker->release(bytes);
+        tracker = cache_tracker;
+    }
+    ~FineFilter() {
+        if (tracker) tracker->release(bytes);
+    }
+};
 
 // Context passed from scan/table-reader layers to physical readers for condition cache
 // integration. On MISS, readers set filter_result[granule] to true when row-level predicates keep
@@ -52,22 +75,9 @@ struct ConditionCacheContext {
     std::shared_ptr<std::vector<bool>> filter_result; // per-granule: true = has surviving rows
     int64_t base_granule = 0;                         // global granule index of filter_result[0]
     size_t num_granules = 0; // authoritative bitmap length; excludes allocation-only guard bits
-    size_t max_granules = SIZE_MAX; // MISS budget, including gaps between selected row groups
     static constexpr int GRANULE_SIZE = 2048;
-    // One bit per file row relative to base_granule. Use tracked storage during
-    // collection and merging, including buffers released by another scanner.
-    static constexpr size_t MAX_ROW_GRANULES = 8192;
-    static constexpr size_t BYTES_PER_GRANULE = GRANULE_SIZE / 8;
-    static ByteBufferPtr allocate_rows(size_t granules);
-
-    void mark_row(int64_t file_row) {
-        const size_t bit = file_row - base_granule * GRANULE_SIZE;
-        if (bit < matching_rows->capacity * 8) {
-            auto* words = reinterpret_cast<uint64_t*>(matching_rows->ptr);
-            words[bit / 64] |= uint64_t {1} << (bit % 64);
-        }
-    }
-    ByteBufferPtr matching_rows;
+    bool allow_fine = false;
+    std::shared_ptr<FineFilter> fine;
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
@@ -82,13 +92,7 @@ struct ConditionCacheSplitContext {
     std::optional<std::string> encoded_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
-    // Keep disjoint child buffers on their query trackers until publication.
-    using RowMasks = std::vector<std::pair<int64_t, ByteBufferPtr>>;
-    RowMasks row_masks;
-    size_t mask_bytes = 0;
-
-    // Called under lock after a child reaches EOF with the same source key.
-    void merge(ConditionCacheContext& child);
+    std::shared_ptr<FineFilter> fine;
 };
 
 namespace segment_v2 {
@@ -120,17 +124,15 @@ public:
     class CacheValue : public LRUCacheValueBase {
     public:
         std::shared_ptr<std::vector<bool>> filter_result;
-        ByteBufferPtr matching_rows;
         // The bitmap coordinate system is part of the cached result. A later scan may prune a
         // different first row group, so it must not derive this origin from its current plan.
         int64_t base_granule = 0;
+        std::shared_ptr<FineFilter> fine;
     };
 
     // Cache key for external tables (Hive ORC/Parquet)
     struct ExternalCacheKey {
-        static constexpr size_t ENCODED_SUFFIX_SIZE = 41;
         static constexpr uint8_t BASE_GRANULE_AWARE_VERSION = 1;
-        static constexpr uint8_t ROW_MASK_VERSION = 2;
 
         ExternalCacheKey() = default;
         ExternalCacheKey(const std::string& path_, int64_t modification_time_, int64_t file_size_,
@@ -153,14 +155,14 @@ public:
 
         [[nodiscard]] std::string encode() const {
             std::string key = path;
-            char buf[ENCODED_SUFFIX_SIZE];
+            char buf[41];
             memcpy(buf, &modification_time, 8);
             memcpy(buf + 8, &file_size, 8);
             memcpy(buf + 16, &digest, 8);
             memcpy(buf + 24, &start_offset, 8);
             memcpy(buf + 32, &size, 8);
             buf[40] = static_cast<char>(format_version);
-            key.append(buf, sizeof(buf));
+            key.append(buf, 41);
             return key;
         }
     };
@@ -182,30 +184,29 @@ public:
                              config::inverted_index_cache_stale_sweep_time_sec, num_shards,
                              /*element_count_capacity*/ 0, /*enable_prune*/ true,
                              /*is_lru_k*/ false),
-              _num_shards(num_shards) {}
-
-    size_t max_granules(const ExternalCacheKey& key) {
-        // LRU charges vector<bool>::capacity() as bytes. Allow only complete bitmap words.
-        const auto capacity = shard_capacity();
-        const auto overhead =
-                sizeof(LRUHandle) - 1 + key.path.size() + ExternalCacheKey::ENCODED_SUFFIX_SIZE;
-        return capacity > overhead ? (capacity - overhead) / 64 * 64 : 0;
-    }
-
-    size_t shard_capacity() {
-        const auto capacity = get_capacity();
-        return capacity / _num_shards + (capacity % _num_shards != 0);
-    }
+              _shards(num_shards) {}
 
     template <typename KeyType>
     bool lookup(const KeyType& key, ConditionCacheHandle* handle);
 
     template <typename KeyType>
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
-                int64_t base_granule = 0, const ConditionCacheSplitContext::RowMasks& masks = {});
+                int64_t base_granule = 0, std::shared_ptr<FineFilter> fine = nullptr);
+
+    // Publishers may run in parallel. Only a resize needs exclusive access.
+    int64_t adjust_capacity_weighted(double weight) override {
+        std::lock_guard guard(_resize_guard);
+        return LRUCachePolicy::adjust_capacity_weighted(weight);
+    }
+
+    int64_t reset_initial_capacity(double weight) override {
+        std::lock_guard guard(_resize_guard);
+        return LRUCachePolicy::reset_initial_capacity(weight);
+    }
 
 private:
-    const uint32_t _num_shards;
+    std::shared_mutex _resize_guard;
+    const uint32_t _shards;
 };
 
 class ConditionCacheHandle {
@@ -242,9 +243,8 @@ public:
         return ((ConditionCache::CacheValue*)_cache->value(_handle))->filter_result;
     }
 
-    ByteBufferPtr get_matching_rows() const {
-        DORIS_CHECK(_cache != nullptr);
-        return static_cast<ConditionCache::CacheValue*>(_cache->value(_handle))->matching_rows;
+    std::shared_ptr<FineFilter> get_fine() const {
+        return static_cast<ConditionCache::CacheValue*>(_cache->value(_handle))->fine;
     }
 
     int64_t get_base_granule() const {

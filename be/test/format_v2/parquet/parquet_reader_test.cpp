@@ -4375,6 +4375,70 @@ TEST_F(NewParquetReaderTest, RespectsConfiguredBatchSize) {
     EXPECT_EQ(rows, 0);
 }
 
+TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
+    write_condition_cache_parquet_file(_file_path);
+    for (int batch : {257, 512, 4096}) {
+        for (int threshold : {-1, 256, 3590, 4070}) {
+            auto bits = std::make_shared<std::vector<bool>>(2, false);
+            auto tracker =
+                    MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+            auto fine = FineFilter::create(0, 2, tracker);
+            ASSERT_TRUE(fine);
+            for (bool hit : {false, true}) {
+                auto io_ctx = std::make_shared<io::IOContext>();
+                RuntimeProfile profile("scan");
+                auto reader = create_reader(0, -1, &profile, false, io_ctx);
+                reader->set_batch_size(batch);
+                RuntimeState state {TQueryOptions(), TQueryGlobals()};
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<format::ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                auto request = std::make_shared<format::FileScanRequest>();
+                request->predicate_columns = {field_projection(0)};
+                request->conjuncts.push_back(create_int32_greater_than_conjunct(0, threshold));
+                use_schema_order_positions(request.get(), schema);
+                ASSERT_TRUE(reader->open(request).ok());
+                auto ctx = std::make_shared<ConditionCacheContext>();
+                ctx->is_hit = hit;
+                ctx->fine = fine;
+                ctx->filter_result = bits;
+                reader->set_condition_cache_context(ctx);
+                bool eof = false;
+                int32_t expected = threshold + 1;
+                while (!eof) {
+                    Block block = build_file_block(schema);
+                    size_t rows = 0;
+                    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    if (rows) {
+                        const auto& c = nullable_nested_column<ColumnInt32>(block, 0);
+                        for (size_t i = 0; i < rows; ++i) {
+                            ASSERT_EQ(c.get_element(i), expected++);
+                        }
+                    }
+                }
+                ASSERT_EQ(expected, 4096);
+                EXPECT_EQ(io_ctx->condition_cache_filtered_rows,
+                          hit && threshold >= 2048 ? 2048 : 0);
+                ASSERT_EQ(bits->size(), 2);
+                EXPECT_EQ((*bits)[0], threshold < 2047);
+                ASSERT_TRUE((*bits)[1]);
+                auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
+                ASSERT_NE(counter, nullptr);
+                if (batch == 257 && threshold == 256) {
+                    // [256,384) straddles the batch boundary. Rows 257..383 must survive.
+                    EXPECT_EQ(fine->keep[2], 0xff);
+                    EXPECT_EQ(counter->value(), hit ? 256 : 0);
+                }
+                if (hit && threshold == 4070) EXPECT_GT(counter->value(), 0);
+                if (threshold == -1 || (batch == 4096 && threshold == 3590)) {
+                    EXPECT_EQ(counter->value(), 0);
+                    for (size_t j = 0; j < fine->bytes; ++j) EXPECT_EQ(fine->keep[j], 0xff);
+                }
+            }
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ConditionCacheMissMarksSurvivingGranules) {
     write_condition_cache_parquet_file(_file_path);
     auto reader = create_reader();
@@ -4415,101 +4479,9 @@ TEST_F(NewParquetReaderTest, ConditionCacheMissMarksSurvivingGranules) {
     ASSERT_EQ(ids.size(), ConditionCacheContext::GRANULE_SIZE);
     EXPECT_EQ(ids.front(), ConditionCacheContext::GRANULE_SIZE);
     EXPECT_EQ(ids.back(), ConditionCacheContext::GRANULE_SIZE * 2 - 1);
-    ASSERT_EQ(ctx->filter_result->size(), 2);
     EXPECT_FALSE((*ctx->filter_result)[0]);
     EXPECT_TRUE((*ctx->filter_result)[1]);
-}
-
-TEST_F(NewParquetReaderTest, ConditionCacheExactHitKeepsLazyValuesAndFilePositions) {
-    write_int_pair_parquet_file(_file_path);
-    for (bool exact : {false, true}) {
-        auto io_ctx = std::make_shared<io::IOContext>();
-        RuntimeProfile profile("scan");
-        auto reader = create_reader(0, -1, &profile, false, io_ctx);
-        reader->set_batch_size(2);
-        RuntimeState state {TQueryOptions(), TQueryGlobals()};
-        ASSERT_TRUE(reader->init(&state).ok());
-        std::vector<format::ColumnDefinition> schema;
-        ASSERT_TRUE(reader->get_schema(&schema).ok());
-        auto request = std::make_shared<format::FileScanRequest>();
-        request->predicate_columns = {field_projection(0)};
-        request->non_predicate_columns = {field_projection(2),
-                                          field_projection(format::ROW_POSITION_COLUMN_ID)};
-        request->conjuncts.push_back(create_int32_greater_than_conjunct(0, 3));
-        use_schema_order_positions(request.get(), schema);
-        request->local_positions.emplace(format::LocalColumnId(format::ROW_POSITION_COLUMN_ID),
-                                         format::LocalIndex(3));
-        ASSERT_TRUE(reader->open(request).ok());
-        auto ctx = std::make_shared<ConditionCacheContext>();
-        ctx->is_hit = true;
-        ctx->filter_result = std::make_shared<std::vector<bool>>(1, true);
-        if (exact) {
-            ctx->matching_rows = ConditionCacheContext::allocate_rows(1);
-            ASSERT_NE(ctx->matching_rows, nullptr);
-            ctx->mark_row(3);
-            ctx->mark_row(4);
-        }
-        reader->set_condition_cache_context(ctx);
-        std::vector<int32_t> ids;
-        std::vector<std::string> values;
-        std::vector<int64_t> positions;
-        bool eof = false;
-        while (!eof) {
-            auto block = build_file_block_with_row_position(schema);
-            size_t rows = 0;
-            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
-            for (size_t i = 0; i < rows; ++i) {
-                ids.push_back(nullable_nested_column<ColumnInt32>(block, 0).get_element(i));
-                values.push_back(
-                        nullable_nested_column<ColumnString>(block, 2).get_data_at(i).to_string());
-                positions.push_back(
-                        assert_cast<const ColumnInt64&>(*block.get_by_position(3).column)
-                                .get_element(i));
-            }
-        }
-        EXPECT_EQ(ids, std::vector<int32_t>({4, 5}));
-        EXPECT_EQ(values, std::vector<std::string>({"four", "five"}));
-        EXPECT_EQ(positions, std::vector<int64_t>({3, 4}));
-        EXPECT_EQ(io_ctx->condition_cache_filtered_rows, exact ? 3 : 0);
-        const auto* exact_rows = profile.get_counter("ConditionCacheExactFilteredRows");
-        ASSERT_NE(exact_rows, nullptr);
-        EXPECT_EQ(exact_rows->value(), exact ? 3 : 0);
-        // The first batch is entirely rejected. Check cursor progress on the real reader
-        // and ensure cached skips are not counted again by the predicate.
-        ASSERT_NE(profile.get_counter("EmptySelectionBatches"), nullptr);
-        EXPECT_EQ(profile.get_counter("EmptySelectionBatches")->value(), 1);
-        ASSERT_NE(profile.get_counter("RowsFilteredByConjunct"), nullptr);
-        EXPECT_EQ(profile.get_counter("RowsFilteredByConjunct")->value(), exact ? 0 : 3);
-        if (exact) {
-            ASSERT_NE(profile.get_counter("ReaderSkipRows"), nullptr);
-            EXPECT_GE(profile.get_counter("ReaderSkipRows")->value(), 2);
-        }
-    }
-}
-
-TEST_F(NewParquetReaderTest, ConditionCacheReportsPartialPruningOnReadError) {
-    write_condition_cache_parquet_file(_file_path);
-    auto io_ctx = std::make_shared<io::IOContext>();
-    auto reader = create_reader(0, -1, nullptr, false, io_ctx);
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ASSERT_TRUE(reader->init(&state).ok());
-    std::vector<format::ColumnDefinition> schema;
-    ASSERT_TRUE(reader->get_schema(&schema).ok());
-    auto request = std::make_shared<format::FileScanRequest>();
-    request->non_predicate_columns = {field_projection(0)};
-    ASSERT_TRUE(reader->open(request).ok());
-    auto ctx = std::make_shared<ConditionCacheContext>();
-    ctx->is_hit = true;
-    ctx->filter_result = std::make_shared<std::vector<bool>>(std::vector<bool> {false, true});
-    reader->set_condition_cache_context(ctx);
-    ASSERT_EQ(io_ctx->condition_cache_filtered_rows, 0);
-    // Footer planning succeeded, but the retained group can no longer be read.
-    std::filesystem::resize_file(_file_path, 0);
-    auto block = build_file_block(schema);
-    size_t rows = 0;
-    bool eof = false;
-    EXPECT_FALSE(reader->get_block(&block, &rows, &eof).ok());
-    EXPECT_EQ(io_ctx->condition_cache_filtered_rows, ConditionCacheContext::GRANULE_SIZE);
+    EXPECT_FALSE((*ctx->filter_result)[2]);
 }
 
 TEST_F(NewParquetReaderTest, ConditionCacheHitSkipsFalseGranulesBeforeColumnRead) {
