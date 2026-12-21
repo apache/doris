@@ -244,7 +244,8 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
     Block temp_block;
 
     Status st;
-    if (local_state._probe_index < local_state._probe_block.rows()) {
+    const bool probing = local_state._probe_index < local_state._probe_block.rows();
+    if (probing) {
         DCHECK(local_state._has_set_need_null_map_for_probe);
         std::visit(
                 [&](auto&& arg, auto&& process_hashtable_ctx) {
@@ -314,8 +315,9 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
         return st;
     }
 
-    // Every inner match retains its probe key, even when a probe row matches many build rows.
-    if (_join_op == TJoinOp::INNER_JOIN && !temp_block.empty()) {
+    // Both duplicate matches and NULL-extended left rows retain the current probe key.
+    // finish_probing() emits build rows that never passed the probe's filters.
+    if (probing && !temp_block.empty()) {
         temp_block.set_applied_runtime_filters(local_state._probe_block.applied_runtime_filters());
     }
     local_state._estimate_memory_usage += temp_block.allocated_bytes();
