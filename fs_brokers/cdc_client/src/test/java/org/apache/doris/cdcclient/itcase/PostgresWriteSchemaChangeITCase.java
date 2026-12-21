@@ -147,6 +147,52 @@ class PostgresWriteSchemaChangeITCase {
     }
 
     @Test
+    void droppedArrayRequiresAcceptanceBeforeOffsetAdvances() throws Exception {
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness =
+                        CdcClientWriteHarness.postgres(
+                                jobId,
+                                POSTGRES.getHost(),
+                                POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT),
+                                POSTGRES.getUsername(),
+                                POSTGRES.getPassword(),
+                                POSTGRES.getDatabaseName(),
+                                "public",
+                                "t_user",
+                                "initial",
+                                "doris_target_db",
+                                mock)) {
+
+            List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
+            harness.writeSnapshot(splits);
+            harness.enterBinlog(splits);
+            String offset = harness.committedOffset();
+            String baseline = harness.committedTableSchemas();
+
+            // Replay the ADD after the column has already disappeared from pg_attribute.
+            try (Connection conn = connect(); Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE t_user ADD COLUMN items INT[]");
+                st.execute("INSERT INTO t_user (id, name) VALUES (3, 'carol')");
+                st.execute("ALTER TABLE t_user DROP COLUMN items");
+            }
+            harness.rebuildReaderOnNextWrite();
+            assertThatThrownBy(() -> harness.continueBinlog(1, Duration.ofSeconds(90)))
+                    .hasMessageContaining(TaskFailureRequest.SCHEMA_CHANGE_UNSUPPORTED)
+                    .hasMessageContaining("public.t_user.items");
+            assertThat(harness.executedDdls()).isEmpty();
+            assertThat(harness.committedOffset()).isEqualTo(offset);
+            assertThat(harness.committedTableSchemas()).isEqualTo(baseline);
+
+            mock.setSchemaColumns("id", "name", "items");
+            harness.acceptUnsupportedSchemaChanges();
+            List<String> rows = harness.continueBinlog(1, Duration.ofSeconds(90));
+            assertThat(MAPPER.readTree(rows.get(0)).get("id").asInt()).isEqualTo(3);
+            assertThat(harness.committedOffset()).isNotEqualTo(offset);
+            assertThat(harness.executedDdls()).isEmpty();
+        }
+    }
+
+    @Test
     void modifyColumnTypeRequiresAcceptanceBeforeCommittingBaseline() throws Exception {
         try (Connection conn = connect();
                 Statement st = conn.createStatement()) {

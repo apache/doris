@@ -772,6 +772,28 @@ public class StreamingInsertJobOffsetPersistenceTest {
     }
 
     @Test
+    public void testDropRestoredTvfWithMissingCertificate() throws Exception {
+        StreamingInsertJob job = new StreamingInsertJob();
+        job.setJobId(9002L);
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dbId", 1L);
+        Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);
+        job.gsonPostProcess();
+        Map<String, String> source = Map.of(DataSourceConfigKeys.TYPE, "postgres",
+                DataSourceConfigKeys.TABLE, "orders", DataSourceConfigKeys.SSL_ROOTCERT, "FILE:ca.pem");
+        Deencapsulation.setField(job, "originTvfProps", source);
+
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utils.when(() -> StreamingJobUtils.normalizeSourceTableProperties(source)).thenCallRealMethod();
+            utils.when(() -> StreamingJobUtils.convertCertFile(1L, source))
+                    .thenThrow(new JobException("ssl root cert file not found: FILE:ca.pem"));
+            job.cleanup();
+            utils.verify(() -> StreamingJobUtils.convertCertFile(1L, source));
+            utils.verify(() -> StreamingJobUtils.deleteJobMeta(job.getJobId()));
+        }
+    }
+
+    @Test
     public void testTvfJobImageRestoresFirstBinlogAfterSnapshotCommit() throws Exception {
         Map<String, String> source = new HashMap<>();
         source.put(DataSourceConfigKeys.TYPE, "postgres");
@@ -803,6 +825,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
             Assertions.assertEquals(job.getOffsetProviderPersist(), restored.getOffsetProviderPersist());
             JdbcTvfSourceOffsetProvider provider = (JdbcTvfSourceOffsetProvider) restored.offsetProvider;
             Assertions.assertNull(provider.getCurrentOffset());
+            Deencapsulation.setField(restored, "dbId", 1L);
             Deencapsulation.setField(restored, "originTvfProps", source);
 
             SnapshotSplit first = new SnapshotSplit("public.orders:0", "public.orders",
@@ -810,6 +833,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
             SnapshotSplit last = new SnapshotSplit("public.orders:1", "public.orders",
                     Collections.singletonList("id"), new Object[] {10}, null, null);
             try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+                utils.when(() -> StreamingJobUtils.normalizeSourceTableProperties(source)).thenCallRealMethod();
+                utils.when(() -> StreamingJobUtils.convertCertFile(1L, source)).thenCallRealMethod();
                 utils.when(() -> StreamingJobUtils.restoreSplitsToJob(job.getJobId()))
                         .thenReturn(Collections.singletonMap("orders", Arrays.asList(first, last)));
                 restored.replayOffsetProviderIfNeed();

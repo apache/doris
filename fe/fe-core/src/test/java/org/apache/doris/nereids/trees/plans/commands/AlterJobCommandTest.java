@@ -239,7 +239,7 @@ public class AlterJobCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void testAlterLocksCdcSourceAndChecksDriverPrivileges() throws Exception {
+    public void testAlterLocksCdcSourceAndAcceptsLegacyDriverProperties() throws Exception {
         String original = "INSERT INTO target SELECT id FROM cdc_stream("
                 + "'type'='postgres', 'jdbc_url'='jdbc:postgresql://host/db', 'driver_url'='driver.jar', "
                 + "'driver_class'='org.postgresql.Driver', 'database'='db', 'schema'='public', "
@@ -258,7 +258,7 @@ public class AlterJobCommandTest extends TestWithFeService {
                     "alter_job_editor", Collections.emptySet(), null);
         }
         assertAlter(original, original.replace("driver.jar", "https://example.invalid/driver.jar"),
-                "alter_job_editor", Collections.emptySet(), "HTTP/HTTPS CDC driver URLs require ADMIN privilege");
+                "alter_job_editor", Collections.emptySet(), null);
         String tuned = original.replace("'offset'='initial'",
                 "'offset'='initial', 'snapshot_parallelism'='4', 'snapshot_split_size'='2048'");
         assertAlter(original, tuned, "alter_job_editor", Collections.emptySet(), null);

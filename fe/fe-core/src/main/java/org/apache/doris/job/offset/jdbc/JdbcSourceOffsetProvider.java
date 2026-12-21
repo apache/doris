@@ -1321,6 +1321,12 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
     public void cleanMeta(Long jobId, long runtimeBackendId) throws JobException {
         // clean meta table
         StreamingJobUtils.deleteJobMeta(jobId);
+        // A restored TVF may lose its certificate before the provider is initialized.
+        if (sourceType == null) {
+            log.warn("Skipping source cleanup for job {} without source configuration. "
+                    + "Check for leftover PostgreSQL slots and publications", jobId);
+            return;
+        }
         // Dropping the slot only succeeds on the BE owning the live reader (it stops its own engine
         // first, freeing the slot). Prefer the runtime BE (covers the unbound snapshot phase), then
         // the bound BE; both may be alive but not load-available, so route by isAlive. Only when
@@ -1333,7 +1339,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
             backend = StreamingJobUtils.selectBackend(cloudCluster, boundBackendId);
         }
         JobBaseConfig requestParams =
-                new JobBaseConfig(getJobId().toString(), sourceType.name(), sourceProperties, getFrontendAddress());
+                new JobBaseConfig(jobId.toString(), sourceType.name(), sourceProperties, getFrontendAddress());
         InternalService.PRequestCdcClientRequest request = InternalService.PRequestCdcClientRequest.newBuilder()
                 .setApi("/api/close")
                 .setParams(new Gson().toJson(requestParams)).build();

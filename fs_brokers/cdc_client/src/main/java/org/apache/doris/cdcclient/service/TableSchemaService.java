@@ -322,7 +322,7 @@ public class TableSchemaService {
             stmt.setString(3, column);
             try (ResultSet rs = stmt.executeQuery()) {
                 if (!rs.next()) {
-                    throw new SQLException(
+                    throw new CdcTypeMapper.UnsupportedTypeException(
                             "Source column disappeared while reading array dimensions: "
                                     + schema
                                     + "."

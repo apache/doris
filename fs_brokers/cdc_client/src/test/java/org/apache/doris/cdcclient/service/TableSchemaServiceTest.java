@@ -690,12 +690,13 @@ class TableSchemaServiceTest {
         Mockito.when(rows.getString("TYPE_NAME")).thenReturn("_int4");
         Mockito.when(rows.getInt("DATA_TYPE")).thenReturn(Types.ARRAY);
         PreparedStatement statement = mockPostgresArrayDimensions(connection, 1);
-        Mockito.when(statement.executeQuery().next()).thenReturn(false);
+        SQLException failure = new SQLException("metadata query failed");
+        Mockito.when(statement.executeQuery().next()).thenThrow(failure);
         SQLException error =
                 assertThrows(
                         SQLException.class,
                         () -> TableSchemaService.readPostgresColumns(connection, "public", "t"));
-        assertTrue(error.getMessage().contains("public.t.items"));
+        assertSame(failure, error);
         Mockito.verify(statement.executeQuery()).close();
         Mockito.verify(statement).close();
         Mockito.verify(rows).close();
