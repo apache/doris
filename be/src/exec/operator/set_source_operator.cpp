@@ -99,6 +99,11 @@ Status SetSourceOperatorX<is_intersect>::get_block_impl(RuntimeState* state, Blo
                 },
                 local_state._shared_state->hash_table_variants->method_variant));
     }
+    // INTERSECT and EXCEPT both select rows from the first input's merged build block.
+    if (!block->empty()) {
+        block->set_applied_runtime_filters(
+                local_state._shared_state->build_block.applied_runtime_filters());
+    }
     {
         SCOPED_TIMER(local_state._filter_timer);
         RETURN_IF_ERROR(
