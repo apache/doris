@@ -584,6 +584,10 @@ public class SessionVariablesTest extends TestWithFeService {
                 SessionVariable.ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING, new StringLiteral("false")));
 
         Assertions.assertFalse(variable.enableShortKeyStringPrefixPruning);
+        SessionVariable receiver = new SessionVariable();
+        Assertions.assertTrue(receiver.enableShortKeyStringPrefixPruning);
+        receiver.setForwardedSessionVariables(variable.getForwardVariables());
+        Assertions.assertFalse(receiver.enableShortKeyStringPrefixPruning);
     }
 
     @Test

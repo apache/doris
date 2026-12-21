@@ -109,7 +109,7 @@ suite("test_gram_index_order", "p0") {
             INDEX idx_msg_en   (msg) USING INVERTED PROPERTIES ("parser" = "english"),
             INDEX idx_msg_gram (msg) USING INVERTED PROPERTIES ("analyzer" = "${sparseAna}")
         ) ENGINE=OLAP
-        DUPLICATE KEY(id)
+        DUPLICATE KEY(id, msg)
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES (
             "replication_num" = "1",
@@ -141,10 +141,22 @@ suite("test_gram_index_order", "p0") {
         (19, 'MiXeD CaSe UnAvAiLaBlE')"""
     sql "sync"
 
+    // The leading IN exceeds the scan-key budget, so the seek stops at id. The
+    // second index on msg still needs LIKE to prune within that coarse range.
+    sql "SET enable_short_key_string_prefix_pruning=true"
+    sql "SET max_scan_key_num=1"
+    def prefix = "id IN (1,3) AND msg LIKE 'rpc error%'"
+    explain {
+        sql "SELECT id FROM ${likeTbl} WHERE ${prefix}"
+        contains ">= 'rpc error'"
+        contains "< 'rpc erros'"
+        contains "like 'rpc error%'"
+    }
     def profileAction = new ProfileAction(context)
     [
         ["like", "msg LIKE '%Sending Quote%'", [16]],
         ["regexp", "msg REGEXP 'context deadline exceeded'", [10]],
+        ["prefix", prefix, [1]],
     ].each { entry ->
         def label = entry[0]
         def query = "SELECT id FROM ${likeTbl} WHERE ${entry[1]}".toString()
@@ -169,6 +181,8 @@ suite("test_gram_index_order", "p0") {
                 "[${label}] with an ordinary index declared first the gram index must still prune, "
                         + "RowsGramIndexFiltered=${filtered}")
     }
+
+    sql "SET max_scan_key_num=default"
 
     // 2) A docs-only index declared before a positional one: the gram index, docs-only by
     // default, and for contrast an ordinary english index made docs-only explicitly.

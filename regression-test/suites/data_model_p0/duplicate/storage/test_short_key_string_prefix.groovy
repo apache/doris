@@ -234,8 +234,8 @@ suite("test_short_key_string_prefix", "p0") {
     qt_long_generated """SELECT COUNT(*) FROM short_key_prefix_long
         WHERE starts_with(k,repeat('a',1048577))"""
 
-    // Multi-block long-prefix seek where multiple 1024-row blocks share the same 36-byte
-    // truncated short-key index bytes and matching rows cross block boundaries.
+    // Several 1024-row blocks share the same 20 indexed VARCHAR bytes. The 44-byte
+    // prefix matches ids 1020..2059, crossing both the 1024 and 2048 boundaries.
     sql "DROP TABLE IF EXISTS short_key_prefix_long_blocks"
     sql """CREATE TABLE short_key_prefix_long_blocks(k VARCHAR(256),id INT)
         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
@@ -280,6 +280,13 @@ suite("test_short_key_string_prefix", "p0") {
         (NULL,0),('',1),('abb',2),('abc',3),('abc ',4),('abc1',5),
         ('abcXtail',6),('abc12345',7),('abd',8),('中文',9),('éclair',10)"""
     sql "sync"
+    // A valid prefix wider than CHAR(8) must keep the matcher alongside both bounds.
+    explain {
+        sql "SELECT id FROM short_key_prefix_char_values WHERE starts_with(k,'abc123456')"
+        contains ">= 'abc123456'"
+        contains "< 'abc123457'"
+        contains "starts_with("
+    }
     for (boolean pushdown : [false, true]) {
         sql "SET enable_function_pushdown = ${pushdown}"
         "order_qt_char_like_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_char_values WHERE k LIKE 'abc%'")
@@ -446,8 +453,8 @@ suite("test_short_key_string_prefix", "p0") {
         sql "SET enable_parallel_scan = default"
     }
 
-    // Over-width CHAR(4) carry guard: 'abcd\xff' -> next 'abce', truncated to ['abcd', 'abce'),
-    // must keep original predicate so 'abcd' is not falsely matched.
+    // Invalid UTF-8 fallback: raw 0xFF prevents folding to a string literal, so the
+    // exact-width and over-width predicates are evaluated without inferred bounds.
     sql "DROP TABLE IF EXISTS short_key_prefix_char4_carry"
     sql """CREATE TABLE short_key_prefix_char4_carry(k CHAR(4),id INT)
         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1

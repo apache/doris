@@ -111,10 +111,12 @@ final class StringPrefixRange {
         Expression lt = TypeCoercionUtils.processComparisonPredicate(
                 new LessThan(slot, new VarcharLiteral(upper))).withInferred(true);
 
-        // CHAR padding and MoW primary-key markers require a residual check. Keep an indexed
-        // LIKE available to the NGram bloom filter even when the range is equivalent.
+        // CHAR padding and MoW primary-key markers require a residual check. NGram bloom
+        // filters and SNII gram indexes need LIKE even when its range is equivalent:
+        // a preceding IN can exhaust the scan-key budget before reaching this column.
         if (exact && !result.isOverflow() && slot.getDataType().isVarcharType() && !table.isUniqKeyMergeOnWrite()
-                && !(predicate instanceof Like && table.hasIndexOfType(IndexType.NGRAM_BF))) {
+                && !(predicate instanceof Like && (table.hasIndexOfType(IndexType.NGRAM_BF)
+                        || table.hasGramIndex(slot.getOriginalColumn().get())))) {
             return ExpressionUtils.and(ge, lt);
         }
         return ExpressionUtils.and(predicate, ge, lt);
