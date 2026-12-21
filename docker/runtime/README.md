@@ -132,6 +132,24 @@ Manual builds default to Java 17. For an older release, build the Java 8 base
 and pass `JAVA_VERSION=8` or its explicit `BASE_IMAGE` to the component build.
 Do not use `--pull` on a component build that consumes a locally built base.
 
+## Credentials for standalone FE and BE registration
+
+When starting a fresh cluster with secure initialization, set
+`initial_root_password` in the leader's `fe.conf` to the MySQL native password hash
+of the provisioned root password. Mount a read-only MySQL option file into the
+standalone FE and BE containers and set `DORIS_MYSQL_DEFAULTS_FILE` to its path
+inside each container. The runtime user must be able to read the file.
+
+```ini
+[client]
+user=root
+password=<provisioned password>
+```
+
+The standalone entry points use this file for SQL readiness checks, follower
+and BE registration, and BE initialization SQL. Leave the option unset to
+retain passwordless root for clusters that already permit it.
+
 ## Runtime changes
 
 - The MySQL CLI comes from Ubuntu's `mysql-client-core` (MySQL 8.4) or

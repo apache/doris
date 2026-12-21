@@ -115,6 +115,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 public class FrontendServiceImplTest {
+    private static final String ROOT_PASSWORD = "Root_password1";
     private static String runningDir = "fe/mocked/FrontendServiceImplTest/" + UUID.randomUUID().toString() + "/";
     private static ConnectContext connectContext;
     @Rule
@@ -131,6 +132,7 @@ public class FrontendServiceImplTest {
         UtFrameUtils.createDorisCluster(runningDir);
         // create connect context
         connectContext = UtFrameUtils.createDefaultCtx();
+        executeCommand("SET PASSWORD = PASSWORD('" + ROOT_PASSWORD + "')");
         // create database
         String createDbStmtStr = "create database test;";
         NereidsParser nereidsParser = new NereidsParser();
@@ -1125,7 +1127,7 @@ public class FrontendServiceImplTest {
             FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
             TCommitTxnRequest request = new TCommitTxnRequest();
             request.setUser("root");
-            request.setPasswd("");
+            request.setPasswd(ROOT_PASSWORD);
             request.setDb("test");
             request.setTxnId(100L);
             request.setCommitInfos(Collections.emptyList());
@@ -1150,7 +1152,7 @@ public class FrontendServiceImplTest {
             FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
             TRollbackTxnRequest request = new TRollbackTxnRequest();
             request.setUser("root");
-            request.setPasswd("");
+            request.setPasswd(ROOT_PASSWORD);
             request.setDb("test");
             request.setTxnId(100L);
             if (legacyAuthCode) {
@@ -1198,7 +1200,7 @@ public class FrontendServiceImplTest {
             Assert.assertTrue(badToken.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
 
             TStreamLoadPutResult authorized = impl.streamLoadPut(
-                    groupCommitStreamLoadRequest("root", "", "missing_table"));
+                    groupCommitStreamLoadRequest("root", ROOT_PASSWORD, "missing_table"));
             TStatusCode authorizedStatus = authorized.getStatus().getStatusCode();
             Assert.assertTrue("authorized request should reach the missing-table check, but got " + authorizedStatus,
                     authorizedStatus == TStatusCode.NOT_FOUND || authorizedStatus == TStatusCode.ANALYSIS_ERROR);
