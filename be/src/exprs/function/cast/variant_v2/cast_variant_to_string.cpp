@@ -171,7 +171,15 @@ Status cast_typed_variant_to_string(RuntimeState* state, const ColumnVariantV2& 
         // A nullable scalar wrapped as Variant carries the same nulls in both layers.
         // Only a visible inner null needs to be rendered as the literal "null".
         if (std::ranges::equal(inner_nulls, forced_nulls) && !has_hidden_string_bytes(typed)) {
-            *output = typed.get_ptr();
+            // In-place filtering can leave a large allocation behind a few short strings.
+            // Allow normal doubling and small buffers, but compact excess capacity before
+            // a downstream exchange accounts for the whole allocation.
+            constexpr size_t SMALL_BUFFER = 64 * 1024;
+            if (typed.allocated_bytes() > 2 * typed.byte_size() + SMALL_BUFFER) {
+                *output = typed.clone_resized(rows);
+            } else {
+                *output = typed.get_ptr();
+            }
             return Status::OK();
         }
         if (!typed.has_null()) {
