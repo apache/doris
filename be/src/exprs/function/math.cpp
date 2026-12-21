@@ -43,6 +43,7 @@
 #include "core/types.h"
 #include "exec/common/stringop_substring.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/function/function.h"
 #include "exprs/function/function_const.h"
 #include "exprs/function/function_math_log.h"
 #include "exprs/function/function_math_unary.h"
@@ -679,17 +680,11 @@ private:
         auto res_column = column_type::create(input_rows_count);
         auto& res_data = res_column->get_data();
         const bool result_nullable = result_col.type->is_nullable();
-        ColumnUInt8::MutablePtr null_map;
-        if (result_nullable) {
-            null_map = ColumnUInt8::create(input_rows_count, 0);
-        }
-        auto* null_map_data = null_map ? &null_map->get_data() : nullptr;
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             // Skip rows where either operand is NULL so masked payloads (and valid INT_MIN paired
             // with NULL) never reach std::gcd/std::lcm.
-            if (null_map_data != nullptr && (left_view.is_null_at(i) || right_view.is_null_at(i))) {
-                (*null_map_data)[i] = 1;
+            if (result_nullable && (left_view.is_null_at(i) || right_view.is_null_at(i))) {
                 res_data[i] = cpp_type {};
                 continue;
             }
@@ -697,8 +692,8 @@ private:
         }
 
         if (result_nullable) {
-            block.replace_by_position(
-                    result, ColumnNullable::create(std::move(res_column), std::move(null_map)));
+            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_column)),
+                                                               block, arguments, input_rows_count));
         } else {
             block.replace_by_position(result, std::move(res_column));
         }

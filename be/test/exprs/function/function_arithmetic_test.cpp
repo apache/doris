@@ -238,7 +238,7 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
         return func->execute(fn_utils.get_fn_ctx(), out_block, {0, 1}, 2, out_block.rows());
     };
 
-    for (const std::string& func_name : {"mod", "pmod"}) {
+    for (const std::string func_name : {"mod", "pmod"}) {
         // Masked INT64_MIN under NULL with constant divisor -1 must not fail FPE check, and
         // shared input storage must remain untouched via COW.
         {
@@ -379,10 +379,12 @@ TEST(function_arithmetic_test, int_divide_null_payload_and_zero_divisor_test) {
 
     // Mixed nullable vector-vector with shared nested column preserved by COW.
     {
-        auto left_nested = ColumnHelper::create_column<DataTypeInt64>({10, min_int64, -7});
+        // Unlike the guarded INT64_MIN / -1, a masked 9 / -1 would produce -9 without replacement.
+        auto left_nested = ColumnHelper::create_column<DataTypeInt64>({10, min_int64, -7, 9});
         ColumnPtr left_col = ColumnNullable::create(
-                left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0}));
-        auto right_col = ColumnHelper::create_nullable_column<DataTypeInt64>({3, -1, 0}, {0, 0, 1});
+                left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 1}));
+        auto right_col =
+                ColumnHelper::create_nullable_column<DataTypeInt64>({3, -1, 0, -1}, {0, 0, 1, 0});
 
         Block block;
         Status st =
@@ -395,6 +397,8 @@ TEST(function_arithmetic_test, int_divide_null_payload_and_zero_divisor_test) {
         EXPECT_EQ(res_data[0], 3);
         EXPECT_TRUE(res.is_null_at(1));
         EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_TRUE(res.is_null_at(3));
+        EXPECT_EQ(res_data[3], 0);
         EXPECT_EQ(assert_cast<const ColumnInt64&>(*left_nested).get_data()[1], min_int64);
     }
 

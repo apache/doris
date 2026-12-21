@@ -4495,7 +4495,34 @@ TEST(function_string_test, function_export_set_null_and_zero_bits_test) {
         }
         EXPECT_FALSE(res.is_null_at(6));
         EXPECT_EQ(res_str.get_data_at(6).to_string(), "0-1-1-0");
+        EXPECT_FALSE(bits_col->is_null_at(2));
+        EXPECT_FALSE(on_col->is_null_at(1));
         EXPECT_EQ(assert_cast<const ColumnInt128&>(*bits_nested).get_data()[1], 999);
+    }
+
+    // Only bits contributes a mask. The constant arguments must not force a copy.
+    {
+        Block block;
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt128>({5, 6}, {0, 1}),
+                      nullable_int128_type, "bits"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"Y"}), 2),
+                      string_type, "on"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"N"}), 2),
+                      string_type, "off"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({","}), 2),
+                      string_type, "sep"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({1}), 2),
+                      int32_type, "num_bits"});
+
+        Status st = run_export_set(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(5).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  block.get_by_position(0).get_nullable_null_map_column().get());
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(res.get_nested_column().get_data_at(0).to_string(), "Y");
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).size, 0);
     }
 
     // Zero-bit regression test: separator.size * (num_of_bits - 1) must not underflow size_t

@@ -1297,7 +1297,7 @@ TEST(MathFunctionTest, log_unary_null_payload_test) {
     auto nullable_double_type = make_nullable(double_type);
     const double nan = std::numeric_limits<double>::quiet_NaN();
 
-    for (const std::string& func_name : {"ln", "log2", "log10"}) {
+    for (const std::string func_name : {"ln", "log2", "log10"}) {
         auto nested =
                 ColumnHelper::create_column<DataTypeFloat64>({1.0, 100.0, 0.0, -2.0, 8.0, nan});
         ColumnPtr input_col = ColumnNullable::create(
@@ -1384,10 +1384,11 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
     }
 
     {
-        auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>({10.0, -5.0, 10.0},
-                                                                              {0, 1, 0});
-        auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>({100.0, 100.0, -1.0},
-                                                                               {0, 0, 1});
+        // The masked positive base would pass the domain check and yield 2 without replacement.
+        auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                {10.0, -5.0, 10.0, 10.0}, {0, 1, 0, 1});
+        auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                {100.0, 100.0, -1.0, 100.0}, {0, 0, 1, 0});
 
         Block block;
         Status st = run_binary("log", left_col, nullable_double_type, right_col,
@@ -1402,13 +1403,15 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         EXPECT_DOUBLE_EQ(res_data[1], 0.0);
         EXPECT_TRUE(res.is_null_at(2));
         EXPECT_DOUBLE_EQ(res_data[2], 0.0);
+        EXPECT_TRUE(res.is_null_at(3));
+        EXPECT_DOUBLE_EQ(res_data[3], 0.0);
     }
 
     // gcd and lcm skip NULL rows directly so neither masked INT64_MIN under NULL nor a valid
     // non-NULL INT64_MIN paired with NULL invokes std::gcd/std::lcm (which aborts on INT_MIN).
     {
         const auto min_int64 = std::numeric_limits<int64_t>::min();
-        for (const std::string& func_name : {"gcd", "lcm"}) {
+        for (const std::string func_name : {"gcd", "lcm"}) {
             // Vector-vector: masked INT64_MIN under NULL and valid non-NULL INT64_MIN paired with
             // NULL on the opposite side; shared input storage must remain untouched.
             {
@@ -1435,6 +1438,8 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
                     EXPECT_TRUE(res.is_null_at(idx)) << func_name << " row " << idx;
                     EXPECT_EQ(res_data[idx], 0) << func_name << " row " << idx;
                 }
+                EXPECT_FALSE(left_col->is_null_at(2));
+                EXPECT_FALSE(right_col->is_null_at(1));
                 EXPECT_EQ(assert_cast<const ColumnInt64&>(*left_nested).get_data()[1], min_int64);
             }
 
@@ -1455,6 +1460,8 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
                         assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
                 EXPECT_FALSE(res.is_null_at(0));
                 EXPECT_EQ(res_data[0], func_name == "gcd" ? 6 : 36);
+                EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                          block.get_by_position(0).get_nullable_null_map_column().get());
                 EXPECT_TRUE(res.is_null_at(1));
                 EXPECT_EQ(res_data[1], 0);
             }
@@ -1536,6 +1543,8 @@ TEST(MathFunctionTest, uniform_nullable_seed_and_bounds_test) {
             return distribution(generator);
         };
         const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  block.get_by_position(2).get_nullable_null_map_column().get());
         const auto& res_data = assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
         EXPECT_FALSE(res.is_null_at(0));
         EXPECT_EQ(res_data[0], expected(101));
@@ -1569,6 +1578,8 @@ TEST(MathFunctionTest, uniform_nullable_seed_and_bounds_test) {
             return distribution(generator);
         };
         const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  block.get_by_position(2).get_nullable_null_map_column().get());
         const auto& res_data =
                 assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
         EXPECT_FALSE(res.is_null_at(0));

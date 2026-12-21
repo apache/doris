@@ -30,11 +30,11 @@
 #include "core/block/column_numbers.h"
 #include "core/column/column.h"
 #include "core/column/column_execute_util.h"
-#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h" // IWYU pragma: keep
 #include "core/data_type/primitive_type.h"
+#include "core/field.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
@@ -97,19 +97,13 @@ struct UniformImpl {
         auto res_column = ColumnType::create(input_rows_count);
         auto& res_data = res_column->get_data();
         const bool result_nullable = result_col.type->is_nullable();
-        ColumnUInt8::MutablePtr null_map;
-        if (result_nullable) {
-            null_map = ColumnUInt8::create(input_rows_count, 0);
-        }
-        auto* null_map_data = null_map ? &null_map->get_data() : nullptr;
 
         auto gen_column =
                 ColumnView<TYPE_BIGINT>::create(block.get_by_position(arguments[2]).column);
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             // Skip NULL seed rows so masked/uninitialized integers never seed std::mt19937_64.
-            if (null_map_data != nullptr && gen_column.is_null_at(i)) {
-                (*null_map_data)[i] = 1;
+            if (result_nullable && gen_column.is_null_at(i)) {
                 res_data[i] = CppType {};
                 continue;
             }
@@ -121,8 +115,8 @@ struct UniformImpl {
         }
 
         if (result_nullable) {
-            block.replace_by_position(
-                    result, ColumnNullable::create(std::move(res_column), std::move(null_map)));
+            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_column)),
+                                                               block, arguments, input_rows_count));
         } else {
             block.replace_by_position(result, std::move(res_column));
         }

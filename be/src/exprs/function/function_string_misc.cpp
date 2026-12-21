@@ -61,6 +61,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/field.h"
 #include "core/memcpy_small.h"
 #include "core/pod_array.h"
 #include "core/string_ref.h"
@@ -1449,11 +1450,6 @@ public:
 
         const size_t arg_size = arguments.size();
         const bool result_nullable = result_col.type->is_nullable();
-        ColumnUInt8::MutablePtr null_map;
-        if (result_nullable) {
-            null_map = ColumnUInt8::create(input_rows_count, 0);
-        }
-        auto* null_map_data = null_map ? &null_map->get_data() : nullptr;
 
         auto res_col = ColumnString::create();
         auto bit_view =
@@ -1474,11 +1470,10 @@ public:
         for (size_t i = 0; i < input_rows_count; ++i) {
             // Skip rows where any argument is NULL so masked Int128/Int32 slots are never read
             // and no string concatenation work is wasted on NULL outputs.
-            if (null_map_data != nullptr &&
+            if (result_nullable &&
                 (bit_view.is_null_at(i) || on_view.is_null_at(i) || off_view.is_null_at(i) ||
                  (sep_view && sep_view->is_null_at(i)) ||
                  (num_bits_view && num_bits_view->is_null_at(i)))) {
-                (*null_map_data)[i] = 1;
                 res_col->insert_default();
                 continue;
             }
@@ -1499,8 +1494,8 @@ public:
             execute_single(bit, on, off, separator, num_of_bits, *res_col);
         }
         if (result_nullable) {
-            block.replace_by_position(
-                    result, ColumnNullable::create(std::move(res_col), std::move(null_map)));
+            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_col)), block,
+                                                               arguments, input_rows_count));
         } else {
             block.replace_by_position(result, std::move(res_col));
         }
