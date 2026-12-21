@@ -1372,6 +1372,7 @@ void ParquetScanScheduler::reset_current_row_group() {
     _pending_predicate_selection.clear();
     _pending_predicate_columns.clear();
     _pending_output_selection.clear();
+    _current_sparse_cache_hit = false;
     _current_predicate_prefetched = false;
     _current_non_predicate_prefetched = false;
     _current_merge_range_active = false;
@@ -1474,6 +1475,8 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
 }
 
 namespace {
+
+constexpr double DENSE_PREFETCH_RATIO = 0.8;
 
 struct TopNOrderingColumn {
     const VTopNPred* predicate;
@@ -1698,6 +1701,11 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_row_group_first_row = row_group_plan.first_file_row;
     _current_row_group_rows_read = 0;
     _current_selected_ranges = row_group_plan.selected_ranges;
+    // Evaluate once per group, including fragmented selections. A cache hit alone says
+    // nothing about how many rows survived or whether their data pages are still warm.
+    _current_sparse_cache_hit = _condition_cache_ctx && _condition_cache_ctx->is_hit &&
+                                count_range_rows(_current_selected_ranges) <
+                                        _current_row_group_rows * DENSE_PREFETCH_RATIO;
     _current_offset_indexes = std::move(row_group_plan.offset_indexes);
     // Condition Cache and split planning can narrow logical ranges without a physical OffsetIndex.
     // Native readers must keep the sequential level/value cursor path valid in that case; only a
@@ -1827,7 +1835,7 @@ Status ParquetScanScheduler::open_next_row_group(
     }
     if (!_current_merge_range_active &&
         ((request.conjuncts.empty() && request.delete_conjuncts.empty()) ||
-         _predicate_survival_ratio >= 0.8)) {
+         _predicate_survival_ratio >= DENSE_PREFETCH_RATIO)) {
         // With no row-level filters there is no lazy-read decision to wait for, so start warming
         // output chunks immediately after their readers are created. Filtered scans still defer
         // this until at least one row survives the predicate phase.
@@ -3031,9 +3039,9 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
         file_context.native_metadata == nullptr) {
         return Status::OK();
     }
-    // A cached selection can avoid whole-chunk prefetch only when data pages can be reused.
-    if (file_context.native_page_cache_enabled && _condition_cache_ctx &&
-        _condition_cache_ctx->is_hit && !config::disable_storage_page_cache) {
+    // Preserve coalesced reads for dense ranges even when a data page cache is enabled.
+    if (_current_sparse_cache_hit && file_context.native_page_cache_enabled &&
+        !config::disable_storage_page_cache) {
         auto* cache = StoragePageCache::instance();
         if (cache != nullptr && cache->has_data_page_cache()) {
             return Status::OK();

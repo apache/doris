@@ -1466,6 +1466,7 @@ void write_table(
 
     ::parquet::WriterProperties::Builder builder;
     builder.version(::parquet::ParquetVersion::PARQUET_2_6);
+    builder.max_row_group_length(row_group_size);
     builder.data_page_version(page_version);
     builder.compression(::parquet::Compression::UNCOMPRESSED);
     if (enable_dictionary) {
@@ -2210,7 +2211,7 @@ protected:
 
     void TearDown() override { std::filesystem::remove_all(_test_dir); }
 
-    enum class RemoteRead { ROW_ID, COLD_SELECTION, WARM_SELECTION };
+    enum class RemoteRead { ROW_ID, COLD_SELECTION, WARM_SELECTION, DENSE_SELECTION };
     void check_remote_demand_read(RemoteRead mode);
 
     std::unique_ptr<format::parquet::ParquetReader> create_reader(
@@ -3313,14 +3314,18 @@ public:
     int64_t mtime() const override { return _reader->mtime(); }
     std::atomic<size_t> remote_bytes {0};
     std::atomic<size_t> dryrun_bytes {0};
+    std::atomic<size_t> dryrun_calls {0};
+    std::atomic<size_t> remote_calls {0};
 
 protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const io::IOContext* io_ctx) override {
         RETURN_IF_ERROR(_reader->read_at(offset, result, bytes_read, io_ctx));
         remote_bytes += *bytes_read;
+        ++remote_calls;
         if (io_ctx != nullptr && io_ctx->is_dryrun) {
             dryrun_bytes += *bytes_read;
+            ++dryrun_calls;
         }
         return Status::OK();
     }
@@ -3491,12 +3496,10 @@ TEST_F(ParquetScanTest, PrefetchNeedsBothCachesToSkipWholeChunk) {
     ParquetScanScheduler scheduler;
     scheduler._current_row_group_id = 0;
     format::FileScanRequest request;
-    auto condition = std::make_shared<ConditionCacheContext>();
     ScopedStoragePageCache cache;
-    auto check = [&](bool page_cache, bool hit, bool expect_prefetch) {
+    auto check = [&](bool page_cache, bool sparse_hit, bool expect_prefetch) {
         context.native_page_cache_enabled = page_cache;
-        condition->is_hit = hit;
-        scheduler.set_condition_cache_context(condition);
+        scheduler._current_sparse_cache_hit = sparse_hit;
         bool prefetched = false;
         ASSERT_TRUE(scheduler
                             .prefetch_current_row_group_columns(context, schema, request,
@@ -3533,11 +3536,18 @@ TEST_F(ParquetScanTest, CachedSelectionReadsMissingPageOnDemand) {
     check_remote_demand_read(RemoteRead::WARM_SELECTION);
 }
 
+TEST_F(ParquetScanTest, DenseCachedSelectionPrefetchesColdChunk) {
+    ScopedStoragePageCache cache;
+    check_remote_demand_read(RemoteRead::DENSE_SELECTION);
+}
+
 void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     using namespace format::parquet;
     const bool cached_selection = mode != RemoteRead::ROW_ID;
     const bool warm = mode == RemoteRead::WARM_SELECTION;
-    constexpr size_t row_count = 1024 * 1024;
+    const bool dense = mode == RemoteRead::DENSE_SELECTION;
+    // The dense chunk exceeds the default 8 MiB demand read-ahead window.
+    const size_t row_count = (dense ? 3 : 1) * 1024 * 1024;
     if (!warm) {
         std::vector<int32_t> ids(row_count);
         std::iota(ids.begin(), ids.end(), 0);
@@ -3620,6 +3630,14 @@ void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
                                         &plan, &state.timezone_obj(), &state, &context)
                         .ok());
+    if (dense) {
+        ASSERT_EQ(plan.row_groups.size(), 1);
+        ASSERT_GT(context.native_metadata->to_thrift()
+                          .row_groups[0]
+                          .columns[0]
+                          .meta_data.total_compressed_size,
+                  8 * 1024 * 1024);
+    }
     RuntimeProfile::Counter hits(TUnit::UNIT);
     ParquetScanProfile profile;
     profile.column_reader_profile.page_cache_hit_count = &hits;
@@ -3630,11 +3648,11 @@ void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     scheduler.set_runtime_state(&state);
     scheduler.set_timezone(&state.timezone_obj());
     if (cached_selection) {
-        // Only the first granule is selected.
+        // Sparse hits select only the first granule, dense hits keep the entire group.
         auto hit = std::make_shared<ConditionCacheContext>();
         hit->is_hit = true;
         hit->filter_result = std::make_shared<std::vector<bool>>(
-                row_count / ConditionCacheContext::GRANULE_SIZE, false);
+                row_count / ConditionCacheContext::GRANULE_SIZE, dense);
         hit->filter_result->front() = true;
         scheduler.set_condition_cache_context(hit);
         scheduler.set_batch_size(ConditionCacheContext::GRANULE_SIZE);
@@ -3642,6 +3660,38 @@ void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     const auto bytes_before = cache_stats.bytes_read_from_remote;
     Block block;
     block.insert({schema[0]->type->create_column(), schema[0]->type, "id"});
+    if (dense) {
+        const auto before = remote->remote_calls.load();
+        bool opened = false;
+        ASSERT_TRUE(scheduler.open_next_row_group(context, schema, *request, &opened).ok());
+        ASSERT_TRUE(opened);
+        ASSERT_FALSE(scheduler._current_merge_range_active);
+        env->segment_prefetch_thread_pool()->wait();
+        EXPECT_EQ(remote->dryrun_calls.load(), 1);
+        EXPECT_GT(remote->dryrun_bytes.load(), 8 * 1024 * 1024);
+        const auto prefetched = remote->remote_bytes.load();
+        size_t total = 0;
+        bool eof = false;
+        while (!eof) {
+            size_t rows = 0;
+            ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
+            const auto& values = int32_data_column(*block.get_by_position(0).column);
+            ASSERT_EQ(values.size(), rows);
+            for (size_t i = 0; i < rows; ++i) {
+                if (values.get_element(i) != static_cast<int32_t>(total + i)) {
+                    FAIL() << "Unexpected row at " << total + i;
+                }
+            }
+            total += rows;
+            block.clear_column_data();
+        }
+        EXPECT_EQ(total, row_count);
+        RecordProperty("chunk_remote_calls", std::to_string(remote->remote_calls.load() - before));
+        RecordProperty("chunk_prefetch_bytes", std::to_string(remote->dryrun_bytes.load()));
+        EXPECT_EQ(remote->remote_calls.load() - before, 1);
+        EXPECT_EQ(remote->remote_bytes.load(), prefetched);
+        return;
+    }
     size_t rows = 0;
     bool eof = false;
     ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
