@@ -247,6 +247,8 @@ TEST_F(RepeatOperatorTest, test_with_expr2) {
                 ColumnHelper::create_nullable_column_with_name<DataTypeInt64>(
                         {100, 200, 300, 400}, {false, false, false, true}),
         };
+        // Slot 1 survives every grouping set, even when slot 0 becomes NULL.
+        local_state->_child_block->set_applied_runtime_filters({1});
         EXPECT_TRUE(op->push(state.get(), local_state->_child_block.get(), false));
         EXPECT_EQ(local_state->_intermediate_block->rows(), 4);
     }
@@ -293,6 +295,7 @@ TEST_F(RepeatOperatorTest, test_with_expr2) {
         bool eos = false;
         EXPECT_FALSE(op->need_more_input_data(state.get()));
         EXPECT_TRUE(op->pull(state.get(), &block, &eos));
+        OperatorHelper::check_exchange_filter(block, 1, {10, 20, 30, 40}, 4, 4);
 
         std::cout << block.dump_data() << std::endl;
 
@@ -315,6 +318,7 @@ TEST_F(RepeatOperatorTest, test_with_expr2) {
         bool eos = false;
         EXPECT_FALSE(op->need_more_input_data(state.get()));
         EXPECT_TRUE(op->pull(state.get(), &block, &eos));
+        OperatorHelper::check_exchange_filter(block, 1, {10, 20, 30, 40}, 4, 4);
 
         std::cout << block.dump_data() << std::endl;
 
