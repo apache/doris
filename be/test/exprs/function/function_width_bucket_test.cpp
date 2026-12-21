@@ -70,6 +70,32 @@ TEST(FunctionWidthBucketTest, width_bucket_nullable_inputs) {
         return func->execute(nullptr, block, {0, 1, 2, 3}, 4, block.rows());
     };
 
+    // Constant bounds and count need no row mask. Share the expression's map, even when
+    // a bound is a non-NULL nullable constant.
+    {
+        auto expr_col = ColumnHelper::create_nullable_column<DataTypeInt64>({5, 9}, {0, 1});
+        Block block;
+        block.insert({expr_col, nullable_int64_type, "expr"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({0}), 2),
+                      int64_type, "min"});
+        block.insert({ColumnConst::create(
+                              ColumnHelper::create_nullable_column<DataTypeInt64>({10}, {0}), 2),
+                      nullable_int64_type, "max"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt64>({10}), 2),
+                      int64_type, "buckets"});
+
+        Status st = run_wb(block, nullable_int64_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(4).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  assert_cast<const ColumnNullable&>(*expr_col).get_null_map_column_ptr().get());
+        const auto& data = assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(data[0], 6);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(data[1], 0);
+    }
+
     // Mixed NULLs across expr, min, max (including masked min == max == 5 under NULL rows),
     // with nullable const num_buckets and shared input columns untouched.
     {
@@ -105,6 +131,8 @@ TEST(FunctionWidthBucketTest, width_bucket_nullable_inputs) {
         EXPECT_FALSE(res.is_null_at(4));
         EXPECT_EQ(res_data[4], 11);
         EXPECT_EQ(assert_cast<const ColumnInt64&>(*expr_nested).get_data()[1], 99);
+        EXPECT_FALSE(expr_col->is_null_at(2));
+        EXPECT_FALSE(expr_col->is_null_at(3));
     }
 
     // DOUBLE overload with masked NaN / equal bounds under NULL rows.

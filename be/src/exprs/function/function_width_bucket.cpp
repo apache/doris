@@ -31,7 +31,6 @@
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
-#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
@@ -82,31 +81,34 @@ public:
             block.replace_by_position(result, result_col.type->create_column());
             return Status::OK();
         }
-        // Short-circuit all-NULL arguments (including constant NULL num_buckets) before reading
-        // num_buckets or unpacking typed numeric columns.
+        ColumnPtr res_null_map;
         for (auto arg : arguments) {
-            if (block.get_by_position(arg).column->only_null()) {
+            const auto& input = block.get_by_position(arg);
+            if (!input.type->is_nullable()) {
+                continue;
+            }
+            // Short-circuit all-NULL arguments before reading even a constant NULL num_buckets.
+            const auto info = input.get_nullable_column_info();
+            if (info.only_null) {
                 block.replace_by_position(
                         result, result_col.type->create_column_const(input_rows_count, Field()));
                 return Status::OK();
             }
-        }
-
-        const bool result_nullable = result_col.type->is_nullable();
-        ColumnUInt8::MutablePtr res_null_map;
-        if (result_nullable) {
-            res_null_map = ColumnUInt8::create(input_rows_count, 0);
-            auto& res_null_map_data = res_null_map->get_data();
-            for (auto arg : arguments) {
-                const auto& col = block.get_by_position(arg).column;
-                // Constant nullable arguments are already guaranteed non-null by the only_null()
-                // check above, so only non-const nullable columns contribute row-level NULL flags.
-                if (!is_column_const(*col) && is_column_nullable(*col)) {
-                    VectorizedUtils::update_null_map(
-                            res_null_map_data,
-                            assert_cast<const ColumnNullable&>(*col).get_null_map_data());
-                }
+            // Ignore empty masks, including the one-row map of a non-NULL constant.
+            if (!info.has_null) {
+                continue;
             }
+            // Share a lone mask (e.g. nullable expr with constant bounds). Detach before
+            // merging another mask so the input column keeps its original NULL flags.
+            const auto& null_map = input.get_nullable_null_map_column();
+            if (!res_null_map) {
+                res_null_map = null_map;
+                continue;
+            }
+            auto merged = IColumn::mutate(std::move(res_null_map));
+            VectorizedUtils::update_null_map(assert_cast<ColumnUInt8&>(*merged).get_data(),
+                                             null_map->get_data());
+            res_null_map = std::move(merged);
         }
 
         ColumnPtr expr_ptr = remove_nullable(block.get_by_position(arguments[0]).column)
@@ -128,7 +130,9 @@ public:
 
         auto nested_column_ptr = ColumnInt64::create(input_rows_count, 0);
         DataTypePtr expr_type = remove_nullable(block.get_by_position(arguments[0]).type);
-        const uint8_t* null_map_data = res_null_map ? res_null_map->get_data().data() : nullptr;
+        const uint8_t* null_map_data =
+                res_null_map ? assert_cast<const ColumnUInt8&>(*res_null_map).get_data().data()
+                             : nullptr;
 
         if (!_execute_by_type(*expr_ptr, *min_value_ptr, *max_value_ptr, num_buckets,
                               nested_column_ptr, expr_type, null_map_data)) {
@@ -136,7 +140,11 @@ public:
                                            expr_type->get_name());
         }
 
-        if (result_nullable) {
+        if (result_col.type->is_nullable()) {
+            // A nullable result still needs a full map when no argument contained NULL.
+            if (!res_null_map) {
+                res_null_map = ColumnUInt8::create(input_rows_count, 0);
+            }
             block.replace_by_position(result, ColumnNullable::create(std::move(nested_column_ptr),
                                                                      std::move(res_null_map)));
         } else {

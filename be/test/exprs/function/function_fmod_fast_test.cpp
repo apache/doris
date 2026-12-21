@@ -261,7 +261,7 @@ void check_batch_const_shapes<double>() {
     fmod_fast::vector_constant(lhs.data(), 0.0, result.data(), null_map.data(), lhs.size());
     for (size_t i = 0; i < lhs.size(); ++i) {
         ASSERT_EQ(1, null_map[i]) << i;
-        ASSERT_EQ(bits(-777.0), bits(result[i])) << i;
+        ASSERT_EQ(bits(0.0), bits(result[i])) << i;
     }
 
     fmod_fast::vector_constant(lhs.data(), 0.125, result.data(), null_map.data(), lhs.size());
@@ -291,7 +291,7 @@ void check_batch_const_shapes<float>() {
     fmod_fast::vector_constant(lhs.data(), 0.0F, result.data(), null_map.data(), lhs.size());
     for (size_t i = 0; i < lhs.size(); ++i) {
         ASSERT_EQ(1, null_map[i]) << i;
-        ASSERT_EQ(bits(-777.0F), bits(result[i])) << i;
+        ASSERT_EQ(bits(0.0F), bits(result[i])) << i;
     }
 
     fmod_fast::vector_constant(lhs.data(), 0.125F, result.data(), null_map.data(), lhs.size());

@@ -1378,6 +1378,7 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
         EXPECT_FALSE(res.is_null_at(0));
         EXPECT_DOUBLE_EQ(res_data[0], 0.0);
         EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_DOUBLE_EQ(res_data[1], 0.0);
         EXPECT_TRUE(res.is_null_at(2));
         EXPECT_TRUE(std::isnan(assert_cast<const ColumnFloat64&>(*left_nested).get_data()[1]));
     }
