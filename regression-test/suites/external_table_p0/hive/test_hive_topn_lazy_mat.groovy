@@ -258,11 +258,16 @@ suite("test_hive_topn_lazy_mat", "p0,external") {
             }
             assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${projection}"),
                          sql("select ${projection}"))
+
+            // Exclude the first row so a missing filter changes the TopN result.
+            def filtered = """upper(name), value from ${table} where name != 'user1'
+                              order by id, file_id limit 2"""
             explain {
-                sql """select upper(name), value from ${table} where length(name) > 1
-                       order by id, file_id limit 2"""
+                sql "select ${filtered}"
                 contains("column_descs_lists[[`value` double NULL]]")
             }
+            assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${filtered}"),
+                         sql("select ${filtered}"))
         }
 
         // Output aliases must not be used to resolve physical Hive column indices.
