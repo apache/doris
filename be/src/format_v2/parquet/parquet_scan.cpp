@@ -64,6 +64,60 @@ namespace doris::format::parquet {
 
 namespace detail {
 
+// One writer per complete 2048-row granule. Leave bytes crossing a batch
+// boundary untouched. Each byte covers eight groups of 16 rows.
+void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
+                       int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
+    constexpr int sparse_ratio = 16;
+    if (selected_rows * sparse_ratio >= rows) {
+        return;
+    }
+    constexpr int64_t coarse = ConditionCacheContext::GRANULE_SIZE;
+    constexpr int64_t width = FineFilter::BYTE_ROWS;
+    const auto first = std::max((group_start + coarse - 1) / coarse * (coarse / width),
+                                (start + width - 1) / width);
+    const auto end = std::min((group_start + group_rows) / coarse * (coarse / width),
+                              (start + rows) / width);
+    if (first >= end || first < fine.first_byte ||
+        std::cmp_greater(end - fine.first_byte, fine.bytes)) {
+        return;
+    }
+    memset(fine.keep.get() + (first - fine.first_byte), 0, end - first);
+    for (uint16_t i = 0; i < selected_rows; ++i) {
+        const auto row = start + static_cast<int64_t>(selection.get_index(i));
+        const auto byte = row / width;
+        if (byte >= first && byte < end) {
+            fine.keep[byte - fine.first_byte] |= 1U << (row / FineFilter::ROWS % 8);
+        }
+    }
+}
+
+// The bitmap is a prefilter. All present rows still pass through the
+// original predicates. A group outside the cached span always survives.
+uint16_t select_cached_groups(const FineFilter& fine, int64_t first_row, uint16_t count,
+                              SelectionVector* selection) {
+    constexpr int grain = FineFilter::ROWS;
+    // The first and last group may be partial. Missing coverage always keeps candidates.
+    uint16_t kept = 0;
+    for (uint16_t pos = 0; pos < count;) {
+        const auto row = first_row + pos;
+        const auto index = row / FineFilter::BYTE_ROWS - fine.first_byte;
+        const auto end = std::min<int64_t>(count, pos + grain - row % grain);
+        if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
+            (fine.keep[index] & (1U << (row / grain % 8)))) {
+            if (kept == pos) {
+                kept = static_cast<uint16_t>(end);
+            } else {
+                for (int i = pos; i < end; ++i) {
+                    selection->set_index(kept++, static_cast<uint16_t>(i));
+                }
+            }
+        }
+        pos = static_cast<uint16_t>(end);
+    }
+    return kept;
+}
+
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
@@ -630,7 +684,8 @@ Status build_native_prefetch_ranges(
             // PARQUET-816 compatibility padding, so warm-up cannot target different bytes.
             ranges->push_back(
                     ParquetPageCacheRange {.offset = static_cast<int64_t>(chunk_range.offset),
-                                           .size = static_cast<int64_t>(chunk_range.length)});
+                                           .size = static_cast<int64_t>(chunk_range.length),
+                                           .data_page_offset = chunk.meta_data.data_page_offset});
         }
     }
     return Status::OK();
@@ -1497,6 +1552,15 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
 
 namespace {
 
+// A dictionary probe can block while the buffer limits change. Sample each reader
+// at construction and keep the smallest window only for the later prefetch decision.
+size_t reader_window(ParquetFileContext& context, const format::FileScanRequest& request) {
+    const size_t bytes =
+            request.row_ids.has_value() ? 0 : NativeColumnReader::configured_read_ahead_bytes();
+    context.min_read_ahead_bytes = std::min(context.min_read_ahead_bytes, bytes);
+    return bytes;
+}
+
 struct TopNOrderingColumn {
     const VTopNPred* predicate;
     const ParquetColumnSchema* schema;
@@ -1760,6 +1824,7 @@ Status ParquetScanScheduler::open_next_row_group(
         // Sparse row-ID reads can skip pages, so keep both paths demand-driven.
         native_ranges.clear();
     }
+    file_context.min_read_ahead_bytes = std::numeric_limits<size_t>::max();
     auto local_budget = file_context.local_read_ahead_budget(native_ranges, _merge_read_slice_size);
     if (!request.non_predicate_positions.empty()) {
         // Separate predicate and output readers may revisit a leaf. Disable merge routing,
@@ -1806,7 +1871,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader, local_read_ahead));
+                &column_reader, reader_window(file_context, request), local_read_ahead));
         _current_predicate_columns[local_id] = std::move(column_reader);
     }
     // Start warming filter-column chunks as soon as their row group is selected. The native
@@ -1846,7 +1911,8 @@ Status ParquetScanScheduler::open_next_row_group(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                false, _scan_profile.column_reader_profile, &column_reader,
+                reader_window(file_context, request), local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
@@ -2352,7 +2418,8 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                true, _scan_profile.column_reader_profile, &column_reader,
+                reader_window(file_context, request), local_read_ahead));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);
@@ -2480,12 +2547,8 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
                 remember_column_selection(position);
                 continue;
             }
-            bool already_compact = source_rows.size() == *selected_rows &&
-                                   old_column->size() == static_cast<size_t>(*selected_rows);
-            for (uint16_t row = 0; already_compact && row < *selected_rows; ++row) {
-                already_compact = source_rows[row] == selection->get_index(row);
-            }
-            if (already_compact) {
+            // Each predicate only removes rows, so equal lengths imply the same ordinals.
+            if (source_rows.size() == *selected_rows) {
                 continue;
             }
             auto& filter = _predicate_compaction_filter_scratch;
@@ -2982,6 +3045,17 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
+    if (_condition_cache_ctx && _condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+        const auto start = _current_row_group_first_row + _current_row_group_rows_read;
+        *selected_rows = detail::select_cached_groups(*_condition_cache_ctx->fine, start,
+                                                      *selected_rows, selection);
+        update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
+                                   batch_rows - *selected_rows);
+        if (*selected_rows == 0) {
+            // No column was read. Advance each cursor once and keep the empty block compact.
+            return skip_unmaterialized_predicate_columns();
+        }
+    }
     RETURN_IF_ERROR(read_round_by_round());
     if (*selected_rows == 0) {
         RETURN_IF_ERROR(skip_unmaterialized_predicate_columns());
@@ -3063,7 +3137,15 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             metadata, file_schema, scan_columns, _current_row_group_id,
             file_context.native_file->size(), compat.parquet_816_padding, &ranges));
-    file_context.prefetch_ranges(ranges, nullptr);
+    const bool cached_start = _condition_cache_ctx && _condition_cache_ctx->is_hit &&
+                              !_current_selected_ranges.empty() &&
+                              _current_selected_ranges.front().start == 0;
+    // The query can retain its budget while the BE switch is temporarily off.
+    // Thrift initializes an unspecified limit to -1, even when __isset is true.
+    const int percent =
+            _runtime_state ? _runtime_state->query_options().file_cache_query_limit_percent : -1;
+    const bool percent_limited = percent >= 0 && percent < 100;
+    file_context.prefetch_ranges(ranges, nullptr, cached_start && !percent_limited);
     return Status::OK();
 }
 
@@ -3114,6 +3196,11 @@ Status ParquetScanScheduler::read_current_row_group_batch(
                                         &conjunct_filtered_rows, &predicate_columns_filtered));
     _predicate_filtered_rows += conjunct_filtered_rows;
     mark_condition_cache_granules(selection, selected_rows, batch_first_file_row);
+    if (_condition_cache_ctx && !_condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+        detail::mark_sparse_batch(*_condition_cache_ctx->fine, _current_row_group_first_row,
+                                  _current_row_group_rows, batch_first_file_row, batch_rows,
+                                  selection, selected_rows);
+    }
 
     const bool need_filter_output = selected_rows != batch_rows;
     const double batch_survival = static_cast<double>(selected_rows) / batch_rows;

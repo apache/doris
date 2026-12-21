@@ -70,6 +70,8 @@ Status sync_native_field_types(const ParquetColumnSchema& schema, NativeFieldSch
 //   batch-size changes.
 class NativeColumnReader final : public ParquetColumnReader {
 public:
+    static size_t configured_read_ahead_bytes();
+
     static Status create(const ParquetColumnSchema& column_schema,
                          const format::LocalColumnIndex* projection, io::FileReaderSPtr file,
                          const NativeParquetMetadata* metadata, int row_group_id,
@@ -81,6 +83,7 @@ public:
                          const std::string& page_cache_file_key, bool enable_dictionary_filter,
                          ParquetColumnReaderProfile profile,
                          std::unique_ptr<ParquetColumnReader>* reader,
+                         size_t read_ahead_bytes = configured_read_ahead_bytes(),
                          ParquetLocalReadAhead* local_read_ahead = nullptr);
 
     ~NativeColumnReader() override;
@@ -122,7 +125,7 @@ private:
                 std::optional<const cctz::time_zone*> int96_timezone_override,
                 io::IOContext* io_ctx, RuntimeState* runtime_state, bool enable_page_cache,
                 const std::string& page_cache_file_key, bool enable_dictionary_filter,
-                ParquetLocalReadAhead* local_read_ahead);
+                size_t read_ahead_bytes, ParquetLocalReadAhead* local_read_ahead);
 
     Status read_with_filter(int64_t rows, const uint8_t* filter_data, bool filter_all,
                             MutableColumnPtr& column, const DataTypePtr& output_type,

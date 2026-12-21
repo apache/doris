@@ -21,8 +21,12 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
+
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
+#include "exec/runtime_filter/runtime_int32_set.h"
 
 namespace doris {
 
@@ -54,6 +58,61 @@ public:
         ASSERT_TRUE(consumer->is_applied());
     }
 };
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Check retries on the same consumers.
+TEST_F(RuntimeFilterConsumerTest, RemoteRetryPreservesPublishedSet) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::IN)
+                        .set_mode(false)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    RuntimeFilterMgr mgr(true);
+    for (int i = 0; i < 2; ++i) {
+        std::shared_ptr<RuntimeFilterConsumer> consumer;
+        ASSERT_TRUE(
+                mgr.register_consumer_filter(_runtime_states[0].get(), desc, 0, &consumer, 2).ok());
+    }
+    auto filters = mgr.get_consume_filters(desc.filter_id);
+    ASSERT_EQ(filters.size(), 2);
+    ASSERT_EQ(filters.front()->stage(), 2);
+    PPublishFilterRequestV2 request;
+    request.set_filter_type(PFilterType::IN_FILTER);
+    request.set_stage(1);
+    for (int i = 0; i < 128; ++i) {
+        request.mutable_in_filter()->add_values()->set_intval(i);
+    }
+    auto publish = [&] { return RuntimeFilterConsumer::publish_remote(filters, request, nullptr); };
+    ASSERT_TRUE(publish().ok());
+    EXPECT_EQ(filters[0]->_rf_state.load(), RuntimeFilterConsumer::State::NOT_READY);
+    std::vector<RuntimeFilterExprPtr> exprs;
+    ASSERT_TRUE(filters[0]->acquire_expr(exprs).ok());
+    ASSERT_TRUE(exprs.empty());
+    request.set_stage(2);
+    {
+        std::jthread retry([&] { EXPECT_TRUE(publish().ok()); });
+        EXPECT_TRUE(publish().ok());
+    }
+    auto set = std::dynamic_pointer_cast<RuntimeInt32Set>(filters[0]->_wrapper->hybrid_set());
+    ASSERT_NE(set, nullptr);
+    EXPECT_EQ(set, filters[1]->_wrapper->hybrid_set());
+    const auto digest = set->get_digest(23);
+    std::array<int32_t, 128> values {};
+    std::array<uint8_t, 128> matches;
+    matches.fill(1);
+    set->find_batch_raw_fixed(reinterpret_cast<const uint8_t*>(values.data()), values.size(),
+                              sizeof(int32_t), matches.data());
+    ASSERT_TRUE(set->_bitmap.words);
+    ASSERT_TRUE(publish().ok());
+    ASSERT_TRUE(filters[0]->acquire_expr(exprs).ok());
+    ASSERT_TRUE(filters[0]->is_applied());
+    ASSERT_TRUE(publish().ok());
+    EXPECT_TRUE(filters[0]->is_applied());
+    EXPECT_TRUE(set->_bitmap_ready.load());
+    EXPECT_EQ(set->_digest_count, 1);
+    EXPECT_EQ(set->get_digest(23), digest);
+    ASSERT_TRUE(filters[1]->acquire_expr(exprs).ok());
+    EXPECT_TRUE(filters[1]->is_applied());
+}
 
 TEST_F(RuntimeFilterConsumerTest, basic) {
     std::shared_ptr<RuntimeFilterConsumer> consumer;

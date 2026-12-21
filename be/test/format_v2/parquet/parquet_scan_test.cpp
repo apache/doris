@@ -86,10 +86,12 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/fs_file_cache_storage.h"
+#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/runtime_state.h"
+#include "storage/cache/page_cache.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/index/zone_map/zonemap_filter_result.h"
 #include "storage/utils.h"
@@ -1497,6 +1499,7 @@ void write_table(
 
     ::parquet::WriterProperties::Builder builder;
     builder.version(::parquet::ParquetVersion::PARQUET_2_6);
+    builder.max_row_group_length(row_group_size);
     builder.data_page_version(page_version);
     builder.compression(::parquet::Compression::UNCOMPRESSED);
     if (enable_dictionary) {
@@ -2243,6 +2246,31 @@ protected:
     }
 
     void TearDown() override { std::filesystem::remove_all(_test_dir); }
+
+    enum class RemoteRead {
+        ROW_ID,
+        COLD_PREFIX,
+        WARM_PREFIX,
+        DENSE,
+        ALTERNATING,
+        WARM_GAP,
+        WARM_HEAD,
+        WARM_DENSE,
+        SMALL_WINDOW,
+        LIMITED,
+        ASYNC,
+        LAZY_PRIME,
+        LAZY_HOT,
+        LAZY_GROW,
+        PERCENT_LIMIT,
+        MISS,
+        LATE,
+        DICT_PRIME,
+        COLD_DICT,
+        MIXED,
+        DISABLED
+    };
+    void check_remote_demand_read(RemoteRead mode);
 
     std::unique_ptr<format::parquet::ParquetReader> create_reader(
             int64_t range_start_offset = 0, int64_t range_size = -1,
@@ -3205,14 +3233,18 @@ public:
     int64_t mtime() const override { return _reader->mtime(); }
     std::atomic<size_t> remote_bytes {0};
     std::atomic<size_t> dryrun_bytes {0};
+    std::atomic<size_t> dryrun_calls {0};
+    std::atomic<size_t> remote_calls {0};
 
 protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const io::IOContext* io_ctx) override {
         RETURN_IF_ERROR(_reader->read_at(offset, result, bytes_read, io_ctx));
         remote_bytes += *bytes_read;
+        ++remote_calls;
         if (io_ctx != nullptr && io_ctx->is_dryrun) {
             dryrun_bytes += *bytes_read;
+            ++dryrun_calls;
         }
         return Status::OK();
     }
@@ -3289,25 +3321,117 @@ TEST_F(ParquetScanTest, SmallNonlocalRangesStillMergeWithAndWithoutTracing) {
 }
 
 TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
+    check_remote_demand_read(RemoteRead::ROW_ID);
+}
+
+TEST_F(ParquetScanTest, CachedSelectionSingleWindowProbe) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::COLD_PREFIX));
+    // Reopen the same file with only the selected page warm and a fresh disk cache.
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::WARM_PREFIX));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::WARM_GAP));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::WARM_HEAD));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::WARM_DENSE));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::SMALL_WINDOW));
+    check_remote_demand_read(RemoteRead::DISABLED);
+}
+
+TEST_F(ParquetScanTest, WarmFirstPageRequiresCachedSelectionAtStart) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::COLD_PREFIX));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::LATE));
+    check_remote_demand_read(RemoteRead::MISS);
+}
+
+TEST_F(ParquetScanTest, CachedSelectionKeepsColdDictionaryAndNeighborPrefetch) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::DICT_PRIME));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::COLD_DICT));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::LAZY_PRIME));
+    check_remote_demand_read(RemoteRead::MIXED);
+}
+
+TEST_F(ParquetScanTest, CachedSelectionPreservesFileCacheWritePolicy) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::COLD_PREFIX));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::LIMITED));
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::ASYNC));
+    test::set_config(config::enable_file_cache_query_limit, false);
+    check_remote_demand_read(RemoteRead::PERCENT_LIMIT);
+}
+
+TEST_F(ParquetScanTest, CachedSelectionUsesWindowFromLazyReaderOpen) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::LAZY_PRIME));
+    test::set_config(config::parquet_rowgroup_max_buffer_mb, -1);
+    test::set_config(config::parquet_column_max_buffer_mb, 8);
+    EXPECT_EQ(format::parquet::NativeColumnReader::configured_read_ahead_bytes(), 8ULL << 20);
+    test::set_config(config::parquet_rowgroup_max_buffer_mb, 4096);
+    EXPECT_EQ(format::parquet::NativeColumnReader::configured_read_ahead_bytes(), 8ULL << 20);
+    ASSERT_NO_FATAL_FAILURE(check_remote_demand_read(RemoteRead::LAZY_HOT));
+    check_remote_demand_read(RemoteRead::LAZY_GROW);
+}
+
+TEST_F(ParquetScanTest, IndexOnlyPageCacheKeepsFilePrefetch) {
+    // Zero data capacity uses a dummy LRU. Keep the runner's registered metric hooks.
+    auto& data = StoragePageCache::instance()->_data_page_cache->_cache;
+    auto original = std::exchange(data, std::make_shared<DummyLRUCache>());
+    Defer restore([&] { data = std::move(original); });
+    check_remote_demand_read(RemoteRead::COLD_PREFIX);
+}
+
+TEST_F(ParquetScanTest, DenseCachedSelectionPrefetchesColdChunk) {
+    check_remote_demand_read(RemoteRead::DENSE);
+}
+
+TEST_F(ParquetScanTest, FragmentedCachedSelectionKeepsCoalescedPrefetch) {
+    check_remote_demand_read(RemoteRead::ALTERNATING);
+}
+
+// NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity): Share file setup and row checks across prefetch modes.
+void ParquetScanTest::check_remote_demand_read(RemoteRead mode) {
     using namespace format::parquet;
-    // Use multiple cache blocks so an eager chunk read cannot hide inside one demand read.
-    std::vector<int32_t> ids(1024 * 1024);
-    std::iota(ids.begin(), ids.end(), 0);
-    auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
-                                    {build_int32_array(ids)});
-    write_table(_file_path, table, ids.size());
+    constexpr size_t granule = ConditionCacheContext::GRANULE_SIZE;
+    const bool cached_selection = mode != RemoteRead::ROW_ID;
+    test::set_config(config::disable_storage_page_cache, mode == RemoteRead::DISABLED);
+    const bool mixed = mode == RemoteRead::MIXED;
+    SCOPED_TRACE(static_cast<int>(mode));
+    const bool lazy = mode == RemoteRead::LAZY_PRIME || mode == RemoteRead::LAZY_HOT ||
+                      mode == RemoteRead::LAZY_GROW;
+    const bool dense_small = mode == RemoteRead::WARM_HEAD || mode == RemoteRead::WARM_DENSE;
+    const bool skip_prefetch =
+            mode == RemoteRead::WARM_PREFIX || mode == RemoteRead::WARM_GAP || dense_small;
+    const bool fragmented = mode == RemoteRead::ALTERNATING || mode == RemoteRead::WARM_GAP;
+    const bool large = mode == RemoteRead::ALTERNATING || mode == RemoteRead::DENSE;
+    // Alternate 2048-row granules still touch every page of a 12 MiB column chunk.
+    const size_t row_count = (large ? 3 : 1) * 1024 * 1024;
+    if (large || !cached_selection || mode == RemoteRead::COLD_PREFIX ||
+        mode == RemoteRead::LAZY_PRIME || mode == RemoteRead::DICT_PRIME) {
+        // A new file identity gives each sequence a cold start without replacing the global cache.
+        static std::atomic<size_t> generation {0};
+        _file_path = (_test_dir / ("remote_" + std::to_string(++generation) + ".parquet")).string();
+        std::vector<int32_t> ids(row_count);
+        std::iota(ids.begin(), ids.end(), 0);
+        auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
+                                        {build_int32_array(ids)});
+        if (lazy) {
+            auto score = build_int32_array(ids);
+            table = table->AddColumn(1, arrow::field("score", arrow::int32(), false),
+                                     std::make_shared<arrow::ChunkedArray>(score))
+                            .ValueOrDie();
+        }
+        write_table(_file_path, table, ids.size(), mode == RemoteRead::DICT_PRIME);
+    }
 
     auto* env = ExecEnv::GetInstance();
     auto* old_factory = env->file_cache_factory();
     auto factory = std::make_unique<io::FileCacheFactory>();
-    const auto cache_path = (_test_dir / "cache").string();
+    const auto cache_path =
+            (_test_dir / ("cache_" + std::to_string(static_cast<int>(mode)))).string();
     io::FileCacheSettings settings;
     settings.storage = "disk";
     settings.capacity = 16 * 1024 * 1024;
     settings.query_queue_size = settings.capacity;
     settings.query_queue_elements = 1024;
     settings.max_file_block_size = 64 * 1024;
-    test::set_config(config::parquet_column_max_buffer_mb, 1);
+    const bool small_window =
+            !cached_selection || mode == RemoteRead::SMALL_WINDOW || mode == RemoteRead::LAZY_GROW;
+    test::set_config(config::parquet_column_max_buffer_mb, small_window ? 1 : 8);
     test::set_config(config::file_cache_each_block_size, settings.max_file_block_size);
     auto old_fd_cache = std::move(env->_file_cache_open_fd_cache);
     auto old_pool = std::move(env->_segment_prefetch_thread_pool);
@@ -3341,43 +3465,185 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
     options.cache_write_mode = io::CacheWriteMode::SYNC_WRITE;
     auto cached = std::make_shared<io::CachedRemoteFileReader>(remote, options);
     io::FileCacheStatistics cache_stats;
+    io::RemoteScanCacheWriteLimiter limiter(TUniqueId(), 512 * 1024);
     io::IOContext io_ctx;
     io_ctx.file_cache_stats = &cache_stats;
     io::FileDescription description;
     description.path = _file_path;
     description.file_size = local->size();
     ParquetFileContext context;
-    ASSERT_TRUE(context.open(cached, &io_ctx, false, description).ok());
+    description.is_immutable = cached_selection;
+    ASSERT_TRUE(context.open(cached, &io_ctx, cached_selection, description).ok());
+    ASSERT_EQ(context.native_page_cache_enabled, cached_selection);
     std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
     ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
     auto request = std::make_shared<format::FileScanRequest>();
-    request->non_predicate_columns = {field_projection(0)};
-    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
-    request->row_ids = {0};
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    format::FileScanRequestBuilder builder(request.get());
+    if (lazy) {
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        request->conjuncts.push_back(create_int32_zonemap_conjunct(0, Int32ZoneMapExpr::Op::GE, 1));
+        request->conjuncts.push_back(
+                create_int32_zonemap_conjunct(0, Int32ZoneMapExpr::Op::LT, 3 * granule));
+    }
+    ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(lazy ? 1 : 0)).ok());
+    if (mixed) {
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+    }
+    if (mixed || mode == RemoteRead::COLD_DICT) {
+        // Keep column zero's first data page hot. Evict only its dictionary or the next column.
+        std::vector<ParquetPageCacheRange> ranges;
+        ASSERT_TRUE(format::parquet::detail::build_native_prefetch_ranges(
+                            context.native_metadata->to_thrift(), schema,
+                            request->non_predicate_columns, 0, local->size(), false, &ranges)
+                            .ok());
+        ASSERT_EQ(ranges.size(), mixed ? 2 : 1);
+        auto key = [&](int64_t offset, const ParquetPageCacheRange& range) {
+            return StoragePageCache::CacheKey(context.native_page_cache_file_key,
+                                              range.end_offset(), offset);
+        };
+        PageCacheHandle first;
+        ASSERT_TRUE(StoragePageCache::instance()->lookup(key(ranges[0].data_page_offset, ranges[0]),
+                                                         &first, segment_v2::DATA_PAGE));
+        if (!mixed) {
+            ASSERT_LT(ranges[0].offset, ranges[0].data_page_offset);
+        }
+        StoragePageCache::instance()->erase(key(ranges.back().offset, ranges.back()),
+                                            segment_v2::DATA_PAGE);
+    }
+    if (!cached_selection) {
+        request->row_ids = {0};
+    }
+    TQueryOptions query_options;
+    if (mode == RemoteRead::PERCENT_LIMIT) {
+        query_options.__set_enable_file_cache(true);
+        query_options.__set_file_cache_query_limit_percent(50);
+    } else if (mode == RemoteRead::LAZY_HOT) {
+        query_options.__set_file_cache_query_limit_percent(100);
+    }
+    RuntimeState state {query_options, TQueryGlobals()};
     RowGroupScanPlan plan;
     ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
                                         &plan, &state.timezone_obj(), &state, &context)
                         .ok());
+    ASSERT_EQ(plan.row_groups.size(), 1);
+    if (large) {
+        ASSERT_GT(local->size(), 8 * 1024 * 1024);
+    }
+    RuntimeProfile::Counter hits(TUnit::UNIT);
+    ParquetScanProfile profile;
+    profile.column_reader_profile.page_cache_hit_count = &hits;
     ParquetScanScheduler scheduler;
+    scheduler.set_scan_profile(profile);
     scheduler.set_plan(std::make_shared<RowGroupScanPlan>(std::move(plan)));
     scheduler.set_scan_request(request);
     scheduler.set_runtime_state(&state);
     scheduler.set_timezone(&state.timezone_obj());
+    const size_t start = mode == RemoteRead::LATE ? row_count - granule : 0;
+    size_t expected_rows = 1;
+    if (cached_selection) {
+        auto hit = std::make_shared<ConditionCacheContext>();
+        hit->is_hit = mode != RemoteRead::MISS;
+        hit->filter_result = std::make_shared<std::vector<bool>>(row_count / granule, false);
+        expected_rows = 0;
+        const size_t sparse_limit = fragmented || lazy ? 3 : 1;
+        const size_t limit = (large || dense_small) ? row_count / granule : sparse_limit;
+        for (size_t i = 0; i < limit; i += fragmented ? 2 : 1) {
+            (*hit->filter_result)[start / granule + i] = true;
+            expected_rows += granule;
+        }
+        if (!hit->is_hit) {
+            expected_rows = row_count;
+        }
+        scheduler.set_condition_cache_context(hit);
+        scheduler.set_batch_size(granule);
+    }
+    if (mode == RemoteRead::LIMITED) {
+        io_ctx.remote_scan_cache_write_limiter = &limiter;
+    } else if (mode == RemoteRead::ASYNC) {
+        io_ctx.cache_write_mode_override = io::CacheWriteMode::ASYNC_WRITE;
+    }
+    const auto bytes_before = cache_stats.bytes_read_from_remote;
+    const size_t calls_before = remote->remote_calls.load();
+    bool opened = false;
+    ASSERT_TRUE(scheduler.open_next_row_group(context, schema, *request, &opened).ok());
+    ASSERT_TRUE(opened);
+    ASSERT_FALSE(scheduler._current_merge_range_active);
+    env->segment_prefetch_thread_pool()->wait();
+
     Block block;
     block.insert({schema[0]->type->create_column(), schema[0]->type, "id"});
-    size_t rows = 0;
+    if (mixed) {
+        block.insert({schema[1]->type->create_column(), schema[1]->type, "score"});
+    }
+    if (lazy) {
+        ASSERT_FALSE(scheduler._current_non_predicate_prefetched);
+        EXPECT_EQ(remote->dryrun_calls.load(), mode == RemoteRead::LAZY_HOT ? 0 : 1);
+        block.insert({schema[1]->type->create_column(), schema[1]->type, "score"});
+        --expected_rows; // The first row fails the predicate.
+        if (mode == RemoteRead::LAZY_GROW) {
+            // The lazy reader already has its 1 MiB buffer. Raising the limit must not
+            // suppress the output prefetch when the first surviving batch is read.
+            test::set_config(config::parquet_column_max_buffer_mb, 8);
+        }
+    }
+    size_t total = 0;
     bool eof = false;
-    ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
-    ExecEnv::GetInstance()->segment_prefetch_thread_pool()->wait();
-    ASSERT_EQ(rows, 1);
-    EXPECT_EQ(int32_data_column(*block.get_by_position(0).column).get_element(0), 0);
-    EXPECT_FALSE(scheduler._current_merge_range_active);
-    EXPECT_FALSE(scheduler._current_non_predicate_prefetched);
-    EXPECT_LT(remote->remote_bytes.load(), local->size() / 2);
-    EXPECT_EQ(remote->dryrun_bytes.load(), 0);
-    // Source counters measure copied bytes; downloads can include cache-block alignment padding.
-    EXPECT_GT(cache_stats.bytes_read_from_remote, 0);
+    while (!eof) {
+        size_t rows = 0;
+        ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
+        const auto& values = int32_data_column(*block.get_by_position(lazy ? 1 : 0).column);
+        ASSERT_EQ(values.size(), rows);
+        for (size_t i = 0; i < rows; ++i) {
+            const size_t pos = start + total + i + (lazy ? 1 : 0);
+            const size_t expected = fragmented ? pos + pos / granule * granule : pos;
+            if (mixed) {
+                ASSERT_EQ(int32_data_column(*block.get_by_position(1).column).get_element(i),
+                          static_cast<int32_t>(expected));
+            }
+            if (values.get_element(i) != static_cast<int32_t>(expected)) {
+                FAIL() << "Unexpected row at " << pos;
+            }
+        }
+        total += rows;
+        block.clear_column_data();
+    }
+    env->segment_prefetch_thread_pool()->wait();
+    EXPECT_EQ(total, expected_rows);
+    const size_t calls = remote->remote_calls.load() - calls_before;
+    const auto label = "mode_" + std::to_string(static_cast<int>(mode));
+    RecordProperty(label + "_calls", std::to_string(calls));
+    RecordProperty(label + "_prefetch_bytes", std::to_string(remote->dryrun_bytes.load()));
+    RecordProperty(label + "_hits", std::to_string(hits.value()));
+    RecordProperty(label + "_total_bytes", std::to_string(remote->remote_bytes.load()));
+    if (lazy) {
+        if (mode != RemoteRead::LAZY_PRIME) {
+            EXPECT_GE(hits.value(), 2);
+            EXPECT_EQ(remote->dryrun_calls.load(), mode == RemoteRead::LAZY_HOT ? 0 : 2);
+            EXPECT_EQ(calls, remote->dryrun_calls.load());
+        }
+        return;
+    }
+    if (mode == RemoteRead::WARM_HEAD) {
+        EXPECT_EQ(remote->dryrun_calls.load(), 0);
+        EXPECT_GT(hits.value(), 0);
+        EXPECT_EQ(calls, 1);
+        EXPECT_GT(cache_stats.bytes_read_from_remote, bytes_before);
+        return;
+    }
+    if (cached_selection && !skip_prefetch) {
+        EXPECT_EQ(remote->dryrun_calls.load(), mixed ? 2 : 1);
+        EXPECT_EQ(calls, remote->dryrun_calls.load());
+    } else {
+        EXPECT_EQ(remote->dryrun_bytes.load(), 0);
+        EXPECT_LT(remote->remote_bytes.load(), local->size() / 2);
+    }
+    if (skip_prefetch) {
+        EXPECT_GT(hits.value(), 0);
+        EXPECT_EQ(calls, 0);
+        EXPECT_EQ(cache_stats.bytes_read_from_remote, bytes_before);
+    } else if (!cached_selection) {
+        EXPECT_GT(cache_stats.bytes_read_from_remote, bytes_before);
+    }
     EXPECT_LE(cache_stats.bytes_read_from_remote, remote->remote_bytes.load());
 }
 

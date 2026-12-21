@@ -1149,19 +1149,9 @@ Status FragmentMgr::apply_filterv2(const PPublishFilterRequestV2* request,
         RuntimeFilterMgr* runtime_filter_mgr = q_ctx->runtime_filter_mgr();
         DCHECK(runtime_filter_mgr != nullptr);
 
-        // 1. get the target filters
-        std::vector<std::shared_ptr<RuntimeFilterConsumer>> filters =
-                runtime_filter_mgr->get_consume_filters(request->filter_id());
-
-        // 2. create the filter wrapper to replace or ignore/disable the target filters
-        if (!filters.empty()) {
-            // Discard stale-stage requests from old recursive CTE rounds.
-            if (filters[0]->stage() != request->stage()) {
-                return Status::OK();
-            }
-            RETURN_IF_ERROR(filters[0]->assign(*request, attach_data));
-            std::ranges::for_each(filters, [&](auto& filter) { filter->signal(filters[0].get()); });
-        }
+        return RuntimeFilterConsumer::publish_remote(
+                runtime_filter_mgr->get_consume_filters(request->filter_id()), *request,
+                attach_data);
     }
     return Status::OK();
 }
