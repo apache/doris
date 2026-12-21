@@ -18,13 +18,13 @@
 suite("test_explode_array_offsets", "unnest") {
     sql "DROP TABLE IF EXISTS tf_array_offsets"
     sql """
-        CREATE TABLE tf_array_offsets (id INT, a ARRAY<INT>)
+        CREATE TABLE tf_array_offsets (id INT, a ARRAY<INT>, b ARRAY<INT>)
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
     // Two positions, one non-NULL value. The empty array and the NULL array
     // contribute no rows. A predicate on id does not require any array items.
-    sql "INSERT INTO tf_array_offsets VALUES (1, [7, NULL]), (2, []), (3, NULL)"
+    sql "INSERT INTO tf_array_offsets VALUES (1, [7, NULL], [1]), (2, [], [1]), (3, NULL, [1])"
     def rows = "SELECT count(*) FROM tf_array_offsets t, unnest(t.a) u(x) WHERE id > 0"
     explain {
         sql "verbose ${rows}"
@@ -45,4 +45,24 @@ suite("test_explode_array_offsets", "unnest") {
         SELECT count(*) FROM tf_array_offsets t LATERAL VIEW explode(t.a) u AS x
         WHERE array_contains(t.a, 7)
     """
+
+    // The first UNNEST tests the elements that the second UNNEST only counts.
+    qt_unnest_on """
+        SELECT count(*) FROM tf_array_offsets t
+        JOIN UNNEST(t.b) u(y) ON array_contains(t.a, 7)
+        CROSS JOIN UNNEST(t.a) v(x)
+    """
+
+    // Both branches must read from the same producer. The second returns a unchanged.
+    def sharedCte = """
+        WITH c AS (SELECT a FROM tf_array_offsets)
+        SELECT CAST([0] AS ARRAY<INT>) AS a FROM c CROSS JOIN UNNEST(c.a) u(x)
+        UNION ALL
+        SELECT a FROM c
+    """
+    explain {
+        sql "verbose ${sharedCte}"
+        contains("MultiCastDataSinks")
+    }
+    order_qt_shared_cte sharedCte
 }

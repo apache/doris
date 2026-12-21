@@ -11,3 +11,13 @@
 -- !shared --
 2
 
+-- !unnest_on --
+2
+
+-- !shared_cte --
+\N
+[0]
+[0]
+[7, null]
+[]
+

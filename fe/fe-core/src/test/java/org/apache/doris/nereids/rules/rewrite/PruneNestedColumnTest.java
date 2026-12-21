@@ -1133,6 +1133,22 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testExplodePreservesEarlierUnnestPredicateInput() throws Exception {
+        assertAllAccessPathsContain("select count(*) from nested_array_tbl t"
+                        + " join unnest(t.a) u(y) on array_contains(t.indexes, 7)"
+                        + " cross join unnest(t.indexes) v(x)",
+                ImmutableList.of(path("indexes")), ImmutableList.of(metaPath("indexes", "OFFSET")));
+    }
+
+    @Test
+    public void testExplodePreservesSharedCteUnionOutput() throws Exception {
+        assertColumn("with c as (select indexes from nested_array_tbl)"
+                        + " select cast([0] as array<bigint>) as indexes from c cross join unnest(c.indexes) u(x)"
+                        + " union all select indexes from c",
+                "array<bigint>", ImmutableList.of(path("indexes")), ImmutableList.of());
+    }
+
+    @Test
     public void testExplode() throws Exception {
         assertColumn("select 100 from tbl lateral view explode(s.data) t as item",
                 "struct<data:array<map<int,struct<a:int,b:double>>>>",

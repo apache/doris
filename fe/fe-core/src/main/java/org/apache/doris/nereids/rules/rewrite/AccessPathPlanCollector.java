@@ -92,6 +92,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+        // ON can read child slots and generated slots. Keep their full values because
+        // SlotTypeReplacer does not rewrite ON when it narrows a generator's output.
+        for (Expression conjunct : generate.getConjuncts()) {
+            conjunct.getInputSlots().forEach(exprCollector::collect);
+        }
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
@@ -380,17 +385,14 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalUnion(LogicalUnion union, StatementContext context) {
-        // now we will not prune complex type through union, because we can not prune the complex type's literal,
-        // for example, we can not prune the literal now: array(map(1, named_struct('a', 100, 'b', 100))),
-        // so we can not prune this sql:
-        // select element_at(map_values(s[0]), 'a')
-        // from (
-        //     select s from tbl
-        //     union all
-        //     select array(map(1, named_struct('a', 100, 'b', 100)))
-        // ) tbl;
-        //
-        // so we will not propagate access paths through the union
+        // UNION cannot prune nested types across branches with complex literals.
+        // Request each regular input in full, even when a bare CTE consumer has
+        // no Project to record this requirement for the shared producer.
+        AccessPathExpressionCollector exprCollector
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+        for (List<SlotReference> outputs : union.getRegularChildrenOutputs()) {
+            outputs.forEach(exprCollector::collect);
+        }
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
