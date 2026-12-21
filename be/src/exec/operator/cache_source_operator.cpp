@@ -20,10 +20,13 @@
 #include <functional>
 #include <utility>
 
+#include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/dependency.h"
+#include "runtime/thread_context.h"
+#include "util/defer_op.h"
 
 namespace doris {
 class RuntimeState;
@@ -253,16 +256,26 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         // BEFORE the block is merged, so a deferred/unconditional commit
         // would publish an entry that is missing the failed block under the
         // current version, and a later exact hit would silently serve it.
-        auto commit_entry_if_finished = [&]() {
+        auto commit_entry_if_finished = [&]() -> Status {
             if (*eos) {
                 local_state.custom_profile()->add_info_string(
                         "InsertCache", std::to_string(local_state._need_insert_cache));
                 if (local_state._need_insert_cache) {
-                    local_state._global_cache->insert(local_state._cache_key, local_state._version,
-                                                      local_state._local_cache_blocks,
-                                                      local_state._slot_orders,
-                                                      local_state._current_query_cache_bytes,
-                                                      local_state._insert_delta_count);
+                    // Cache write-back is optional once the result block is ready. Avoid
+                    // stalling on GC waits or consuming the thread's wait_gc allowance.
+                    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+                    const bool wait_gc = memory.wait_gc();
+                    memory.disable_wait_gc();
+                    Defer restore_wait_gc {[&] {
+                        if (wait_gc) {
+                            memory.enable_wait_gc();
+                        }
+                    }};
+                    auto st = local_state._global_cache->insert(
+                            local_state._cache_key, local_state._version,
+                            local_state._local_cache_blocks, local_state._slot_orders,
+                            local_state._current_query_cache_bytes,
+                            local_state._insert_delta_count);
                     local_state._local_cache_blocks.clear();
                     // Latch off so the commit is exactly-once by construction:
                     // a spurious re-poll after eos (no in-tree driver does
@@ -273,16 +286,27 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
                     // global side effect, so it must not rely on the pull
                     // protocol never poking it again.
                     local_state._need_insert_cache = false;
+                    if (!st.ok()) {
+                        // Cache write-back is optional once the result block is ready.
+                        // Skip caching on memory exhaustion instead of failing the query.
+                        if (st.is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
+                            st.is<ErrorCode::MEM_ALLOC_FAILED>()) {
+                            LOG(WARNING) << "Skip query cache write-back due to memory limit: "
+                                         << st.msg();
+                            return Status::OK();
+                        }
+                        return st;
+                    }
                 }
             }
+            return Status::OK();
         };
 
         auto queue_block = DORIS_TRY(local_state._shared_state->data_queue.get_block_from_queue());
         *eos = queue_block.eos;
 
         if (!queue_block.block) {
-            commit_entry_if_finished();
-            return Status::OK();
+            return commit_entry_if_finished();
         }
 
         auto& output_block = queue_block.block;
@@ -301,7 +325,7 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         } else {
             *block = std::move(*output_block);
         }
-        commit_entry_if_finished();
+        RETURN_IF_ERROR(commit_entry_if_finished());
     }
 
     local_state.reached_limit(block, eos);
