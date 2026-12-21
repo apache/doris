@@ -1,6 +1,6 @@
 --- include/jemalloc/jemalloc.sh
 +++ include/jemalloc/jemalloc.sh
-@@ -12,7 +12,7 @@ extern "C" {
+@@ -10,7 +10,7 @@
  EOF
 
  for hdr in jemalloc_defs.h jemalloc_rename.h jemalloc_macros.h \

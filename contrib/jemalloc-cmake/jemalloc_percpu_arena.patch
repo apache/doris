@@ -1,0 +1,917 @@
+jemalloc 5.4.0 - upstream per-CPU arena mapping
+
+Source: https://github.com/jemalloc/jemalloc/pull/2996
+fad15aaf64ccdb2626ef77cce83ed9c6b37ead0a Refactor per-CPU arena helpers
+Author: Slobodan Predolac <spredolac@fb.com>
+62b1a27903a8e3db92d488f1ceaa157ba0f77494 Map per-CPU arenas through a boot-time table
+Author: Slobodan Predolac <spredolac@fb.com>
+
+Generated with git diff 5.4.0 62b1a279 -- . ":!msvc"
+MSVC project files are omitted. Apply from the extracted release root with patch -p1.
+
+diff --git a/Makefile.in b/Makefile.in
+index 3f60c062..bf7a8648 100644
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -148,6 +148,7 @@ C_SRCS := $(srcroot)src/jemalloc.c \
+ 	$(srcroot)src/pac.c \
+ 	$(srcroot)src/pages.c \
+ 	$(srcroot)src/peak_event.c \
++	$(srcroot)src/percpu_arena.c \
+ 	$(srcroot)src/prof.c \
+ 	$(srcroot)src/prof_data.c \
+ 	$(srcroot)src/prof_log.c \
+@@ -282,6 +283,7 @@ TESTS_UNIT := \
+ 	$(srcroot)test/unit/pack.c \
+ 	$(srcroot)test/unit/pages.c \
+ 	$(srcroot)test/unit/peak.c \
++	$(srcroot)test/unit/percpu_arena_map.c \
+ 	$(srcroot)test/unit/percpu_arena_resume.c \
+ 	$(srcroot)test/unit/ph.c \
+ 	$(srcroot)test/unit/prng.c \
+diff --git a/include/jemalloc/internal/arena.h b/include/jemalloc/internal/arena.h
+index 43692671..ed6546ff 100644
+--- a/include/jemalloc/internal/arena.h
++++ b/include/jemalloc/internal/arena.h
+@@ -33,29 +33,6 @@
+ /* Maximum length of the arena name. */
+ #define ARENA_NAME_LEN 32
+ 
+-typedef enum {
+-	percpu_arena_mode_names_base = 0, /* Used for options processing. */
+-
+-	/*
+-	 * *_uninit are used only during bootstrapping, and must correspond
+-	 * to initialized variant plus percpu_arena_mode_enabled_base.
+-	 */
+-	percpu_arena_uninit = 0,
+-	per_phycpu_arena_uninit = 1,
+-
+-	/* All non-disabled modes must come after percpu_arena_disabled. */
+-	percpu_arena_disabled = 2,
+-
+-	percpu_arena_mode_names_limit = 3, /* Used for options processing. */
+-	percpu_arena_mode_enabled_base = 3,
+-
+-	percpu_arena = 3,
+-	per_phycpu_arena = 4 /* Hyper threads share arena. */
+-} percpu_arena_mode_t;
+-
+-#define PERCPU_ARENA_ENABLED(m) ((m) >= percpu_arena_mode_enabled_base)
+-#define PERCPU_ARENA_DEFAULT percpu_arena_disabled
+-
+ /*
+  * When allocation_size >= oversize_threshold, use the dedicated huge arena
+  * (unless have explicitly spicified arena index).  0 disables the feature.
+@@ -180,9 +157,6 @@ struct arena_s {
+ extern ssize_t opt_dirty_decay_ms;
+ extern ssize_t opt_muzzy_decay_ms;
+ 
+-extern percpu_arena_mode_t opt_percpu_arena;
+-extern const char *const   percpu_arena_mode_names[];
+-
+ extern div_info_t arena_binind_div_info[SC_NBINS];
+ 
+ extern emap_t arena_emap_global;
+diff --git a/include/jemalloc/internal/arena_inlines.h b/include/jemalloc/internal/arena_inlines.h
+index f09c6491..aae2c3e6 100644
+--- a/include/jemalloc/internal/arena_inlines.h
++++ b/include/jemalloc/internal/arena_inlines.h
+@@ -12,6 +12,7 @@
+ #include "jemalloc/internal/jemalloc_internal_types.h"
+ #include "jemalloc/internal/large.h"
+ #include "jemalloc/internal/mutex.h"
++#include "jemalloc/internal/percpu_arena.h"
+ #include "jemalloc/internal/prof.h"
+ #include "jemalloc/internal/rtree.h"
+ #include "jemalloc/internal/safety_check.h"
+@@ -127,7 +128,7 @@ arena_choose_impl(tsd_t *tsd, arena_t *arena, bool internal) {
+ 	 */
+ 	if (have_percpu_arena && PERCPU_ARENA_ENABLED(opt_percpu_arena)
+ 	    && !internal
+-	    && (arena_ind_get(ret) < percpu_arena_ind_limit(opt_percpu_arena))
++	    && (arena_ind_get(ret) < percpu_arena_ind_limit())
+ 	    && (ret->last_thd != tsd_tsdn(tsd))) {
+ 		unsigned ind = percpu_arena_choose();
+ 		if (arena_ind_get(ret) != ind) {
+diff --git a/include/jemalloc/internal/jemalloc_internal_inlines_a.h b/include/jemalloc/internal/jemalloc_internal_inlines_a.h
+index 747fc79d..abbb10b2 100644
+--- a/include/jemalloc/internal/jemalloc_internal_inlines_a.h
++++ b/include/jemalloc/internal/jemalloc_internal_inlines_a.h
+@@ -12,48 +12,6 @@
+ #include "jemalloc/internal/tcache.h"
+ #include "jemalloc/internal/ticker.h"
+ 
+-JEMALLOC_ALWAYS_INLINE malloc_cpuid_t
+-malloc_getcpu(void) {
+-	assert(have_percpu_arena);
+-	return (malloc_cpuid_t)os_cpu_current();
+-}
+-
+-/* Return the chosen arena index based on current cpu. */
+-JEMALLOC_ALWAYS_INLINE unsigned
+-percpu_arena_choose(void) {
+-	assert(have_percpu_arena && PERCPU_ARENA_ENABLED(opt_percpu_arena));
+-
+-	malloc_cpuid_t cpuid = malloc_getcpu();
+-	assert(cpuid >= 0);
+-
+-	unsigned arena_ind;
+-	if ((opt_percpu_arena == percpu_arena)
+-	    || ((unsigned)cpuid < ncpus / 2)) {
+-		arena_ind = cpuid;
+-	} else {
+-		assert(opt_percpu_arena == per_phycpu_arena);
+-		/* Hyper threads on the same physical CPU share arena. */
+-		arena_ind = cpuid - ncpus / 2;
+-	}
+-
+-	return arena_ind;
+-}
+-
+-/* Return the limit of percpu auto arena range, i.e. arenas[0...ind_limit). */
+-JEMALLOC_ALWAYS_INLINE unsigned
+-percpu_arena_ind_limit(percpu_arena_mode_t mode) {
+-	assert(have_percpu_arena && PERCPU_ARENA_ENABLED(mode));
+-	if (mode == per_phycpu_arena && ncpus > 1) {
+-		if (ncpus % 2) {
+-			/* This likely means a misconfig. */
+-			return ncpus / 2 + 1;
+-		}
+-		return ncpus / 2;
+-	} else {
+-		return ncpus;
+-	}
+-}
+-
+ static inline arena_t *
+ arena_get(tsdn_t *tsdn, unsigned ind, bool init_if_missing) {
+ 	arena_t *ret;
+diff --git a/include/jemalloc/internal/os/cpu.h b/include/jemalloc/internal/os/cpu.h
+index 95f1cfcb..1b16f04f 100644
+--- a/include/jemalloc/internal/os/cpu.h
++++ b/include/jemalloc/internal/os/cpu.h
+@@ -17,7 +17,10 @@
+  */
+ 
+ /* Functions required for implementation in each backend. */
++/* CPU-count query failures fall back to one; this never returns zero. */
+ JEMALLOC_ALWAYS_INLINE unsigned os_cpu_ncpus(void);
++JEMALLOC_ALWAYS_INLINE unsigned os_cpu_affinity_cpus(unsigned *cpus,
++    unsigned max_cpus);
+ JEMALLOC_ALWAYS_INLINE bool os_cpu_count_is_deterministic(void);
+ JEMALLOC_ALWAYS_INLINE int os_cpu_current(void);
+ /*
+diff --git a/include/jemalloc/internal/os/darwin/cpu.h b/include/jemalloc/internal/os/darwin/cpu.h
+index 6aaa7804..b1918c00 100644
+--- a/include/jemalloc/internal/os/darwin/cpu.h
++++ b/include/jemalloc/internal/os/darwin/cpu.h
+@@ -21,35 +21,50 @@ os_cpu_ncpus(void) {
+ #ifdef CPU_COUNT
+ 	{
+ 		cpu_set_t set;
++		int err;
+ #	if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-		sched_getaffinity(0, sizeof(set), &set);
++		err = sched_getaffinity(0, sizeof(set), &set);
+ #	else
+-		pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
++		err = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+ #	endif
++		if (err != 0) {
++			return 1;
++		}
+ 		result = CPU_COUNT(&set);
+ 	}
+ #else
+ 	result = sysconf(_SC_NPROCESSORS_ONLN);
+ #endif
+-	return ((result == -1) ? 1 : (unsigned)result);
++	return result <= 0 ? 1 : (unsigned)result;
++}
++
++JEMALLOC_ALWAYS_INLINE unsigned
++os_cpu_affinity_cpus(unsigned *cpus, unsigned max_cpus) {
++	(void)cpus;
++	(void)max_cpus;
++	return 0;
+ }
+ 
+ JEMALLOC_ALWAYS_INLINE bool
+ os_cpu_count_is_deterministic(void) {
+ 	long cpu_onln = sysconf(_SC_NPROCESSORS_ONLN);
+ 	long cpu_conf = sysconf(_SC_NPROCESSORS_CONF);
+-	if (cpu_onln != cpu_conf) {
++	if (cpu_onln <= 0 || cpu_conf <= 0 || cpu_onln != cpu_conf) {
+ 		return false;
+ 	}
+ #	if defined(CPU_COUNT)
+ 	cpu_set_t set;
++	int err;
+ #		if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-	sched_getaffinity(0, sizeof(set), &set);
++	err = sched_getaffinity(0, sizeof(set), &set);
+ #		else  /* !JEMALLOC_HAVE_SCHED_SETAFFINITY */
+-	pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
++	err = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+ #		endif /* JEMALLOC_HAVE_SCHED_SETAFFINITY */
++	if (err != 0) {
++		return false;
++	}
+ 	long cpu_affinity = CPU_COUNT(&set);
+-	if (cpu_affinity != cpu_conf) {
++	if (cpu_affinity <= 0 || cpu_affinity != cpu_conf) {
+ 		return false;
+ 	}
+ #	endif         /* CPU_COUNT */
+diff --git a/include/jemalloc/internal/os/posix/cpu.h b/include/jemalloc/internal/os/posix/cpu.h
+index c6967d8e..f61f5c4c 100644
+--- a/include/jemalloc/internal/os/posix/cpu.h
++++ b/include/jemalloc/internal/os/posix/cpu.h
+@@ -24,17 +24,64 @@ os_cpu_ncpus(void) {
+ #	else
+ 		cpu_set_t set;
+ #	endif
++		int err;
+ #	if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-		sched_getaffinity(0, sizeof(set), &set);
++		err = sched_getaffinity(0, sizeof(set), &set);
+ #	else
+-		pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
++		err = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+ #	endif
++		if (err != 0) {
++			return 1;
++		}
+ 		result = CPU_COUNT(&set);
+ 	}
+ #else
+ 	result = sysconf(_SC_NPROCESSORS_ONLN);
+ #endif
+-	return ((result == -1) ? 1 : (unsigned)result);
++	return result <= 0 ? 1 : (unsigned)result;
++}
++
++/*
++ * Write up to max_cpus ids of the CPUs this thread is allowed to run on into
++ * cpus, in ascending order, and return how many were written.  Returns 0 if
++ * the mask is unavailable.  If the mask contains more than max_cpus CPUs,
++ * cpus contains the first max_cpus ids and max_cpus is returned.
++ */
++JEMALLOC_ALWAYS_INLINE unsigned
++os_cpu_affinity_cpus(unsigned *cpus, unsigned max_cpus) {
++#if defined(CPU_COUNT) && defined(CPU_ISSET)
++	if (max_cpus == 0) {
++		return 0;
++	}
++
++#	if defined(__FreeBSD__) || defined(__DragonFly__)
++	cpuset_t set;
++#	else
++	cpu_set_t set;
++#	endif
++	int err;
++#	if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
++	err = sched_getaffinity(0, sizeof(set), &set);
++#	else
++	err = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
++#	endif
++	if (err != 0) {
++		return 0;
++	}
++
++	unsigned n = 0;
++	/* The mask is a fixed-size bit set; it names no CPU beyond its width. */
++	for (unsigned cpu = 0; cpu < sizeof(set) * 8 && n < max_cpus; cpu++) {
++		if (CPU_ISSET(cpu, &set)) {
++			cpus[n++] = cpu;
++		}
++	}
++	return n;
++#else
++	(void)cpus;
++	(void)max_cpus;
++	return 0;
++#endif
+ }
+ 
+ /*
+@@ -48,7 +95,7 @@ JEMALLOC_ALWAYS_INLINE bool
+ os_cpu_count_is_deterministic(void) {
+ 	long cpu_onln = sysconf(_SC_NPROCESSORS_ONLN);
+ 	long cpu_conf = sysconf(_SC_NPROCESSORS_CONF);
+-	if (cpu_onln != cpu_conf) {
++	if (cpu_onln <= 0 || cpu_conf <= 0 || cpu_onln != cpu_conf) {
+ 		return false;
+ 	}
+ #	if defined(CPU_COUNT)
+@@ -57,13 +104,17 @@ os_cpu_count_is_deterministic(void) {
+ #		else
+ 	cpu_set_t set;
+ #		endif /* __FreeBSD__ */
++	int err;
+ #		if defined(JEMALLOC_HAVE_SCHED_SETAFFINITY)
+-	sched_getaffinity(0, sizeof(set), &set);
++	err = sched_getaffinity(0, sizeof(set), &set);
+ #		else  /* !JEMALLOC_HAVE_SCHED_SETAFFINITY */
+-	pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
++	err = pthread_getaffinity_np(pthread_self(), sizeof(set), &set);
+ #		endif /* JEMALLOC_HAVE_SCHED_SETAFFINITY */
++	if (err != 0) {
++		return false;
++	}
+ 	long cpu_affinity = CPU_COUNT(&set);
+-	if (cpu_affinity != cpu_conf) {
++	if (cpu_affinity <= 0 || cpu_affinity != cpu_conf) {
+ 		return false;
+ 	}
+ #	endif         /* CPU_COUNT */
+diff --git a/include/jemalloc/internal/os/windows/cpu.h b/include/jemalloc/internal/os/windows/cpu.h
+index b47563a7..ec8ab4b3 100644
+--- a/include/jemalloc/internal/os/windows/cpu.h
++++ b/include/jemalloc/internal/os/windows/cpu.h
+@@ -7,7 +7,15 @@ JEMALLOC_ALWAYS_INLINE unsigned
+ os_cpu_ncpus(void) {
+ 	SYSTEM_INFO si;
+ 	GetSystemInfo(&si);
+-	return (unsigned)si.dwNumberOfProcessors;
++	return si.dwNumberOfProcessors == 0 ? 1
++	                                    : (unsigned)si.dwNumberOfProcessors;
++}
++
++JEMALLOC_ALWAYS_INLINE unsigned
++os_cpu_affinity_cpus(unsigned *cpus, unsigned max_cpus) {
++	(void)cpus;
++	(void)max_cpus;
++	return 0;
+ }
+ 
+ JEMALLOC_ALWAYS_INLINE bool
+diff --git a/include/jemalloc/internal/percpu_arena.h b/include/jemalloc/internal/percpu_arena.h
+new file mode 100644
+index 00000000..daeda6ce
+--- /dev/null
++++ b/include/jemalloc/internal/percpu_arena.h
+@@ -0,0 +1,131 @@
++#ifndef JEMALLOC_INTERNAL_PERCPU_ARENA_H
++#define JEMALLOC_INTERNAL_PERCPU_ARENA_H
++
++#include "jemalloc/internal/jemalloc_preamble.h"
++#include "jemalloc/internal/assert.h"
++#include "jemalloc/internal/jemalloc_internal_types.h"
++#include "jemalloc/internal/os/cpu.h"
++#include "jemalloc/internal/util.h"
++
++/******************************************************************************/
++/* TYPES */
++/******************************************************************************/
++
++typedef enum {
++	percpu_arena_mode_names_base = 0, /* Used for options processing. */
++
++	/*
++	 * *_uninit are used only during bootstrapping, and must correspond
++	 * to initialized variant plus percpu_arena_mode_enabled_base.
++	 */
++	percpu_arena_uninit = 0,
++	per_phycpu_arena_uninit = 1,
++
++	/* All non-disabled modes must come after percpu_arena_disabled. */
++	percpu_arena_disabled = 2,
++
++	percpu_arena_mode_names_limit = 3, /* Used for options processing. */
++	percpu_arena_mode_enabled_base = 3,
++
++	percpu_arena = 3,
++	per_phycpu_arena = 4 /* Hyper threads share arena. */
++} percpu_arena_mode_t;
++
++#define PERCPU_ARENA_ENABLED(m) ((m) >= percpu_arena_mode_enabled_base)
++#define PERCPU_ARENA_DEFAULT percpu_arena_disabled
++
++/*
++ * Size of the CPU id -> arena index table.  os_cpu_current()'s CPU-register
++ * fallbacks mask with 0xfff, so 4096 entries cover every id they can produce.
++ * Other backends may return a larger id; percpu_arena_choose() handles those
++ * without indexing the table.
++ * The whole table is populated at boot; entries past the CPUs we know about
++ * wrap modulo the group count, so the read path needs no bounds handling
++ * beyond the range check against the table size.
++ */
++#define PERCPU_ARENA_MAX_CPUS 4096
++
++/******************************************************************************/
++/* EXTERNS */
++/******************************************************************************/
++
++extern percpu_arena_mode_t opt_percpu_arena;
++extern const char *const   percpu_arena_mode_names[];
++
++/*
++ * CPU id -> arena index.  Immutable once percpu_arena_boot() returns; the read
++ * path is lock-free and never revalidates, so a CPU coming online later keeps
++ * whatever entry boot gave it.
++ */
++extern uint16_t percpu_arena_map[PERCPU_ARENA_MAX_CPUS];
++/* Number of distinct arena indices the map produces.  <= narenas_auto. */
++extern unsigned percpu_arena_ngroups;
++
++/*
++ * Fill map[0, map_len) and *ngroups with the mode's CPU -> arena mapping.  If
++ * cpu_ids is non-NULL, the ncpus_mapped entries are the actual CPU ids in rank
++ * order; otherwise CPUs are assumed to be compactly numbered 0..n-1.  Pure:
++ * depends on nothing but its arguments, and is non-static so that the unit
++ * test can drive it with synthetic CPU counts.
++ */
++void percpu_arena_map_build(uint16_t *map, size_t map_len,
++    percpu_arena_mode_t mode, const unsigned *cpu_ids, unsigned ncpus_mapped,
++    unsigned *ngroups);
++
++/*
++ * Smallest narenas the mode can work with.  Consulted while narenas is still
++ * being sized, so it must not depend on the map.
++ */
++unsigned percpu_arena_min_narenas(percpu_arena_mode_t mode);
++
++/*
++ * Build the global map and set percpu_arena_ngroups.  Called once, from
++ * malloc_init_narenas() with narenas final and the mode in its *initialized*
++ * encoding (opt_percpu_arena is still uninit at that point).  Must run before
++ * the first percpu_arena_choose() / percpu_arena_ind_limit().
++ */
++void percpu_arena_boot(percpu_arena_mode_t mode, unsigned narenas);
++
++/******************************************************************************/
++/* INLINES */
++/******************************************************************************/
++
++JEMALLOC_ALWAYS_INLINE malloc_cpuid_t
++malloc_getcpu(void) {
++	assert(have_percpu_arena);
++	return (malloc_cpuid_t)os_cpu_current();
++}
++
++/* Return the chosen arena index based on current cpu. */
++JEMALLOC_ALWAYS_INLINE unsigned
++percpu_arena_choose(void) {
++	assert(have_percpu_arena && PERCPU_ARENA_ENABLED(opt_percpu_arena));
++	assert(percpu_arena_ngroups > 0);
++
++	malloc_cpuid_t cpuid = malloc_getcpu();
++	assert(cpuid >= 0);
++
++	unsigned cpu = (unsigned)cpuid;
++	if (unlikely(cpu >= PERCPU_ARENA_MAX_CPUS)) {
++		/*
++		 * Reachable only where sched_getcpu() reports an id the table
++		 * cannot hold, i.e. a kernel built for more than
++		 * PERCPU_ARENA_MAX_CPUS processors.  Keep the result in range
++		 * rather than indexing off the end of the table.
++		 */
++		return cpu % percpu_arena_ngroups;
++	}
++
++	return percpu_arena_map[cpu];
++}
++
++/* Return the limit of percpu auto arena range, i.e. arenas[0...ind_limit). */
++JEMALLOC_ALWAYS_INLINE unsigned
++percpu_arena_ind_limit(void) {
++	assert(have_percpu_arena
++	    && PERCPU_ARENA_ENABLED(opt_percpu_arena));
++	assert(percpu_arena_ngroups > 0);
++	return percpu_arena_ngroups;
++}
++
++#endif /* JEMALLOC_INTERNAL_PERCPU_ARENA_H */
+diff --git a/src/arena.c b/src/arena.c
+index f2678bfb..c7a9cdcc 100644
+--- a/src/arena.c
++++ b/src/arena.c
+@@ -28,14 +28,6 @@ JEMALLOC_DIAGNOSTIC_DISABLE_SPURIOUS
+ /******************************************************************************/
+ /* Data. */
+ 
+-/*
+- * Define names for both uninitialized and initialized phases, so that
+- * options and mallctl processing are straightforward.
+- */
+-const char *const percpu_arena_mode_names[] = {
+-    "percpu", "phycpu", "disabled", "percpu", "phycpu"};
+-percpu_arena_mode_t opt_percpu_arena = PERCPU_ARENA_DEFAULT;
+-
+ ssize_t opt_dirty_decay_ms = DIRTY_DECAY_MS_DEFAULT;
+ ssize_t opt_muzzy_decay_ms = MUZZY_DECAY_MS_DEFAULT;
+ 
+diff --git a/src/conf.c b/src/conf.c
+index 13a11768..2cd8f71c 100644
+--- a/src/conf.c
++++ b/src/conf.c
+@@ -13,6 +13,7 @@
+ #include "jemalloc/internal/malloc_io.h"
+ #include "jemalloc/internal/mutex.h"
+ #include "jemalloc/internal/nstime.h"
++#include "jemalloc/internal/percpu_arena.h"
+ #include "jemalloc/internal/prof.h"
+ #include "jemalloc/internal/san.h"
+ #include "jemalloc/internal/sc.h"
+diff --git a/src/ctl.c b/src/ctl.c
+index 533cbc96..6319afe2 100644
+--- a/src/ctl.c
++++ b/src/ctl.c
+@@ -2338,7 +2338,7 @@ thread_arena_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
+ 	}
+ 
+ 	if (have_percpu_arena && PERCPU_ARENA_ENABLED(opt_percpu_arena)) {
+-		if (newind < percpu_arena_ind_limit(opt_percpu_arena)) {
++		if (newind < percpu_arena_ind_limit()) {
+ 			/*
+ 			 * Setting thread.arena to an arena in the auto range
+ 			 * means "resume automatic per-CPU selection" rather than
+diff --git a/src/jemalloc_init.c b/src/jemalloc_init.c
+index 56be75ca..9e97f0e9 100644
+--- a/src/jemalloc_init.c
++++ b/src/jemalloc_init.c
+@@ -422,6 +422,8 @@ malloc_init_narenas(tsdn_t *tsdn) {
+ 				abort();
+ 			}
+ 		} else {
++			percpu_arena_mode_t initialized_mode =
++			    percpu_arena_as_initialized(opt_percpu_arena);
+ 			if (ncpus >= MALLOCX_ARENA_LIMIT) {
+ 				malloc_printf(
+ 				    "<jemalloc>: narenas w/ percpu"
+@@ -433,8 +435,7 @@ malloc_init_narenas(tsdn_t *tsdn) {
+ 				return true;
+ 			}
+ 			/* NB: opt_percpu_arena isn't fully initialized yet. */
+-			if (percpu_arena_as_initialized(opt_percpu_arena)
+-			        == per_phycpu_arena
++			if (initialized_mode == per_phycpu_arena
+ 			    && ncpus % 2 != 0) {
+ 				malloc_printf(
+ 				    "<jemalloc>: invalid "
+@@ -445,22 +446,12 @@ malloc_init_narenas(tsdn_t *tsdn) {
+ 				if (opt_abort)
+ 					abort();
+ 			}
+-			unsigned n = percpu_arena_ind_limit(
+-			    percpu_arena_as_initialized(opt_percpu_arena));
++			unsigned n = percpu_arena_min_narenas(initialized_mode);
+ 			if (opt_narenas < n) {
+ 				/*
+-				 * If narenas is specified with percpu_arena
+-				 * enabled, actual narenas is set as the greater
+-				 * of the two. percpu_arena_choose will be free
+-				 * to use any of the arenas based on CPU
+-				 * id. This is conservative (at a small cost)
+-				 * but ensures correctness.
+-				 *
+-				 * If for some reason the ncpus determined at
+-				 * boot is not the actual number (e.g. because
+-				 * of affinity setting from numactl), reserving
+-				 * narenas this way provides a workaround for
+-				 * percpu_arena.
++				 * The CPU-to-arena map targets n automatic arenas,
++				 * indexed [0, n).  Ensure that every target belongs
++				 * to the registered automatic arena range.
+ 				 */
+ 				opt_narenas = n;
+ 			}
+@@ -480,6 +471,16 @@ malloc_init_narenas(tsdn_t *tsdn) {
+ 		malloc_printf("<jemalloc>: Reducing narenas to limit (%d)\n",
+ 		    narenas_auto);
+ 	}
++	/*
++	 * Build the CPU -> arena map now that narenas is final.  The mode is
++	 * still in its uninit encoding, so no arena_choose() can reach the map
++	 * until malloc_init_percpu() promotes it.
++	 */
++	if (opt_percpu_arena != percpu_arena_disabled) {
++		percpu_arena_boot(percpu_arena_as_initialized(opt_percpu_arena),
++		    narenas_auto);
++	}
++
+ 	narenas_total_set(narenas_auto);
+ 	if (arena_init_huge(tsdn, arena_get(tsdn, 0, false))) {
+ 		narenas_total_inc();
+@@ -492,6 +493,8 @@ malloc_init_narenas(tsdn_t *tsdn) {
+ static void
+ malloc_init_percpu(void) {
+ 	opt_percpu_arena = percpu_arena_as_initialized(opt_percpu_arena);
++	assert(!PERCPU_ARENA_ENABLED(opt_percpu_arena)
++	    || percpu_arena_ngroups > 0);
+ }
+ 
+ static bool
+diff --git a/src/percpu_arena.c b/src/percpu_arena.c
+new file mode 100644
+index 00000000..836931dc
+--- /dev/null
++++ b/src/percpu_arena.c
+@@ -0,0 +1,125 @@
++#include "jemalloc/internal/jemalloc_preamble.h"
++
++#include "jemalloc/internal/jemalloc_internal_externs.h"
++#include "jemalloc/internal/percpu_arena.h"
++
++#include "jemalloc/internal/assert.h"
++
++/******************************************************************************/
++/* Data. */
++
++/*
++ * Define names for both uninitialized and initialized phases, so that
++ * options and mallctl processing are straightforward.
++ */
++const char *const percpu_arena_mode_names[] = {
++    "percpu", "phycpu", "disabled", "percpu", "phycpu"};
++percpu_arena_mode_t opt_percpu_arena = PERCPU_ARENA_DEFAULT;
++
++uint16_t percpu_arena_map[PERCPU_ARENA_MAX_CPUS];
++unsigned percpu_arena_ngroups;
++
++/******************************************************************************/
++
++/* How many distinct arenas the mode spreads ncpus_mapped CPUs over. */
++static unsigned
++percpu_arena_ngroups_for(percpu_arena_mode_t mode, unsigned ncpus_mapped) {
++	assert(PERCPU_ARENA_ENABLED(mode));
++	assert(ncpus_mapped > 0);
++
++	unsigned ngroups;
++	switch (mode) {
++	case percpu_arena:
++		ngroups = ncpus_mapped;
++		break;
++	case per_phycpu_arena:
++		/*
++		 * Hyper threads on the same physical CPU share an arena.  An
++		 * odd count likely means a misconfig; round up so that the
++		 * unpaired CPU still has a group of its own.
++		 */
++		ngroups = ncpus_mapped > 1
++		    ? ncpus_mapped / 2 + ncpus_mapped % 2
++		    : ncpus_mapped;
++		break;
++	default:
++		not_reached();
++	}
++
++	assert(ngroups < MALLOCX_ARENA_LIMIT);
++	return ngroups;
++}
++
++/* Which of those groups the CPU ranked cpu_pos in the mapped set falls in. */
++static unsigned
++percpu_arena_group_of(percpu_arena_mode_t mode, unsigned cpu_pos,
++    unsigned ncpus_mapped) {
++	switch (mode) {
++	case percpu_arena:
++		return cpu_pos;
++	case per_phycpu_arena:
++		return cpu_pos < ncpus_mapped / 2 ? cpu_pos
++		                                  : cpu_pos - ncpus_mapped / 2;
++	default:
++		not_reached();
++	}
++}
++
++unsigned
++percpu_arena_min_narenas(percpu_arena_mode_t mode) {
++	assert(ncpus > 0);
++	return percpu_arena_ngroups_for(mode, ncpus);
++}
++
++void
++percpu_arena_map_build(uint16_t *map, size_t map_len, percpu_arena_mode_t mode,
++    const unsigned *cpu_ids, unsigned ncpus_mapped, unsigned *ngroups) {
++	assert(map_len > 0);
++
++	unsigned n = percpu_arena_ngroups_for(mode, ncpus_mapped);
++
++	/*
++	 * CPU ids we know nothing about keep a bounded fallback.  If the
++	 * process later moves to a CPU that was not allowed at boot, the index
++	 * stays valid even though it may not preserve the affinity rank
++	 * mapping.
++	 */
++	for (size_t c = 0; c < map_len; c++) {
++		map[c] = (uint16_t)(c % n);
++	}
++
++	for (unsigned pos = 0; pos < ncpus_mapped; pos++) {
++		unsigned cpu = (cpu_ids != NULL) ? cpu_ids[pos] : pos;
++		if (cpu >= map_len) {
++			continue;
++		}
++		unsigned ind = percpu_arena_group_of(mode, pos, ncpus_mapped);
++		assert(ind < n);
++		map[cpu] = (uint16_t)ind;
++	}
++
++	*ngroups = n;
++}
++
++void
++percpu_arena_boot(percpu_arena_mode_t mode, unsigned narenas) {
++	assert(ncpus > 0);
++	assert(narenas > 0);
++
++	/*
++	 * Boot runs once, from malloc_init_hard() under init_lock, so a static
++	 * scratch buffer is safe and keeps this off the caller's stack.  It is
++	 * only ever touched when percpu arenas are enabled.
++	 */
++	static unsigned cpu_ids[PERCPU_ARENA_MAX_CPUS];
++	unsigned ncpu_ids =
++	    os_cpu_affinity_cpus(cpu_ids, PERCPU_ARENA_MAX_CPUS);
++	/* Only trust the mask if it accounts for every CPU we counted. */
++	const unsigned *map_cpu_ids = (ncpu_ids == ncpus) ? cpu_ids : NULL;
++
++	percpu_arena_map_build(percpu_arena_map, PERCPU_ARENA_MAX_CPUS, mode,
++	    map_cpu_ids, ncpus, &percpu_arena_ngroups);
++
++	assert(percpu_arena_ngroups > 0);
++	assert(percpu_arena_ngroups <= narenas);
++}
+diff --git a/test/unit/mallctl.c b/test/unit/mallctl.c
+index 8bad7d70..391d210f 100644
+--- a/test/unit/mallctl.c
++++ b/test/unit/mallctl.c
+@@ -769,7 +769,7 @@ TEST_BEGIN(test_thread_arena) {
+ 		expect_d_eq(mallctl("thread.arena", (void *)&old_arena_ind, &sz,
+ 		                NULL, 0),
+ 		    0, "Unexpected mallctl() failure");
+-		new_arena_ind = percpu_arena_ind_limit(opt_percpu_arena) - 1;
++		new_arena_ind = percpu_arena_ind_limit() - 1;
+ 		if (old_arena_ind != new_arena_ind) {
+ 			/*
+ 			 * Setting thread.arena to an index within the per-CPU
+diff --git a/test/unit/percpu_arena_map.c b/test/unit/percpu_arena_map.c
+new file mode 100644
+index 00000000..2f92f791
+--- /dev/null
++++ b/test/unit/percpu_arena_map.c
+@@ -0,0 +1,148 @@
++#include "test/jemalloc_test.h"
++
++/*
++ * Expected results for dense CPU IDs, kept separate from the map builder so
++ * that the table is checked against an independent implementation.
++ */
++static unsigned
++dense_cpu_ind_limit(percpu_arena_mode_t mode, unsigned ncpus_) {
++	if (mode == per_phycpu_arena && ncpus_ > 1) {
++		if (ncpus_ % 2) {
++			/* This likely means a misconfig. */
++			return ncpus_ / 2 + 1;
++		}
++		return ncpus_ / 2;
++	} else {
++		return ncpus_;
++	}
++}
++
++static unsigned
++dense_cpu_arena_ind(
++    percpu_arena_mode_t mode, unsigned ncpus_, unsigned cpuid) {
++	if (mode == percpu_arena || cpuid < ncpus_ / 2) {
++		return cpuid;
++	} else {
++		/* Hyper threads on the same physical CPU share arena. */
++		return cpuid - ncpus_ / 2;
++	}
++}
++
++static const unsigned test_ncpus[]
++    = {1, 2, 3, 4, 5, 7, 8, 64, 88, 176, 1023, 4094};
++#define NNCPUS (sizeof(test_ncpus) / sizeof(test_ncpus[0]))
++
++static uint16_t map[PERCPU_ARENA_MAX_CPUS];
++
++/*
++ * Invariants every mode owes its callers: every CPU id maps somewhere in range,
++ * and no arena below the group count is left unreachable.
++ */
++static void
++expect_map_well_formed(percpu_arena_mode_t mode, unsigned ncpus_,
++    unsigned ngroups) {
++	static bool seen[PERCPU_ARENA_MAX_CPUS];
++	const char *name = percpu_arena_mode_names[mode];
++
++	expect_u_gt(ngroups, 0, "Group count must be positive (%s, ncpus %u)",
++	    name, ncpus_);
++	expect_u_le(ngroups, ncpus_,
++	    "Group count must not exceed the CPU count (%s, ncpus %u)", name,
++	    ncpus_);
++
++	/*
++	 * An affinity-restricted process counts only the CPUs in its mask but
++	 * is still told the machine-wide CPU id, so ids at or above the count
++	 * are reachable and must still land on a real arena.
++	 */
++	for (unsigned cpu = 0; cpu < PERCPU_ARENA_MAX_CPUS; cpu++) {
++		expect_u_lt(map[cpu], ngroups,
++		    "Every CPU id must map into the group range (%s, ncpus %u, "
++		    "cpu %u)",
++		    name, ncpus_, cpu);
++	}
++
++	memset(seen, 0, sizeof(seen));
++	for (unsigned cpu = 0; cpu < ncpus_; cpu++) {
++		seen[map[cpu]] = true;
++	}
++	for (unsigned g = 0; g < ngroups; g++) {
++		expect_true(seen[g], "Arena %u is unreachable (%s, ncpus %u)", g,
++		    name, ncpus_);
++	}
++}
++
++TEST_BEGIN(test_dense_cpu_mappings) {
++	percpu_arena_mode_t modes[] = {percpu_arena, per_phycpu_arena};
++
++	for (unsigned m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
++		percpu_arena_mode_t mode = modes[m];
++		for (unsigned i = 0; i < NNCPUS; i++) {
++			unsigned n = test_ncpus[i];
++			unsigned ngroups;
++
++			percpu_arena_map_build(
++			    map, PERCPU_ARENA_MAX_CPUS, mode, NULL, n,
++			    &ngroups);
++
++			expect_u_eq(ngroups, dense_cpu_ind_limit(mode, n),
++			    "Group count differs from the dense CPU limit "
++			    "(mode %s, ncpus %u)",
++			    percpu_arena_mode_names[mode], n);
++
++			for (unsigned cpu = 0; cpu < n; cpu++) {
++				expect_u_eq(map[cpu],
++				    dense_cpu_arena_ind(mode, n, cpu),
++				    "Map differs from the dense CPU mapping "
++				    "(mode %s, ncpus %u, cpu %u)",
++				    percpu_arena_mode_names[mode], n, cpu);
++			}
++
++			expect_map_well_formed(mode, n, ngroups);
++		}
++	}
++}
++TEST_END
++
++TEST_BEGIN(test_min_narenas_by_mode) {
++	unsigned saved_ncpus = ncpus;
++
++	ncpus = 176;
++	expect_u_eq(percpu_arena_min_narenas(percpu_arena), 176,
++	    "percpu should require one arena per CPU");
++	expect_u_eq(percpu_arena_min_narenas(per_phycpu_arena), 88,
++	    "phycpu should require one arena per physical CPU");
++
++	ncpus = saved_ncpus;
++}
++TEST_END
++
++TEST_BEGIN(test_sparse_cpu_ids_use_affinity_rank) {
++	unsigned cpu_ids[] = {150, 154, 158, 162};
++	unsigned ngroups;
++
++	percpu_arena_map_build(map, PERCPU_ARENA_MAX_CPUS, percpu_arena,
++	    cpu_ids, 4, &ngroups);
++	expect_u_eq(ngroups, 4, "percpu should use one arena per allowed CPU");
++	expect_u_eq(map[150], 0, "First allowed CPU should use arena 0");
++	expect_u_eq(map[154], 1, "Second allowed CPU should use arena 1");
++	expect_u_eq(map[158], 2, "Third allowed CPU should use arena 2");
++	expect_u_eq(map[162], 3, "Fourth allowed CPU should use arena 3");
++
++	percpu_arena_map_build(map, PERCPU_ARENA_MAX_CPUS, per_phycpu_arena,
++	    cpu_ids, 4, &ngroups);
++	expect_u_eq(ngroups, 2, "phycpu should use half as many arenas");
++	expect_u_eq(map[150], 0, "First allowed CPU should use arena 0");
++	expect_u_eq(map[154], 1, "Second allowed CPU should use arena 1");
++	expect_u_eq(map[158], 0, "Third allowed CPU should share arena 0");
++	expect_u_eq(map[162], 1, "Fourth allowed CPU should share arena 1");
++}
++TEST_END
++
++int
++main(void) {
++	return test_no_reentrancy(
++	    test_min_narenas_by_mode,
++	    test_dense_cpu_mappings,
++	    test_sparse_cpu_ids_use_affinity_rank);
++}
+diff --git a/test/unit/percpu_arena_resume.c b/test/unit/percpu_arena_resume.c
+index 6023d3fa..ea7da541 100644
+--- a/test/unit/percpu_arena_resume.c
++++ b/test/unit/percpu_arena_resume.c
+@@ -10,7 +10,7 @@ TEST_BEGIN(test_thread_arena_resume_percpu) {
+ 	test_skip_if(!have_percpu_arena
+ 	    || !PERCPU_ARENA_ENABLED(opt_percpu_arena));
+ 
+-	unsigned limit = percpu_arena_ind_limit(opt_percpu_arena);
++	unsigned limit = percpu_arena_ind_limit();
+ 	/* Bypass the tcache so every allocation and free hits the arena. */
+ 	const int flags = MALLOCX_TCACHE_NONE;
+ 
