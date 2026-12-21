@@ -52,9 +52,7 @@ class VerticalBlockReader final : public TabletReader {
 public:
     VerticalBlockReader(RowSourcesBuffer* row_sources_buffer,
                         VerticalCompactionContextStats* context_stats = nullptr)
-            : _row_sources_buffer(row_sources_buffer), _context_stats(context_stats) {
-        _id = nextId++;
-    }
+            : _row_sources_buffer(row_sources_buffer), _context_stats(context_stats) {}
 
     ~VerticalBlockReader() override;
 
@@ -70,8 +68,6 @@ public:
     }
 
     std::vector<RowLocation> current_block_row_locations() { return _block_row_locations; }
-
-    static uint64_t nextId;
 
 private:
     friend class VerticalBlockReaderTestAccessor;
@@ -115,7 +111,6 @@ private:
                              const uint8_t* null_map, const RowBatch& batch, size_t dst_offset);
 
 private:
-    size_t _id;
     std::shared_ptr<RowwiseIterator> _vcollect_iter;
     IteratorRowRef _next_row {{}, -1, false};
 
