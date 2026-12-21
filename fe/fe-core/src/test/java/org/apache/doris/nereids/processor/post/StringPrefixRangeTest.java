@@ -130,6 +130,13 @@ class StringPrefixRangeTest {
     }
 
     @Test
+    void keepLikeForGramIndex() {
+        Mockito.when(table.hasGramIndex(key)).thenReturn(true);
+        check(new Like(slot, new VarcharLiteral("needle%")), "needle", "needlf", true);
+        check(new StartsWith(slot, new VarcharLiteral("needle")), "needle", "needlf", false);
+    }
+
+    @Test
     void preserveIndexChecksAndSkipUnorderedLayouts() {
         Expression like = new Like(slot, new VarcharLiteral("ab%"));
         Mockito.when(table.hasIndexOfType(IndexType.NGRAM_BF)).thenReturn(true);
