@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
@@ -28,6 +29,8 @@ import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Method;
 import java.net.URL;
@@ -520,4 +523,18 @@ public class PaimonCatalogFactoryTest {
         Assertions.assertEquals("dlf-vpc.cn-hangzhou.aliyuncs.com", hc.get("dlf.catalog.endpoint"));
     }
 
+
+    @ParameterizedTest
+    @ValueSource(strings = {"filesystem", "jdbc"})
+    public void warehouseSelectsOneHadoopConfiguration(String flavor) throws Exception {
+        String warehouse = "cosn://data/warehouse";
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.resolvedStorage = new ResolvedStorage("COS", "s3://data/warehouse",
+                Map.of("fs.s3a.endpoint", "cos"), Map.of(), path -> path);
+        try (PaimonConnector connector = new PaimonConnector(
+                Map.of("paimon.catalog.type", flavor, "warehouse", warehouse), context)) {
+            Assertions.assertEquals(Map.of("fs.s3a.endpoint", "cos"), connector.buildStorageHadoopConfig());
+            Assertions.assertEquals(warehouse, context.resolvedLocation);
+        }
+    }
 }

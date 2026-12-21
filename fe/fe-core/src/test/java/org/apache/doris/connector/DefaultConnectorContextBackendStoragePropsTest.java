@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
@@ -73,6 +75,36 @@ public class DefaultConnectorContextBackendStoragePropsTest {
         Assertions.assertNotNull(be.get("AWS_ENDPOINT"), "endpoint must be emitted as canonical AWS_ENDPOINT");
         Assertions.assertFalse(be.containsKey("oss.access_key"),
                 "the raw catalog alias must NOT survive to BE (that is the B-9 bug)");
+    }
+
+    @Test
+    public void mixedStoresResolveBeforeProjectingHadoopAndNativeKeys() throws Exception {
+        Map<String, String> raw = Map.of(
+                "oss.endpoint", "oss-cn-beijing.aliyuncs.com",
+                "oss.access_key", "oss-ak", "oss.secret_key", "oss-sk", "oss.session_token", "oss-token",
+                "cos.endpoint", "cos.ap-guangzhou.myqcloud.com",
+                "cos.access_key", "cos-ak", "cos.secret_key", "cos-sk");
+        Map<StorageTypeId, StorageAdapter> bindings = StorageAdapter.ofAll(raw).stream()
+                .collect(Collectors.toMap(StorageAdapter::getType, Function.identity()));
+        DefaultConnectorContext context = new DefaultConnectorContext("c", 1L, NOOP_AUTH, () -> bindings);
+        ResolvedStorage oss = context.resolveStorage("oss://warehouse/db/t").orElseThrow();
+        ResolvedStorage cos = context.resolveStorage("cosn://data/db/t").orElseThrow();
+        Assertions.assertTrue(context.hasMultipleObjectStores());
+        Assertions.assertEquals("COS", cos.getStorageId());
+        Assertions.assertEquals("s3://data/db/t", cos.getNormalizedLocation());
+        Assertions.assertEquals("s3://data/db/t/f", cos.normalizeScanUri("cosn://data/db/t/f"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> cos.normalizeScanUri("oss://data/db/t/f"));
+        Assertions.assertEquals("oss-cn-beijing.aliyuncs.com", oss.getBackendProperties().get("AWS_ENDPOINT"));
+        Assertions.assertEquals("cos.ap-guangzhou.myqcloud.com", cos.getHadoopProperties().get("fs.s3a.endpoint"));
+        Assertions.assertEquals("oss-ak", oss.getHadoopProperties().get("fs.s3a.access.key"));
+        Assertions.assertEquals("oss-token", oss.getBackendProperties().get("AWS_TOKEN"));
+        Assertions.assertEquals("cos-ak", cos.getBackendProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("cos-ak", cos.getHadoopProperties().get("fs.s3a.access.key"));
+        Assertions.assertFalse(cos.getBackendProperties().containsKey("AWS_TOKEN"));
+        Assertions.assertFalse(cos.getHadoopProperties().containsKey("fs.s3a.session.token"));
+        Assertions.assertEquals(oss.getBackendProperties(),
+                context.resolveStorage("oss://warehouse/db/t").orElseThrow().getBackendProperties());
+        Assertions.assertTrue(ossContext().resolveStorage("oss://warehouse/db/t").isEmpty());
     }
 
     @Test

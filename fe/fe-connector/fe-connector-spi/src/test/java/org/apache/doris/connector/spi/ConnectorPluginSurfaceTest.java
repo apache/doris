@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 51 adds portable partition snapshot fingerprints and restoration.
-        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+        // Major 52 adds location-specific storage resolution.
+        Assertions.assertEquals("52.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -125,6 +125,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorSecuritySurface.class,
             ConnectorContext.class,
             ConnectorStorageContext.class,
+            ResolvedStorage.class,
             ConnectorSession.class,
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,

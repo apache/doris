@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -158,23 +159,20 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     private final HudiCatalogProperties props;
     // Runs the metaClient-touching partition/snapshot work under the plugin UGI doAs + TCCL pin (see R4).
     private final HudiMetaClientExecutor metaClientExecutor;
-    // Canonical fs.s3a.*/hadoop.* storage config translated from the catalog's fe-filesystem StorageProperties,
-    // overlaid into the FE-side metaClient's Hadoop conf so its S3AFileSystem has object-store credentials (the
-    // raw s3.access_key/… aliases are not Hadoop keys). Empty in same-loader unit tests (which override
-    // getSchemaFromMetaClient or never touch S3). See HudiScanPlanProvider#storageHadoopConfig.
-    private final Map<String, String> storageHadoopConfig;
+    // Table paths are known only after HMS lookup. Never cache a merged set of object-store keys here.
+    private final ConnectorStorageContext storage;
 
     public HudiConnectorMetadata(HmsClient hmsClient, HudiCatalogProperties props,
             HudiMetaClientExecutor metaClientExecutor) {
-        this(hmsClient, props, metaClientExecutor, Collections.emptyMap());
+        this(hmsClient, props, metaClientExecutor, ConnectorStorageContext.NOOP);
     }
 
     public HudiConnectorMetadata(HmsClient hmsClient, HudiCatalogProperties props,
-            HudiMetaClientExecutor metaClientExecutor, Map<String, String> storageHadoopConfig) {
+            HudiMetaClientExecutor metaClientExecutor, ConnectorStorageContext storage) {
         this.hmsClient = hmsClient;
         this.props = props;
         this.metaClientExecutor = metaClientExecutor;
-        this.storageHadoopConfig = storageHadoopConfig;
+        this.storage = storage;
     }
 
     // ========== ConnectorSchemaOps ==========
@@ -314,8 +312,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             // set, so a filtered query lists exactly once (here) instead of there. parsePartitionValues handles
             // the positional layout ("2024/01") and the hive-style one a hive-sync table has.
             Listing listing = metaClientExecutor.execute(() -> {
-                HoodieTableMetaClient metaClient =
-                        HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), hudiHandle.getBasePath());
+                HoodieTableMetaClient metaClient = buildMetaClient(hudiHandle.getBasePath());
                 return new Listing(HudiScanPlanProvider.listAllPartitionPaths(metaClient), 0, null,
                         HudiScanPlanProvider.urlEncodePartitioning(metaClient));
             });
@@ -556,7 +553,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
         boolean useCompletionTime = INCR_STATE_TRANSITION_POLICY.equals(params.get(INCR_HOLLOW_POLICY_KEY));
         Optional<String> latestTime = metaClientExecutor.execute(() ->
                 HudiScanPlanProvider.latestCompletedInstantTime(
-                        HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), handle.getBasePath()),
+                        buildMetaClient(handle.getBasePath()),
                         useCompletionTime));
         String begin;
         String end;
@@ -832,8 +829,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
         // Byte-consistent with the scan's unpruned partition source (resolvePartitions ->
         // listAllPartitionPaths), which is the R2 prune-to-zero guard.
         Listing listing = metaClientExecutor.execute(() -> {
-            HoodieTableMetaClient metaClient =
-                    HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), handle.getBasePath());
+            HoodieTableMetaClient metaClient = buildMetaClient(handle.getBasePath());
             List<String> rawPaths = HudiScanPlanProvider.listAllPartitionPaths(metaClient);
             // Convert to epoch millis HERE, on the metaClient we already built: the partition info's
             // last-modified field is contractually epoch millis, and the timeline zone is only readable
@@ -1063,7 +1059,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     long latestInstant(HudiTableHandle handle) {
         return metaClientExecutor.execute(() ->
                 HudiScanPlanProvider.latestCompletedInstant(
-                        HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), handle.getBasePath())));
+                        buildMetaClient(handle.getBasePath())));
     }
 
     /**
@@ -1074,8 +1070,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
      */
     PartitionState latestPartitionState(HudiTableHandle handle) {
         return metaClientExecutor.execute(() -> {
-            HoodieTableMetaClient metaClient =
-                    HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), handle.getBasePath());
+            HoodieTableMetaClient metaClient = buildMetaClient(handle.getBasePath());
             return new PartitionState(HudiScanPlanProvider.instantToEpochMillis(
                     HudiScanPlanProvider.latestCompletedInstant(metaClient),
                     HudiScanPlanProvider.timelineZone(metaClient)),
@@ -1099,7 +1094,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             return false;
         }
         return metaClientExecutor.execute(() -> HudiScanPlanProvider.urlEncodePartitioning(
-                HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), handle.getBasePath())));
+                buildMetaClient(handle.getBasePath())));
     }
 
     private boolean useHiveSyncPartition() {
@@ -1149,8 +1144,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     List<ConnectorColumn> getSchemaFromMetaClient(String basePath, String queryInstant) {
         try {
             return metaClientExecutor.execute(() -> {
-                HoodieTableMetaClient metaClient =
-                        HudiScanPlanProvider.buildMetaClient(buildHadoopConf(), basePath);
+                HoodieTableMetaClient metaClient = buildMetaClient(basePath);
                 TableSchemaResolver schemaResolver = new TableSchemaResolver(metaClient);
                 if (queryInstant != null) {
                     // Reload so a recently-committed instant's schema file is readable, not a stale cached one
@@ -1338,20 +1332,9 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
         return "UNKNOWN";
     }
 
-    private Configuration buildHadoopConf() {
-        Configuration conf = new Configuration();
-        // Storage credentials (fs.s3a.* …) first so an inline user fs./dfs./hadoop. key still wins below; see
-        // storageHadoopConfig field. Without it the metaClient's S3AFileSystem cannot read hoodie.properties.
-        storageHadoopConfig.forEach(conf::set);
-        for (Map.Entry<String, String> entry : props.getRaw().entrySet()) {
-            String key = entry.getKey();
-            if (key.startsWith("hadoop.") || key.startsWith("fs.")
-                    || key.startsWith("dfs.") || key.startsWith("hive.")) {
-                conf.set(key, entry.getValue());
-            }
-        }
-        HudiConnector.enableFileSystemCache(conf);
-        return conf;
+    private HoodieTableMetaClient buildMetaClient(String basePath) {
+        Configuration conf = HudiScanPlanProvider.buildHadoopConf(storage, props.getRaw(), basePath);
+        return HudiScanPlanProvider.buildMetaClient(conf, basePath);
     }
 
     // ========== Partition pruning helpers ==========

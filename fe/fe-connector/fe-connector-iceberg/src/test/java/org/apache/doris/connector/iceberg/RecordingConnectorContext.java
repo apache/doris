@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
+import org.apache.doris.connector.spi.ResolvedStorage;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TFileType;
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RunnableFuture;
@@ -111,6 +113,20 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
      * seam both the scan and (design S3) the write path derive their BE-canonical static creds from via
      * {@code sp.toBackendProperties().toMap()} (default: none). */
     List<StorageProperties> storageProperties = Collections.emptyList();
+    ResolvedStorage resolvedStorage;
+    String resolvedLocation;
+
+    @Override
+    public Optional<ResolvedStorage> resolveStorage(String location) {
+        resolvedLocation = location;
+        return Optional.ofNullable(resolvedStorage);
+    }
+
+    @Override
+    public boolean hasMultipleObjectStores() {
+        return resolvedStorage != null;
+    }
+
 
     /** BE-canonical vended creds the fake returns from {@link #vendStorageCredentials} for a NON-EMPTY token
      * (an empty/null token -> empty result, mirroring {@code DefaultConnectorContext} — so a test can prove the
@@ -126,6 +142,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
     int newNormalizerCount;
     /** The vended token the connector passed to the most recent 2-arg {@link #normalizeStorageUri} (T09). */
     Map<String, String> lastVendedToken;
+    Map<String, String> lastCredentialRequest;
 
     /** BE file type the fake returns from {@link #getBackendFileType} (T06 iceberg write sink). */
     TFileType backendFileType = TFileType.FILE_S3;
@@ -190,6 +207,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         // Mirror DefaultConnectorContext: an empty/null token yields no overlay; a non-empty token yields the
         // configured BE-canonical creds. The real normalization (StorageProperties.createAll ->
         // getBackendPropertiesFromStorageMap) is covered by fe-core's DefaultConnectorContext tests.
+        lastCredentialRequest = rawVendedCredentials;
         return (rawVendedCredentials == null || rawVendedCredentials.isEmpty())
                 ? Collections.emptyMap() : vendedBeProps;
     }

@@ -17,19 +17,108 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ResolvedStorage;
+
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 class DorisHiveCatalogTest {
+
+    @Test
+    void selectsFileIOBeforeLoadingTableAndIsolatesManifestReads(@TempDir Path dir) throws Exception {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        TableMetadata table = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
+                dir.toUri().toString(), Map.of());
+        String metadata = Files.writeString(dir.resolve("v1.metadata.json"), TableMetadataParser.toJson(table))
+                .toUri().toString();
+        String manifest = Files.writeString(dir.resolve("manifest.avro"), "a").toUri().toString();
+        Configuration conf = new Configuration(false);
+        Map<String, String> old = Map.of("fs.s3a.session.token", "old", "fs.s3a.endpoint", "old-endpoint");
+        old.forEach(conf::set);
+        conf.set("dfs.nameservices", "shared");
+        ConnectorStorageContext storage = new ConnectorStorageContext() {
+            @Override
+            public boolean hasMultipleObjectStores() {
+                return true;
+            }
+
+            @Override
+            public Optional<ResolvedStorage> resolveStorage(String location) {
+                String binding = location.equals(metadata) ? "OSS" : "COS";
+                return Optional.of(new ResolvedStorage(binding, location, Map.of("fs.s3a.endpoint", binding),
+                        Map.of(), path -> path));
+            }
+        };
+        Map<String, String> options = new HashMap<>();
+        options.put(CatalogProperties.CATALOG_IMPL, DorisHiveCatalog.class.getName());
+        options.put(CatalogProperties.WAREHOUSE_LOCATION, dir.toUri().toString());
+        Configuration inputConf = LocationAwareFileIO.configure("hms", options, conf, storage, old,
+                Map.of("fs.s3a.connection.maximum", "42"));
+        try (DorisHiveCatalog catalog = (DorisHiveCatalog) DorisHiveCatalog.build("mixed", options, inputConf)) {
+            FileIO io = catalog.newTableOps(TableIdentifier.of("db", "t")).io();
+            HadoopInputFile first = (HadoopInputFile) io.newInputFile(metadata);
+            HadoopInputFile second = (HadoopInputFile) io.newInputFile(manifest, 1L);
+            Assertions.assertEquals("OSS", first.getConf().get("fs.s3a.endpoint"));
+            Assertions.assertEquals("COS", second.getConf().get("fs.s3a.endpoint"));
+            Assertions.assertEquals("42", second.getConf().get("fs.s3a.connection.maximum"));
+            Assertions.assertEquals("shared", second.getConf().get("dfs.nameservices"));
+            Assertions.assertNull(second.getConf().get("fs.s3a.session.token"));
+            Assertions.assertEquals("old", conf.get("fs.s3a.session.token"));
+            Assertions.assertEquals(table.uuid(), TableMetadataParser.read(io, metadata).uuid());
+            Assertions.assertSame(first.getConf(), ((HadoopInputFile) io.newInputFile(metadata)).getConf());
+        }
+        options.put(CatalogProperties.FILE_IO_IMPL, TrackingFileIO.class.getName());
+        Assertions.assertSame(conf, LocationAwareFileIO.configure("hms", options, conf, storage, old, Map.of()));
+        try (DorisHiveCatalog catalog = (DorisHiveCatalog) DorisHiveCatalog.build("custom", options, conf)) {
+            Assertions.assertInstanceOf(TrackingFileIO.class, catalog.newTableOps(TableIdentifier.of("db", "t")).io());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hadoop", "jdbc", "rest"})
+    void sdkRoutesStaticInputsAndKeepsRestVending(String flavor, @TempDir Path dir) throws Exception {
+        RecordingConnectorContext storage = new RecordingConnectorContext();
+        String location = Files.writeString(dir.resolve("manifest.avro"), "a").toUri().toString();
+        storage.resolvedStorage = new ResolvedStorage("COS", location,
+                Map.of("fs.s3a.endpoint", "cos"), Map.of(), path -> path);
+        Configuration conf = new Configuration(false);
+        Map<String, String> options = new HashMap<>();
+        Configuration input = LocationAwareFileIO.configure(flavor, options, conf, storage, Map.of(), Map.of());
+        try (FileIO io = CatalogUtil.loadFileIO(options.get(CatalogProperties.FILE_IO_IMPL), options, input)) {
+            HadoopInputFile file = (HadoopInputFile) io.newInputFile(location, 1L);
+            Assertions.assertEquals("cos", file.getConf().get("fs.s3a.endpoint"));
+            Assertions.assertEquals(location, storage.resolvedLocation);
+        }
+        Map<String, String> dynamic = new HashMap<>();
+        Assertions.assertSame(conf, LocationAwareFileIO.configure("rest", dynamic, conf, storage, Map.of(),
+                Map.of("iceberg.catalog.type", "rest", "iceberg.rest.vended-credentials-enabled", "true")));
+        Assertions.assertFalse(dynamic.containsKey(CatalogProperties.FILE_IO_IMPL));
+    }
 
     @Test
     void closesOwnedFileIOOnceAcrossRepeatedRetirement() throws Exception {
