@@ -145,14 +145,12 @@ ColumnWithTypeAndName ColumnWithTypeAndName::unnest_nullable(
 
     auto nested_type = assert_cast<const DataTypeNullable*, TypeCheckOnRelease::DISABLE>(type.get())
                                ->get_nested_type();
-    // Only replace NULL payloads when the nested column actually implements replace_column_null_data;
-    // otherwise a shared ColumnString/Array/Map/Struct would be deep-copied only to run a no-op.
-    // ColumnVariantV2 overrides replace_column_null_data without overriding
-    // support_replace_column_null_data (which also gates update_crc32c_batch_default_on_null).
-    const bool nested_supports_null_replace =
-            nullable_column.get_nested_column().support_replace_column_null_data() ||
-            nested_type->get_primitive_type() == TYPE_VARIANT;
-    if (replace_null_data_to_default && info.has_null && nested_supports_null_replace) {
+    // Skip the virtual checks for functions such as length(s) and for batches without NULLs.
+    // Do not clone shared strings or other columns whose replacement would be a no-op.
+    // ColumnVariantV2 implements replacement without opting into the CRC32C default-on-NULL path.
+    if (replace_null_data_to_default && info.has_null &&
+        (nullable_column.get_nested_column().support_replace_column_null_data() ||
+         nested_type->get_primitive_type() == TYPE_VARIANT)) {
         if (column->try_replace_null_payload_with_default_without_cow()) {
             return {get_nested_column(), nested_type, ""};
         }

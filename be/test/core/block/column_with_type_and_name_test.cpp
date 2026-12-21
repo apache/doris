@@ -182,6 +182,32 @@ TEST(ColumnWithTypeAndNameTest, unnest_const_nullable_with_shared_source_replace
     EXPECT_EQ(original_nullable_column.get_nested_column().get_int(0), 1);
 }
 
+TEST(ColumnWithTypeAndNameTest, unnest_nullable_skips_unneeded_type_checks) {
+    // A string column does not support replacement, so the Variant check would
+    // dispatch to get_primitive_type() if the wrapper probed it eagerly.
+    struct CountingStringType final : DataTypeString {
+        PrimitiveType get_primitive_type() const override {
+            ++calls;
+            return TYPE_STRING;
+        }
+        mutable int calls = 0;
+    };
+
+    auto type = std::make_shared<CountingStringType>();
+    auto nullable_type = std::make_shared<DataTypeNullable>(type);
+    for (bool has_null : {false, true}) {
+        auto values = ColumnHelper::create_column<DataTypeString>({"a", "b"});
+        auto mask = ColumnHelper::create_column<DataTypeUInt8>({false, has_null});
+        ColumnWithTypeAndName input {ColumnNullable::create(values, mask), nullable_type, "s"};
+        const auto info = input.get_nullable_column_info();
+        // Request replacement only on the clean batch. Neither case needs a probe.
+        type->calls = 0;
+        auto result = input.unnest_nullable(info, !has_null);
+        EXPECT_EQ(type->calls, 0) << "has_null=" << has_null;
+        EXPECT_EQ(result.column.get(), values.get());
+    }
+}
+
 TEST(ColumnWithTypeAndNameTest, unnest_nullable_skips_copy_when_nested_does_not_support_replace) {
     auto nullable_string_type =
             std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
