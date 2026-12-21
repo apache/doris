@@ -521,6 +521,44 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2LoadAfterDrain) {
     }
 }
 
+TEST_P(LargeDeleteBitmapTest, UrgentLoadDoesNotConflictWithLegacyJobRelease) {
+    constexpr int64_t table_id = 1001;
+    constexpr auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    DeleteBitmapUpdateLockPB lock;
+    lock.set_lock_id(compaction);
+    MowTabletJobPB job;
+    job.set_expiration(-1);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(meta_delete_bitmap_update_lock_key({instance_id_, table_id, -1}),
+             lock.SerializeAsString());
+    txn->put(mow_tablet_job_key({instance_id_, table_id, 1}), job.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    GetDeleteBitmapUpdateLockRequest load;
+    load.set_table_id(table_id);
+    load.set_lock_id(1200);
+    load.set_initiator(-1);
+    load.set_expiration(120);
+    load.set_urgent(true);
+    DeleteBitmapLockProtocol granted;
+    bool new_group = false;
+    std::string msg;
+    ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id_, load, DeleteBitmapUpdateLockPB::V1,
+                                         granted, new_group, msg),
+              MetaServiceCode::OK);
+    EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V1);
+
+    // The release only changes the job key. A range read by the Load would conflict.
+    std::unique_ptr<Transaction> release;
+    ASSERT_EQ(kv_->create_txn(&release), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(release_delete_bitmap_lock(*release, instance_id_, table_id, compaction, 1, msg),
+              MetaServiceCode::OK);
+    ASSERT_EQ(release->commit(), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+}
+
 TEST_P(LargeDeleteBitmapTest, LegacyReleaseConflictsWithOldV2Join) {
     if (!GetParam()) {
         GTEST_SKIP() << "MemTxnKv does not detect insertions into an empty range read";

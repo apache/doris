@@ -74,9 +74,12 @@ DeleteBitmapLockProtocol get_delete_bitmap_lock_target_protocol(const std::strin
     return protocol_from_allowlist(instance_id);
 }
 
-static bool is_v2_job_lock(const DeleteBitmapUpdateLockPB& lock) {
-    return lock.protocol_version() == DeleteBitmapUpdateLockPB::V2 &&
-           is_job_delete_bitmap_lock_id(lock.lock_id());
+// Mixed-version deployments keep the same allowlist until all MS and Recycler
+// processes honor the marker. Only older records can have holders in both places.
+static bool may_have_job_keys(const DeleteBitmapUpdateLockPB& lock) {
+    return is_job_delete_bitmap_lock_id(lock.lock_id()) &&
+           (!lock.has_protocol_version() ||
+            lock.protocol_version() == DeleteBitmapUpdateLockPB::V2);
 }
 
 static MetaServiceCode read_table_lock(Transaction& txn, const std::string& key,
@@ -99,7 +102,7 @@ static MetaServiceCode read_table_lock(Transaction& txn, const std::string& key,
         msg = "failed to parse DeleteBitmapUpdateLockPB";
         return MetaServiceCode::PROTOBUF_PARSE_ERR;
     }
-    if (lock.has_protocol_version() && is_v2_job_lock(lock) && !lock.initiators().empty()) {
+    if (lock.has_protocol_version() && may_have_job_keys(lock) && !lock.initiators().empty()) {
         msg = "V2 delete bitmap job lock contains table-level initiators";
         return MetaServiceCode::PROTOBUF_PARSE_ERR;
     }
@@ -110,23 +113,10 @@ static bool expired(int64_t expiration, int64_t now) {
     return expiration > 0 && expiration < now;
 }
 
-enum class V2JobGroupState { UNCHECKED, DRAINED, ACTIVE };
-
-// A completed drain check already removed expired keys individually. A range
-// clear is only needed to revoke preempted or potentially orphaned jobs.
-static bool should_clear_job_keys(V2JobGroupState state, const DeleteBitmapUpdateLockPB& previous,
-                                  bool new_v2_job_group) {
-    return state != V2JobGroupState::DRAINED && (is_v2_job_lock(previous) || new_v2_job_group);
-}
-
 static MetaServiceCode check_and_clean_v2_job_group(Transaction& txn,
                                                     const std::string& instance_id,
-                                                    int64_t table_id, int64_t now,
-                                                    V2JobGroupState& state, std::string& msg) {
-    // A legacy holder lookup may have already checked the range in this transaction.
-    if (state != V2JobGroupState::UNCHECKED) {
-        return MetaServiceCode::OK;
-    }
+                                                    int64_t table_id, int64_t now, bool& drained,
+                                                    std::string& msg) {
     auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
     RangeGetOptions options {.batch_limit = 1};
     std::vector<std::string> expired_keys;
@@ -146,7 +136,7 @@ static MetaServiceCode check_and_clean_v2_job_group(Transaction& txn,
                 return MetaServiceCode::PROTOBUF_PARSE_ERR;
             }
             if (!expired(job.expiration(), now)) {
-                state = V2JobGroupState::ACTIVE;
+                drained = false;
                 return MetaServiceCode::OK;
             }
             // A later page may still have a live holder. A join must only write its own key.
@@ -156,7 +146,7 @@ static MetaServiceCode check_and_clean_v2_job_group(Transaction& txn,
             for (const auto& key : expired_keys) {
                 txn.remove(key);
             }
-            state = V2JobGroupState::DRAINED;
+            drained = true;
             return MetaServiceCode::OK;
         }
         if (iter->size() == 0) {
@@ -166,37 +156,6 @@ static MetaServiceCode check_and_clean_v2_job_group(Transaction& txn,
         begin = iter->next_begin_key();
         options.batch_limit = RangeGetOptions {}.batch_limit;
     }
-}
-
-// An old V2 join could add a job key to a V1 header without changing the
-// inline holders. Never stamp a single protocol over two live groups.
-static MetaServiceCode resolve_unmarked_lock(Transaction& txn, const std::string& instance_id,
-                                             int64_t table_id, DeleteBitmapUpdateLockPB& lock,
-                                             int64_t now, bool can_preempt, V2JobGroupState& jobs,
-                                             std::string& msg) {
-    // Both legacy Load protocols store the holder inline.
-    if (!is_job_delete_bitmap_lock_id(lock.lock_id())) {
-        lock.set_protocol_version(DeleteBitmapUpdateLockPB::V1);
-        return MetaServiceCode::OK;
-    }
-    if (lock.initiators().empty()) {
-        lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
-        return MetaServiceCode::OK;
-    }
-    auto code = check_and_clean_v2_job_group(txn, instance_id, table_id, now, jobs, msg);
-    if (code != MetaServiceCode::OK) {
-        return code;
-    }
-    if (jobs != V2JobGroupState::ACTIVE) {
-        lock.set_protocol_version(DeleteBitmapUpdateLockPB::V1);
-        return MetaServiceCode::OK;
-    }
-    if (!expired(lock.expiration(), now) && !can_preempt) {
-        msg = "legacy delete bitmap lock has both inline and per-job holders";
-        return MetaServiceCode::LOCK_CONFLICT;
-    }
-    lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
-    return MetaServiceCode::OK;
 }
 
 MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& instance_id,
@@ -223,74 +182,67 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         txn.put(mow_tablet_job_key({instance_id, table_id, initiator}), job.SerializeAsString());
     };
 
-    auto protocol = target_protocol;
-    auto v2_jobs = V2JobGroupState::UNCHECKED;
-    const bool unmarked = code == MetaServiceCode::OK && !lock.has_protocol_version();
-    if (code == MetaServiceCode::OK) {
-        const bool same_lock_id = lock.lock_id() == lock_id;
-        const bool can_preempt =
-                request.urgent() && lock.lock_id() != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
-        if (unmarked) {
-            code = resolve_unmarked_lock(txn, instance_id, table_id, lock, now, can_preempt,
-                                         v2_jobs, msg);
+    const bool same_lock = lock.lock_id() == lock_id;
+    const bool can_preempt =
+            request.urgent() && lock.lock_id() != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
+    const bool inline_active = !lock.initiators().empty() && !expired(lock.expiration(), now);
+    const auto conflict = [&] {
+        msg = fmt::format(
+                "already locked by lock_id={}, request lock_id={}, table_id={}, initiator={}",
+                lock.lock_id(), lock_id, table_id, initiator);
+        return MetaServiceCode::LOCK_CONFLICT;
+    };
+    if (inline_active && !same_lock && !can_preempt) {
+        return conflict();
+    }
+
+    // Urgent Load revokes all legacy holders. Only a recorded protocol must
+    // be retained on takeover until its last holder has gone.
+    const auto current =
+            can_preempt && !lock.has_protocol_version() ? target_protocol : lock.protocol_version();
+    granted_protocol = inline_active ? current : target_protocol;
+    new_v2_job_group = false;
+    bool jobs_drained = false;
+    if (may_have_job_keys(lock)) {
+        const auto join = [&] {
+            put_job_lock();
+            granted_protocol = DeleteBitmapUpdateLockPB::V2;
+            return MetaServiceCode::OK;
+        };
+        // The common V2 join reads only the table header and writes one job key.
+        if (same_lock && lock.initiators().empty() &&
+            target_protocol == DeleteBitmapUpdateLockPB::V2) {
+            return join();
+        }
+        if (!can_preempt || current != target_protocol) {
+            code = check_and_clean_v2_job_group(txn, instance_id, table_id, now, jobs_drained, msg);
             if (code != MetaServiceCode::OK) {
                 return code;
             }
         }
-        const auto current_protocol = lock.protocol_version();
-        bool drained = false;
-        if (is_v2_job_lock(lock)) {
-            // A matching target needs no probe for a join or urgent takeover.
-            if (current_protocol != target_protocol || (!same_lock_id && !can_preempt)) {
-                code = check_and_clean_v2_job_group(txn, instance_id, table_id, now, v2_jobs, msg);
-                if (code != MetaServiceCode::OK) {
-                    return code;
-                }
-            }
-            drained = v2_jobs == V2JobGroupState::DRAINED;
-            if (!drained && same_lock_id) {
-                // Only a mixed legacy header can still have expired inline holders.
+        if (!jobs_drained) {
+            if (can_preempt) {
+                granted_protocol = current;
+            } else if (!same_lock || inline_active) {
+                return conflict();
+            } else {
+                // A legacy header may still contain expired V1 holders.
                 if (!lock.initiators().empty()) {
                     lock.clear_initiators();
-                    lock.clear_protocol_version();
                     txn.put(key, lock.SerializeAsString());
                 }
-                put_job_lock();
-                granted_protocol = current_protocol;
-                new_v2_job_group = false;
-                return MetaServiceCode::OK;
-            }
-        } else {
-            drained = expired(lock.expiration(), now) || lock.initiators().empty();
-        }
-
-        // Urgent takeover revokes every legacy holder, so a previously
-        // unmarked header can also start with the configured protocol.
-        if (drained || (unmarked && can_preempt)) {
-            lock.clear_initiators();
-        } else {
-            // An active marked lock keeps its protocol, including during urgent takeover.
-            protocol = current_protocol;
-            if (can_preempt) {
-                lock.clear_initiators();
-            } else if (!same_lock_id) {
-                granted_protocol = current_protocol;
-                msg = fmt::format(
-                        "already locked by lock_id={}, request lock_id={}, table_id={}, "
-                        "initiator={}, use_version={}",
-                        lock.lock_id(), lock_id, table_id, initiator,
-                        delete_bitmap_lock_protocol_name(current_protocol));
-                return MetaServiceCode::LOCK_CONFLICT;
+                return join();
             }
         }
     }
 
-    // This path writes the table key to create a lock, replace a drained or
-    // preempted lock, or update an existing V1 or load lock.
-    granted_protocol = protocol;
-    new_v2_job_group =
-            protocol == DeleteBitmapUpdateLockPB::V2 && is_job_delete_bitmap_lock_id(lock_id);
-    if (should_clear_job_keys(v2_jobs, lock, new_v2_job_group)) {
+    // Write the header for a new lock, takeover or inline renewal.
+    if (!inline_active || can_preempt) {
+        lock.clear_initiators();
+    }
+    new_v2_job_group = granted_protocol == DeleteBitmapUpdateLockPB::V2 &&
+                       is_job_delete_bitmap_lock_id(lock_id);
+    if (!jobs_drained && (may_have_job_keys(lock) || new_v2_job_group)) {
         const auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
         txn.remove(begin, end);
     }
@@ -299,47 +251,11 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
     } else if (std::ranges::find(lock.initiators(), initiator) == lock.initiators().end()) {
         lock.add_initiators(initiator);
     }
-
     lock.set_lock_id(lock_id);
     lock.set_expiration(now + request.expiration());
-    // Old MS processes can still join using the configured layout. Do not
-    // stamp an incompatible version on a live legacy group during rollout.
-    if (unmarked && granted_protocol != target_protocol) {
-        lock.clear_protocol_version();
-    } else {
+    // An old MS can still join an unmarked lock using the rollout configuration.
+    if (granted_protocol == target_protocol) {
         lock.set_protocol_version(granted_protocol);
-    }
-    txn.put(key, lock.SerializeAsString());
-    return MetaServiceCode::OK;
-}
-
-// Removing the last inline holder must not orphan jobs registered by an old V2 MS.
-// Only unmarked headers can contain both layouts.
-static MetaServiceCode release_unmarked_inline_holder(
-        Transaction& txn, const std::string& instance_id, int64_t table_id, int64_t initiator,
-        const std::string& key, DeleteBitmapUpdateLockPB& lock, std::string& msg) {
-    // A retry under another configuration may have registered the same holder twice.
-    const auto job_key = mow_tablet_job_key({instance_id, table_id, initiator});
-    std::string value;
-    auto err = txn.get(job_key, &value);
-    if (err == TxnErrorCode::TXN_OK) {
-        txn.remove(job_key);
-    } else if (err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
-        msg = fmt::format("failed to read legacy job lock, err={}", err);
-        return cast_as<ErrCategory::READ>(err);
-    }
-    if (lock.initiators().empty()) {
-        const auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
-        std::unique_ptr<RangeGetIterator> iter;
-        err = txn.get(begin, end, &iter, RangeGetOptions {.batch_limit = 1});
-        if (err != TxnErrorCode::TXN_OK) {
-            msg = fmt::format("failed to check remaining job locks, err={}", err);
-            return cast_as<ErrCategory::READ>(err);
-        }
-        if (!iter->has_next() && !iter->more()) {
-            txn.remove(key);
-            return MetaServiceCode::OK;
-        }
     }
     txn.put(key, lock.SerializeAsString());
     return MetaServiceCode::OK;
@@ -363,55 +279,57 @@ static MetaServiceCode validate_holder(Transaction& txn, const std::string& inst
         msg = fmt::format("delete bitmap lock id not match, locked by lock_id={}", lock.lock_id());
         return MetaServiceCode::LOCK_EXPIRED;
     }
-    // An unmarked job can have holders in either layout. Resolve this initiator
-    // independently so both groups can finish while new grants wait.
     auto* holders = lock.mutable_initiators();
     const auto holder = std::ranges::find(*holders, initiator);
-    const bool is_job = is_job_delete_bitmap_lock_id(lock_id);
-    auto holder_protocol = lock.protocol_version();
-    if (!lock.has_protocol_version()) {
-        holder_protocol = is_job && holder == holders->end() ? DeleteBitmapUpdateLockPB::V2
-                                                             : DeleteBitmapUpdateLockPB::V1;
+    const bool inline_holder = holder != holders->end();
+    bool remove_table_lock = release && inline_holder && holders->size() == 1;
+    if (remove_table_lock && may_have_job_keys(lock)) {
+        // A pre-upgrade V2 join may have left a live job alongside the last
+        // inline holder. Protect the header against concurrent joins as well.
+        const auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
+        std::unique_ptr<RangeGetIterator> iter;
+        auto err = txn.get(begin, end, &iter, RangeGetOptions {.batch_limit = 1});
+        if (err != TxnErrorCode::TXN_OK) {
+            msg = fmt::format("failed to check remaining job locks, err={}", err);
+            return cast_as<ErrCategory::READ>(err);
+        }
+        remove_table_lock = !iter->has_next() && !iter->more();
     }
-    if (protocol && protocol->has_value() && **protocol != holder_protocol) {
-        msg = "delete bitmap lock protocol changed";
-        return MetaServiceCode::LOCK_EXPIRED;
-    }
-    if (is_job && holder_protocol == DeleteBitmapUpdateLockPB::V2) {
+
+    // A legacy retry could have registered this initiator in both locations.
+    // Checking either copy is sufficient, but release must remove both.
+    bool job_holder = false;
+    if (may_have_job_keys(lock) && (!inline_holder || (release && !remove_table_lock))) {
         const auto job_key = mow_tablet_job_key({instance_id, table_id, initiator});
         std::string value;
         const auto err = txn.get(job_key, &value);
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            msg = fmt::format("lock initiator {} not exist", initiator);
-            return MetaServiceCode::LOCK_EXPIRED;
-        }
-        if (err != TxnErrorCode::TXN_OK) {
+        if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
             msg = fmt::format("failed to read delete bitmap job lock, err={}", err);
             return cast_as<ErrCategory::READ>(err);
         }
-        if (release) {
+        job_holder = err == TxnErrorCode::TXN_OK;
+        if (release && job_holder) {
             txn.remove(job_key);
         }
-    } else {
-        if (holder == holders->end()) {
-            msg = fmt::format("lock initiator {} not exist", initiator);
-            return MetaServiceCode::LOCK_EXPIRED;
-        }
-        if (release) {
-            holders->erase(holder);
-            if (is_job && !lock.has_protocol_version()) {
-                return release_unmarked_inline_holder(txn, instance_id, table_id, initiator, key,
-                                                      lock, msg);
-            }
-            if (holders->empty()) {
-                txn.remove(key);
-            } else {
-                txn.put(key, lock.SerializeAsString());
-            }
-        }
+    }
+    if (!inline_holder && !job_holder) {
+        msg = fmt::format("lock initiator {} not exist", initiator);
+        return MetaServiceCode::LOCK_EXPIRED;
     }
     if (protocol) {
-        *protocol = holder_protocol;
+        // For unmarked inline holders protocol_version() defaults to V1.
+        const auto actual = inline_holder ? lock.protocol_version() : DeleteBitmapUpdateLockPB::V2;
+        if (protocol->has_value() && **protocol != actual) {
+            msg = "delete bitmap lock protocol changed";
+            return MetaServiceCode::LOCK_EXPIRED;
+        }
+        *protocol = actual;
+    }
+    if (remove_table_lock) {
+        txn.remove(key);
+    } else if (release && inline_holder) {
+        holders->erase(holder);
+        txn.put(key, lock.SerializeAsString());
     }
     return MetaServiceCode::OK;
 }

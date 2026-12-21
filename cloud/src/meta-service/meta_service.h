@@ -412,8 +412,6 @@ public:
     std::pair<MetaServiceCode, std::string> fix_tablet_db_id(const std::string& instance_id,
                                                              int64_t tablet_id, int64_t db_id);
 
-    void get_delete_bitmap_lock_version(std::string& use_version, std::string& instance_id);
-
     void begin_snapshot(::google::protobuf::RpcController* controller,
                         const BeginSnapshotRequest* request, BeginSnapshotResponse* response,
                         ::google::protobuf::Closure* done) override;
@@ -983,10 +981,6 @@ public:
                          const GetSchemaDictRequest* request, GetSchemaDictResponse* response,
                          ::google::protobuf::Closure* done) override {
         call_impl(&cloud::MetaService::get_schema_dict, controller, request, response, done);
-    }
-
-    void get_delete_bitmap_lock_version(std::string& use_version, std::string& instance_id) {
-        impl_->get_delete_bitmap_lock_version(use_version, instance_id);
     }
 
     void begin_snapshot(::google::protobuf::RpcController* controller,

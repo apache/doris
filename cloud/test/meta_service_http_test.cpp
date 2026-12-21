@@ -49,6 +49,7 @@
 #include "common/logging.h"
 #include "common/util.h"
 #include "cpp/sync_point.h"
+#include "meta-service/delete_bitmap_lock.h"
 #include "meta-service/meta_service.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
@@ -2486,17 +2487,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
 
             ASSERT_EQ(status_code, 200);
             ASSERT_EQ(config::delete_bitmap_lock_v2_white_list, "warehouse2;warehouse3");
-            auto& meta_service = ctx.meta_service_;
-            std::string use_version = "";
-            std::string instance_id = "warehouse1";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v1");
-            instance_id = "warehouse2";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v2");
-            instance_id = "warehouse3";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v2");
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse1"),
+                      DeleteBitmapUpdateLockPB::V1);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse2"),
+                      DeleteBitmapUpdateLockPB::V2);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                      DeleteBitmapUpdateLockPB::V2);
             config::Properties props;
             ASSERT_TRUE(props.load(config::custom_conf_path.c_str(), true));
             {
@@ -2506,15 +2502,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
                                                  white_list, &new_val_set));
                 ASSERT_TRUE(new_val_set);
                 ASSERT_EQ(white_list, "warehouse2;warehouse3");
-                instance_id = "warehouse1";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v1");
-                instance_id = "warehouse2";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
-                instance_id = "warehouse3";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse1"),
+                          DeleteBitmapUpdateLockPB::V1);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse2"),
+                          DeleteBitmapUpdateLockPB::V2);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                          DeleteBitmapUpdateLockPB::V2);
             }
         }
         //resend config will rewrite it
@@ -2523,17 +2516,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
                     "update_config", "configs=delete_bitmap_lock_v2_white_list=''&persist=true");
             ASSERT_EQ(status_code, 200);
             ASSERT_EQ(config::delete_bitmap_lock_v2_white_list, "''");
-            auto& meta_service = ctx.meta_service_;
-            std::string use_version = "";
-            std::string instance_id = "warehouse1";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v1");
-            instance_id = "warehouse2";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v1");
-            instance_id = "warehouse3";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v1");
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse1"),
+                      DeleteBitmapUpdateLockPB::V1);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse2"),
+                      DeleteBitmapUpdateLockPB::V1);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                      DeleteBitmapUpdateLockPB::V1);
         }
         {
             auto [status_code, content] =
@@ -2542,17 +2530,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
                                            "warehouse4;warehouse5&persist=true");
             ASSERT_EQ(status_code, 200);
             ASSERT_EQ(config::delete_bitmap_lock_v2_white_list, "warehouse4;warehouse5");
-            auto& meta_service = ctx.meta_service_;
-            std::string use_version = "";
-            std::string instance_id = "warehouse3";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v1");
-            instance_id = "warehouse4";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v2");
-            instance_id = "warehouse5";
-            meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-            ASSERT_EQ(use_version, "v2");
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                      DeleteBitmapUpdateLockPB::V1);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse4"),
+                      DeleteBitmapUpdateLockPB::V2);
+            ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse5"),
+                      DeleteBitmapUpdateLockPB::V2);
             config::Properties props;
             ASSERT_TRUE(props.load(config::custom_conf_path.c_str(), true));
             {
@@ -2562,15 +2545,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
                                                  white_list, &new_val_set));
                 ASSERT_TRUE(new_val_set);
                 ASSERT_EQ(white_list, "warehouse4;warehouse5");
-                instance_id = "warehouse3";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v1");
-                instance_id = "warehouse4";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
-                instance_id = "warehouse5";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                          DeleteBitmapUpdateLockPB::V1);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse4"),
+                          DeleteBitmapUpdateLockPB::V2);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse5"),
+                          DeleteBitmapUpdateLockPB::V2);
             }
         }
         {
@@ -2612,17 +2592,12 @@ TEST(MetaServiceHttpTest, UpdateConfig) {
                                                  white_list, &new_val_set));
                 ASSERT_TRUE(new_val_set);
                 ASSERT_EQ(white_list, "warehouse4;warehouse5");
-                auto& meta_service = ctx.meta_service_;
-                std::string use_version = "";
-                std::string instance_id = "warehouse3";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v1");
-                instance_id = "warehouse4";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
-                instance_id = "warehouse5";
-                meta_service->get_delete_bitmap_lock_version(use_version, instance_id);
-                ASSERT_EQ(use_version, "v2");
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse3"),
+                          DeleteBitmapUpdateLockPB::V1);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse4"),
+                          DeleteBitmapUpdateLockPB::V2);
+                ASSERT_EQ(get_delete_bitmap_lock_target_protocol("warehouse5"),
+                          DeleteBitmapUpdateLockPB::V2);
             }
         }
         std::filesystem::remove(config::custom_conf_path);

@@ -3699,12 +3699,6 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
     }
 }
 
-void MetaServiceImpl::get_delete_bitmap_lock_version(std::string& use_version,
-                                                     std::string& instance_id) {
-    use_version =
-            delete_bitmap_lock_protocol_name(get_delete_bitmap_lock_target_protocol(instance_id));
-}
-
 static bool remove_pending_delete_bitmap(MetaServiceCode& code, std::string& msg,
                                          std::stringstream& ss, std::unique_ptr<Transaction>& txn,
                                          std::string& instance_id, int64_t tablet_id) {
