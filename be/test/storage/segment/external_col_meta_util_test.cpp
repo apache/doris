@@ -500,7 +500,8 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     PathInData("v1.parent.child").to_protobuf(child->mutable_column_path_info(), root_uid);
     child->set_none_null_size(42);
 
-    std::string file_path = make_test_file_path("variant_ext_meta_limiter.bin");
+    const test::ScopedTempDirectory dir("variant_ext_meta_limiter");
+    const auto file_path = dir.path() / "variant_ext_meta_limiter.bin";
     io::FileWriterPtr fw;
     auto fs = io::global_local_filesystem();
     Status st = fs->create_file(file_path, &fw);
