@@ -101,7 +101,9 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     @Test
     void testDisabledByDefaultAndKeepsScanFilters() {
         Assertions.assertFalse(new SessionVariable().enableRuntimeFilterOnExchange);
+        Assertions.assertTrue(connectContext.getSessionVariable().toThrift().isEnableRuntimeFilterOnExchange());
         connectContext.getSessionVariable().enableRuntimeFilterOnExchange = false;
+        Assertions.assertFalse(connectContext.getSessionVariable().toThrift().isEnableRuntimeFilterOnExchange());
         TranslatedPlan plan = translate(SHUFFLE_JOIN);
         Assertions.assertEquals(1, plan.filters.getLegacyFilters().size());
         Assertions.assertTrue(plan.exchangeTargets().isEmpty());

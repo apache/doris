@@ -6202,6 +6202,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setProfileLevel(getProfileLevel());
         tResult.setEnableRuntimeFilterPartitionPrune(enableRuntimeFilterPartitionPrune);
         tResult.setEnableRuntimeFilterBucketPrune(enableRuntimeFilterBucketPrune);
+        tResult.setEnableRuntimeFilterOnExchange(enableRuntimeFilterOnExchange);
 
         tResult.setMinimumOperatorMemoryRequiredKb(minimumOperatorMemoryRequiredKB);
         tResult.setExchangeMultiBlocksByteSize(exchangeMultiBlocksByteSize);
