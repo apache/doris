@@ -27,6 +27,7 @@ import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileReader;
@@ -34,6 +35,9 @@ import java.io.IOException;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -557,9 +561,11 @@ public class ConfigBase {
         }
         Properties props = new Properties();
         String auditPolicy;
+        String persistedHttpToken = null;
         try (FileReader fr = new FileReader(file)) {
             props.load(fr);
             auditPolicy = props.getProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON);
+            persistedHttpToken = props.getProperty("http_token");
         } catch (IllegalArgumentException e) {
             if (!resetPersist) {
                 throw e;
@@ -573,6 +579,9 @@ public class ConfigBase {
             props.clear();
             if (auditPolicy != null) {
                 props.setProperty(QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON, auditPolicy);
+            }
+            if (persistedHttpToken != null) {
+                props.setProperty("http_token", persistedHttpToken);
             }
         }
 
@@ -612,9 +621,11 @@ public class ConfigBase {
         try (FileReader fr = new FileReader(confFile)) {
             merged.load(fr);
         }
-        if (!Strings.isNullOrEmpty(customConfFile) && new File(customConfFile).exists()) {
-            try (FileReader fr = new FileReader(customConfFile)) {
-                merged.load(fr);
+        if (!Strings.isNullOrEmpty(customConfFile)) {
+            try (BufferedReader br = Files.newBufferedReader(Paths.get(customConfFile))) {
+                merged.load(br);
+            } catch (NoSuchFileException e) {
+                // Optional custom overlay does not exist.
             }
         }
         String raw = merged.getProperty(key);

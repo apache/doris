@@ -529,11 +529,16 @@ bool read_effective_string_config(const std::string& key, std::string* value, bo
         !props.load(base_path.c_str(), true)) {
         return false;
     }
-    if (!custom_path.empty() && custom_path != base_path &&
-        std::filesystem::exists(custom_path, ec)) {
-        if (!std::filesystem::is_regular_file(custom_path, ec) ||
-            !props.load(custom_path.c_str(), true)) {
+    if (!custom_path.empty() && custom_path != base_path) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
             return false;
+        }
+        if (custom_exists) {
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
+                !props.load(custom_path.c_str(), true)) {
+                return false;
+            }
         }
     }
 

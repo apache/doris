@@ -2931,11 +2931,16 @@ Status read_effective_string_config(const std::string& key, std::string* value, 
         !props.load(base_path.c_str(), true)) {
         return Status::InternalError("Failed to read base config file");
     }
-    if (!custom_path.empty() && custom_path != base_path &&
-        std::filesystem::exists(custom_path, ec)) {
-        if (!std::filesystem::is_regular_file(custom_path, ec) ||
-            !props.load(custom_path.c_str(), true)) {
-            return Status::InternalError("Failed to read custom config file");
+    if (!custom_path.empty() && custom_path != base_path) {
+        bool custom_exists = std::filesystem::exists(custom_path, ec);
+        if (ec) {
+            return Status::InternalError("Failed to stat custom config file");
+        }
+        if (custom_exists) {
+            if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
+                !props.load(custom_path.c_str(), true)) {
+                return Status::InternalError("Failed to read custom config file");
+            }
         }
     }
 

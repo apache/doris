@@ -162,10 +162,12 @@ public class RotateHttpTokenActionTest {
         Assertions.assertTrue(HttpTokenManager.getInstance().verify("token-B"));
         Assertions.assertFalse(HttpTokenManager.getInstance().verify("token-base"));
 
-        // Generic config update blocked and dump masked.
+        // Generic config update blocked, dump masked, and resetPersist preserves overlay http_token.
         Assertions.assertThrows(ConfigException.class,
                 () -> ConfigBase.setMutableConfig("http_token", "bypassed"));
         Assertions.assertEquals(ConfigBase.SENSITIVE_CONF_MASK, ConfigBase.dump().get("http_token"));
+        ConfigBase.persistConfig(Collections.emptyMap(), true);
+        Assertions.assertEquals("token-B", ConfigBase.readEffectiveConfigValue("http_token"));
 
         // Idempotent retry preserves deadline; exact expiry boundary for A.
         fakeNowMs.addAndGet(1000L * 1000L);

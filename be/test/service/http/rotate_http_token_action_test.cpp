@@ -24,6 +24,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -88,6 +89,11 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
     std::string old_token = config::http_token;
     bool old_all_auth = config::enable_all_http_auth;
     int32_t old_be_port = config::be_port;
+    auto* old_full_conf_map = config::full_conf_map;
+    std::map<std::string, std::string> local_conf_map;
+    if (config::full_conf_map == nullptr) {
+        config::full_conf_map = &local_conf_map;
+    }
 
     Defer restore {[&]() {
         config::set_base_conf_path(old_base_path);
@@ -95,6 +101,7 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
         config::http_token = old_token;
         config::enable_all_http_auth = old_all_auth;
         config::be_port = old_be_port;
+        config::full_conf_map = old_full_conf_map;
         HttpTokenManager::instance().reset_for_test(old_token);
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
@@ -177,16 +184,14 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
 
     // Generic config update blocked and get_config_info masks http_token.
     EXPECT_FALSE(config::set_config("http_token", "bypassed").ok());
-    if (config::full_conf_map != nullptr) {
-        bool found_masked = false;
-        for (const auto& row : config::get_config_info()) {
-            if (!row.empty() && row[0] == "http_token") {
-                EXPECT_EQ(row[2], "******");
-                found_masked = true;
-            }
+    bool found_masked = false;
+    for (const auto& row : config::get_config_info()) {
+        if (!row.empty() && row[0] == "http_token") {
+            EXPECT_EQ(row[2], "******");
+            found_masked = true;
         }
-        EXPECT_TRUE(found_masked);
     }
+    EXPECT_TRUE(found_masked);
 
     // Idempotent retry preserves deadline; exact expiry boundary for A.
     fake_now_ms.fetch_add(1000 * 1000);
