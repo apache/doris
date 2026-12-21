@@ -92,6 +92,9 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+        for (Expression conjunct : generate.getConjuncts()) {
+            exprCollector.collect(conjunct);
+        }
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);

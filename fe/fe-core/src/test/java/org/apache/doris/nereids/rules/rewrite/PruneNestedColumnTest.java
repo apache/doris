@@ -41,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
@@ -56,6 +57,7 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.TableFunctionNode;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ArrayListMultimap;
@@ -210,6 +212,14 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         createTable("create table upper_case_tbl(\n"
                 + "  id int,\n"
                 + "  S struct<City: string, Zip: int>\n"
+                + ") properties ('replication_num'='1')");
+
+        createTable("create table unnest_struct_tbl(\n"
+                + "  id int,\n"
+                + "  a array<struct<v: int, w: int, z: int>>,\n"
+                + "  arr_int array<int>,\n"
+                + "  s struct<f1: int, f2: int, f3: int>,\n"
+                + "  m map<int, struct<v: int, w: int, z: int>>\n"
                 + ") properties ('replication_num'='1')");
 
         connectContext.getSessionVariable().setDisableNereidsRules(RuleType.PRUNE_EMPTY_PARTITION.name());
@@ -1162,6 +1172,72 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testJoinUnnestPreservesPredicatesWhenElementPruned() throws Exception {
+        String childPredicateSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on id = 2";
+        assertColumn(childPredicateSql,
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+        PhysicalGenerate<?> childPredicateGenerate = assertGenerateConjunctsPreserved(childPredicateSql, 1);
+        Assertions.assertTrue(
+                childPredicateGenerate.getConjuncts().get(0).getInputSlots().stream()
+                        .anyMatch(slot -> slot.getName().equalsIgnoreCase("id")),
+                "conjuncts=" + childPredicateGenerate.getConjuncts());
+
+        String projectedGeneratedFieldSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on x.v = 8";
+        assertColumn(projectedGeneratedFieldSql,
+                "array<struct<v:int>>",
+                ImmutableList.of(path("a", "*", "v")),
+                ImmutableList.of());
+        PhysicalGenerate<?> projectedFieldGenerate = assertGenerateConjunctsPreserved(projectedGeneratedFieldSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT>",
+                projectedFieldGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+    }
+
+    @Test
+    public void testJoinUnnestCollectsPredicateOnlyGeneratedFields() throws Exception {
+        String predicateOnlyFieldSql = "select x.v from unnest_struct_tbl join unnest(a) u(x) on x.w = 2";
+        assertColumn(predicateOnlyFieldSql,
+                "array<struct<v:int,w:int>>",
+                ImmutableList.of(path("a", "*", "v"), path("a", "*", "w")),
+                ImmutableList.of());
+        PhysicalGenerate<?> predicateOnlyGenerate = assertGenerateConjunctsPreserved(predicateOnlyFieldSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT,w:INT>",
+                predicateOnlyGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+
+        String leftJoinUnnestSql = "select x.v from unnest_struct_tbl left join unnest(a) u(x) on x.w = 2";
+        assertColumn(leftJoinUnnestSql,
+                "array<struct<v:int,w:int>>",
+                ImmutableList.of(path("a", "*", "v"), path("a", "*", "w")),
+                ImmutableList.of());
+        PhysicalGenerate<?> leftJoinGenerate = assertGenerateConjunctsPreserved(leftJoinUnnestSql, 1);
+        Assertions.assertEquals("STRUCT<v:INT,w:INT>",
+                leftJoinGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+
+        String mapUnnestSql = "select v.v from unnest_struct_tbl join unnest(m) u(k, v) on k = 1 and v.w = 2";
+        assertColumn(mapUnnestSql,
+                "map<int,struct<v:int,w:int>>",
+                ImmutableList.of(path("m", "KEYS"), path("m", "VALUES", "v"), path("m", "VALUES", "w")),
+                ImmutableList.of());
+        assertGenerateConjunctsPreserved(mapUnnestSql, 2);
+    }
+
+    @Test
+    public void testJoinUnnestRewritesChildNestedSlotInConjunct() throws Exception {
+        String childStructPredicateOnlySql =
+                "select s.f1, x from unnest_struct_tbl join unnest(arr_int) u(x) on s.f2 = 2";
+        assertColumns(childStructPredicateOnlySql,
+                ImmutableList.of(
+                        Triple.of("array<int>", ImmutableList.of(path("arr_int", "*")), ImmutableList.of()),
+                        Triple.of("struct<f1:int,f2:int>",
+                                ImmutableList.of(path("s", "f1"), path("s", "f2")),
+                                ImmutableList.of())));
+        PhysicalGenerate<?> childStructGenerate = assertGenerateConjunctsPreserved(childStructPredicateOnlySql, 1);
+        Assertions.assertEquals("STRUCT<f1:INT,f2:INT>",
+                childStructGenerate.getConjuncts().get(0).getInputSlots().iterator().next().getDataType().toSql());
+    }
+
+    @Test
     public void testExplodeMap() throws Exception {
         assertColumn("select 100 from tbl lateral view explode_map(s.data[1]) t as item",
                 "struct<data:array<map<int,struct<a:int,b:double>>>>",
@@ -1783,6 +1859,33 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 "expected TRY_CAST -> " + expectTargetType + " in the physical plan, but found " + casts);
         Assertions.assertFalse(casts.contains("Cast -> " + expectTargetType),
                 "TRY_CAST was downgraded to a plain CAST: " + casts);
+    }
+
+    private PhysicalGenerate<?> assertGenerateConjunctsPreserved(String sql, int expectedConjunctCount)
+            throws Exception {
+        NereidsPlanner planner = (NereidsPlanner) executeNereidsSql(sql).planner();
+        PhysicalPlan physicalPlan = planner.getPhysicalPlan();
+        List<PhysicalGenerate<?>> generates = new ArrayList<>();
+        physicalPlan.foreachUp(plan -> {
+            if (plan instanceof PhysicalGenerate) {
+                generates.add((PhysicalGenerate<?>) plan);
+            }
+        });
+        Assertions.assertEquals(1, generates.size(), "expected one PhysicalGenerate in plan for: " + sql);
+        PhysicalGenerate<?> generate = generates.get(0);
+        Assertions.assertEquals(expectedConjunctCount, generate.getConjuncts().size(),
+                "unexpected PhysicalGenerate conjuncts: " + generate.getConjuncts());
+
+        List<TableFunctionNode> tableFunctionNodes = new ArrayList<>();
+        for (PlanFragment fragment : planner.getFragments()) {
+            tableFunctionNodes.addAll(
+                    fragment.getPlanRoot().collectInCurrentFragment(TableFunctionNode.class::isInstance));
+        }
+        Assertions.assertEquals(1, tableFunctionNodes.size(),
+                "expected one TableFunctionNode in fragments for: " + sql);
+        Assertions.assertEquals(expectedConjunctCount, tableFunctionNodes.get(0).getExpandConjuncts().size(),
+                "unexpected TableFunctionNode expand conjuncts: " + tableFunctionNodes.get(0).getExpandConjuncts());
+        return generate;
     }
 
     private void assertAllAccessPathsContain(String sql, List<ColumnAccessPath> expectContainAllAccessPaths,
