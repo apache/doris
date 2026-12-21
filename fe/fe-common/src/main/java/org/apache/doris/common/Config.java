@@ -1835,6 +1835,23 @@ public class Config extends ConfigBase {
             "The time without grpc read activity before sending a keepalive ping" })
     public static int grpc_keep_alive_second = 10;
 
+    @ConfField(mutable = true, callback = PositiveGrpcConnectTimeoutConfHandler.class, description = "FE to BE gRPC "
+            + "TCP connect timeout in milliseconds (positive). An address nobody answers, such as the old IP of a "
+            + "recreated BE Pod, otherwise holds every RPC on the channel for Netty's default of 30 seconds. "
+            + "Applies to channels created afterwards.")
+    public static volatile int grpc_connect_timeout_ms = 5000;
+
+    public static class PositiveGrpcConnectTimeoutConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int parsedValue = Integer.parseInt(value.trim());
+            if (parsedValue <= 0) {
+                throw new ConfigException(field.getName() + " must be greater than 0");
+            }
+            field.setInt(null, parsedValue);
+        }
+    }
+
     /**
      * Used to set minimal number of replication per tablet.
      */

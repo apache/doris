@@ -210,7 +210,7 @@ public class SqlModeHelper {
         return combineModeSet;
     }
 
-    // Parsing an audit template uses its preparation mode without changing the live session.
+    // Keep parsing independent of the caller's session, including nested parses and SET_VAR hints.
     private static final ThreadLocal<Long> MODE_OVERRIDE = new ThreadLocal<>();
 
     /** Run a parser with the specified SQL mode, restoring any enclosing override. */
