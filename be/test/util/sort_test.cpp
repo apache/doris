@@ -20,14 +20,19 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 #include <type_traits>
 #include <vector>
+
+#include "common/compare.h"
 
 namespace doris::util_sort_test {
 
@@ -123,6 +128,37 @@ TEST(UtilSortTest, MatchesStdSortTriviallyCopyable) {
             ASSERT_EQ(c, d) << "size=" << n << " pattern=" << static_cast<int>(pattern)
                             << " (reverse comparator)";
         }
+    }
+}
+
+TEST(UtilSortTest, FloatingLessPreservesNaNAndFiniteValues) {
+    const auto check_type = []<typename T>() {
+        using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        std::vector<T> values = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, nan,
+                                 12, 13, 14, 15, 16, 17, 18, 19, 20, 0};
+        const std::vector<T> expected = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
+                                         12, 13, 14, 15, 16, 17, 18, 19, 20, nan};
+        doris::Less<T> less;
+        doris::sort(values.begin(), values.end(), less);
+        EXPECT_TRUE(std::is_sorted(values.begin(), values.end(), less));
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(std::bit_cast<Bits>(expected[i]), std::bit_cast<Bits>(values[i])) << i;
+        }
+    };
+    check_type.template operator()<float>();
+    check_type.template operator()<double>();
+}
+
+TEST(UtilSortTest, ReversedDisjointHalves) {
+    for (size_t n = 2; n <= 64; ++n) {
+        std::vector<uint32_t> expected(n);
+        std::iota(expected.begin(), expected.end(), 0);
+        auto values = expected;
+        // At n = 22 every backward merge step takes from the left half [11, 21].
+        std::ranges::rotate(values, values.begin() + n / 2);
+        doris::sort(values.begin(), values.end());
+        EXPECT_EQ(expected, values) << "size=" << n;
     }
 }
 

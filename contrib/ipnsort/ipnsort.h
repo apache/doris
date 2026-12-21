@@ -334,13 +334,13 @@ inline void merge_up(const T *& left_src, const T *& right_src, T *& dst, F & is
 }
 
 template <typename T, typename F>
-inline void merge_down(const T *& left_src, const T *& right_src, T *& dst, F & is_less)
+inline void merge_down(const T *& left_end, const T *& right_end, T *& dst, F & is_less)
 {
-    bool is_l = !is_less(*right_src, *left_src);
-    const T * src = is_l ? right_src : left_src;
-    bit_copy(dst, src);
-    right_src -= static_cast<std::size_t>(is_l);
-    left_src -= static_cast<std::size_t>(!is_l);
+    bool take_right = !is_less(right_end[-1], left_end[-1]);
+    const T * end = take_right ? right_end : left_end;
+    bit_copy(dst, &end[-1]);
+    right_end -= static_cast<std::size_t>(take_right);
+    left_end -= static_cast<std::size_t>(!take_right);
     dst -= 1;
 }
 
@@ -352,29 +352,22 @@ inline void bidirectional_merge(const T * src, std::size_t len, T * dst, F & is_
     const T * left = src;
     const T * right = src + len_div_2;
     T * d = dst;
-    const T * left_rev = src + len_div_2 - 1;
-    const T * right_rev = src + len - 1;
+    // Exclusive ends keep the cursor at src when the backward merge consumes the entire left half.
+    const T * left_end = src + len_div_2;
+    const T * right_end = src + len;
     T * dst_rev = dst + len - 1;
 
     for (std::size_t i = 0; i < len_div_2; ++i)
     {
         merge_up(left, right, d, is_less);
-        merge_down(left_rev, right_rev, dst_rev, is_less);
+        merge_down(left_end, right_end, dst_rev, is_less);
     }
 
-    const T * left_end = left_rev + 1;
-    const T * right_end = right_rev + 1;
     if (len % 2 != 0)
     {
-        bool left_nonempty = left < left_end;
-        const T * last_src = left_nonempty ? left : right;
+        const T * last_src = left < left_end ? left : right;
         bit_copy(d, last_src);
-        left += static_cast<std::size_t>(left_nonempty);
-        right += static_cast<std::size_t>(!left_nonempty);
     }
-    // If (left != left_end || right != right_end) the comparator is not a strict weak ordering;
-    // dst is a valid permutation regardless, so we don't abort (matching pdqsort tolerance).
-    (void)left_end; (void)right_end;
 }
 
 template <typename T, typename F>

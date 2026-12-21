@@ -697,7 +697,7 @@ public:
 
     uint64_t get_digest(uint64_t seed) override {
         std::vector<ElementType> elems(_set.begin(), _set.end());
-        doris::sort(elems.begin(), elems.end());
+        doris::sort(elems.begin(), elems.end(), doris::Less<ElementType> {});
         if constexpr (std::is_same_v<ElementType, bool>) {
             for (bool v : elems) {
                 seed = HashUtil::crc_hash64(&v, sizeof(v), seed);
