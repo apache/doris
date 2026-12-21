@@ -241,13 +241,24 @@ public class TVFTableSink extends DataSink {
         if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE
                 && StringUtils.isNotBlank(filePath) && !HIERARCHICAL_SCHEME.matcher(filePath).lookingAt()) {
             String defaultFs = backendConnectProps.get("fs.defaultFS");
-            if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")
+            // The native writer strips the root before Hadoop parses the remaining path.
+            // A leading // would turn the first directory into an authority.
+            if (StringUtils.isNotBlank(defaultFs) && filePath.startsWith("//")) {
+                filePath = "/" + StringUtils.stripStart(filePath, "/");
+            }
+            if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://")
                     && adapter.getSpiProperties().getSupportedSchemes().contains("hdfs")) {
-                // Parse only the root to preserve IPv6 brackets. HDFS ignores any path in its
-                // default URI. The BE must strip exactly the same root that FE cleanup uses.
-                String root = HadoopClientOptions.defaultFsFromUri(URI.create(defaultFs));
-                backendConnectProps.put("fs.defaultFS", root);
-                return Location.of(root).resolve(filePath).uri();
+                URI uri = URI.create(defaultFs);
+                // HDFS ignores directories in its default URI. Use the same root for cleanup
+                // and both writer configurations, preserving an existing root-only slash.
+                if (uri.getRawAuthority() != null && uri.getPath().length() > 1) {
+                    defaultFs = HadoopClientOptions.defaultFsFromUri(uri);
+                    backendConnectProps.put("fs.defaultFS", defaultFs);
+                }
+                // Whole-URI encoding would turn the IPv6 brackets into path characters.
+                if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")) {
+                    return Location.of(defaultFs).resolve(filePath).uri();
+                }
             }
             if (StringUtils.isNotBlank(defaultFs)) {
                 filePath = Location.of(defaultFs).resolve(filePath).uri();
