@@ -29,6 +29,7 @@
 #include <thread>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_utils.h"
@@ -51,6 +52,18 @@
 #include "util/defer_op.h"
 
 namespace doris {
+
+TEST(DependencyTest, RejectNullTaskRegardlessOfReadiness) {
+    auto dep = Dependency::create_shared(1, 1, "test");
+    ASSERT_FALSE(dep->ready());
+    EXPECT_THROW(static_cast<void>(dep->is_blocked_by(nullptr)), Exception);
+    EXPECT_TRUE(dep->_blocked_task.empty());
+
+    dep->set_ready();
+    ASSERT_TRUE(dep->ready());
+    EXPECT_THROW(static_cast<void>(dep->is_blocked_by(nullptr)), Exception);
+    EXPECT_TRUE(dep->_blocked_task.empty());
+}
 
 static void empty_function(RuntimeState*, Status*) {}
 

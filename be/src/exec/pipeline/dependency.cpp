@@ -56,14 +56,18 @@ void Dependency::set_ready() {
 }
 
 Dependency* Dependency::is_blocked_by(std::shared_ptr<PipelineTask> task) {
-    std::unique_lock<std::mutex> lc(_task_lock);
-    auto ready = _ready.load();
-    if (!ready && task) {
-        _add_block_task(task);
-        start_watcher();
-        THROW_IF_ERROR(task->blocked(this, lc));
+    if (!task) [[unlikely]] {
+        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                        "Dependency::is_blocked_by requires a non-null task for {}", _name);
     }
-    return ready ? nullptr : this;
+    std::unique_lock<std::mutex> lc(_task_lock);
+    if (ready()) {
+        return nullptr;
+    }
+    _add_block_task(task);
+    start_watcher();
+    THROW_IF_ERROR(task->blocked(this, lc));
+    return this;
 }
 
 std::string Dependency::debug_string(int indentation_level) {
@@ -129,7 +133,7 @@ void RuntimeFilterTimerQueue::start() {
                 if (it.use_count() == 1) {
                     // `use_count == 1` means this runtime filter has been released
                 } else if (it->should_be_check_timeout()) {
-                    if (it->force_wait_timeout() || it->_parent->is_blocked_by()) {
+                    if (it->force_wait_timeout() || !it->_parent->ready()) {
                         // This means runtime filter is not ready, so we call timeout or continue to poll this timer.
                         int64_t ms_since_registration = MonotonicMillis() - it->registration_time();
                         if (ms_since_registration > it->wait_time_ms()) {

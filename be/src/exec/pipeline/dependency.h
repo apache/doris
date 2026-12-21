@@ -59,8 +59,9 @@ public:
     void start_watcher() { _watcher.start(); }
     [[nodiscard]] int64_t watcher_elapse_time() { return _watcher.elapsed_time(); }
 
-    // Which dependency current pipeline task is blocked by. `nullptr` if this dependency is ready.
-    [[nodiscard]] Dependency* is_blocked_by(std::shared_ptr<PipelineTask> task = nullptr);
+    // Register a non-null task if blocked and return this dependency, or nullptr if ready.
+    // Use ready() to check readiness without registering a waiter.
+    [[nodiscard]] Dependency* is_blocked_by(std::shared_ptr<PipelineTask> task);
     // Notify downstream pipeline tasks this dependency is ready.
     void set_ready();
 
