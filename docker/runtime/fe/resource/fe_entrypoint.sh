@@ -68,26 +68,8 @@ TLS_PRIVATE_KEY_PATH=
 # tls_ca_certificate_path specify the root ca cert.
 TLS_CA_CERTIFICATE_PATH=
 
-# The global option files still apply. Read the user's options before the
-# management password so that a stale default cannot replace the mounted one.
-# Only this child skips the implicit second read of the home and login files.
-management_options() {
-    local password=${DB_ADMIN_PASSWD//\\/\\\\}
-    password=${password//\"/\\\"}
-    password=${password//$'\n'/\\n}
-    password=${password//$'\r'/\\r}
-    if [[ -n "$HOME" && -r "$HOME/.my.cnf" ]]; then
-        printf '!include %s/.my.cnf\n' "$HOME"
-    fi
-    printf '[client]\npassword="%s"\n' "$password"
-}
-
-management_mysql() {
-    # Use a pipe so neither process arguments nor a temporary file contain
-    # the password. Keep the file descriptor open through timeout.
-    HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/disabled timeout 15 mysql \
-        --defaults-extra-file=<(management_options) --user="$DB_ADMIN_USER" "$@"
-}
+# shellcheck source=fe_registration.sh
+source "$(dirname "${BASH_SOURCE[0]}")/fe_registration.sh" || exit 1
 
 function log_stderr()
 {
@@ -194,41 +176,6 @@ wait_for_fqdn_ready()
     done
 }
 
-# get all registered fe in cluster.
-show_frontends()
-{
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_frontends_with_tls $1
-    else
-        show_frontends_with_no_tls $1
-    fi
-}
-
-function show_frontends_with_no_tls()
-{
-    local addr=$1
-    # fist start use root and no password check. avoid use pre setted username and password.
-    frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] [NO-TLS] show frontends result '$frontends'"
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        log_stderr "[info] use username and password that configured show frontends."
-        frontends=`management_mysql --connect-timeout 2 -h $addr -P $QUERY_PORT --batch -e 'show frontends;' 2>&1`
-    fi
-   echo "$frontends"
-}
-
-show_frontends_with_tls()
-{
-    local addr=$1
-    frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] [TLS] show frontends result '$frontends'"
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
-        log_stderr "[info] use username and password that configured show frontends."
-        frontends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT --batch -e 'show frontends;' 2>&1`
-    fi
-   echo "$frontends"
-}
-
 # add myself in cluster for FOLLOWER.
 add_self_follower()
 {
@@ -313,7 +260,8 @@ function start_fe_no_meta()
                 add_self_observer
             fi
                # if successfully exit circulate register logic and start fe.
-            if show_frontends $addr | grep -q -w "$MYSELF" &>/dev/null ; then
+            member_list=$(show_frontends "$FE_MASTER") || return 1
+            if grep -Fqw -- "$MYSELF" <<< "$member_list"; then
                 break;
             fi
 
@@ -343,7 +291,7 @@ probe_master_for_pod()
     local memlist=
     while true
     do
-        memlist=`show_frontends $svc`
+        memlist=$(show_frontends "$svc") || return 1
         # find master by column `IsMaster`
         local pos=`echo "$memlist" | grep '\<IsMaster\>' | awk -F '\t' '{for(i=1;i<NF;i++) {if ($i == "IsMaster") print i}}'`
         local master=`echo "$memlist" | grep '\<FOLLOWER\>' | awk -v p="$pos" -F '\t' '{if ($p=="true") print $2}'`
@@ -376,7 +324,7 @@ probe_master_for_pod()
         # no master yet, check if needs timeout and quit
         log_stderr "[info] master is not elected, has_member: $has_member, this may be first start or master changing, wait $PROBE_INTERVAL s to next probe..."
         local timeout=$PROBE_MASTER_POD0_TIMEOUT
-        if  "$has_member" == true || [ "$POD_INDEX" -ne "0" ] ; then
+        if [[ $has_member == true || $POD_INDEX -ne 0 ]]; then
             # set timeout to the same as PODX since there are other members
             timeout=$PROBE_MASTER_PODX_TIMEOUT
         fi
@@ -384,7 +332,11 @@ probe_master_for_pod()
         local now=`date +%s`
         let "expire=start+timeout"
         if [[ $expire -le $now ]] ; then
-            log_stderr "[info]  exit probe master for probing timeout, if it is the first pod will start as master. .."
+            if [[ $has_member == true ]]; then
+                log_stderr "[error] Found existing FE members but no elected master. Refusing to initialize a new cluster."
+                return 1
+            fi
+            log_stderr "[info] Timed out probing for a master on $svc."
             # empty FE_MASTER
             FE_MASTER=""
             return 0
@@ -399,6 +351,7 @@ probe_master()
     local svc=$1
     # resolve svc as array.
     local addArr=${svc//,/ }
+    local probe_failed=false
     for addr in ${addArr[@]}
     do
         # if have master break for register or check.
@@ -407,11 +360,14 @@ probe_master()
         fi
 
         # find master under current service and set to FE_MASTER
-        probe_master_for_pod $addr
+        probe_master_for_pod "$addr" || probe_failed=true
     done
 
     # if first pod assume first start should as master. others first start have not master exit.
     if [[ "x$FE_MASTER" == "x" ]]; then
+        if [[ $probe_failed == true ]]; then
+            return 1
+        fi
         if [[ "$POD_INDEX" -eq 0 ]]; then
             return 0
         else
@@ -591,6 +547,7 @@ parse_tls_connection_variables()
 #fist start create account and grant 'NODE_PRIV'
 create_account()
 {
+    [[ $DB_ADMIN_USER != root ]] || return 0
     if [[ "$ENABLE_TLS" == "true" ]]; then
         create_account_with_tls
     else
@@ -609,9 +566,8 @@ create_account_with_no_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set paasword! not need auto create management account."
+    if ! users=$(timeout 15 mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
 
@@ -635,9 +591,8 @@ create_account_with_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set paasword! not need auto create management account."
+    if ! users=$(timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
 
@@ -697,9 +652,15 @@ if [[ -f "$doris_meta_dir/image/ROLE" ]]; then
     start_fe_with_meta
 else
     log_stderr "first start fe with meta not exist."
-    probe_master $fe_addrs
-    #create account about node management
-    create_account
+    probe_master "$fe_addrs" || exit 1
+    if [[ -z $FE_MASTER ]]; then
+        if ! prepare_initial_root_password "$FE_CONFFILE"; then
+            log_stderr "[error] Cannot prepare initial root password"
+            exit 1
+        fi
+    else
+        create_account
+    fi
     start_fe_no_meta
 fi
 fe_exit_code=$?

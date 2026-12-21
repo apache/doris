@@ -64,26 +64,8 @@ TLS_CERTIFICATE_PATH=
 #tls_ca_certificate_path specify the path of root ca.
 TLS_CA_CERTIFICATE_PATH=
 
-# The global option files still apply. Read the user's options before the
-# management password so that a stale default cannot replace the mounted one.
-# Only this child skips the implicit second read of the home and login files.
-management_options() {
-    local password=${DB_ADMIN_PASSWD//\\/\\\\}
-    password=${password//\"/\\\"}
-    password=${password//$'\n'/\\n}
-    password=${password//$'\r'/\\r}
-    if [[ -n "$HOME" && -r "$HOME/.my.cnf" ]]; then
-        printf '!include %s/.my.cnf\n' "$HOME"
-    fi
-    printf '[client]\npassword="%s"\n' "$password"
-}
-
-management_mysql() {
-    # Use a pipe so neither process arguments nor a temporary file contain
-    # the password. Keep the file descriptor open through timeout.
-    HOME=/dev/null MYSQL_TEST_LOGIN_FILE=/dev/null/disabled timeout 15 mysql \
-        --defaults-extra-file=<(management_options) --user="$DB_ADMIN_USER" "$@"
-}
+# shellcheck source=be_registration.sh
+source "$(dirname "${BASH_SOURCE[0]}")/be_registration.sh" || exit 1
 
 log_stderr()
 {
@@ -151,76 +133,6 @@ resolve_password_from_secret()
     fi
     if [[ -f "$AUTH_PATH/username" ]]; then
         DB_ADMIN_USER=`cat $AUTH_PATH/username`
-    fi
-}
-
-show_backends_with_tls(){
-    local svc=$1
-    backends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW BACKENDS;' 2>&1`
-    log_stderr "[info] use root no password show backends result $backends ."
-    if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show backends."
-        backends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
-    fi
-
-    echo "$backends"
-}
-
-# get all backends info to check self exist or not.
-show_backends_with_no_tls(){
-    local svc=$1
-    backends=`timeout 15 mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW BACKENDS;' 2>&1`
-    log_stderr "[info] use root no password show backends result $backends ."
-    if echo $backends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show backends."
-        backends=`management_mysql --connect-timeout 2 -h $svc -P $FE_QUERY_PORT --skip-column-names --batch -e 'SHOW BACKENDS;'`
-    fi
-
-    echo "$backends"
-}
-
-show_backends()
-{
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_backends_with_tls $1
-    else
-        show_backends_with_no_tls $1
-    fi
-}
-
-show_frontends_with_no_tls()
-{
-    local addr=$1
-    frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result $frontends ."
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and passwore that configured to show frontends."
-        frontends=`management_mysql --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
-    fi
-
-    echo "$frontends"
-}
-
-show_frontends_with_tls()
-{
-    local addr=$1
-    frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
-    log_stderr "[info] use root no password show frontends result $frontends ."
-    if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "[info] use username and password that configured to show frontends."
-        frontends=`management_mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $FE_QUERY_PORT --batch -e 'show frontends;'`
-    fi
-
-    echo "$frontends"
-}
-
-# get all registered fe in cluster, for check the fe have `MASTER`.
-function show_frontends()
-{
-    if [[ "$ENABLE_TLS" == "true" ]]; then
-        show_frontends_with_tls $1
-    else
-        show_frontends_with_no_tls $1
     fi
 }
 
@@ -345,9 +257,8 @@ function get_compute_group_name()
 create_account_with_no_tls()
 {
     master=$1
-    users=`mysql --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set password! not need auto create management account."
+    if ! users=$(mysql --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
     if echo $users | awk '{print $1}' | grep -q -w "$DB_ADMIN_USER" &>/dev/null; then
@@ -361,9 +272,8 @@ create_account_with_no_tls()
 create_account_with_tls()
 {
     master=$1
-    users=`mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
-    if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
-        log_stderr "the 'root' account have set password! not need auto create management account."
+    if ! users=$(mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $master -P $FE_QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1); then
+        log_stderr "[info] Cannot use passwordless root to create a management account."
         return 0
     fi
     if echo $users | awk '{print $1}' | grep -q -w "$DB_ADMIN_USER" &>/dev/null; then
@@ -377,6 +287,7 @@ create_account_with_tls()
 # create the adminastrater account when first deploying.
 function create_account()
 {
+    [[ $DB_ADMIN_USER != root ]] || return 0
     if [[ "$ENABLE_TLS" == "true" ]]; then
         create_account_with_tls $1
     else
@@ -431,24 +342,33 @@ add_self_as_backend()
 function first_deploy_start()
 {
     local svc=$1
-    start=`date +%s`
-    local timeout=$PROBE_TIMEOUT
-
+    local added_at=
     while true
     do
-        memlist=`show_backends $svc`
+        memlist=$(show_backends "$svc") || return 1
         # check ip exist
-        if echo "$memlist" | grep -q -w "$MY_IP" &>/dev/null ; then
+        if grep -Fqw -- "$MY_IP" <<< "$memlist"; then
             log_stderr "[info] Check myself ($MY_IP:$HEARTBEAT_PORT) exist in FE, start be directly ..."
             break;
         fi
-        if echo "$memlist" | grep -q -w "$MY_HOSTNAME" &>/dev/null ; then
+        if grep -Fqw -- "$MY_HOSTNAME" <<< "$memlist"; then
             log_stderr "[info] Check myself ($MY_HOSTNAME:$HEARTBEAT_PORT) exist in FE, start be directly ..."
             break;
         fi
 
+        # An accepted ADD may take several seconds to appear on another FE.
+        # Poll SHOW BACKENDS without submitting the same endpoint twice.
+        if [[ -n $added_at ]]; then
+            if (( SECONDS - added_at >= PROBE_TIMEOUT )); then
+                log_stderr "[error] Timed out waiting for $MY_SELF to appear in SHOW BACKENDS."
+                return 1
+            fi
+            sleep "$PROBE_INTERVAL"
+            continue
+        fi
+
         # check fe cluster have master, if fe have not master wait.
-        fe_memlist=`show_frontends $svc`
+        fe_memlist=$(show_frontends "$svc") || return 1
         local pos=`echo "$fe_memlist" | grep '\<IsMaster\>' | awk -F '\t' '{for(i=1;i<NF;i++) {if ($i == "IsMaster") print i}}'`
         local leader=`echo "$fe_memlist" | grep '\<FOLLOWER\>' | awk -v p="$pos" -F '\t' '{if ($p=="true") print $2}'`
         log_stderr "'IsMaster' sequence in columns is $pos master=$leader ."
@@ -481,16 +401,8 @@ function first_deploy_start()
             create_account $leader
             log_stderr "[info] myself ($MY_SELF:$HEARTBEAT_PORT)  not exist in FE and fe have leader register myself into fe."
             # add self as backend node.
-            add_self_as_backend "$add_sql"
-            if [[ "$?" -ne 0 ]]; then
-                return 1
-            fi
-            let "expire=start+timeout"
-            now=`date +%s`
-            if [[ $expire -le $now ]] ; then
-                log_stderr "[error]  exit probe master for probing timeout."
-                return 0
-            fi
+            add_self_as_backend "$add_sql" || return 1
+            added_at=$SECONDS
         fi
         log_stderr "[info] sleep 2s, next time to check myself in fe..."
         sleep $PROBE_INTERVAL
@@ -510,7 +422,7 @@ function check_and_register()
         fi
     done
 
-    log_stderr  "not find master in fe cluster, please use mysql connect to fe for verfing the master exist and verify domain connectivity with two pods in different node. "
+    log_stderr "[error] Failed to register with any configured FE address."
     return 1
 }
 

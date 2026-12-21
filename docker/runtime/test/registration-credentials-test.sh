@@ -69,14 +69,25 @@ echo "$cli_output"
 CLI
 chmod +x "$work/dorisctl"
 
+# Keep the helpers next to the entrypoint when sourcing just its functions.
+load_entrypoint() {
+    local dir helper
+    dir=$(dirname "$1")
+    for helper in "$dir/"*_registration.sh; do
+        if [[ -f $helper ]]; then cp "$helper" "$work/"; fi
+    done
+    sed '/^fe_addrs=/,$d' "$1" > "$work/functions.sh"
+    # shellcheck disable=SC1091
+    source "$work/functions.sh"
+}
+
 for role in fe be; do
     for script in "$runtime/$role/resource/"*entrypoint.sh; do
         (
             export DORIS_ROOT="$work"
             USER=root
             PASSWD='test words * ? " $ with spaces'
-            # shellcheck disable=SC1090
-            source <(sed '/^fe_addrs=/,$d' "$script")
+            load_entrypoint "$script"
             AUTH_PATH=$work
             FE_MASTER=fe
             svc=fe
@@ -121,6 +132,134 @@ for role in fe be; do
                     fi
                 done
             done
+
+            # A follower can temporarily lose its connection to a restarted
+            # leader while forwarding SHOW. This is not a credential failure.
+            PROBE_INTERVAL=0
+            rm -f "$work/retried"
+            mysql() {
+                if [[ $1 == -uroot ]]; then
+                    echo 'ERROR 1045 (28000): Access denied' >&2
+                    return 1
+                fi
+                if [[ ! -e "$work/retried" ]]; then
+                    touch "$work/retried"
+                    echo 'ERROR 1105 (HY000): forward to master failed' >&2
+                    return 1
+                fi
+                echo 'fe-0'
+            }
+            [[ $(show_frontends fe) == fe-0 ]]
         )
     done
+done
+
+# Use the real no-metadata startup sequence, with immediate discovery timeouts.
+# The leader is unreachable for a fresh cluster and reachable with rejected
+# credentials when an existing cluster must not be replaced.
+for script in "$runtime/fe/resource/"*entrypoint.sh; do
+    (
+        export DORIS_ROOT="$work/first"
+        mkdir -p "$DORIS_ROOT/fe/bin" "$DORIS_ROOT/fe/conf" "$DORIS_ROOT/auth"
+        printf '#!/bin/bash\ntouch "$DORIS_ROOT/started"\n' > "$DORIS_ROOT/fe/bin/start_fe.sh"
+        chmod +x "$DORIS_ROOT/fe/bin/start_fe.sh"
+        printf root > "$DORIS_ROOT/auth/username"
+        printf '%s' 'a b * $ " ?' > "$DORIS_ROOT/auth/password"
+        export POD_FQDN=fe-0.local USER=root
+        hostname() { echo fe-0; }
+        mysql() {
+            if [[ $reply == election ]]; then
+                printf 'Name\tHost\tRole\tIsMaster\tAlive\n1\tfe-1\tFOLLOWER\tfalse\ttrue\n'
+                return 0
+            fi
+            echo "$reply" >&2
+            return 1
+        }
+        export -f hostname mysql timeout
+        export reply='ERROR 2003 (HY000): Cannot connect'
+        conf="$DORIS_ROOT/fe/conf/fe.conf"
+        # Keep the production entrypoint and config-copy code together.
+        cp "$runtime/fe/resource/"fe_*.sh "$DORIS_ROOT/"
+        sed -e 's|^AUTH_PATH=.*|AUTH_PATH=$DORIS_ROOT/auth|' \
+            -e 's/^PROBE_MASTER_POD[0X]_TIMEOUT=.*/PROBE_MASTER_POD0_TIMEOUT=0; PROBE_MASTER_PODX_TIMEOUT=0/' \
+            "$script" > "$DORIS_ROOT/run.sh"
+        run_first() {
+            rm -f "$DORIS_ROOT/started"
+            printf 'enable_fqdn_mode = false\nmeta_dir = %s/meta\n%s\n' "$DORIS_ROOT" "$1" > "$conf"
+            bash "$DORIS_ROOT/run.sh" fe > "$work/log" 2>&1
+        }
+        run_first ''
+        [[ -e "$DORIS_ROOT/started" ]]
+        if ! grep -Fxq 'initial_root_password = *9D6AE17EDC232353B2C178EBCCF7154C72C36D11' "$conf"; then
+            echo "Missing initial root hash in ${script##*/}" >&2
+            exit 1
+        fi
+        [[ $(stat -c %a "$conf") == 600 ]]
+        ! grep -Fq -f "$DORIS_ROOT/auth/password" "$conf" "$work/log" || exit 1
+        ! grep -q '9D6AE17E' "$work/log" || exit 1
+        initial='initial_root_password = *A00C34073A26B40AB4307650BFB9309D6BFA6999'
+        run_first "$initial"
+        [[ $(grep 'initial_root_password' "$conf") == "$initial" ]]
+        printf manager > "$DORIS_ROOT/auth/username"
+        run_first ''
+        ! grep -q initial_root_password "$conf" || exit 1
+        printf root > "$DORIS_ROOT/auth/username"
+        : > "$DORIS_ROOT/auth/password"
+        run_first ''
+        [[ -e "$DORIS_ROOT/started" ]]
+        ! grep -q initial_root_password "$conf" || exit 1
+        printf wrong > "$DORIS_ROOT/auth/password"
+        for reply in 'ERROR 1045 (28000)' 'ERROR 1820 (HY000)' 'ERROR 2026 (HY000)' election; do
+            if run_first ''; then
+                echo "Unexpected cluster initialization after $reply" >&2
+                exit 1
+            fi
+            [[ ! -e "$DORIS_ROOT/started" ]]
+            case "$reply" in
+                *1045*|*1820*) grep -q 'management credentials' "$work/log" ;;
+                *2026*) grep -q 'TLS settings' "$work/log" ;;
+                election) grep -q 'no elected master' "$work/log" ;;
+            esac
+        done
+        mkdir -p "$DORIS_ROOT/meta/image"
+        touch "$DORIS_ROOT/meta/image/ROLE"
+        run_first ''
+        [[ -e "$DORIS_ROOT/started" ]]
+        ! grep -q initial_root_password "$conf" || exit 1
+        rm -f "$DORIS_ROOT/meta/image/ROLE"
+    )
+done
+
+# SHOW can lag behind a successful ADD, especially in a compute group.
+# A second ADD for the same endpoint is rejected by the meta service.
+for script in "$runtime/be/resource/"*entrypoint.sh; do
+    (
+        load_entrypoint "$script"
+        MY_HOSTNAME=be-0.local
+        MY_SELF=$MY_HOSTNAME
+        DB_ADMIN_USER=root
+        PROBE_INTERVAL=0
+        : > "$work/probes"
+        : > "$work/added"
+        show_backends() {
+            echo probe >> "$work/probes"
+            if [[ $(wc -l < "$work/probes") -ge 3 ]]; then echo "$MY_SELF"; fi
+        }
+        show_frontends() { printf 'Name\tHost\tRole\tIsMaster\tAlive\n1\tfe-0\tFOLLOWER\ttrue\ttrue\n'; }
+        create_account() { :; }
+        add_self_as_backend() {
+            if [[ -s "$work/added" ]]; then echo 'Duplicate ADD BACKEND' >&2; return 1; fi
+            echo added >> "$work/added"
+        }
+        check_and_register fe || exit 1
+        [[ -s "$work/added" && $(wc -l < "$work/probes") -eq 3 ]]
+        : > "$work/added"
+        PROBE_TIMEOUT=0
+        show_backends() { :; }
+        if check_and_register fe; then
+            echo 'An unconfirmed ADD should time out' >&2
+            exit 1
+        fi
+        [[ -s "$work/added" ]]
+    )
 done
