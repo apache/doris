@@ -69,6 +69,8 @@ public class OutFileClause {
 
     private static final Pattern SIMPLE_ORC_NAME = Pattern.compile("[a-zA-Z0-9_]+");
     private static final Pattern QUOTED_ORC_NAME = Pattern.compile("`(?:[^`]++|``)++`");
+    private static final Pattern S3_RESOURCE_FILE_SUFFIX =
+            Pattern.compile("[\\p{L}\\p{N}_-]+(?:\\.[\\p{L}\\p{N}_-]+)*+");
 
     public static final List<String> RESULT_COL_NAMES = Lists.newArrayList();
     public static final List<Type> RESULT_COL_TYPES = Lists.newArrayList();
@@ -636,6 +638,11 @@ public class OutFileClause {
         }
         if (!filePath.startsWith("s3://")) {
             throw new AnalysisException("s3.resource requires an s3:// destination");
+        }
+        // The BE appends the suffix after FE cleanup. Reject path and URI delimiters before any files are deleted.
+        if (!Strings.isNullOrEmpty(fileSuffix) && !S3_RESOURCE_FILE_SUFFIX.matcher(fileSuffix).matches()) {
+            throw new AnalysisException("Invalid file_suffix for s3.resource. Use non-empty parts separated by dots, "
+                    + "each containing only letters, numbers, underscores or hyphens (for example, csv.gz)");
         }
         filePath = brokerDesc.getFileLocationForExport(filePath);
         String bucket = storage.get(S3ResourceCompat.BUCKET);
