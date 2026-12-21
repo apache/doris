@@ -125,28 +125,28 @@ public class PlanTranslatorContext {
 
     /** PlanTranslatorContext */
     public PlanTranslatorContext(CascadesContext ctx) {
-        this.connectContext = ctx.getConnectContext();
-        this.statementContext = ctx.getStatementContext();
-        this.scanContext = connectContext == null || connectContext.getSessionVariable() == null
-                ? ScanContext.EMPTY
-                : ScanContext.builder()
-                        .clusterName(connectContext.getSessionVariable().resolveCloudClusterName(connectContext))
-                        .build();
-        this.translator = new RuntimeFilterTranslator(ctx.getRuntimeFilterContext());
-        this.topnFilterContext = ctx.getTopnFilterContext();
-        this.runtimeFilterV2Context = ctx.getRuntimeFilterV2Context();
-        this.descTable = new DescriptorTable();
+        this(ctx, new DescriptorTable(), false);
+    }
+
+    /** PlanTranslatorContext */
+    public PlanTranslatorContext(CascadesContext ctx, boolean explainOnly) {
+        this(ctx, new DescriptorTable(), explainOnly);
     }
 
     /** PlanTranslatorContext */
     public PlanTranslatorContext(CascadesContext ctx, DescriptorTable descTable) {
+        this(ctx, descTable, false);
+    }
+
+    private PlanTranslatorContext(CascadesContext ctx, DescriptorTable descTable, boolean explainOnly) {
         this.connectContext = ctx.getConnectContext();
         this.statementContext = ctx.getStatementContext();
-        this.scanContext = connectContext == null || connectContext.getSessionVariable() == null
-                ? ScanContext.EMPTY
-                : ScanContext.builder()
-                        .clusterName(connectContext.getSessionVariable().resolveCloudClusterName(connectContext))
-                        .build();
+        ScanContext.Builder scanContextBuilder = ScanContext.builder().explainOnly(explainOnly);
+        if (connectContext != null && connectContext.getSessionVariable() != null) {
+            scanContextBuilder.clusterName(
+                    connectContext.getSessionVariable().resolveCloudClusterName(connectContext));
+        }
+        this.scanContext = scanContextBuilder.build();
         this.translator = new RuntimeFilterTranslator(ctx.getRuntimeFilterContext());
         this.topnFilterContext = ctx.getTopnFilterContext();
         this.runtimeFilterV2Context = ctx.getRuntimeFilterV2Context();

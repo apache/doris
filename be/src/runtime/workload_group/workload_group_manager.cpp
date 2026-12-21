@@ -139,6 +139,8 @@ void WorkloadGroupMgr::reset_workload_group_id(std::string workload_group_name, 
     }
     if (wg_ptr) {
         _workload_groups.erase(old_wg_id);
+        // The group stays in the cgroup directory of the id it was created with, which
+        // delete_workload_group_by_ids() keeps only for the internal normal group.
         wg_ptr->set_id(new_id);
         _workload_groups[wg_ptr->id()] = wg_ptr;
         LOG(INFO) << "workload group's id changed, before: " << old_wg_id
@@ -194,6 +196,9 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
     // Using cgdelete has no such issue.
     {
         if (!config::doris_cgroup_cpu_path.empty()) {
+            // reset_workload_group_id() changes the internal normal group's id, but its threads
+            // stay in query/1. Keep that directory even when the FE omits INTERNAL_NORMAL_WG_ID.
+            used_wg_id.insert(INTERNAL_NORMAL_WG_ID);
             std::lock_guard<std::shared_mutex> write_lock(_clear_cgroup_lock);
             Status ret = CgroupCpuCtl::delete_unused_cgroup_path(used_wg_id);
             if (!ret.ok()) {
