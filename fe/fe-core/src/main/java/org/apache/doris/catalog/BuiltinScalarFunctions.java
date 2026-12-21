@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFixGrammar;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIMask;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIRerank;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISentiment;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISimilarity;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISummarize;
@@ -668,6 +669,7 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(AIGenerate.class, "ai_generate"),
             scalar(AIClassify.class, "ai_classify"),
             scalar(AIMask.class, "ai_mask"),
+            scalar(AIRerank.class, "ai_rerank"),
             scalar(AISummarize.class, "ai_summarize"),
             scalar(AISimilarity.class, "ai_similarity"),
             scalar(AddTime.class, "add_time"),

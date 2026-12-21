@@ -33,6 +33,318 @@
 
 namespace doris {
 
+TEST(AI_ADAPTER_TEST, RerankProviderPayloads) {
+    constexpr auto text = R"("train")";
+    constexpr auto docs = R"(["boat","train","bridge"])";
+    constexpr auto image = R"({"image":"https://example.com/train.jpg"})";
+    constexpr auto mixed =
+            R"([{"text":"bridge"},{"image":"https://example.com/train.jpg"},"boat"])";
+    constexpr auto content =
+            R"([{"content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,YQ=="}},{"type":"text","text":"bridge"}]},{"content":[{"type":"text","text":"train"}]}])";
+    constexpr auto top_n = R"({"top_n":1})";
+    constexpr auto dashscope = R"({
+        "output": {"results": [
+            {"index": 0, "relevance_score": 0.9334521178273196},
+            {"index": 2, "relevance_score": 0.34100082626411193}
+        ]},
+        "usage": {"prompt_tokens": 79, "total_tokens": 79},
+        "request_id": "85ba5752-1900-47d2-8896-23f99b13f6e1"
+    })";
+    constexpr auto compatible = R"({
+        "id": "85ba5752-1900-47d2-8896-23f99b13f6e1",
+        "model": "qwen3-rerank",
+        "results": [{"index": 1, "relevance_score": 0.9334521178273196}],
+        "usage": {"prompt_tokens": 79, "total_tokens": 79}
+    })";
+    constexpr auto zhipu = R"({
+        "id": "85ba5752-1900-47d2-8896-23f99b13f6e1",
+        "model": "rerank",
+        "results": [{"index": 1, "relevance_score": 0.9334521178273196}],
+        "usage": {"prompt_tokens": 84, "total_tokens": 84}
+    })";
+    constexpr auto voyage = R"({
+        "object": "list",
+        "data": [{"index": 1, "relevance_score": 0.9334521178273196, "document": "train"}],
+        "model": "rerank-3",
+        "usage": {"total_tokens": 63}
+    })";
+    constexpr auto nim = R"({
+        "rankings": [{"index": 0, "logit": -2.56640625}, {"index": 1, "logit": -6.23046875}],
+        "usage": {"prompt_tokens": 42, "total_tokens": 42}
+    })";
+    auto standard = [](const std::string& model, const std::string& document) {
+        return R"({"model": ")" + model + R"(",
+            "usage": {"total_tokens": 84, "prompt_tokens": 84},
+            "results": [{"index": 1, "relevance_score": 0.9334521178273196, "document": )" +
+               document + R"(}]})";
+    };
+    constexpr auto train = R"({"text":"train"})";
+    struct Case {
+        const char* provider;
+        const char* path;
+        const char* model;
+        const char* query;
+        const char* documents;
+        const char* option;
+        std::string response;
+    };
+    const Case cases[] = {
+            {"QWEN", "/api/v1/services/rerank/text-rerank/text-rerank", "qwen3.7-text-rerank", text,
+             R"(["train","boat","railway"])",
+             R"({"top_n":2,"instruct":"Retrieve relevant passages."})", dashscope},
+            {"QWEN", "/text-rerank", "qwen3-vl-rerank", image,
+             R"([{"text":"train"},{"image":"https://example.com/boat.jpg"},{"video":"https://example.com/train.mp4"}])",
+             R"({"top_n":2,"fps":1.0})", dashscope},
+            {"QWEN", "/compatible-api/v1/reranks", "qwen3-rerank", text, docs, top_n, compatible},
+            {"QWEN", "/v1/reranks", "qwen3-rerank", text, docs, top_n, compatible},
+            {"JINA", "/v1/rerank", "jina-reranker-v3.5", text, docs, top_n,
+             standard("jina-reranker-v3.5", train)},
+            {"JINA", "/v1/rerank", "jina-reranker-m0", image, mixed, top_n,
+             standard("jina-reranker-m0", image)},
+            {"ZHIPU", "/api/paas/v4/rerank", "rerank", text, docs, top_n, zhipu},
+            {"VOYAGEAI", "/v1/rerank", "rerank-3", text, docs,
+             R"({"top_k":1,"return_documents":true})", voyage},
+            {"LOCAL", "/v1/rerank", "BAAI/bge-reranker-v2-m3", text, docs, top_n,
+             standard("BAAI/bge-reranker-v2-m3", train)},
+            {"LOCAL", "/v1/rerank", "TomoroAI/tomoro-colqwen3-embed-4b", text, content, top_n,
+             standard("TomoroAI/tomoro-colqwen3-embed-4b",
+                      R"({"content":[{"type":"text","text":"train"}]})")},
+            {"LOCAL", "/rerank", "BAAI/bge-reranker-v2-m3", text, docs, top_n,
+             standard("BAAI/bge-reranker-v2-m3", train)},
+            {"LOCAL", "/rerank", "Qwen/Qwen3-VL-Reranker-2B", image, mixed, top_n,
+             standard("Qwen/Qwen3-VL-Reranker-2B", image)},
+            {"LOCAL", "/v1/ranking", "nvidia/llama-nemotron-rerank-vl-1b-v2", R"({"text":"train"})",
+             R"([{"text":"train","image":"data:image/jpeg;base64,YQ=="},{"text":"boat"}])", nullptr,
+             nim},
+            {"LOCAL", "/v1/ranking", "nvidia/llama-3.2-nv-rerankqa-1b-v2", R"({"text":"train"})",
+             R"([{"text":"train"},{"text":"boat"}])", nullptr, nim}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.path);
+        SCOPED_TRACE(test.model);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = std::string("https://example.com") + test.path;
+        resource.model_name = test.model;
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        adapter->init(resource);
+        rapidjson::Document query, documents, option, request;
+        ASSERT_FALSE(query.Parse(test.query).HasParseError());
+        ASSERT_TRUE(documents.Parse(test.documents).IsArray());
+        if (test.option) {
+            ASSERT_TRUE(option.Parse(test.option).IsObject());
+        }
+        std::string body;
+        ASSERT_TRUE(adapter->build_rerank_request(query, documents, test.option ? &option : nullptr,
+                                                  body)
+                            .ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        ASSERT_TRUE(request.HasMember("model"));
+        EXPECT_EQ(resource.model_name, request["model"].GetString());
+        const std::string_view response = test.response;
+        if (response == dashscope) {
+            ASSERT_TRUE(request.HasMember("input"));
+            EXPECT_EQ(query, request["input"]["query"]);
+            EXPECT_EQ(documents, request["input"]["documents"]);
+            EXPECT_EQ(option, request["parameters"]);
+            EXPECT_EQ(3, request.MemberCount());
+        } else {
+            EXPECT_EQ(query, request["query"]);
+            if (response == nim) {
+                EXPECT_EQ(documents, request["passages"]);
+                EXPECT_FALSE(request.HasMember("top_n"));
+                EXPECT_EQ(3, request.MemberCount());
+            } else {
+                EXPECT_EQ(documents, request["documents"]);
+                auto limit = resource.provider_type == "VOYAGEAI" ? "top_k" : "top_n";
+                EXPECT_EQ(1, request[limit].GetInt());
+                if (response == voyage) {
+                    EXPECT_TRUE(request["return_documents"].GetBool());
+                }
+                EXPECT_EQ(3 + option.MemberCount(), request.MemberCount());
+            }
+        }
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, documents.Size(), results).ok());
+        if (response == nim) {
+            ASSERT_EQ(2, results.size());
+            EXPECT_EQ(0, results[0].first);
+            EXPECT_DOUBLE_EQ(-2.56640625, results[0].second);
+            EXPECT_EQ(1, results[1].first);
+            EXPECT_DOUBLE_EQ(-6.23046875, results[1].second);
+        } else {
+            ASSERT_EQ(response == dashscope ? 2 : 1, results.size());
+            EXPECT_EQ(response == dashscope ? 0 : 1, results[0].first);
+            EXPECT_DOUBLE_EQ(0.9334521178273196, results[0].second);
+            if (response == dashscope) {
+                EXPECT_EQ(2, results[1].first);
+                EXPECT_DOUBLE_EQ(0.34100082626411193, results[1].second);
+            }
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, LocalRerankAuthentication) {
+    for (const std::string key : {"", "test-key"}) {
+        TAIResource resource;
+        resource.endpoint = "http://127.0.0.1/v1/rerank";
+        resource.api_key = key;
+        LocalAdapter adapter;
+        adapter.init(resource);
+        HttpClient client;
+        ASSERT_TRUE(client.init(resource.endpoint, false, HttpClient::AuthTokenMode::NONE).ok());
+        ASSERT_TRUE(adapter.set_authentication(&client).ok());
+        std::vector<std::string> auth;
+        for (auto* header = client._header_list; header; header = header->next) {
+            if (std::string_view(header->data).starts_with("Authorization:")) {
+                auth.emplace_back(header->data);
+            }
+        }
+        if (key.empty()) {
+            EXPECT_TRUE(auth.empty());
+        } else {
+            EXPECT_THAT(auth, testing::ElementsAre("Authorization: Bearer test-key"));
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankJsonPassthrough) {
+    constexpr auto standard = R"({"results":[{"index":1,"relevance_score":0.75}]})";
+    struct Case {
+        const char* provider;
+        const char* endpoint;
+        const char* response;
+    };
+    const Case cases[] = {
+            {"QWEN", "/text-rerank",
+             R"({"output":{"results":[{"index":1,"relevance_score":0.75}]}})"},
+            {"QWEN", "/compatible-api/v1/rerank", standard},
+            {"QWEN", "/v1/reranks", standard},
+            {"JINA", "/rerank", standard},
+            {"ZHIPU", "/rerank", standard},
+            {"VOYAGEAI", "/rerank", R"({"data":[{"index":1,"relevance_score":0.75}]})"},
+            {"LOCAL", "/rerank", standard},
+            {"LOCAL", "/tei", R"([{"index":1,"score":0.75}])"},
+            {"LOCAL", "/v1/ranking", R"({"rankings":[{"index":1,"logit":-2.5}]})"}};
+    rapidjson::Document query, docs, option;
+    query.Parse(R"({"image":"image.jpg"})");
+    docs.Parse(R"([{"text":"a"},{"content":[{"type":"text","text":"b"}]}])");
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.endpoint);
+        SCOPED_TRACE(test.provider);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = test.endpoint;
+        resource.model_name = resource.endpoint == "/text-rerank" ? "test-model" : "";
+        auto adapter = AIAdapterFactory::create_adapter(resource.provider_type);
+        adapter->init(resource);
+        option.Parse(resource.provider_type == "VOYAGEAI" ? R"({"top_k":1})" : R"({"top_n":1})");
+        std::string body;
+        ASSERT_TRUE(adapter->build_rerank_request(query, docs, &option, body).ok());
+        rapidjson::Document request;
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        EXPECT_EQ(!resource.model_name.empty(), request.HasMember("model"));
+        if (!resource.model_name.empty()) {
+            EXPECT_EQ(resource.model_name, request["model"].GetString());
+        }
+        bool native = resource.endpoint == "/text-rerank";
+        bool nim = resource.endpoint == "/v1/ranking";
+        const rapidjson::Value& input = native ? request["input"] : request;
+        EXPECT_EQ(query, input["query"]);
+        EXPECT_EQ(docs, input[nim ? "passages" : "documents"]);
+        if (native) {
+            EXPECT_EQ(option, request["parameters"]);
+            option.SetObject();
+            ASSERT_TRUE(adapter->build_rerank_request(query, docs, &option, body).ok());
+            EXPECT_FALSE(request.Parse(body.c_str()).HasMember("parameters"));
+        } else {
+            EXPECT_EQ(1,
+                      request[resource.provider_type == "VOYAGEAI" ? "top_k" : "top_n"].GetInt());
+        }
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, 2, results).ok());
+        ASSERT_EQ(1, results.size());
+        EXPECT_EQ(1, results.front().first);
+        EXPECT_EQ(nim ? -2.5 : 0.75, results.front().second);
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankResponseShape) {
+    constexpr auto standard = R"({"results":[{"index":0,"relevance_score":0.9}]})";
+    struct Case {
+        const char* provider;
+        const char* endpoint;
+        const char* response;
+    };
+    const Case cases[] = {
+            {"LOCAL", "/ranking", standard},
+            {"LOCAL", "/ranking", R"([{"index":0,"score":0.9}])"},
+            {"LOCAL", "/rerank", R"({"rankings":[{"index":0,"logit":0.9}],"results":[]})"},
+            {"QWEN", "/text-rerank", standard},
+            {"QWEN", "/v1/reranks",
+             R"({"output":{"results":[{"index":0,"relevance_score":0.9}]},"results":[]})"}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.response);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = test.endpoint;
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        adapter->init(resource);
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, 1, results).ok());
+        EXPECT_THAT(results, testing::ElementsAre(testing::Pair(0, 0.9)));
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankUnsupportedProviders) {
+    rapidjson::Value query("q"), docs(rapidjson::kArrayType);
+    for (auto provider :
+         {"OPENAI", "DEEPSEEK", "ANTHROPIC", "GEMINI", "MOONSHOT", "MINIMAX", "BAICHUAN"}) {
+        SCOPED_TRACE(provider);
+        auto adapter = AIAdapterFactory::create_adapter(provider);
+        std::string body;
+        std::vector<std::pair<int32_t, double>> results;
+        EXPECT_EQ(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                  adapter->build_rerank_request(query, docs, nullptr, body).code());
+        EXPECT_EQ(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                  adapter->parse_rerank_response(R"({"data":[]})", 1, results).code());
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankReservedOptionsAndInvalidResponses) {
+    JinaAdapter adapter;
+    rapidjson::Value query("q"), docs(rapidjson::kArrayType);
+    for (auto key : {"query", "model", "documents", "passages", "input"}) {
+        rapidjson::Document option(rapidjson::kObjectType);
+        option.AddMember(rapidjson::StringRef(key), true, option.GetAllocator());
+        std::string body;
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  adapter.build_rerank_request(query, docs, &option, body).code());
+    }
+    std::vector<std::pair<int32_t, double>> results;
+    for (auto body :
+         {"{", "[]", "{}", R"({"results":{}})", R"({"results":[null]})",
+          R"({"results":[{"index":1,"relevance_score":1}]})",
+          R"({"results":[{"index":-1,"relevance_score":1}]})",
+          R"({"results":[{"index":0.5,"relevance_score":1}]})",
+          R"({"results":[{"index":"0","relevance_score":1}]})",
+          R"({"results":[{"index":0,"relevance_score":1e999}]})",
+          R"({"results":[{"index":0,"relevance_score":"1"}]})", R"({"results":[{"index":0}]})",
+          R"({"results":[{"relevance_score":1}]})",
+          R"({"results":[{"index":0,"relevance_score":1},{"index":0,"relevance_score":2}]})"}) {
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  adapter.parse_rerank_response(body, 1, results).code())
+                << body;
+    }
+    ASSERT_TRUE(adapter.parse_rerank_response(R"({"results":[]})", 1, results).ok());
+    EXPECT_TRUE(results.empty());
+    for (auto body : {"{", "null", R"({"rankings":{}})", R"({"output":{"results":null}})"}) {
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  LocalAdapter().parse_rerank_response(body, 1, results).code());
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  QwenAdapter().parse_rerank_response(body, 1, results).code());
+    }
+}
+
 TEST(AI_ADAPTER_TEST, parses_only_reported_usage_fields) {
     struct UsageCase {
         const char* provider;

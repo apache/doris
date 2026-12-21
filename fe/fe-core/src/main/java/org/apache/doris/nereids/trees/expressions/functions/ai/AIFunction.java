@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -48,6 +49,10 @@ public abstract class AIFunction extends ScalarFunction
         }
     }
 
+    protected AIFunction(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
     public abstract int getMaxArgsNum();
 
     @Override
@@ -65,7 +70,7 @@ public abstract class AIFunction extends ScalarFunction
         }
     }
 
-    private void checkResource(Expression resourceNameArgument) {
+    protected final void checkResource(Expression resourceNameArgument) {
         //The resource must be literal
         if (!resourceNameArgument.isLiteral()) {
             throw new AnalysisException("AI Function must accept literal for the resource name.");

@@ -41,12 +41,16 @@ import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AIAgg;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIRerank;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISentiment;
 import org.apache.doris.nereids.trees.expressions.functions.ai.Embed;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -55,6 +59,13 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.CreateResourceCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateResourceInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.persist.DropResourceOperationLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.PrivInfo;
@@ -472,8 +483,71 @@ public class AIResourceTest {
         }
     }
 
+    @Test
+    public void testAIRerank() throws DdlException {
+        AIResource resource = new AIResource("rerank_test");
+        resource.setProperties(ImmutableMap.of("ai.provider_type", "LOCAL",
+                "ai.endpoint", "http://localhost:8000/rerank", "ai.model_name", "rerank"));
+        withAIResource(resource, () -> {
+            ConnectContext.get().getSessionVariable().defaultAIResource = resource.getName();
+            StringLiteral name = new StringLiteral(resource.getName());
+            StringLiteral query = new StringLiteral("query");
+            ArrayLiteral docs = new ArrayLiteral(ImmutableList.of(query));
+            JsonLiteral option = new JsonLiteral("{}");
+            Assertions.assertEquals(ImmutableList.of(name, query, docs), new AIRerank(query, docs).getArguments());
+            Assertions.assertEquals(ImmutableList.of(name, query, docs, option),
+                    new AIRerank(query, docs, option).getArguments());
+            Assertions.assertEquals(4, new AIRerank(query, NullLiteral.INSTANCE, option).arity());
+            StringLiteral topN = new StringLiteral("{\"top_n\":1}");
+            Concat folded = new Concat(new StringLiteral("{"), new StringLiteral("}"));
+            for (Expression value : ImmutableList.of(topN, new Cast(topN, JsonType.INSTANCE), folded)) {
+                AIRerank implicit = new AIRerank(query, NullLiteral.INSTANCE, value);
+                Assertions.assertEquals(ImmutableList.of(name, query, NullLiteral.INSTANCE, value),
+                        implicit.getArguments());
+                implicit.checkLegalityBeforeTypeCoercion();
+                implicit.checkLegalityAfterRewrite();
+            }
+            Assertions.assertEquals(ImmutableList.of(name, NullLiteral.INSTANCE, NullLiteral.INSTANCE),
+                    new AIRerank(name, NullLiteral.INSTANCE, NullLiteral.INSTANCE).getArguments());
+            Assertions.assertEquals(3, new AIRerank(name, NullLiteral.INSTANCE, docs).arity());
+            AIRerank withOption = new AIRerank(name, query, docs, folded);
+            withOption.checkLegalityBeforeTypeCoercion();
+            AIRerank coerced = withOption.withChildren(ImmutableList.of(name, query, docs,
+                    new Cast(folded, JsonType.INSTANCE)));
+            coerced.checkLegalityAfterRewrite();
+            AIRerank rewritten = coerced.withChildren(ImmutableList.of(name, query, docs, option));
+            Assertions.assertEquals(ImmutableList.of(name, query, docs, option), rewritten.getArguments());
+            rewritten.checkLegalityAfterRewrite();
+            AIRerank function = new AIRerank(name, query, docs);
+            Assertions.assertEquals(3, function.withChildren(ImmutableList.of(name, docs, option)).arity());
+            Assertions.assertEquals(ArrayType.of(new StructType(ImmutableList.of(
+                    new StructField("index", IntegerType.INSTANCE, true, ""),
+                    new StructField("relevance_score", DoubleType.INSTANCE, true, "")))), function.getDataType());
+            function.checkLegalityBeforeTypeCoercion();
+            function.checkLegalityAfterRewrite();
+            for (Expression value : ImmutableList.of(option, new StringLiteral("{}"), NullLiteral.INSTANCE,
+                    new Cast(new StringLiteral("{}"), JsonType.INSTANCE))) {
+                new AIRerank(name, query, docs, value).checkLegalityBeforeTypeCoercion();
+            }
+            for (Expression invalid : ImmutableList.of(new JsonLiteral("[]"), new StringLiteral("{"),
+                    new StringLiteral("{} 42"), new SlotReference("opt", JsonType.INSTANCE),
+                    new Cast(new SlotReference("s", StringType.INSTANCE), JsonType.INSTANCE))) {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> new AIRerank(name, query, docs, invalid).checkLegalityBeforeTypeCoercion());
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> withOption.withChildren(ImmutableList.of(name, query, docs, invalid))
+                                .checkLegalityAfterRewrite());
+            }
+            Assertions.assertThrows(AnalysisException.class, () -> new AIRerank(
+                    new SlotReference("r", StringType.INSTANCE), query, docs).checkLegalityBeforeTypeCoercion());
+            AIRerank missing = new AIRerank(new StringLiteral("missing_rerank"), query, docs);
+            Assertions.assertTrue(Assertions.assertThrows(AnalysisException.class,
+                    missing::checkLegalityAfterRewrite).getMessage().contains("does not exist"));
+        });
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"generate", "aggregate", "embed", "multimodal", "default_generate",
+    @ValueSource(strings = {"generate", "rerank", "default_rerank", "aggregate", "embed", "multimodal", "default_generate",
             "default_aggregate", "default_embed", "default_multimodal", "null_input"})
     public void testAIResourceUsagePrivilege(String kind) throws Exception {
         String resourceName = "ai_resource_privilege_test";
@@ -577,6 +651,10 @@ public class AIResourceTest {
         switch (kind) {
             case "generate":
                 return new AIGenerate(resource, input);
+            case "rerank":
+                return new AIRerank(resource, input, new ArrayLiteral(ImmutableList.of(input)));
+            case "default_rerank":
+                return new AIRerank(input, new ArrayLiteral(ImmutableList.of(input)), new JsonLiteral("{}"));
             case "aggregate":
                 return new AIAgg(resource, input, task);
             case "embed":

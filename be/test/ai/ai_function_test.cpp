@@ -30,8 +30,11 @@
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_jsonb.h"
+#include "core/value/jsonb_value.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exprs/function/ai/ai_adapter.h"
 #include "exprs/function/ai/ai_classify.h"
@@ -40,6 +43,7 @@
 #include "exprs/function/ai/ai_fix_grammar.h"
 #include "exprs/function/ai/ai_generate.h"
 #include "exprs/function/ai/ai_mask.h"
+#include "exprs/function/ai/ai_rerank.h"
 #include "exprs/function/ai/ai_sentiment.h"
 #include "exprs/function/ai/ai_similarity.h"
 #include "exprs/function/ai/ai_summarize.h"
@@ -1692,6 +1696,96 @@ TEST(AIFunctionTest, NormalizeGeminiEmbedLegacySingleEndpointToBatchEndpoint) {
     ASSERT_EQ(resource.endpoint,
               "https://generativelanguage.googleapis.com/v1beta/models/"
               "gemini-embedding-2-preview:batchEmbedContents");
+}
+
+TEST(AI_RERANK_TEST, ExecuteWithConstantOptionAndPartialNullDocuments) {
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    options.__set_enable_profile(true);
+    TQueryGlobals globals;
+    RuntimeState state(TUniqueId(), 0, options, globals, nullptr, query.get());
+    auto ctx = FunctionContext::create_context(&state, {}, {});
+    auto text = std::make_shared<DataTypeString>();
+    auto docs = std::make_shared<DataTypeArray>(make_nullable(text));
+    auto json = std::make_shared<DataTypeJsonb>();
+    JsonBinaryValue option;
+    ASSERT_TRUE(option.from_json_string(R"({"top_n":2,"extra":{"flag":true}})").ok());
+    auto parameters = ColumnString::create();
+    parameters->insert_data(option.value(), option.size());
+    Block block;
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"r"}), 2), text,
+                  "resource"});
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"q"}), 2), text,
+                  "query"});
+    block.insert({create_string_array_column({{}, {"", "a", "", "b"}}, {1, 0, 1, 0}), docs,
+                  "documents"});
+    block.insert({ColumnConst::create(std::move(parameters), 2), json, "option"});
+    auto output = FunctionAIRerank().get_nested_return_type_impl({});
+    auto function = get_ai_function("ai_rerank", block, output);
+    ASSERT_NE(function, nullptr);
+    block.insert({nullptr, output, "result"});
+
+    OneShotHttpServer server(200, R"({
+        "model": "BAAI/bge-reranker-v2-m3",
+        "usage": {"total_tokens": 84, "prompt_tokens": 84},
+        "results": [
+            {"index": 1, "document": {"text": "b"}, "relevance_score": 0.9334521178273196},
+            {"index": 0, "document": {"text": "a"}, "relevance_score": 0.34100082626411193}
+        ]
+    })");
+    TAIResource resource;
+    resource.provider_type = "LOCAL";
+    resource.endpoint = server.endpoint() + "/v1/rerank";
+    resource.model_name = "BAAI/bge-reranker-v2-m3";
+    resource.api_key = "secret";
+    resource.max_retries = 0;
+    query->set_ai_resources({{"r", resource}});
+    auto status = function->execute(ctx.get(), block, {0, 1, 2, 3}, 4, 2);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    auto request = server.join_and_get_request();
+    EXPECT_NE(request.find("Authorization: Bearer secret"), std::string::npos);
+    EXPECT_NE(request.find(R"("documents":["a","b"])"), std::string::npos);
+    EXPECT_NE(request.find(R"("extra":{"flag":true})"), std::string::npos);
+    EXPECT_NE(request.find(R"("top_n":2)"), std::string::npos);
+    const auto& arrays = assert_cast<const ColumnArray&>(*block.get_by_position(4).column);
+    EXPECT_EQ(0, arrays.size_at(0));
+    ASSERT_EQ(2, arrays.size_at(1));
+    const auto& entries = assert_cast<const ColumnStruct&>(*remove_nullable(arrays.get_data_ptr()));
+    auto indices = remove_nullable(entries.get_column_ptr(0));
+    auto scores = remove_nullable(entries.get_column_ptr(1));
+    EXPECT_EQ(3, indices->get_int(0));
+    EXPECT_EQ(1, indices->get_int(1));
+    EXPECT_DOUBLE_EQ(0.9334521178273196, assert_cast<const ColumnFloat64&>(*scores).get_data()[0]);
+    EXPECT_DOUBLE_EQ(0.34100082626411193, assert_cast<const ColumnFloat64&>(*scores).get_data()[1]);
+    auto* profile = query->get_ai_statistics(state.fragment_id())->profile();
+    EXPECT_EQ(2, profile->get_counter("AIFunctionInputRows")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(84, profile->get_counter("AIFunctionPromptTokens")->value());
+    EXPECT_EQ(84, profile->get_counter("AIFunctionTotalTokens")->value());
+    EXPECT_EQ(0, profile->get_counter("AIFunctionParseErrorCount")->value());
+    EXPECT_GT(profile->get_counter("AIFunctionParseTime")->value(), 0);
+
+    OneShotHttpServer invalid(200, R"({
+        "model": "BAAI/bge-reranker-v2-m3",
+        "usage": {"total_tokens": 84, "prompt_tokens": 84},
+        "results": [{"index": 2, "document": {"text": "b"}, "relevance_score": 0.9334521178273196}]
+    })");
+    resource.endpoint = invalid.endpoint() + "/v1/rerank?tenant=a";
+    resource.api_key.clear();
+    query->set_ai_resources({{"r", resource}});
+    status = function->execute(ctx.get(), block, {0, 1, 2, 3}, 4, 2);
+    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+    request = invalid.join_and_get_request();
+    EXPECT_NE(request.find("POST /v1/rerank?tenant=a "), std::string::npos);
+    EXPECT_EQ(request.find("Authorization:"), std::string::npos);
+    EXPECT_EQ(2, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionParseErrorCount")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionErrorCount")->value());
 }
 
 TEST(AIFunctionTest, ExecuteBatchRequestSuccess) {

@@ -21,6 +21,7 @@
 #include <rapidjson/rapidjson.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -165,6 +166,37 @@ public:
     // Set authentication headers for the HTTP client
     virtual Status set_authentication(HttpClient* client) const = 0;
 
+    /*
+    Example rerank request with an optional result limit
+    {
+        "query": "train",
+        "documents": [
+            "boat",
+            "train"
+        ],
+        "top_n": 1
+    }
+    */
+    virtual Status build_rerank_request(const rapidjson::Value& query,
+                                        const rapidjson::Value& documents,
+                                        const rapidjson::Value* option,
+                                        std::string& request_body) const {
+        return Status::NotSupported("{} does not support ai_rerank", _config.provider_type);
+    }
+
+    /*
+    Return document indices and scores in the order supplied by the provider.
+    {
+        "results": [
+            {"index": 1, "relevance_score": 0.9}
+        ]
+    }
+    */
+    virtual Status parse_rerank_response(const std::string& response_body, size_t document_count,
+                                         std::vector<std::pair<int32_t, double>>& results) const {
+        return Status::NotSupported("{} does not support ai_rerank", _config.provider_type);
+    }
+
     virtual void init(const TAIResource& config) { _config = config; }
     virtual void init(const AIResource& config) {
         _config.endpoint = config.endpoint;
@@ -295,6 +327,96 @@ public:
     }
 
 protected:
+    Status build_flat_rerank_request(const rapidjson::Value& query,
+                                     const rapidjson::Value& documents,
+                                     const rapidjson::Value* option, std::string& request_body,
+                                     const char* documents_key = "documents") const {
+        /*
+        Merge options such as top_n into the top-level object.
+        {
+            "model": "xxx",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }
+        */
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        if (!_config.model_name.empty()) {
+            writer.Key("model");
+            writer.String(_config.model_name.c_str());
+        }
+        writer.Key("query");
+        query.Accept(writer);
+        writer.Key(documents_key);
+        documents.Accept(writer);
+        if (option) {
+            for (const auto& member : option->GetObject()) {
+                std::string_view key(member.name.GetString(), member.name.GetStringLength());
+                if (key == "model" || key == "query" || key == "documents" || key == "passages" ||
+                    key == "input") {
+                    return Status::InvalidArgument("Reserved ai_rerank option: {}", key);
+                }
+                writer.Key(key.data(), member.name.GetStringLength());
+                member.value.Accept(writer);
+            }
+        }
+        writer.EndObject();
+        request_body.assign(buffer.GetString(), buffer.GetSize());
+        return Status::OK();
+    }
+
+    static Status parse_flat_rerank_response(const std::string& response_body,
+                                             size_t document_count,
+                                             std::vector<std::pair<int32_t, double>>& results,
+                                             const char* results_key = "results") {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        rapidjson::Document doc;
+        doc.Parse(response_body.data(), response_body.size());
+        if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember(results_key) ||
+            !doc[results_key].IsArray()) {
+            return Status::InvalidArgument("Expected ai_rerank array '{}'", results_key);
+        }
+        return parse_rerank_results(doc[results_key], document_count, results);
+    }
+
+    // Each item contains a unique document index and a provider-specific numeric score.
+    static Status parse_rerank_results(const rapidjson::Value& items, size_t document_count,
+                                       std::vector<std::pair<int32_t, double>>& results,
+                                       const char* score_key = "relevance_score") {
+        std::vector<bool> seen(document_count);
+        results.clear();
+        results.reserve(items.Size());
+        for (const auto& item : items.GetArray()) {
+            if (!item.IsObject() || !item.HasMember("index") || !item["index"].IsUint() ||
+                !item["index"].IsInt() || item["index"].GetUint() >= document_count) {
+                return Status::InvalidArgument("Invalid ai_rerank result index");
+            }
+            int32_t index = item["index"].GetInt();
+            if (seen[index]) {
+                return Status::InvalidArgument("Duplicate ai_rerank result index: {}", index);
+            }
+            seen[index] = true;
+            if (!item.HasMember(score_key) || !item[score_key].IsNumber() ||
+                !std::isfinite(item[score_key].GetDouble())) {
+                return Status::InvalidArgument("Invalid ai_rerank result {}", score_key);
+            }
+            results.emplace_back(index, item[score_key].GetDouble());
+        }
+        return Status::OK();
+    }
+
     static std::optional<int64_t> usage_count(const rapidjson::Value& object, const char* field,
                                               const char* fallback = nullptr) {
         if (field == nullptr) {
@@ -471,6 +593,34 @@ private:
 class VoyageAIAdapter : public AIAdapter {
 public:
     using AIAdapter::AIAdapter;
+
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        /*{
+            "model": "rerank-3",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_k": 1
+        }*/
+        return build_flat_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "data": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results, "data");
+    }
 
     AIUsage parse_usage(const std::string& response_body) const override {
         return parse_usage_fields(response_body, "usage", nullptr, nullptr, "total_tokens");
@@ -671,10 +821,92 @@ public:
                 .total_tokens = usage_count(usage, "total_tokens")};
     }
 
-    // Local deployments typically don't need authentication
     Status set_authentication(HttpClient* client) const override {
+        if (!_config.api_key.empty()) {
+            client->set_header(HttpHeaders::AUTHORIZATION, "Bearer " + _config.api_key);
+        }
         client->set_content_type("application/json");
         return Status::OK();
+    }
+
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        /*
+        vLLM and llama.cpp
+        {
+            "model": "xxx",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ]
+        }
+
+        NVIDIA NIM
+        {
+            "model": "xxx",
+            "query": {
+                "text": "train"
+            },
+            "passages": [
+                {"text": "boat"},
+                {"text": "train"}
+            ]
+        }
+        */
+        return build_flat_rerank_request(
+                query, documents, option, request_body,
+                _config.endpoint.ends_with("/ranking") ? "passages" : "documents");
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        rapidjson::Document doc;
+        doc.Parse(body.data(), body.size());
+        if (doc.HasParseError()) {
+            return Status::InvalidArgument("Invalid JSON in ai_rerank response");
+        }
+        /*
+        NVIDIA NIM
+        {
+            "rankings": [
+                {
+                    "index": 1,
+                    "logit": -2.5
+                }
+            ]
+        }
+
+        vLLM and llama.cpp
+        {
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }
+
+        TEI
+        [
+            {
+                "index": 1,
+                "score": 0.9
+            }
+        ]
+        */
+        if (doc.IsObject()) {
+            if (doc.HasMember("rankings") && doc["rankings"].IsArray()) {
+                return parse_rerank_results(doc["rankings"], count, results, "logit");
+            }
+            if (doc.HasMember("results") && doc["results"].IsArray()) {
+                return parse_rerank_results(doc["results"], count, results);
+            }
+        } else if (doc.IsArray()) {
+            return parse_rerank_results(doc, count, results, "score");
+        }
+        return Status::InvalidArgument("Invalid LOCAL ai_rerank response format");
     }
 
     Status build_request_payload(const std::vector<std::string>& inputs,
@@ -973,6 +1205,17 @@ private:
 // The OpenAI API format can be reused with some compatible AIs.
 class OpenAIAdapter : public VoyageAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        return AIAdapter::build_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        return AIAdapter::parse_rerank_response(body, count, results);
+    }
+
     explicit OpenAIAdapter(bool chat_json_schema = true)
             : VoyageAIAdapter(true), _chat_json_schema(chat_json_schema) {}
 
@@ -1374,6 +1617,34 @@ public:
     // Zhipu Chat accepts JSON mode, but not response_format.type=json_schema.
     ZhipuAdapter() : OpenAIAdapter(false) {}
 
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        /*{
+            "model": "rerank",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }*/
+        return build_flat_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results);
+    }
+
 protected:
     bool supports_dimension_param(const std::string& model_name) const override {
         return !(model_name == "embedding-2");
@@ -1382,6 +1653,103 @@ protected:
 
 class QwenAdapter : public OpenAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        /*
+        Compatible API
+        {
+            "model": "qwen3-rerank",
+            "query": "train",
+            "documents": [
+                "boat",
+                "train"
+            ],
+            "top_n": 1
+        }
+
+        DashScope native API
+        {
+            "model": "qwen3-rerank",
+            "input": {
+                "query": "train",
+                "documents": [
+                    "boat",
+                    "train"
+                ]
+            },
+            "parameters": {
+                "top_n": 1
+            }
+        }
+        */
+        if (_config.endpoint.find("/compatible-api/") != std::string::npos ||
+            _config.endpoint.ends_with("/reranks")) {
+            return build_flat_rerank_request(query, documents, option, request_body);
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartObject();
+        writer.Key("model");
+        writer.String(_config.model_name.c_str());
+        writer.Key("input");
+        writer.StartObject();
+        writer.Key("query");
+        query.Accept(writer);
+        writer.Key("documents");
+        documents.Accept(writer);
+        writer.EndObject();
+        if (option && !option->ObjectEmpty()) {
+            writer.Key("parameters");
+            option->Accept(writer);
+        }
+        writer.EndObject();
+        request_body.assign(buffer.GetString(), buffer.GetSize());
+        return Status::OK();
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        rapidjson::Document doc;
+        doc.Parse(body.data(), body.size());
+        if (doc.HasParseError() || !doc.IsObject()) {
+            return Status::InvalidArgument("Invalid Qwen ai_rerank response");
+        }
+        /*
+        DashScope native API
+        {
+            "output": {
+                "results": [
+                    {
+                        "index": 1,
+                        "relevance_score": 0.9
+                    }
+                ]
+            }
+        }
+
+        Compatible API
+        {
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }
+        */
+        if (doc.HasMember("output") && doc["output"].IsObject()) {
+            const auto& output = doc["output"];
+            if (output.HasMember("results") && output["results"].IsArray()) {
+                return parse_rerank_results(output["results"], count, results);
+            }
+        }
+        if (doc.HasMember("results") && doc["results"].IsArray()) {
+            return parse_rerank_results(doc["results"], count, results);
+        }
+        return Status::InvalidArgument("Expected Qwen ai_rerank results array");
+    }
+
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& media_types,
             const std::vector<std::string>& media_urls,
@@ -1557,6 +1925,19 @@ private:
 
 class JinaAdapter : public VoyageAIAdapter {
 public:
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        /*{
+            "results": [
+                {
+                    "index": 1,
+                    "relevance_score": 0.9
+                }
+            ]
+        }*/
+        return parse_flat_rerank_response(body, count, results);
+    }
+
     Status build_multimodal_embedding_request(
             const std::vector<MultimodalType>& media_types,
             const std::vector<std::string>& media_urls,
@@ -2016,6 +2397,17 @@ protected:
 
 class AnthropicAdapter : public VoyageAIAdapter {
 public:
+    Status build_rerank_request(const rapidjson::Value& query, const rapidjson::Value& documents,
+                                const rapidjson::Value* option,
+                                std::string& request_body) const override {
+        return AIAdapter::build_rerank_request(query, documents, option, request_body);
+    }
+
+    Status parse_rerank_response(const std::string& body, size_t count,
+                                 std::vector<std::pair<int32_t, double>>& results) const override {
+        return AIAdapter::parse_rerank_response(body, count, results);
+    }
+
     AnthropicAdapter() : VoyageAIAdapter(true) {}
 
     AIUsage parse_usage(const std::string& response_body) const override {

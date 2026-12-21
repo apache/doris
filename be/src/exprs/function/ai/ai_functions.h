@@ -161,6 +161,9 @@ protected:
     }
 
     static void normalize_endpoint(AIResource& config) {
+        if constexpr (std::string_view(Derived::name) == "ai_rerank") {
+            return;
+        }
         // 1. If users configure only the version root like `.../v1` or `.../v1beta`, append
         //    `models/<model>:batchEmbedContents` for `embed`, and `models/<model>:generateContent`
         //    for other AI scalar functions.
