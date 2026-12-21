@@ -47,6 +47,8 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/common.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_prefetcher.h"
+#include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/binary_column_reader.h"
 #include "util/json/path_in_data.h"
 
@@ -1104,6 +1106,70 @@ TEST_F(ConstantColumnIteratorTest, NullStructConstantSupportsPrunedFieldDestinat
     ASSERT_EQ(2, nullable_struct->size());
     EXPECT_TRUE(nullable_struct->is_null_at(0));
     EXPECT_TRUE(nullable_struct->is_null_at(1));
+}
+
+TEST_F(ConstantColumnIteratorTest, SharedSparseBucketForwardsPrefetchOnce) {
+    struct TrackingIterator : ConstantColumnIterator {
+        TrackingIterator() : ConstantColumnIterator(Field {}) {}
+        int initialized = 0;
+        int collected = 0;
+        Status init_prefetcher(const SegmentPrefetchParams&) override {
+            ++initialized;
+            return Status::OK();
+        }
+        void collect_prefetchers(std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>&,
+                                 PrefetcherInitMethod method) override {
+            EXPECT_EQ(PrefetcherInitMethod::FROM_ROWIDS, method);
+            ++collected;
+        }
+    };
+    std::vector<ColumnIteratorUPtr> buckets;
+    auto inner = std::make_unique<TrackingIterator>();
+    auto* tracker = inner.get();
+    buckets.push_back(std::move(inner));
+    auto cache = std::make_shared<BinaryColumnCache>(
+            std::make_unique<CombineMultipleBinaryColumnIterator>(std::move(buckets)), nullptr);
+    OlapReaderStatistics stats;
+    StorageReadOptions opts(stats);
+    BinaryColumnExtractIterator first("a", cache, &opts);
+    BinaryColumnExtractIterator second("b", cache, &opts);
+    SegmentPrefetchParams params {{4, 1024}, opts};
+    ASSERT_TRUE(first.init_prefetcher(params).ok());
+    ASSERT_TRUE(second.init_prefetcher(params).ok());
+    std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
+    first.collect_prefetchers(prefetchers, PrefetcherInitMethod::FROM_ROWIDS);
+    second.collect_prefetchers(prefetchers, PrefetcherInitMethod::FROM_ROWIDS);
+    EXPECT_EQ(1, tracker->initialized);
+    EXPECT_EQ(1, tracker->collected);
+}
+
+TEST_F(ConstantColumnIteratorTest, LegacySparseBucketRestoresByteOrderForBothReadModes) {
+    // Old writers compared path components, placing a.c before a-d.
+    auto row = Field::create_field<TYPE_MAP>(
+            Map {Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_STRING>("a.c"),
+                                                        Field::create_field<TYPE_STRING>("a-d")}),
+                 Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_STRING>("1"),
+                                                        Field::create_field<TYPE_STRING>("2")})});
+    std::vector<ColumnIteratorUPtr> buckets;
+    buckets.push_back(std::make_unique<ConstantColumnIterator>(std::move(row)));
+    CombineMultipleBinaryColumnIterator iter(std::move(buckets));
+    MutableColumnPtr dst = ColumnMap::create(ColumnString::create(), ColumnString::create(),
+                                             ColumnArray::ColumnOffsets::create());
+    size_t n = 2;
+    bool has_null = false;
+    ASSERT_TRUE(iter.next_batch(&n, dst, &has_null).ok());
+    const rowid_t rowid = 4;
+    ASSERT_TRUE(iter.read_by_rowids(&rowid, 1, dst).ok());
+    const auto& map = assert_cast<const ColumnMap&>(*dst);
+    ASSERT_EQ(3, map.size());
+    for (size_t i = 0; i < map.size(); ++i) {
+        ASSERT_EQ(2, map.size_at(i));
+        const size_t start = map.offset_at(i);
+        EXPECT_EQ("a-d", map.get_keys().get_data_at(start).to_string());
+        EXPECT_EQ("2", map.get_values().get_data_at(start).to_string());
+        EXPECT_EQ("a.c", map.get_keys().get_data_at(start + 1).to_string());
+        EXPECT_EQ("1", map.get_values().get_data_at(start + 1).to_string());
+    }
 }
 
 TEST_F(ConstantColumnIteratorTest, DummyBinaryReaderFillsEmptyNonNullableMap) {

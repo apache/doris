@@ -41,11 +41,11 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         }
 
 
-        int max_subcolumns_count = Math.floor(Math.random() * 5)
+        int max_subcolumns_count = 2
         int max_sparse_column_statistics_size = 2
-        if (max_subcolumns_count == 1) {
-            max_subcolumns_count = 20
-        }
+        // Compaction changes physical statistics without changing the query result.
+        sql "set enable_sql_cache = false"
+        sql "set debug_variant_doc_hash_shard_count = 1"
         sql """ set debug_variant_enable_doc_mode = false """
         sql """ set debug_variant_doc_materialization_min_rows = 0 """
         sql """ set debug_variant_enable_nested_group = false """
@@ -66,7 +66,8 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             """
         }
         // V2 count=0 keeps all dynamic paths in sparse; a budget >= all paths keeps sparse empty;
-        // budgets 2..4 exceed max_sparse_column_statistics_size=2 once segments hold >= budget+2 paths.
+        // With budgets 2..4 each insert has at most two sparse keys, both counted.
+        // Compaction combines enough paths to exceed the single shard's two-key limit.
         def check_sparse_column_must_not_be_read = { tableName, boolean compacted ->
             if (max_subcolumns_count == 0) {
                 try {
@@ -85,12 +86,12 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                 }
-            } else if (compacted || max_subcolumns_count == 2) {
+            } else {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
                     test {
                         sql """ select v['mmm'] from ${tableName}"""
-                        exception "exceeded_sparse_column_limit_must_be_false"
+                        exception(compacted ? "exceeded_sparse_column_limit_must_be_false" : null)
                     }
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
@@ -98,10 +99,14 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             }
         }
         def key_types = ["DUPLICATE", "UNIQUE", "AGGREGATE"]
-        // def key_types = ["AGGREGATE"]
+        // Always exercise a complete shard at the limit on DUPLICATE. Vary the other layouts.
+        def otherBudgets = [0, 3, 4, 20]
+        Collections.shuffle(otherBudgets)
         for (int i = 0; i < key_types.size(); i++) {
             def tableName = "simple_variant_${key_types[i]}"
-            // 1. simple cases
+            if (i > 0) {
+                max_subcolumns_count = otherBudgets.pop()
+            }
             create_table.call(tableName, "1", key_types[i])
             def insert = {
                 sql """insert into ${tableName} values (1,  ${variantV2Function}('{"x" : [1]}')),(13,  ${variantV2Function}('{"a" : 1}'));"""

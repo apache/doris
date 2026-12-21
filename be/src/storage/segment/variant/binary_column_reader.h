@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -102,6 +103,9 @@ public:
     Status healthy_status() const override;
 
     Status new_binary_column_iterator(ColumnIteratorUPtr* iter) const override;
+    // An empty mask selects all buckets. Otherwise at least one bucket must be selected.
+    Status new_binary_column_iterator(ColumnIteratorUPtr* iter,
+                                      std::span<const uint8_t> selected_buckets) const;
 
     Status add_binary_column_reader(std::shared_ptr<ColumnReader> reader, uint32_t index) override;
 
@@ -145,6 +149,11 @@ public:
 
     Status read_by_rowids(const rowid_t* rowids, const size_t count,
                           MutableColumnPtr& dst) override;
+
+    Status init_prefetcher(const SegmentPrefetchParams& params) override;
+    void collect_prefetchers(
+            std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
+            PrefetcherInitMethod init_method) override;
 
     ordinal_t get_current_ordinal() const override;
 

@@ -31,6 +31,23 @@ BinaryColumnExtractIterator::BinaryColumnExtractIterator(std::string_view path,
                                                          const StorageReadOptions* opts)
         : BaseBinaryColumnProcessor(std::move(sparse_column_cache), opts), _path(path) {}
 
+Status BinaryColumnExtractIterator::init_prefetcher(const SegmentPrefetchParams& params) {
+    if (!_sparse_column_cache->prefetch_pending) {
+        RETURN_IF_ERROR(_sparse_column_cache->binary_column_iterator->init_prefetcher(params));
+        _sparse_column_cache->prefetch_pending = true;
+    }
+    return Status::OK();
+}
+
+void BinaryColumnExtractIterator::collect_prefetchers(
+        std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
+        PrefetcherInitMethod init_method) {
+    if (_sparse_column_cache->prefetch_pending) {
+        _sparse_column_cache->binary_column_iterator->collect_prefetchers(prefetchers, init_method);
+        _sparse_column_cache->prefetch_pending = false;
+    }
+}
+
 Status BinaryColumnExtractIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     RETURN_IF_ERROR(_validate_destination(*dst));
     {

@@ -93,6 +93,8 @@ struct BinaryColumnCache {
         READ_BY_ROWIDS = 3,
     };
     State state = State::INVALID;
+    // Several exact paths can share one MAP. Register its prefetchers once per scan.
+    bool prefetch_pending = false;
 
     ordinal_t offset = 0;              // Current offset position for sequential reads
     std::unique_ptr<rowid_t[]> rowids; // Cached row IDs for random access reads
@@ -245,7 +247,8 @@ public:
     // `_build_read_plan`, but does not create any iterator.
     Status infer_data_type_for_path(DataTypePtr* type, const TabletColumn& column,
                                     const StorageReadOptions& opts,
-                                    ColumnReaderCache* column_reader_cache);
+                                    ColumnReaderCache* column_reader_cache,
+                                    bool for_index_binding = false);
 
     // Create a ColumnReader for a sub-column identified by `relative_path`.
     // This method will first try inline footer.columns via footer_ordinal and then
@@ -305,6 +308,7 @@ public:
 private:
     // Internal unlocked helpers. Caller must hold `_subcolumns_meta_mutex` when using them.
     bool _is_exceeded_sparse_column_limit_unlocked() const;
+    std::vector<uint8_t> _select_sparse_buckets(const std::string& relative_path) const;
     bool _has_prefix_path_unlocked(const PathInData& relative_path,
                                    OlapReaderStatistics* stats = nullptr,
                                    const io::IOContext* io_ctx = nullptr) const;
@@ -364,7 +368,8 @@ private:
     // Build read plan for the general hierarchical reading mode.
     Status _build_read_plan(ReadPlan* plan, const TabletColumn& target_col,
                             const StorageReadOptions* opt, ColumnReaderCache* column_reader_cache,
-                            PathToBinaryColumnCache* binary_column_cache_ptr);
+                            PathToBinaryColumnCache* binary_column_cache_ptr,
+                            bool for_index_binding = false);
 
     static bool _need_read_flat_leaves(const StorageReadOptions* opts,
                                        const TabletColumn& target_col);
@@ -419,7 +424,9 @@ private:
                                        ColumnReaderCache* column_reader_cache,
                                        std::optional<uint32_t> bucket_index = std::nullopt);
 
-    static Result<BinaryColumnCacheSPtr> _get_binary_column_cache(
+    void _ensure_sparse_order(ColumnIteratorUPtr* iter) const;
+
+    Result<BinaryColumnCacheSPtr> _get_binary_column_cache(
             PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
             std::shared_ptr<ColumnReader> binary_column_reader);
 
@@ -436,6 +443,8 @@ private:
     // variant_sparse_column_statistics_size
     size_t _variant_sparse_column_statistics_size =
             BeConsts::DEFAULT_VARIANT_MAX_SPARSE_COLUMN_STATS_SIZE;
+    // Shards at the stats cap whose persisted key count cannot be accounted for.
+    std::vector<uint32_t> _incomplete_sparse_buckets;
 
     // Externalized meta reader (optional)
     std::unique_ptr<VariantExternalMetaReader> _ext_meta_reader;

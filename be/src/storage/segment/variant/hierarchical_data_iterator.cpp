@@ -49,7 +49,8 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
                                         std::unique_ptr<SubstreamIterator>&& root_column_reader,
                                         ColumnReaderCache* column_reader_cache,
                                         OlapReaderStatistics* stats, ReadType read_type,
-                                        const io::IOContext* io_ctx, uint32_t path_encoding) {
+                                        const io::IOContext* io_ctx, uint32_t path_encoding,
+                                        bool preserve_exact_empty_array) {
     if (read_type == ReadType::ROOT_ONLY) {
         DORIS_CHECK(root_column_reader != nullptr);
         DORIS_CHECK(binary_column_reader == nullptr);
@@ -94,7 +95,10 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
     assembler_options.has_root = stream_iter->_root_reader != nullptr;
     RETURN_IF_ERROR(stream_iter->tranverse([&](SubstreamReaderTree::Node& stream) {
         assembler_options.materialized_paths.push_back(
-                {.path = stream.path, .type = stream.data.type});
+                {.path = stream.path,
+                 .type = stream.data.type,
+                 .preserve_empty_array = preserve_exact_empty_array &&
+                                         stream.path.get_parts() == path.get_parts()});
         return Status::OK();
     }));
     stream_iter->_variant_v2_assembler =

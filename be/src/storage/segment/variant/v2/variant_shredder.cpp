@@ -30,6 +30,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "cpp/sync_point.h"
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
@@ -523,6 +524,7 @@ struct VariantShredder::Impl {
         DorisVector<VariantStatistics> bucket_statistics(options.sparse_bucket_count);
         publish_sparse_statistics(sparse_plan, &bucket_statistics, result);
         for (uint32_t bucket = 0; bucket < options.sparse_bucket_count; ++bucket) {
+            TEST_SYNC_POINT_CALLBACK("VariantShredder::publish_sparse:bucket", sparse_maps[bucket]);
             result->binary_buckets.push_back({.column = std::move(sparse_owners[bucket]),
                                               .statistics = std::move(bucket_statistics[bucket])});
         }

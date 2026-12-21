@@ -31,6 +31,7 @@
 #include "exprs/vslot_ref.h"
 #include "glog/logging.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/index_iterator.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
 #include "util/hash_util.hpp"
@@ -156,7 +157,11 @@ Status collect_slot_search_input(const VSearchExpr& expr, const VSlotRef& slot_r
     }
 
     bundle->iterators.emplace(field_name, iterator);
-    bundle->field_types.emplace(field_name, *storage_name_type);
+    const auto& leaf_type = iterator->variant_leaf_type();
+    bundle->field_types.emplace(
+            field_name,
+            IndexFieldNameAndTypePair {storage_name_type->first,
+                                       leaf_type ? leaf_type : storage_name_type->second});
     bundle->column_indexes.emplace_back(column_index);
     if (is_variant_subcolumn) {
         add_search_binding_diagnostic(
