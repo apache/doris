@@ -21,7 +21,6 @@
 #include "core/assert_cast.h"
 #include "core/column/column_string.h"
 #include "core/column/variant_v2/column_variant_v2.h"
-#include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_string.h"
 #include "core/string_buffer.hpp"
@@ -160,6 +159,22 @@ Status cast_values_to_string(RuntimeState* state, size_t rows, ForcedNulls force
                                                 std::make_shared<DataTypeString>(), {}, &concrete));
     return assemble_mixed_strings(std::move(concrete), concrete_rows, std::move(fallback_strings),
                                   std::move(fallback_nulls), fallback_rows, rows, output);
+}
+
+// IF can leave a non-empty payload under SQL NULL. Sharing it would also ship those bytes.
+bool has_hidden_string_bytes(const ColumnNullable& strings) {
+    if (!strings.has_null()) {
+        return false;
+    }
+    const auto& nulls = strings.get_null_map_data();
+    const auto& offsets =
+            assert_cast<const ColumnString&>(strings.get_nested_column()).get_offsets();
+    for (size_t row = 0; row < nulls.size(); ++row) {
+        if (nulls[row] != 0 && offsets[row] != offsets[row - 1]) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Status cast_typed_variant_to_string(RuntimeState* state, const ColumnVariantV2& source, size_t rows,

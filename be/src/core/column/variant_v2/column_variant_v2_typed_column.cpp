@@ -19,21 +19,6 @@
 
 namespace doris {
 
-bool has_hidden_string_bytes(const ColumnNullable& strings) {
-    if (!strings.has_null()) {
-        return false;
-    }
-    const auto& nulls = strings.get_null_map_data();
-    const auto& offsets =
-            assert_cast<const ColumnString&>(strings.get_nested_column()).get_offsets();
-    for (size_t row = 0; row < nulls.size(); ++row) {
-        if (nulls[row] != 0 && offsets[row] != offsets[row - 1]) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool is_supported_variant_typed_identity(PrimitiveType type) {
     switch (type) {
     case TYPE_BOOLEAN:

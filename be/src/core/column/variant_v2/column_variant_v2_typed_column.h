@@ -42,10 +42,6 @@ namespace doris {
 
 bool is_supported_variant_typed_identity(PrimitiveType type);
 
-// IF(cond, NULL, s) can retain bytes from s under NULLs. Zero-copy string
-// output requires those rows to be physically empty.
-bool has_hidden_string_bytes(const ColumnNullable& strings);
-
 template <typename DateValue>
 int64_t variant_checked_daynr(const DateValue& value, size_t row, std::string_view description) {
     if (!value.is_valid_date()) {
@@ -72,8 +68,7 @@ int64_t variant_timestamp_micros(const DateTimeValue& value, size_t row,
     return seconds * MICROS_PER_SECOND + value.microsecond();
 }
 
-template <PrimitiveType Type, auto MakeString = VariantScalarRef::string, typename Column,
-          typename Callback>
+template <PrimitiveType Type, typename Column, typename Callback>
 // NOLINTNEXTLINE(readability-function-size) -- centralized compile-time scalar mapping matrix.
 void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
                                Callback&& callback) {
@@ -133,7 +128,7 @@ void with_variant_typed_scalar(const Column& column, size_t row, uint8_t scale,
         callback(VariantScalarRef::timestamp_micros(value, true));
     } else if constexpr (Type == TYPE_CHAR || Type == TYPE_VARCHAR || Type == TYPE_STRING) {
         const StringRef value = column.get_data_at(row);
-        callback(MakeString(value));
+        callback(VariantScalarRef::string(value));
     } else if constexpr (Type == TYPE_IPV4) {
         std::array<char, IPV4_MAX_TEXT_LENGTH + 1> buffer {};
         char* end = buffer.data();
