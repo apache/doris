@@ -103,8 +103,13 @@ void check_typed_probes() {
             ASSERT_EQ(actual[i], expected[i]) << i;
         }
     };
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(memory.try_reserve(64 * 1024).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    const auto before = memory.reserved_mem();
     check(true, active.data());
     ASSERT_TRUE(set._bitmap.words);
+    EXPECT_EQ(memory.reserved_mem(), before);
     check(false, active.data());
     check(true, nullptr);
     check(false, nullptr);
@@ -161,6 +166,74 @@ TEST(RuntimeInt32SetTest, DigestMatchesSortedSetAcrossSeedsMergeNullAndReuse) {
         set.clear();
         expected.clear();
     }
+}
+
+TEST(RuntimeInt32SetTest, DigestHitUsesCachedValue) {
+    RuntimeInt32Set set(false);
+    for (int i = 0; i < 128; ++i) {
+        set.insert(&i);
+    }
+    const auto value = set.get_digest(11);
+    ASSERT_EQ(1, set._digest_count);
+    // A distinct sentinel makes a fresh sort/hash observable without production counters.
+    set._digests[0].value = ~value;
+    EXPECT_EQ(~value, set.get_digest(11));
+}
+
+TEST(RuntimeInt32SetTest, TypedBitmapCountsActiveRows) {
+    RuntimeInt32Set set(false);
+    for (int i = 0; i < 40960; ++i) {
+        set.insert(&i);
+    }
+    auto values = ColumnInt32::create();
+    values->get_data().resize_fill(4096);
+    IColumn::Filter active(4096, 0);
+    IColumn::Filter out(4096, 9);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(memory.try_reserve(64 * 1024).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    active[0] = 0xff;
+    set.find_batch(*values, 4096, out, active.data());
+    EXPECT_EQ(1, out[0]);
+    EXPECT_EQ(9, out[1]);
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_EQ(1, set._typed_probe_rows.load());
+}
+
+TEST(RuntimeInt32SetTest, TypedProbeProtectsScanBudgetAndAllowsRawRetry) {
+    RuntimeInt32Set set(false);
+    auto values = ColumnInt32::create();
+    std::array<int32_t, 4096> keys;
+    for (int i = 0; i < 4096; ++i) {
+        keys[i] = i * 512;
+        set.insert(&keys[i]);
+        values->insert_value(keys[i]);
+    }
+    IColumn::Filter out(4096, 0);
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                  "typed-scan-budget", 440 * 1024);
+    owner->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    set.find_batch(*values, 4096, out);
+    EXPECT_EQ(4096, std::count(out.begin(), out.end(), 1));
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_TRUE(owner->check_limit(256 * 1024).ok());
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(memory.try_reserve(256 * 1024).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    set.find_batch(*values, 2048, out);
+    set.find_batch(*values, 2048, out);
+    EXPECT_TRUE(set._typed_rejected.load());
+    // The short raw probe has not yet paid for a build, even after 4096 typed probes.
+    EXPECT_EQ(1, probe(set, std::array<int32_t, 1> {0}, {1})[0]);
+    EXPECT_FALSE(set._bitmap_ready.load());
+    EXPECT_EQ(256 * 1024, memory.reserved_mem());
+    memory.shrink_reserved();
+    owner->set_limit(1024 * 1024);
+    std::array<uint8_t, 4096> matches;
+    matches.fill(1);
+    EXPECT_EQ(probe(set, keys, matches), matches);
+    EXPECT_TRUE(set._bitmap.words);
 }
 
 TEST(RuntimeInt32SetTest, WideAndSmallSetsUseExactFallback) {
