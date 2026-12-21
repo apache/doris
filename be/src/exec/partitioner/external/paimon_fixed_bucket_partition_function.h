@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "exec/partitioner/partitioner.h"
 
 struct paimon_bucket_router;
@@ -45,6 +47,7 @@ public:
 
 private:
     Status _init_router(const VExprContextSPtrs& contexts);
+    Status _route_batch(const Block& keys, std::span<HashValType> partitions) const;
     HashValType _channel(int32_t partition_hash, int32_t bucket) const;
 
     const HashValType _partition_count;
@@ -52,6 +55,8 @@ private:
     const std::vector<int32_t> _partition_field_indexes;
     const std::vector<int32_t> _bucket_field_indexes;
     VExprContextSPtrs _field_expr_ctxs;
+    // One entry per variable-length key occurrence in the two SDK projections.
+    std::vector<size_t> _variable_key_positions;
     std::shared_ptr<const paimon_bucket_router> _router;
     std::shared_ptr<const paimon::PaimonArrowBlockConvertor> _convertor;
 };

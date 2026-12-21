@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <string>
 
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
@@ -29,6 +30,8 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "exec/partitioner/external/paimon_fixed_bucket_partition_function.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
 
 namespace doris {
@@ -43,8 +46,9 @@ void check_routing(Block& input, std::vector<int32_t> partition_keys,
                                                 std::move(bucket_keys));
     auto status = function._init_router(MockSlotRef::create_mock_contexts(input.get_data_types()));
     ASSERT_TRUE(status.ok()) << status;
+    RuntimeState state;
     std::vector<uint32_t> channels;
-    status = function.get_partitions(nullptr, &input, WRITERS, channels);
+    status = function.get_partitions(&state, &input, WRITERS, channels);
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(expected, channels);
 }
@@ -85,6 +89,80 @@ TEST(PaimonNativeRowHashTest, BinaryKeysKeepEmbeddedBytes) {
     Block input;
     input.insert({std::move(bytes), std::make_shared<DataTypeVarbinary>(), "b"});
     check_routing(input, {0}, {0}, 4, {101922419 + 3, 843760178 + 2, 1527350327 + 3});
+}
+
+TEST(PaimonNativeRowHashTest, SplitsExpandedConstantBeforeArrowConversion) {
+    // The full projection would expand to more than 2 GiB. Stop after the
+    // first batch so this test only needs a few MiB of physical key data.
+    class StopAfterBatch : public RuntimeState {
+    public:
+        bool is_cancelled() const override { return query_mem_tracker()->peak_consumption() > 0; }
+        Status cancel_reason() const override { return Status::Cancelled("first batch routed"); }
+    } state;
+    constexpr size_t MIB = 1024 * 1024;
+    constexpr size_t ROWS = 1025;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "PaimonRouting",
+                                                    32 * MIB);
+    state.set_query_mem_tracker(tracker);
+    auto value = ColumnString::create();
+    value->insert_value(std::string(2 * MIB, 'x'));
+    Block input;
+    input.insert(
+            {ColumnConst::create(std::move(value), ROWS), std::make_shared<DataTypeString>(), "s"});
+    PaimonFixedBucketPartitionFunction function(1, 4, {0}, {0});
+    auto status = function._init_router(MockSlotRef::create_mock_contexts(input.get_data_types()));
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<uint32_t> channels(ROWS, 1);
+    status = function.get_partitions(&state, &input, 1, channels);
+    ASSERT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    // The shared key occurs in both BinaryRows. Two rows would exceed 8 MiB.
+    ASSERT_EQ(ROWS, channels.size());
+    EXPECT_EQ(0, channels[0]);
+    EXPECT_EQ(1, channels[1]);
+    EXPECT_GT(tracker->peak_consumption(), 4 * MIB);
+    EXPECT_EQ(0, tracker->consumption());
+}
+
+Status route_wide_binary_key(const std::shared_ptr<MemTrackerLimiter>& tracker,
+                             std::vector<uint32_t>& channels) {
+    auto bytes = ColumnVarbinary::create();
+    bytes->insert_data("abc", 3);
+    std::string wide(9 * 1024 * 1024, 'x');
+    bytes->insert_data(wide.data(), wide.size());
+    bytes->insert_data("abcdefgh", 8);
+    Block input;
+    input.insert({std::move(bytes), std::make_shared<DataTypeVarbinary>(), "b"});
+    constexpr uint32_t WRITERS = std::numeric_limits<int32_t>::max();
+    PaimonFixedBucketPartitionFunction function(WRITERS, 4, {}, {0});
+    RETURN_IF_ERROR(
+            function._init_router(MockSlotRef::create_mock_contexts(input.get_data_types())));
+    RuntimeState state;
+    state.set_query_mem_tracker(tracker);
+    return function.get_partitions(&state, &input, WRITERS, channels);
+}
+
+TEST(PaimonNativeRowHashTest, RejectsWideKeyAfterReleasingFirstBatch) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "PaimonRouting",
+                                                    1024 * 1024);
+    std::vector<uint32_t> channels;
+    auto status = route_wide_binary_key(tracker, channels);
+    ASSERT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+    ASSERT_FALSE(channels.empty());
+    EXPECT_EQ(1670924195 + 3, channels[0]);
+    EXPECT_GT(tracker->peak_consumption(), 0);
+    EXPECT_EQ(0, tracker->consumption());
+}
+
+TEST(PaimonNativeRowHashTest, RoutesOversizedBinaryKeyAloneAndReleasesCredit) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "PaimonRouting",
+                                                    32 * 1024 * 1024);
+    std::vector<uint32_t> channels;
+    auto status = route_wide_binary_key(tracker, channels);
+    ASSERT_TRUE(status.ok()) << status;
+    // The previous BinaryRow encoder hashes the 9 MiB key to 1903045273 (bucket 1).
+    EXPECT_EQ((std::vector<uint32_t> {1670924195 + 3, 1670924195 + 1, 1670924195 + 2}), channels);
+    EXPECT_GT(tracker->peak_consumption(), 9 * 1024 * 1024);
+    EXPECT_EQ(0, tracker->consumption());
 }
 
 TEST(PaimonNativeRowHashTest, MatchesChannelComputer) {

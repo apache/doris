@@ -23,6 +23,7 @@
 #include <fmt/ranges.h>
 #include <paimon_rust/paimon.h>
 
+#include <algorithm>
 #include <bit>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -30,14 +31,48 @@
 #include <utility>
 
 #include "common/status.h"
+#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "format/parquet/arrow_memory_pool.h"
 #include "format/table/paimon/paimon_arrow_block_convertor.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/runtime_state.h"
 #include "util/defer_op.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
 namespace {
+
+// Match the Paimon writer's input target. A wider row must be routed alone.
+constexpr size_t MAX_ROUTING_BATCH_BYTES = 8 * 1024 * 1024;
+
+struct RoutingBatch {
+    size_t rows;
+    size_t bytes;
+};
+
+RoutingBatch next_routing_batch(const Columns& variable_keys, size_t fixed_bytes_per_row,
+                                size_t begin, size_t remaining) {
+    if (variable_keys.empty()) {
+        const size_t rows = std::min(
+                remaining, std::max<size_t>(1, MAX_ROUTING_BATCH_BYTES / fixed_bytes_per_row));
+        return {.rows = rows, .bytes = rows * fixed_bytes_per_row};
+    }
+
+    RoutingBatch batch {};
+    while (batch.rows < remaining && batch.bytes < MAX_ROUTING_BATCH_BYTES) {
+        size_t bytes = fixed_bytes_per_row;
+        for (const auto& key : variable_keys) {
+            bytes += key->serialize_size_at(begin + batch.rows);
+        }
+        if (batch.rows > 0 && bytes > MAX_ROUTING_BATCH_BYTES - batch.bytes) {
+            break;
+        }
+        batch.bytes += bytes;
+        ++batch.rows;
+    }
+    return batch;
+}
 
 const char* routing_type(PrimitiveType type) {
     switch (type) {
@@ -161,6 +196,19 @@ Status PaimonFixedBucketPartitionFunction::_init_router(const VExprContextSPtrs&
     for (const auto& field : (*imported)->fields()) {
         _field_expr_ctxs.push_back(by_name.at(field->name()));
     }
+    // The SDK may build both a partition row and a bucket row from a shared input.
+    for (const auto* names : {&partition_keys, &bucket_keys}) {
+        for (const auto& key : *names) {
+            int index = (*imported)->GetFieldIndex(key);
+            if (index < 0) {
+                return Status::InvalidArgument("Missing or ambiguous Paimon routing field {}", key);
+            }
+            auto type = (*imported)->field(index)->type()->id();
+            if (type == arrow::Type::STRING || type == arrow::Type::BINARY) {
+                _variable_key_positions.push_back(index);
+            }
+        }
+    }
     _convertor =
             std::make_shared<paimon::PaimonArrowBlockConvertor>(*imported, cctz::utc_time_zone());
     return Status::OK();
@@ -184,7 +232,7 @@ PartitionFunction::HashValType PaimonFixedBucketPartitionFunction::_channel(int3
 }
 
 Status PaimonFixedBucketPartitionFunction::get_partitions(
-        RuntimeState* /*state*/, Block* block, size_t partition_count,
+        RuntimeState* state, Block* block, size_t partition_count,
         std::vector<HashValType>& partitions) const {
     if (partition_count != _partition_count) {
         return Status::InvalidArgument("Paimon writer count {} does not match planned count {}",
@@ -203,9 +251,62 @@ Status PaimonFixedBucketPartitionFunction::get_partitions(
         field.name = _convertor->arrow_schema()->fields()[i]->name();
         keys.insert(std::move(field));
     }
+    // Size the physical values, including those under a null bit. A slice copies
+    // the nested column, and a constant expands once per row in the converter.
+    Columns variable_keys;
+    variable_keys.reserve(_variable_key_positions.size());
+    for (size_t pos : _variable_key_positions) {
+        variable_keys.push_back(remove_nullable(keys.get_by_position(pos).column));
+    }
+
+    // Each BinaryRow needs a null mask, owned buffer and per-field slots/padding.
+    // Include both projections even when Arrow can share the input column.
+    const size_t groups = _partition_field_indexes.empty() ? 1 : 2;
+    const size_t fixed_bytes_per_row =
+            64 * groups + 16 * (_partition_field_indexes.size() + _bucket_field_indexes.size());
+    auto tracker = state->query_mem_tracker();
+    for (size_t begin = 0; begin < rows;) {
+        RETURN_IF_CANCELLED(state);
+        auto batch = next_routing_batch(variable_keys, fixed_bytes_per_row, begin, rows - begin);
+        // The router uses Rust's allocator outside ArrowMemoryPool. Allow for
+        // Vec growth plus the serialized partition keys and LargeBinary output.
+        const int64_t credit = static_cast<int64_t>(batch.bytes) * (groups == 1 ? 2 : 4);
+        if (!tracker->try_consume(credit)) {
+            return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
+                    "Cannot reserve {} bytes for Paimon bucket routing", credit);
+        }
+        Defer release_credit([&] { tracker->release(credit); });
+
+        auto channels = std::span(partitions).subspan(begin, batch.rows);
+        if (batch.rows == rows) {
+            return _route_batch(keys, channels);
+        }
+        // A row range alone is insufficient: Arrow chooses the offset width
+        // from the full column size and expands constants before applying ranges.
+        Block slice;
+        for (const auto& key : keys) {
+            auto column = is_column_const(*key.column) ? key.column->clone_resized(batch.rows)
+                                                       : key.column->cut(begin, batch.rows);
+            slice.insert({std::move(column), key.type, key.name});
+        }
+        RETURN_IF_ERROR(_route_batch(slice, channels));
+        begin += batch.rows;
+    }
+    return Status::OK();
+}
+
+Status PaimonFixedBucketPartitionFunction::_route_batch(const Block& keys,
+                                                        std::span<HashValType> partitions) const {
+    const size_t rows = keys.rows();
     ArrowMemoryPool<> pool;
     std::shared_ptr<arrow::RecordBatch> batch;
     RETURN_IF_ERROR(_convertor->convert_to_arrow(keys, &pool, &batch));
+    // A single value can exceed the 32-bit offset range even when routed alone.
+    // Never export a promoted LargeString/LargeBinary array under the SDK's schema.
+    auto validation = batch->Validate();
+    if (!validation.ok()) {
+        return Status::InvalidArgument("Invalid Paimon routing batch: {}", validation.ToString());
+    }
     ArrowArray array {};
     ArrowSchema schema {};
     Defer release_input([&] {
@@ -255,6 +356,7 @@ Status PaimonFixedBucketPartitionFunction::clone(
     auto cloned = std::make_unique<PaimonFixedBucketPartitionFunction>(
             _partition_count, _num_buckets, _partition_field_indexes, _bucket_field_indexes);
     cloned->_router = _router;
+    cloned->_variable_key_positions = _variable_key_positions;
     cloned->_convertor = _convertor;
     cloned->_field_expr_ctxs.resize(_field_expr_ctxs.size());
     for (size_t i = 0; i < _field_expr_ctxs.size(); ++i) {
