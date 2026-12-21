@@ -124,6 +124,39 @@ struct SetOperatorTest : public ::testing::Test {
         shared_state = source_local_state->_shared_state;
     }
 
+    void check_common_build_filters(uint64_t second_mask, uint64_t expected_mask) {
+        DataTypes types {std::make_shared<DataTypeInt64>()};
+        init_op(2, types);
+        sink_op->_child_exprs = MockSlotRef::create_mock_contexts(types);
+        probe_sink_ops[0]->_child_exprs = MockSlotRef::create_mock_contexts(types);
+        init_local_state();
+        state->_batch_size = 1;
+        auto first = ColumnHelper::create_block<DataTypeInt64>({1, 2});
+        first.set_applied_runtime_filters({5});
+        auto second = ColumnHelper::create_block<DataTypeInt64>({3, 4});
+        second.set_applied_runtime_filters({second_mask});
+        ASSERT_TRUE(sink_op->sink(state.get(), &first, false).ok());
+        ASSERT_TRUE(sink_op->sink(state.get(), &second, true).ok());
+        ASSERT_EQ(shared_state->build_block.applied_runtime_filters().bits, expected_mask);
+        auto probe = ColumnHelper::create_block<DataTypeInt64>({1, 3});
+        probe.set_applied_runtime_filters({2});
+        ASSERT_TRUE(probe_sink_ops[0]->sink(states[0].get(), &probe, true).ok());
+        bool eos = false;
+        Block output;
+        size_t rows = 0;
+        while (!eos) {
+            output.clear_column_data();
+            ASSERT_TRUE(source_op->get_block(state.get(), &output, &eos).ok());
+            if (!output.empty()) {
+                rows += output.rows();
+                EXPECT_EQ(output.applied_runtime_filters().bits, expected_mask);
+                OperatorHelper::check_exchange_filter(output, 0, {1, 2, 3, 4}, 1,
+                                                      expected_mask == 1 ? 1 : 0);
+            }
+        }
+        EXPECT_EQ(rows, 2);
+    }
+
     std::shared_ptr<MockSetSourceOperatorX<is_intersect>> source_op;
     SetSourceLocalState<is_intersect>* source_local_state;
 
@@ -147,6 +180,18 @@ struct SetOperatorTest : public ::testing::Test {
 
 struct IntersectOperatorTest : public SetOperatorTest<true> {};
 struct ExceptOperatorTest : public SetOperatorTest<false> {};
+TEST_F(IntersectOperatorTest, ReusesOnlyCommonBuildFilters) {
+    check_common_build_filters(3, 1);
+}
+
+TEST_F(ExceptOperatorTest, ReusesOnlyCommonBuildFilters) {
+    check_common_build_filters(3, 1);
+}
+
+TEST_F(ExceptOperatorTest, UnmarkedBuildBatchRequiresFiltering) {
+    check_common_build_filters(0, 0);
+}
+
 TEST_F(IntersectOperatorTest, test_all_const_expr) {
     init_op(2, {std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeInt64>(),
                 std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeInt64>()});
