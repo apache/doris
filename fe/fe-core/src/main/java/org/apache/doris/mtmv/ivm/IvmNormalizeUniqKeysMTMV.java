@@ -24,6 +24,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggColumnKey;
+import org.apache.doris.mtmv.ivm.agg.IvmAggFunctionKind;
 import org.apache.doris.mtmv.ivm.agg.IvmAggFunctionRegistry;
 import org.apache.doris.mtmv.ivm.agg.IvmAggMeta;
 import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
@@ -848,16 +849,32 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         Plan newChild = agg.child().accept(this, context.enterAggregate().afterNonSink());
 
         // After NormalizeAggregate, outputs are: group-by key Slots + Alias(AggFunc)
-        List<NamedExpression> origOutputs = agg.getOutputExpressions();
+        List<NamedExpression> origOutputs = new ArrayList<>(agg.getOutputExpressions());
         List<Expression> groupByExprs = agg.getGroupByExpressions();
         boolean scalarAgg = groupByExprs.isEmpty();
 
+        Set<Slot> nonNullInputs = agg.child().getOutput().stream()
+                .filter(Slot::notNullable).collect(Collectors.toSet());
+        MTMV mtmv = ivmRewriteContext.getMtmv();
+        Map<IvmAggColumnKey, Slot> aggColumnPool = new LinkedHashMap<>();
         List<Alias> aggAliases = new ArrayList<>();
-        for (NamedExpression output : origOutputs) {
+        for (int index = 0; index < origOutputs.size(); index++) {
+            NamedExpression output = origOutputs.get(index);
             if (output instanceof Slot) {
                 // group-by key slot — validated but not collected separately
             } else if (output instanceof Alias && ((Alias) output).child() instanceof AggregateFunction) {
-                aggAliases.add((Alias) output);
+                Alias alias = (Alias) output;
+                AggregateFunction func = (AggregateFunction) alias.child();
+                Expression arg = func instanceof Count && ((Count) func).isCountStar() ? null : func.child(0);
+                IvmAggFunctionKind kind = aggFunctionRegistry.kindOf(func);
+                aggColumnPool.putIfAbsent(IvmAggColumnKey.of(kind, arg), alias.toSlot());
+                if (func instanceof Count && arg instanceof Slot && nonNullInputs.contains(arg)
+                        && (mtmv == null || mtmv.getColumn(IvmUtil.ivmAggHiddenColumnName(
+                                aggAliases.size(), kind.name())) == null)) {
+                    alias = alias.withChildren(ImmutableList.of(new Count()));
+                    origOutputs.set(index, alias);
+                }
+                aggAliases.add(alias);
             } else {
                 throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                         "IVM: unexpected expression in normalized aggregate output: " + output);
@@ -874,19 +891,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // apart and appended last: the delta apply rebuilds the aggregate output positionally and
         // skips them, which only stays aligned when they trail every other column.
         List<NamedExpression> internalAggOutputs = new ArrayList<>();
-
-        // Pass 1: register every visible aggregate output into the unified column pool, so a later
-        // target can reuse an existing visible column as its hidden state (e.g. AVG(x) reuses the
-        // visible SUM(x) column) instead of creating a duplicate hidden column.
-        Map<IvmAggColumnKey, Slot> aggColumnPool = new LinkedHashMap<>();
-        for (int i = 0; i < aggAliases.size(); i++) {
-            AggregateFunction func = (AggregateFunction) aggAliases.get(i).child();
-            Expression arg = (func instanceof Count && ((Count) func).isCountStar())
-                    ? null : func.child(0);
-            aggColumnPool.putIfAbsent(
-                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func), arg),
-                    aggAliases.get(i).toSlot());
-        }
 
         // Pass 2: build targets, reusing pooled columns where the hidden state expression matches.
         long minMaxTopK = resolveMinMaxTopK(aggAliases);
