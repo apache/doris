@@ -117,11 +117,11 @@ private:
 
 public:
     // used for be ut
-    size_t wal_limit_test_bytes;
+    size_t wal_limit_test_bytes = 0;
 
 private:
     ExecEnv* _exec_env = nullptr;
-    std::atomic<bool> _stop;
+    std::atomic<bool> _stop {false};
     CountDownLatch _stop_background_threads_latch;
     const std::string _tmp = "tmp";
 
@@ -143,7 +143,7 @@ private:
     std::shared_mutex _wal_queue_lock;
     std::unordered_map<int64_t, std::set<int64_t>> _wal_queues;
 
-    std::atomic<bool> _first_replay;
+    std::atomic<bool> _first_replay {true};
 
     // for test relay
     // <lock, condition_variable>
