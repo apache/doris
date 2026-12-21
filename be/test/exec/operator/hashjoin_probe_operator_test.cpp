@@ -41,7 +41,7 @@
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/operator.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/sort/sort_block.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_operators.h"

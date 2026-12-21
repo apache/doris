@@ -42,6 +42,7 @@
 #include "exprs/aggregate/aggregate_function_topn.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/datetime_ut_util.h"
 
 const int agg_test_batch_size = 4096;
 
@@ -375,23 +376,12 @@ TEST(AggTest, datetime_min_max_test) {
     Arena arena;
     auto column_datetime = ColumnDateTime::create();
 
-    // Insert DateTime values (stored as Int64)
-    // Format: YYYYMMDDHHmmss as Int64
-    VecDateTimeValue tmp;
-    std::vector<VecDateTimeValue> datetime_values;
-    tmp.from_date_int64(20230101120000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20230615093000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20220315180000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20240801220000LL);
-    datetime_values.push_back(tmp);
-    tmp.from_date_int64(20230301060000LL);
-    datetime_values.push_back(tmp);
-
-    for (auto val : datetime_values) {
-        column_datetime->insert_data(reinterpret_cast<const char*>(&val), sizeof(int64_t));
+    const std::vector<VecDateTimeValue> datetime_values {
+            make_datetime_v1(2023, 1, 1, 12, 0, 0), make_datetime_v1(2023, 6, 15, 9, 30, 0),
+            make_datetime_v1(2022, 3, 15, 18, 0, 0), make_datetime_v1(2024, 8, 1, 22, 0, 0),
+            make_datetime_v1(2023, 3, 1, 6, 0, 0)};
+    for (const auto& val : datetime_values) {
+        column_datetime->insert_value(val);
     }
 
     // Test MIN

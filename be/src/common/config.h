@@ -1576,9 +1576,18 @@ DECLARE_mBool(inverted_index_ram_dir_enable);
 DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
+// This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
+// only rows that hold the path need a norm byte. Scores stay the same.
+// Sparse norms can save space when few rows contain the path. When most rows contain it,
+// the bitmap can make sparse norms larger than dense norms.
+// Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
+// on-disk flag to read them even with the setting off. Older BEs without sparse norms support
+// see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
+// have been upgraded to support sparse norms.
+DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);
 

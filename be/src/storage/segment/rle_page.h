@@ -27,8 +27,9 @@
 #include "storage/segment/page_decoder.h" // for PageDecoder
 #include "storage/types.h"                // for TypeTraits
 #include "util/coding.h"                  // for encode_fixed32_le/decode_fixed32_le
-#include "util/rle_encoding.h"            // for RleEncoder/RleDecoder
-#include "util/slice.h"                   // for OwnedSlice
+#include "util/defer_op.h"
+#include "util/rle_encoding.h" // for RleEncoder/RleDecoder
+#include "util/slice.h"        // for OwnedSlice
 
 namespace doris {
 namespace segment_v2 {
@@ -149,9 +150,7 @@ public:
 
         _parsed = true;
 
-        _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                           cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                           RLE_PAGE_BIT_WIDTH<Type>);
+        _rle_decoder = _new_decoder();
 
         RETURN_IF_ERROR(seek_to_position_in_page(0));
         return Status::OK();
@@ -174,15 +173,15 @@ public:
         if (_cur_index == pos) {
             // No need to seek.
             return Status::OK();
-        } else if (_cur_index < pos) {
-            size_t nskip = pos - _cur_index;
-            _rle_decoder.Skip(nskip);
-        } else {
-            _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                               cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                               RLE_PAGE_BIT_WIDTH<Type>);
-            _rle_decoder.Skip(pos);
         }
+        // A skip can consume complete runs before encountering a truncated one.
+        auto decoder = _rle_decoder;
+        RETURN_IF_CATCH_EXCEPTION({
+            if (!_seek(decoder, _cur_index, pos)) [[unlikely]] {
+                return Status::Corruption("Truncated RLE page while seeking to position {}", pos);
+            }
+        });
+        _rle_decoder = decoder;
         _cur_index = pos;
         return Status::OK();
     }
@@ -195,7 +194,6 @@ public:
         }
 
         size_t to_fetch = std::min(*n, static_cast<size_t>(_num_elements - _cur_index));
-        using Column = ColumnVector<storage_field_type_to_primitive_type(Type)>;
         auto& data = assert_cast<Column&>(*dst).get_data();
         const size_t new_size = data.size() + to_fetch;
         auto decoder = _rle_decoder;
@@ -217,38 +215,44 @@ public:
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override {
         DCHECK(_parsed);
-        // Allow re-reading rows even when _cur_index reached _num_elements (e.g. repeated
-        // page-tail row IDs); returning *n = 0 here would stall FileColumnIterator's loop.
+        // A repeated page-tail row ID must still be readable after reaching the end.
         if (*n == 0 || _num_elements == 0) [[unlikely]] {
             *n = 0;
             return Status::OK();
         }
 
-        auto total = *n;
+        auto& data = assert_cast<Column&>(*dst).get_data();
+        // A later skip, Get or allocation can fail after earlier rows were appended.
+        const size_t original_size = data.size();
+        bool committed = false;
+        Defer rollback([&] {
+            if (!committed) {
+                data.resize_assume_reserved(original_size);
+            }
+        });
+
+        auto decoder = _rle_decoder;
+        size_t index = _cur_index;
         size_t read_count = 0;
-        CppType value;
-        for (size_t i = 0; i < total; ++i) {
-            ordinal_t ord = rowids[i] - page_first_ordinal;
-            if (UNLIKELY(ord >= _num_elements)) {
-                *n = read_count;
-                return Status::OK();
+        RETURN_IF_CATCH_EXCEPTION({
+            for (; read_count < *n; ++read_count) {
+                const ordinal_t ord = rowids[read_count] - page_first_ordinal;
+                if (UNLIKELY(ord >= _num_elements)) {
+                    break;
+                }
+                CppType value;
+                if (!_seek(decoder, index, ord) || !decoder.Get(&value)) [[unlikely]] {
+                    return Status::Corruption("Truncated RLE page at position {}", ord);
+                }
+                // Short reads from multiple segments share one column. Keep its normal growth policy.
+                data.push_back(value);
+                index = ord + 1;
             }
-
-            // Rewind on repeated or backward row IDs to avoid unsigned underflow in ord - _cur_index.
-            if (UNLIKELY(ord < _cur_index)) {
-                RETURN_IF_ERROR(seek_to_position_in_page(ord));
-            } else {
-                _rle_decoder.Skip(ord - _cur_index);
-            }
-
-            if (UNLIKELY(!_rle_decoder.Get(&value))) {
-                return Status::Corruption("Truncated RLE page at position {}", ord);
-            }
-            _cur_index = ord + 1;
-            dst->insert_data((char*)(&value), SIZE_OF_TYPE);
-            read_count++;
-        }
+        });
+        _rle_decoder = decoder;
+        _cur_index = index;
         *n = read_count;
+        committed = true;
         return Status::OK();
     }
 
@@ -258,7 +262,22 @@ public:
 
 private:
     typedef typename TypeTraits<Type>::CppType CppType;
-    static constexpr size_t SIZE_OF_TYPE = TypeTraits<Type>::size;
+    using Column = ColumnVector<storage_field_type_to_primitive_type(Type)>;
+
+    RleDecoder<CppType> _new_decoder() const {
+        return RleDecoder<CppType>(
+                reinterpret_cast<const uint8_t*>(_data.data) + RLE_PAGE_HEADER_SIZE,
+                cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE), RLE_PAGE_BIT_WIDTH<Type>);
+    }
+
+    // Repeated and backward row IDs rewind the working cursor, never the published one.
+    bool _seek(RleDecoder<CppType>& decoder, size_t index, size_t pos) const {
+        if (pos < index) [[unlikely]] {
+            decoder = _new_decoder();
+            index = 0;
+        }
+        return decoder.SkipValues(pos - index);
+    }
 
     Slice _data;
     PageDecoderOptions _options;
