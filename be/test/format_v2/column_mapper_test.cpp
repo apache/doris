@@ -2405,6 +2405,42 @@ TEST_F(ColumnMapperCastTest, ProjectedRequiredChildBlocksFilteringOnAnotherColum
     }
 }
 
+TEST_F(ColumnMapperCastTest, StructPresenceKeepsIndependentPredicateUnlessValidationIsRequired) {
+    const auto id = name_col("id", i32());
+    const auto file_id = name_col("id", i32(), 0);
+    auto file_payload = struct_name_col("payload", {name_col("old", i32(), 0)}, 1);
+    file_payload.type = make_nullable(file_payload.type);
+    auto check = [&](const ColumnDefinition& added, bool nullable_parent, size_t expected_filters) {
+        auto payload = struct_name_col("payload", {added});
+        if (nullable_parent) {
+            payload.type = make_nullable(payload.type);
+        }
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper.create_mapping({id, payload}, {}, {file_id, file_payload}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
+                                    TExprOpcode::EQ, table_slot(0, 0, id.type, "id"),
+                                    literal(id.type, Field::create_field<TYPE_INT>(42)))),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {id, payload}, &request, &state).ok());
+        const auto projection =
+                std::ranges::find(request.non_predicate_columns, 1, &LocalColumnIndex::local_id);
+        ASSERT_NE(projection, request.non_predicate_columns.end());
+        EXPECT_TRUE(projection->is_null_only());
+        EXPECT_EQ(request.conjuncts.size(), expected_filters);
+    };
+    auto added = name_col("added", make_nullable(i32()));
+    check(added, true, 1);
+    check(added, false, 0);
+    added.default_expr =
+            VExprContext::create_shared(literal(added.type, Field::create_field<TYPE_INT>(7)));
+    check(added, true, 1);
+    // An invalid default must still reach table nullability validation.
+    added.default_expr = VExprContext::create_shared(literal(added.type, Field {}));
+    added.type = i32();
+    check(added, true, 0);
+}
+
 TEST_F(ColumnMapperCastTest, ProjectedNullableCastRetainsIndependentFiltering) {
     const auto id = name_col("id", i32());
     const auto value = name_col("value", make_nullable(i32()));

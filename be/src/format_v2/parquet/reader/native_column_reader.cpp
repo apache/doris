@@ -137,7 +137,7 @@ std::unique_ptr<VariantMaterializationNode> build_variant_plan(
         plan->variant_state_schema = create_variant_state_schema(schema, projection);
         return plan;
     }
-    if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
+    if (!schema.contains_variant || (projection != nullptr && projection->is_null_only())) {
         return plan;
     }
 
@@ -326,11 +326,15 @@ Status NativeColumnReader::create(
     auto logical_type = projected_type(column_schema, projection, false);
     auto native_type = logical_type;
     std::unique_ptr<VariantMaterializationNode> variant_plan;
-    if (column_schema.contains_variant) {
-        // Native readers are instantiated per projected column and row group. Keep Variant tree
-        // construction out of ordinary scans instead of charging that setup cost at every split.
-        native_type = projected_type(column_schema, projection, true);
+    // The footer can include Variant children omitted by this projection. Only selected
+    // Variant values need a separate physical column and a conversion plan.
+    if (column_schema.contains_variant && (projection == nullptr || !projection->is_null_only())) {
         variant_plan = build_variant_plan(column_schema, projection);
+        if (variant_plan->contains_variant) {
+            native_type = projected_type(column_schema, projection, true);
+        } else {
+            variant_plan.reset();
+        }
     }
     auto native_reader = std::unique_ptr<NativeColumnReader>(new NativeColumnReader(
             column_schema, std::move(logical_type), native_type, std::move(variant_plan), profile));

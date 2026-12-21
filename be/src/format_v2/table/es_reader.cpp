@@ -229,8 +229,9 @@ Status EsFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
         while (*rows < _batch_size) {
             RETURN_IF_CANCELLED(_state);
             if (_io_ctx != nullptr && _io_ctx->should_stop) {
+                // A partial batch must reach project() before its row count becomes visible.
                 *eof = true;
-                return Status::OK();
+                break;
             }
             if (_page_rows_remaining == 0) {
                 if (_source_eof) {
@@ -256,7 +257,7 @@ Status EsFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
     if (_rows_read != nullptr) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
-    *eof = _source_eof && *rows == 0;
+    *eof = *eof || (_source_eof && *rows == 0);
     SCOPED_TIMER(_filter_time);
     projector.project();
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);

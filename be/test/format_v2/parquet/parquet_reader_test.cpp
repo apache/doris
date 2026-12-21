@@ -126,12 +126,16 @@ void annotate_variant_schema(const std::string& file_path) {
             deserialize_thrift_msg(file_bytes.data() + footer_offset, &thrift_size, true, &metadata)
                     .ok());
     input.close();
-    const auto schema_it = std::ranges::find_if(
-            metadata.schema, [](const auto& element) { return element.name == "v"; });
-    DORIS_CHECK(schema_it != metadata.schema.end());
-    schema_it->__set_logicalType(tparquet::LogicalType());
-    schema_it->logicalType.__set_VARIANT(tparquet::VariantType());
-    schema_it->logicalType.VARIANT.__set_specification_version(1);
+    bool annotated = false;
+    for (auto& element : metadata.schema) {
+        if (element.name == "v") {
+            element.__set_logicalType(tparquet::LogicalType());
+            element.logicalType.__set_VARIANT(tparquet::VariantType());
+            element.logicalType.VARIANT.__set_specification_version(1);
+            annotated = true;
+        }
+    }
+    DORIS_CHECK(annotated);
 
     file_bytes.resize(footer_offset);
     std::vector<uint8_t> footer;
@@ -2041,6 +2045,7 @@ TEST(FileReaderTest, CloseReleasesSharedIOContext) {
 class NewParquetReaderTest : public testing::Test {
 protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_reader_test"};
+    void read_variant_presence(const format::LocalColumnIndex& projection, Block* block);
     void check_variant_date_case(bool annotated, bool projected,
                                  const std::vector<std::optional<int32_t>>& days,
                                  const std::vector<std::string>& json);
@@ -4203,6 +4208,86 @@ TEST_F(NewParquetReaderTest, CountArrayColumnUsesLevelsOnlyPath) {
     EXPECT_EQ(result.count, 4);
     ASSERT_NE(profile.get_counter("MaterializationTime"), nullptr);
     EXPECT_EQ(profile.get_counter("MaterializationTime")->value(), 0);
+}
+
+void write_struct_with_variant_file(const std::string& file_path) {
+    auto metadata = std::make_shared<arrow::BinaryBuilder>();
+    auto residual = std::make_shared<arrow::BinaryBuilder>();
+    auto typed = std::make_shared<arrow::Date32Builder>();
+    const auto type = arrow::struct_({arrow::field("metadata", arrow::binary(), false),
+                                      arrow::field("value", arrow::binary()),
+                                      arrow::field("typed_value", arrow::date32())});
+    arrow::StructBuilder physical(type, arrow::default_memory_pool(), {metadata, residual, typed});
+    for (int day : {7, 8, 9}) {
+        ASSERT_NO_FATAL_FAILURE(
+                append_variant_date(physical, metadata, residual, typed, day, true));
+    }
+    auto variant = physical.Finish().ValueOrDie();
+    auto field = arrow::field("v", type, false);
+    // The second row has a NULL inner STRUCT and the third has a NULL outer STRUCT.
+    auto inner = arrow::StructArray::Make({variant}, {field}, arrow::Buffer::FromString("\x01"))
+                         .ValueOrDie();
+    auto outer = arrow::StructArray::Make({inner, variant},
+                                          {arrow::field("inner", inner->type()), field},
+                                          arrow::Buffer::FromString("\x03"))
+                         .ValueOrDie();
+    auto table =
+            arrow::Table::Make(arrow::schema({arrow::field("payload", outer->type())}), {outer});
+    auto output = arrow::io::FileOutputStream::Open(file_path).ValueOrDie();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3).ok());
+    ASSERT_TRUE(output->Close().ok());
+    annotate_variant_schema(file_path);
+}
+
+void NewParquetReaderTest::read_variant_presence(const format::LocalColumnIndex& projection,
+                                                 Block* block) {
+    ASSERT_NO_FATAL_FAILURE(write_struct_with_variant_file(_file_path));
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader();
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 1);
+    auto request = std::make_shared<format::FileScanRequest>();
+    ASSERT_TRUE(format::FileScanRequestBuilder(request.get())
+                        .add_non_predicate_column(projection)
+                        .ok());
+    ASSERT_TRUE(reader->open(request).ok());
+    format::ColumnDefinition projected;
+    ASSERT_TRUE(format::project_column_definition(schema[0], projection, &projected).ok());
+    *block = build_file_block({projected});
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader->get_block(block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 3);
+    EXPECT_EQ(block->get_by_position(0).get_nullable_column().get_null_map_data(),
+              NullMap({0, 0, 1}));
+}
+
+TEST_F(NewParquetReaderTest, StructPresenceSkipsHistoricalVariant) {
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(
+            read_variant_presence(format::LocalColumnIndex::nullability_only(0), &block));
+    EXPECT_NE(check_and_get_column<ColumnUInt8>(
+                      block.get_by_position(0).get_nullable_column().get_nested_column()),
+              nullptr);
+}
+
+TEST_F(NewParquetReaderTest, NestedStructPresenceKeepsSelectedVariantSibling) {
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children = {format::LocalColumnIndex::nullability_only(0),
+                           format::LocalColumnIndex::local(1)};
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(read_variant_presence(projection, &block));
+    const auto& tuple = assert_cast<const ColumnStruct&>(
+            block.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_FALSE(tuple.get_column(0).is_null_at(0));
+    EXPECT_TRUE(tuple.get_column(0).is_null_at(1));
+    const auto& values =
+            assert_cast<const ColumnVariantV2&>(*remove_nullable(tuple.get_column_ptr(1)));
+    EXPECT_EQ(values.get_value_ref(0).get_date(), 7);
+    EXPECT_EQ(values.get_value_ref(1).get_date(), 8);
 }
 
 TEST_F(NewParquetReaderTest, ReadStructPresenceWithScalarAndRepeatedFirstLeaf) {

@@ -1018,6 +1018,17 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
 
     const auto file_primitive_type = file_type->get_primitive_type();
     const auto table_primitive_type = table_type->get_primitive_type();
+    if (table_primitive_type == TYPE_STRUCT && mapping.reads_nullability_only()) {
+        // The byte carries only parent validity, already checked above. Missing children
+        // need no file casts, but filtering must not hide errors in default expressions.
+        return std::ranges::all_of(mapping.child_mappings, [](const ColumnMapping& child) {
+            if (child.default_expr == nullptr) {
+                return true;
+            }
+            const auto expr = child.default_expr->root();
+            return expr->is_literal() && expr->data_type()->equals(*child.table_type);
+        });
+    }
     // Even a nullable UUID rejects malformed text in strict mode. Filtering another column
     // first could hide a conversion error from this projected value.
     if (strict_cast && is_string_type(file_primitive_type) && table_primitive_type == TYPE_UUID) {

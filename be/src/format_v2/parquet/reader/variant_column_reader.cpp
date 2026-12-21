@@ -2223,6 +2223,10 @@ ColumnPtr transform_node(const VariantMaterializationNode& plan, ColumnPtr physi
     if (plan.schema == nullptr) {
         throw Exception(ErrorCode::INTERNAL_ERROR, "Parquet Variant materialization plan is null");
     }
+    // A sibling may still need conversion while this STRUCT carries only its null map.
+    if (!plan.contains_variant) {
+        return physical;
+    }
     if (plan.schema->kind == ParquetColumnSchemaKind::VARIANT) {
         return build_variant_column(
                 plan.variant_state_schema
