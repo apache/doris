@@ -28,7 +28,9 @@ import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
+import org.apache.doris.connector.spi.pushdown.ConnectorLike;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
@@ -590,6 +592,54 @@ class LanceScanPlanProviderTest {
         assertZoneMapPruningExplain(new ConnectorAnd(Arrays.asList(idInWithValues(65), ID_IS_5)), 1);
     }
 
+    @Test
+    void orWithLikeDoesNotReadZoneMapStatistics() {
+        Schema schema = schemaWithText();
+        readZoneMapMetadataInThisStatement(schema);
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorExpression predicate = new ConnectorOr(Arrays.asList(ID_IS_5, textContainsBanana()));
+        Assertions.assertEquals(1, new LancePredicateConverter(schema)
+                .convert(Collections.singletonList(predicate)).getPushedConjuncts().size());
+        Assertions.assertEquals(2, plan(provider(Collections.emptyMap()),
+                request().filter(Optional.of(predicate))).size());
+    }
+
+    @Test
+    void orWithOversizedInDoesNotReadZoneMapStatistics() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorExpression predicate = new ConnectorOr(Arrays.asList(ID_IS_5, idInWithValues(65)));
+        Assertions.assertEquals(2, plan(provider(Collections.emptyMap()),
+                request().filter(Optional.of(predicate))).size());
+    }
+
+    @Test
+    void andOutsideUnprunableOrStillPrunes() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorExpression unprunableOr = new ConnectorOr(Arrays.asList(ID_IS_5, textContainsBanana()));
+        assertZoneMapPruningExplain(new ConnectorAnd(Arrays.asList(unprunableOr, ID_IS_5)), 1, schemaWithText());
+    }
+
+    @Test
+    void usefulAndWithinEveryOrArmStillPrunes() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorExpression usefulAnd = new ConnectorAnd(Arrays.asList(ID_IS_5, textContainsBanana()));
+        ConnectorExpression missing = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofLong(100));
+        assertZoneMapPruningExplain(new ConnectorOr(Arrays.asList(usefulAnd, missing)), 1, schemaWithText());
+    }
+
+    private static Schema schemaWithText() {
+        return new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("text_value", ArrowType.Utf8.INSTANCE)));
+    }
+
+    private static ConnectorExpression textContainsBanana() {
+        return new ConnectorLike(ConnectorLike.Operator.LIKE,
+                new ConnectorColumnRef("text_value", ConnectorType.of("STRING")),
+                ConnectorLiteral.ofString("%banana%"));
+    }
+
     private static ConnectorIn idInWithValues(int count) {
         List<ConnectorExpression> values = new ArrayList<>();
         for (int value = 0; value < count; value++) {
@@ -599,8 +649,13 @@ class LanceScanPlanProviderTest {
     }
 
     private LanceTableMetadata readZoneMapMetadataInThisStatement() {
-        LanceTableMetadata metadata = metadata(Collections.emptyMap(), new LanceFragmentInfo(0, 10, 10),
-                new LanceFragmentInfo(1, 10, 10));
+        return readZoneMapMetadataInThisStatement(SCHEMA);
+    }
+
+    private LanceTableMetadata readZoneMapMetadataInThisStatement(Schema schema) {
+        LanceTableMetadata metadata = new LanceTableMetadata(
+                new LanceTableAccess(URI, Collections.emptyMap(), false), 3, schema,
+                Arrays.asList(new LanceFragmentInfo(0, 10, 10), new LanceFragmentInfo(1, 10, 10)));
         readInThisStatement(metadata);
         LanceIndexMetadata indexMetadata = new LanceIndexMetadata(Collections.singletonMap("id", 7),
                 Collections.singletonList(new LanceIndexSegmentInfo(new UUID(1, 2), "id_zonemap",
@@ -610,7 +665,12 @@ class LanceScanPlanProviderTest {
     }
 
     private void assertZoneMapPruningExplain(ConnectorExpression pushedPredicate, int expectedPrunedFragmentCount) {
-        LanceTableMetadata metadata = readZoneMapMetadataInThisStatement();
+        assertZoneMapPruningExplain(pushedPredicate, expectedPrunedFragmentCount, SCHEMA);
+    }
+
+    private void assertZoneMapPruningExplain(ConnectorExpression pushedPredicate, int expectedPrunedFragmentCount,
+            Schema schema) {
+        LanceTableMetadata metadata = readZoneMapMetadataInThisStatement(schema);
         Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
         zonesByFragmentId.put(0L, Collections.singletonList(new ZoneStats(0, 0, 10, 1L, 10L, 0)));
         zonesByFragmentId.put(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 20L, 29L, 0)));

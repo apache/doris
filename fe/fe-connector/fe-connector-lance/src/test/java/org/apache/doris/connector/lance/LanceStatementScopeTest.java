@@ -132,6 +132,51 @@ class LanceStatementScopeTest {
                 secondColumns, () -> second));
     }
 
+    @Test
+    void zoneMapMemoEndsWithPlanningWhileTableMetadataSurvives() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableHandle handle = new LanceTableHandle("default", "t").withVersion(3);
+        LanceTableMetadata metadata = metadata(3);
+        LanceStatementScope.sharedMetadata(session, handle, () -> metadata);
+        ZoneMapStatistics first = zoneMapStatistics(10);
+        Set<String> columns = Collections.singleton("z");
+        Assertions.assertSame(first,
+                LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, columns, () -> first));
+        Assertions.assertSame(first, LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, columns,
+                () -> Assertions.fail("Planning passes must share the statistics")));
+        session.getStatementScope().endPlanning();
+        Assertions.assertSame(metadata, LanceStatementScope.sharedMetadata(session, handle,
+                () -> Assertions.fail("Ordinary table metadata survives endPlanning")));
+        ZoneMapStatistics second = zoneMapStatistics(20);
+        Assertions.assertSame(second,
+                LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata, columns, () -> second));
+    }
+
+    @Test
+    void zoneMapMemoKeepsDatabasesSeparate() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableMetadata metadata = metadata(3);
+        ZoneMapStatistics first = zoneMapStatistics(10);
+        ZoneMapStatistics second = zoneMapStatistics(20);
+        Set<String> columns = Collections.singleton("z");
+        LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("a:b", "t"), metadata,
+                columns, () -> first);
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
+                new LanceTableHandle("a", "b:t"), metadata, columns, () -> second));
+    }
+
+    @Test
+    void zoneMapMemoWithoutStatementRunsTheLoaderEveryTime() {
+        for (LanceTestSession session : Arrays.asList(null, LanceTestSession.withoutStatement())) {
+            int[] loads = {0};
+            for (int i = 0; i < 2; i++) {
+                LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("default", "t"),
+                        metadata(3), Collections.singleton("z"), () -> zoneMapStatistics(++loads[0]));
+            }
+            Assertions.assertEquals(2, loads[0]);
+        }
+    }
+
     private static ZoneMapStatistics zoneMapStatistics(long value) {
         return new ZoneMapStatistics(Collections.singletonMap("z",
                 new ColumnZoneMapStatistics("z_zonemap", new ArrowType.Int(64, true),

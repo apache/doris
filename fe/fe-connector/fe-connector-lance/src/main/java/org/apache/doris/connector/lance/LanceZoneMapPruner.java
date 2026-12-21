@@ -39,6 +39,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /** Whole-fragment pruning only: unknown bounds always retain the fragment and BE rechecks the full filter. */
 final class LanceZoneMapPruner {
@@ -54,7 +56,7 @@ final class LanceZoneMapPruner {
             List<ConnectorExpression> pushedConjuncts) {
         Set<String> predicateColumnNames = new HashSet<>();
         for (ConnectorExpression predicate : pushedConjuncts) {
-            collectPredicateColumns(predicate, predicateColumnNames, 0);
+            collectPredicateColumns(predicate, predicateColumnNames, 0, name -> true);
         }
         Set<String> pruningColumnNames = new LinkedHashSet<>();
         Set<String> resolvedColumnNames = new HashSet<>();
@@ -72,26 +74,64 @@ final class LanceZoneMapPruner {
                         && !firstSegment.getFieldIds().isEmpty() && firstSegment.getFieldIds().get(0) == columnFieldId;
             }).count();
             // getZonemapStats(column) chooses the first logical ZoneMap without identifying it in its result.
-            if (logicalZoneMapIndexCount == 1 && pruningColumnNames.size() < MAX_PRUNING_COLUMNS) {
+            if (logicalZoneMapIndexCount == 1) {
                 pruningColumnNames.add(field.getName());
             }
         }
-        return pruningColumnNames;
+        // Drop OR subtrees whose arms lack supported, indexed columns before spending the column budget.
+        Set<String> usefulColumns = usefulPredicateColumns(pushedConjuncts, pruningColumnNames);
+        Set<String> selectedColumns = pruningColumnNames.stream()
+                .filter(name -> usefulColumns.contains(normalizeColumnName(name)))
+                .limit(MAX_PRUNING_COLUMNS).collect(Collectors.toCollection(LinkedHashSet::new));
+        // The four-column cap can make another OR arm unavailable. Do not read a partial OR's statistics.
+        Set<String> selectedUsefulColumns = usefulPredicateColumns(pushedConjuncts, selectedColumns);
+        selectedColumns.removeIf(name -> !selectedUsefulColumns.contains(normalizeColumnName(name)));
+        return selectedColumns;
     }
 
-    private static void collectPredicateColumns(ConnectorExpression predicate, Set<String> predicateColumnNames,
-            int predicateDepth) {
+    private static Set<String> usefulPredicateColumns(List<ConnectorExpression> predicates, Set<String> columns) {
+        Set<String> available = columns.stream().map(LanceZoneMapPruner::normalizeColumnName)
+                .collect(Collectors.toSet());
+        Set<String> useful = new HashSet<>();
+        for (ConnectorExpression predicate : predicates) {
+            collectPredicateColumns(predicate, useful, 0, available::contains);
+        }
+        return useful;
+    }
+
+    /** AND needs one useful child; OR needs every child to be capable of excluding a fragment. */
+    private static boolean collectPredicateColumns(ConnectorExpression predicate, Set<String> predicateColumnNames,
+            int predicateDepth, Predicate<String> availableColumn) {
         if (predicateDepth > MAX_PREDICATE_DEPTH) {
-            return;
+            return false;
         }
-        if (predicate instanceof ConnectorAnd || predicate instanceof ConnectorOr) {
+        if (predicate instanceof ConnectorAnd) {
+            boolean canPrune = false;
             for (ConnectorExpression child : predicate.getChildren()) {
-                collectPredicateColumns(child, predicateColumnNames, predicateDepth + 1);
+                canPrune |= collectPredicateColumns(child, predicateColumnNames, predicateDepth + 1, availableColumn);
             }
-        } else {
-            findPredicateColumn(predicate)
-                    .ifPresent(column -> predicateColumnNames.add(normalizeColumnName(column.getColumnName())));
+            return canPrune;
         }
+        if (predicate instanceof ConnectorOr) {
+            Set<String> orColumns = new HashSet<>();
+            for (ConnectorExpression child : predicate.getChildren()) {
+                if (!collectPredicateColumns(child, orColumns, predicateDepth + 1, availableColumn)) {
+                    return false;
+                }
+            }
+            predicateColumnNames.addAll(orColumns);
+            return true;
+        }
+        Optional<ConnectorColumnRef> column = findPredicateColumn(predicate);
+        if (!column.isPresent()) {
+            return false;
+        }
+        String name = normalizeColumnName(column.get().getColumnName());
+        if (!availableColumn.test(name)) {
+            return false;
+        }
+        predicateColumnNames.add(name);
+        return true;
     }
 
     /** The shared leaf-predicate contract for column selection and fragment evaluation. */

@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
+import org.apache.doris.connector.spi.pushdown.ConnectorLike;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
@@ -101,6 +102,72 @@ class LanceZoneMapPrunerTest {
         for (ArrowType type : unsupported) {
             Assertions.assertTrue(selectColumn(type).isEmpty(), type.toString());
         }
+    }
+
+    @Test
+    void orRequiresAnIndexedColumnInEveryArm() {
+        List<Field> fields = Arrays.asList(Field.nullable("value", INTEGER), Field.nullable("other", INTEGER));
+        ConnectorExpression predicate = new ConnectorOr(Arrays.asList(
+                new ConnectorIsNull(COLUMN, false), new ConnectorIsNull(column("other"), false)));
+        Assertions.assertTrue(selectColumns(fields, 1, predicate).isEmpty());
+    }
+
+    @Test
+    void orRequiresSupportedTypesInEveryArm() {
+        List<Field> fields = Arrays.asList(Field.nullable("value", INTEGER),
+                Field.nullable("other", new ArrowType.Int(64, false)));
+        ConnectorExpression predicate = new ConnectorOr(Arrays.asList(
+                new ConnectorIsNull(COLUMN, false), new ConnectorIsNull(column("other"), false)));
+        Assertions.assertTrue(selectColumns(fields, 2, predicate).isEmpty());
+    }
+
+    @Test
+    void orExceedingTheColumnBudgetDoesNotReadUselessStatistics() {
+        List<Field> fields = new ArrayList<>();
+        List<ConnectorExpression> arms = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            fields.add(Field.nullable("c" + i, INTEGER));
+            arms.add(new ConnectorIsNull(column("c" + i), false));
+        }
+        Assertions.assertTrue(selectColumns(fields, 5, new ConnectorOr(arms)).isEmpty());
+    }
+
+    @Test
+    void unprunableOrDoesNotConsumeIndependentAndColumnBudget() {
+        List<Field> fields = new ArrayList<>();
+        List<ConnectorExpression> arms = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            fields.add(Field.nullable("c" + i, INTEGER));
+            if (i < 4) {
+                arms.add(new ConnectorIsNull(column("c" + i), false));
+            }
+        }
+        fields.add(Field.nullable("text", ArrowType.Utf8.INSTANCE));
+        arms.add(new ConnectorLike(ConnectorLike.Operator.LIKE, column("text"), ConnectorLiteral.ofString("%x%")));
+        ConnectorExpression predicate = new ConnectorAnd(Arrays.asList(new ConnectorOr(arms),
+                new ConnectorIsNull(column("c4"), false)));
+        Assertions.assertEquals(Collections.singleton("c4"), selectColumns(fields, 5, predicate));
+    }
+
+    private static ConnectorColumnRef column(String name) {
+        return new ConnectorColumnRef(name, ConnectorType.of("BIGINT"));
+    }
+
+    private static Set<String> selectColumns(List<Field> fields, int indexedColumns, ConnectorExpression predicate) {
+        Map<String, Integer> ids = new HashMap<>();
+        List<LanceIndexSegmentInfo> indexes = new ArrayList<>();
+        for (int i = 0; i < fields.size(); i++) {
+            ids.put(fields.get(i).getName(), i);
+            if (i < indexedColumns) {
+                indexes.add(new LanceIndexSegmentInfo(new UUID(0, i + 1), fields.get(i).getName() + "_zonemap",
+                        Collections.singletonList(i), Collections.singletonList(1L), IndexType.ZONEMAP));
+            }
+        }
+        LanceTableMetadata metadata = new LanceTableMetadata(
+                new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, new Schema(fields),
+                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)));
+        return LanceZoneMapPruner.selectPruningColumns(metadata, new LanceIndexMetadata(ids, indexes),
+                Collections.singletonList(predicate));
     }
 
     @Test
