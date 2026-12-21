@@ -153,6 +153,8 @@ Status RepeatLocalState::get_repeated_block(Block* input_block, int repeat_id_id
     }
 
     const auto rows = input_block->rows();
+    // FE pushes a filter through Repeat only on keys shared by every grouping set.
+    m_block.set_applied_runtime_filters(input_block->applied_runtime_filters());
     // Fill grouping ID to block
     RETURN_IF_ERROR(add_grouping_id_column(rows, cur_col, output_columns, repeat_id_idx));
 
@@ -192,6 +194,7 @@ Status RepeatOperatorX::push(RuntimeState* state, Block* input_block, bool eos) 
             result_data.column = result_data.column->convert_to_full_column_if_const();
             intermediate_block->insert(result_data);
         }
+        intermediate_block->set_applied_runtime_filters(input_block->applied_runtime_filters());
         DCHECK_EQ(expr_ctxs.size(), intermediate_block->columns());
     }
 
