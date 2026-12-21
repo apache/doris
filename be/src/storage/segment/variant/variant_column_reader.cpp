@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
+#include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
@@ -216,6 +217,7 @@ Status check_variant_serialize_type_layout(const TabletColumn& column,
 
 const SubcolumnColumnMetaInfo::Node* VariantColumnReader::get_subcolumn_meta_by_path(
         const PathInData& relative_path) const {
+    TEST_SYNC_POINT("VariantColumnReader::get_subcolumn_meta_by_path:before_lock");
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
     const auto* node = _subcolumns_meta_info->find_leaf(relative_path);
     if (node) {

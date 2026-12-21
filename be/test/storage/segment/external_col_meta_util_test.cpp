@@ -500,6 +500,13 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     PathInData("v1.parent.child").to_protobuf(child->mutable_column_path_info(), root_uid);
     child->set_none_null_size(42);
 
+    auto* sparse = footer.add_columns();
+    sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_STRING));
+    sparse->set_encoding(PLAIN_ENCODING);
+    PathInData("v1.__DORIS_VARIANT_SPARSE__")
+            .to_protobuf(sparse->mutable_column_path_info(), root_uid);
+    (*sparse->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
+
     const test::ScopedTempDirectory dir("variant_ext_meta_limiter");
     const auto file_path = dir.path() / "variant_ext_meta_limiter.bin";
     io::FileWriterPtr fw;
@@ -578,6 +585,7 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     tablet_column.set_name("v1");
     tablet_column.set_unique_id(root_uid);
     tablet_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    tablet_column.set_variant_max_sparse_column_statistics_size(1);
     ColumnReaderOptions column_opts;
     column_opts.tablet_schema = std::make_shared<TabletSchema>();
     column_opts.tablet_schema->append_column(std::move(tablet_column));
@@ -593,17 +601,25 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
     auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
 
-    // The first lookup of parent needs the key index to discover parent.child.
     TabletColumn parent;
     parent.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
     parent.set_unique_id(-1);
     parent.set_parent_unique_id(root_uid);
-    parent.set_path_info(PathInData("v1.parent"));
+    parent.set_path_info(PathInData("v1.a"));
     StorageReadOptions read_opts(reader_stats);
     read_opts.io_ctx = io_ctx;
     DataTypePtr type;
     reset_recording("#prefix_failure");
     recording_fr->fail_next_read_with_allocation_error();
+    // At the sparse stats limit, an exact sparse path already requires a hierarchical read.
+    ASSERT_TRUE(failed->is_exceeded_sparse_column_limit());
+    st = failed->infer_data_type_for_path(&type, parent, read_opts, &cache);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(recording_fr->records().empty());
+
+    // Only the lookup of parent needs the key index to discover parent.child.
+    type.reset();
+    parent.set_path_info(PathInData("v1.parent"));
     st = failed->infer_data_type_for_path(&type, parent, read_opts, &cache);
     EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
     expect_recorded_reads_with_limiter("prefix failure");
@@ -758,11 +774,19 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
     const auto injected = Status::IOError("injected failure reading second V3 metadata batch");
     {
         constexpr auto read_point = "ExternalColMetaUtil::read_col_meta:read_status";
+        constexpr auto lookup_point = "VariantColumnReader::get_subcolumn_meta_by_path:before_lock";
         auto* sync = SyncPoint::get_instance();
         std::atomic<int> reads {0};
+        std::promise<void> lookup_started;
         std::promise<void> second_read;
         std::promise<void> resume_read;
         auto resume = resume_read.get_future();
+        DEFER({
+            sync->disable_processing();
+            sync->clear_call_back(read_point);
+            sync->clear_call_back(lookup_point);
+        });
+        sync->set_call_back(lookup_point, [&](auto&&) { lookup_started.set_value(); });
         sync->set_call_back(read_point, [&](auto&& args) {
             if (++reads == 2) {
                 second_read.set_value();
@@ -775,14 +799,11 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
             }
         });
         sync->enable_processing();
-        DEFER({
-            sync->disable_processing();
-            sync->clear_call_back(read_point);
-        });
 
         std::promise<void> second_started;
         std::future<Status> first;
         std::future<Status> second;
+        std::future<bool> lookup;
         {
             // Release the callback before either future can join during unwinding.
             DEFER(resume_read.set_value());
@@ -800,9 +821,18 @@ TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedR
             });
             ASSERT_EQ(second_started.get_future().wait_for(std::chrono::seconds(10)),
                       std::future_status::ready);
+            // This reader takes the shared lock without going through DorisCallOnce.
+            lookup = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                return failed->get_subcolumn_meta_by_path(PathInData("k0")) != nullptr;
+            });
+            ASSERT_EQ(lookup_started.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            EXPECT_EQ(lookup.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
             EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
         }
 
+        EXPECT_TRUE(lookup.get());
         EXPECT_EQ(first.get().to_string(), injected.to_string());
         EXPECT_EQ(second.get().to_string(), injected.to_string());
         EXPECT_EQ(reads.load(), 2);
