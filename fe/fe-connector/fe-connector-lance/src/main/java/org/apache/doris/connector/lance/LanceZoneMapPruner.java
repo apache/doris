@@ -44,6 +44,7 @@ import java.util.TreeSet;
 final class LanceZoneMapPruner {
     private static final int MAX_PRUNING_COLUMNS = 4;
     private static final int MAX_PREDICATE_DEPTH = 32;
+    private static final int MAX_IN_VALUES = 64;
 
     private LanceZoneMapPruner() {
     }
@@ -95,15 +96,25 @@ final class LanceZoneMapPruner {
 
     /** The shared leaf-predicate contract for column selection and fragment evaluation. */
     private static Optional<ConnectorColumnRef> findPredicateColumn(ConnectorExpression predicate) {
-        if (!(predicate instanceof ConnectorComparison || predicate instanceof ConnectorIn
-                || predicate instanceof ConnectorIsNull)) {
+        ConnectorExpression operand;
+        if (predicate instanceof ConnectorComparison) {
+            operand = ((ConnectorComparison) predicate).getLeft();
+        } else if (predicate instanceof ConnectorIn) {
+            ConnectorIn in = (ConnectorIn) predicate;
+            // NOT IN pruning is not implemented; avoid reading statistics only for that predicate.
+            // Bound positive-IN work before reading or evaluating statistics.
+            if (in.isNegated() || in.getInList().size() > MAX_IN_VALUES) {
+                return Optional.empty();
+            }
+            // getChildren() copies the entire IN list; only the tested column is needed here.
+            operand = in.getValue();
+        } else if (predicate instanceof ConnectorIsNull) {
+            operand = ((ConnectorIsNull) predicate).getOperand();
+        } else {
             return Optional.empty();
         }
-        List<ConnectorExpression> operands = predicate.getChildren();
-        if (operands.isEmpty() || !(operands.get(0) instanceof ConnectorColumnRef)) {
-            return Optional.empty();
-        }
-        return Optional.of((ConnectorColumnRef) operands.get(0));
+        return operand instanceof ConnectorColumnRef
+                ? Optional.of((ConnectorColumnRef) operand) : Optional.empty();
     }
 
     /** One logical index and its fully covered fragments for a single column. */
@@ -148,6 +159,10 @@ final class LanceZoneMapPruner {
 
         FragmentPruningResult pruneFragments(List<LanceFragmentInfo> visibleFragments,
                 List<ConnectorExpression> pushedConjuncts) {
+            // A zero byte budget or unusable indexes leave no statistics that can exclude a fragment.
+            if (columnStatisticsByName.isEmpty()) {
+                return FragmentPruningResult.EMPTY;
+            }
             Set<Long> prunedFragmentIds = new HashSet<>();
             Set<String> evaluatedIndexNames = new HashSet<>();
             for (LanceFragmentInfo fragment : visibleFragments) {

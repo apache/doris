@@ -23,6 +23,10 @@
 # Maximum total encoded ZoneMap index-file bytes read for one ordinary scan's FE fragment pruning.
 # Zero disables this optimization. Default: 8388608 (8 MiB). This is an index I/O budget, not a limit on
 # decoded native or Java memory. Statistics are reused within a statement, not cached across queries.
-# Only integer columns (excluding UInt64), a single logical ZoneMap per column, and fragments with
-# complete zone coverage and no overlays are eligible. Fragment reuse retains the existing scan plan.
+# Used when the session enables enable_lance_zonemap_pruning (disabled by default).
+# Positive IN predicates with more than 64 values skip FE ZoneMap pruning; BE filtering is unchanged.
+# Supported types: signed integers, UInt8/16/32, booleans, Utf8/LargeUtf8, Date32,
+# timezone-free timestamps in seconds/milliseconds/microseconds, and Float32/64.
+# A single logical ZoneMap per column and complete zone coverage without overlays are required.
+# Fragment reuse retains the existing scan plan.
 # lance_zonemap_pruning_max_bytes=8388608

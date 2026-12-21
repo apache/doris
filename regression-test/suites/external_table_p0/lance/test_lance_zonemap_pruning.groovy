@@ -57,6 +57,9 @@ suite("test_lance_zonemap_pruning", "p0,external") {
     // Fragment 0 has [0, 0] and [1000, 1000] zones: its total range contains 50, but neither zone does.
     String zoneGapQuery = "SELECT id FROM test_lance_zonemap_pruning.`default`.indexed " +
             "WHERE gap_value = 50 ORDER BY id"
+    sql "SET enable_lance_zonemap_pruning = false"
+    checkPruning("zone_gap_session_disabled", zoneGapQuery, 0, "")
+    sql "SET enable_lance_zonemap_pruning = true"
     checkPruning("zone_gap_indexed", zoneGapQuery, 6, "gap_zonemap")
     checkPruning("zone_gap_unindexed", withoutIndexes(zoneGapQuery), 0, "")
     qt_zone_gap_indexed(zoneGapQuery)

@@ -21,6 +21,8 @@ import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatisti
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.index.Index;
@@ -40,6 +42,7 @@ import java.util.Set;
 
 /** Reads ZoneMap statistics from a pinned dataset and retains only complete, usable fragment coverage. */
 final class LanceZoneMapStatisticsReader {
+    private static final Logger LOG = LogManager.getLogger(LanceZoneMapStatisticsReader.class);
     private static final int MAX_ZONES_PER_COLUMN = 100_000;
 
     private LanceZoneMapStatisticsReader() {
@@ -130,6 +133,12 @@ final class LanceZoneMapStatisticsReader {
                 }
                 hasZoneMapDataFile = true;
                 if (indexFile.getSizeBytes() > readBudgetBytes - totalIndexBytes) {
+                    LOG.info("Skipping Lance ZoneMap statistics read because the index read budget is insufficient: "
+                                    + "fieldId={}, indexName={}, indexUuid={}, availableBudgetBytes={}, "
+                                    + "plannedIndexBytes={}, nextIndexFileBytes={}; "
+                                    + "consider increasing {} in lance.conf",
+                            columnFieldId, indexSegment.name(), indexSegment.uuid(), readBudgetBytes,
+                            totalIndexBytes, indexFile.getSizeBytes(), LanceConf.CONF_ZONEMAP_PRUNING_MAX_BYTES);
                     return Optional.empty();
                 }
                 totalIndexBytes += indexFile.getSizeBytes();

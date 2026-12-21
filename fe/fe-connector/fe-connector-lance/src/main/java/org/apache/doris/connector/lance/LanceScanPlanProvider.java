@@ -95,6 +95,9 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
      */
     static final String SESSION_FRAGMENTS_PER_SPLIT = "lance_fragments_per_split";
 
+    /** Matches SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING; absent means disabled. */
+    static final String SESSION_ENABLE_ZONEMAP_PRUNING = "enable_lance_zonemap_pruning";
+
     /** Connector-private node-property keys: from {@link #getScanNodePropertiesResult} to the params and EXPLAIN. */
     static final String PROP_STORAGE_OPTION_PREFIX = "lance.storage_option.";
     static final String PROP_CATALOG_TYPE = "lance.catalog_type";
@@ -314,7 +317,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
             LancePredicateConverter.ConversionResult pushdown) {
         int fragmentsPerSplit = fragmentsPerSplit(session);
         List<ConnectorExpression> pushedConjuncts = pushdown.getPushedConjuncts();
-        if (pushedConjuncts.isEmpty() || fragmentsPerSplit != 0) {
+        if (!Boolean.parseBoolean(session.getSessionProperties().get(SESSION_ENABLE_ZONEMAP_PRUNING))
+                || pushedConjuncts.isEmpty() || fragmentsPerSplit != 0) {
             return LanceScanPlanner.plan(metadata, converter, pushedConjuncts, fragmentsPerSplit,
                     () -> source.indexMetadata(session, handle, metadata, metrics));
         }

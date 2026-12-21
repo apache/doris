@@ -24,6 +24,8 @@ import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The per-statement memo of table metadata. One statement asks for the same table version several times
@@ -100,10 +102,14 @@ final class LanceStatementScope {
 
     static ZoneMapStatistics sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
             LanceTableMetadata metadata, Set<String> pruningColumnNames, Supplier<ZoneMapStatistics> loader) {
-        String pruningColumnKey = pruningColumnNames.stream().sorted()
-                .collect(java.util.stream.Collectors.joining(","));
+        // Raw separators alias table t@3#a / columns b,z with table t / columns a@3#b,z at version 3.
+        // Length-prefix every coordinate, including each column, so names may contain any separator.
+        String key = Stream.concat(Stream.of(handle.getTableName(),
+                        metadata.getBranch().map(branch -> "branch:" + branch).orElse("main"),
+                        String.valueOf(metadata.getVersion())), pruningColumnNames.stream().sorted())
+                .map(component -> component.length() + ":" + component)
+                .collect(Collectors.joining());
         return ConnectorStatementScopes.resolveInStatement(session, ZONEMAP_STATISTICS_NAMESPACE,
-                handle.getDbName(), versionKey(handle.getTableName(), metadata.getBranch(),
-                        String.valueOf(metadata.getVersion())) + "#" + pruningColumnKey, loader);
+                handle.getDbName(), key, loader);
     }
 }

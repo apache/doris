@@ -40,6 +40,10 @@ final class LanceZoneMapPredicateEvaluator {
         }
         if (predicate instanceof ConnectorIn) {
             ConnectorIn inPredicate = (ConnectorIn) predicate;
+            // Bounds [1, 3] cannot distinguish {1, 1, 3, 3} from {1, 2, 2, 3}: NOT IN (1, 3)
+            // matches no rows in the former and two rows in the latter. Negating IN's may-match
+            // result would therefore prune matching rows. Retain zones for NOT IN conservatively;
+            // special cases such as min == max in the excluded set are not optimized here.
             return inPredicate.isNegated() || inPredicate.getInList().stream()
                     .anyMatch(value -> comparisonMayMatch(zone, value, ConnectorComparison.Operator.EQ));
         }

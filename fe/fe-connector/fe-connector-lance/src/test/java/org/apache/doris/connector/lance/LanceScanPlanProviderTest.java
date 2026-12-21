@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
@@ -47,6 +48,7 @@ import org.lance.index.IndexType;
 import org.lance.index.scalar.ZoneStats;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -508,17 +510,95 @@ class LanceScanPlanProviderTest {
 
     @Test
     void explainNamesZoneMapThatPrunesFragments() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
         assertZoneMapPruningExplain(ID_IS_5, 1);
     }
 
     @Test
     void explainOmitsZoneMapWhenNoFragmentsArePruned() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
         ConnectorExpression nonNegative = new ConnectorComparison(ConnectorComparison.Operator.GE,
                 new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofLong(0));
         assertZoneMapPruningExplain(nonNegative, 0);
     }
 
-    private void assertZoneMapPruningExplain(ConnectorExpression pushedPredicate, int expectedPrunedFragmentCount) {
+    @Test
+    void zoneMapPruningDefaultsToDisabledWithoutReadingStatistics() {
+        readZoneMapMetadataInThisStatement();
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        ConnectorScanRequest.Builder request = request().filter(Optional.of(ID_IS_5));
+        Assertions.assertEquals(2, plan(provider, request).size());
+        Assertions.assertFalse(explain(provider, Optional.of(ID_IS_5), Collections.emptyMap())
+                .contains("lanceZonemapPrunedFragments="));
+
+        // Only enabling pruning may ask the unopenable client to read the uncached statistics.
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        Assertions.assertThrows(AssertionError.class, () -> plan(provider, request));
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
+        Assertions.assertEquals(2, plan(provider, request).size());
+    }
+
+    @Test
+    void disabledZoneMapPruningIgnoresAlreadyAvailableStatistics() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
+        assertZoneMapPruningExplain(ID_IS_5, 0);
+    }
+
+    @Test
+    void negatedInDoesNotReadZoneMapStatistics() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        ConnectorIn predicate = new ConnectorIn(new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                Arrays.asList(ConnectorLiteral.ofLong(1), ConnectorLiteral.ofLong(2)), true);
+        Assertions.assertEquals(2, plan(provider, request().filter(Optional.of(predicate))).size());
+        Assertions.assertFalse(explain(provider, Optional.of(predicate), Collections.emptyMap())
+                .contains("lanceZonemapPrunedFragments="));
+    }
+
+    @Test
+    void negatedInDoesNotHideUsefulPredicatesOnTheSameColumn() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        ConnectorIn negated = new ConnectorIn(new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                Arrays.asList(ConnectorLiteral.ofLong(1), ConnectorLiteral.ofLong(2)), true);
+        assertZoneMapPruningExplain(new ConnectorAnd(Arrays.asList(negated, ID_IS_5)), 1);
+    }
+
+    @Test
+    void inWith64ValuesStillReadsZoneMapStatistics() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        // The client refuses to open: an eligible IN must attempt to load its uncached statistics.
+        Assertions.assertThrows(AssertionError.class, () -> plan(provider(Collections.emptyMap()),
+                request().filter(Optional.of(idInWithValues(64)))));
+    }
+
+    @Test
+    void inWith65ValuesDoesNotReadZoneMapStatistics() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        LanceScanPlanProvider provider = provider(Collections.emptyMap());
+        ConnectorIn oversized = idInWithValues(65);
+        Assertions.assertEquals(2, plan(provider, request().filter(Optional.of(oversized))).size());
+        Assertions.assertFalse(explain(provider, Optional.of(oversized), Collections.emptyMap())
+                .contains("lanceZonemapPrunedFragments="));
+    }
+
+    @Test
+    void oversizedInDoesNotHideUsefulPredicatesOnTheSameColumn() {
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        assertZoneMapPruningExplain(new ConnectorAnd(Arrays.asList(idInWithValues(65), ID_IS_5)), 1);
+    }
+
+    private static ConnectorIn idInWithValues(int count) {
+        List<ConnectorExpression> values = new ArrayList<>();
+        for (int value = 0; value < count; value++) {
+            values.add(ConnectorLiteral.ofLong(1000 + value));
+        }
+        return new ConnectorIn(new ConnectorColumnRef("id", ConnectorType.of("INT")), values, false);
+    }
+
+    private LanceTableMetadata readZoneMapMetadataInThisStatement() {
         LanceTableMetadata metadata = metadata(Collections.emptyMap(), new LanceFragmentInfo(0, 10, 10),
                 new LanceFragmentInfo(1, 10, 10));
         readInThisStatement(metadata);
@@ -526,6 +606,11 @@ class LanceScanPlanProviderTest {
                 Collections.singletonList(new LanceIndexSegmentInfo(new UUID(1, 2), "id_zonemap",
                         Collections.singletonList(7), Arrays.asList(0L, 1L), IndexType.ZONEMAP)));
         LanceStatementScope.sharedIndexMetadata(session, handle, metadata, () -> indexMetadata);
+        return metadata;
+    }
+
+    private void assertZoneMapPruningExplain(ConnectorExpression pushedPredicate, int expectedPrunedFragmentCount) {
+        LanceTableMetadata metadata = readZoneMapMetadataInThisStatement();
         Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
         zonesByFragmentId.put(0L, Collections.singletonList(new ZoneStats(0, 0, 10, 1L, 10L, 0)));
         zonesByFragmentId.put(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 20L, 29L, 0)));

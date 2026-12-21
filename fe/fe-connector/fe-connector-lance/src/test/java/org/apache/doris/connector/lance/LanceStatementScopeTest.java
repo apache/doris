@@ -17,12 +17,24 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.lance.index.scalar.ZoneStats;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 class LanceStatementScopeTest {
 
@@ -36,6 +48,7 @@ class LanceStatementScopeTest {
         String type = new LanceConnectorProvider().getType();
         for (String namespace : Arrays.asList(LanceStatementScope.TABLE_METADATA_NAMESPACE,
                 LanceStatementScope.INDEX_METADATA_NAMESPACE, LanceStatementScope.FILE_METADATA_NAMESPACE,
+                LanceStatementScope.ZONEMAP_STATISTICS_NAMESPACE,
                 LanceMetadataMetrics.TABLE_METRICS_NAMESPACE, LanceMetadataMetrics.SCAN_PROFILES_KEY_PREFIX)) {
             Assertions.assertTrue(namespace.startsWith(type + "."),
                     "Namespace '" + namespace + "' must start with the connector type '" + type + ".'");
@@ -77,6 +90,60 @@ class LanceStatementScopeTest {
             });
         }
         Assertions.assertEquals(3, loads[0]);
+    }
+
+    @Test
+    void zoneMapMemoKeepsTablesSeparateWhenNamesContainKeyDelimiters() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableMetadata firstMetadata = zoneMapMetadata("/tmp/first.lance", "b");
+        LanceTableMetadata secondMetadata = zoneMapMetadata("/tmp/second.lance", "a@3#b");
+        LanceTableHandle first = new LanceTableHandle("default", "t@3#a").withVersion(3);
+        LanceTableHandle second = new LanceTableHandle("default", "t").withVersion(3);
+        ZoneMapStatistics firstStatistics = zoneMapStatistics(10);
+        ZoneMapStatistics secondStatistics = zoneMapStatistics(20);
+        LanceStatementScope.sharedZoneMapStatistics(session, first, firstMetadata,
+                new LinkedHashSet<>(Arrays.asList("b", "z")), () -> firstStatistics);
+        ZoneMapStatistics actual = LanceStatementScope.sharedZoneMapStatistics(session, second, secondMetadata,
+                new LinkedHashSet<>(Arrays.asList("a@3#b", "z")), () -> secondStatistics);
+        ConnectorComparison predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("z", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(20));
+        Assertions.assertTrue(actual.pruneFragments(Collections.singletonList(new LanceFragmentInfo(0, 1, 1)),
+                Collections.singletonList(predicate)).prunedFragmentIds.isEmpty(),
+                "The second table's matching fragment must not be pruned using the first table's bounds");
+        Assertions.assertSame(secondStatistics, actual);
+        Assertions.assertSame(firstStatistics,
+                LanceStatementScope.sharedZoneMapStatistics(session, first, firstMetadata,
+                        new LinkedHashSet<>(Arrays.asList("z", "b")),
+                        () -> Assertions.fail("The same column set must reuse the first table's statistics")));
+    }
+
+    @Test
+    void zoneMapMemoKeepsColumnSetsSeparateWhenNamesContainCommas() {
+        LanceTestSession session = new LanceTestSession();
+        LanceTableHandle handle = new LanceTableHandle("default", "t").withVersion(3);
+        LanceTableMetadata metadata = metadata(3);
+        ZoneMapStatistics first = zoneMapStatistics(10);
+        ZoneMapStatistics second = zoneMapStatistics(10);
+        Set<String> firstColumns = new LinkedHashSet<>(Arrays.asList("a,b", "c", "z"));
+        Set<String> secondColumns = new LinkedHashSet<>(Arrays.asList("a", "b,c", "z"));
+        Assertions.assertSame(first, LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata,
+                firstColumns, () -> first));
+        Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session, handle, metadata,
+                secondColumns, () -> second));
+    }
+
+    private static ZoneMapStatistics zoneMapStatistics(long value) {
+        return new ZoneMapStatistics(Collections.singletonMap("z",
+                new ColumnZoneMapStatistics("z_zonemap", new ArrowType.Int(64, true),
+                        Collections.singletonMap(0L, Collections.singletonList(
+                                new ZoneStats(0, 0, 1, value, value, 0))))));
+    }
+
+    private static LanceTableMetadata zoneMapMetadata(String uri, String firstColumn) {
+        ArrowType.Int integer = new ArrowType.Int(64, true);
+        return new LanceTableMetadata(new LanceTableAccess(uri, Collections.emptyMap(), false), 3,
+                new Schema(Arrays.asList(Field.nullable(firstColumn, integer), Field.nullable("z", integer))),
+                Collections.singletonList(new LanceFragmentInfo(0, 1, 1)));
     }
 
     private static LanceTableMetadata metadata(long version) {

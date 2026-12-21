@@ -43,6 +43,8 @@ import org.lance.index.scalar.ZoneStats;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.AbstractList;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -62,6 +64,25 @@ class LanceZoneMapPrunerTest {
             ConnectorComparison.Operator.EQ, ConnectorComparison.Operator.EQ_FOR_NULL,
             ConnectorComparison.Operator.LT, ConnectorComparison.Operator.LE,
             ConnectorComparison.Operator.GT, ConnectorComparison.Operator.GE);
+
+    @Test
+    void emptyStatisticsDoNotVisitFragments() {
+        List<LanceFragmentInfo> fragments = new AbstractList<LanceFragmentInfo>() {
+            @Override
+            public LanceFragmentInfo get(int index) {
+                throw new AssertionError("No statistics means no fragment evaluation");
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        Assertions.assertSame(LanceZoneMapPruner.FragmentPruningResult.EMPTY,
+                ZoneMapStatistics.EMPTY.pruneFragments(fragments,
+                        Collections.singletonList(comparison(ConnectorComparison.Operator.EQ,
+                                ConnectorLiteral.ofLong(1)))));
+    }
 
     @Test
     void columnSelectionUsesTheSameTypeSupportAsEvaluation() {
@@ -248,6 +269,53 @@ class LanceZoneMapPrunerTest {
                 ConnectorLiteral.ofString("b"), ConnectorLiteral.ofString("z")), false), noNulls));
         Assertions.assertTrue(evaluator.zoneMayMatch(new ConnectorIn(COLUMN,
                 Collections.singletonList(ConnectorLiteral.ofString("x")), true), noNulls));
+    }
+
+    @Test
+    void inWith64ValuesStillPrunesAndKeepsTheLastMatchingValue() {
+        ZoneMapStatistics statistics = integerStatistics();
+        List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(1, 10, 10),
+                new LanceFragmentInfo(2, 10, 10));
+        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+                Collections.singletonList(inWithValues(64))).prunedFragmentIds);
+    }
+
+    @Test
+    void inWith65ValuesRetainsFragmentsEvenWhenStatisticsAreAvailable() {
+        LanceZoneMapPruner.FragmentPruningResult result = integerStatistics().pruneFragments(
+                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)),
+                Collections.singletonList(inWithValues(65)));
+        Assertions.assertTrue(result.prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(result.evaluatedIndexNames.isEmpty());
+    }
+
+    @Test
+    void oversizedInKeepsAndOrSemanticsWithUsefulPredicateOnTheSameColumn() {
+        ZoneMapStatistics statistics = integerStatistics();
+        List<LanceFragmentInfo> fragments = Collections.singletonList(new LanceFragmentInfo(1, 10, 10));
+        ConnectorExpression missingValue = comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(1));
+        ConnectorIn oversized = inWithValues(65);
+        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+                Collections.singletonList(new ConnectorAnd(Arrays.asList(oversized, missingValue)))).prunedFragmentIds);
+        Assertions.assertTrue(statistics.pruneFragments(fragments,
+                Collections.singletonList(new ConnectorOr(Arrays.asList(oversized, missingValue))))
+                .prunedFragmentIds.isEmpty());
+    }
+
+    private static ConnectorIn inWithValues(int count) {
+        List<ConnectorExpression> values = new ArrayList<>();
+        for (int value = 1; value <= count; value++) {
+            values.add(ConnectorLiteral.ofLong(value));
+        }
+        return new ConnectorIn(COLUMN, values, false);
+    }
+
+    private static ZoneMapStatistics integerStatistics() {
+        Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
+        zonesByFragmentId.put(1L, Collections.singletonList(zone(100L, 110L, 0)));
+        zonesByFragmentId.put(2L, Collections.singletonList(zone(64L, 64L, 0)));
+        return new ZoneMapStatistics(Collections.singletonMap("value",
+                new ColumnZoneMapStatistics("value_zonemap", INTEGER, zonesByFragmentId)));
     }
 
     @Test
