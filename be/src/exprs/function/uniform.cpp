@@ -38,6 +38,7 @@
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
 
@@ -72,15 +73,13 @@ struct UniformImpl {
             block.replace_by_position(result, result_col.type->create_column());
             return Status::OK();
         }
-        // Short-circuit all-NULL arguments (including constant NULL min/max/gen) before reading
-        // typed ColumnViews or constructing RNG state.
-        for (auto arg : arguments) {
-            if (block.get_by_position(arg).column->only_null()) {
-                block.replace_by_position(
-                        result, result_col.type->create_column_const(input_rows_count, Field()));
-                return Status::OK();
-            }
+        const auto nulls = FunctionNullMap::collect<3>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
         }
+        const auto* mask = nulls.data();
 
         // min and max are constants checked in FE, so the first row holds their values
         auto min_view = ColumnView<PType>::create(block.get_by_position(arguments[0]).column);
@@ -103,7 +102,7 @@ struct UniformImpl {
 
         for (size_t i = 0; i < input_rows_count; ++i) {
             // Skip NULL seed rows so masked/uninitialized integers never seed std::mt19937_64.
-            if (result_nullable && gen_column.is_null_at(i)) {
+            if (mask && mask[i]) {
                 res_data[i] = CppType {};
                 continue;
             }
@@ -115,8 +114,7 @@ struct UniformImpl {
         }
 
         if (result_nullable) {
-            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_column)),
-                                                               block, arguments, input_rows_count));
+            block.replace_by_position(result, nulls.wrap(std::move(res_column)));
         } else {
             block.replace_by_position(result, std::move(res_column));
         }

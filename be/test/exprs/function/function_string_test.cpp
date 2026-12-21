@@ -4460,6 +4460,27 @@ TEST(function_string_test, function_export_set_null_and_zero_bits_test) {
                              block.rows());
     };
 
+    // Nullable types still require a full result mask when no row is NULL.
+    {
+        Block block;
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt128>({1, 2}, {0, 0}),
+                      nullable_int128_type, "bits"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({"Y", "1"}, {0, 0}),
+                      nullable_string_type, "on"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({"N", "0"}, {0, 0}),
+                      nullable_string_type, "off"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({",", "-"}, {0, 0}),
+                      nullable_string_type, "sep"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt32>({2, 2}, {0, 0}),
+                      nullable_int32_type, "num_bits"});
+        ASSERT_TRUE(run_export_set(block, nullable_string_type).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(5).column);
+        EXPECT_EQ(res.get_null_map_data().size(), 2);
+        EXPECT_FALSE(res.has_null());
+        EXPECT_EQ(res.get_nested_column().get_data_at(0).to_string(), "Y,N");
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).to_string(), "0-1");
+    }
+
     // 5-argument mixed NULL batch: NULLs across bits, on, off, separator, and num_of_bits must
     // skip concatenation (writing empty string on NULL rows) and leave shared inputs untouched.
     {

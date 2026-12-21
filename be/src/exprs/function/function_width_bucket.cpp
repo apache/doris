@@ -38,9 +38,9 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
 #include "core/types.h"
-#include "exec/common/util.hpp"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -81,35 +81,13 @@ public:
             block.replace_by_position(result, result_col.type->create_column());
             return Status::OK();
         }
-        ColumnPtr res_null_map;
-        for (auto arg : arguments) {
-            const auto& input = block.get_by_position(arg);
-            if (!input.type->is_nullable()) {
-                continue;
-            }
-            // Short-circuit all-NULL arguments before reading even a constant NULL num_buckets.
-            const auto info = input.get_nullable_column_info();
-            if (info.only_null) {
-                block.replace_by_position(
-                        result, result_col.type->create_column_const(input_rows_count, Field()));
-                return Status::OK();
-            }
-            // Ignore empty masks, including the one-row map of a non-NULL constant.
-            if (!info.has_null) {
-                continue;
-            }
-            // Share a lone mask (e.g. nullable expr with constant bounds). Detach before
-            // merging another mask so the input column keeps its original NULL flags.
-            const auto& null_map = input.get_nullable_null_map_column();
-            if (!res_null_map) {
-                res_null_map = null_map;
-                continue;
-            }
-            auto merged = IColumn::mutate(std::move(res_null_map));
-            VectorizedUtils::update_null_map(assert_cast<ColumnUInt8&>(*merged).get_data(),
-                                             null_map->get_data());
-            res_null_map = std::move(merged);
+        const auto nulls = FunctionNullMap::collect<4>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
         }
+        const auto* mask = nulls.data();
 
         ColumnPtr expr_ptr = remove_nullable(block.get_by_position(arguments[0]).column)
                                      ->convert_to_full_column_if_const();
@@ -130,23 +108,14 @@ public:
 
         auto nested_column_ptr = ColumnInt64::create(input_rows_count, 0);
         DataTypePtr expr_type = remove_nullable(block.get_by_position(arguments[0]).type);
-        const uint8_t* null_map_data =
-                res_null_map ? assert_cast<const ColumnUInt8&>(*res_null_map).get_data().data()
-                             : nullptr;
-
         if (!_execute_by_type(*expr_ptr, *min_value_ptr, *max_value_ptr, num_buckets,
-                              nested_column_ptr, expr_type, null_map_data)) {
+                              nested_column_ptr, expr_type, mask)) {
             return Status::InvalidArgument("Unsupported type for width_bucket: {}",
                                            expr_type->get_name());
         }
 
         if (result_col.type->is_nullable()) {
-            // A nullable result still needs a full map when no argument contained NULL.
-            if (!res_null_map) {
-                res_null_map = ColumnUInt8::create(input_rows_count, 0);
-            }
-            block.replace_by_position(result, ColumnNullable::create(std::move(nested_column_ptr),
-                                                                     std::move(res_null_map)));
+            block.replace_by_position(result, nulls.wrap(std::move(nested_column_ptr)));
         } else {
             block.replace_by_position(result, std::move(nested_column_ptr));
         }
@@ -183,12 +152,15 @@ private:
             } else if (expr_value >= max_value) {
                 nested_data[i] = num_buckets + 1;
             } else if constexpr (std::is_integral_v<ValueType>) {
-                const __int128 width =
-                        static_cast<__int128>(max_value) - static_cast<__int128>(min_value);
-                const __int128 distance =
-                        static_cast<__int128>(expr_value) - static_cast<__int128>(min_value);
-                nested_data[i] = static_cast<int64_t>(
-                        1 + distance * static_cast<__int128>(num_buckets) / width);
+                // min <= expr < max, so both differences fit in UInt64 even
+                // across the full BIGINT range. Only the product needs 128 bits.
+                const auto width =
+                        static_cast<uint64_t>(max_value) - static_cast<uint64_t>(min_value);
+                const auto distance =
+                        static_cast<uint64_t>(expr_value) - static_cast<uint64_t>(min_value);
+                const auto scaled =
+                        static_cast<__uint128_t>(distance) * static_cast<uint64_t>(num_buckets);
+                nested_data[i] = static_cast<int64_t>(1 + scaled / width);
             } else {
                 const long double width =
                         static_cast<long double>(max_value) - static_cast<long double>(min_value);

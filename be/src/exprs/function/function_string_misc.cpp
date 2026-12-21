@@ -90,6 +90,7 @@
 #define PMR boost::container::pmr
 #endif
 
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -1438,15 +1439,13 @@ public:
             block.replace_by_position(result, result_col.type->create_column());
             return Status::OK();
         }
-        // Short-circuit all-NULL arguments before unpacking typed ColumnViews (also handles
-        // Nullable(Nothing) literal NULL arguments without casting).
-        for (auto arg : arguments) {
-            if (block.get_by_position(arg).column->only_null()) {
-                block.replace_by_position(
-                        result, result_col.type->create_column_const(input_rows_count, Field()));
-                return Status::OK();
-            }
+        const auto nulls = FunctionNullMap::collect<5>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
         }
+        const auto* mask = nulls.data();
 
         const size_t arg_size = arguments.size();
         const bool result_nullable = result_col.type->is_nullable();
@@ -1470,10 +1469,7 @@ public:
         for (size_t i = 0; i < input_rows_count; ++i) {
             // Skip rows where any argument is NULL so masked Int128/Int32 slots are never read
             // and no string concatenation work is wasted on NULL outputs.
-            if (result_nullable &&
-                (bit_view.is_null_at(i) || on_view.is_null_at(i) || off_view.is_null_at(i) ||
-                 (sep_view && sep_view->is_null_at(i)) ||
-                 (num_bits_view && num_bits_view->is_null_at(i)))) {
+            if (mask && mask[i]) {
                 res_col->insert_default();
                 continue;
             }
@@ -1494,8 +1490,7 @@ public:
             execute_single(bit, on, off, separator, num_of_bits, *res_col);
         }
         if (result_nullable) {
-            block.replace_by_position(result, wrap_in_nullable(ColumnPtr(std::move(res_col)), block,
-                                                               arguments, input_rows_count));
+            block.replace_by_position(result, nulls.wrap(std::move(res_col)));
         } else {
             block.replace_by_position(result, std::move(res_col));
         }

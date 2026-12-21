@@ -166,6 +166,56 @@ TEST(FunctionWidthBucketTest, width_bucket_nullable_inputs) {
         EXPECT_EQ(res_data[2], 0);
     }
 
+    // A full-range BIGINT interval needs 64 unsigned bits for the width.
+    {
+        constexpr auto lo = std::numeric_limits<int64_t>::min();
+        constexpr auto hi = std::numeric_limits<int64_t>::max();
+        auto expr = ColumnHelper::create_nullable_column<DataTypeInt64>({lo, -1, 0, hi - 1, hi, 0},
+                                                                        {0, 0, 0, 0, 0, 1});
+        Block block;
+        block.insert({expr, nullable_int64_type, "expr"});
+        block.insert({ColumnConst::create(ColumnInt64::create(1, lo), 6), int64_type, "min"});
+        block.insert({ColumnConst::create(ColumnInt64::create(1, hi), 6), int64_type, "max"});
+        block.insert({ColumnConst::create(ColumnInt64::create(1, 10), 6), int64_type, "buckets"});
+        auto status = run_wb(block, nullable_int64_type);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(4).column);
+        const auto& data = assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
+        EXPECT_EQ(data[0], 1);
+        EXPECT_EQ(data[1], 5);
+        EXPECT_EQ(data[2], 6);
+        EXPECT_EQ(data[3], 10);
+        EXPECT_EQ(data[4], 11);
+        EXPECT_TRUE(res.is_null_at(5));
+    }
+
+    // Only a single all-NULL argument can bypass validation of the bucket count.
+    // The first two masks also cover every row when combined.
+    {
+        auto expr = ColumnHelper::create_nullable_column<DataTypeInt64>({1, 2}, {1, 0});
+        auto lo = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0}, {0, 1});
+        for (bool all_null : {true, false}) {
+            auto hi = ColumnHelper::create_nullable_column<DataTypeInt64>(
+                    {10, 10}, {1, static_cast<UInt8>(all_null)});
+            Block block;
+            block.insert({expr, nullable_int64_type, "expr"});
+            block.insert({lo, nullable_int64_type, "min"});
+            block.insert({hi, nullable_int64_type, "max"});
+            block.insert(
+                    {ColumnConst::create(ColumnInt64::create(1, 0), 2), int64_type, "buckets"});
+
+            auto status = run_wb(block, nullable_int64_type);
+            if (all_null) {
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_TRUE(block.get_by_position(4).column->only_null());
+            } else {
+                EXPECT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+            }
+            EXPECT_FALSE(expr->is_null_at(1));
+            EXPECT_FALSE(lo->is_null_at(0));
+        }
+    }
+
     // All-NULL constant num_buckets short-circuits to all-NULL without failing num_buckets <= 0.
     {
         auto expr_col = ColumnHelper::create_column<DataTypeFloat64>({1.0, 2.0});

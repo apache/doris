@@ -93,8 +93,9 @@ public:
             if (left.type->is_nullable() || right.type->is_nullable()) {
                 const auto lhs = left.type->is_nullable() ? left.get_nullable_column_info()
                                                           : NullableColumnInfo {};
-                const auto rhs = right.type->is_nullable() ? right.get_nullable_column_info()
-                                                           : NullableColumnInfo {};
+                const auto rhs = !lhs.only_null && right.type->is_nullable()
+                                         ? right.get_nullable_column_info()
+                                         : NullableColumnInfo {};
                 if (lhs.only_null || rhs.only_null) {
                     auto nulls = block.get_by_position(result).type->create_column_const(
                             input_rows_count, Field());

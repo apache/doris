@@ -28,10 +28,12 @@
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
 
@@ -199,6 +201,91 @@ BENCHMARK_CAPTURE(BM_nullable_math, ln, "ln")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
 BENCHMARK_CAPTURE(BM_nullable_math, log_const, "log", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
 BENCHMARK_CAPTURE(BM_nullable_math, log_vector, "log")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
 BENCHMARK_CAPTURE(BM_nullable_math, atan2, "atan2")->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+
+// The left operand is all NULL. Reading the clean nullable divisor would
+// require scanning its entire mask before returning the same constant NULL.
+void BM_all_null_dividend(benchmark::State& state, const char* name) {
+    const size_t rows = kBinaryArithmeticRows;
+    auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto left = nullable_bench_input(ColumnInt64::create(rows, 1), 100);
+    auto right = nullable_bench_input(ColumnInt64::create(rows, 7), 0);
+    BinaryArithmeticRunner runner(name, std::move(left), type, std::move(right), type, type);
+    for ([[maybe_unused]] auto _ : state) {
+        runner.run_once(rows);
+    }
+    state.SetItemsProcessed(state.iterations() * rows);
+}
+
+BENCHMARK_CAPTURE(BM_all_null_dividend, div, "int_divide");
+BENCHMARK_CAPTURE(BM_all_null_dividend, mod, "mod");
+BENCHMARK_CAPTURE(BM_all_null_dividend, pmod, "pmod");
+
+void run_nullable_scalar(benchmark::State& state, const char* name, Block& block,
+                         const DataTypePtr& result_type) {
+    ColumnNumbers args;
+    for (uint32_t i = 0; i < block.columns(); ++i) {
+        args.push_back(i);
+    }
+    auto func = SimpleFunctionFactory::instance().get_function(
+            name, block.get_columns_with_type_and_name(), result_type);
+    const auto result = block.columns();
+    block.insert({nullptr, result_type, "result"});
+    for ([[maybe_unused]] auto _ : state) {
+        auto st = func->execute(nullptr, block, args, result, kBinaryArithmeticRows);
+        if (!st.ok()) {
+            throw std::runtime_error(st.to_string());
+        }
+        benchmark::DoNotOptimize(block.get_by_position(result).column);
+    }
+    state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
+}
+
+// Keep concatenation cheap to isolate the cost of checking five nullable arguments.
+void BM_nullable_export_set(benchmark::State& state) {
+    const size_t rows = kBinaryArithmeticRows;
+    Block block;
+    auto text = make_nullable(std::make_shared<DataTypeString>());
+    block.insert({nullable_bench_input(ColumnInt128::create(rows, 1), state.range(0)),
+                  make_nullable(std::make_shared<DataTypeInt128>()), "bits"});
+    for (const char* name : {"on", "off", "sep"}) {
+        auto strings = ColumnString::create();
+        strings->insert_many_defaults(rows);
+        block.insert({nullable_bench_input(std::move(strings), 0), text, name});
+    }
+    block.insert({nullable_bench_input(ColumnInt32::create(rows, 1), 0),
+                  make_nullable(std::make_shared<DataTypeInt32>()), "count"});
+    run_nullable_scalar(state, "export_set", block, text);
+}
+
+void BM_nullable_uniform(benchmark::State& state) {
+    const size_t rows = kBinaryArithmeticRows;
+    Block block;
+    auto type = std::make_shared<DataTypeInt64>();
+    auto nullable = make_nullable(type);
+    block.insert({ColumnConst::create(ColumnInt64::create(1, 1), rows), type, "min"});
+    block.insert({ColumnConst::create(ColumnInt64::create(1, 100), rows), type, "max"});
+    block.insert({nullable_bench_input(make_int64_bench_column(rows, 42), state.range(0)), nullable,
+                  "seed"});
+    run_nullable_scalar(state, "uniform", block, nullable);
+}
+
+void BM_nullable_width_bucket(benchmark::State& state) {
+    const size_t rows = kBinaryArithmeticRows;
+    Block block;
+    auto type = std::make_shared<DataTypeInt64>();
+    auto nullable = make_nullable(type);
+    // Two mixed masks, then either a clean upper bound or an all-NULL upper bound.
+    block.insert({nullable_bench_input(ColumnInt64::create(rows, 5), 10), nullable, "x"});
+    block.insert({nullable_bench_input(ColumnInt64::create(rows, 0), 20), nullable, "lo"});
+    block.insert(
+            {nullable_bench_input(ColumnInt64::create(rows, 10), state.range(0)), nullable, "hi"});
+    block.insert({ColumnConst::create(ColumnInt64::create(1, 10), rows), type, "count"});
+    run_nullable_scalar(state, "width_bucket", block, nullable);
+}
+
+BENCHMARK(BM_nullable_export_set)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK(BM_nullable_uniform)->Arg(0)->Arg(50);
+BENCHMARK(BM_nullable_width_bucket)->Arg(0)->Arg(100);
 
 // BIGINT * BIGINT -> BIGINT, vector_vector.
 void BM_multiply_int64_vec_vec(benchmark::State& state) {
