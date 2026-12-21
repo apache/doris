@@ -41,6 +41,7 @@ import org.apache.doris.thrift.TTVFWriterType;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -134,7 +135,7 @@ public class TVFTableSink extends DataSink {
                 StorageAdapter storageAdapter = bindRemoteStorage(tvfName, propsCopy, filePath);
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
                 if (fileType == TFileType.FILE_HDFS) {
-                    filePath = normalizeSinkPath(storageAdapter, filePath);
+                    filePath = normalizeSinkPath(storageAdapter, filePath, backendConnectProps);
                     // OSS-HDFS expands the bucket authority. The native writer strips this exact prefix.
                     if (storageAdapter.getType() == StorageTypeId.OSS_HDFS) {
                         backendConnectProps.put("fs.defaultFS", ossHdfsRoot(filePath));
@@ -230,20 +231,26 @@ public class TVFTableSink extends DataSink {
 
     /** Resolve unqualified paths against the bound provider before both cleanup and writing. */
     public static String normalizeSinkPath(StorageAdapter adapter, String filePath) {
+        return normalizeSinkPath(adapter, filePath, adapter.getBackendConfigProperties());
+    }
+
+    private static String normalizeSinkPath(StorageAdapter adapter, String filePath,
+            Map<String, String> backendConnectProps) {
         // Match scheme:/ and scheme:// without parsing the filename. A relative directory can
         // contain a literal colon, as in snapshot:2026-12-18/out_.
         if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE
                 && StringUtils.isNotBlank(filePath) && !HIERARCHICAL_SCHEME.matcher(filePath).lookingAt()) {
-            String defaultFs = adapter.getBackendConfigProperties().get("fs.defaultFS");
+            String defaultFs = backendConnectProps.get("fs.defaultFS");
+            if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")
+                    && adapter.getSpiProperties().getSupportedSchemes().contains("hdfs")) {
+                // Parse only the root to preserve IPv6 brackets. HDFS ignores any path in its
+                // default URI. The BE must strip exactly the same root that FE cleanup uses.
+                String root = HadoopClientOptions.defaultFsFromUri(URI.create(defaultFs));
+                backendConnectProps.put("fs.defaultFS", root);
+                return Location.of(root).resolve(filePath).uri();
+            }
             if (StringUtils.isNotBlank(defaultFs)) {
                 filePath = Location.of(defaultFs).resolve(filePath).uri();
-                // The HDFS normalizer encodes IPv6 brackets and mistakes the NameNode for a directory.
-                // Validate the bound root separately so the writer and cleanup keep the literal path.
-                if (StringUtils.startsWithIgnoreCase(defaultFs, "hdfs://[")
-                        && adapter.getSpiProperties().getSupportedSchemes().contains("hdfs")
-                        && HadoopClientOptions.isRemoteHadoopUri(defaultFs)) {
-                    return filePath;
-                }
             }
         }
         if (adapter.getType() == StorageTypeId.OSS_HDFS) {
