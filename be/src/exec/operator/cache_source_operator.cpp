@@ -214,16 +214,16 @@ std::string CacheSourceLocalState::debug_string(int indentation_level) const {
 }
 
 // The input stays available for incremental write-back. Only a cache hit needs
-// reader-local views of pending digests in the output.
+// reader-local copies of pending digests in the output.
 static Status copy_cache_output(const Block& input, Block* output,
-                                QuantileState::CacheViews* views = nullptr) {
+                                QuantileState::CacheReader* reader = nullptr) {
     if (output->columns() == 0) {
         *output = input.clone_empty();
     }
     ScopedMutableBlock scoped(output);
     RETURN_IF_ERROR(scoped.mutable_block().merge(input));
-    if (views) {
-        RETURN_IF_CATCH_EXCEPTION(views->prepare(scoped.mutable_block()));
+    if (reader) {
+        RETURN_IF_CATCH_EXCEPTION(reader->copy_pending_digests(scoped.mutable_block()));
     }
     return Status::OK();
 }
@@ -238,44 +238,78 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
             local_state._hit_cache_pos < local_state._hit_cache_results->size();
 
     if (has_cached_block) {
-        // On an incremental hit, emit the cached partial states before the delta.
-        const auto& hit = local_state._hit_cache_results->at(local_state._hit_cache_pos++);
-        // Merge is positional. Reorder the source first because a reused output
-        // block can already have the query's column order on the next pull.
-        Block reordered;
-        const Block* input = hit.get();
+        // Emit one cached block: the whole result on HIT, or the cached part
+        // ahead of the delta on INCREMENTAL. Both the cached blocks and the
+        // delta blocks are partial aggregation states, so the upstream merge
+        // aggregation combines them into the final result.
+        // Note: this operator is only scheduled once the data queue has data or
+        // finished, so on INCREMENTAL the cached blocks are not emitted before
+        // the first delta block arrives. Making the source dependency initially
+        // ready for HIT/INCREMENTAL would overlap emitting the cached part with
+        // the delta scan -- a possible future latency optimization.
+        const auto& hit_cache_block =
+                local_state._hit_cache_results->at(local_state._hit_cache_pos++);
+        // Reorder the cached block to this query's slot order BEFORE merging
+        // (a zero-copy view: inserting reuses the COW column pointers).
+        // Merging first and permuting afterwards is an order trap on the
+        // second cached block whenever the reused output block keeps its
+        // schema between pulls: a cached-order block then merges positionally
+        // into query-order columns -- a type error for heterogeneous slots,
+        // silently misplaced data for same-typed ones. Today the trap stays
+        // latent by accident: this operator is built without a plan node, so
+        // its own _row_descriptor reports zero materialized slots and the
+        // clear_column_data() above wipes the whole block every pull. The
+        // pipeline driver's clears are schema-keeping though, so giving this
+        // operator a real row descriptor (or dropping the redundant-looking
+        // wipe above) would arm it; reordering the source keeps the merge
+        // order-aligned under both block shapes.
+        Block reordered_cache_block;
+        const Block* cache_block_to_merge = hit_cache_block.get();
         if (!local_state._hit_cache_column_orders.empty()) {
             for (auto loc : local_state._hit_cache_column_orders) {
-                reordered.insert(hit->get_by_position(loc));
+                reordered_cache_block.insert(hit_cache_block->get_by_position(loc));
             }
-            input = &reordered;
+            cache_block_to_merge = &reordered_cache_block;
         }
-        auto* views = local_state._cache_decision->handle.has_digests()
-                              ? &local_state._quantile_views
-                              : nullptr;
-        RETURN_IF_ERROR(copy_cache_output(*input, block, views));
+        auto* reader = local_state._cache_decision->handle.has_digests()
+                               ? &local_state._quantile_reader
+                               : nullptr;
+        RETURN_IF_ERROR(copy_cache_output(*cache_block_to_merge, block, reader));
         if (local_state._is_incremental && local_state._need_insert_cache) {
-            local_state._append_block_for_write_back(*input);
+            // Snapshot the cached block (already in this query's slot order)
+            // for the write-back, so the new entry holds "cached + delta"
+            // under one consistent slot order. The snapshot shares the COW
+            // columns of the pinned entry, so no payload is copied before
+            // the insert-time materialization.
+            local_state._append_block_for_write_back(*cache_block_to_merge);
         }
     } else if (local_state._hit_cache_results != nullptr && !local_state._is_incremental) {
+        // HIT: all cached blocks are emitted.
         *eos = true;
     } else {
+        // MISS, or the delta phase of INCREMENTAL after the cached blocks.
+        // The entry is committed only from the explicit success paths below,
+        // never during error unwinding: on the final delta block *eos is set
+        // BEFORE the block is merged, so a deferred/unconditional commit
+        // would publish an entry that is missing the failed block under the
+        // current version, and a later exact hit would silently serve it.
         auto queue_block = DORIS_TRY(local_state._shared_state->data_queue.get_block_from_queue());
         *eos = queue_block.eos;
+
         if (!queue_block.block) {
             return local_state._commit_entry_if_finished(*eos);
         }
 
-        auto& input = queue_block.block;
+        auto& output_block = queue_block.block;
         if (local_state._need_insert_cache) {
-            RETURN_IF_ERROR(copy_cache_output(*input, block));
-            if (local_state._account_write_back(input->rows(), input->allocated_bytes())) {
-                local_state._local_cache_blocks.emplace_back(std::move(input));
+            RETURN_IF_ERROR(copy_cache_output(*output_block, block));
+            if (local_state._account_write_back(output_block->rows(),
+                                                output_block->allocated_bytes())) {
+                local_state._local_cache_blocks.emplace_back(std::move(output_block));
             }
         } else {
-            *block = std::move(*input);
+            *block = std::move(*output_block);
         }
-        // The last delta can arrive with EOS. Publish only after a successful merge.
         RETURN_IF_ERROR(local_state._commit_entry_if_finished(*eos));
     }
 

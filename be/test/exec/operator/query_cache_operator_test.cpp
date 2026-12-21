@@ -54,6 +54,7 @@
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
+#include "util/tdigest.h"
 namespace doris {
 
 class QueryCacheMockChildOperator : public OperatorXBase {
@@ -144,6 +145,8 @@ struct QueryCacheOperatorTest : public ::testing::Test {
     }
 
     void init_pending_hit(std::initializer_list<size_t> block_rows, size_t groups = 1);
+    void init_quantile_hit(std::initializer_list<size_t> block_rows,
+                           const std::vector<QuantileState>& pending);
 
     RuntimeProfile profile {"test"};
     std::unique_ptr<CacheSinkOperatorX> sink;
@@ -1400,7 +1403,7 @@ static void verify_hit_block_serializes_once(
     EXPECT_GT(reader->consumption(), 0);
     EXPECT_EQ(stored, cache_tracker->consumption());
 
-    // A second serialization of the emitted hit block reuses the reader-local view.
+    // A second serialization of the emitted hit block reuses the compressed digest.
     PBlock wire2;
     ASSERT_TRUE(hit_block
                         .serialize(BeExecVersionManager::get_newest_version(), &wire2,
@@ -1417,6 +1420,17 @@ DORIS_TEST_CONFIG(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses
 
 void QueryCacheOperatorTest::init_pending_hit(std::initializer_list<size_t> block_rows,
                                               size_t groups) {
+    std::vector<QuantileState> pending(groups);
+    for (size_t g = 0; g < groups; ++g) {
+        for (int i = 0; i < 4096; ++i) {
+            pending[g].add_value(i * 2 + g);
+        }
+    }
+    init_quantile_hit(block_rows, pending);
+}
+
+void QueryCacheOperatorTest::init_quantile_hit(std::initializer_list<size_t> block_rows,
+                                               const std::vector<QuantileState>& pending) {
     auto quantile_type = std::make_shared<DataTypeQuantileState>();
     auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
 
@@ -1429,12 +1443,6 @@ void QueryCacheOperatorTest::init_pending_hit(std::initializer_list<size_t> bloc
     cache_param.entry_max_bytes = 1024 * 1024;
     cache_param.entry_max_rows = 1000;
 
-    std::vector<QuantileState> pending(groups);
-    for (size_t g = 0; g < groups; ++g) {
-        for (int i = 0; i < 4096; ++i) {
-            pending[g].add_value(i * 2 + g);
-        }
-    }
     CacheResult to_cache;
     int64_t block_bytes = 0;
     for (size_t rows : block_rows) {
@@ -1483,18 +1491,19 @@ TEST_F(QueryCacheOperatorTest, test_quantile_hit_serialize_compresses_once) {
     EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
-DORIS_TEST_CONFIG(QueryCacheOperatorTest, PendingAliasesShareOneLazyView) {
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, PendingAliasesShareOneDigestCopy) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
-TEST_F(QueryCacheOperatorTest, PendingAliasesShareOneLazyView) {
+TEST_F(QueryCacheOperatorTest, PendingAliasesShareOneDigestCopy) {
     constexpr size_t rows = 512;
     ASSERT_NO_FATAL_FAILURE(init_pending_hit({rows}));
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "aliased-hit");
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
     const auto& cached = assert_cast<const ColumnQuantileState&>(
             *source_local_state->_hit_cache_results->front()->get_by_position(0).column);
-    reader->set_limit(cached.allocated_bytes());
+    constexpr int64_t pending_bytes = 4096 * sizeof(Centroid);
+    reader->set_limit(pending_bytes);
     Block output;
     bool eos = false;
     auto st = source->get_block(state.get(), &output, &eos);
@@ -1505,9 +1514,34 @@ TEST_F(QueryCacheOperatorTest, PendingAliasesShareOneLazyView) {
     for (size_t i = 1; i < rows; ++i) {
         EXPECT_EQ(hits.get_element(0)._tdigest_ptr, hits.get_element(i)._tdigest_ptr);
     }
-    EXPECT_EQ(0, reader->peak_consumption());
+    EXPECT_EQ(pending_bytes, reader->peak_consumption());
+    EXPECT_EQ(pending_bytes, reader->consumption());
     output.clear();
     EXPECT_EQ(0, reader->consumption());
+}
+
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, PendingHitRespectsReaderLimit) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(QueryCacheOperatorTest, PendingHitRespectsReaderLimit) {
+    ASSERT_NO_FATAL_FAILURE(init_pending_hit({1}));
+    const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
+    const auto stored = cache_tracker->consumption();
+    auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "limited-hit");
+    reader->set_limit(4096 * sizeof(Centroid) - 1);
+    Status status;
+    std::thread worker([&] {
+        ScopedInitThreadContext init_ctx;
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
+        Block output;
+        bool eos = false;
+        status = source->get_block(state.get(), &output, &eos);
+    });
+    worker.join();
+    EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code());
+    EXPECT_EQ(0, reader->consumption());
+    EXPECT_EQ(stored, cache_tracker->consumption());
 }
 
 TEST_F(QueryCacheOperatorTest, PendingAliasesShareFirstReadAcrossBlocks) {
@@ -1561,62 +1595,35 @@ TEST_F(QueryCacheOperatorTest, InterleavedAliasesOutliveFirstBlock) {
     EXPECT_EQ(0, reader->consumption());
 }
 
-DORIS_TEST_CONFIG(QueryCacheOperatorTest, DistinctPendingHitsAllocateBuffersOnFirstRead) {
+DORIS_TEST_CONFIG(QueryCacheOperatorTest, DistinctPendingHitsCopyOnOutput) {
     config::mem_tracker_consume_min_size_bytes = 1;
     config::crash_in_memory_tracker_inaccurate = true;
 }
 
-static Status insert_distinct_pending_quantile_entry(
-        QueryCache* cache, const std::vector<TScanRangeParams>& scan_ranges,
-        const TQueryCacheParam& cache_param, const DataTypePtr& quantile_type, size_t groups) {
-    auto column = ColumnQuantileState::create();
-    auto& rows = column->get_data();
-    rows.reserve(groups);
-    for (size_t g = 0; g < groups; ++g) {
-        // Compression 32 converts to TDIGEST and auto-compresses at 33; sample 34 stays pending.
+static void verify_distinct_hit_reads(const ColumnQuantileState& hits,
+                                      const std::shared_ptr<MemTrackerLimiter>& reader) {
+    const auto copied = reader->consumption();
+    EXPECT_DOUBLE_EQ(0, hits.get_element(0).get_value_by_percentile(0));
+    const auto one_read = reader->consumption();
+    EXPECT_GT(one_read, copied);
+    EXPECT_DOUBLE_EQ(33, hits.get_element(0).get_value_by_percentile(1));
+    EXPECT_EQ(one_read, reader->consumption());
+    EXPECT_DOUBLE_EQ(100, hits.get_element(1).get_value_by_percentile(0));
+    EXPECT_GT(reader->consumption(), one_read);
+}
+
+TEST_F(QueryCacheOperatorTest, DistinctPendingHitsCopyOnOutput) {
+    constexpr size_t kGroups = 64;
+    std::vector<QuantileState> rows;
+    rows.reserve(kGroups);
+    for (size_t g = 0; g < kGroups; ++g) {
+        // Compression 32 auto-compresses at 33. Sample 34 stays pending.
         auto& q = rows.emplace_back(32.0F);
         for (int i = 0; i < 34; ++i) {
             q.add_value(static_cast<double>(g * 100 + i));
         }
     }
-    Block cached_block;
-    cached_block.insert({std::move(column), quantile_type, "q"});
-    const auto block_bytes = static_cast<int64_t>(cached_block.allocated_bytes());
-    CacheResult to_cache;
-    to_cache.emplace_back(Block::create_unique(std::move(cached_block)));
-    std::string cache_key;
-    int64_t version = 0;
-    RETURN_IF_ERROR(QueryCache::build_cache_key(scan_ranges, cache_param, &cache_key, &version));
-    return cache->insert(cache_key, version, to_cache, {0}, block_bytes);
-}
-
-TEST_F(QueryCacheOperatorTest, DistinctPendingHitsAllocateBuffersOnFirstRead) {
-    auto quantile_type = std::make_shared<DataTypeQuantileState>();
-    auto* row_desc = new MockRowDescriptor {{quantile_type}, &pool};
-
-    TQueryCacheParam cache_param;
-    cache_param.node_id = 0;
-    cache_param.digest = "quantile_distinct_pending_views";
-    cache_param.output_slot_mapping[0] = 0;
-    cache_param.tablet_to_range.insert({42, "test"});
-    cache_param.force_refresh_query_cache = false;
-    cache_param.entry_max_bytes = 4 * 1024 * 1024;
-    cache_param.entry_max_rows = 1000;
-
-    constexpr size_t kGroups = 64;
-    ASSERT_TRUE(insert_distinct_pending_quantile_entry(query_cache, scan_ranges, cache_param,
-                                                       quantile_type, kGroups)
-                        .ok());
-
-    sink = std::make_unique<CacheSinkOperatorX>();
-    source = std::make_unique<CacheSourceOperatorX>();
-    child_op->set_mock_row_desc(std::unique_ptr<MockRowDescriptor>(row_desc));
-    EXPECT_TRUE(source->set_child(child_op));
-    source->_cache_param = cache_param;
-    source->_query_cache_runtime = std::make_shared<QueryCacheRuntime>(cache_param, query_cache);
-    source->_row_descriptor = *row_desc;
-    create_local_state();
-    ASSERT_NE(source_local_state->_hit_cache_results, nullptr);
+    ASSERT_NO_FATAL_FAILURE(init_quantile_hit({1}, rows));
 
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "distinct-hit");
     auto stranger = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "stranger");
@@ -1626,16 +1633,16 @@ TEST_F(QueryCacheOperatorTest, DistinctPendingHitsAllocateBuffersOnFirstRead) {
         bool eos = false;
         ASSERT_TRUE(source->get_block(state.get(), &hit_block, &eos).ok());
         ASSERT_EQ(hit_block.rows(), kGroups);
-        EXPECT_EQ(0, reader->peak_consumption());
         const auto& hits =
                 assert_cast<const ColumnQuantileState&>(*hit_block.get_by_position(0).column);
-        EXPECT_DOUBLE_EQ(0, hits.get_element(0).get_value_by_percentile(0));
-        const auto one_read = reader->consumption();
-        EXPECT_GT(one_read, 0);
-        EXPECT_DOUBLE_EQ(33, hits.get_element(0).get_value_by_percentile(1));
-        EXPECT_EQ(one_read, reader->consumption());
-        EXPECT_DOUBLE_EQ(100, hits.get_element(1).get_value_by_percentile(0));
-        EXPECT_GT(reader->consumption(), one_read);
+        int64_t copied = 0;
+        for (const auto& hit : hits.get_data()) {
+            copied += hit.digest_memory().bytes;
+        }
+        EXPECT_GT(copied, 0);
+        EXPECT_EQ(copied, reader->consumption());
+        EXPECT_EQ(copied, reader->peak_consumption());
+        verify_distinct_hit_reads(hits, reader);
     }
 
     // Even a foreign thread must release the buffers under the allocating reader.

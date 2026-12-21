@@ -220,7 +220,7 @@ TEST_F(TDigestTest, ReadCompressionReusesWindowBuffers) {
     EXPECT_EQ(expected, actual);
 }
 
-TEST_F(TDigestTest, CacheReadPreservesPendingSourceAndReleasesScratch) {
+TEST_F(TDigestTest, CompressingACopyPreservesPendingSamplesInSource) {
     TDigest source(32);
     for (int i = 0; i < 128; ++i) {
         source.add(i);
@@ -231,14 +231,14 @@ TEST_F(TDigestTest, CacheReadPreservesPendingSourceAndReleasesScratch) {
 
     TDigest reference(source);
     reference.compress();
-    TDigest view(32);
-    view.compress_from(source);
+    TDigest copy(source);
+    copy.compress_for_read();
     EXPECT_TRUE(source.have_unprocessed());
-    EXPECT_EQ(0, view.unprocessed().capacity());
+    EXPECT_FALSE(copy.have_unprocessed());
     std::vector<uint8_t> expected(reference.serialized_size());
-    std::vector<uint8_t> actual(view.serialized_size());
+    std::vector<uint8_t> actual(copy.serialized_size());
     reference.serialize(expected.data());
-    view.serialize(actual.data());
+    copy.serialize(actual.data());
     EXPECT_EQ(expected, actual);
 }
 

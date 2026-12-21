@@ -519,15 +519,6 @@ public:
 
     void compress() { _process(); }
 
-    // Materialize a compressed digest from a read-only pending source without
-    // retaining the temporary sort buffer after compression.
-    void compress_from(const TDigest& source) {
-        DCHECK(source.have_unprocessed());
-        _stage_compression(source, 0);
-        // NOLINTNEXTLINE(modernize-shrink-to-fit): shrink_to_fit is nonbinding.
-        DorisVector<Centroid>().swap(_unprocessed);
-    }
-
     // A reader can fail its memory check while building the cumulative index, after
     // _process() has cleared the pending samples. Keep the shared digest retryable.
     void compress_for_read() {
@@ -542,7 +533,15 @@ public:
         }
 
         // Reserve for the next window row in proportion to the existing run.
-        _stage_compression(*this, 2 * _processed.size());
+        const auto growth = 2 * _processed.size();
+        TDigest next(_compression, _max_unprocessed, _max_processed);
+        next._unprocessed.reserve(std::max(n, growth));
+        next._unprocessed.assign(_unprocessed.begin(), _unprocessed.end());
+        next._processed.reserve(growth);
+        next._cumulative.reserve(growth);
+        next._process(*this);
+        // Publish only the samples. QuantileState reads the settings outside its lock.
+        _take_samples(std::move(next));
     }
 
     // add a single centroid to the unprocessed vector, processing previously unprocessed sorted if our limit has
@@ -692,19 +691,6 @@ private:
     DorisVector<Centroid> _unprocessed;
 
     DorisVector<Weight> _cumulative;
-
-    // Copy only the pending samples and merge from the source's sorted run.
-    // Publish the result only after the cumulative index has been built successfully.
-    void _stage_compression(const TDigest& source, size_t growth) {
-        TDigest next(source._compression, source._max_unprocessed, source._max_processed);
-        next._unprocessed.reserve(std::max(source.total_size(), growth));
-        next._unprocessed.assign(source._unprocessed.begin(), source._unprocessed.end());
-        next._processed.reserve(growth);
-        next._cumulative.reserve(growth);
-        next._process(source);
-        // QuantileState reads the compression settings outside its digest lock.
-        _take_samples(std::move(next));
-    }
 
     void _take_samples(TDigest&& other) noexcept {
         _processed_weight = other._processed_weight;

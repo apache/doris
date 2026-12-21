@@ -60,14 +60,14 @@ public:
     static void own_batch_digests(MutableBlock& block, size_t first_row);
 
     // One cache source pins the snapshots across pulls. Only pending snapshots
-    // need a reader-local view, shared until the last alias has been emitted.
-    class CacheViews {
+    // need a reader-local copy, shared until the last alias has been emitted.
+    class CacheReader {
     public:
-        void prepare(MutableBlock& output);
+        void copy_pending_digests(MutableBlock& output);
 
     private:
         struct Entry {
-            std::shared_ptr<TDigestHolder> view;
+            std::shared_ptr<TDigestHolder> copy;
             size_t remaining;
         };
         std::map<const TDigestHolder*, Entry> _aliases;

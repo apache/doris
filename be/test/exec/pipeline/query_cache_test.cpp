@@ -337,8 +337,8 @@ TEST_F(QueryCacheTest, insert_and_lookup) {
 static Block read_cache_hit(const Block& cached) {
     auto output = MutableBlock::build_mutable_block(cached.clone_empty());
     THROW_IF_ERROR(output.merge(cached));
-    QuantileState::CacheViews views;
-    views.prepare(output);
+    QuantileState::CacheReader reader;
+    reader.copy_pending_digests(output);
     return output.to_block();
 }
 
@@ -424,12 +424,13 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
             unread = first_hit_row(cached);
             EXPECT_NE(retained._tdigest_ptr, cached_row._tdigest_ptr);
             EXPECT_NE(retained._tdigest_ptr, unread._tdigest_ptr);
-            EXPECT_EQ(0, reader->consumption());
-            // First read materializes the reader-local view once under `reader`, leaving
-            // the cache snapshot fixed; subsequent reads reuse it without extra allocation.
+            // Two independent hits each own one copy of the pending samples.
+            constexpr int64_t pending_bytes = 2 * 4096 * sizeof(Centroid);
+            EXPECT_EQ(pending_bytes, reader->consumption());
+            // The first read builds an index. Subsequent reads reuse it.
             EXPECT_EQ(4095, retained.get_value_by_percentile(1));
             const auto reader_after_first_read = reader->consumption();
-            EXPECT_GT(reader_after_first_read, 0);
+            EXPECT_GT(reader_after_first_read, pending_bytes);
             std::vector<uint8_t> serialized(retained.get_serialized_size());
             EXPECT_EQ(serialized.size(), retained.serialize(serialized.data()));
             EXPECT_EQ(expected, serialized);
@@ -442,13 +443,12 @@ TEST_F(QueryCacheTest, RetainedQuantilesAreChargedOncePerEntry) {
             EXPECT_GT(reader->consumption(), reader_after_first_read);
             EXPECT_EQ(5000, copy.get_value_by_percentile(1));
         }
-        // `unread` still pins the evicted cache snapshot, so FreedMemory excludes its digest.
+        // Even the unread hit owns its samples, so pruning frees the whole entry.
         cache->prune_all(true);
         EXPECT_EQ(0, cache->get_usage());
-        EXPECT_EQ(usage - digest_bytes, cache->profile()->get_counter("FreedMemory")->value());
+        EXPECT_EQ(usage, cache->profile()->get_counter("FreedMemory")->value());
         EXPECT_EQ(0, cache->value_mem_consumption());
-        EXPECT_EQ(baseline + digest_bytes, cache_tracker->consumption());
-        // Reading `unread` after eviction materializes its reader copy and frees the cache snapshot.
+        EXPECT_EQ(baseline, cache_tracker->consumption());
         EXPECT_EQ(4095, unread.get_value_by_percentile(1));
         EXPECT_EQ(baseline, cache_tracker->consumption());
         EXPECT_EQ(4095, retained.get_value_by_percentile(1));
@@ -869,7 +869,7 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
     EXPECT_DOUBLE_EQ(miss_median, hit_median);
     EXPECT_EQ(miss_bytes, hit_bytes);
 
-    // Hit with a preceding scalar read matches a miss on its reader-local view.
+    // Hit with a preceding scalar read matches a miss on its own copy.
     const auto [miss_read_median, miss_read_bytes] = union_median_and_bytes(group, singleton, true);
     EXPECT_DOUBLE_EQ(4094.5, miss_read_median);
     const auto [hit_read_median, hit_read_bytes] =
@@ -888,14 +888,14 @@ TEST_F(QueryCacheTest, CachedPendingQuantilePreservesDownstreamUnion) {
 static void run_concurrent_read_and_merge(const Block& cached, const QuantileState& singleton,
                                           const std::shared_ptr<MemTrackerLimiter>& reader) {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-    QuantileState view = first_hit_row(cached);
-    QuantileState sibling_view = view;
-    QuantileState batch_copy = view;
+    QuantileState hit = first_hit_row(cached);
+    QuantileState sibling = hit;
+    QuantileState batch_copy = hit;
 
     constexpr auto timeout = std::chrono::seconds(10);
     std::promise<void> entered_compress;
     std::promise<void> entered_detach;
-    std::promise<void> entered_probe;
+    std::promise<void> batch_retained;
     std::promise<void> release_compress;
     auto release_future = release_compress.get_future();
     std::atomic<bool> signaled {false};
@@ -903,7 +903,6 @@ static void run_concurrent_read_and_merge(const Block& cached, const QuantileSta
     auto* sync = SyncPoint::get_instance();
     SyncPoint::CallbackGuard compress_guard;
     SyncPoint::CallbackGuard detach_guard;
-    SyncPoint::CallbackGuard probe_guard;
     sync->set_call_back(
             "QuantileState::read_processed:compress",
             [&](auto&&) {
@@ -916,9 +915,6 @@ static void run_concurrent_read_and_merge(const Block& cached, const QuantileSta
     sync->set_call_back(
             "QuantileState::detach:before_lock", [&](auto&&) { entered_detach.set_value(); },
             &detach_guard);
-    sync->set_call_back(
-            "QuantileState::uses_current_limiter:before_lock",
-            [&](auto&&) { entered_probe.set_value(); }, &probe_guard);
     sync->enable_processing();
     Defer disable_sync {[&] { sync->disable_processing(); }};
 
@@ -932,14 +928,14 @@ static void run_concurrent_read_and_merge(const Block& cached, const QuantileSta
         Defer release {[&] { release_compress.set_value(); }};
         reader_thread = std::jthread([&] {
             SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
-            read_min = view.get_value_by_percentile(0.0);
+            read_min = hit.get_value_by_percentile(0.0);
         });
         ASSERT_EQ(std::future_status::ready, entered_compress.get_future().wait_for(timeout));
 
         merge_thread = std::jthread([&] {
             SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(reader);
             QuantileState acc = singleton;
-            acc.merge(sibling_view);
+            acc.merge(sibling);
             merged_median = acc.get_value_by_percentile(0.5);
         });
         retain_thread = std::jthread([&] {
@@ -949,17 +945,19 @@ static void run_concurrent_read_and_merge(const Block& cached, const QuantileSta
             Block b;
             b.insert({std::move(col), std::make_shared<DataTypeQuantileState>(), "q"});
             MutableBlock mb(std::move(b));
+            // Ownership is immutable, so retaining a local digest need not wait for compression.
             QuantileState::own_batch_digests(mb, 0);
+            batch_retained.set_value();
         });
         ASSERT_EQ(std::future_status::ready, entered_detach.get_future().wait_for(timeout));
-        ASSERT_EQ(std::future_status::ready, entered_probe.get_future().wait_for(timeout));
+        ASSERT_EQ(std::future_status::ready, batch_retained.get_future().wait_for(timeout));
     }
     EXPECT_DOUBLE_EQ(0.0, read_min);
-    // The writer already held the lock when both readers arrived.
+    // The merge waits for the first read to finish compression.
     EXPECT_DOUBLE_EQ(4094.5, merged_median);
 }
 
-TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheView) {
+TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheHit) {
     auto cache = std::unique_ptr<QueryCache>(QueryCache::create_global_cache(1024 * 1024, 1));
     const auto cache_tracker = ExecEnv::GetInstance()->query_cache_mem_tracker();
 
@@ -978,11 +976,11 @@ TEST_F(QueryCacheTest, ConcurrentFirstReadAndMergeOnSharedCacheView) {
     const auto block_bytes = static_cast<int64_t>(block->allocated_bytes());
     input.emplace_back(std::move(block));
 
-    ASSERT_TRUE(cache->insert("concurrent-view", 1, input, {0}, block_bytes).ok());
+    ASSERT_TRUE(cache->insert("concurrent-hit", 1, input, {0}, block_bytes).ok());
     const auto stored = cache_tracker->consumption();
 
     QueryCacheHandle handle;
-    ASSERT_TRUE(cache->lookup("concurrent-view", 1, &handle));
+    ASSERT_TRUE(cache->lookup("concurrent-hit", 1, &handle));
     const auto& cached = *handle.get_cache_result()->front();
 
     auto reader = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "conc-reader");
@@ -1003,6 +1001,10 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
         rows[0].add_value(i);
         rows[1].add_value(i + 1);
     }
+    // A hit shares the processed first row and copies the pending second row.
+    const auto header = sizeof(float) + sizeof(uint8_t) + TDigest(2048).serialized_size();
+    const int64_t held =
+            rows[0].get_serialized_size() - header + QuantileState::cache_holder_bytes();
     auto block = Block::create_unique();
     block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
     const auto bytes = static_cast<int64_t>(block->allocated_bytes());
@@ -1014,7 +1016,7 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
         // Leave room for one compact copy and its map node, but not the second copy.
         const auto previous_limit = tracker->limit();
         Defer restore {[&] { tracker->set_limit(previous_limit); }};
-        tracker->set_limit(stored + 6144 * static_cast<int64_t>(sizeof(Centroid)));
+        tracker->set_limit(stored + held + 4096);
         Status status;
         std::thread writer([&] { status = cache->insert("replace", 2, input, {0}, bytes); });
         writer.join();
@@ -1047,7 +1049,6 @@ TEST_F(QueryCacheTest, FailedQuantileWriteBackKeepsPreviousEntry) {
             retained = first_hit_row(*handle.get_cache_result()->front());
         }
         // Shrinking capacity releases the second digest, but the first survives.
-        const int64_t held = 4096 * sizeof(Centroid) + QuantileState::cache_holder_bytes();
         EXPECT_EQ(1, cache->adjust_capacity_weighted(0));
         EXPECT_EQ(0, cache->get_usage());
         EXPECT_EQ(usage - held, cache->profile()->get_counter("FreedMemory")->value());

@@ -89,7 +89,7 @@ private:
     std::vector<BlockUPtr>* _hit_cache_results = nullptr;
     std::vector<int> _hit_cache_column_orders;
     int _hit_cache_pos = 0;
-    QuantileState::CacheViews _quantile_views;
+    QuantileState::CacheReader _quantile_reader;
 };
 
 class CacheSourceOperatorX final : public OperatorX<CacheSourceLocalState> {
