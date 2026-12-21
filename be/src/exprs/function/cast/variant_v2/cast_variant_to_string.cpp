@@ -21,6 +21,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_string.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_string.h"
 #include "core/string_buffer.hpp"
@@ -169,7 +170,7 @@ Status cast_typed_variant_to_string(RuntimeState* state, const ColumnVariantV2& 
     if (is_string_type(source_primitive)) {
         // A nullable scalar wrapped as Variant carries the same nulls in both layers.
         // Only a visible inner null needs to be rendered as the literal "null".
-        if (std::ranges::equal(inner_nulls, forced_nulls)) {
+        if (std::ranges::equal(inner_nulls, forced_nulls) && !has_hidden_string_bytes(typed)) {
             *output = typed.get_ptr();
             return Status::OK();
         }

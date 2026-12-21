@@ -714,7 +714,8 @@ void ColumnVariantV2::validate_typed_rows() const {
         // ColumnString has 32-bit offsets. ASCII is valid UTF-8 at every row boundary,
         // so a single scan suffices. Other bytes require the per-row checks below.
         const auto& nullable = assert_cast<const ColumnNullable&>(*_typed);
-        if (assert_cast<const ColumnString&>(nullable.get_nested_column()).is_ascii()) {
+        if (!has_hidden_string_bytes(nullable) &&
+            assert_cast<const ColumnString&>(nullable.get_nested_column()).is_ascii()) {
             return;
         }
         break;

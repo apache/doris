@@ -42,6 +42,10 @@ namespace doris {
 
 bool is_supported_variant_typed_identity(PrimitiveType type);
 
+// IF(cond, NULL, s) can retain bytes from s under NULLs. Bulk validation and
+// zero-copy string output both require those rows to be physically empty.
+bool has_hidden_string_bytes(const ColumnNullable& strings);
+
 template <typename DateValue>
 int64_t variant_checked_daynr(const DateValue& value, size_t row, std::string_view description) {
     if (!value.is_valid_date()) {
