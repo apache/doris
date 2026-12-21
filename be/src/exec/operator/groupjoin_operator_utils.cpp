@@ -21,7 +21,7 @@
 
 #include "core/column/column_nullable.h"
 #include "exec/common/util.hpp"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exprs/vexpr.h"
 
 namespace doris::groupjoin {
