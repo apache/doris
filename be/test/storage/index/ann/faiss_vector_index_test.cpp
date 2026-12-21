@@ -321,7 +321,6 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
         ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
         params.nprobe = 1;
         params.roaring = &one_per_list;
-        // Every list has a hit, so scanning with k=0 would access an empty heap.
         IndexSearchResult zero_limit;
         auto status = reader.ann_topn_search(query, 0, params, zero_limit);
         ASSERT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>());

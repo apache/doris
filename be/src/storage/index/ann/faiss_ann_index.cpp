@@ -42,7 +42,6 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
-#include "core/custom_allocator.h"
 #include "core/types.h"
 #include "faiss/Index.h"
 #include "faiss/IndexFlat.h"
@@ -57,7 +56,6 @@
 #include "faiss/impl/FaissException.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/io.h"
-#include "faiss/utils/Heap.h"
 #include "io/io_common.h"
 #include "storage/cache/page_cache.h"
 #include "storage/index/ann/ann_index.h"
@@ -763,52 +761,6 @@ void FaissVectorIndex::rebuild_ivf_with_nlist(int nlist) {
     build(params);
 }
 
-template <typename ScanList>
-static void scan_filtered_ivf_on_disk(const faiss::IndexIVF& ivf, const float* query,
-                                      const faiss::SearchParametersIVF& params,
-                                      ScanList scan_list) {
-    DorisVector<faiss::idx_t> lists(params.nprobe);
-    DorisVector<float> coarse(params.nprobe);
-    ivf.quantizer->search(1, query, cast_set<faiss::idx_t>(params.nprobe), coarse.data(),
-                          lists.data());
-
-    // Both iterate_codes() and iterate_codes_range() check the base selector.
-    // The pinned IVFPQScanner initializes only its own shadowing sel.
-    std::unique_ptr<faiss::InvertedListScanner> scanner(
-            ivf.get_InvertedListScanner(false, params.sel, &params));
-    scanner->sel = params.sel;
-    scanner->set_query(query);
-    for (size_t i = 0; i < lists.size(); ++i) {
-        // Faiss pads missing neighbors with -1.
-        if (lists[i] < 0 || ivf.invlists->is_empty(lists[i], nullptr)) {
-            continue;
-        }
-        scanner->set_list(lists[i], coarse[i]);
-        std::unique_ptr<faiss::InvertedListsIterator> it(
-                ivf.invlists->get_iterator(lists[i], nullptr));
-        size_t scanned = 0;
-        scan_list(*scanner, it.get(), scanned);
-    }
-}
-
-static void search_filtered_ivf_on_disk(const faiss::IndexIVF& ivf, const float* query, int k,
-                                        const faiss::SearchParametersIVF& params, float* distances,
-                                        faiss::idx_t* labels) {
-    auto scan = [&]<typename Heap>() {
-        faiss::heap_heapify<Heap>(k, distances, labels);
-        scan_filtered_ivf_on_disk(ivf, query, params,
-                                  [&](auto& scanner, auto* it, size_t& scanned) {
-                                      scanner.iterate_codes(it, distances, labels, k, scanned);
-                                  });
-        faiss::heap_reorder<Heap>(k, distances, labels);
-    };
-    if (ivf.metric_type == faiss::METRIC_INNER_PRODUCT) {
-        scan.operator()<faiss::CMin<float, faiss::idx_t>>();
-    } else {
-        scan.operator()<faiss::CMax<float, faiss::idx_t>>();
-    }
-}
-
 // TODO: Support batch search
 doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
                                                 const segment_v2::IndexSearchParameters& params,
@@ -821,8 +773,7 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         result.distances = std::shared_ptr<float[]>(new float[0]);
         return Status::OK();
     }
-    // Filtered disk IVF bypasses Faiss's k > 0 check. Its scanner reads the heap root
-    // on the first matching row, so reject an empty heap before allocating the buffers.
+    // Reject invalid limits before allocating the result buffers.
     if (k <= 0) {
         return Status::InvalidArgument("ANN TopN requires a positive k, got {}", k);
     }
@@ -849,10 +800,8 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
                                                                             cr::bitset_free);
     std::unique_ptr<faiss::SearchParameters> search_param;
     std::unique_ptr<faiss::IDSelector> id_sel = nullptr;
-    const faiss::IndexIVF* disk_ivf = nullptr;
     const size_t candidates = params.roaring->cardinality();
-    const bool filtered = candidates != params.rows_of_segment;
-    if (filtered) {
+    if (candidates != params.rows_of_segment) {
         SCOPED_RAW_TIMER(&result.engine_prepare_ns);
         // Faiss interprets the native bitset words as low-bit-first bytes.
         if (_index_type == AnnIndexType::IVF && candidates != 0 &&
@@ -898,9 +847,6 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         param->nprobe = effective_ivf_nprobe(*ivf_params);
         param->sel = id_sel.get();
         search_param.reset(param);
-        if (filtered && _index_type == AnnIndexType::IVF_ON_DISK) {
-            disk_ivf = static_cast<const faiss::IndexIVF*>(_index.get());
-        }
     } else {
         return doris::Status::InvalidArgument("Unsupported index type for search");
     }
@@ -909,14 +855,7 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         SCOPED_RAW_TIMER(&result.engine_search_ns);
         ScopedIoCtxBinding io_ctx_binding(params.io_ctx);
         try {
-            if (disk_ivf && disk_ivf->invlists->use_iterator) {
-                search_filtered_ivf_on_disk(
-                        *disk_ivf, query_vec, k,
-                        static_cast<const faiss::SearchParametersIVF&>(*search_param), distances,
-                        labels);
-            } else {
-                _index->search(1, query_vec, k, distances, labels, search_param.get());
-            }
+            _index->search(1, query_vec, k, distances, labels, search_param.get());
         } catch (faiss::FaissException& e) {
             return doris::Status::RuntimeError("exception occurred during ann topn search: {}",
                                                e.what());
@@ -1117,23 +1056,8 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
             } else if (_metric == AnnIndexMetric::IP && include_boundary) {
                 search_radius = std::nextafter(radius, -std::numeric_limits<float>::infinity());
             }
-            const auto* disk_ivf = _index_type == AnnIndexType::IVF_ON_DISK && ivf_params && sel
-                                           ? static_cast<const faiss::IndexIVF*>(search_index)
-                                           : nullptr;
-            if (disk_ivf && disk_ivf->invlists->use_iterator) {
-                faiss::RangeSearchPartialResult partial(&native_search_result);
-                auto& hits = partial.new_result(0);
-                scan_filtered_ivf_on_disk(
-                        *disk_ivf, query_vec,
-                        static_cast<const faiss::SearchParametersIVF&>(*search_param),
-                        [&](auto& scanner, auto* it, size_t& scanned) {
-                            scanner.iterate_codes_range(it, search_radius, hits, scanned);
-                        });
-                partial.finalize();
-            } else {
-                search_index->range_search(1, query_vec, search_radius, &native_search_result,
-                                           search_param.get());
-            }
+            search_index->range_search(1, query_vec, search_radius, &native_search_result,
+                                       search_param.get());
         } catch (faiss::FaissException& e) {
             return doris::Status::RuntimeError("exception occurred during ann range search: {}",
                                                e.what());
