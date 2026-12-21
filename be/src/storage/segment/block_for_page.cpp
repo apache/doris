@@ -95,7 +95,7 @@ void encode_block(const char* src, size_t rows, Word<Width> sign_mask, BitWriter
                               : std::bit_width(static_cast<uint64_t>(range));
     if (bits > 64 || Width + (rows * bits + 7) / 8 >= rows * Width) {
         writer.PutAligned(RAW_BLOCK, 1);
-        memcpy(writer.GetNextBytePtr(rows * Width), src, rows * Width);
+        memcpy(writer.GetNextBytePtr(static_cast<int>(rows * Width)), src, rows * Width);
         return;
     }
     writer.PutAligned(static_cast<uint8_t>(bits), 1);
