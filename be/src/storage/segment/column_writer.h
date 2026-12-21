@@ -299,7 +299,7 @@ private:
     Status _append_dense(const IColumn* values, size_t row_pos, const uint8_t* null_map,
                          size_t num_rows, size_t* consumed);
     Status _append_dense_prepared(const uint8_t* cells, const uint8_t* flags, size_t n,
-                                  size_t valid, bool flags_in_place, size_t* consumed);
+                                  size_t valid, bool flags_in_place);
     const uint8_t* _prepare_dense_cells(const IColumn* values, size_t row_pos, const uint8_t* map,
                                         size_t n, size_t valid, uint8_t* dst);
     Status _append_compact(const IColumn* values, size_t row_pos, const uint8_t* null_map,

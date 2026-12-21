@@ -2357,18 +2357,26 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
     // CHAR(255) fits ~16 non-NULL padded values per 4 KiB plain page. Both alternating-NULL
     // and all-valid batches split across >100 dense pages in a single append().
     constexpr int32_t kCharLen = 255;
-    constexpr size_t kRows = 4096;
-    for (auto [encoding, alternating_nulls] :
-         {std::pair {PLAIN_ENCODING, true}, std::pair {PLAIN_ENCODING, false},
-          std::pair {PLAIN_ENCODING_V3, true}, std::pair {PLAIN_ENCODING_V3, false}}) {
+    constexpr size_t kRows = ScalarColumnWriter::kDenseChunkRows;
+    for (auto [encoding, pattern] :
+         {std::pair {PLAIN_ENCODING, ALTERNATING}, std::pair {PLAIN_ENCODING, VALID},
+          std::pair {PLAIN_ENCODING_V3, ALTERNATING}, std::pair {PLAIN_ENCODING_V3, VALID},
+          std::pair {DICT_ENCODING, LONG_RUN}}) {
         SCOPED_TRACE(EncodingTypePB_Name(encoding));
+        // Overflow the VARCHAR dictionary on the first value. Each subsequent group
+        // fills a dense plain page with >80% NULLs, then recovers via a compact page.
+        const bool fallback = encoding == DICT_ENCODING;
+        const auto type =
+                fallback ? FieldType::OLAP_FIELD_TYPE_VARCHAR : FieldType::OLAP_FIELD_TYPE_CHAR;
         auto src = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
         auto& strings = assert_cast<ColumnString&>(src->get_nested_column());
         auto& flags = src->get_null_map_data();
         flags.reserve(kRows);
         std::vector<std::string> expected(kRows);
         for (size_t i = 0; i < kRows; ++i) {
-            const bool is_null = alternating_nulls && ((i & 1) != 0);
+            const bool is_null =
+                    (pattern == ALTERNATING && (i & 1) != 0) ||
+                    (pattern == LONG_RUN && i != 0 && (i % 128 < 96 || i % 128 == 120));
             flags.push_back(is_null ? 1 : 0);
             if (is_null) {
                 // Intentionally place an oversized payload in a NULL slot to confirm
@@ -2377,6 +2385,9 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
                 strings.insert_data(garbage.data(), garbage.size());
             } else {
                 expected[i] = fmt::format("char_row_{:06d}", i);
+                if (fallback) {
+                    expected[i].resize(kCharLen, 'x');
+                }
                 strings.insert_data(expected[i].data(), expected[i].size());
             }
         }
@@ -2384,13 +2395,13 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         ColumnFile col;
         col.meta.set_column_id(0);
         col.meta.set_unique_id(0);
-        col.meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_CHAR));
+        col.meta.set_type(static_cast<int32_t>(type));
         col.meta.set_length(kCharLen);
         col.meta.set_encoding(encoding);
         col.meta.set_compression(LZ4F);
         col.meta.set_is_nullable(true);
 
-        const auto path = col.dir.path() / (alternating_nulls ? "char_alt" : "char_valid");
+        const auto path = col.dir.path() / "strings";
         io::FileWriterPtr out;
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->create_file(path, &out).ok());
@@ -2398,9 +2409,11 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         wopts.enable_dense_nullmap = true;
         wopts.meta = &col.meta;
         wopts.data_page_size = 4096;
+        if (fallback) {
+            wopts.dict_page_size = 128;
+        }
         wopts.need_zone_map = true;
-        TabletColumn schema_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
-                                FieldType::OLAP_FIELD_TYPE_CHAR, true);
+        TabletColumn schema_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type, true);
         schema_col.set_length(kCharLen);
         std::unique_ptr<ColumnWriter> writer;
         ASSERT_TRUE(ColumnWriter::create(wopts, &schema_col, out.get(), &writer).ok());
@@ -2409,12 +2422,26 @@ TEST(DenseNullMapTest, CharPlainReusesPreparedCells) {
         ASSERT_TRUE(writer->finish().ok());
 
         const auto* scalar = static_cast<const ScalarColumnWriter*>(writer.get());
-        EXPECT_GT(scalar->_pages.size(), 100);
+        // A second conversion of any shorter suffix would resize the cell buffer.
+        EXPECT_EQ(scalar->_buffers.cells.size(), kRows);
+        size_t recoveries = 0;
+        bool dense = true;
         for (const auto& page : scalar->_pages) {
-            EXPECT_TRUE(page->footer.data_page_footer().is_dense_null());
-            if (!alternating_nulls) {
+            const bool next = page->footer.data_page_footer().is_dense_null();
+            recoveries += !dense && next;
+            dense = next;
+            if (!fallback) {
+                EXPECT_TRUE(dense);
+            }
+            if (pattern == VALID) {
                 EXPECT_EQ(page->footer.data_page_footer().nullmap_size(), 0);
             }
+        }
+
+        if (fallback) {
+            EXPECT_GT(recoveries, 1);
+        } else {
+            EXPECT_GT(scalar->_pages.size(), 100);
         }
 
         ASSERT_TRUE(writer->write_data().ok());

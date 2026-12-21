@@ -16,15 +16,15 @@
 // under the License.
 
 suite("test_dense_nullmap", "p0,nonConcurrent") {
-    // In normal CI p0 runs (phase == null), temporarily toggle the mutable BE config on
-    // for loading and restore it before running queries, so dense segments are genuinely
-    // written and then read back with the default write flag off. The isolated BE restart
-    // check is regression-test/script/run_dense_nullmap.sh; never restart a shared BE.
+    // Shared P0 must not change the format of unrelated flushes or compactions.
+    // Only the isolated restart launcher enables dense writes and inspects physical pages.
     def phase = System.getenv("DORIS_DENSE_NULLMAP_PHASE")
     if (phase != null) {
         assertTrue(phase in ["write", "reopen"])
         def backends = sql_return_maparray("SHOW BACKENDS")
         assertEquals(1, backends.size())
+        assertEquals(System.getenv("DORIS_DENSE_NULLMAP_BE_ID"), backends[0].BackendId.toString())
+        assertEquals("127.0.0.1", backends[0].Host)
         def settings = sql_return_maparray("SHOW BACKEND CONFIG LIKE 'enable_experimental_dense_nullmap' FROM ${backends[0].BackendId}")
         assertEquals(1, settings.size())
         assertEquals(phase == "write" ? "true" : "false", settings[0].Value)
@@ -168,12 +168,10 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         }
     }
 
-    if (phase == null) {
-        setBeConfigTemporary(["enable_experimental_dense_nullmap": true]) {
-            createAndLoad()
-        }
-    } else if (phase == "write") {
+    if (phase != "reopen") {
         createAndLoad()
+    }
+    if (phase == "write") {
         // Physical page inspection only: no need for these fixtures on a shared cluster.
         sql "set enable_agg_state=true"
         sql "DROP TABLE IF EXISTS test_dense_nullmap_agg"

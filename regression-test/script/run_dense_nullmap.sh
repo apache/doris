@@ -16,78 +16,125 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Run from the repository root against a disposable local FE (root, no password)
-# with exactly one registered, stopped BE. Requires build.sh --be --meta-tool,
-# JAVA_HOME and the default local storage directory. Never run on a shared BE.
+# Run from the repository root on a disposable Linux installation (flock, setsid, ss).
+# Register exactly one stopped BE at 127.0.0.1 on the local FE. Requires JAVA_HOME,
+# build.sh --be --meta-tool and the default storage and PID directories. Never share this BE.
 set -euo pipefail
 if [[ $# != 2 || $1 != --isolated ]]; then
     echo "Usage: $0 --isolated <local regression-conf.groovy>" >&2
     exit 2
 fi
 conf=output/be/conf/be.conf
-# Both BE scripts honor PID_DIR. The preflight and EXIT trap below must see
-# the same pid file even if the write phase fails before its explicit stop.
-if grep -Eq '^[[:space:]]*PID_DIR[[:space:]]*=' "$conf"; then
-    echo "The isolated restart test requires the default BE PID directory; unset PID_DIR in $conf" >&2
+pidfile=output/be/bin/be.pid
+# Serialize the whole restart, including preflight and failure cleanup. Never edit be.conf.
+exec 9<"$conf"
+flock -n 9 || { echo "Another restart test owns $conf" >&2; exit 2; }
+# start_be.sh sources palo_env.sh after be.conf, but stop_be.sh does not.
+if [[ -e output/be/bin/palo_env.sh ]] || grep -Eq '^[[:space:]]*PID_DIR[[:space:]]*=' "$conf"; then
+    echo "Use a stock BE without palo_env.sh or a PID_DIR override" >&2
+    exit 2
+fi
+if grep -Eq '^[[:space:]]*enable_experimental_dense_nullmap[[:space:]]*=' "$conf"; then
+    echo "Start with the default dense write setting" >&2
     exit 2
 fi
 query_port=$(awk -F= '/^[[:space:]]*query_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' output/fe/conf/fe.conf | tail -n 1)
 heartbeat=$(awk -F= '/^[[:space:]]*heartbeat_service_port[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' "$conf" | tail -n 1)
 [[ $query_port =~ ^[0-9]+$ && $heartbeat =~ ^[0-9]+$ ]]
-[[ -f $2 ]]
+[[ -f $2 && -x output/be/lib/meta_tool ]]
 # The framework merges regression-conf-custom.groovy before applying --jdbc.
 # Pin both phases to the FE checked below, including database creation at startup.
 jdbc="jdbc:mysql://127.0.0.1:$query_port/?useLocalSessionState=true&allowLoadLocalInfile=true&zeroDateTimeBehavior=round"
 sql=(mysql -h127.0.0.1 -P"$query_port" -uroot -e)
-[[ $("${sql[@]}" 'SHOW BACKENDS\G' | awk '/HeartbeatPort:/ {print $2}') == "$heartbeat" ]]
-be_id=$("${sql[@]}" 'SHOW BACKENDS\G' | awk '/BackendId:/ {print $2}')
-[[ $be_id =~ ^[0-9]+$ ]]
-[[ ! -e output/be/bin/be.pid && -x output/be/lib/meta_tool ]]
-if grep -Eq '^[[:space:]]*enable_experimental_dense_nullmap[[:space:]]*=' "$conf"; then
-    echo "Start with the default dense write setting" >&2
-    exit 2
-fi
+be_id=
+backend() {
+    local row id
+    row=$("${sql[@]}" 'SHOW BACKENDS\G' | awk -v port="$heartbeat" '
+        $1 == "BackendId:"     { count++; id = $2 }
+        $1 == "Host:"          { host = $2 }
+        $1 == "HeartbeatPort:" { heartbeat = $2 }
+        $1 == "HttpPort:"      { http = $2 }
+        $1 == "LastHeartbeat:" { last = $2 $3 }
+        $1 == "Alive:"         { alive = $2 }
+        END {
+            if (count != 1 || host != "127.0.0.1" || heartbeat != port) exit 1
+            print id, alive, http, last
+        }')
+    read -r id alive http last <<< "$row"
+    [[ $id =~ ^[0-9]+$ && ( -z $be_id || $be_id == "$id" ) ]]
+    be_id=$id
+}
 
 tmp=$(mktemp -d)
-cp "$conf" "$tmp/be.conf"
+owns_be() {
+    [[ -s $pidfile ]] && read -r pid < "$pidfile" && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+        [[ $(ps -o pgid= -p "$pid" | tr -d ' ') == "$(<"$tmp/group")" ]] &&
+        [[ /proc/$pid/exe -ef output/be/lib/doris_be ]]
+}
+owns_port() {
+    ss -H -lntp "sport = :$1" | awk -v owner="pid=$pid," '
+        !index($0, owner) { exit 1 }
+        END { if (!NR) exit 1 }'
+}
 cleanup() {
-    local rc=$? cleanup_rc=0
-    # A failed startup may leave a stale pid. A stop error must not leave
-    # dense writes enabled for the next startup or mask the original error.
-    if [[ -e output/be/bin/be.pid ]]; then
-        output/be/bin/stop_be.sh || cleanup_rc=$?
+    local rc=$? group
+    trap '' HUP INT TERM
+    if [[ -s $tmp/group ]]; then
+        group=$(<"$tmp/group")
+        # The daemon may not have published be.pid yet. Its process group is
+        # recorded synchronously before start_be.sh can launch the child.
+        if owns_be; then
+            output/be/bin/stop_be.sh || rc=1
+        fi
+        if kill -0 -- "-$group" 2>/dev/null; then
+            kill -KILL -- "-$group"
+        fi
     fi
-    if cp "$tmp/be.conf" "$conf"; then
-        rm -rf "$tmp" || cleanup_rc=$?
-    else
-        cleanup_rc=$?
-        echo "Cannot restore $conf; backup retained at $tmp/be.conf" >&2
-    fi
-    exit "$((rc != 0 ? rc : cleanup_rc))"
+    rm -rf "$tmp"
+    exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 for phase in write reopen; do
-    if [[ $phase == write ]]; then
-        printf '\nenable_experimental_dense_nullmap = true\n' >> "$conf"
-    else
-        cp "$tmp/be.conf" "$conf"
-    fi
-    output/be/bin/start_be.sh --daemon
-    expected=$([[ $phase == write ]] && echo true || echo false)
+    [[ ! -e $pidfile ]]
+    listeners=$(ss -H -lnt "sport = :$heartbeat")
+    [[ -z $listeners ]]
+    # FE can still report Alive for a few heartbeats after the previous stop.
     for ((i = 0; i < 90; ++i)); do
-        if "${sql[@]}" 'SHOW BACKENDS\G' | grep -q 'Alive: true' &&
-           "${sql[@]}" "SHOW BACKEND CONFIG LIKE 'enable_experimental_dense_nullmap' FROM $be_id" 2>/dev/null |
-               grep -qw "$expected"; then
+        backend
+        [[ $alive == false ]] && break
+        sleep 2
+    done
+    [[ $alive == false ]]
+    previous=$last
+    setsid --wait bash -ec 'echo "$$" > "$1"; exec output/be/bin/start_be.sh --daemon' _ "$tmp/group" 9<&-
+    for ((i = 0; i < 90; ++i)); do
+        backend
+        if [[ $alive == true && -n $last && $last != "$previous" && $http =~ ^[0-9]+$ ]] &&
+            owns_be && owns_port "$heartbeat" && owns_port "$http"; then
             break
         fi
         sleep 2
     done
     ((i < 90))
-    DORIS_DENSE_NULLMAP_MANIFEST="$tmp/$phase" \
+    setting=enable_experimental_dense_nullmap
+    current=$("${sql[@]}" "SHOW BACKEND CONFIG LIKE '$setting' FROM $be_id\G" |
+        awk '$1 == "Value:" {print $2}')
+    [[ $current == false ]]
+    if [[ $phase == write ]]; then
+        # A failed run cannot leave the next startup opted in.
+        curl -qfsS --max-time 30 --noproxy '*' -X POST "http://127.0.0.1:$http/api/update_config?$setting=true&persist=false"
+    fi
+    DORIS_DENSE_NULLMAP_MANIFEST="$tmp/$phase" DORIS_DENSE_NULLMAP_BE_ID="$be_id" \
         LD_LIBRARY_PATH="$JAVA_HOME/lib/server${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         DORIS_DENSE_NULLMAP_PHASE="$phase" ./run-regression-test.sh --conf "$2" --run \
         --jdbc "$jdbc" -d datatype_p0/scalar_types -s test_dense_nullmap
     [[ -s "$tmp/$phase" ]]
+    owns_be
     output/be/bin/stop_be.sh
+    rm "$tmp/group"
 done
 cmp "$tmp/write" "$tmp/reopen"

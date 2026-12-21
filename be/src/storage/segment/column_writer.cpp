@@ -817,6 +817,11 @@ Status ScalarColumnWriter::append(const IColumn& column, size_t row_pos, size_t 
     return _append_compact(values, row_pos, null_map, num_rows, &consumed);
 }
 
+static size_t null_map_run_length(const uint8_t* flags, size_t remaining) {
+    const auto* end = static_cast<const uint8_t*>(memchr(flags, *flags ? 0 : 1, remaining));
+    return end ? end - flags : remaining;
+}
+
 Status ScalarColumnWriter::_append_compact(const IColumn* values, size_t row_pos,
                                            const uint8_t* null_map, size_t num_rows,
                                            size_t* consumed) {
@@ -836,10 +841,7 @@ Status ScalarColumnWriter::_append_compact(const IColumn* values, size_t row_pos
     size_t offset = 0;
     while (offset < num_rows && !_use_dense_page) {
         const bool is_null = null_map[offset] != 0;
-        const size_t remaining = num_rows - offset;
-        const auto* run_end =
-                static_cast<const uint8_t*>(memchr(null_map + offset, is_null ? 0 : 1, remaining));
-        const size_t len = run_end != nullptr ? run_end - (null_map + offset) : remaining;
+        const size_t len = null_map_run_length(null_map + offset, num_rows - offset);
         if (is_null) {
             _null_bitmap_builder->add_run(true, len);
             _next_rowid += len;
@@ -1039,11 +1041,23 @@ const uint8_t* ScalarColumnWriter::_prepare_dense_cells(const IColumn* values, s
 }
 
 Status ScalarColumnWriter::_append_dense_prepared(const uint8_t* cells, const uint8_t* flags,
-                                                  size_t n, size_t valid, bool flags_in_place,
-                                                  size_t* consumed) {
+                                                  size_t n, size_t valid, bool flags_in_place) {
     const size_t width = cell_size();
     size_t off = 0;
-    while (off < n && _use_dense_page) {
+    while (off < n) {
+        // A dense page can switch to compact before the prepared chunk ends. Converting
+        // a compact run from the column would overwrite the unconsumed cells in _buffers.
+        if (!_use_dense_page) {
+            DCHECK(!flags_in_place);
+            const size_t len = null_map_run_length(flags + off, n - off);
+            if (flags[off]) {
+                RETURN_IF_ERROR(append_nulls(len));
+            } else {
+                RETURN_IF_ERROR(append_data(cells + off * width, len));
+            }
+            off += len;
+            continue;
+        }
         DCHECK_LT(_dense_nulls->row_count, kMaxDensePageRows);
         size_t written = std::min(n - off, kMaxDensePageRows - _dense_nulls->row_count);
         const uint8_t* slice_cells = cells + off * width;
@@ -1086,7 +1100,6 @@ Status ScalarColumnWriter::_append_dense_prepared(const uint8_t* cells, const ui
             RETURN_IF_ERROR(finish_current_page());
         }
     }
-    *consumed = off;
     return Status::OK();
 }
 
@@ -1127,19 +1140,7 @@ Status ScalarColumnWriter::_append_dense(const IColumn* values, size_t row_pos,
                                           /*null_map=*/nullptr, _buffers)
                                 : column_to_storage(_storage_type, *values, row_pos + pos, n,
                                                     _buffers);
-                size_t off = 0;
-                while (off < n && _use_dense_page) {
-                    size_t written = std::min(n - off, kMaxDensePageRows - _dense_nulls->row_count);
-                    RETURN_IF_ERROR(
-                            _internal_append_data_in_current_page(source + off * width, &written));
-                    DCHECK_GT(written, 0);
-                    off += written;
-                    pos += written;
-                    if (_page_builder->is_page_full() ||
-                        _dense_nulls->row_count >= kMaxDensePageRows) {
-                        RETURN_IF_ERROR(finish_current_page());
-                    }
-                }
+                RETURN_IF_ERROR(append_data(source, n));
             } else if (fixed_slot_builder) {
                 // Fixed-slot builders consume the entire n rows in one add() call, so write
                 // normalized flags directly into _dense_nulls->flags without an extra copy.
@@ -1150,20 +1151,17 @@ Status ScalarColumnWriter::_append_dense(const IColumn* values, size_t row_pos,
                 auto* dst = flags.data() + start;
                 const uint8_t* cell_bytes =
                         _prepare_dense_cells(values, row_pos + pos, map, n, valid, dst);
-                size_t chunk_consumed = 0;
                 RETURN_IF_ERROR(_append_dense_prepared(cell_bytes, dst, n, valid,
-                                                       /*flags_in_place=*/true, &chunk_consumed));
-                pos += chunk_consumed;
+                                                       /*flags_in_place=*/true));
             } else {
                 // Variable-width / RLE builders may split a chunk across multiple pages.
                 // Prepare cells and normalized flags once and reuse them across page seals.
                 const uint8_t* cell_bytes = _prepare_dense_cells(values, row_pos + pos, map, n,
                                                                  valid, chunk_flags.data());
-                size_t chunk_consumed = 0;
                 RETURN_IF_ERROR(_append_dense_prepared(cell_bytes, chunk_flags.data(), n, valid,
-                                                       /*flags_in_place=*/false, &chunk_consumed));
-                pos += chunk_consumed;
+                                                       /*flags_in_place=*/false));
             }
+            pos += n;
         }
     });
     *consumed = pos;
