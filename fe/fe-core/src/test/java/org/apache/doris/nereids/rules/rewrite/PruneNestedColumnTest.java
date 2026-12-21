@@ -41,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalGenerate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
@@ -136,7 +137,8 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         createTable("create table nested_array_tbl(\n"
                 + "  id int,\n"
                 + "  a array<array<int>>,\n"
-                + "  indexes array<bigint>\n"
+                + "  indexes array<bigint>,\n"
+                + "  items array<struct<k: int, v: int>>\n"
                 + ") properties ('replication_num'='1')");
 
         createTable("create table map_array_tbl(\n"
@@ -1141,11 +1143,74 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testUnnestRewritesPredicateWithGeneratedSlot() throws Exception {
+        // Only ON reads the generated struct. Removing str_field changes both the
+        // generator output type and the type of the slot inside element_at.
+        PhysicalPlan plan = collectComplexSlots("select count(*) from nested_container_tbl t"
+                + " join unnest(t.s.arr) u(x) on element_at(x, 'int_field') = 7").first;
+        PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan.collectFirst(PhysicalGenerate.class::isInstance).get();
+        Assertions.assertEquals(1, generate.getConjuncts().size());
+        Slot output = generate.getGeneratorOutput().get(0);
+        Slot input = generate.getConjuncts().get(0).getInputSlots().iterator().next();
+        Assertions.assertEquals("STRUCT<int_field:INT>", output.getDataType().toSql());
+        Assertions.assertEquals(output.getExprId(), input.getExprId());
+        Assertions.assertEquals(output.getDataType(), input.getDataType());
+    }
+
+    @Test
+    public void testUnnestRewritesOnlyPredicateInput() throws Exception {
+        // The constant array and its output keep their types. Only the child slot
+        // in ON changes when pruning drops the unused fields of s.
+        PhysicalPlan plan = collectComplexSlots("select count(*) from tbl t"
+                + " join unnest([1]) u(x) on element_at(t.s, 'city') = 'abc'").first;
+        PhysicalGenerate<?> generate = (PhysicalGenerate<?>) plan.collectFirst(PhysicalGenerate.class::isInstance).get();
+        Assertions.assertEquals(1, generate.getConjuncts().size());
+        Slot input = generate.getConjuncts().get(0).getInputSlots().iterator().next();
+        Assertions.assertEquals("STRUCT<city:TEXT>", input.getDataType().toSql());
+    }
+
+    @Test
+    public void testUnnestPredicateReadsOnlyArrayLength() throws Exception {
+        // Neither the SELECT nor the ON condition examines an item in indexes.
+        // UNNEST expands a different array, so it cannot require those items either.
+        assertAllAccessPathsContain("select cardinality(t.indexes) from nested_array_tbl t"
+                        + " join unnest(t.a) u(y) on cardinality(t.indexes) > 0",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of(path("indexes")));
+    }
+
+    @Test
     public void testExplodePreservesSharedCteUnionOutput() throws Exception {
         assertColumn("with c as (select indexes from nested_array_tbl)"
                         + " select cast([0] as array<bigint>) as indexes from c cross join unnest(c.indexes) u(x)"
                         + " union all select indexes from c",
                 "array<bigint>", ImmutableList.of(path("indexes")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllPreservesSharedCteArrayOffsets() throws Exception {
+        // Both CTE consumers need lengths. The inner UNION ALL has a bare consumer
+        // and an array literal. Its output and the input from c have the same type.
+        String prefix = "with c as (select indexes from nested_array_tbl)"
+                + " select cardinality(u.indexes) from (select indexes from c";
+        String suffix = " select cast([0] as array<bigint>) as indexes) u"
+                + " union all select cardinality(c.indexes) from c";
+        assertColumn(prefix + " union all" + suffix, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of());
+
+        // UNION DISTINCT compares entire arrays. Equal lengths do not imply equal values.
+        assertColumn(prefix + " union distinct" + suffix, "array<bigint>",
+                ImmutableList.of(path("indexes")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllKeepsSharedStructType() throws Exception {
+        // The second consumer needs only k. Reading items.OFFSET for the first
+        // would let the producer drop v, but the UNION literal still has both fields.
+        assertColumn("with c as (select items from nested_array_tbl)"
+                        + " select cardinality(u.items) from (select items from c union all"
+                        + " select cast(array(named_struct('k', 1, 'v', 2)) as array<struct<k:int,v:int>>)) u"
+                        + " union all select element_at(c.items[1], 'k') from c",
+                "array<struct<k:int,v:int>>", ImmutableList.of(path("items")), ImmutableList.of());
     }
 
     @Test

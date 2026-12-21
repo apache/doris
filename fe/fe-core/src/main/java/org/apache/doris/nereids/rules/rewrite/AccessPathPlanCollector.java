@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
@@ -48,6 +49,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.VariantType;
 
@@ -92,11 +96,9 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
-        // ON can read child slots and generated slots. Keep their full values because
-        // SlotTypeReplacer does not rewrite ON when it narrows a generator's output.
-        for (Expression conjunct : generate.getConjuncts()) {
-            conjunct.getInputSlots().forEach(exprCollector::collect);
-        }
+        // Collect ON before mapping generated slots to their inputs. CARDINALITY needs
+        // only offsets, while ARRAY_CONTAINS needs the actual elements.
+        generate.getConjuncts().forEach(exprCollector::collect);
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
@@ -385,18 +387,49 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalUnion(LogicalUnion union, StatementContext context) {
-        // UNION cannot prune nested types across branches with complex literals.
-        // Request each regular input in full, even when a bare CTE consumer has
-        // no Project to record this requirement for the shared producer.
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
-        for (List<SlotReference> outputs : union.getRegularChildrenOutputs()) {
-            outputs.forEach(exprCollector::collect);
+        for (int i = 0; i < union.getOutputs().size(); i++) {
+            NamedExpression output = union.getOutputs().get(i);
+            Collection<CollectAccessPathResult> paths = allSlotToAccessPaths.get(output.getExprId().asInt());
+            // UNION ALL can forward a column's own NULL or OFFSET metadata. A nested
+            // path could change the branch type and leave a complex literal incompatible.
+            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && !paths.isEmpty()
+                    && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
+                            && path.getPath().size() == 2)
+                    && !canPruneStructFields(output.getDataType());
+            for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
+                SlotReference input = inputs.get(i);
+                if (!metadataOnly || !input.getDataType().equals(output.getDataType())) {
+                    // A bare CTE consumer has no Project to request the value for us.
+                    exprCollector.collect(input);
+                    continue;
+                }
+                for (CollectAccessPathResult path : paths) {
+                    CollectorContext metadata = new CollectorContext(context, false);
+                    metadata.setType(ColumnAccessPathType.META);
+                    metadata.getAccessPathBuilder().addSuffix(path.getPath().get(1));
+                    input.accept(exprCollector, metadata);
+                }
+            }
         }
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
         return null;
+    }
+
+    // A second CTE consumer can request a single struct field. Combined with OFFSET,
+    // that can narrow the producer even though the UNION output keeps its original type.
+    // NestedColumnPruning can remove fields in array items and map values, but never in keys.
+    private static boolean canPruneStructFields(DataType type) {
+        if (type instanceof ArrayType) {
+            return canPruneStructFields(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            return canPruneStructFields(((MapType) type).getValueType());
+        }
+        return type.isStructType();
     }
 
     @Override

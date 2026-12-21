@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_explode_array_offsets", "unnest") {
     sql "DROP TABLE IF EXISTS tf_array_offsets"
     sql """
@@ -30,7 +32,35 @@ suite("test_explode_array_offsets", "unnest") {
         sql "verbose ${rows}"
         contains("all access paths: [a.OFFSET]")
     }
-    qt_rows rows
+
+    // EXPLAIN only verifies the FE path. Run the same count on the same tablet
+    // twice. The BE must read fewer bytes when it skips the two array items.
+    // Disable result caches so each query reaches the scanner.
+    sql "set enable_sql_cache = false"
+    sql "set enable_query_cache = false"
+    sql "set enable_profile = true"
+    sql "set profile_level = 2"
+    def profiles = new ProfileAction(context)
+    def scanBytes = { String token ->
+        def profile = profiles.getProfileBySql(token, ["UncompressedBytesRead"])
+        // A merged profile can repeat per-instance counters. This table has one tablet.
+        def bytes = (profile =~ /UncompressedBytesRead:\s*([\d.]+)\s*(B|KB)\b/).collect {
+            (it[1] as BigDecimal) * (it[2] == "KB" ? 1024 : 1)
+        }
+        assertFalse(bytes.isEmpty(), "Missing scan byte count for ${token}")
+        return bytes.max()
+    }
+    def full = UUID.randomUUID().toString()
+    def offsets = UUID.randomUUID().toString()
+    qt_rows "/* ${offsets} */ ${rows}"
+    def offsetBytes = scanBytes(offsets)
+    sql "set enable_prune_nested_column = false"
+    qt_rows_full "/* ${full} */ ${rows}"
+    def fullBytes = scanBytes(full)
+    sql "set enable_prune_nested_column = true"
+    sql "set enable_profile = false"
+    assertTrue(offsetBytes > 0 && offsetBytes < fullBytes,
+            "Expected fewer bytes with offsets. Read ${offsetBytes} bytes with pruning and ${fullBytes} without it.")
 
     // The element predicate must see 7, and COUNT(x) must skip the NULL item.
     qt_values """
@@ -65,4 +95,27 @@ suite("test_explode_array_offsets", "unnest") {
         contains("MultiCastDataSinks")
     }
     order_qt_shared_cte sharedCte
+
+    // One row and one element suffice. The lower ON must reject id = 2 even
+    // though the WHERE condition accepts k = 7. The upper UNNEST needs only
+    // offsets, so pruning the unused field v changes the lower element type.
+    sql "DROP TABLE IF EXISTS tf_array_offsets_struct"
+    sql """
+        CREATE TABLE tf_array_offsets_struct (id INT, a ARRAY<STRUCT<k:INT,v:INT>>)
+        DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO tf_array_offsets_struct VALUES (2, ARRAY(NAMED_STRUCT('k', 7, 'v', 9)))"
+    def earlierOn = """
+        SELECT count(*) FROM tf_array_offsets_struct t
+        JOIN UNNEST(t.a) u(s) ON t.id = 1
+        CROSS JOIN UNNEST(t.a) v(x)
+        WHERE element_at(u.s, 'k') = 7
+    """
+    explain {
+        sql "verbose ${earlierOn}"
+        contains("expand conjuncts: (id[")
+        contains("a.*.k")
+    }
+    qt_earlier_on earlierOn
 }
