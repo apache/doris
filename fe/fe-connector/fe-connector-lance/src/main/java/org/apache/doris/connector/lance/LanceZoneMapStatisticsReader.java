@@ -75,6 +75,8 @@ final class LanceZoneMapStatisticsReader {
             ZoneMapIndexReadPlan columnIndexReadPlan = indexReadPlan.get();
             remainingReadBudgetBytes -= columnIndexReadPlan.encodedFileBytes;
             List<ZoneStats> columnZones = dataset.getZonemapStats(columnName);
+            // SDK 12 only exposes a full statistics read. This post-decode cap bounds retained
+            // statistics and predicate work, not the SDK's peak decoding allocation.
             if (columnZones.size() > MAX_ZONES_PER_COLUMN) {
                 continue;
             }

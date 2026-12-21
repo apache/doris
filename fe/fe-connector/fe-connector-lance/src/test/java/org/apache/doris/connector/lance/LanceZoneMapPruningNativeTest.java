@@ -19,12 +19,16 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.Float4Vector;
@@ -32,6 +36,7 @@ import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.TimeUnit;
@@ -41,24 +46,32 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
+import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.operation.DataOverlay;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -112,6 +125,158 @@ class LanceZoneMapPruningNativeTest {
                     && Double.isNaN((Double) zone.getMax())));
             // A zone carrying NaN remains a candidate because the Java API omits nan_count.
             assertPruning(statistics, fragmentId, "with_nan", ConnectorLiteral.ofDouble(100), false);
+        }
+    }
+
+    @Test
+    void overlayUpdatedIndexedValueSurvivesEnabledFragmentPruning() throws Exception {
+        LanceNativeTestSupport.requireNativeLibraries();
+        Path output = warehouse.resolve("overlay-child.log");
+        ProcessBuilder builder = new ProcessBuilder(
+                Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
+                "--add-opens=java.base/java.nio=ALL-UNNAMED", "-cp",
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                LanceZoneMapPruningNativeTest.class.getName(), warehouse.toString())
+                .redirectErrorStream(true).redirectOutput(output.toFile());
+        // SDK 12 gates overlay reads in release builds. Opt in only in this child JVM;
+        // the normal FE and the other tests retain the SDK's default feature fence.
+        builder.environment().put("LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES", "1");
+        Process process = builder.start();
+        try {
+            Assertions.assertTrue(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS), "Overlay test child timed out");
+            Assertions.assertEquals(0, process.exitValue(), Files.readString(output));
+        } finally {
+            process.destroyForcibly();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        LanceZoneMapPruningNativeTest test = new LanceZoneMapPruningNativeTest();
+        test.warehouse = Paths.get(args[0]);
+        test.assertOverlayUpdatedValueSurvives();
+    }
+
+    private void assertOverlayUpdatedValueSurvives() throws Exception {
+        LanceNativeTestSupport.requireNativeLibraries();
+        String uri = warehouse.resolve("overlay.lance").toString();
+        Schema schema = valueSchema();
+        try (BufferAllocator allocator = new RootAllocator()) {
+            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, 10, 20, 30, 10, 20, 30);
+            try (Dataset created = new FragmentOperation.Overwrite(fragments, schema)
+                    .commit(allocator, uri, Optional.empty(), Collections.emptyMap())) {
+                Assertions.assertEquals(2, created.getFragments().size());
+            }
+            try (Dataset indexed = Dataset.open(uri, allocator)) {
+                indexed.createIndex(Collections.singletonList("value"), IndexType.ZONEMAP,
+                        Optional.of("value_zonemap"), IndexParams.builder()
+                                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":3}"))
+                                .build(), true);
+                FragmentMetadata original = indexed.getFragments().get(0).metadata();
+                int controlFragmentId = indexed.getFragments().get(1).getId();
+                List<FragmentMetadata> patch = writeIntegerFragments(uri, allocator, 100);
+                // Portable RoaringBitmap containing physical row offset 1, in the SDK's coverage format.
+                byte[] offsetOne = {58, 48, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 0};
+                DataOverlay.DataOverlayFile overlay = DataOverlay.DataOverlayFile.forCommit(
+                        patch.get(0).getFiles().get(0), DataOverlay.OverlayCoverage.shared(offsetOne));
+                DataOverlay.DataOverlayGroup group = new DataOverlay.DataOverlayGroup(original.getId(),
+                        Collections.singletonList(overlay));
+                try (Transaction transaction = new Transaction.Builder().readVersion(indexed.version())
+                        .operation(DataOverlay.builder().groups(Collections.singletonList(group)).build()).build();
+                        Dataset updated = new CommitBuilder(indexed).execute(transaction)) {
+                    FragmentMetadata overlaid = updated.getFragments().get(0).metadata();
+                    Assertions.assertEquals(original.getFiles(), overlaid.getFiles());
+                    Assertions.assertNotEquals(overlaid.getFiles(), overlaid.getReferencedLanceFiles(),
+                            "The update must be a real overlay, not a rewritten fragment");
+                    Assertions.assertEquals(2, updated.getFragments().size());
+                    Assertions.assertTrue(updated.getIndexes().get(0).fragments().orElseThrow()
+                            .contains(original.getId()), "The old index must still cover the updated fragment");
+                    List<ZoneStats> zones = updated.getZonemapStats("value");
+                    Assertions.assertEquals(2, zones.size());
+                    for (ZoneStats zone : zones) {
+                        Assertions.assertEquals(10L, zone.getMin());
+                        Assertions.assertEquals(30L, zone.getMax());
+                    }
+                    Assertions.assertEquals(1, updated.countRows("value = 100"));
+                    verifyOverlayScanPlans(updated, original.getId(), controlFragmentId);
+                }
+            }
+        }
+    }
+
+    private void verifyOverlayScanPlans(Dataset updated, int overlaidFragmentId, int controlFragmentId)
+            throws Exception {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "lance");
+        properties.put("warehouse", warehouse.toString());
+        try (LanceCatalogClient client = new LanceCatalogClient(LanceCatalogProperties.of(properties),
+                Collections::emptyList, () -> LanceConf.DEFAULT_ARROW_MEMORY_LIMIT_BYTES,
+                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES)) {
+            LanceTestSession session = new LanceTestSession();
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            LanceTableHandle handle = new LanceTableHandle("default", "overlay").withVersion(updated.version());
+            ConnectorComparison predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(100));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .filter(Optional.of(predicate)).build();
+            session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
+            List<Integer> allFragments = scanFragments(provider.planScan(session, request));
+            Assertions.assertEquals(Arrays.asList(overlaidFragmentId, controlFragmentId), allFragments);
+            List<Long> expected = scanMatchingValues(updated, allFragments);
+            Assertions.assertEquals(Collections.singletonList(100L), expected);
+
+            session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+            List<Integer> prunedFragments = scanFragments(provider.planScan(session, request));
+            Assertions.assertEquals(Collections.singletonList(overlaidFragmentId), prunedFragments,
+                    "Keep the updated fragment while still pruning the ordinary control fragment");
+            Assertions.assertEquals(expected, scanMatchingValues(updated, prunedFragments));
+        }
+    }
+
+    private static List<Integer> scanFragments(List<ConnectorScanRange> ranges) {
+        return ranges.stream().map(range -> (LanceScanRange) range)
+                .flatMap(range -> range.getFragmentIds().stream()).map(Math::toIntExact).collect(Collectors.toList());
+    }
+
+    private static List<Long> scanMatchingValues(Dataset dataset, List<Integer> fragments) throws Exception {
+        List<Long> values = new ArrayList<>();
+        List<Long> indices = new ArrayList<>();
+        long firstRow = 0;
+        for (Fragment fragment : dataset.getFragments()) {
+            long count = fragment.metadata().getNumRows();
+            if (fragments.contains(fragment.getId())) {
+                for (long row = 0; row < count; row++) {
+                    indices.add(firstRow + row);
+                }
+            }
+            firstRow += count;
+        }
+        try (ArrowReader rows = dataset.take(indices, Collections.singletonList("value"))) {
+            while (rows.loadNextBatch()) {
+                BigIntVector column = (BigIntVector) rows.getVectorSchemaRoot().getVector("value");
+                for (int row = 0; row < rows.getVectorSchemaRoot().getRowCount(); row++) {
+                    if (column.get(row) == 100) {
+                        values.add(column.get(row));
+                    }
+                }
+            }
+        }
+        return values;
+    }
+
+    private static Schema valueSchema() {
+        return new Schema(Collections.singletonList(Field.nullable("value", new ArrowType.Int(64, true))));
+    }
+
+    private static List<FragmentMetadata> writeIntegerFragments(String uri, BufferAllocator allocator, long... values) {
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(valueSchema(), allocator)) {
+            BigIntVector column = (BigIntVector) root.getVector("value");
+            column.allocateNew(values.length);
+            for (int row = 0; row < values.length; row++) {
+                column.set(row, values[row]);
+            }
+            root.setRowCount(values.length);
+            return Fragment.create(uri, allocator, root, new WriteParams.Builder().withDataStorageVersion("2.0")
+                    .withMaxRowsPerFile(3).withMaxRowsPerGroup(3).build());
         }
     }
 
