@@ -2088,6 +2088,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
         DORIS_CHECK(options.cache != nullptr);
         Status create_status = Status::OK();
 
+        bool missing_vector = false;
         bool decoded_cache_hit = false;
         _deletion_vector = options.cache->get<DeletionVector>(
                 desc.key,
@@ -2098,6 +2099,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                                                    desc, _io_ctx.get());
                     create_status = dv_reader.open();
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2122,6 +2124,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
                                    file_cache_stats.num_peer_io_total);
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2136,6 +2139,18 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     return deletion_vector.release();
                 },
                 &decoded_cache_hit);
+        if (missing_vector && desc.format == DeleteFileDesc::Format::PAIMON) {
+            // V2 normally reads the vector first. Only a NOT_FOUND from the actual data
+            // reader may let the scanner skip this split. Never skip a live file on a DV error.
+            bool eos = false;
+            Status data_status = create_next_reader(&eos);
+            if (_data_reader.reader != nullptr) {
+                static_cast<void>(close_current_reader());
+            }
+            if (data_status.is<ErrorCode::NOT_FOUND>()) {
+                return data_status;
+            }
+        }
         RETURN_IF_ERROR(create_status);
         COUNTER_UPDATE(decoded_cache_hit ? _profile.decoded_dv_cache_hit_count
                                          : _profile.decoded_dv_cache_miss_count,

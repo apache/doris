@@ -17,8 +17,12 @@
 
 package org.apache.doris.planner;
 
+import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.analysis.NullLiteral;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.paimon.source.PaimonPredicateConverter;
 import org.apache.doris.qe.StmtExecutor;
@@ -26,6 +30,8 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
 import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.Equal;
+import org.apache.paimon.predicate.IsNull;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
@@ -102,6 +108,21 @@ public class PaimonPredicateConverterTest extends TestWithFeService {
                 new DataField(0, "id", new IntType()),
                 new DataField(1, "code", new VarCharType()),
                 new DataField(2, "amount", new DecimalType(10, 2)))));
+    }
+
+    @Test
+    public void nullSafeEqualityDistinguishesLiteralFromNull() throws Exception {
+        // Build the expressions directly so the optimizer cannot rewrite <=> before conversion.
+        BinaryPredicate match = new BinaryPredicate(BinaryPredicate.Operator.EQ_FOR_NULL,
+                new SlotRef(null, "id"), new IntLiteral(5));
+        BinaryPredicate isNull = new BinaryPredicate(BinaryPredicate.Operator.EQ_FOR_NULL,
+                new SlotRef(null, "code"), new NullLiteral());
+        List<Predicate> predicates = castPredicateConverter().convertToPaimonExpr(Lists.newArrayList(match, isNull));
+        Assertions.assertEquals(2, predicates.size());
+        LeafPredicate equality = (LeafPredicate) predicates.get(0);
+        Assertions.assertSame(Equal.INSTANCE, equality.function());
+        Assertions.assertEquals(5, equality.literals().get(0));
+        Assertions.assertSame(IsNull.INSTANCE, ((LeafPredicate) predicates.get(1)).function());
     }
 
     @Test
