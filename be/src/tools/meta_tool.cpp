@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
@@ -638,6 +639,7 @@ struct PageChecksumScanResult {
     bool footer_size_ok = false;
     bool footer_ok = false;
     bool dense_null = false;
+    std::optional<uint64_t> next_array_item_ordinal;
     uint32_t actual_checksum = 0;
     uint32_t expected_checksum = 0;
     uint32_t footer_size = 0;
@@ -758,7 +760,11 @@ PageChecksumScanResult check_page_checksum(const FileReaderSPtr& file_reader, ui
                                footer.has_type() && footer.has_uncompressed_size();
             if (result.footer_ok) {
                 result.page_type = footer.type();
-                result.dense_null = footer.data_page_footer().is_dense_null();
+                const auto& data = footer.data_page_footer();
+                result.dense_null = data.is_dense_null();
+                if (footer.type() == DATA_PAGE && data.has_next_array_item_ordinal()) {
+                    result.next_array_item_ordinal = data.next_array_item_ordinal();
+                }
             }
         }
     }
@@ -1397,8 +1403,12 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
         (offset_idx == 2 && meta.children_columns(1).num_rows() != items)) {
         return Status::Corruption("inconsistent nested streams for column {}", meta.column_id());
     }
-    if (rows.count == 0 || items == 0 || rows.count == num_rows) {
-        *elements = {.start = 0, .count = rows.count == 0 ? 0 : items};
+    // Only a parent with no rows has no final offset page (e.g. an empty nested ARRAY).
+    if (num_rows == 0) {
+        if (items != 0) {
+            return Status::Corruption("empty column {} has {} elements", meta.column_id(), items);
+        }
+        *elements = {};
         return Status::OK();
     }
 
@@ -1407,6 +1417,35 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
     std::shared_ptr<ColumnReader> reader;
     RETURN_IF_ERROR(ColumnReader::create(opts, offsets, num_rows, file_reader, &reader));
     OlapReaderStatistics stats;
+    // The last page stores the exclusive end, not just the start of the last row.
+    // Check it before the range shortcuts: a declared zero would hide a missing
+    // item stream even for a full read. No offset values need decoding for a scan.
+    reader->disable_index_meta_cache();
+    OrdinalIndexReader* index = nullptr;
+    RETURN_IF_ERROR(reader->get_ordinal_index_reader(index, &stats));
+    if (index->num_data_pages() == 0) {
+        return Status::Corruption("missing offset pages for column {}", meta.column_id());
+    }
+    OrdinalPageIndexIterator last(index, index->num_data_pages() - 1);
+    const auto page = scan_page_checksum(file_reader, last.page());
+    // A footer must be readable even when value reads disable checksum verification.
+    if (!page.footer_ok ||
+        ((FLAGS_scan_segment_pages || FLAGS_verify_checksum) && !page.checksum_ok)) {
+        return Status::Corruption("invalid last offset page for column {} at {}: {}",
+                                  meta.column_id(), last.page().offset, page.error);
+    }
+    if (page.next_array_item_ordinal != items) {
+        return Status::Corruption(
+                "invalid terminal offset for column {}: expected {} items, got {}",
+                meta.column_id(), items,
+                page.next_array_item_ordinal ? std::to_string(*page.next_array_item_ordinal)
+                                             : "missing");
+    }
+    if (rows.count == 0 || items == 0 || rows.count == num_rows) {
+        *elements = {.start = 0, .count = rows.count == 0 ? 0 : items};
+        return Status::OK();
+    }
+
     ColumnIteratorOptions iter_opts;
     iter_opts.file_reader = file_reader.get();
     iter_opts.stats = &stats;
@@ -1507,13 +1546,38 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         std::cout << std::endl;
     }
 
-    if (FLAGS_scan_segment_pages) {
-        // A zero-row scan skips ColumnReader::init. A nonempty value stream (including
-        // a VARIANT root) still needs its index, unlike an empty ARRAY item stream.
-        if (ordinal == nullptr && num_segment_rows != 0 &&
-            (is_scalar_type(field_type) || field_type == FieldType::OLAP_FIELD_TYPE_VARIANT)) {
-            return Status::Corruption("missing ordinal index for column {}",
+    // Function arguments describe types for a scalar state, but array_agg(INT NULL)
+    // stores an ARRAY. A stray root index must not hide the item and offset streams.
+    if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
+        // The factory expects a non-nullable state and infers a legacy result
+        // from the first argument. A physical offset is not an argument.
+        const bool has_argument =
+                column_meta.children_columns_size() != 0 &&
+                column_meta.children_columns(0).type() !=
+                        static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT);
+        if (column_meta.has_function_name() &&
+            (column_meta.is_nullable() ||
+             (!column_meta.has_agg_state_result_type() && !has_argument))) {
+            return Status::Corruption("invalid aggregate state signature for column {}",
                                       column_meta.column_id());
+        }
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(ColumnReader::resolve_agg_state_type(
+                column_meta, column_meta.be_exec_version(), &field_type));
+        if (field_type != FieldType::OLAP_FIELD_TYPE_AGG_STATE && ordinal != nullptr) {
+            return Status::Corruption("unexpected root index for container aggregate state {}",
+                                      column_meta.column_id());
+        }
+    }
+    if (FLAGS_scan_segment_pages) {
+        // A zero-row scan skips ColumnReader::init, not the physical stream contract.
+        // Empty item streams can omit their ordinal index but still have a codec.
+        if (ColumnReader::has_value_stream(field_type)) {
+            if (ordinal == nullptr && num_segment_rows != 0) {
+                return Status::Corruption("missing ordinal index for column {}",
+                                          column_meta.column_id());
+            }
+            const EncodingInfo* encoding = nullptr;
+            RETURN_IF_ERROR(ColumnReader::resolve_value_encoding(column_meta, &encoding));
         }
         if (ordinal != nullptr || column_meta.has_dict_page()) {
             RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
@@ -1526,22 +1590,13 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
                 column_meta.column_id(), column_meta.children_columns_size());
     }
 
-    // For scalar AGG_STATE storage, children describe function arguments, not columns.
-    // Only states serialized as containers have physical children instead of a root index.
+    // Scalar states have no stored children to visit after scanning the root.
     if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
-        if (ordinal == nullptr && column_meta.has_function_name()) {
-            std::shared_ptr<ColumnReader> reader;
-            RETURN_IF_ERROR(ColumnReader::create(ColumnReaderOptions(), column_meta,
-                                                 num_segment_rows, file_reader, &reader));
-            field_type = reader->get_meta_type();
+        if (rows.count != 0) {
+            return Status::NotSupported("cannot display aggregate state values for column {}",
+                                        column_meta.column_id());
         }
-        if (field_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
-            if (rows.count != 0) {
-                return Status::NotSupported("cannot display aggregate state values for column {}",
-                                            column_meta.column_id());
-            }
-            return Status::OK();
-        }
+        return Status::OK();
     }
 
     // Check the layout before deciding a column is a leaf: otherwise a container
@@ -1564,7 +1619,17 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         std::cout << indent << "Sub-columns: " << column_meta.children_columns_size() << std::endl;
         for (int i = 0; i < column_meta.children_columns_size(); ++i) {
             const auto& child = column_meta.children_columns(i);
-            const uint64_t child_rows = child.has_num_rows() ? child.num_rows() : num_segment_rows;
+            // STRUCT fields share the parent row space. A short field can fit the
+            // requested prefix (especially zero rows) but still omit stored rows.
+            if (field_type == FieldType::OLAP_FIELD_TYPE_STRUCT &&
+                child.num_rows() != num_segment_rows) {
+                return Status::Corruption("STRUCT field {} of column {} has {} rows, expected {}",
+                                          i, column_meta.column_id(), child.num_rows(),
+                                          num_segment_rows);
+            }
+            const uint64_t child_rows = child.has_num_rows() || i < element_columns
+                                                ? child.num_rows()
+                                                : num_segment_rows;
             const auto range = i < element_columns ? elements : rows;
             if (range.start > child_rows || range.count > child_rows - range.start) {
                 return Status::Corruption(

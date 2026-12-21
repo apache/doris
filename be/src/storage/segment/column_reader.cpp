@@ -48,6 +48,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/storage_field_type.h"
 #include "core/decimal12.h"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -459,38 +460,29 @@ Status ColumnReader::create_struct(const ColumnReaderOptions& opts, const Column
     return Status::OK();
 }
 
-Status ColumnReader::create_agg_state(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
-                                      uint64_t num_rows, const io::FileReaderSPtr& file_reader,
-                                      std::shared_ptr<ColumnReader>* reader) {
-    if (!meta.has_function_name()) { // meet old version ColumnMetaPB
-        std::shared_ptr<ColumnReader> reader_local(
-                new ColumnReader(opts, meta, num_rows, file_reader));
-        RETURN_IF_ERROR(reader_local->init(&meta));
-        *reader = std::move(reader_local);
+Status ColumnReader::resolve_agg_state_type(const ColumnMetaPB& meta, int be_exec_version,
+                                            FieldType* storage_type) {
+    // Older segments have no function signature and store the state as bytes.
+    if (!meta.has_function_name()) {
+        *storage_type = FieldType::OLAP_FIELD_TYPE_AGG_STATE;
         return Status::OK();
     }
 
     auto data_type = DataTypeFactory::instance().create_data_type(meta);
     const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
-    agg_state_type->check_function_compatibility(opts.be_exec_version);
+    agg_state_type->check_function_compatibility(be_exec_version);
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();
 
     if (read_as_string(type)) {
-        std::shared_ptr<ColumnReader> reader_local(
-                new ColumnReader(opts, meta, num_rows, file_reader));
-        RETURN_IF_ERROR(reader_local->init(&meta));
-        *reader = std::move(reader_local);
-        return Status::OK();
-    } else if (type == PrimitiveType::TYPE_MAP) {
-        return create_map(opts, meta, file_reader, reader);
-    } else if (type == PrimitiveType::TYPE_ARRAY) {
-        return create_array(opts, meta, file_reader, reader);
-    } else if (type == PrimitiveType::TYPE_STRUCT) {
-        return create_struct(opts, meta, num_rows, file_reader, reader);
+        *storage_type = FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    } else if (type == PrimitiveType::TYPE_MAP || type == PrimitiveType::TYPE_ARRAY ||
+               type == PrimitiveType::TYPE_STRUCT) {
+        *storage_type = primitive_type_to_storage_field_type(type);
+    } else {
+        return Status::InternalError("Not supported type: {}, serialized type: {}",
+                                     agg_state_type->get_name(), int(type));
     }
-
-    return Status::InternalError("Not supported type: {}, serialized type: {}",
-                                 agg_state_type->get_name(), int(type));
+    return Status::OK();
 }
 
 bool ColumnReader::is_compaction_reader_type(ReaderType type) {
@@ -504,39 +496,29 @@ bool ColumnReader::is_compaction_reader_type(ReaderType type) {
 Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                             uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                             std::shared_ptr<ColumnReader>* reader) {
-    if (is_scalar_type((FieldType)meta.type())) {
+    auto type = static_cast<FieldType>(meta.type());
+    // A state like array_agg(INT NULL) has the same physical children as an ARRAY.
+    if (type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
+        RETURN_IF_ERROR(resolve_agg_state_type(meta, opts.be_exec_version, &type));
+    }
+    // VARIANT reads the root and scalar aggregate states read the serialized bytes.
+    if (has_value_stream(type)) {
         std::shared_ptr<ColumnReader> reader_local(
                 new ColumnReader(opts, meta, num_rows, file_reader));
         RETURN_IF_ERROR(reader_local->init(&meta));
         *reader = std::move(reader_local);
         return Status::OK();
-    } else {
-        auto type = (FieldType)meta.type();
-        switch (type) {
-        case FieldType::OLAP_FIELD_TYPE_AGG_STATE: {
-            return create_agg_state(opts, meta, num_rows, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_STRUCT: {
-            return create_struct(opts, meta, num_rows, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_ARRAY: {
-            return create_array(opts, meta, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_MAP: {
-            return create_map(opts, meta, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_VARIANT: {
-            // Read variant only root data using a single ColumnReader
-            std::shared_ptr<ColumnReader> reader_local(
-                    new ColumnReader(opts, meta, num_rows, file_reader));
-            RETURN_IF_ERROR(reader_local->init(&meta));
-            *reader = std::move(reader_local);
-            return Status::OK();
-        }
-        default:
-            return Status::NotSupported("unsupported type for ColumnReader: {}",
-                                        std::to_string(int(type)));
-        }
+    }
+    switch (type) {
+    case FieldType::OLAP_FIELD_TYPE_STRUCT:
+        return create_struct(opts, meta, num_rows, file_reader, reader);
+    case FieldType::OLAP_FIELD_TYPE_ARRAY:
+        return create_array(opts, meta, file_reader, reader);
+    case FieldType::OLAP_FIELD_TYPE_MAP:
+        return create_map(opts, meta, file_reader, reader);
+    default:
+        return Status::NotSupported("unsupported type for ColumnReader: {}",
+                                    std::to_string(int(type)));
     }
 }
 
@@ -639,6 +621,28 @@ void ColumnReader::check_data_by_zone_map_for_test(const MutableColumnPtr& dst) 
 }
 #endif
 
+Status ColumnReader::resolve_value_encoding(const ColumnMetaPB& meta,
+                                            const EncodingInfo** encoding) {
+    const auto type = static_cast<FieldType>(meta.type());
+    if (type == FieldType::OLAP_FIELD_TYPE_NONE || type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
+        return Status::NotSupported("unsupported typeinfo, type={}", meta.type());
+    }
+    // The wrapper keeps legacy readers out. The page flag still chooses the NULL
+    // layout, so even compact fallback pages need the wrapped value codec.
+    auto value_encoding = meta.encoding();
+    if (value_encoding == ADAPTIVE_DENSE_NULLS) {
+        value_encoding = meta.value_encoding();
+        // A missing codec defaults to UNKNOWN_ENCODING, which cannot decode any page.
+        if (!meta.is_nullable() || !supports_dense_nulls(type, value_encoding)) {
+            return Status::Corruption(
+                    "Invalid ADAPTIVE_DENSE_NULLS column: type={}, nullable={}, "
+                    "value_encoding={}",
+                    type, meta.is_nullable(), EncodingTypePB_Name(value_encoding));
+        }
+    }
+    return EncodingInfo::get(type, value_encoding, encoding);
+}
+
 Status ColumnReader::init(const ColumnMetaPB* meta) {
     _type = (FieldType)meta->type();
 
@@ -646,24 +650,8 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
         _be_exec_version = meta->be_exec_version();
     }
 
-    if (_type == FieldType::OLAP_FIELD_TYPE_NONE || _type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
-        return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
-    }
-    // The wrapper keeps legacy readers out. The page flag still chooses the NULL
-    // layout, so even compact fallback pages need the wrapped value codec.
-    auto value_encoding = meta->encoding();
-    _can_read_dense_nulls = value_encoding == ADAPTIVE_DENSE_NULLS;
-    if (_can_read_dense_nulls) {
-        value_encoding = meta->value_encoding();
-        // A missing codec defaults to UNKNOWN_ENCODING, which cannot decode any page.
-        if (!meta->is_nullable() || !supports_dense_nulls(_type, value_encoding)) {
-            return Status::Corruption(
-                    "Invalid ADAPTIVE_DENSE_NULLS column: type={}, nullable={}, "
-                    "value_encoding={}",
-                    _type, meta->is_nullable(), EncodingTypePB_Name(value_encoding));
-        }
-    }
-    RETURN_IF_ERROR(EncodingInfo::get(_type, value_encoding, &_encoding_info));
+    _can_read_dense_nulls = meta->encoding() == ADAPTIVE_DENSE_NULLS;
+    RETURN_IF_ERROR(resolve_value_encoding(*meta, &_encoding_info));
 
     for (int i = 0; i < meta->indexes_size(); i++) {
         const auto& index_meta = meta->indexes(i);

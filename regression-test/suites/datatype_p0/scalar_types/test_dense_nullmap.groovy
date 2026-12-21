@@ -241,23 +241,29 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
 
         // Minimal SegmentFooterPBs with a valid trailer: the inspector must reject
         // missing metadata, not just a broken checksum. Never modify a live segment.
-        def rejectFooter = { List fields, String reason ->
+        def inspectFooter = { List fields, String reason, byte[] prefix, List options ->
             byte[] footer = fields as byte[]
             def crc = new java.util.zip.CRC32C()
             crc.update(footer)
             def segment = File.createTempFile("dense_nullmap_footer", ".dat", manifest.parentFile)
             try {
-                // One padding byte gives the V3 metadata region a nonzero start.
-                segment.bytes = java.nio.ByteBuffer.allocate(1 + footer.length + 12)
+                segment.bytes = java.nio.ByteBuffer.allocate(prefix.length + footer.length + 12)
                         .order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                        .put((byte) 0).put(footer).putInt(footer.length).putInt((int) crc.value)
+                        .put(prefix).put(footer).putInt(footer.length).putInt((int) crc.value)
                         .put("D0R1".getBytes("US-ASCII")).array()
-                def failure = dump(segment, scan, 1)
-                assertTrue(failure.contains(reason), failure)
-                assertFalse(failure.contains("Status: OK"), failure)
+                def report = dump(segment, options, reason == null ? 0 : 1)
+                if (reason != null) {
+                    assertTrue(report.contains(reason), report)
+                }
+                assertEquals(reason == null, report.contains("Status: OK"), report)
+                return report
             } finally {
                 segment.delete()
             }
+        }
+        def rejectFooter = { List fields, String reason ->
+            // One padding byte gives the V3 metadata region a nonzero start.
+            inspectFooter(fields, reason, new byte[1], scan)
         }
         // V2, one inline INT (ColumnMetaPB.type = 5) without indexes, one row.
         rejectFooter([0x08, 1, 0x12, 2, 0x18, 5, 0x18, 1], "missing ordinal index")
@@ -280,6 +286,44 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             def wrongType = column + item
             rejectFooter([0x12, wrongType.size()] + wrongType + [0x18, 0], "invalid outer NULL stream")
         }
+
+        // One ordinal entry pointing at a checksummed data page. Only the footer
+        // is needed: a physical scan must validate metadata without decoding values.
+        def offsetPage = { int tail ->
+            // PageFooterPB with one row and DataPageFooterPB.next_array_item_ordinal.
+            byte[] bytes = [8, 1, 16, 0, 58, 8, 8, 0, 16, 1, 24, 0, 32, tail] as byte[]
+            def buffer = java.nio.ByteBuffer.allocate(bytes.length + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buffer.put(bytes).putInt(bytes.length)
+            def crc = new java.util.zip.CRC32C()
+            crc.update(buffer.array(), 0, buffer.position())
+            return buffer.putInt((int) crc.value).array()
+        }
+        // All length-delimited fields below fit in one byte.
+        def field = { int tag, List bytes -> [tag, bytes.size()] + bytes }
+        def oneRow = { List column -> [8, 1] + field(0x12, column) + [0x18, 1] }
+        def emptyPage = offsetPage(0)
+        def pointer = field(0x0a, [8, 0, 16, emptyPage.length])
+        def ordinal = field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, 1])))
+        def emptyInt = field(0x52, [0x18, 5, 0x28, 6, 0x38, 1, 0x58, 0])
+        def offsetStream = field(0x52, [0x18, 8, 0x28, 6, 0x58, 1] + ordinal)
+        for (def column in [[0x18, 19] + emptyInt + offsetStream,
+                            [0x18, 20] + emptyInt + emptyInt + offsetStream]) {
+            inspectFooter(oneRow(column), null, emptyPage, scan)
+            inspectFooter(oneRow(column), "invalid terminal offset", offsetPage(1), scan)
+            inspectFooter(oneRow(column), "invalid terminal offset", offsetPage(1), ["--rows=1"])
+        }
+        rejectFooter(oneRow([0x18, 18] + emptyInt), "STRUCT field")
+        inspectFooter(oneRow([0x18, 5] + ordinal), "fail to find valid type encoding", emptyPage, scan)
+        inspectFooter(oneRow([0x18, 5, 0x28, 10, 0x38, 1] + ordinal),
+                      "Invalid ADAPTIVE_DENSE_NULLS", emptyPage, scan)
+
+        // AGG_STATE (36), function_name (19). Only a nullable argument selects
+        // ARRAY storage here. The real avg state below is the scalar counterpart.
+        def arrayState = [0x18, 36, 0x28, 2, 0x9a, 1, 9] + "array_agg".getBytes("US-ASCII").toList() +
+                         emptyInt + offsetStream
+        def stateReport = inspectFooter(oneRow(arrayState), null, emptyPage, scan)
+        assertTrue(stateReport.contains("Sub-columns: 2") && stateReport.contains("summary pages=1 valid=1"), stateReport)
+        inspectFooter(oneRow(arrayState + ordinal), "container aggregate state", emptyPage, scan)
 
         def inspectTable = { String tableName, List<String> expectedLayouts ->
             def segments = segmentFiles(tableName)

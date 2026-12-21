@@ -1044,6 +1044,47 @@ TEST(DenseNullMapTest, PointReadsKeepCompactPageCache) {
     }
 }
 
+TEST(DenseNullMapTest, PhysicalStreamMetadata) {
+    ColumnMetaPB meta;
+    meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_INT));
+    const EncodingInfo* encoding = nullptr;
+    EXPECT_FALSE(ColumnReader::resolve_value_encoding(meta, &encoding).ok());
+    meta.set_is_nullable(true);
+    meta.set_encoding(ADAPTIVE_DENSE_NULLS);
+    EXPECT_TRUE(ColumnReader::resolve_value_encoding(meta, &encoding).is<ErrorCode::CORRUPTION>());
+    meta.set_value_encoding(BIT_SHUFFLE);
+    ASSERT_TRUE(ColumnReader::resolve_value_encoding(meta, &encoding).ok());
+    EXPECT_EQ(BIT_SHUFFLE, encoding->encoding());
+
+    // A scalar state has argument metadata but no argument streams. For array_agg
+    // on a nullable argument, the same INT is stored alongside an offset stream.
+    ColumnMetaPB state;
+    state.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_AGG_STATE));
+    state.set_encoding(PLAIN_ENCODING);
+    FieldType type;
+    ASSERT_TRUE(ColumnReader::resolve_agg_state_type(state, 0, &type).ok());
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_AGG_STATE, type);
+    state.set_function_name("avg");
+    auto* arg = state.add_children_columns();
+    arg->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_INT));
+    arg->set_encoding(BIT_SHUFFLE);
+    ColumnReaderOptions opts;
+    opts.be_exec_version = 0;
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create(opts, state, 0, nullptr, &reader).ok());
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_AGG_STATE, reader->get_meta_type());
+    EXPECT_TRUE(ColumnReader::has_value_stream(reader->get_meta_type()));
+
+    state.set_function_name("array_agg");
+    arg->set_is_nullable(true);
+    auto* offsets = state.add_children_columns();
+    offsets->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
+    offsets->set_encoding(BIT_SHUFFLE);
+    ASSERT_TRUE(ColumnReader::create(opts, state, 0, nullptr, &reader).ok());
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_ARRAY, reader->get_meta_type());
+    EXPECT_FALSE(ColumnReader::has_value_stream(reader->get_meta_type()));
+}
+
 TEST(DenseNullMapTest, PreFeatureReaderRejectsDenseColumn) {
     // Recreate the pre-feature proto2 reader's view of ColumnMetaPB field 5.
     // Parse actual writer output: passing enum 10 directly to the old resolver

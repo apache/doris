@@ -125,6 +125,16 @@ public:
                          uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                          std::shared_ptr<ColumnReader>* reader);
 
+    // Resolve physical streams without constructing readers or opening pages. The
+    // segment inspector needs the same decisions even when no values are requested.
+    static Status resolve_agg_state_type(const ColumnMetaPB& meta, int be_exec_version,
+                                         FieldType* storage_type);
+    static bool has_value_stream(FieldType storage_type) {
+        return is_scalar_type(storage_type) || storage_type == FieldType::OLAP_FIELD_TYPE_VARIANT ||
+               storage_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    }
+    static Status resolve_value_encoding(const ColumnMetaPB& meta, const EncodingInfo** encoding);
+
     static Status create_array(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                                const io::FileReaderSPtr& file_reader,
                                std::shared_ptr<ColumnReader>* reader);
@@ -134,9 +144,6 @@ public:
     static Status create_struct(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                                 uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                                 std::shared_ptr<ColumnReader>* reader);
-    static Status create_agg_state(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
-                                   uint64_t num_rows, const io::FileReaderSPtr& file_reader,
-                                   std::shared_ptr<ColumnReader>* reader);
 
     enum class DictEncodingType { UNKNOWN_DICT_ENCODING, PARTIAL_DICT_ENCODING, ALL_DICT_ENCODING };
 
