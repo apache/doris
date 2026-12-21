@@ -24,6 +24,7 @@
 
 #include "core/column/column_decimal.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -1061,6 +1062,33 @@ TEST_F(SchemaUtilTest, TestCastColumnWithExecuteFailure) {
     EXPECT_EQ(result->size(), 2);
     // TODO(lihangyu): ARRAY<IPv4> -> JSONB, the result will throw exception
     // EXPECT_EQ(result->get_data_at(0).size, 26);
+}
+
+TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check_leaf = [&](const DataTypePtr& type, StringRef value) {
+        auto nested = type->create_column();
+        ASSERT_TRUE(type->from_string(value, nested.get()).ok()) << type->get_name();
+        auto leaf = ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 0));
+        leaf->insert_default();
+        ColumnPtr result;
+        ASSERT_TRUE(variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                              &result)
+                            .ok());
+        const auto& output = assert_cast<const ColumnNullable&>(*result);
+        const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
+        ASSERT_TRUE(variant.is_typed());
+        EXPECT_EQ(&variant.typed_column(), leaf.get());
+        EXPECT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+        variant.validate_typed_rows();
+    };
+    check_leaf(std::make_shared<DataTypeString>(), StringRef("中文abc"));
+    check_leaf(std::make_shared<DataTypeDateV2>(), StringRef("2024-02-29"));
+    check_leaf(std::make_shared<DataTypeDateTimeV2>(6), StringRef("9999-12-31 23:59:59.999999"));
+    check_leaf(std::make_shared<DataTypeDecimal32>(9, 2), StringRef("-9999999.99"));
+    check_leaf(std::make_shared<DataTypeDecimal64>(18, 3), StringRef("999999999999999.999"));
+    check_leaf(std::make_shared<DataTypeDecimal128>(38, 6),
+               StringRef("99999999999999999999999999999999.999999"));
 }
 
 TEST_F(SchemaUtilTest, TestCastColumnPropagatesVariantV2Failure) {

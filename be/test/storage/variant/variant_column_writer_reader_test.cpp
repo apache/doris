@@ -84,7 +84,6 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
-#include "storage/segment/segment_iterator.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/hierarchical_data_iterator.h"
@@ -111,38 +110,6 @@
 using namespace doris;
 
 namespace doris {
-
-TEST(VariantSegmentCastTest, ReuseMaterializedStringsAndValidateLegacyRoots) {
-    auto strings = ColumnString::create();
-    strings->insert_data("abc", 3);
-    strings->insert_default();
-    strings->insert_data("中文", 6);
-    auto nulls = ColumnUInt8::create(3, 0);
-    nulls->get_data()[1] = 1;
-    ColumnPtr leaf = ColumnNullable::create(std::move(strings), std::move(nulls));
-    auto source_type = make_nullable(std::make_shared<DataTypeString>());
-    auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
-    TabletColumn column;
-    column.set_parent_unique_id(1);
-    column.set_path_info(PathInData("v.s"));
-    ColumnPtr result;
-    ASSERT_TRUE(
-            segment_v2::cast_segment_column(column, {leaf, source_type, ""}, target, &result).ok());
-    const auto& output = assert_cast<const ColumnNullable&>(*result);
-    const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
-    ASSERT_TRUE(variant.is_typed());
-    EXPECT_EQ(&variant.typed_column(), leaf.get());
-    EXPECT_FALSE(output.is_null_at(0));
-    EXPECT_TRUE(output.is_null_at(1));
-    EXPECT_FALSE(output.is_null_at(2));
-
-    auto invalid = ColumnString::create();
-    invalid->insert_data("\xff", 1);
-    ColumnPtr root = ColumnNullable::create(std::move(invalid), ColumnUInt8::create(1, 0));
-    column.set_path_info(PathInData("v"));
-    EXPECT_FALSE(
-            segment_v2::cast_segment_column(column, {root, source_type, ""}, target, &result).ok());
-}
 
 constexpr static uint32_t MAX_PATH_LEN = 1024;
 constexpr static std::string_view dest_dir = "/ut_dir/variant_column_writer_test";
