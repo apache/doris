@@ -4424,7 +4424,8 @@ TEST_F(NewParquetReaderTest, ConditionCacheExactHitKeepsLazyValuesAndFilePositio
     write_int_pair_parquet_file(_file_path);
     for (bool exact : {false, true}) {
         auto io_ctx = std::make_shared<io::IOContext>();
-        auto reader = create_reader(0, -1, nullptr, false, io_ctx);
+        RuntimeProfile profile("scan");
+        auto reader = create_reader(0, -1, &profile, false, io_ctx);
         reader->set_batch_size(2);
         RuntimeState state {TQueryOptions(), TQueryGlobals()};
         ASSERT_TRUE(reader->init(&state).ok());
@@ -4470,6 +4471,19 @@ TEST_F(NewParquetReaderTest, ConditionCacheExactHitKeepsLazyValuesAndFilePositio
         EXPECT_EQ(values, std::vector<std::string>({"four", "five"}));
         EXPECT_EQ(positions, std::vector<int64_t>({3, 4}));
         EXPECT_EQ(io_ctx->condition_cache_filtered_rows, exact ? 3 : 0);
+        const auto* exact_rows = profile.get_counter("ConditionCacheExactFilteredRows");
+        ASSERT_NE(exact_rows, nullptr);
+        EXPECT_EQ(exact_rows->value(), exact ? 3 : 0);
+        // The first batch is entirely rejected. Check cursor progress on the real reader
+        // and ensure cached skips are not counted again by the predicate.
+        ASSERT_NE(profile.get_counter("EmptySelectionBatches"), nullptr);
+        EXPECT_EQ(profile.get_counter("EmptySelectionBatches")->value(), 1);
+        ASSERT_NE(profile.get_counter("RowsFilteredByConjunct"), nullptr);
+        EXPECT_EQ(profile.get_counter("RowsFilteredByConjunct")->value(), exact ? 0 : 3);
+        if (exact) {
+            ASSERT_NE(profile.get_counter("ReaderSkipRows"), nullptr);
+            EXPECT_GE(profile.get_counter("ReaderSkipRows")->value(), 2);
+        }
     }
 }
 

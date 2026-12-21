@@ -88,8 +88,22 @@ TEST(ParquetSelectionCompactionTest, SparseRowGroupsKeepLastSurvivorAcrossCacheH
         return plan;
     };
 
+    // Both survivors fit in isolation. The gap puts the file-relative bitmap over budget.
+    auto miss = std::make_shared<ConditionCacheContext>();
+    miss->max_granules = 2049;
+    miss->filter_result = std::make_shared<std::vector<bool>>(2049, false);
+    const auto kept = make_plan();
+    ParquetScanScheduler over_budget;
+    over_budget.set_plan(kept);
+    over_budget.set_condition_cache_context(miss);
+    EXPECT_EQ(miss->filter_result, nullptr);
+    EXPECT_EQ(kept->row_groups.size(), 2);
+    SelectionVector one(1);
+    over_budget.mark_condition_cache_granules(one, 1, 3 * rows - 1);
+
     for (bool exact : {false, true}) {
         auto ctx = std::make_shared<ConditionCacheContext>();
+        ctx->max_granules = 3072;
         // Two retained groups and one guard bit. The middle group was pruned.
         ctx->filter_result = std::make_shared<std::vector<bool>>(2049, false);
         if (exact) {
@@ -123,44 +137,6 @@ TEST(ParquetSelectionCompactionTest, SparseRowGroupsKeepLastSurvivorAcrossCacheH
             EXPECT_EQ(1, check.get_index(0));
         }
     }
-}
-
-TEST(ParquetSelectionCompactionTest, EmptyCachedBatchSkipsOnceWithoutRefiltering) {
-    struct Cursor : ParquetColumnReader {
-        int64_t skipped = 0;
-        Status read(int64_t, MutableColumnPtr&, int64_t*) override {
-            return Status::InternalError("Unexpected value read");
-        }
-        Status skip(int64_t rows) override {
-            skipped += rows;
-            return Status::OK();
-        }
-    };
-    ParquetScanScheduler scheduler;
-    auto ctx = std::make_shared<ConditionCacheContext>();
-    ctx->is_hit = true;
-    ctx->matching_rows = ConditionCacheContext::allocate_rows(1);
-    ctx->filter_result = std::make_shared<std::vector<bool>>(32, false);
-    scheduler._condition_cache_ctx = ctx;
-    FileScanRequest request;
-    request.predicate_columns.push_back(LocalColumnIndex::local(0));
-    request.local_positions.emplace(LocalColumnId(0), LocalIndex(0));
-    auto reader = std::make_unique<Cursor>();
-    auto* cursor = reader.get();
-    scheduler._current_predicate_columns.emplace(LocalColumnId(0), std::move(reader));
-    SelectionVector selection(32);
-    uint16_t kept = 32;
-    int64_t filtered = 0;
-    bool compact = false;
-    Block block;
-    ASSERT_TRUE(scheduler
-                        .read_filter_columns(32, request, &block, &selection, &kept, &filtered,
-                                             &compact)
-                        .ok());
-    EXPECT_EQ(kept, 0);
-    EXPECT_EQ(cursor->skipped, 32);
-    EXPECT_TRUE(compact);
-    EXPECT_EQ(scheduler.condition_cache_filtered_rows(), 32);
 }
 
 TEST(ParquetSelectionCompactionTest, CachedSelectionUsesFileCoordinatesAndKeepsUnknownRows) {

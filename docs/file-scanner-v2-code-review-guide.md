@@ -59,9 +59,7 @@ format-specific checklist when reviewing Parquet or ORC.
 - Validate hit, miss, partial coverage, overlapping/subrange reads, eviction, concurrent access,
   cancellation, and error paths. A partial cache hit must read or conservatively retain uncovered
   data rather than treating it as absent.
-- The default `ConditionCache` skips only file-global granules known to have no survivors.
-  Require a separate key version and complete split coverage for exact Parquet row masks.
-  Check the wrapped predicate for selected-row safety and re-evaluate predicates on survivors.
+- `ConditionCache` can skip only file-global granules explicitly known to contain no surviving row.
   Disable or expand the key when Runtime Filters, delete files/vectors, table snapshots, or other
   changing semantics are not represented. Publish a miss result only after the physical reader
   reaches EOF successfully so unvisited granules cannot become false negatives.

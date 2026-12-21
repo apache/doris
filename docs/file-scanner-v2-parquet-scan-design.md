@@ -751,21 +751,13 @@ A granule hit removes only granules explicitly proven unnecessary by the bitmap.
 bitmap coverage remain candidates. On a miss, granules containing surviving rows are marked,
 trading granularity for reuse and smaller cache entries.
 
-Version 2 stores a coarse bitmap for immutable Parquet objects with an explicit S3
-endpoint. The key includes the FE storage identity, routing settings and effective
-predicates. Without a stable storage identity, bypass both kinds of pruning.
-Filter readiness and the number of surviving rows do not change the version. A planning reader counts fully pruned
-groups. The reader that consumes the plan counts partial pruning once.
-Optional matching row numbers require a complete split, all runtime filters present
-and only runtime predicates safe for selected-row evaluation. Track one bit per
-row relative to the first granule while building and merging. Keep only coarse
-bits if the span exceeds 8192 granules, the query cannot reserve the buffer,
-or the entry exceeds the shard capacity. Serial and split readers
-use the same source key for the coarse bitmap. Only split children collect or apply
-exact positions.
-Delete filters and row-ID reads are excluded. Publish the union only after all children
-reach EOF with the same key. A hit narrows covered batches before predicate evaluation.
-Uncovered batches retain all candidates, and surviving rows still run the predicates.
+For immutable Parquet objects with a stable S3 identity and route, a versioned
+entry can also narrow rows inside a granule. Only split children with safe,
+fully applied runtime filters use exact positions. Publish only after all
+children reach EOF under the same key. Recheck survivors and retain uncovered
+rows. If exact masks exceed the budget, keep coarse bits. If even those do
+not fit, skip publication. `ConditionCacheExactFilteredRows` is included in
+`ConditionCacheFilteredRows`.
 
 ### 10.2 Adaptive Batches
 

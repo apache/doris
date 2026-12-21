@@ -1469,15 +1469,13 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     _condition_cache = nullptr;
     _condition_cache_ctx = nullptr;
     const auto localized_digest = _condition_cache_localized_digest(file_request);
-    if (!localized_digest.has_value()) {
+    auto skip_cache = [&] {
         _condition_cache_split_invalid = _condition_cache_split_participating;
         return Status::OK();
-    }
-
+    };
     auto* cache = segment_v2::ConditionCache::instance();
-    if (cache == nullptr) {
-        _condition_cache_split_invalid = _condition_cache_split_participating;
-        return Status::OK();
+    if (!localized_digest || !cache) {
+        return skip_cache();
     }
     const auto& file = *_current_file_description;
     const auto cache_start = _condition_cache_source_range.has_value()
@@ -1506,34 +1504,29 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         }
     }
     using Key = segment_v2::ConditionCache::ExternalCacheKey;
-    const auto& properties = _system_properties->properties;
-    auto property = [&](const char* name) -> std::string_view {
-        auto it = properties.find(name);
-        return it == properties.end() ? std::string_view {} : it->second;
-    };
-    const bool s3 = _system_properties->system_type == TFileType::FILE_S3;
-    const bool scoped = s3 && !property("AWS_ENDPOINT").empty();
-    const bool row_mask_format = s3 && _format == FileFormat::PARQUET && file.is_immutable &&
-                                 !file_request.row_ids.has_value();
+    // Filter readiness affects mask eligibility, never the source format version.
+    const bool row_mask_format = _format == FileFormat::PARQUET && file.is_immutable &&
+                                 !file_request.row_ids &&
+                                 _system_properties->system_type == TFileType::FILE_S3;
     if (row_mask_format) {
-        // The FE fingerprints the storage definition, including vended credentials.
-        // A bucket and endpoint alone need not identify a tenant. A coarse hit
-        // is unsafe too if the SDK chooses the endpoint or credentials at runtime.
+        const auto& properties = _system_properties->properties;
+        auto property = [&](const char* name) -> std::string_view {
+            auto it = properties.find(name);
+            return it == properties.end() ? std::string_view {} : it->second;
+        };
+        // Different tenants can share a bucket and endpoint. Use the FE fingerprint
+        // only when both credentials and routing are fixed.
         const auto identity = property("doris.fs.cache.key");
         const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
         const bool fixed_auth =
                 (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
                 property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
-        if (!scoped || !fixed_auth || (!override_endpoint.empty() && override_endpoint != "true") ||
-            identity.size() != 32 ||
+        if (property("AWS_ENDPOINT").empty() || !fixed_auth ||
+            (!override_endpoint.empty() && override_endpoint != "true") || identity.size() != 32 ||
             identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
-            _condition_cache_split_invalid = _condition_cache_split_participating;
-            return Status::OK();
+            return skip_cache();
         }
-        cache_digest = HashUtil::xxHash64WithSeed(identity.data(), identity.size(), cache_digest);
-    }
-    if (scoped) {
-        for (const char* key : {"provider", "AWS_REGION", "AWS_ENDPOINT",
+        for (const char* key : {"doris.fs.cache.key", "provider", "AWS_REGION", "AWS_ENDPOINT",
                                 "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
             if (auto it = properties.find(key); it != properties.end()) {
                 cache_digest = HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(),
@@ -1543,8 +1536,6 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             }
         }
     }
-    // The version describes the source's cache format. The localized digest above
-    // identifies the effective predicates, regardless of when filters arrived.
     _condition_cache_key =
             Key(file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
                 row_mask_format ? Key::ROW_MASK_VERSION : Key::BASE_GRANULE_AWARE_VERSION);
@@ -1564,47 +1555,47 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
             });
 
     segment_v2::ConditionCacheHandle handle;
-    const bool condition_cache_hit = cache->lookup(_condition_cache_key, &handle);
-    if (condition_cache_hit) {
-        _condition_cache = handle.get_filter_result();
+    auto ctx = std::make_shared<ConditionCacheContext>();
+    ctx->is_hit = cache->lookup(_condition_cache_key, &handle);
+    if (ctx->is_hit) {
+        ctx->filter_result = handle.get_filter_result();
+        ctx->base_granule = handle.get_base_granule();
+        if (use_row_mask) {
+            ctx->matching_rows = handle.get_matching_rows();
+        }
         ++_condition_cache_hit_count;
     } else {
-        if (cache->get_capacity() == 0) {
-            _condition_cache_split_invalid = _condition_cache_split_participating;
-            return Status::OK();
+        if (_format == FileFormat::PARQUET) {
+            ctx->max_granules = cache->max_granules(_condition_cache_key);
+            if (ctx->max_granules == 0) {
+                return skip_cache();
+            }
+        } else if (cache->get_capacity() == 0) {
+            return skip_cache();
         }
-        const int64_t total_rows = _data_reader.reader->get_total_rows();
+        const auto total_rows = _data_reader.reader->get_total_rows();
         if (total_rows <= 0) {
             return Status::OK();
         }
-        // Add one guard granule for split ranges that start in the middle of a granule. A guard
-        // false bit beyond the real range never overlaps real rows, but avoids boundary overflow
-        // when a reader marks the last partial granule.
-        const size_t num_granules = (total_rows + ConditionCacheContext::GRANULE_SIZE - 1) /
-                                    ConditionCacheContext::GRANULE_SIZE;
-        _condition_cache = std::make_shared<std::vector<bool>>(num_granules + 1, false);
+        // One guard for a split starting inside a granule.
+        const size_t capacity = (total_rows - 1) / ConditionCacheContext::GRANULE_SIZE + 2;
+        if (capacity > ctx->max_granules) {
+            return skip_cache();
+        }
+        ctx->filter_result = std::make_shared<std::vector<bool>>(capacity, false);
     }
-
-    if (_condition_cache != nullptr) {
-        _condition_cache_ctx = std::make_shared<ConditionCacheContext>();
-        _condition_cache_ctx->is_hit = condition_cache_hit;
-        if (use_row_mask && condition_cache_hit) {
-            _condition_cache_ctx->matching_rows = handle.get_matching_rows();
-        }
-        _condition_cache_ctx->filter_result = _condition_cache;
-        _condition_cache_ctx->num_granules = _condition_cache->size();
-        if (condition_cache_hit) {
-            _condition_cache_ctx->base_granule = handle.get_base_granule();
-        }
-        _data_reader.reader->set_condition_cache_context(_condition_cache_ctx);
-        if (use_row_mask && !condition_cache_hit) {
-            // The reader now knows the file-relative span, including pruned gaps.
-            const size_t span = _condition_cache_ctx->num_granules;
-            if (span <= cache->shard_capacity() / ConditionCacheContext::BYTES_PER_GRANULE) {
-                _condition_cache_ctx->matching_rows = ConditionCacheContext::allocate_rows(span);
-            }
-        }
+    ctx->num_granules = ctx->filter_result->size();
+    _data_reader.reader->set_condition_cache_context(ctx);
+    if (!ctx->filter_result) {
+        // Physical planning found a gap too large for the source cache entry.
+        return skip_cache();
     }
+    if (use_row_mask && !ctx->is_hit &&
+        ctx->num_granules <= cache->shard_capacity() / ConditionCacheContext::BYTES_PER_GRANULE) {
+        ctx->matching_rows = ConditionCacheContext::allocate_rows(ctx->num_granules);
+    }
+    _condition_cache = ctx->filter_result;
+    _condition_cache_ctx = std::move(ctx);
     return Status::OK();
 }
 
@@ -1636,55 +1627,8 @@ void TableReader::_finalize_reader_condition_cache() {
                 split_context.cache_hit_seen = true;
             } else if (!complete_miss) {
                 split_context.valid = false;
-            } else if (split_context.valid && _condition_cache_ctx != nullptr &&
-                       _condition_cache != nullptr) {
-                DORIS_CHECK(_condition_cache_ctx->num_granules <= _condition_cache->size());
-                const int64_t local_base = _condition_cache_ctx->base_granule;
-                const size_t local_size = _condition_cache_ctx->num_granules;
-                const bool first = split_context.merged_filter_result.empty();
-                if (first) {
-                    split_context.base_granule = local_base;
-                    split_context.merged_filter_result.assign(local_size, false);
-                } else {
-                    const int64_t merged_end =
-                            split_context.base_granule +
-                            cast_set<int64_t>(split_context.merged_filter_result.size());
-                    const int64_t local_end = local_base + cast_set<int64_t>(local_size);
-                    const int64_t combined_base = std::min(split_context.base_granule, local_base);
-                    const int64_t combined_end = std::max(merged_end, local_end);
-                    if (combined_base != split_context.base_granule || combined_end != merged_end) {
-                        std::vector<bool> combined(cast_set<size_t>(combined_end - combined_base),
-                                                   false);
-                        for (size_t index = 0; index < split_context.merged_filter_result.size();
-                             ++index) {
-                            combined[cast_set<size_t>(split_context.base_granule - combined_base) +
-                                     index] = split_context.merged_filter_result[index];
-                        }
-                        split_context.base_granule = combined_base;
-                        split_context.merged_filter_result = std::move(combined);
-                    }
-                }
-                // A partial row mask would reject valid rows. Once the span exceeds
-                // the budget, keep merging coarse bits only, including later children.
-                auto& rows = _condition_cache_ctx->matching_rows;
-                auto& masks = split_context.row_masks;
-                constexpr auto max_bytes = ConditionCacheContext::MAX_ROW_GRANULES *
-                                           ConditionCacheContext::BYTES_PER_GRANULE;
-                if (!rows || split_context.mask_bytes + rows->capacity > max_bytes ||
-                    split_context.merged_filter_result.size() >
-                            ConditionCacheContext::MAX_ROW_GRANULES) {
-                    masks.clear();
-                } else if (first || !masks.empty()) {
-                    split_context.mask_bytes += rows->capacity;
-                    masks.emplace_back(local_base, std::move(rows));
-                }
-                for (size_t index = 0; index < local_size; ++index) {
-                    const auto merged_index =
-                            cast_set<size_t>(local_base - split_context.base_granule) + index;
-                    split_context.merged_filter_result[merged_index] =
-                            split_context.merged_filter_result[merged_index] ||
-                            (*_condition_cache)[index];
-                }
+            } else if (split_context.valid && _condition_cache_ctx) {
+                split_context.merge(*_condition_cache_ctx);
             }
 
             DORIS_CHECK(split_context.remaining_children > 0);

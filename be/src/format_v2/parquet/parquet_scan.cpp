@@ -1299,8 +1299,19 @@ void ParquetScanScheduler::set_condition_cache_context(std::shared_ptr<Condition
         // span pruned groups between them. Truncating this span would turn a later
         // survivor into a false bit when another split extends the merged bitmap.
         const auto span = static_cast<size_t>(end_granule - _condition_cache_ctx->base_granule);
+        if (span > _condition_cache_ctx->max_granules) {
+            _condition_cache_ctx->filter_result.reset();
+            _condition_cache_ctx.reset();
+            return;
+        }
         _condition_cache_ctx->num_granules = span;
-        _condition_cache_ctx->filter_result->resize(span, false);
+        auto& bits = *_condition_cache_ctx->filter_result;
+        // Avoid geometric growth beyond the shard budget. No rows have been marked yet.
+        if (span > bits.capacity()) {
+            bits = std::vector<bool>(span, false);
+        } else {
+            bits.resize(span, false);
+        }
         return;
     }
 
@@ -3031,6 +3042,8 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         *selected_rows =
                 detail::select_cached_rows(*_condition_cache_ctx, start, *selected_rows, selection);
         _condition_cache_filtered_rows += batch_rows - *selected_rows;
+        update_counter_if_not_null(_scan_profile.condition_cache_exact_filtered_rows,
+                                   batch_rows - *selected_rows);
         if (*selected_rows == 0) {
             // No column was read. Advance each cursor once and keep the empty block compact.
             return skip_unmaterialized_predicate_columns();

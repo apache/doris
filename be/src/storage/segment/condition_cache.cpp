@@ -17,9 +17,12 @@
 
 #include "storage/segment/condition_cache.h"
 
+#include <algorithm>
 #include <memory>
 #include <type_traits>
 
+#include "common/cast_set.h"
+#include "cpp/sync_point.h"
 #include "util/bitmap.h"
 #include "util/defer_op.h"
 
@@ -32,22 +35,72 @@ ByteBufferPtr ConditionCacheContext::allocate_rows(size_t granules) {
     const auto bytes = granules * BYTES_PER_GRANULE;
     SCOPED_INIT_THREAD_CONTEXT();
     auto& memory = *thread_context()->thread_mem_tracker_mgr;
-    const bool own_reservation = memory.reserved_mem() == 0;
-    if (!memory.try_reserve(bytes).ok()) {
-        return nullptr;
+    // Keep the query and workload group, but isolate the optional allocation
+    // from any scan reservation. Detach releases unused bytes on all exits.
+    const bool nested = memory.reserved_mem() != 0;
+    if (nested) {
+        memory.attach_limiter_tracker(memory.limiter_mem_tracker_sptr());
     }
     Defer release([&] {
-        if (own_reservation) {
+        if (nested) {
+            memory.detach_limiter_tracker();
+        } else {
             memory.shrink_reserved();
         }
     });
+    if (!memory.try_reserve(bytes).ok()) {
+        return nullptr;
+    }
     SCOPED_SKIP_MEMORY_CHECK();
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("ConditionCache::allocate_rows", ByteBufferPtr {});
     ByteBufferPtr buffer;
     if (!ByteBuffer::allocate(bytes, &buffer).ok()) {
         return nullptr;
     }
     memset(buffer->ptr, 0, bytes);
     return buffer;
+}
+
+void ConditionCacheSplitContext::merge(ConditionCacheContext& child) {
+    const auto size = child.num_granules;
+    DORIS_CHECK(size <= child.filter_result->size());
+    auto& bits = merged_filter_result;
+    const bool first = bits.empty();
+    if (first) {
+        base_granule = child.base_granule;
+    }
+    const auto base = std::min(base_granule, child.base_granule);
+    const auto end = std::max(base_granule + cast_set<int64_t>(bits.size()),
+                              child.base_granule + cast_set<int64_t>(size));
+    const auto span = cast_set<size_t>(end - base);
+    if (span > child.max_granules) {
+        valid = false; // Never publish a truncated source bitmap.
+        return;
+    }
+    if (span != bits.size()) {
+        std::vector<bool> combined(span, false);
+        std::copy(bits.begin(), bits.end(), combined.begin() + (base_granule - base));
+        base_granule = base;
+        bits = std::move(combined);
+    }
+    const auto offset = cast_set<size_t>(child.base_granule - base);
+    for (size_t i = 0; i < size; ++i) {
+        bits[offset + i] = bits[offset + i] || (*child.filter_result)[i];
+    }
+
+    // Exact coverage is all-or-nothing. Once lost, keep only the coarse bits.
+    if (!first && row_masks.empty()) {
+        return;
+    }
+    constexpr size_t limit = ConditionCacheContext::MAX_ROW_GRANULES;
+    auto& rows = child.matching_rows;
+    if (!rows || span > limit ||
+        mask_bytes + rows->capacity > limit * ConditionCacheContext::BYTES_PER_GRANULE) {
+        row_masks.clear();
+        return;
+    }
+    mask_bytes += rows->capacity;
+    row_masks.emplace_back(child.base_granule, std::move(rows));
 }
 
 } // namespace doris
@@ -80,10 +133,11 @@ ByteBufferPtr merge_row_masks(const ConditionCacheSplitContext::RowMasks& masks,
 
 template <typename KeyType>
 bool ConditionCache::lookup(const KeyType& key, ConditionCacheHandle* handle) {
-    if (key.encode().empty()) {
+    const auto encoded_key = key.encode();
+    if (encoded_key.empty()) {
         return false;
     }
-    auto* lru_handle = LRUCachePolicy::lookup(key.encode());
+    auto* lru_handle = LRUCachePolicy::lookup(encoded_key);
     if (lru_handle == nullptr) {
         return false;
     }
@@ -108,18 +162,19 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
     auto& rows = cache_value_ptr->matching_rows;
     std::unique_lock lock(_lock, std::defer_lock);
     if constexpr (std::is_same_v<KeyType, ExternalCacheKey>) {
-        if (key.format_version == ExternalCacheKey::ROW_MASK_VERSION) {
-            constexpr auto stride = ConditionCacheContext::BYTES_PER_GRANULE;
-            if (!masks.empty() && overhead + result->size() * stride <= shard_capacity()) {
-                // The cache is shared. Do not charge the publishing scanner's
-                // workload group a second time when reserving the merged mask.
-                SCOPED_INIT_THREAD_CONTEXT();
-                auto& memory = *thread_context()->thread_mem_tracker_mgr;
-                memory.attach_limiter_tracker(mem_tracker(), {});
-                Defer detach([&] { memory.detach_limiter_tracker(); });
-                rows = merge_row_masks(masks, base_granule, result->size());
-            }
-            // A concurrent cache resize may have changed the shard budget.
+        if (key.format_version == ExternalCacheKey::ROW_MASK_VERSION && !masks.empty() &&
+            overhead + result->size() * ConditionCacheContext::BYTES_PER_GRANULE <=
+                    shard_capacity()) {
+            // The shared copy belongs to the cache, outside the scanner's workload group.
+            SCOPED_INIT_THREAD_CONTEXT();
+            auto& memory = *thread_context()->thread_mem_tracker_mgr;
+            memory.attach_limiter_tracker(mem_tracker(), {});
+            Defer detach([&] { memory.detach_limiter_tracker(); });
+            rows = merge_row_masks(masks, base_granule, result->size());
+        }
+        if (key.format_version == ExternalCacheKey::BASE_GRANULE_AWARE_VERSION ||
+            key.format_version == ExternalCacheKey::ROW_MASK_VERSION) {
+            // A concurrent resize can invalidate the planning budget.
             lock.lock();
             const auto capacity = shard_capacity();
             if (overhead > capacity) {

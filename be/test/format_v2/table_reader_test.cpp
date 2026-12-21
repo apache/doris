@@ -56,6 +56,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "cpp/sync_point.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
@@ -4524,6 +4525,36 @@ TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
     std::filesystem::remove(path);
 }
 
+TEST(TableReaderTest, RowMaskFailureRestoresScanReservation) {
+    constexpr int64_t scan = 64 * 1024;
+    constexpr int64_t mask = 256 * 1024;
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                  "scan-reservation", scan + 440 * 1024);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(memory.try_reserve(scan).ok());
+    Defer release([&] { memory.shrink_reserved(); });
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    int64_t reserved = 0;
+    sync->set_call_back(
+            "ConditionCache::allocate_rows",
+            [&](auto&& args) {
+                reserved = owner->reserved_consumption();
+                try_any_cast_ret<ByteBufferPtr>(args)->second = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable([&] { sync->disable_processing(); });
+    EXPECT_EQ(ConditionCacheContext::allocate_rows(mask / ConditionCacheContext::BYTES_PER_GRANULE),
+              nullptr);
+    EXPECT_EQ(reserved, scan + mask);
+    EXPECT_EQ(memory.reserved_mem(), scan);
+    EXPECT_EQ(owner->reserved_consumption(), scan);
+    EXPECT_EQ(owner->consumption(), scan);
+    EXPECT_TRUE(memory.try_reserve(mask).ok());
+}
+
 TEST(TableReaderTest, RowMaskUsesQueryBudgetAndShardCapacity) {
     constexpr size_t bytes = 256 * ConditionCacheContext::BYTES_PER_GRANULE;
     ScopedConditionCacheForTest cache(4 * bytes);
@@ -4593,6 +4624,7 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     std::string identity(32, 'a');
     bool dynamic_auth = false;
     bool cache_disabled = false;
+    size_t pruned_gap = 0;
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> columns;
@@ -4602,9 +4634,18 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
     auto predicate = prepared_conjunct(
             &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
 
-    auto scan = [&](const std::string& endpoint, bool cancel, bool hit, bool expect_mask = true,
-                    size_t first_size = 1, size_t second_size = 1, bool serial = false,
-                    bool filters_ready = true) {
+    struct Scan {
+        bool hit = false;
+        bool cancel = false;
+        bool exact = true;
+        bool serial = false;
+        bool filters_ready = true;
+        size_t first = 1;
+        size_t second = 1;
+    };
+    auto scan = [&](const std::string& endpoint, Scan scenario = {}) {
+        const auto [hit, cancel, expect_mask, serial, filters_ready, first_size, second_size] =
+                scenario;
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_S3);
@@ -4620,7 +4661,7 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
             const size_t granules =
                     serial ? first_size + second_size : (child == 0 ? first_size : second_size);
             fake->total_rows = granules * ConditionCacheContext::GRANULE_SIZE;
-            fake->condition_cache_base_granule = child == 0 ? 0 : first_size;
+            fake->condition_cache_base_granule = child == 0 ? 0 : first_size + pruned_gap;
             fake->condition_cache_num_granules = granules;
             fake->eof_with_first_batch = !(child == 1 && cancel);
             FakeTableReader reader(file_schema, fake);
@@ -4654,101 +4695,116 @@ TEST(TableReaderTest, RowMaskNeedsCompleteChildrenAndSameObjectStore) {
                 continue;
             }
             EXPECT_EQ(fake->total_rows_calls, hit ? 0 : 1);
+            const auto& ctx = fake->condition_cache_ctx;
             if (!granules && !hit) {
-                EXPECT_EQ(fake->condition_cache_ctx, nullptr);
+                EXPECT_EQ(ctx, nullptr);
             } else {
-                ASSERT_NE(fake->condition_cache_ctx, nullptr);
-                ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
-                if (!filters_ready) {
-                    EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
+                ASSERT_NE(ctx, nullptr);
+                ASSERT_EQ(ctx->is_hit, hit);
+                if (serial || !filters_ready) {
+                    EXPECT_EQ(ctx->matching_rows, nullptr);
                 }
-            }
-            if (serial) {
-                EXPECT_EQ(fake->condition_cache_ctx->matching_rows, nullptr);
-                if (!hit) {
-                    // The fake reader marks the first granule of each physical read.
-                    // Model the same second survivor when both groups share one reader.
-                    (*fake->condition_cache_ctx->filter_result)[first_size] = true;
+                if (serial && !hit && second_size) {
+                    // The fake reader marks just the first granule of a physical read.
+                    (*ctx->filter_result)[first_size] = true;
                 }
             }
             auto key = reader.TEST_condition_cache_key();
             ASSERT_TRUE(reader.close().ok());
             segment_v2::ConditionCacheHandle handle;
-            bool published = hit || (child + 1 == children && !cancel);
+            bool published = hit || (child + 1 == children && !cancel && !pruned_gap);
+            if (pruned_gap && child == 1) {
+                EXPECT_FALSE(split->valid);
+                EXPECT_EQ(split->remaining_children, 0);
+                EXPECT_EQ(split->merged_filter_result.size(), 1);
+            }
             ASSERT_EQ(cache.get()->lookup(key, &handle), published);
-            if (published) {
-                const auto& coarse = *handle.get_filter_result();
-                ASSERT_EQ(coarse.size(), first_size + second_size);
-                EXPECT_TRUE(coarse[0]);
-                if (second_size > 0) {
-                    EXPECT_TRUE(coarse[first_size]);
-                }
-                if (!expect_mask) {
-                    EXPECT_EQ(handle.get_matching_rows(), nullptr);
-                    continue;
-                }
-                ASSERT_NE(handle.get_matching_rows(), nullptr);
-                const auto* words =
-                        reinterpret_cast<const uint64_t*>(handle.get_matching_rows()->ptr);
-                EXPECT_EQ(words[0], 1);
-                if (second_size > 0) {
-                    EXPECT_EQ(words[first_size * ConditionCacheContext::GRANULE_SIZE / 64], 1);
+            if (!published) {
+                continue;
+            }
+            const auto& coarse = *handle.get_filter_result();
+            ASSERT_EQ(coarse.size(), first_size + second_size);
+            const auto rows = handle.get_matching_rows();
+            ASSERT_EQ(rows != nullptr, expect_mask);
+            for (auto index : {size_t {0}, first_size}) {
+                if (index < coarse.size()) {
+                    EXPECT_TRUE(coarse[index]);
+                    if (rows) {
+                        const auto* words = reinterpret_cast<const uint64_t*>(rows->ptr);
+                        EXPECT_EQ(words[index * ConditionCacheContext::GRANULE_SIZE / 64], 1);
+                    }
                 }
             }
         }
     };
-    scan("one.example", true, false);
-    scan("one.example", false, false);
-    scan("one.example", false, true);
-    identity.assign(32, 'b');
-    scan("one.example", false, false);
-    scan("one.example", false, true);
+    pruned_gap = cache.get()->shard_capacity();
+    scan("gap.example");
+    pruned_gap = 0;
+    scan("one.example", {.cancel = true});
+    for (char tenant : {'a', 'b'}) {
+        identity.assign(32, tenant);
+        scan("one.example");
+        scan("one.example", {.hit = true});
+    }
     identity.clear();
-    scan("one.example", false, false);
+    scan("one.example");
     identity.assign(32, 'a');
     dynamic_auth = true;
-    scan("one.example", false, false);
+    scan("one.example");
     dynamic_auth = false;
-    scan("two.example", false, false);
-    scan("", false, false, false);
+    scan("two.example");
+    scan("");
 
-    // At the limit retain both masks. Above it, publish and reuse only coarse bits.
-    scan("limit.example", false, false, true, 4096, 4096);
-    scan("large.example", true, false, false, 4608, 4608);
-    scan("large.example", false, false, false, 4608, 4608);
-    scan("large.example", false, true, false, 4608, 4608);
-    scan("mixed.example", false, false, false, 8193, 1);
-    scan("mixed.example", false, true, false, 8193, 1);
-
-    // Changing the BE split target must not hide a previously published coarse bitmap.
-    scan("split-first.example", false, false, false, 9216, 9216);
-    scan("split-first.example", false, true, false, 9216, 9216, true);
-    scan("serial-first.example", false, false, false, 9216, 9216, true);
-    scan("serial-first.example", false, true, false, 9216, 9216);
-    scan("limit.example", false, true, true, 4096, 4096, true);
-
-    // An empty footer plan still completes under the same source key.
-    scan("empty-first.example", false, false, true, 0, 2);
-    scan("empty-first.example", false, true, true, 0, 2);
-    scan("empty-last.example", false, false, true, 2, 0);
-    scan("empty-last.example", false, true, true, 2, 0);
-
-    // A disabled RF changes readiness without adding a predicate. A reader
-    // awaiting filters may reuse the coarse bitmap but not the exact positions.
-    scan("late.example", false, false, false, 1, 1, true, false);
-    scan("late.example", false, true, false, 1, 1, true);
-    scan("early.example", false, false, false, 1, 1, true);
-    scan("early.example", false, true, false, 1, 1, true, false);
-    scan("one.example", false, true, true, 1, 1, false, false);
+    // Each pair must reuse the complete source even if the physical layout changes.
+    auto repeat = [&](const char* endpoint, Scan scenario) {
+        scan(endpoint, scenario);
+        scenario.hit = true;
+        scan(endpoint, scenario);
+    };
+    scan("limit.example", {.first = 4096, .second = 4096});
+    scan("limit.example", {.hit = true, .serial = true, .first = 4096, .second = 4096});
+    scan("large.example", {.cancel = true, .exact = false, .first = 4608, .second = 4608});
+    repeat("large.example", {.exact = false, .first = 4608, .second = 4608});
+    repeat("mixed.example", {.exact = false, .first = 8193});
+    repeat("empty-first.example", {.first = 0, .second = 2});
+    repeat("empty-last.example", {.first = 2, .second = 0});
+    for (bool serial : {true, false}) {
+        const char* endpoint = serial ? "serial-first.example" : "split-first.example";
+        scan(endpoint, {.exact = false, .serial = serial, .first = 9216, .second = 9216});
+        scan(endpoint,
+             {.hit = true, .exact = false, .serial = !serial, .first = 9216, .second = 9216});
+    }
+    for (bool ready : {true, false}) {
+        const char* endpoint = ready ? "early.example" : "late.example";
+        scan(endpoint, {.exact = false, .serial = true, .filters_ready = ready});
+        scan(endpoint, {.hit = true, .exact = false, .serial = true, .filters_ready = !ready});
+    }
+    scan("one.example", {.hit = true, .filters_ready = false});
 
     // The RF wrapper alone does not establish that its nested expression is safe.
     auto nested = table_int32_sum_greater_than_expr(0, 0, 0, 0, 1);
     ASSERT_FALSE(nested->is_safe_to_execute_on_selected_rows());
     predicate = prepared_conjunct(&state, runtime_filter_wrapper_expr(std::move(nested)));
-    scan("nested.example", false, false, false);
+    scan("nested.example", {.exact = false});
     cache_disabled = true;
     cache.get()->adjust_capacity_weighted(0);
-    scan("disabled.example", false, false, false);
+    scan("disabled.example");
+}
+
+TEST(TableReaderTest, OversizedConditionCacheMissKeepsExistingEntry) {
+    ScopedConditionCacheForTest cache(256 * 1024);
+    using Key = segment_v2::ConditionCache::ExternalCacheKey;
+    for (auto version : {Key::BASE_GRANULE_AWARE_VERSION, Key::ROW_MASK_VERSION}) {
+        Key key("file", 1, 1, 1, 0, 1, version);
+        const auto limit = cache.get()->max_granules(key);
+        ASSERT_GT(limit, 0);
+        cache.get()->insert(key, std::make_shared<std::vector<bool>>(limit, true));
+        cache.get()->insert(key, std::make_shared<std::vector<bool>>(limit + 1, false));
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.get()->lookup(key, &handle));
+        ASSERT_EQ(handle.get_filter_result()->size(), limit);
+        EXPECT_TRUE(handle.get_filter_result()->front());
+    }
 }
 
 TEST(TableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
