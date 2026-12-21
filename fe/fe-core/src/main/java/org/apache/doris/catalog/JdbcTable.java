@@ -22,6 +22,8 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.io.DeepCopy;
 import org.apache.doris.datasource.ExternalFunctionRules;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TJdbcTable;
 import org.apache.doris.thrift.TOdbcTableType;
 import org.apache.doris.thrift.TTableDescriptor;
@@ -363,6 +365,13 @@ public class JdbcTable extends Table {
 
         if (!TABLE_TYPE_MAP.containsKey(jdbcTypeName.toLowerCase())) {
             throw new DdlException("Unknown jdbc table type: " + jdbcTypeName);
+        }
+
+        // CREATE on the target database does not grant use of the resource's connection.
+        ConnectContext context = ConnectContext.get();
+        if (context == null || !Env.getCurrentEnv().getAccessManager()
+                .checkResourcePriv(context, resourceName, PrivPredicate.USAGE)) {
+            throw new DdlException("USAGE denied for resource '" + resourceName + "'");
         }
 
         Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(resourceName);
