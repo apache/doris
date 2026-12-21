@@ -781,6 +781,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverProbeBlocksFromDisk) {
     // Write some test data to spill file
     {
         Block block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
+        block.set_applied_runtime_filters({5});
         SpillFileWriterSPtr writer;
         ASSERT_TRUE(spill_file
                             ->create_writer(_helper.runtime_state.get(),
@@ -803,6 +804,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverProbeBlocksFromDisk) {
     auto& probe_blocks = local_state->_queue_probe_blocks;
     ASSERT_FALSE(probe_blocks.empty());
     ASSERT_EQ(probe_blocks[0].rows(), 3);
+    EXPECT_EQ(probe_blocks[0].applied_runtime_filters().bits, 5);
 
     // Verify counters
     auto* recovery_rows_counter =
@@ -1430,6 +1432,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, PushPartitionData) {
 
     // Create test input block
     Block input_block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
+    input_block.set_applied_runtime_filters({5});
 
     // Test pushing data
     auto st = probe_operator->push(_helper.runtime_state.get(), &input_block, false);
@@ -1439,6 +1442,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, PushPartitionData) {
     int64_t total_partitioned_rows = 0;
     for (uint32_t i = 0; i < probe_operator->_partition_count; ++i) {
         if (local_state->_partitioned_blocks[i]) {
+            EXPECT_EQ(local_state->_partitioned_blocks[i]->applied_runtime_filters().bits, 5);
             total_partitioned_rows += local_state->_partitioned_blocks[i]->rows();
         }
     }

@@ -819,6 +819,18 @@ TEST_F(HashJoinProbeOperatorTest, FullOuterJoin) {
              Field(), Field(), Field(), Field::create_field<TYPE_STRING>("b"), Field()});
 }
 
+TEST_F(HashJoinProbeOperatorTest, FullOuterJoinWithOnlyProbeDerivedRows) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1})};
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 2})};
+    probe.front().set_applied_runtime_filters({5});
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::FULL_OUTER_JOIN},
+                                     {TPrimitiveType::BIGINT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(output.rows(), 2);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+}
+
 TEST_F(HashJoinProbeOperatorTest, FullOuterJoinEmptyBuildSide) {
     auto sink_block = ColumnHelper::create_block<DataTypeInt32>({});
     sink_block.insert(ColumnHelper::create_nullable_column_with_name<DataTypeString>({}, {}));
@@ -831,8 +843,10 @@ TEST_F(HashJoinProbeOperatorTest, FullOuterJoinEmptyBuildSide) {
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
+    probe_blocks.front().set_applied_runtime_filters({5});
     run_test({TJoinOp::FULL_OUTER_JOIN}, {TPrimitiveType::INT, TPrimitiveType::STRING},
              {true, false}, {false, true}, build_blocks, probe_blocks, output_block);
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 5);
 
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
@@ -856,6 +870,25 @@ TEST_F(HashJoinProbeOperatorTest, FullOuterJoinEmptyProbeSide) {
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
     ASSERT_EQ(output_block.rows(), 5);
+}
+
+TEST_F(HashJoinProbeOperatorTest, LeftOuterJoinPreservesProbeFilterOnMatchesAndNullExtension) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1, 1})};
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 2})};
+    build.front().set_applied_runtime_filters({2});
+    probe.front().set_applied_runtime_filters({5});
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.join_op_type = TJoinOp::LEFT_OUTER_JOIN, .is_broadcast_join = true},
+                     {TPrimitiveType::BIGINT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+    auto sorted = sort_block_by_columns(output);
+    const auto one = Field::create_field<TYPE_BIGINT>(1);
+    check_column_values(*sorted.get_by_position(0).column,
+                        {one, one, Field::create_field<TYPE_BIGINT>(2)});
+    check_column_values(*sorted.get_by_position(1).column, {one, one, Field()});
+    OperatorHelper::check_exchange_filter(output, 0, {1, 2}, 3, 3);
 }
 
 TEST_F(HashJoinProbeOperatorTest, LeftOuterJoin) {
@@ -1029,8 +1062,10 @@ TEST_F(HashJoinProbeOperatorTest, LeftAntiJoin) {
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
+    probe_blocks.front().set_applied_runtime_filters({5});
     run_test({TJoinOp::LEFT_ANTI_JOIN}, {TPrimitiveType::INT, TPrimitiveType::STRING},
              {true, false}, {false, true}, build_blocks, probe_blocks, output_block);
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 5);
 
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
@@ -1057,8 +1092,10 @@ TEST_F(HashJoinProbeOperatorTest, LeftSemiJoin) {
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
+    probe_blocks.front().set_applied_runtime_filters({5});
     run_test({TJoinOp::LEFT_SEMI_JOIN}, {TPrimitiveType::INT, TPrimitiveType::STRING},
              {true, false}, {false, true}, build_blocks, probe_blocks, output_block);
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 5);
 
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
@@ -1130,8 +1167,10 @@ TEST_F(HashJoinProbeOperatorTest, RightSemiJoin) {
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
+    probe_blocks.front().set_applied_runtime_filters({5});
     run_test({TJoinOp::RIGHT_SEMI_JOIN}, {TPrimitiveType::INT, TPrimitiveType::STRING},
              {true, false}, {false, true}, build_blocks, probe_blocks, output_block);
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 0);
 
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
@@ -1403,9 +1442,11 @@ TEST_F(HashJoinProbeOperatorTest, NullAwareLeftAntiJoinMark) {
     Block output_block;
     std::vector<Block> build_blocks = {sink_block};
     std::vector<Block> probe_blocks = {probe_block};
+    probe_blocks.front().set_applied_runtime_filters({5});
     run_test({TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, true},
              {TPrimitiveType::INT, TPrimitiveType::STRING}, {true, false}, {false, true},
              build_blocks, probe_blocks, output_block);
+    EXPECT_EQ(output_block.applied_runtime_filters().bits, 5);
 
     ASSERT_EQ(output_block.rows(), 5);
 
