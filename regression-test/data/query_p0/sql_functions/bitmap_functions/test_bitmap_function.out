@@ -672,3 +672,45 @@ true
 -- !sql --
 
 
+-- !sql_bitmap_from_base64_empty --
+1	true	0	\N
+2	false	1	52922226
+3	true	0	\N
+4	false	0	
+5	true	0	\N
+6	true	0	\N
+7	false	1	4294967296
+
+-- !sql_bitmap_from_base64_invalid --
+1	false	1	52922226
+2	true	0	\N
+3	true	0	\N
+4	true	0	\N
+5	false	0	
+6	true	0	\N
+7	false	1	4294967296
+8	true	0	\N
+9	true	0	\N
+10	false	2	1,65538
+11	true	0	\N
+12	true	0	\N
+13	false	2	1,18446744073709551615
+
+-- !sql_bitmap_from_base64_const --
+true	true	true	true	0	52922226	true
+
+-- !sql_bitmap_from_base64_all_null --
+true
+
+-- !sql_bitmap_from_base64_nullif --
+1	52922226
+2	\N
+3	\N
+
+-- !sql_bitmap_from_base64_empty_normalize --
+AjowAAAAAAAA	0	true	true	AA==
+BAA=	0	true	true	AA==
+BQA=	0	true	true	AA==
+CgAAAAA=	0	true	true	AA==
+DAEAAAAA	0	true	true	AA==
+

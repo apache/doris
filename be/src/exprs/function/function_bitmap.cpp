@@ -28,6 +28,7 @@
 #include <boost/iterator/iterator_facade.hpp>
 #include <functional>
 #include <memory>
+#include <new>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -270,47 +271,54 @@ struct BitmapFromBase64 {
     static constexpr auto name = "bitmap_from_base64";
 
     static Status vector(const ColumnString::Chars& data, const ColumnString::Offsets& offsets,
-                         std::vector<BitmapValue>& res, NullMap& null_map,
-                         size_t input_rows_count) {
-        res.reserve(input_rows_count);
-        if (offsets.size() == 0 && input_rows_count == 1) {
-            // For NULL constant
-            res.emplace_back();
-            null_map[0] = 1;
-            return Status::OK();
-        }
-        std::string decode_buff;
-        size_t last_decode_buff_len = 0;
-        size_t curr_decode_buff_len = 0;
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            const char* src_str = reinterpret_cast<const char*>(&data[offsets[i - 1]]);
-            size_t src_size = offsets[i] - offsets[i - 1];
-            if (0 != src_size % 4) {
-                // return Status::InvalidArgument(
-                //         fmt::format("invalid base64: {}", std::string(src_str, src_size)));
-                res.emplace_back();
-                null_map[i] = 1;
-                continue;
-            }
-            curr_decode_buff_len = src_size + 3;
-            if (curr_decode_buff_len > last_decode_buff_len) {
-                decode_buff.resize(curr_decode_buff_len);
-                last_decode_buff_len = curr_decode_buff_len;
-            }
-            auto outlen = base64_decode(src_str, src_size, decode_buff.data());
-            if (outlen < 0) {
-                res.emplace_back();
-                null_map[i] = 1;
-            } else {
-                BitmapValue bitmap_val;
-                if (!bitmap_val.deserialize(decode_buff.data())) {
-                    return Status::RuntimeError("bitmap_from_base64 decode failed: base64: {}",
-                                                std::string(src_str, src_size));
+                         std::vector<BitmapValue>& res, NullMap& null_map, size_t input_rows_count,
+                         const NullMap* input_null_map = nullptr) {
+        try {
+            res.reserve(input_rows_count);
+            std::string decode_buff;
+            size_t last_decode_buff_len = 0;
+            size_t curr_decode_buff_len = 0;
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                if (input_null_map != nullptr && (*input_null_map)[i]) {
+                    res.emplace_back();
+                    null_map[i] = 1;
+                    continue;
                 }
-                res.emplace_back(std::move(bitmap_val));
+                const char* src_str = reinterpret_cast<const char*>(&data[offsets[i - 1]]);
+                size_t src_size = offsets[i] - offsets[i - 1];
+                // Empty input decodes to 0 bytes; short-circuit before resizing decode_buff.
+                if (src_size == 0 || 0 != src_size % 4) {
+                    res.emplace_back();
+                    null_map[i] = 1;
+                    continue;
+                }
+                curr_decode_buff_len = src_size + 3;
+                if (curr_decode_buff_len > last_decode_buff_len) {
+                    decode_buff.resize(curr_decode_buff_len);
+                    last_decode_buff_len = curr_decode_buff_len;
+                }
+                auto outlen = base64_decode(src_str, src_size, decode_buff.data());
+                // decode_buff is reused across rows. Parsing must stay within the bytes
+                // decoded for this row, otherwise an empty input reads the previous row.
+                if (outlen <= 0) {
+                    res.emplace_back();
+                    null_map[i] = 1;
+                } else {
+                    BitmapValue bitmap_val;
+                    if (!bitmap_val.deserialize(decode_buff.data(), static_cast<size_t>(outlen))) {
+                        res.emplace_back();
+                        null_map[i] = 1;
+                        continue;
+                    }
+                    res.emplace_back(std::move(bitmap_val));
+                }
             }
+            return Status::OK();
+        } catch (const std::bad_alloc&) {
+            // res.reserve() and decode_buff.resize() use ordinary operator new, which
+            // RETURN_IF_ERROR_OR_CATCH_EXCEPTION does not catch.
+            return Status::MemoryLimitExceeded("bitmap_from_base64 failed to allocate memory");
         }
-        return Status::OK();
     }
 };
 struct BitmapFromArray {
@@ -1213,7 +1221,49 @@ using FunctionBitmapMax = FunctionBitmapSingle<FunctionBitmapMaxImpl>;
 
 using FunctionBitmapToString = FunctionUnaryToType<BitmapToString, NameBitmapToString>;
 using FunctionBitmapToBase64 = FunctionUnaryToType<BitmapToBase64, NameBitmapToBase64>;
-using FunctionBitmapFromBase64 = FunctionBitmapAlwaysNull<BitmapFromBase64>;
+// A row under the input null mask can still hold its original payload (NULLIF keeps it), so
+// masked rows are skipped here instead of decoded by the default null handling.
+class FunctionBitmapFromBase64 : public FunctionBitmapAlwaysNull<BitmapFromBase64> {
+public:
+    static FunctionPtr create() { return std::make_shared<FunctionBitmapFromBase64>(); }
+
+    bool use_default_implementation_for_nulls() const override { return false; }
+
+    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t input_rows_count) const override {
+        if (block.get_by_position(arguments[0]).column->only_null()) {
+            auto& result_column = block.get_by_position(result);
+            result_column.column =
+                    result_column.type->create_column_const(input_rows_count, Field());
+            return Status::OK();
+        }
+
+        auto res_null_map = ColumnUInt8::create(input_rows_count, 0);
+        auto res_data_column = ColumnBitmap::create();
+        auto& null_map = res_null_map->get_data();
+        auto& res = res_data_column->get_data();
+
+        const ColumnPtr argument_column =
+                block.get_by_position(arguments[0]).column->convert_to_full_column_if_const();
+        const IColumn* nested_column = argument_column.get();
+        const NullMap* input_null_map = nullptr;
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(*argument_column)) {
+            input_null_map = &nullable->get_null_map_data();
+            nested_column = &nullable->get_nested_column();
+        }
+        const auto* str_column = check_and_get_column<ColumnString>(*nested_column);
+        if (str_column == nullptr) {
+            return Status::RuntimeError("Illegal column {} of argument of function {}",
+                                        argument_column->get_name(), get_name());
+        }
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+                BitmapFromBase64::vector(str_column->get_chars(), str_column->get_offsets(), res,
+                                         null_map, input_rows_count, input_null_map));
+        block.get_by_position(result).column =
+                ColumnNullable::create(std::move(res_data_column), std::move(res_null_map));
+        return Status::OK();
+    }
+};
 using FunctionBitmapNot =
         FunctionBinaryToType<DataTypeBitMap, DataTypeBitMap, BitmapNot, NameBitmapNot>;
 
