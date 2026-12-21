@@ -83,4 +83,6 @@ under the License.
     <suppress files="DorisMetadataTaskFileIO\.java" checks="ImportControl"/>
     <!-- The scoped GCS adapter uses package-private SDK input/output file constructors. -->
     <suppress files="PrefixAwareGcsFileIO\.java" checks="ImportControl"/>
+    <!-- The billed GCS delegate shares the SDK package to reuse its prefix parser. -->
+    <suppress files="RequesterPaysGcsFileIO\.java" checks="ImportControl"/>
 </suppressions>
