@@ -320,9 +320,6 @@ public:
     template <typename T>
     void create_from_date_v2(DateV2Value<T>& value, TimeType type);
 
-    template <typename T>
-    void create_from_date_v2(DateV2Value<T>&& value, TimeType type);
-
     // Converted from Olap Date or Datetime
     bool from_olap_datetime(uint64_t datetime) {
         _neg = 0;
@@ -387,22 +384,10 @@ public:
         return val;
     }
 
-    bool from_date_format_str(const char* format, int format_len, const char* value,
-                              int64_t value_len) {
-        memset(this, 0, sizeof(*this));
-        return from_date_format_str(format, format_len, value, value_len, nullptr);
-    }
-
     operator int64_t() const { return to_int64(); }
 
     // Given days since 0000-01-01, construct the datetime value.
     bool from_date_daynr(uint64_t);
-
-    // Construct Date/Datetime type value from int64_t value.
-    // Return true if convert success. Otherwise return false.
-    bool from_date_int64(int64_t value);
-
-    bool from_date(int64_t value) { return from_date_int64(value); }
 
     // Convert this value to string
     // this will check type to decide which format to convert
@@ -412,16 +397,6 @@ public:
     int32_t to_buffer(char* buffer) const;
 
     char* to_string(char* to) const;
-
-    // Convert this datetime value to string by the format string.
-    // for performance of checking, may return false when just APPROACH BUT NOT REACH max_valid_length.
-    // so need a little big buffer and its length as max_valid_length to make sure store valid data.
-    // to make sure of this. make the buffer size = <data_need_length> + SAFE_FORMAT_STRING_MARGIN. and pass this size as max_valid_length
-    bool to_format_string_conservative(const char* format, size_t len, char* to,
-                                       size_t max_valid_length) const;
-
-    // compute the length of data format pattern
-    static int compute_format_len(const char* format, size_t len);
 
     // Return true if range or date is invalid
     static bool check_range(uint32_t year, uint32_t month, uint32_t day, uint32_t hour,
@@ -516,17 +491,11 @@ public:
 
     uint16_t year() const { return _year; }
     uint8_t month() const { return _month; }
-    int quarter() const { return (_month - 1) / 3 + 1; }
-    int week() const { return week(mysql_week_mode(0)); } //00-53
     uint8_t day() const { return _day; }
     uint8_t hour() const { return _hour; }
     uint8_t minute() const { return _minute; }
     uint16_t second() const { return _second; }
     uint8_t microsecond() const { return 0; }
-
-    int64_t time_part_to_seconds() const {
-        return _hour * SECOND_PER_HOUR + _minute * SECOND_PER_MINUTE + _second;
-    }
 
     void reset_time_part() {
         _hour = 0;
@@ -549,56 +518,9 @@ public:
 
     void to_datetime() { _type = TIME_DATETIME; }
 
-    // Weekday, from 0(Mon) to 6(Sun)
-    uint8_t weekday() const { return calc_weekday(daynr(), false); }
-    auto day_of_week() const { return (weekday() + 1) % 7 + 1; }
-
-    // The bits in week_format has the following meaning:
-    // WEEK_MONDAY_FIRST (0)
-    //  If not set:
-    //      Sunday is first day of week
-    //  If set:
-    //      Monday is first day of week
-    //
-    // WEEK_YEAR (1)
-    //  If not set:
-    //      Week is in range 0-53
-    //      Week 0 is returned for the last week of the previous year (for
-    //      a date at start of january) In this case one can get 53 for the
-    //      first week of next year.  This flag ensures that the week is
-    //      relevant for the given year. Note that this flag is only
-    //      relevant if WEEK_JANUARY is not set.
-    //  If set:
-    //      Week is in range 1-53.
-    //      In this case one may get week 53 for a date in January (when
-    //      the week is that last week of previous year) and week 1 for a
-    //      date in December.
-    //
-    // WEEK_FIRST_WEEKDAY (2)
-    //  If not set
-    //      Weeks are numbered according to ISO 8601:1988
-    //  If set
-    //      The week that contains the first 'first-day-of-week' is week 1.
-    //
-    // ISO 8601:1988 means that
-    //      if the week containing January 1 has
-    //      four or more days in the new year, then it is week 1;
-    //      Otherwise it is the last week of the previous year, and the
-    //      next week is week 1.
-    uint8_t week(uint8_t) const;
-
-    uint32_t year_week(uint8_t mode) const;
-
     // Add interval
     template <TimeUnit unit, bool need_check = true>
     bool date_add_interval(const TimeInterval& interval);
-
-    // set interval
-    template <TimeUnit unit>
-    bool date_set_interval(const TimeInterval& interval);
-
-    template <TimeUnit unit>
-    bool datetime_trunc(); //datetime trunc, like trunc minute = 0
 
     //unix_timestamp is called with a timezone argument,
     //it returns seconds of the value of date literal since '1970-01-01 00:00:00' UTC
@@ -608,7 +530,6 @@ public:
     //construct datetime_value from timestamp and timezone
     //timestamp is an internal timestamp value representing seconds since '1970-01-01 00:00:00' UTC. negative avaliable.
     //we don't do any check in it because it's hot path. any usage want ensure the time legality should check itself.
-    bool from_unixtime(int64_t, const std::string& timezone);
     void from_unixtime(int64_t, const cctz::time_zone& ctz);
 
     bool operator==(const VecDateTimeValue& other) const {
@@ -638,32 +559,6 @@ public:
         int64_t v2 = other.to_int64_datetime_packed();
         return v1 > v2;
     }
-
-    template <typename T>
-    bool operator==(const DateV2Value<T>& other) const;
-
-    template <typename T>
-    bool operator!=(const DateV2Value<T>& other) const {
-        return !(*this == other);
-    }
-
-    template <typename T>
-    bool operator<=(const DateV2Value<T>& other) const;
-
-    template <typename T>
-    bool operator>=(const DateV2Value<T>& other) const;
-
-    template <typename T>
-    bool operator<(const DateV2Value<T>& other) const;
-
-    template <typename T>
-    bool operator>(const DateV2Value<T>& other) const;
-
-    const char* month_name() const;
-    const char* month_name_with_locale(const char* const* month_names) const;
-
-    const char* day_name() const;
-    const char* day_name_with_locale(const char* const* day_names) const;
 
     VecDateTimeValue& operator+=(int64_t count) {
         bool is_neg = false;
@@ -702,13 +597,6 @@ public:
                 ((uint64_t)hour() << 32) | ((uint64_t)minute() << 26) | ((uint64_t)second() << 20));
     }
 
-    uint32_t hash(int seed) const { return HashUtil::hash(this, sizeof(*this), seed); }
-
-    int day_of_year() const { return daynr() - calc_daynr(_year, 1, 1) + 1; }
-
-    // TODO(zhaochun): local time ???
-    static VecDateTimeValue local_time();
-
     static VecDateTimeValue datetime_min_value() {
         static VecDateTimeValue _s_min_datetime_value(0, TIME_DATETIME, 0, 0, 0, 0, 1, 1);
         return _s_min_datetime_value;
@@ -717,16 +605,6 @@ public:
     static VecDateTimeValue datetime_max_value() {
         static VecDateTimeValue _s_max_datetime_value(0, TIME_DATETIME, 23, 59, 59, 9999, 12, 31);
         return _s_max_datetime_value;
-    }
-
-    template <typename T>
-    int64_t time_part_diff(const T& rhs) const {
-        return time_part_to_seconds() - rhs.time_part_to_seconds();
-    }
-
-    template <typename T>
-    int64_t datetime_diff_in_seconds(const T& rhs) const {
-        return (daynr() - rhs.daynr()) * SECOND_PER_HOUR * HOUR_PER_DAY + time_part_diff(rhs);
     }
 
     void set_type(TimeType type);
@@ -767,9 +645,6 @@ public:
 
     bool get_date_from_daynr(uint64_t);
 
-    // reset 0
-    void reset_zero_by_type(TimeType type) { set_zero(type); }
-
 private:
     // Used to make sure sizeof VecDateTimeValue
     friend class UnusedClass;
@@ -777,9 +652,6 @@ private:
     int64_t make_packed_time(int64_t time, int64_t second_part) const {
         return (time << 24) + second_part;
     }
-
-    // Used to construct from int value
-    int64_t standardize_timevalue(int64_t value);
 
     // Used to convert to a string.
     char* append_date_buffer(char* to) const;
@@ -790,16 +662,6 @@ private:
 
     int64_t to_date_int64() const;
     int64_t to_time_int64() const;
-
-    static uint8_t calc_week(const VecDateTimeValue& value, uint8_t mode, uint32_t* year,
-                             bool disable_lut = false);
-
-    // Helper to set max, min, zero
-    void set_zero(TimeType type);
-    void set_max_time(bool neg);
-
-    bool from_date_format_str(const char* format, int format_len, const char* value,
-                              int64_t value_len, const char** sub_val_end);
 
     // 1 bits for neg. 3 bits for type. 12bit for second
     uint16_t _neg : 1;  // Used for time value.
@@ -1523,61 +1385,6 @@ std::ostream& operator<<(std::ostream& os, const DateV2Value<T>& value);
 template <typename T>
 std::size_t hash_value(DateV2Value<T> const& value);
 
-template <TimeUnit unit>
-int64_t datetime_diff(const VecDateTimeValue& ts_value1, const VecDateTimeValue& ts_value2) {
-    if constexpr (unit == YEAR) {
-        int year = (ts_value2.year() - ts_value1.year());
-        if (year > 0) {
-            year -= (ts_value2.to_datetime_int64() % 10000000000 -
-                     ts_value1.to_datetime_int64() % 10000000000) < 0;
-        } else if (year < 0) {
-            year += (ts_value2.to_datetime_int64() % 10000000000 -
-                     ts_value1.to_datetime_int64() % 10000000000) > 0;
-        }
-        return year;
-    } else if constexpr (unit == MONTH) {
-        int month = (ts_value2.year() - ts_value1.year()) * 12 +
-                    (ts_value2.month() - ts_value1.month());
-        if (month > 0) {
-            month -= (ts_value2.to_datetime_int64() % 100000000 -
-                      ts_value1.to_datetime_int64() % 100000000) < 0;
-        } else if (month < 0) {
-            month += (ts_value2.to_datetime_int64() % 100000000 -
-                      ts_value1.to_datetime_int64() % 100000000) > 0;
-        }
-        return month;
-    } else if constexpr (unit == WEEK) {
-        int day = ts_value2.daynr() - ts_value1.daynr();
-        if (day > 0) {
-            day -= ts_value2.time_part_diff(ts_value1) < 0;
-        } else if (day < 0) {
-            day += ts_value2.time_part_diff(ts_value1) > 0;
-        }
-        return day / 7;
-    } else if constexpr (unit == DAY) {
-        int day = ts_value2.daynr() - ts_value1.daynr();
-        if (day > 0) {
-            day -= ts_value2.time_part_diff(ts_value1) < 0;
-        } else if (day < 0) {
-            day += ts_value2.time_part_diff(ts_value1) > 0;
-        }
-        return day;
-    } else if constexpr (unit == HOUR) {
-        int64_t second = ts_value2.datetime_diff_in_seconds(ts_value1);
-        int64_t hour = second / 60 / 60;
-        return hour;
-    } else if constexpr (unit == MINUTE) {
-        int64_t second = ts_value2.datetime_diff_in_seconds(ts_value1);
-        int64_t minute = second / 60;
-        return minute;
-    } else if constexpr (unit == SECOND) {
-        int64_t second = ts_value2.datetime_diff_in_seconds(ts_value1);
-        return second;
-    } else {
-        static_assert(unit == YEAR, "Unsupported TimeUnit for datetime_diff");
-    }
-}
-
 // ROUND the result TO ZERO( not FLOOR). for datetime_diff<year>, everything less than year is the remainder.
 // "ROUND TO ZERO" means `years_diff('2020-05-05', '2015-06-06')` gets 4 and
 //  `years_diff('2015-06-06', '2020-05-05')` gets -4.
@@ -1701,8 +1508,6 @@ private:
 
     static constexpr int START_YEAR = 1900; // 1900-01-01
     static constexpr int END_YEAR = 2039;   // 2039-10-24
-    static constexpr int DAY_OFFSET_CAL_START_POINT_DAYNR =
-            719528; // 1970-01-01 (start from 0000-01-01, 0000-01-01 is day 1, returns 1)
 
     static std::array<DateV2Value<DateV2ValueType>, DICT_DAYS> DATE_DAY_OFFSET_ITEMS;
     static std::array<std::array<std::array<int, 31>, 12>, 140> DATE_DAY_OFFSET_DICT;
@@ -1717,6 +1522,9 @@ private:
     date_day_offset_dict& operator=(const date_day_offset_dict&) = default;
 
 public:
+    static constexpr int DAY_OFFSET_CAL_START_POINT_DAYNR =
+            719528; // 1970-01-01 (start from 0000-01-01, 0000-01-01 is day 1, returns 1)
+
     static bool can_speed_up_calc_daynr(int year) { return year >= START_YEAR && year <= END_YEAR; }
 
     static int get_offset_by_daynr(int daynr) { return daynr - DAY_OFFSET_CAL_START_POINT_DAYNR; }
@@ -1775,6 +1583,54 @@ inline uint32_t calc_daynr(uint16_t year, uint8_t month, uint8_t day) {
     }
     // Every 400 year has 97 leap year, 100, 200, 300 are not leap year.
     return delsum + y / 4 - y / 100 + y / 400;
+}
+
+// Doris follows MySQL's calendar, in which year 0 is NOT a leap year (see `is_leap()`): 0000-02-29
+// does not exist and `calc_daynr()` therefore numbers 0000-01-01 .. 0000-02-28 one day ahead of the
+// proleptic Gregorian calendar. Arrow `date32`, Parquet/ORC `DATE` and the Iceberg spec all define
+// their day ordinal in the proleptic Gregorian calendar, where year 0 IS a leap year. The two
+// numberings coincide from 0000-03-01 (daynr 60) onwards, so the whole difference is the missing
+// 0000-02-29. Every conversion between a Doris DATE and an external "days since 1970-01-01" value
+// must go through the two helpers below instead of adding/subtracting the epoch daynr directly.
+inline constexpr int64_t DAYNR_OF_UNIX_EPOCH =
+        date_day_offset_dict::DAY_OFFSET_CAL_START_POINT_DAYNR;
+inline constexpr int64_t DAYNR_OF_0000_03_01 = 60; // first daynr shared by both calendars
+
+// Doris daynr -> days since 1970-01-01 in the proleptic Gregorian calendar.
+inline constexpr int32_t daynr_to_epoch_days(int64_t daynr) {
+    return static_cast<int32_t>(daynr - DAYNR_OF_UNIX_EPOCH -
+                                (daynr < DAYNR_OF_0000_03_01 ? 1 : 0));
+}
+
+// The three boundaries of the external ordinal domain, derived from the daynr domain rather than
+// typed out, so a change to either calendar constant cannot leave them behind.
+inline constexpr int64_t EPOCH_DAYS_MIN = daynr_to_epoch_days(1); // 0000-01-01, smallest Doris DATE
+inline constexpr int64_t EPOCH_DAYS_0000_02_29 =
+        daynr_to_epoch_days(DAYNR_OF_0000_03_01) - 1; // exists in proleptic Gregorian only
+inline constexpr int64_t EPOCH_DAYS_MAX =
+        daynr_to_epoch_days(DATE_MAX_DAYNR); // 9999-12-31, the largest Doris DATE
+
+static_assert(DAYNR_OF_UNIX_EPOCH == 719528, "calc_daynr(1970, 1, 1)");
+static_assert(EPOCH_DAYS_MIN == -719528);
+static_assert(EPOCH_DAYS_0000_02_29 == -719469);
+static_assert(EPOCH_DAYS_MAX == 2932896);
+
+// Inverse of `daynr_to_epoch_days()`. Returns 0, which is never a valid daynr, when the value has
+// no Doris DATE representation: before 0000-01-01, after 9999-12-31, or the proleptic-only
+// 0000-02-29. Callers must reject 0 instead of feeding it to `get_date_from_daynr()`.
+inline constexpr int64_t epoch_days_to_daynr(int64_t epoch_days) {
+    if (epoch_days < EPOCH_DAYS_MIN || epoch_days > EPOCH_DAYS_MAX ||
+        epoch_days == EPOCH_DAYS_0000_02_29) {
+        return 0;
+    }
+    return epoch_days + DAYNR_OF_UNIX_EPOCH + (epoch_days < EPOCH_DAYS_0000_02_29 ? 1 : 0);
+}
+
+// Valid endpoints alone do not prove a DATE range is decodable: it may enclose the
+// Gregorian-only leap day. Metadata shortcuts require every ordinal in the range to be valid.
+inline constexpr bool epoch_days_range_is_representable(int64_t min, int64_t max) {
+    return min <= max && epoch_days_to_daynr(min) != 0 && epoch_days_to_daynr(max) != 0 &&
+           (max < EPOCH_DAYS_0000_02_29 || min > EPOCH_DAYS_0000_02_29);
 }
 
 // DAY / WEEK fast path. Real workloads hold dates that cluster in a narrow range, so the two

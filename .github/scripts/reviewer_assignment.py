@@ -30,14 +30,16 @@ from urllib.parse import quote
 
 from review_github_api import decode_json, run_gh
 from reviewer_assignment_diff import git_changes
+from reviewer_assignment_model import response_modules, write_input
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / "tools/reviewer-routing"
 sys.path.append(str(TOOL))
 from routing_config import load_routing
-from ci_context import candidate_summary, sample_reviewers
+from ci_context import candidate_summary, eligible_pools, sample_reviewers
 
 REQUEST_LABEL = "need-reviewers"
+REQUEST_COMMAND = "/assign-reviewers"
 DONE_LABEL = "reviewers-assigned"
 BOT = "github-actions[bot]"
 MARKER = re.compile(r"<!-- reviewer-assignment:(\{[^\n]+\}) -->")
@@ -126,10 +128,10 @@ def checkpoint(api, context):
                     and saved.get("pr_number") == context["pr_number"]
                     and saved.get("run_id") == context["run_id"]):
                 require(saved.get("head_sha") == context["head_sha"],
-                        "This run already selected reviewers for an older PR head; reapply the label.")
+                        "This run already selected reviewers for an older PR head; post /assign-reviewers again.")
                 if not saved.get("reviewers"):
                     require(saved.get("fallback_reviewer") == context["fallback_reviewer"],
-                            "This run's fallback reviewer changed; reapply the label.")
+                            "This run's fallback reviewer changed; post /assign-reviewers again.")
                 found.append((comment, saved))
     require(len(found) <= 1, "Multiple assignment checkpoints exist for this workflow run.")
     return found[0] if found else None
@@ -139,13 +141,51 @@ def verify_pr(pr, context):
     require(pr["number"] == context["pr_number"] and pr["state"] == "open",
             "The requested PR is no longer open.")
     require(pr["base"]["repo"]["full_name"] == context["repository"], "PR repository mismatch.")
-    require(pr["head"]["sha"] == context["head_sha"], "PR head changed; reapply need-reviewers.")
-    require(pr["base"]["sha"] == context["base_sha"], "PR base changed; reapply need-reviewers.")
+    require(pr["head"]["sha"] == context["head_sha"], "PR head changed; post /assign-reviewers again.")
+    require(pr["base"]["sha"] == context["base_sha"], "PR base changed; post /assign-reviewers again.")
     require(pr["user"]["login"].lower() == context["author"].lower(), "PR author changed.")
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def model_input(workspace, tool=TOOL, mapping=None):
+    mapping = load_routing(tool) if mapping is None else mapping
+    pr = json.loads((workspace / "pr.json").read_text())
+    details = json.loads((workspace / "pr-details.json").read_text())
+    summary = candidate_summary(pr, mapping)
+    write_json(workspace / "candidate-summary.json", summary)
+    catalog = candidate_summary(pr, mapping, list(mapping["config"]["modules"]))["modules"]
+    return write_input(workspace, (tool / "CI_GUIDE.md").read_text(), pr, details,
+                       (workspace / "pr.diff").read_text(), summary, catalog)
+
+
+def request_event(event, event_name):
+    if event_name == "workflow_dispatch":
+        number = event["inputs"]["pr_number"]
+        require(isinstance(number, str) and number.isdigit() and int(number) > 0,
+                "pr_number must be a positive integer.")
+        return {"action": "labeled", "label": {"name": REQUEST_LABEL},
+                "pull_request": {"number": int(number)}}
+    require(event_name == "issue_comment" and event["action"] == "created",
+            "Only new assignment comments are accepted.")
+    require(event["issue"].get("pull_request") is not None, "The command requires a PR comment.")
+    require(event["comment"]["body"] == REQUEST_COMMAND, "Unsupported assignment command.")
+    require(event["comment"]["user"]["id"] == event["sender"]["id"] and
+            event["comment"]["user"]["login"] == event["sender"]["login"],
+            "The comment author must be the event sender.")
+    # Keep one internal request shape for comment requests and read-only previews.
+    return {"action": "labeled", "label": {"name": REQUEST_LABEL},
+            "pull_request": {"number": event["issue"]["number"]},
+            "requester": event["sender"]["login"]}
+
+
+def authorize_request(api, event, repository):
+    requester = quote(event["requester"], safe="")
+    permission = api.request("GET", f"repos/{repository}/collaborators/{requester}/permission")
+    require(permission["permission"] in {"write", "maintain", "admin"},
+            "Only repository writers can request reviewer assignment.")
 
 
 def prepare(api, event, repository, run_id, workspace, tool=TOOL):
@@ -170,7 +210,7 @@ def prepare(api, event, repository, run_id, workspace, tool=TOOL):
         people = validate_selection({"reviewers": previous[1]["reviewers"]}, context["author"], allowed)
         write_json(workspace / "selection.json", {"reviewers": people})
         return True
-    for name in ("selection.json", "module-selection.json", "selected-candidates.json"):
+    for name in ("selection.json", "module-selection.json", "selected-candidates.json", "validation.json"):
         (workspace / name).unlink(missing_ok=True)
 
     endpoint = f"repos/{repository}/pulls/{number}"
@@ -206,18 +246,7 @@ def prepare(api, event, repository, run_id, workspace, tool=TOOL):
         "assignees": [p["login"] for p in pr.get("assignees", [])],
         "requested_teams": [p["slug"] for p in pr.get("requested_teams", [])]})
     (workspace / "pr.diff").write_text(diff)
-    write_json(workspace / "schema.json", {"type": "object", "additionalProperties": False,
-               "properties": {"modules": {"type": "array", "minItems": 0, "maxItems": 2,
-                              "items": {"type": "string", "enum": sorted(mapping["config"]["modules"])}}},
-               "required": ["modules"]})
-    (workspace / "prompt.txt").write_text("""Identify at most TWO relevant reviewer-routing modules for this PR.
-Read tools/reviewer-routing/CI_GUIDE.md and follow its rules.
-Read candidate-summary.json, pr.json, pr-details.json and the complete pr.diff.
-Use the trusted local ci_context.py queries when semantic reclassification is needed.
-Trusted Python will randomly draw at most two people from the selected modules' first five eligible candidates.
-The downstream job will ADD ASSIGNEES, post mentions and update labels.
-Make no GitHub changes. Return only the schema-conforming JSON object.
-""")
+    model_input(workspace, tool, mapping)
     return False
 
 
@@ -228,10 +257,21 @@ def finalize_selection(workspace, tool=TOOL):
     if saved.exists():
         selection = json.loads(saved.read_text())
     else:
-        modules = json.loads((workspace / "module-selection.json").read_text())
-        pr = json.loads((workspace / "pr.json").read_text())
-        selection = {"reviewers": sample_reviewers(modules, pr, mapping)}
-        write_json(workspace / "selected-candidates.json", candidate_summary(pr, mapping, modules["modules"]))
+        try:
+            modules = json.loads((workspace / "module-selection.json").read_text())
+            pr = json.loads((workspace / "pr.json").read_text())
+            selection = {"reviewers": sample_reviewers(response_modules(modules), pr, mapping)}
+            write_json(workspace / "selected-candidates.json", candidate_summary(pr, mapping, modules["modules"]))
+            require(all(eligible_pools(pr, mapping, modules["modules"]).values()),
+                    "The classifier selected a module without eligible candidates.")
+            matched = [m["id"] for m in candidate_summary(pr, mapping)["modules"] if m["candidates"]]
+            require(selection["reviewers"] or not matched,
+                    f"Empty reviewer selection despite eligible path modules: {', '.join(matched)}")
+            write_json(workspace / "validation.json", {"status": "accepted", "modules": modules["modules"],
+                       "reason": modules["reason"], "eligible_path_modules": matched})
+        except ValueError as error:
+            write_json(workspace / "validation.json", {"status": "rejected", "error": str(error)})
+            raise
     people = validate_selection(selection, context["author"], candidates(tool, mapping))
     write_json(saved, {"reviewers": people})
     return people
@@ -248,7 +288,7 @@ def apply(api, context, selection, tool=TOOL):
     # Empty means manual triage, not a claim that the fallback has module expertise.
     fallback = mapping["config"]["fallback_reviewer"]
     if not selected:
-        require(context["fallback_reviewer"] == fallback, "The fallback reviewer changed; reapply need-reviewers.")
+        require(context["fallback_reviewer"] == fallback, "The fallback reviewer changed; post /assign-reviewers again.")
     people = selected or [fallback]
     for person in people:
         user = api.request("GET", "users/" + quote(person, safe=""))
@@ -281,7 +321,7 @@ def apply(api, context, selection, tool=TOOL):
         api.request("POST", issue + "/assignees", {"assignees": missing})
     assigned = api.request("GET", issue)
     require({person.lower() for person in people} <= {p["login"].lower() for p in assigned["assignees"]},
-            "GitHub did not assign every selected reviewer; keeping need-reviewers for recovery.")
+            "GitHub did not assign every selected reviewer; rerun this workflow to recover.")
     if selected:
         message = ", ".join("@" + person for person in people) + ", please review this PR."
     else:
@@ -310,14 +350,18 @@ def main():
     parser.add_argument("mode", choices=["prepare", "validate", "apply"])
     parser.add_argument("--workspace", type=Path, required=True)
     args = parser.parse_args()
+    event_name = os.environ["GITHUB_EVENT_NAME"]
+    event = request_event(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()), event_name)
+    require(args.mode != "apply" or event_name == "issue_comment", "Manual runs cannot mutate a PR.")
+    if event_name == "issue_comment" and args.mode in {"prepare", "apply"}:
+        authorize_request(GitHub(), event, os.environ["GITHUB_REPOSITORY"])
     if args.mode == "prepare":
-        reused = prepare(GitHub(), json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()),
+        reused = prepare(GitHub(), event,
                          os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"], args.workspace)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
             output.write(f"reuse_selection={'true' if reused else 'false'}\n")
     else:
         context = json.loads((args.workspace / "context.json").read_text())
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         require(context["repository"] == os.environ["GITHUB_REPOSITORY"]
                 and context["run_id"] == os.environ["GITHUB_RUN_ID"]
                 and context["pr_number"] == event["pull_request"]["number"],

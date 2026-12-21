@@ -22,7 +22,6 @@
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/jni/hudi_jni_reader.h"
-#include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/table/schema_history_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 
@@ -46,12 +45,9 @@ Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
             _split_schema_id = options.current_range.table_format_params.hudi_params.schema_id;
         }
     }
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // This native reader only receives Hudi base-file splits that do not require merging delta
     // logs. Hudi creates a new versioned base file for updates and compaction instead of modifying
     // an existing Parquet/ORC base file in place, so missing mtime does not make its page-cache key
@@ -67,26 +63,18 @@ format::TableColumnMappingMode HudiReader::mapping_mode() const {
                    : format::TableColumnMappingMode::BY_NAME;
 }
 
-Status HudiReader::create_file_reader(std::unique_ptr<format::FileReader>* reader) {
-    if (_format != format::FileFormat::PARQUET) {
-        return format::TableReader::create_file_reader(reader);
-    }
-    DORIS_CHECK(reader != nullptr);
-    const bool enable_mapping_timestamp_tz = _scan_params != nullptr &&
-                                             _scan_params->__isset.enable_mapping_timestamp_tz &&
-                                             _scan_params->enable_mapping_timestamp_tz;
-    const bool enable_mapping_varbinary = _scan_params != nullptr &&
-                                          _scan_params->__isset.enable_mapping_varbinary &&
-                                          _scan_params->enable_mapping_varbinary;
-    *reader = std::make_unique<format::parquet::ParquetReader>(
-            _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-            _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-            parquet_int96_time_zone(), false, _parquet_profile_cache);
+Status HudiReader::init(format::TableReadOptions&& options) {
+    RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
+    // Hudi's native and JNI base-file readers share session-timezone INT96 semantics.
+    _decode_options.int96_timezone = parquet_int96_time_zone();
     return Status::OK();
 }
 
 std::string HudiReader::parquet_int96_time_zone() const {
-    DORIS_CHECK(_runtime_state != nullptr);
+    // Metadata-only initialization can precede a RuntimeState; it performs no decoding.
+    if (_runtime_state == nullptr) {
+        return std::string {};
+    }
     // Hudi keeps its legacy session-timezone contract for native base files; Hive's INT96
     // compatibility property must not make native and JNI Hudi splits diverge.
     return _runtime_state->timezone();
@@ -94,14 +82,16 @@ std::string HudiReader::parquet_int96_time_zone() const {
 
 Status HudiReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
-    if (mapping_mode() != format::TableColumnMappingMode::BY_FIELD_ID) {
-        return Status::OK();
+    const auto mode = mapping_mode();
+    if (mode == format::TableColumnMappingMode::BY_FIELD_ID) {
+        RETURN_IF_ERROR(format::annotate_file_schema_from_history(_scan_params, _split_schema_id,
+                                                                  file_schema));
     }
-    return format::annotate_file_schema_from_history(_scan_params, _split_schema_id, file_schema);
+    return Status::OK();
 }
 
 Status HudiHybridReader::init(format::TableReadOptions&& options) {
-    return format::TableReader::init(std::move(options));
+    return format::TableReaderRuntime::init(std::move(options));
 }
 
 Status HudiHybridReader::prepare_split(const format::SplitReadOptions& options) {
@@ -112,8 +102,18 @@ Status HudiHybridReader::prepare_split(const format::SplitReadOptions& options) 
     return _current_split_reader->prepare_split(options);
 }
 
-Status HudiHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(std::move(conjuncts)));
+Result<ScanSplitPlan> HudiHybridReader::build_physical_splits(const FileScanSplit& source_split) {
+    DORIS_CHECK(_current_split_reader != nullptr);
+    return _current_split_reader->build_physical_splits(source_split);
+}
+
+Status HudiHybridReader::refresh_conjuncts(
+        VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
+        bool all_runtime_filters_applied,
+        std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
+            std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            predicate_snapshot));
     if (_current_split_reader == nullptr) {
         return Status::OK();
     }
@@ -121,7 +121,9 @@ Status HudiHybridReader::refresh_conjuncts(VExprContextSPtrs conjuncts) {
     RETURN_IF_ERROR(_clone_conjuncts(&child_conjuncts));
     // The hybrid wrapper owns no physical reader; forward a clone so the active child, rather than
     // only the wrapper snapshot, observes late predicates for the remainder of this split.
-    return _current_split_reader->refresh_conjuncts(std::move(child_conjuncts));
+    return _current_split_reader->refresh_conjuncts(
+            std::move(child_conjuncts), condition_cache_digest, all_runtime_filters_applied,
+            std::move(predicate_snapshot));
 }
 
 Status HudiHybridReader::get_block(Block* block, bool* eos) {
@@ -129,14 +131,9 @@ Status HudiHybridReader::get_block(Block* block, bool* eos) {
     return _current_split_reader->get_block(block, eos);
 }
 
-bool HudiHybridReader::current_split_pruned() const {
+bool HudiHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
-}
-
-bool HudiHybridReader::current_split_uses_metadata_count() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status HudiHybridReader::abort_split() {
@@ -160,7 +157,7 @@ Status HudiHybridReader::close() {
 }
 
 void HudiHybridReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_native_reader != nullptr) {
         _native_reader->set_batch_size(_batch_size);
     }
@@ -212,7 +209,7 @@ Status HudiHybridReader::_ensure_current_split_reader(const format::SplitReadOpt
     return Status::OK();
 }
 
-Status HudiHybridReader::_init_child_reader(format::TableReader* reader,
+Status HudiHybridReader::_init_child_reader(format::ITableReader* reader,
                                             format::FileFormat file_format) {
     DORIS_CHECK(reader != nullptr);
     VExprContextSPtrs conjuncts;
@@ -225,10 +222,11 @@ Status HudiHybridReader::_init_child_reader(format::TableReader* reader,
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .push_down_agg_type = _push_down_agg_type,
             .push_down_count_columns = _push_down_count_columns,
             .condition_cache_digest = _condition_cache_digest,
+            .predicate_snapshot = _predicate_snapshot,
     }));
     // Zero means no adaptive prediction has been produced yet. Preserve the child's normal
     // runtime default until FileScannerV2 supplies the first positive prediction.

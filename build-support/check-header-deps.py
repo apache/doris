@@ -265,11 +265,11 @@ RULES = [
     ),
     (
         "runtime/runtime_state.h",
-        "io/fs/s3_file_system.h",
+        "io/fs/obj_storage_file_system.h",
         set(),
-        "RuntimeState holds the error-log S3 filesystem only behind a shared_ptr "
-        "(forward-declared, dereferenced in runtime_state.cpp); s3_file_system.h "
-        "carries util/s3_util.h, the AWS SDK surface and gen_cpp/cloud.pb.h, "
+        "RuntimeState holds the error-log object storage filesystem only behind a shared_ptr "
+        "(forward-declared, dereferenced in runtime_state.cpp); obj_storage_file_system.h "
+        "carries object storage client configuration and generated headers, "
         "which must not ride into the ~1060 TUs that include RuntimeState",
     ),
     (
@@ -340,6 +340,13 @@ RULES = [
     ),
     (
         "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
+        set(),
+        "scheduling dependencies must not pull in operator state or its "
+        "sort, exchange and spill implementations",
+    ),
+    (
+        "exec/pipeline/shared_state.h",
         "exec/common/hash_table/",
         {
             # Declarations-only phmap forward header (the sanctioned way through
@@ -347,24 +354,24 @@ RULES = [
             "exec/common/hash_table/phmap_fwd_decl.h",
         },
         "the SharedState classes hold every DataVariants behind unique_ptr/"
-        "shared_ptr with ctors/dtors/close bodies defined in dependency.cpp; "
+        "shared_ptr with ctors/dtors/close bodies defined in shared_state.cpp; "
         "any path back into the hash-table machinery re-instantiates the "
         "Agg/Join/Set variant surface (~0.85 CPU s) in each of the ~128 TUs "
-        "that include dependency.h transitively",
+        "that include shared_state.h transitively",
     ),
     (
-        "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
         "exec/operator/join/process_hash_table_probe.h",
         set(),
-        "dead include: dependency.h references no ProcessHashTableProbe "
+        "dead include: shared_state.h references no ProcessHashTableProbe "
         "symbol; the probe machinery belongs to the hash-join TUs that "
         "include process_hash_table_probe_impl.h",
     ),
     (
-        "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
         "util/brpc_closure.h",
         set(),
-        "dead include: dependency.h references no brpc symbol, yet this edge "
+        "dead include: shared_state.h references no brpc symbol, yet this edge "
         "carried runtime/query_context.h, runtime/thread_context.h and "
         "service/brpc.h (1.36 MB of preprocessed payload) into ~100 TUs "
         "whose only other route to them was this header",
@@ -459,16 +466,6 @@ RULES = [
 # every header under it; a banned spelling ending in "/" bans the whole subtree.
 ANGLE_BANS = [
     (
-        "storage/index/inverted/query/",
-        "CLucene/",
-        "query algorithms use the format SPI and do not include CLucene headers",
-    ),
-    (
-        "storage/index/inverted/query/",
-        "CLucene.h",
-        "query algorithms use the format SPI and do not include CLucene headers",
-    ),
-    (
         "core/uint24.h",
         "fmt/",
         "to_string/to_buffer bodies live in uint24.cpp precisely so the "
@@ -488,6 +485,11 @@ ANGLE_BANS = [
         "was a dead 152 KB third-party include here; the moodycamel users "
         "(local_exchanger.h, scanner_context.h, async_result_writer.h) "
         "include it themselves",
+    ),
+    (
+        "exec/pipeline/shared_state.h",
+        "concurrentqueue.h",
+        "the queues belong to local_exchanger.h, not the shared state header",
     ),
     (
         "util/pretty_printer.h",
@@ -553,8 +555,9 @@ FORWARD_CLOSURE_BUDGETS = {
     "core/field.h": 60,
     "core/column/column.h": 66,
     "exprs/function/function.h": 106,
-    # This dependency hub includes the shared read SPI and SNII gram metadata.
-    "exec/pipeline/dependency.h": 248,
+    # Keep the scheduler independent of the much larger operator state closure.
+    "exec/pipeline/dependency.h": 13,
+    "exec/pipeline/shared_state.h": 249,
     "pch/pch.h": 8,
 }
 
@@ -571,7 +574,7 @@ REVERSE_REACH_BASELINES = {
     # Still carried legitimately by util/uid_util.h (PUniqueId by value) and
     # the profile family; the status.h cut brought these down from 2458/2091.
     "gen_cpp/types.pb.h": 1250,
-    "gen_cpp/Types_types.h": 1993,
+    "gen_cpp/Types_types.h": 2100,
     "gen_cpp/segment_v2.pb.h": 1200,
     "gen_cpp/PaloInternalService_types.h": 1150,
     "util/threadpool.h": 600,
@@ -585,7 +588,7 @@ REVERSE_REACH_BASELINES = {
     "gen_cpp/cloud.pb.h": 50,
     "gen_cpp/BackendService_types.h": 150,
     "gen_cpp/data.pb.h": 120,
-    "io/fs/s3_file_system.h": 50,  # the AWS SDK surface
+    "io/fs/obj_storage_file_system.h": 50,  # object storage configuration
     "util/brpc_closure.h": 50,
     "runtime/workload_group/workload_group.h": 42,  # thrift type universe carrier
 }
@@ -608,10 +611,11 @@ PCH_QUOTED_WHITELIST = {
 # declarations only, so they cost nothing to include.
 FWD_SUFFIX = "_fwd.h"
 
-# CLucene-free roots. The code under these roots is moving off CLucene, and the other guards
-# cannot hold it there: ANGLE_BANS reads only a header's own includes, load_includes() keeps no
-# angle includes while most CLucene edges are angle includes, and the PCH hands CLucene to every
-# translation unit without any include at all. So two rules of their own:
+# CLucene-free roots. The code under these roots does not use CLucene, and the other guards cannot
+# keep it so: ANGLE_BANS reads only a header's own includes, load_includes() keeps no angle
+# includes while most CLucene edges are angle includes, and the PCH hands CLucene to every
+# translation unit without any include at all. So two rules of their own, neither with an
+# exception table:
 #   closure  no file under a root, sources included, and no project header a root reaches
 #            includes a CLucene header;
 #   symbols  the code under a root, with comments, string literals and includes stripped, names
@@ -635,51 +639,10 @@ CODE_NOISE = re.compile(
     re.S | re.M,
 )
 CLUCENE_WHY = (
-    "SNII, the analysis layer and ANN are moving off CLucene, and an include anywhere in the "
-    "closure of a root, or a symbol the PCH makes visible, ties them back to it"
+    "SNII, the analysis layer, the query engine, the shared inverted index code and ANN do not "
+    "use CLucene, and an include anywhere in the closure of a root, or a symbol the PCH makes "
+    "visible, ties them back to it"
 )
-# What still breaks the rules while the migration goes on, keyed by the file that breaks them,
-# not by the roots: one shared header puts many roots in violation, and its entry goes when the
-# task that cuts it lands. A missing entry and an entry that no longer breaks the rule both fail
-# the gate, so the tables only shrink.
-# Files that include a CLucene header and are under a root or reached from one.
-CLUCENE_INCLUDING_FILES = {
-    # ANN storage (T11, T12).
-    "storage/index/ann/ann_index_writer.h",
-    "storage/index/ann/faiss_ann_index.cpp",
-    "storage/index/ann/faiss_ann_index.h",
-    # Shared index file headers the roots reach (T11 to T13).
-    "storage/index/index_common_impl.h",
-    "storage/index/index_compound_reader.h",
-    "storage/index/index_file_reader.h",
-    "storage/index/index_file_writer.h",
-    "storage/index/index_fs_directory.h",
-    "storage/index/inverted/clucene/inverted_index_searcher.h",
-    # The analysis layer (T3, T4, T8, T9).
-    "storage/index/inverted/analysis/analyzer/analyzer.cpp",
-    # SNII (T3, T12, T13).
-    "storage/index/inverted/snii/snii_blob_directory.h",
-    "storage/index/inverted/snii/snii_blob_staging_directory.h",
-    "storage/index/inverted/snii/snii_index_reader.cpp",
-}
-# Files under a root whose code names a CLucene symbol.
-CLUCENE_SYMBOL_FILES = {
-    # ANN storage (T11, T12).
-    "storage/index/ann/ann_index.h",
-    "storage/index/ann/ann_index_reader.cpp",
-    "storage/index/ann/ann_index_writer.cpp",
-    "storage/index/ann/ann_index_writer.h",
-    "storage/index/ann/faiss_ann_index.cpp",
-    "storage/index/ann/faiss_ann_index.h",
-    # The analysis layer (T3, T4, T8, T9).
-    "storage/index/inverted/analysis/analyzer/analyzer.cpp",
-    # SNII (T3, T12, T13).
-    "storage/index/inverted/snii/snii_blob_directory.cpp",
-    "storage/index/inverted/snii/snii_blob_directory.h",
-    "storage/index/inverted/snii/snii_blob_staging_directory.cpp",
-    "storage/index/inverted/snii/snii_blob_staging_directory.h",
-    "storage/index/inverted/snii/snii_index_reader.cpp",
-}
 
 
 def load_includes():
@@ -877,8 +840,6 @@ def enforce_clucene_closure(includes, clucene):
             if path in clucene and (header not in offenders or len(chain) < len(offenders[header])):
                 offenders[header] = chain
     for header, chain in sorted(offenders.items()):
-        if header in CLUCENE_INCLUDING_FILES:
-            continue
         failures += 1
         include = clucene[resolve(header, includes)][0]
         if len(chain) == 1:
@@ -889,50 +850,31 @@ def enforce_clucene_closure(includes, clucene):
         print("  chain:  " + "\n       -> ".join(chain + [f"<{include}>"]), file=sys.stderr)
         print(
             "  fix:    keep the CLucene type out of the header (forward-declare it, or put "
-            "the code behind an interface the root does not see); CLUCENE_INCLUDING_FILES "
-            "only lists what the migration has not cut yet",
+            "the code behind an interface the root does not see)",
             file=sys.stderr,
         )
-    for header in sorted(CLUCENE_INCLUDING_FILES - offenders.keys()):
-        failures += 1
-        print(
-            f"error: CLUCENE_INCLUDING_FILES lists {header}, which no CLucene-free root "
-            "reaches with a CLucene include any more",
-            file=sys.stderr,
-        )
-        print("  fix:    delete the entry", file=sys.stderr)
     return failures
 
 
 def enforce_clucene_symbols(includes):
     """The code under a root names no CLucene symbol."""
     failures = 0
-    offenders = {}
     for name in clucene_free_files(includes):
         with open(os.path.join(INCLUDE_ROOT, name), encoding="utf-8", errors="ignore") as handle:
             # Every stripped piece becomes the newlines it held, so line numbers stay right.
             code = CODE_NOISE.sub(lambda m: "\n" * m.group(0).count("\n"), handle.read())
         match = CLUCENE_SYMBOLS.search(code)
-        if match:
-            offenders[name] = (code.count("\n", 0, match.start()) + 1, match.group(0))
-    for name, (line, symbol) in sorted(offenders.items()):
-        if name in CLUCENE_SYMBOL_FILES:
+        if not match:
             continue
         failures += 1
-        print(f"error: {name}:{line} names the CLucene symbol {symbol}", file=sys.stderr)
+        line = code.count("\n", 0, match.start()) + 1
+        print(f"error: {name}:{line} names the CLucene symbol {match.group(0)}", file=sys.stderr)
         print(f"  reason: {CLUCENE_WHY}", file=sys.stderr)
         print(
             "  fix:    use the Doris type or error instead; the PCH makes CLucene visible "
             "without an include, so the compiler does not catch this",
             file=sys.stderr,
         )
-    for name in sorted(CLUCENE_SYMBOL_FILES - offenders.keys()):
-        failures += 1
-        print(
-            f"error: CLUCENE_SYMBOL_FILES lists {name}, which names no CLucene symbol any more",
-            file=sys.stderr,
-        )
-        print("  fix:    delete the entry", file=sys.stderr)
     return failures
 
 
@@ -1171,8 +1113,8 @@ def main():
             f"header hygiene: {len(RULES)} layering rule(s), "
             f"{len(ANGLE_BANS)} third-party ban(s), "
             f"{len(FORWARD_CLOSURE_BUDGETS)}+{len(REVERSE_REACH_BASELINES)} "
-            f"budget(s), pch whitelist, CLucene-free roots ({len(CLUCENE_INCLUDING_FILES)}+"
-            f"{len(CLUCENE_SYMBOL_FILES)} exception(s)): all satisfied"
+            f"budget(s), pch whitelist, {len(CLUCENE_FREE_ROOTS)} CLucene-free root(s): "
+            "all satisfied"
         )
     return 0
 

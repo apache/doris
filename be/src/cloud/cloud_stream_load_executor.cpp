@@ -127,6 +127,12 @@ Status CloudStreamLoadExecutor::commit_txn(StreamLoadContext* ctx) {
             retry_times++;
             stream_load_commit_retry_counter << 1;
         }
+        // A failed attempt publishes its lock error in ctx->status. Replace it with the
+        // final result, e.g. LOCK_ERROR -> OK after a successful retry, while retaining
+        // unrelated input/fragment failures.
+        ctx->status.update_if(st, [](const Status& current, const Status&) {
+            return current.ok() || current.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>();
+        });
         return st;
     }
 

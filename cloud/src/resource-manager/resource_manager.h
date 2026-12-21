@@ -17,11 +17,15 @@
 
 #pragma once
 
+#include <bthread/mutex.h>
 #include <gen_cpp/cloud.pb.h>
 
+#include <cstdint>
 #include <map>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -40,6 +44,28 @@ struct NodeInfo {
     std::string cluster_name;
     std::string cluster_id;
     NodeInfoPB node_info;
+    // Zero for the current ID. Only the previous index entry needs a clock read.
+    int64_t expire_at_ms = 0;
+
+    bool expired() const;
+};
+
+struct RotateCloudUniqueIdNodeReq {
+    std::string instance_id;
+    std::string cluster_id;
+    std::string cluster_name;
+    std::string host;
+    int32_t port = 0;
+    std::string new_cloud_unique_id;
+};
+
+struct RotateCloudUniqueIdNodeResult {
+    std::string instance_id;
+    std::string cluster_id;
+    std::string cluster_name;
+    std::string host;
+    int32_t port = 0;
+    int64_t previous_expire_at_ms = 0;
 };
 
 struct ClusterInfo {
@@ -132,10 +158,12 @@ public:
      * @param err Output parameter to store any error message if validation fails.
      * @param check_master_num Flag indicating whether to check the number of master nodes.
      * @param check_cluster_name Flag indicating whether to check the cluster name is empty, just add_cluster need.
+     * @param creating_instance_id Instance created with this cluster, if any.
      * @return True if the parameters are valid, false otherwise.
      */
     bool check_cluster_params_valid(const ClusterPB& cluster, std::string* err,
-                                    bool check_master_num, bool check_cluster_name);
+                                    bool check_master_num, bool check_cluster_name,
+                                    std::string_view creating_instance_id = {});
 
     /**
      * Validates the cluster name against a regex pattern.
@@ -156,7 +184,8 @@ public:
      * @param check_master_num Flag indicating whether to check master and follower counts.
      * @return true if the nodes are valid, false otherwise.
      */
-    bool validate_nodes(const ClusterPB& cluster, std::string* err, bool check_master_num);
+    bool validate_nodes(const ClusterPB& cluster, std::string* err, bool check_master_num,
+                        std::string_view creating_instance_id);
 
     /**
      * Validates the counts of master and follower nodes for SQL clusters.
@@ -197,6 +226,10 @@ public:
      */
     bool is_instance_id_registered(const std::string& instance_id);
 
+    // Commit the instance update and publish its local cache entries before returning success.
+    TxnErrorCode commit_and_refresh(Transaction& txn, const std::string& instance_id,
+                                    const InstanceInfoPB& instance);
+
     /**
      * Refreshes the cache of given instance. This process removes the instance in cache
      * and then replaces it with persisted instance state read from underlying KV storage.
@@ -224,6 +257,18 @@ public:
                                           std::string* source_instance_id,
                                           Versionstamp* source_snapshot_version);
 
+    static bool matches_cloud_unique_id(const NodeInfoPB& node, std::string_view id);
+    static bool accepts_cloud_unique_id(const InstanceInfoPB& instance, std::string_view id,
+                                        bool require_registration);
+
+    // Grace starts before the ownership scan, not at commit or reply. Zero means no overlap.
+    // Once the requested IDs are persisted, notify all target instances even if a local
+    // cache reload fails. Validation and commit failures leave instances_to_notify empty.
+    std::pair<MetaServiceCode, std::string> rotate_cloud_unique_id(
+            const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes, int64_t grace_period_seconds,
+            std::vector<RotateCloudUniqueIdNodeResult>* result,
+            std::vector<std::string>* instances_to_notify);
+
     std::pair<MetaServiceCode, std::string> validate_sub_clusters(
             const std::vector<std::string>& check_clusters,
             const std::vector<ClusterPB>& clusters_in_instance);
@@ -233,6 +278,9 @@ private:
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
+    // Serialize KV reads or commits through cache publication. Readers only take mtx_.
+    // Lock order: refresh_mtx_ -> mtx_.
+    bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;

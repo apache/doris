@@ -1,15 +1,21 @@
 name: Assign Reviewer Candidates
 
 on:
-  pull_request_target:
-    types: [labeled]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to classify without changing assignees, comments or labels
+        required: true
+        type: string
 
 permissions:
   contents: read
   pull-requests: read
 
-# Keep every pending label event and serialize reviewer-assignment runs.
-# A new labeled event has a new run ID, even when reviewers-assigned already exists.
+# Keep every pending command and serialize reviewer-assignment runs.
+# A new comment has a new run ID, even when reviewers-assigned already exists.
 concurrency:
   group: reviewer-assignment-${{ github.repository }}
   cancel-in-progress: false
@@ -17,17 +23,19 @@ concurrency:
 
 jobs:
   select:
-    if: github.event.label.name == 'need-reviewers' && github.event.pull_request.state == 'open'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request != null && github.event.comment.body == '/assign-reviewers')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
       contents: read
       pull-requests: read
     steps:
-      # pull_request_target defaults to trusted base code. Never check out the PR head.
+      # Comment events use trusted default-branch code. Never check out the PR head.
       - name: Checkout trusted routing tools
         timeout-minutes: 2
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -40,7 +48,7 @@ jobs:
         run: |
           python3 tools/reviewer-routing/routing_config.py --check
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-            -s .github/scripts -p test_reviewer_assignment.py
+            -s .github/scripts -p 'test_reviewer_assignment*.py'
 
       - name: Prepare authoritative PR data
         id: prepare
@@ -232,33 +240,10 @@ jobs:
         if: steps.prepare.outputs.reuse_selection != 'true'
         timeout-minutes: 9
         run: |
-          set -euo pipefail
-          "$CODEX_ASSIGNMENT_BIN" --version > "$RUNNER_TEMP/reviewer-assignment-codex.version"
-          codex_started=$SECONDS
-          set +e
-          timeout --signal=TERM --kill-after=20s 480s \
-            env -u GH_TOKEN -u GITHUB_TOKEN -u OSS_AK -u OSS_SK \
-              -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-              PYTHONDONTWRITEBYTECODE=1 \
-              "$CODEX_ASSIGNMENT_BIN" exec --skip-git-repo-check --json \
-              --cd "$ASSIGNMENT_WORKSPACE" --sandbox read-only --color never \
-              --model gpt-6.1-sol --config 'model_reasoning_effort="medium"' \
-              --output-schema "$ASSIGNMENT_WORKSPACE/schema.json" \
-              --output-last-message "$ASSIGNMENT_WORKSPACE/module-selection.json" \
-              - < "$ASSIGNMENT_WORKSPACE/prompt.txt" \
-              > "$RUNNER_TEMP/reviewer-assignment-codex.jsonl" \
-              2> "$RUNNER_TEMP/reviewer-assignment-codex.stderr"
-          codex_status=$?
-          set -e
-          printf 'elapsed_seconds=%s\nexit_code=%s\n' \
-            "$((SECONDS - codex_started))" "$codex_status" >> "$GITHUB_OUTPUT"
-          if [ "$codex_status" -ne 0 ]; then
-            echo "::error::Codex reviewer selection failed with exit status $codex_status. No GitHub writes were attempted."
-            jq -r 'select(.type == "turn.failed" or .type == "error") |
-              .error.message // .message // empty' \
-              "$RUNNER_TEMP/reviewer-assignment-codex.jsonl" | tail -n 2 || true
-            exit "$codex_status"
-          fi
+          python3 .github/scripts/reviewer_assignment_model.py \
+            --workspace "$ASSIGNMENT_WORKSPACE" \
+            --codex "$CODEX_ASSIGNMENT_BIN" \
+            --output-dir "$RUNNER_TEMP"
 
       - name: Summarize Codex usage
         if: always()
@@ -279,7 +264,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-usage
           path: ${{ runner.temp }}/reviewer-assignment-metrics/usage.json
@@ -359,7 +344,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-diagnostics-select-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reviewer-assignment-diagnostics/
@@ -368,7 +353,7 @@ jobs:
 
       - name: Publish the validated assignment plan
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-plan
           path: |
@@ -379,6 +364,7 @@ jobs:
 
   assign:
     needs: select
+    if: github.event_name == 'issue_comment'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -388,7 +374,7 @@ jobs:
     steps:
       - name: Checkout trusted assignment helper
         timeout-minutes: 2
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -397,7 +383,7 @@ jobs:
 
       - name: Download the validated assignment plan
         timeout-minutes: 2
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: reviewer-assignment-plan
           path: ${{ runner.temp }}/reviewer-assignment-plan
@@ -415,7 +401,7 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: reviewer-assignment-diagnostics-assign-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reviewer-assignment-diagnostics/github/*.json

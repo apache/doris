@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -53,6 +54,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
@@ -61,12 +63,17 @@ import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.ManifestReaderAccess;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RewriteManifests;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaAwareDataTableScan;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.StructLike;
@@ -82,6 +89,7 @@ import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
@@ -116,16 +124,20 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -135,6 +147,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -150,6 +163,240 @@ public class IcebergScanPlanProviderTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    public void selectFeSplitSizeRetainsLegacySizeForDeleteFilesAndUnsupportedFormats() throws Exception {
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        DataFile file = dataFile(table.spec(), "s3://b/db/t1/data.parquet", 96L << 20, null, null);
+        table.newAppend().appendFile(file).commit();
+        DeleteFile deletion = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPath("s3://b/db/t1/delete.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(100).withRecordCount(1).build();
+        table.newRowDelta().addDeletes(deletion).commit();
+        try (org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+                table.newScan().planFiles()) {
+            org.apache.iceberg.FileScanTask task = tasks.iterator().next();
+            Assertions.assertFalse(task.deletes().isEmpty());
+            Assertions.assertEquals(16L << 20,
+                    IcebergScanPlanProvider.selectFeSplitSize(task, 16L << 20, 64L << 20));
+        }
+        Table avro = createTable("avro_table", SCHEMA, PartitionSpec.unpartitioned());
+        avro.newAppend().appendFile(DataFiles.builder(avro.spec()).withPath("s3://b/db/a.avro")
+                .withFormat(FileFormat.AVRO).withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        try (org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+                avro.newScan().planFiles()) {
+            Assertions.assertEquals(16L << 20,
+                    IcebergScanPlanProvider.selectFeSplitSize(tasks.iterator().next(), 16L << 20, 64L << 20));
+        }
+    }
+
+    @Test
+    public void coarseSizesOverrideLegacySplitSizeInSynchronousAndStreamingPlans() throws Exception {
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/big.parquet", 96 * mb,
+                null, null)).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorSession session = new FakeScanSession("UTC", Map.of(
+                "file_split_size", Long.toString(16 * mb), "enable_external_scan_task_reuse", "true"))
+                .withScope(new TestStatementScope());
+        ConnectorScanRequest request = ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "t1"), Collections.emptyList()).coarseSplitSize(64 * mb).build();
+        List<ConnectorScanRange> synchronous = provider.planScan(session, request);
+        List<ConnectorScanRange> streaming = new ArrayList<>();
+        try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
+            while (source.hasNext()) {
+                streaming.add(source.next());
+            }
+        }
+        List<ConnectorScanRange> smaller = provider.planScan(session, ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "t1"), Collections.emptyList()).coarseSplitSize(32 * mb).build());
+        Assertions.assertEquals(3, smaller.size());
+        Assertions.assertSame(synchronous, provider.planScan(session, request));
+        for (List<ConnectorScanRange> ranges : Arrays.asList(synchronous, streaming)) {
+            Assertions.assertEquals(2, ranges.size());
+            Assertions.assertEquals(64 * mb, ranges.get(0).getLength());
+            Assertions.assertEquals(64 * mb, ranges.get(0).getTargetSplitSize());
+            Assertions.assertEquals(64 * mb, ranges.get(1).getStart());
+            Assertions.assertEquals(32 * mb, ranges.get(1).getLength());
+            Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+        }
+    }
+
+    @Test
+    public void coarseSplitsKeepSmallParquetFilesWithStoredOffsetsWhole() throws Exception {
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 32 * mb;
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data.parquet", fileSize,
+                List.of(4L, 16 * mb), null)).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t1");
+
+        ConnectorScanRequest coarse = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .coarseSplitSize(64 * mb).build();
+        for (List<ConnectorScanRange> ranges : List.of(
+                provider.planScan(session, coarse), drain(provider.streamSplits(session, coarse)))) {
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(0, ranges.get(0).getStart());
+            Assertions.assertEquals(fileSize, ranges.get(0).getLength());
+            Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+        }
+
+        for (long coarseSize : new long[] {0, 16 * mb}) {
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .coarseSplitSize(coarseSize).build();
+            assertStoredParquetSplitRanges(provider.planScan(session, request), 16 * mb, fileSize);
+            assertStoredParquetSplitRanges(drain(provider.streamSplits(session, request)), 16 * mb, fileSize);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void coarseSplitsKeepEncryptedParquetStoredOffsets(boolean streaming) throws Exception {
+        Table table = createTable("encrypted_offsets", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 96 * mb;
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/encrypted.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fileSize).withRecordCount(4)
+                .withSplitOffsets(List.of(4L, 48 * mb))
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata())).build()).commit();
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "encrypted_offsets"), List.of()).coarseSplitSize(512 * mb).build();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            List<ConnectorScanRange> ranges = streaming
+                    ? drain(provider.streamSplits(session, request)) : provider.planScan(session, request);
+            assertStoredParquetSplitRanges(ranges, 48 * mb, fileSize);
+            for (ConnectorScanRange range : ranges) {
+                TTableFormatFileDesc desc = new TTableFormatFileDesc();
+                range.populateRangeParams(desc, new TFileRangeDesc());
+                Assertions.assertTrue(desc.getIcebergParams().isSetEncryptionInfo());
+            }
+        }
+    }
+
+    private static void assertStoredParquetSplitRanges(List<ConnectorScanRange> ranges,
+            long secondOffset, long fileSize) {
+        // The first row group starts after the four-byte Parquet magic prefix.
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(4L, ranges.get(0).getStart());
+        Assertions.assertEquals(secondOffset - 4, ranges.get(0).getLength());
+        Assertions.assertEquals(secondOffset, ranges.get(1).getStart());
+        Assertions.assertEquals(fileSize - secondOffset, ranges.get(1).getLength());
+    }
+
+    @Test
+    public void avroSplitCountIsBoundedWithAndWithoutSdkOffsets() throws Exception {
+        long mb = 1024L * 1024L;
+        for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), List.of(64L, 256 * mb, 768 * mb))) {
+            Table table = createTable("bounded_avro_" + offsets.size(), SCHEMA, PartitionSpec.unpartitioned());
+            DataFiles.Builder file = DataFiles.builder(table.spec()).withPath("s3://b/db/bounded.avro")
+                    .withFormat(FileFormat.AVRO).withFileSizeInBytes(1024 * mb).withRecordCount(100);
+            if (!offsets.isEmpty()) {
+                file.withSplitOffsets(offsets);
+            }
+            table.newAppend().appendFile(file.build()).commit();
+            for (IcebergScanPlanProvider provider : Arrays.asList(
+                    new IcebergScanPlanProvider(IcebergCatalogProperties.of(Map.of()), opsReturning(table)),
+                    manifestProvider(manifestCacheProps(), table, new IcebergManifestCache()))) {
+                for (long target : new long[] {64 * mb, 768 * mb, 2048 * mb}) {
+                    ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", "" + target));
+                    ConnectorScanRequest request = ConnectorScanRequest.builder(
+                            new IcebergTableHandle("db1", "bounded_avro_" + offsets.size()), List.of()).backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                    List<ConnectorScanRange> synchronous = provider.planScan(session, request);
+                    List<ConnectorScanRange> streaming = drain(provider.streamSplits(session, request));
+                    for (List<ConnectorScanRange> ranges : Arrays.asList(synchronous, streaming)) {
+                        Assertions.assertTrue(ranges.size() >= 1 && ranges.size() <= 2,
+                                "Avro prefix traversal must be bounded independently of SDK offsets");
+                        if (!offsets.isEmpty()) {
+                            Assertions.assertEquals(1, ranges.size());
+                        } else if (target < 1024 * mb) {
+                            Assertions.assertEquals(2, ranges.size());
+                        }
+                        // Manifest planning uses its table-size heuristic instead of the explicit
+                        // file_split_size; both it and streaming must obey the same per-file cap.
+                        long end = 0;
+                        for (ConnectorScanRange range : ranges) {
+                            Assertions.assertEquals(end, range.getStart());
+                            end += range.getLength();
+                        }
+                        Assertions.assertEquals(1024 * mb, end);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void coarseSizeRetainsMaxFileSplitNumInSdkAndManifestPlans() {
+        long mb = 1024L * 1024L;
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/big.parquet",
+                2048 * mb, null, null)).commit();
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("max_file_split_num", "1"));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "t1"), Collections.emptyList()).coarseSplitSize(512 * mb).build();
+        for (IcebergScanPlanProvider provider : Arrays.asList(
+                new IcebergScanPlanProvider(IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table)),
+                manifestProvider(manifestCacheProps(), table, new IcebergManifestCache()))) {
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(0, ranges.get(0).getStart());
+            Assertions.assertEquals(2048 * mb, ranges.get(0).getLength());
+            Assertions.assertEquals(2048 * mb, ranges.get(0).getTargetSplitSize());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void boundedManifestStreamingPreservesCoarseSplits(boolean cached, boolean withDelete) throws IOException {
+        long mb = 1024L * 1024L;
+        Table table = createTable("coarse_manifests", SCHEMA, PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        for (FileFormat format : Arrays.asList(FileFormat.PARQUET, FileFormat.ORC)) {
+            table.newFastAppend().appendFile(dataFile(table.spec(), "/d/coarse." + format.name().toLowerCase(
+                    java.util.Locale.ROOT), 96 * mb, null, null, format)).commit();
+        }
+        if (withDelete) {
+            Map<Integer, ByteBuffer> deleteBounds = Map.of(MetadataColumns.DELETE_FILE_PATH.fieldId(),
+                    Conversions.toByteBuffer(Types.StringType.get(), "/d/coarse.parquet"));
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("/d/coarse_delete.parquet").withFormat(FileFormat.PARQUET)
+                    .withReferencedDataFile("/d/coarse.parquet").withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1L, null, null, null, null, deleteBounds, deleteBounds)).build()).commit();
+        }
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cached ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), context, cache);
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "coarse_manifests"))
+                .coarseSplitSize(64 * mb).build();
+        try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
+            source.onMoreSplitsRequested();
+            List<ConnectorScanRange> ranges = drain(source);
+            Assertions.assertEquals(withDelete ? 8 : 4, ranges.size());
+            for (ConnectorScanRange range : ranges) {
+                boolean hasDelete = withDelete && range.getPath().get().endsWith("coarse.parquet");
+                Assertions.assertEquals((hasDelete ? 16 : 64) * mb, range.getTargetSplitSize());
+                Assertions.assertEquals(hasDelete ? 1 : 0, deleteCount(range));
+                Assertions.assertEquals(!hasDelete, range.supportsBeSplitRefinement());
+            }
+        }
+        Assertions.assertTrue(context.metadataSubmissions.get() > 0,
+                "coarse splitting must retain bounded manifest scheduling");
+        int expectedEntries = withDelete ? 3 : 2;
+        Assertions.assertEquals(cached ? expectedEntries : 0, cache.size());
+    }
 
     @Test
     public void scanReuseNamespaceUsesConnectorType() {
@@ -168,14 +415,7 @@ public class IcebergScanPlanProviderTest {
     @Test
     public void encryptedFileMetadataReachesEverySplitWithoutAffectingPlainFiles() {
         Table table = createTable("file_keys", SCHEMA, PartitionSpec.unpartitioned());
-        // StandardKeyMetadata v1: a 16-byte key, a one-byte AAD, and no file length.
-        byte[] metadata = new byte[22];
-        metadata[0] = 1;
-        metadata[1] = 32;
-        Arrays.fill(metadata, 2, 18, (byte) 7);
-        metadata[18] = 2;
-        metadata[19] = 2;
-        metadata[20] = 9;
+        byte[] metadata = testKeyMetadata();
         DataFile encrypted = DataFiles.builder(table.spec()).withPath("s3://bucket/encrypted.parquet")
                 .withFileSizeInBytes(96L << 20).withRecordCount(4).withFormat("parquet")
                 .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
@@ -187,10 +427,14 @@ public class IcebergScanPlanProviderTest {
         table.newAppend().appendFile(encrypted)
                 .appendFile(dataFile(table.spec(), "s3://bucket/plain.parquet", 512, null, null))
                 .appendFile(other).commit();
-        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
-                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
-        List<ConnectorScanRange> ranges = provider.planScan(null,
-                ConnectorScanRequest.builder(new IcebergTableHandle("db1", "file_keys"), List.of()).build());
+        List<ConnectorScanRange> ranges;
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            ranges = provider.planScan(null,
+                    ConnectorScanRequest.builder(new IcebergTableHandle("db1", "file_keys"), List.of()).build());
+        }
         int encryptedSplits = 0;
         for (ConnectorScanRange range : ranges) {
             TTableFormatFileDesc desc = new TTableFormatFileDesc();
@@ -208,6 +452,18 @@ public class IcebergScanPlanProviderTest {
             }
         }
         Assertions.assertTrue(encryptedSplits > 2);
+    }
+
+    private static byte[] testKeyMetadata() {
+        // StandardKeyMetadata v1: a synthetic 16-byte key, a one-byte AAD, and no file length.
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 7);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        return metadata;
     }
 
     @Test
@@ -262,6 +518,17 @@ public class IcebergScanPlanProviderTest {
                         .withReferencedDataFile("s3://bucket/data.parquet");
             }
             DeleteFile delete = builder.build();
+            if (format == FileFormat.PUFFIN || format == FileFormat.AVRO) {
+                TIcebergDeleteFileDesc encoded = provider().convertDelete(delete, UnaryOperator.identity()).toThrift();
+                Assertions.assertTrue(encoded.isSetEncryptionInfo());
+                if (format == FileFormat.PUFFIN) {
+                    Assertions.assertEquals(16L, encoded.getContentOffset());
+                    Assertions.assertEquals(64L, encoded.getContentSizeInBytes());
+                } else {
+                    Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, encoded.getFileFormat());
+                }
+                continue;
+            }
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> provider().convertDelete(delete, UnaryOperator.identity()));
             Assertions.assertEquals("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]", error.getMessage());
@@ -271,7 +538,7 @@ public class IcebergScanPlanProviderTest {
                 .withFileSizeInBytes(100).withRecordCount(1)
                 .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
         Table withDeletes = tableWithPositionDelete(delete);
-        List<ConnectorScanRange> ranges = planPositionDeletes(withDeletes, Collections.emptyList());
+        List<ConnectorScanRange> ranges = planEncryptedPositionDeletes(withDeletes);
         Assertions.assertFalse(ranges.isEmpty());
         for (ConnectorScanRange range : ranges) {
             TTableFormatFileDesc desc = new TTableFormatFileDesc();
@@ -292,6 +559,160 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals("Iceberg encryption [COUNT_READ_UNAVAILABLE]", error.getMessage());
     }
 
+    @ParameterizedTest
+    @CsvSource({"PARQUET,false,false", "PARQUET,true,false", "PUFFIN,false,false", "PUFFIN,true,false",
+            "PARQUET,false,true", "PARQUET,true,true", "PUFFIN,false,true", "PUFFIN,true,true"})
+    public void orcDataWithEncryptedDeletesRetainsItsPhysicalReader(FileFormat deleteFormat,
+            boolean streaming, boolean encryptedData) throws Exception {
+        Table table = createTable("orc_encrypted_deletes", SCHEMA, PartitionSpec.unpartitioned(),
+                Map.of("format-version", deleteFormat == FileFormat.PUFFIN ? "3" : "2"));
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 13);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        String dataPath = "s3://bucket/data.orc";
+        DataFiles.Builder data = DataFiles.builder(table.spec()).withPath(dataPath).withFormat(FileFormat.ORC)
+                .withFileSizeInBytes(100).withRecordCount(4);
+        if (encryptedData) {
+            data.withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+        }
+        table.newAppend().appendFile(data.build()).commit();
+        FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPath("s3://bucket/delete." + deleteFormat.name().toLowerCase(Locale.ROOT))
+                .withFormat(deleteFormat).withFileSizeInBytes(100).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+        if (deleteFormat == FileFormat.PUFFIN) {
+            delete.withReferencedDataFile(dataPath).withContentOffset(4L).withContentSizeInBytes(40L);
+        }
+        table.newRowDelta().addDeletes(delete.build()).commit();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new IcebergTableHandle("db1", "orc_encrypted_deletes"), List.of()).build();
+            org.junit.jupiter.api.function.ThrowingSupplier<List<ConnectorScanRange>> plan = () -> {
+                if (!streaming) {
+                    return provider.planScan(emptySession(), request);
+                }
+                try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                    return drain(source);
+                }
+            };
+            if (encryptedData) {
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class, plan::get);
+                Assertions.assertTrue(failure.getMessage().contains("UNSUPPORTED_FILE_FORMAT"));
+                return;
+            }
+            List<ConnectorScanRange> ranges = Assertions.assertDoesNotThrow(plan);
+            Assertions.assertEquals(1, ranges.size());
+            TFileRangeDesc range = populate(ranges.get(0));
+            Assertions.assertEquals(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, range.getFormatType());
+            Assertions.assertFalse(range.getTableFormatParams().getIcebergParams().isSetEncryptionInfo());
+            Assertions.assertTrue(range.getTableFormatParams().getIcebergParams()
+                    .getDeleteFiles().get(0).isSetEncryptionInfo());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"AVRO,false", "AVRO,true", "PARQUET,false", "PARQUET,true", "PUFFIN,false", "PUFFIN,true"})
+    public void avroEncryptionKeepsItsPhysicalFormatAndIndependentKeys(FileFormat deleteFormat,
+            boolean streaming) throws Exception {
+        for (int mode = 0; mode < 4; mode++) {
+            Table table = createTable("avro_encryption_" + mode, SCHEMA, PartitionSpec.unpartitioned(),
+                    Map.of("format-version", deleteFormat == FileFormat.PUFFIN ? "3" : "2"));
+            // Synthetic StandardKeyMetadata V1 with distinct data and delete keys/AADs.
+            byte[] metadata = new byte[22];
+            metadata[0] = 1;
+            metadata[1] = 32;
+            Arrays.fill(metadata, 2, 18, (byte) 7);
+            metadata[18] = 2;
+            metadata[19] = 2;
+            metadata[20] = 9;
+            byte[] deleteMetadata = metadata.clone();
+            Arrays.fill(deleteMetadata, 2, 18, (byte) 13);
+            deleteMetadata[20] = 11;
+            String path = "s3://bucket/data.avro";
+            DataFiles.Builder data = DataFiles.builder(table.spec()).withPath(path).withFormat(FileFormat.AVRO)
+                    .withFileSizeInBytes(100).withRecordCount(4);
+            if ((mode & 1) != 0) {
+                data.withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+            }
+            table.newAppend().appendFile(data.build()).commit();
+            FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("s3://bucket/delete." + deleteFormat.name().toLowerCase(Locale.ROOT))
+                    .withFormat(deleteFormat).withFileSizeInBytes(100).withRecordCount(1);
+            if ((mode & 2) != 0) {
+                delete.withEncryptionKeyMetadata(ByteBuffer.wrap(deleteMetadata));
+            }
+            if (deleteFormat == FileFormat.PUFFIN) {
+                delete.withReferencedDataFile(path).withContentOffset(4L).withContentSizeInBytes(40L);
+            }
+            table.newRowDelta().addDeletes(delete.build()).commit();
+            try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                        IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                        opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+                ConnectorScanRequest request = ConnectorScanRequest.builder(
+                        new IcebergTableHandle("db1", "avro_encryption_" + mode), List.of())
+                        .backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                List<ConnectorScanRange> ranges;
+                if (streaming) {
+                    try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                        ranges = drain(source);
+                    }
+                } else {
+                    ranges = provider.planScan(emptySession(), request);
+                }
+                Assertions.assertEquals(1, ranges.size());
+                TFileRangeDesc range = populate(ranges.get(0));
+                Assertions.assertEquals(mode == 0 ? TFileFormatType.FORMAT_AVRO
+                        : TFileFormatType.FORMAT_AVRO_ENCRYPTED, range.getFormatType());
+                org.apache.doris.thrift.TIcebergFileDesc iceberg = range.getTableFormatParams().getIcebergParams();
+                Assertions.assertEquals((mode & 1) != 0, iceberg.isSetEncryptionInfo());
+                TIcebergDeleteFileDesc encoded = iceberg.getDeleteFiles().get(0);
+                Assertions.assertEquals((mode & 2) != 0, encoded.isSetEncryptionInfo());
+                if ((mode & 1) != 0) {
+                    Assertions.assertArrayEquals(new byte[] {9}, iceberg.getEncryptionInfo().getAadPrefix());
+                }
+                if ((mode & 2) != 0) {
+                    Assertions.assertArrayEquals(new byte[] {11}, encoded.getEncryptionInfo().getAadPrefix());
+                    Assertions.assertEquals((byte) 13, encoded.getEncryptionInfo().getKey()[0]);
+                }
+                Assertions.assertEquals(-1L, range.getTableFormatParams().getTableLevelRowCount());
+            }
+        }
+    }
+
+    @Test
+    public void encryptedAvroPositionSystemTableKeepsItsProtectedPhysicalMarker() {
+        Table table = createTable("encrypted_avro_position_system", SCHEMA, PartitionSpec.unpartitioned());
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 13);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        DeleteFile delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPath("s3://bucket/delete.avro").withFormat(FileFormat.AVRO)
+                .withFileSizeInBytes(100).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
+        List<ConnectorScanRange> ranges = planEncryptedPositionDeletes(tableWithPositionDelete(delete));
+        Assertions.assertFalse(ranges.isEmpty());
+        for (ConnectorScanRange scan : ranges) {
+            TFileRangeDesc range = populate(scan);
+            Assertions.assertEquals(TFileFormatType.FORMAT_AVRO_ENCRYPTED, range.getFormatType());
+            TIcebergDeleteFileDesc file = range.getTableFormatParams().getIcebergParams().getDeleteFiles().get(0);
+            Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, file.getFileFormat());
+            Assertions.assertTrue(file.isSetEncryptionInfo());
+            Assertions.assertEquals((byte) 13, file.getEncryptionInfo().getKey()[0]);
+        }
+    }
+
     @Test
     public void malformedEncryptedDeleteMetadataCannotBecomePlaintext() {
         for (boolean equality : new boolean[] {false, true}) {
@@ -308,7 +729,7 @@ public class IcebergScanPlanProviderTest {
             if (!equality) {
                 Table withDeletes = tableWithPositionDelete(delete);
                 Assertions.assertThrows(IllegalArgumentException.class,
-                        () -> planPositionDeletes(withDeletes, Collections.emptyList()));
+                        () -> planEncryptedPositionDeletes(withDeletes));
                 IcebergScanPlanProvider countProvider = new IcebergScanPlanProvider(
                         IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(withDeletes));
                 ConnectorSession countSession = new FakeScanSession("UTC",
@@ -373,8 +794,14 @@ public class IcebergScanPlanProviderTest {
         if (cached) {
             Assertions.assertTrue(cache.size() > 0, "must exercise the manifest-cache planner");
             if (manifestConcurrency == 1) {
-                // Parallel loads may finish speculatively; serial loading makes the stop position exact.
-                Assertions.assertEquals(2, cache.size(), "must stop before reading the tail manifest");
+                // The encrypted descriptor is statement-owned and cannot count as a retained entry.
+                // Probe the plaintext tail directly to prove serial planning stops before loading it.
+                List<ManifestFile> manifests = table.currentSnapshot().dataManifests(table.io());
+                Assertions.assertNotNull(cache.getCachedManifestValue(manifests.get(0), null));
+                Assertions.assertNull(cache.getCachedManifestValue(manifests.get(1), null));
+                Assertions.assertNull(cache.getCachedManifestValue(manifests.get(2), null),
+                        "must stop before reading the tail manifest");
+                Assertions.assertEquals(1, cache.size());
             }
         } else {
             Assertions.assertTrue(encryptedConsumed.get());
@@ -959,7 +1386,7 @@ public class IcebergScanPlanProviderTest {
                 () -> provider.planScan(session, ConnectorScanRequest.builder(handle,
                         Collections.singletonList(new IcebergColumnHandle("_file", -1))).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -1863,7 +2290,7 @@ public class IcebergScanPlanProviderTest {
                 () -> provider.planScan(session, ConnectorScanRequest.builder(
                         new IcebergTableHandle("db1", "t1"), columns).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -1908,7 +2335,7 @@ public class IcebergScanPlanProviderTest {
                         ConnectorScanRequest.builder(new IcebergTableHandle("db1", "stream_metadata"), columns)
                                 .filter(Optional.empty()).limit(-1L).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -2761,6 +3188,12 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(2, carrier.size(), "the dropped equality key must stay resolvable: " + carrier);
         Assertions.assertEquals(keyId, carrier.get(1).fieldId());
         Assertions.assertEquals("k", carrier.get(1).name());
+
+        List<ConnectorScanRange> ranges = providerOver(table).planScan(null,
+                ConnectorScanRequest.builder(
+                        new IcebergTableHandle("db1", "reused_schema_id_expired_parent"),
+                        List.of(new IcebergColumnHandle("id", 1))).build());
+        Assertions.assertEquals(1, ranges.stream().mapToInt(IcebergScanPlanProviderTest::deleteCount).sum());
     }
 
     @Test
@@ -2847,6 +3280,136 @@ public class IcebergScanPlanProviderTest {
                             throw new UnsupportedOperationException(method.getName());
                     }
                 });
+    }
+
+    @Test
+    public void loadsHistoricalEqualityKeySnapshotsOnlyWhenNeeded() {
+        NestedField recentKey = Types.NestedField.optional(2, "recent_key", Types.IntegerType.get());
+        NestedField olderKey = Types.NestedField.optional(3, "older_key", Types.IntegerType.get());
+        NestedField secondOlderKey = Types.NestedField.optional(4, "second_older_key", Types.IntegerType.get());
+        Schema older = new Schema(1, List.of(olderKey, secondOlderKey));
+        Schema recent = new Schema(2, List.of(recentKey));
+        Snapshot scanSnapshot = snapshotOf(200L, 100L, recent);
+        Table delegate = tableWithHistory(List.of(older, recent), scanSnapshot, snapshotOf(100L, null, older));
+        AtomicInteger snapshotLoads = new AtomicInteger();
+        Table table = (Table) Proxy.newProxyInstance(Table.class.getClassLoader(), new Class<?>[] {Table.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("snapshot")) {
+                        snapshotLoads.incrementAndGet();
+                    }
+                    return invoke(method, delegate, args);
+                });
+        IcebergScanPlanProvider.PerFileScratch scratch = new IcebergScanPlanProvider.PerFileScratch();
+
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
+        Assertions.assertEquals(0, snapshotLoads.get());
+        Assertions.assertEquals(olderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 3));
+        Assertions.assertEquals(1, snapshotLoads.get());
+        Assertions.assertEquals(secondOlderKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 4));
+        Assertions.assertEquals(recentKey, scratch.findHistoricalEqualityKey(table, scanSnapshot, 2));
+        Assertions.assertEquals(1, snapshotLoads.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,false", "true,true,true", "true,false,true", "false,true,false"})
+    public void checksNanosecondEqualityKeyTypesOnApplicableTasks(boolean nanos, boolean withZone, boolean dropped)
+            throws IOException {
+        Type keyType = nanos
+                ? (withZone ? Types.TimestampNanoType.withZone() : Types.TimestampNanoType.withoutZone())
+                : Types.TimestampType.withZone();
+        NestedField timestampKey = Types.NestedField.optional(3, "ts", keyType);
+        NestedField timestampColumn = dropped ? Types.NestedField.required(5, "payload", Types.StructType.of(
+                timestampKey, Types.NestedField.optional(6, "retained", Types.IntegerType.get()))) : timestampKey;
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "p", Types.IntegerType.get()),
+                timestampColumn,
+                Types.NestedField.optional(4, "old_id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createTable("nanosecond_equality_key", schema, spec,
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "3"));
+        int timestampFieldId = table.schema().findField(dropped ? "payload.ts" : "ts").fieldId();
+        int oldIdFieldId = table.schema().findField("old_id").fieldId();
+        String root = "s3://b/db/nanosecond_equality_key";
+        String affectedDataPath = root + "/p=2/data.parquet";
+        String deletePath = root + "/p=2/delete.parquet";
+        table.newAppend()
+                .appendFile(dataFile(spec, root + "/p=1/data.parquet", 1024, null, "p=1"))
+                .appendFile(dataFile(spec, affectedDataPath, 1024, null, "p=2"))
+                .commit();
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec)
+                .ofEqualityDeletes(oldIdFieldId, timestampFieldId)
+                .withPartitionPath("p=2")
+                .withPath(deletePath)
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(128L)
+                .withRecordCount(1L)
+                .build()).commit();
+        if (dropped) {
+            table.updateSchema().deleteColumn("old_id").deleteColumn("payload.ts").commit();
+        }
+
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "nanosecond_equality_key");
+        List<ConnectorColumnHandle> columns = List.of(new IcebergColumnHandle("id", 1));
+        List<ConnectorScanRange> pruned = provider.planScan(null, ConnectorScanRequest.builder(handle, columns)
+                .filter(Optional.of(eqInt("p", 1))).build());
+        Assertions.assertEquals(1, pruned.size());
+        Assertions.assertEquals(0, deleteCount(pruned.get(0)));
+
+        ConnectorScanRequest affected = ConnectorScanRequest.builder(handle, columns)
+                .filter(Optional.of(eqInt("p", 2))).build();
+        if (nanos && withZone) {
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, affected));
+            Assertions.assertTrue(failure.getMessage().contains("equality deletes on timestamptz_ns"));
+            Assertions.assertTrue(failure.getMessage().contains("field ID " + timestampFieldId));
+            Assertions.assertTrue(failure.getMessage().contains(affectedDataPath));
+            Assertions.assertTrue(failure.getMessage().contains(deletePath));
+
+            ConnectorScanRequest count = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .countPushdown(true).build();
+            DorisConnectorException countFailure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(null, count));
+            Assertions.assertTrue(countFailure.getMessage().contains("equality deletes on timestamptz_ns"));
+
+            try (ConnectorSplitSource source = provider.streamSplits(null, affected)) {
+                DorisConnectorException streamFailure = Assertions.assertThrows(DorisConnectorException.class,
+                        source::hasNext);
+                Assertions.assertTrue(streamFailure.getMessage().contains("equality deletes on timestamptz_ns"));
+            }
+        } else {
+            List<ConnectorScanRange> ranges = provider.planScan(null, affected);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(1, deleteCount(ranges.get(0)));
+        }
+    }
+
+    @Test
+    public void allowsHistoricalIntegerKeyBesideAnAbandonedZonedNanosecondType() {
+        Schema unknown = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "old_key", Types.UnknownType.get()));
+        Table table = createTable("abandoned_zoned_nanos_key", unknown, PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "3"));
+        publishSchema(table, new Schema(unknown.findField("id"),
+                Types.NestedField.optional(2, "old_key", Types.TimestampNanoType.withZone())), 2);
+        publishSchema(table, unknown, 2);
+        publishSchema(table, new Schema(unknown.findField("id"),
+                Types.NestedField.optional(2, "old_key", Types.IntegerType.get())), 2);
+
+        table.newAppend().appendFile(dataFile(table.spec(),
+                "s3://b/db/abandoned_zoned_nanos_key/data.parquet", 1024, null, null)).commit();
+        int keyId = table.schema().findField("old_key").fieldId();
+        table.newRowDelta().addDeletes(equalityDeleteFile(
+                "s3://b/db/abandoned_zoned_nanos_key/delete.parquet", FileFormat.PARQUET, keyId)).commit();
+        table.updateSchema().deleteColumn("old_key").commit();
+
+        List<ConnectorScanRange> ranges = providerOver(table).planScan(null, ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "abandoned_zoned_nanos_key"),
+                List.of(new IcebergColumnHandle("id", 1))).build());
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(1, deleteCount(ranges.get(0)));
     }
 
     @Test
@@ -3522,13 +4085,25 @@ public class IcebergScanPlanProviderTest {
         return rangeDesc;
     }
 
+    private static List<ConnectorScanRange> planEncryptedPositionDeletes(Table table) {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            return provider.planScan(new FakeScanSession("UTC", Collections.emptyMap()),
+                    ConnectorScanRequest.builder(IcebergTableHandle.forSystemTable(
+                            "db1", "t1", "position_deletes", -1L, null, -1L), List.of())
+                            .backendCapabilities(Collections.singleton("native-avro-reader")).build());
+        }
+    }
+
     private static List<ConnectorScanRange> planPositionDeletes(Table table, List<ConnectorColumnHandle> cols) {
         IcebergScanPlanProvider provider = new IcebergScanPlanProvider(IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
         return provider.planScan(new FakeScanSession("UTC", Collections.emptyMap()),
                 ConnectorScanRequest.builder(
                         IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
                         cols)
-                .build());
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build());
     }
 
     @Test
@@ -3617,17 +4192,75 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
-    public void planScanPositionDeletesRejectsAvroDeleteFile() {
-        // WHY: there is no native AVRO position-delete reader. Failing loud beats mis-routing the range to
-        // the parquet reader, which would fault or return garbage. Message text is pinned by upstream's own
-        // unit test (assertEquals, not contains). MUTATION: defaulting an unknown format to FORMAT_PARQUET
-        // -> no throw -> red.
+    public void positionDeleteAvroSplitCountIsBoundedIncludingStoredOffsets() {
+        long mb = 1024L * 1024L;
+        List<Long> storedOffsets = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            storedOffsets.add(64L + i * 64 * mb);
+        }
+        for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), storedOffsets)) {
+            FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                    .ofPositionDeletes().withPath("s3://b/db/t1/bounded-pos.avro").withFormat(FileFormat.AVRO)
+                    .withFileSizeInBytes(1024 * mb).withRecordCount(100);
+            if (!offsets.isEmpty()) {
+                builder.withSplitOffsets(offsets);
+            }
+            Table table = tableWithPositionDelete(builder.build());
+            for (long target : new long[] {64 * mb, 2048 * mb}) {
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                        IcebergCatalogProperties.of(Map.of()), opsReturning(table));
+                ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", "" + target));
+                ConnectorScanRequest request = ConnectorScanRequest.builder(
+                        IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
+                        Collections.emptyList()).backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                Assertions.assertEquals(-1, provider.streamingSplitEstimate(
+                        session, request.getTableHandle(), Optional.empty(), false));
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                Assertions.assertTrue(ranges.size() >= 1 && ranges.size() <= 2,
+                        "Avro metadata delete scans must share the data-file prefix traversal limit");
+                long end = 0;
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(end, range.getStart());
+                    end += range.getLength();
+                    TFileRangeDesc descriptor = new TFileRangeDesc();
+                    TTableFormatFileDesc format = new TTableFormatFileDesc();
+                    ((IcebergScanRange) range).populateRangeParams(format, descriptor);
+                    Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, descriptor.getFormatType());
+                }
+                Assertions.assertEquals(1024 * mb, end);
+                Assertions.assertEquals(offsets.isEmpty() && target < 1024 * mb ? 2 : 1, ranges.size());
+            }
+        }
+    }
+
+    @Test
+    public void positionDeleteParquetRetainsOffsetBasedSplits() {
+        long mb = 1024L * 1024L;
+        List<Long> offsets = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            offsets.add(64L + i * 64 * mb);
+        }
+        Table table = tableWithPositionDelete(FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                .ofPositionDeletes().withPath("s3://b/db/t1/offset-pos.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(1024 * mb).withRecordCount(100).withSplitOffsets(offsets).build());
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Map.of()), opsReturning(table));
+        List<ConnectorScanRange> ranges = provider.planScan(
+                new FakeScanSession("UTC", Map.of("file_split_size", "" + 2048 * mb)),
+                ConnectorScanRequest.builder(
+                        IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
+                        Collections.emptyList()).build());
+        Assertions.assertEquals(16, ranges.size());
+    }
+
+    @Test
+    public void planScanPositionDeletesPreservesAvroFileFormat() {
         Table table = tableWithPositionDelete(
                 positionDeleteFile("s3://b/db/t1/pos.avro", FileFormat.AVRO, null, null));
-
-        UnsupportedOperationException e = Assertions.assertThrows(UnsupportedOperationException.class,
-                () -> planPositionDeletes(table, Collections.emptyList()));
-        Assertions.assertEquals("Unsupported Iceberg position delete file format: AVRO", e.getMessage());
+        TFileRangeDesc range = positionDeleteRangeDesc(planPositionDeletes(table, Collections.emptyList()));
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, range.getFormatType());
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO,
+                range.getTableFormatParams().getIcebergParams().getDeleteFiles().get(0).getFileFormat());
     }
 
     @Test
@@ -4156,6 +4789,44 @@ public class IcebergScanPlanProviderTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void countCapabilityCannotReuseSdkManifestBytesAfterAccessIsRevoked(boolean encryptedDelete) {
+        Table table = createTable("count_cache_authorization", SCHEMA, PartitionSpec.unpartitioned());
+        DataFiles.Builder data = DataFiles.builder(table.spec()).withPath("s3://bucket/data.parquet")
+                .withFormat("parquet").withFileSizeInBytes(512).withRecordCount(8);
+        if (!encryptedDelete) {
+            data.withEncryptionKeyMetadata(ByteBuffer.wrap(new byte[] {1}));
+        }
+        table.newAppend().appendFile(data.build()).commit();
+        if (encryptedDelete) {
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("s3://bucket/delete.parquet").withFormat("parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1)
+                    .withEncryptionKeyMetadata(ByteBuffer.wrap(new byte[] {1})).build()).commit();
+        }
+        Set<String> manifestPaths = new HashSet<>();
+        table.currentSnapshot().allManifests(table.io()).forEach(manifest -> manifestPaths.add(manifest.path()));
+        AtomicBoolean denied = new AtomicBoolean();
+        FileIO observed = manifestStreamObserver(table.io(), manifestPaths, path -> {
+            if (denied.get()) {
+                throw new SecurityException("fixture manifest access revoked");
+            }
+        });
+        FileIO caching = (FileIO) Proxy.newProxyInstance(FileIO.class.getClassLoader(), new Class<?>[] {FileIO.class},
+                (proxy, method, args) -> method.getName().equals("properties")
+                        ? Map.of(CatalogProperties.IO_MANIFEST_CACHE_ENABLED, "true") : invoke(method, observed, args));
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(tableWithIo(table, caching)));
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("ignore_iceberg_dangling_delete", "true"));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "count_cache_authorization");
+        Assertions.assertFalse(provider.canServeMetadataOnlyCount(session, handle, Optional.empty()));
+        denied.set(true);
+        Assertions.assertThrows(RuntimeException.class,
+                () -> provider.canServeMetadataOnlyCount(session, handle, Optional.empty()),
+                "A warmed byte cache must not retain or authorize a manifest containing file keys");
+    }
+
+    @ParameterizedTest
     @CsvSource({"0,false", "0,true", "1,false", "1,true", "2,false", "2,true", "3,false", "3,true"})
     public void metadataOnlyCountCapabilityChecksIndependentFileEncryption(int encryptedFiles, boolean equality) {
         Table table = createTable("count_capability", SCHEMA, PartitionSpec.unpartitioned(),
@@ -4512,22 +5183,103 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
-    public void planScanRejectsUnsupportedFileFormatFailLoud() {
-        // Legacy IcebergScanNode.getFileFormatType() throws DdlException("Unsupported format name: <fmt> ...") at plan
-        // start for a non-orc/parquet table; the connector must keep that fail-loud guard instead of silently
-        // shipping the file to BE's iceberg JNI reader (which expects a serialized system-table split).
-        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+    public void planScanPreservesAvroAndMixedDataFileFormats() {
+        Table table = createTable("avro_data", SCHEMA, PartitionSpec.unpartitioned());
         table.newAppend()
-                .appendFile(dataFile(table.spec(), "s3://b/db/t1/f.avro", 512, null, null, FileFormat.AVRO))
+                .appendFile(dataFile(table.spec(), "s3://b/db/avro_data/f.avro", 512, null, null, FileFormat.AVRO))
+                .appendFile(dataFile(table.spec(), "s3://b/db/avro_data/f.parquet", 512, null, null, FileFormat.PARQUET))
                 .commit();
-        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        List<ConnectorScanRange> ranges = provider.planScan(null,
+                ConnectorScanRequest.builder(new IcebergTableHandle("db1", "avro_data"), Collections.emptyList())
+                        .backendCapabilities(Collections.singleton("native-avro-reader")).build());
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals("avro", byPath(ranges, ".avro").getFileFormat());
+        Assertions.assertEquals("parquet", byPath(ranges, ".parquet").getFileFormat());
+        for (ConnectorScanRange range : ranges) {
+            TFileRangeDesc descriptor = new TFileRangeDesc();
+            descriptor.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            range.populateRangeParams(new TTableFormatFileDesc(), descriptor);
+            Assertions.assertEquals("avro".equals(range.getFileFormat())
+                    ? TFileFormatType.FORMAT_AVRO : TFileFormatType.FORMAT_PARQUET,
+                    descriptor.getFormatType());
+        }
+    }
 
-        // MUTATION: leaving the else-branch silent (FORMAT_JNI default) -> no throw -> red.
-        IllegalStateException ex = Assertions.assertThrows(IllegalStateException.class, () -> provider.planScan(null,
-                ConnectorScanRequest.builder(new IcebergTableHandle("db1", "t1"), Collections.emptyList())
-                .build()));
-        Assertions.assertTrue(ex.getMessage().contains("Unsupported format name: avro"),
-                "message should mirror legacy: " + ex.getMessage());
+    @Test
+    public void avroAdmissionChecksEveryPublishedResourceInEagerAndStreamingPlans() throws Exception {
+        for (FileFormat format : Arrays.asList(FileFormat.AVRO, FileFormat.PARQUET, FileFormat.ORC)) {
+            for (boolean equality : Arrays.asList(false, true)) {
+                Table table = createTable("avro_admission", SCHEMA, PartitionSpec.unpartitioned(),
+                        Map.of("format-version", "2"));
+                table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data." + format.name(),
+                        512, null, null, format)).commit();
+                if (format != FileFormat.AVRO) {
+                    org.apache.iceberg.FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec());
+                    if (equality) {
+                        delete.ofEqualityDeletes(1);
+                    } else {
+                        delete.ofPositionDeletes();
+                    }
+                    table.newRowDelta().addDeletes(delete.withPath("s3://b/db/t1/delete.avro")
+                            .withFormat(FileFormat.AVRO).withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+                }
+                IcebergScanPlanProvider provider = providerOver(table);
+                for (boolean supported : Arrays.asList(false, true)) {
+                    ConnectorScanRequest request = ConnectorScanRequest.builder(
+                            new IcebergTableHandle("db1", "avro_admission"), Collections.emptyList())
+                            .backendCapabilities(supported ? Collections.singleton("native-avro-reader")
+                                    : Collections.emptySet()).build();
+                    if (supported) {
+                        Assertions.assertEquals(1, provider.planScan(emptySession(), request).size());
+                        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                            Assertions.assertTrue(source.hasNext());
+                            source.next();
+                            Assertions.assertFalse(source.hasNext());
+                        }
+                    } else {
+                        Assertions.assertThrows(DorisConnectorException.class,
+                                () -> provider.planScan(emptySession(), request));
+                        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                            Assertions.assertThrows(DorisConnectorException.class, source::hasNext);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void cachedAvroRangesAreRevalidatedForTheCurrentEligibleBackends() {
+        Table table = createTable("cached_avro", SCHEMA, PartitionSpec.unpartitioned());
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data.avro", 512, null, null,
+                FileFormat.AVRO)).commit();
+        IcebergScanPlanProvider provider = providerOver(table);
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("enable_external_scan_task_reuse", "true"))
+                .withScope(new TestStatementScope());
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "cached_avro");
+        ConnectorScanRequest supported = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build();
+        Assertions.assertEquals(1, provider.planScan(session, supported).size());
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session,
+                ConnectorScanRequest.builder(handle, Collections.emptyList()).build()));
+        Assertions.assertEquals(1, provider.planScan(session, supported).size());
+    }
+
+    @Test
+    public void avroPositionDeleteSystemTableRequiresBackendSupport() {
+        DeleteFile delete = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned()).ofPositionDeletes()
+                .withPath("s3://b/db/t1/positions.avro").withFormat(FileFormat.AVRO)
+                .withFileSizeInBytes(100).withRecordCount(1).build();
+        IcebergScanPlanProvider provider = providerOver(tableWithPositionDelete(delete,
+                Map.of("format-version", "2")));
+        IcebergTableHandle handle = IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1, null, -1);
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(emptySession(),
+                ConnectorScanRequest.builder(handle, Collections.emptyList()).build()));
+        Assertions.assertEquals(1, provider.planScan(emptySession(), ConnectorScanRequest.builder(handle,
+                Collections.emptyList()).backendCapabilities(Collections.singleton("native-avro-reader"))
+                .build()).size());
     }
 
     // --- FIX-M3 streaming (file-count) split generation ---------------------------------------------------
@@ -4631,6 +5383,42 @@ public class IcebergScanPlanProviderTest {
         long estimate = provider.streamingSplitEstimate(batchSession(2, true),
                 new IcebergTableHandle("db1", "t1"), Optional.empty(), false);
         Assertions.assertEquals(-1, estimate, "v3 (deletion-vector) tables must not stream");
+    }
+
+    @Test
+    public void v3CountBatchEstimateSkipsEncryptedPositionDeleteProbe() {
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 13);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        DeleteFile delete = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned()).ofPositionDeletes()
+                .withPath("s3://bucket/delete.parquet").withFormat("parquet")
+                .withFileSizeInBytes(100).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
+        Table table = tableWithPositionDelete(delete);
+        ConnectorSession session = new FakeScanSession("UTC", Map.of(
+                "enable_external_table_batch_mode", "true", "num_files_in_batch_mode", "1",
+                "ignore_iceberg_dangling_delete", "true"));
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            // Encrypted COUNT reads physical rows and may stream without probing delete payloads.
+            Assertions.assertEquals(1, provider.streamingSplitEstimate(session,
+                    new IcebergTableHandle("db1", "t1"), Optional.empty(), true));
+            List<ConnectorScanRange> ranges = planCount(provider, session, true);
+            Assertions.assertFalse(ranges.isEmpty());
+            for (ConnectorScanRange range : ranges) {
+                TFileRangeDesc fileRange = new TFileRangeDesc();
+                TTableFormatFileDesc format = new TTableFormatFileDesc();
+                range.populateRangeParams(format, fileRange);
+                Assertions.assertTrue(format.getIcebergParams().getDeleteFiles().get(0).isSetEncryptionInfo());
+                Assertions.assertEquals(-1L, format.getTableLevelRowCount());
+            }
+        }
     }
 
     @Test
@@ -5425,8 +6213,9 @@ public class IcebergScanPlanProviderTest {
         }
     }
 
-    @Test
-    public void fullyFilteredStreamingScanPrefetchesWithoutBackendDemand() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void fullyFilteredStreamingScanPrefetchesWithoutBackendDemand(boolean cacheEnabled) throws IOException {
         Table table = createTable("filtered_demand", SCHEMA, PartitionSpec.unpartitioned());
         Map<Integer, ByteBuffer> bounds = Collections.singletonMap(1,
                 Conversions.toByteBuffer(Types.IntegerType.get(), 10));
@@ -5438,7 +6227,7 @@ public class IcebergScanPlanProviderTest {
         }
         RecordingConnectorContext context = new RecordingConnectorContext();
         IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
-                IcebergCatalogProperties.of(manifestCacheProps()), opsReturning(table), context,
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()), opsReturning(table), context,
                 new IcebergManifestCache());
         try (ConnectorSplitSource source = provider.streamSplits(emptySession(),
                 scanOf(new IcebergTableHandle("db1", "filtered_demand"))
@@ -5503,6 +6292,1003 @@ public class IcebergScanPlanProviderTest {
     }
 
     // --- PERF-04: streaming (C17) + COUNT(*) (C18) paths read through the manifest cache, LAZILY ---
+
+    @Test
+    public void uncachedManifestProjectionDoesNotDiscardSharedCacheStatistics() {
+        Table table = createTable("manifest_projection", SCHEMA, PartitionSpec.unpartitioned());
+        Map<Integer, ByteBuffer> bounds = Collections.singletonMap(1,
+                Conversions.toByteBuffer(Types.IntegerType.get(), 10));
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath("/d/projection.parquet")
+                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build()).commit();
+        ManifestFile manifest = table.currentSnapshot().dataManifests(table.io()).get(0);
+        ManifestCacheValue full = IcebergManifestLoader.read(manifest, table, manifest.content(), false);
+        ManifestCacheValue projected = IcebergManifestLoader.uncachedLoader(table,
+                SchemaAwareDataTableScan.manifestColumns(table.newScan()), () -> { }).apply(manifest);
+        Assertions.assertEquals(bounds, full.getDataFiles().get(0).lowerBounds());
+        Assertions.assertNull(projected.getDataFiles().get(0).lowerBounds());
+        Assertions.assertEquals(full.getDataFiles().get(0).path(), projected.getDataFiles().get(0).path());
+        Assertions.assertEquals(full.getDataFiles().get(0).recordCount(), projected.getDataFiles().get(0).recordCount());
+        Assertions.assertEquals(bounds, full.getDataFiles().get(0).lowerBounds(),
+                "the uncached projection must not mutate contents retained for other predicates");
+    }
+
+    @Test
+    public void uncachedManifestWindowPreservesSdkStreamingForLargeOrUnknownInputs() {
+        ManifestFile small = manifestWithFileCounts(10, 100);
+        ManifestFile boundary = manifestWithFileCounts(750, 3000);
+        ManifestFile oversized = manifestWithFileCounts(751, 3000);
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(List.of(small), 8),
+                "a single SDK manifest already streams without polling");
+        Assertions.assertTrue(IcebergScanPlanProvider.canBufferManifestFiles(List.of(small, boundary), 8));
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(List.of(small, oversized), 8));
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(null, 0)), 8));
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(Integer.MAX_VALUE, Integer.MAX_VALUE)), 8));
+    }
+
+    private static ManifestFile manifestWithFileCounts(Integer added, Integer existing) {
+        return manifestWithFileCounts(added, existing, 0);
+    }
+
+    private static ManifestFile manifestWithFileCounts(Integer added, Integer existing, Integer deleted) {
+        return (ManifestFile) Proxy.newProxyInstance(ManifestFile.class.getClassLoader(),
+                new Class<?>[] {ManifestFile.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("addedFilesCount")) {
+                        return added;
+                    }
+                    if (method.getName().equals("existingFilesCount")) {
+                        return existing;
+                    }
+                    if (method.getName().equals("deletedFilesCount")) {
+                        return deleted;
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    @Test
+    public void uncachedManifestWindowCountsDeletedEntries() {
+        ManifestFile small = manifestWithFileCounts(1, 0, 0);
+        Assertions.assertTrue(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(1, 0, 3749)), 8));
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(1, 0, 3750)), 8),
+                "whole-manifest reads also traverse deleted entries before returning the first file");
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(1, 0, null)), 8));
+        Assertions.assertFalse(IcebergScanPlanProvider.canBufferManifestFiles(
+                List.of(small, manifestWithFileCounts(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE)), 8));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void streamingManifestRowPredicatesWithDeletes(boolean cacheEnabled, boolean transformed)
+            throws IOException {
+        PartitionSpec spec = transformed ? PartitionSpec.builderFor(SCHEMA).bucket("id", 1).build()
+                : PartitionSpec.unpartitioned();
+        Table table = createTable("row_filter_deletes", SCHEMA, spec, Map.of("format-version", "2"));
+        for (int id = 1; id <= 2; id++) {
+            Map<Integer, ByteBuffer> bounds = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), id));
+            DataFiles.Builder file = DataFiles.builder(spec).withPath("/d/predicate_" + id + ".parquet")
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds));
+            if (transformed) {
+                file.withPartitionPath("id_bucket=0");
+            }
+            table.newFastAppend().appendFile(file.build()).commit();
+        }
+        FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/d/predicate_delete.parquet").withFormat(FileFormat.PARQUET)
+                .withReferencedDataFile("/d/predicate_1.parquet").withFileSizeInBytes(100).withRecordCount(1);
+        if (transformed) {
+            delete.withPartitionPath("id_bucket=0");
+        }
+        table.newRowDelta().addDeletes(delete.build()).commit();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), cache);
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "row_filter_deletes"))
+                .filter(Optional.of(eqInt("id", 1))).build();
+        List<ConnectorScanRange> expected = providerOver(table).planScan(null, request);
+        List<ConnectorScanRange> actual = drain(provider.streamSplits(emptySession(), request));
+        Assertions.assertEquals(1, actual.size());
+        Assertions.assertEquals(sortedPaths(expected), sortedPaths(actual));
+        Assertions.assertEquals(1, deleteCount(actual.get(0)));
+        Assertions.assertEquals(cacheEnabled, cache.size() > 0,
+                "cached scans must not silently fall back after failing to bind a row predicate");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,unpartitioned", "true,unpartitioned", "false,bucket", "true,bucket",
+            "false,identity", "true,identity"})
+    public void streamingDeletePruningMatchesSdkWithoutChangingCachedFiles(boolean cacheEnabled, String layout)
+            throws IOException {
+        Schema schema = layout.equals("identity") ? PART_SCHEMA : SCHEMA;
+        PartitionSpec spec = layout.equals("identity") ? PartitionSpec.builderFor(schema).identity("p").build()
+                : layout.equals("bucket") ? PartitionSpec.builderFor(schema).bucket("id", 1).build()
+                        : PartitionSpec.unpartitioned();
+        Table table = createTable("delete_pruning", schema, spec, Map.of("format-version", "2"));
+        for (int i = 0; i < 2; i++) {
+            AppendFiles append = table.newFastAppend();
+            for (int p = 1; p <= (layout.equals("identity") ? 2 : 1); p++) {
+                DataFiles.Builder file = DataFiles.builder(spec).withPath("/d/data_" + i + "_" + p + ".parquet")
+                        .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                        .withMetrics(new Metrics(1000L, null, null, null, null,
+                                Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1)),
+                                Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1000))));
+                if (spec.isPartitioned()) {
+                    file.withPartitionPath(layout.equals("identity") ? "p=" + p : "id_bucket=0");
+                }
+                append.appendFile(file.build());
+            }
+            append.commit();
+        }
+        RowDelta delta = table.newRowDelta();
+        for (int p = 1; p <= (layout.equals("identity") ? 2 : 1); p++) {
+            // Both partitions share one manifest: its summaries cannot eliminate either file individually.
+            for (int id : new int[] {1, 500}) {
+                Map<Integer, ByteBuffer> bounds = Map.of(1,
+                        Conversions.toByteBuffer(Types.IntegerType.get(), id));
+                FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                        .withPath("/d/delete_" + id + "_" + p + ".parquet").withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(100)
+                        .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds));
+                if (spec.isPartitioned()) {
+                    delete.withPartitionPath(layout.equals("identity") ? "p=" + p : "id_bucket=0");
+                }
+                delta.addDeletes(delete.build());
+            }
+            FileMetadata.Builder unknown = FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                    .withPath("/d/unknown_" + p + ".parquet").withFormat(FileFormat.PARQUET)
+                    .withFileSizeInBytes(100).withRecordCount(1);
+            if (spec.isPartitioned()) {
+                unknown.withPartitionPath(layout.equals("identity") ? "p=" + p : "id_bucket=0");
+            }
+            delta.addDeletes(unknown.build());
+        }
+        delta.commit();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), cache);
+        for (int id : new int[] {1, 500, 1}) {
+            ConnectorExpression filter = eqInt("id", id);
+            if (layout.equals("identity")) {
+                filter = new ConnectorAnd(Arrays.asList(filter, eqInt("p", id == 1 ? 1 : 2)));
+            }
+            ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "delete_pruning"))
+                    .filter(Optional.of(filter)).build();
+            List<ConnectorScanRange> sdk = providerOver(table).planScan(null, request);
+            List<ConnectorScanRange> actual = drain(provider.streamSplits(emptySession(), request));
+            Assertions.assertEquals(sortedPaths(sdk), sortedPaths(actual));
+            Assertions.assertEquals(2, actual.size());
+            Map<String, Set<String>> expectedDeletes = sdk.stream().collect(Collectors.toMap(
+                    range -> range.getPath().get(), IcebergScanPlanProviderTest::deletePaths));
+            for (ConnectorScanRange range : actual) {
+                Assertions.assertEquals(2, deleteCount(range), "keep matching and unknown-statistics deletes");
+                Assertions.assertEquals(expectedDeletes.get(range.getPath().get()), deletePaths(range));
+            }
+        }
+        Assertions.assertEquals(cacheEnabled, cache.size() > 0);
+        if (cacheEnabled) {
+            ManifestFile manifest = table.currentSnapshot().deleteManifests(table.io()).get(0);
+            Assertions.assertEquals(layout.equals("identity") ? 6 : 3,
+                    cache.getCachedManifestValue(manifest, null).getDeleteFiles().size(),
+                    "query-local pruning must leave the shared cache complete");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false,false", "false,false,true,false", "false,true,false,false", "false,true,true,false",
+            "true,false,false,false", "true,false,true,false", "true,true,false,false", "true,true,true,false",
+            "false,false,false,true", "true,false,false,true"})
+    public void streamingDataProjectionUsesDeleteIndexRequirements(boolean cacheEnabled, boolean equality,
+            boolean filtered, boolean explicitStats) throws Exception {
+        List<Types.NestedField> fields = new ArrayList<>();
+        Map<Integer, ByteBuffer> bounds = new HashMap<>();
+        for (int id = 1; id <= 64; id++) {
+            fields.add(Types.NestedField.required(id, id == 1 ? "id" : "column_" + id, Types.IntegerType.get()));
+            bounds.put(id, Conversions.toByteBuffer(Types.IntegerType.get(), 1));
+        }
+        Table table = createTable("delete_projection", new Schema(fields), PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("/d/wide_" + i + ".parquet")
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build()).commit();
+        }
+        table.newRowDelta().addDeletes(equality
+                ? equalityDeleteFile("/d/equality.parquet", FileFormat.PARQUET, 1)
+                : positionDeleteFile("/d/position.parquet", FileFormat.PARQUET, null, null)).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), new IcebergManifestCache());
+        java.lang.reflect.Method method = IcebergScanPlanProvider.class.getDeclaredMethod("manifestFileScanTasks",
+                TableScan.class, ConnectorSession.class, Table.class, Optional.class, String.class,
+                IcebergTableHandle.class);
+        method.setAccessible(true);
+        TableScan scan = explicitStats ? table.newScan().includeColumnStats() : table.newScan();
+        @SuppressWarnings("unchecked")
+        CloseableIterable<FileScanTask> tasks = (CloseableIterable<FileScanTask>) method.invoke(provider,
+                scan, emptySession(), table, filtered ? Optional.of(eqInt("id", 1)) : Optional.empty(),
+                null, new IcebergTableHandle("db1", "delete_projection"));
+        int count = 0;
+        try (CloseableIterable<FileScanTask> closeable = tasks) {
+            for (FileScanTask task : closeable) {
+                count++;
+                Assertions.assertEquals(1, task.deletes().size());
+                if (cacheEnabled || explicitStats) {
+                    Assertions.assertEquals(bounds, task.file().lowerBounds());
+                } else {
+                    Assertions.assertNull(task.file().lowerBounds(),
+                            "unrequested evaluation statistics must not remain on the task");
+                    Assertions.assertNull(task.file().upperBounds());
+                }
+            }
+        }
+        Assertions.assertEquals(2, count);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,none", "false,position", "false,equality", "true,none", "true,position", "true,equality"})
+    public void survivorStatisticsMatchRequestedProjection(boolean cached, String deletes) throws Exception {
+        List<Types.NestedField> fields = new ArrayList<>();
+        for (int id = 1; id <= 65; id++) {
+            fields.add(Types.NestedField.required(id,
+                    id == 1 ? "id" : id == 65 ? "p" : "column_" + id, Types.IntegerType.get()));
+        }
+        Schema schema = new Schema(fields);
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createTable("survivor_stats", schema, spec, Map.of("format-version", "2"));
+        for (int value : new int[] {1, 100}) {
+            Map<Integer, ByteBuffer> bounds = new HashMap<>();
+            for (int id = 1; id <= 65; id++) {
+                bounds.put(id, Conversions.toByteBuffer(Types.IntegerType.get(), id == 1 ? value : 1));
+            }
+            table.newFastAppend().appendFile(DataFiles.builder(spec).withPath("/d/survivor_" + value + ".parquet")
+                    .withPartitionPath("p=1").withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build()).commit();
+        }
+        if (!deletes.equals("none")) {
+            FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec);
+            if (deletes.equals("equality")) {
+                delete.ofEqualityDeletes(1);
+                Map<Integer, ByteBuffer> bounds = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 100));
+                delete.withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds));
+            } else {
+                delete.ofPositionDeletes().withRecordCount(1).withReferencedDataFile("/d/survivor_100.parquet");
+            }
+            table.newRowDelta().addDeletes(delete.withPath("/d/survivor_delete.parquet").withPartitionPath("p=1")
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100).build()).commit();
+        }
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cached ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), cache);
+        for (boolean rowFilter : new boolean[] {false, true}) {
+            for (String stats : new String[] {"none", "partial", "key", "all", "empty", "none"}) {
+                TableScan scan = table.newScan();
+                if (stats.equals("partial")) {
+                    scan = scan.includeColumnStats(List.of("column_2"));
+                } else if (stats.equals("key")) {
+                    scan = scan.includeColumnStats(List.of("id"));
+                } else if (stats.equals("all")) {
+                    scan = scan.includeColumnStats();
+                } else if (stats.equals("empty")) {
+                    scan = scan.includeColumnStats(Collections.emptyList());
+                }
+                String filteredColumn = rowFilter ? "column_2" : "p";
+                Map<String, FileScanTask> nativeTasks = new HashMap<>();
+                try (CloseableIterable<FileScanTask> sdk =
+                        scan.filter(Expressions.equal(filteredColumn, 1)).planFiles()) {
+                    for (FileScanTask task : sdk) {
+                        nativeTasks.put(task.file().path().toString(), task);
+                    }
+                }
+                try (CloseableIterable<FileScanTask> tasks = manifestTasks(provider, table, scan,
+                        Optional.of(eqInt(filteredColumn, 1)), "survivor_stats");
+                        CloseableIterator<FileScanTask> iterator = tasks.iterator()) {
+                    Function<ManifestFile, ManifestCacheValue> loader = manifestLoader(iterator);
+                    for (ManifestFile manifest : table.currentSnapshot().dataManifests(table.io())) {
+                        List<DataFile> retained = loader.apply(manifest).getDataFiles();
+                        Assertions.assertEquals(1, retained.size());
+                        Map<Integer, ByteBuffer> bounds = retained.get(0).lowerBounds();
+                        if (cached || stats.equals("all")) {
+                            Assertions.assertEquals(65, bounds.size());
+                        } else {
+                            Set<Integer> expected = new HashSet<>();
+                            if (stats.equals("partial")) {
+                                expected.add(2);
+                            } else if (stats.equals("key")) {
+                                expected.add(1);
+                            }
+                            if (deletes.equals("equality")) {
+                                expected.add(1);
+                            }
+                            if (expected.isEmpty()) {
+                                if (stats.equals("empty")) {
+                                    Assertions.assertEquals(nativeTasks.get(retained.get(0).path().toString())
+                                            .file().lowerBounds(), bounds);
+                                } else {
+                                    Assertions.assertNull(bounds, "filtering statistics must not remain in the window");
+                                }
+                            } else {
+                                Assertions.assertEquals(expected, bounds.keySet());
+                            }
+                        }
+                    }
+                    int count = 0;
+                    while (iterator.hasNext()) {
+                        FileScanTask task = iterator.next();
+                        FileScanTask sdk = nativeTasks.get(task.file().path().toString());
+                        count++;
+                        Assertions.assertNotNull(sdk);
+                        Assertions.assertEquals(sdk.deletes().size(), task.deletes().size(),
+                                "equality key statistics must survive until delete association");
+                        if (!cached) {
+                            Assertions.assertEquals(sdk.file().lowerBounds(), task.file().lowerBounds());
+                            Assertions.assertEquals(sdk.file().upperBounds(), task.file().upperBounds());
+                        }
+                    }
+                    Assertions.assertEquals(2, count);
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Function<ManifestFile, ManifestCacheValue> manifestLoader(CloseableIterator<FileScanTask> iterator)
+            throws Exception {
+        java.lang.reflect.Field prefetchField = iterator.getClass().getDeclaredField("manifestIt");
+        prefetchField.setAccessible(true);
+        java.lang.reflect.Field loaderField = IcebergManifestPrefetcher.class.getDeclaredField("loader");
+        loaderField.setAccessible(true);
+        return (Function<ManifestFile, ManifestCacheValue>) loaderField.get(prefetchField.get(iterator));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,1", "false,false,99", "false,true,1", "false,true,99",
+            "true,false,1", "true,false,99", "true,true,1", "true,true,99"})
+    public void uncachedManifestRetainsOnlyMatchingDataFiles(boolean cached, boolean evolved, int selected)
+            throws Exception {
+        List<Types.NestedField> fields = new ArrayList<>();
+        for (int id = 1; id <= 64; id++) {
+            fields.add(Types.NestedField.required(id, id == 1 ? "id" : "column_" + id, Types.IntegerType.get()));
+        }
+        Schema schema = new Schema(fields);
+        PartitionSpec spec = evolved ? PartitionSpec.builderFor(schema).identity("id").build()
+                : PartitionSpec.unpartitioned();
+        Table table = createTable("filtered_materialization", schema, spec);
+        for (int manifest = 0; manifest < 2; manifest++) {
+            AppendFiles append = table.newFastAppend();
+            for (int value = 0; value < 16; value++) {
+                Map<Integer, ByteBuffer> bounds = new HashMap<>();
+                for (int id = 1; id <= 64; id++) {
+                    bounds.put(id, Conversions.toByteBuffer(Types.IntegerType.get(), value));
+                }
+                DataFiles.Builder file = DataFiles.builder(spec)
+                        .withPath("/d/materialized_" + manifest + "_" + value + ".parquet")
+                        .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                        .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds));
+                if (evolved) {
+                    file.withPartitionPath("id=" + value);
+                }
+                append.appendFile(file.build());
+            }
+            append.commit();
+        }
+        if (evolved) {
+            table.updateSchema().updateColumn("id", Types.LongType.get()).commit();
+        }
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cached ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), new IcebergManifestCache());
+        try (CloseableIterable<FileScanTask> tasks = manifestTasks(provider, table, table.newScan(),
+                Optional.of(eqInt("id", selected)), "filtered_materialization");
+                CloseableIterator<FileScanTask> iterator = tasks.iterator()) {
+            java.lang.reflect.Field prefetchField = iterator.getClass().getDeclaredField("manifestIt");
+            prefetchField.setAccessible(true);
+            java.lang.reflect.Field loaderField = IcebergManifestPrefetcher.class.getDeclaredField("loader");
+            loaderField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Function<ManifestFile, ManifestCacheValue> loader =
+                    (Function<ManifestFile, ManifestCacheValue>) loaderField.get(prefetchField.get(iterator));
+            for (ManifestFile manifest : table.currentSnapshot().dataManifests(table.io())) {
+                ManifestCacheValue value = loader.apply(manifest);
+                Assertions.assertEquals(cached ? 16 : selected == 1 ? 1 : 0, value.getDataFiles().size(),
+                        "uncached loader must reject files before retaining a manifest result");
+                if (!cached && selected == 1) {
+                    DataFile file = value.getDataFiles().get(0);
+                    Assertions.assertTrue(file.path().toString().endsWith("_1.parquet"),
+                            "retained files must own a copy before the SDK reuses its entry");
+                    Assertions.assertNull(file.lowerBounds(), "pruning has finished and no statistics were requested");
+                    if (evolved) {
+                        Assertions.assertEquals(1L, file.partition().get(0, Long.class));
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void deleteIndexRetainsOnlyRequiredStatistics(boolean cached, boolean equality) throws Exception {
+        List<Types.NestedField> fields = new ArrayList<>();
+        Map<Integer, ByteBuffer> bounds = new HashMap<>();
+        for (int id = 1; id <= 64; id++) {
+            fields.add(Types.NestedField.required(id, id == 1 ? "id" : "column_" + id, Types.IntegerType.get()));
+            bounds.put(id, Conversions.toByteBuffer(Types.IntegerType.get(), 1));
+        }
+        Table table = createTable("compact_delete_stats", new Schema(fields), PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("/d/wide_" + i + ".parquet")
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build()).commit();
+        }
+        Map<Integer, ByteBuffer> lower = new HashMap<>(bounds);
+        Map<Integer, ByteBuffer> upper = new HashMap<>(bounds);
+        int pathId = MetadataColumns.DELETE_FILE_PATH.fieldId();
+        if (!equality) {
+            lower.put(pathId, Conversions.toByteBuffer(Types.StringType.get(), "/d/wide_0.parquet"));
+            upper.put(pathId, Conversions.toByteBuffer(Types.StringType.get(), "/d/wide_1.parquet"));
+        }
+        FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(table.spec());
+        if (equality) {
+            builder.ofEqualityDeletes(1);
+        } else {
+            builder.ofPositionDeletes();
+        }
+        table.newRowDelta().addDeletes(builder.withPath("/d/payload_delete.parquet")
+                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                .withMetrics(new Metrics(1L, null, null, null, null, lower, upper)).build()).commit();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cached ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), cache);
+        int count = 0;
+        try (CloseableIterable<FileScanTask> tasks = manifestTasks(provider, table, table.newScan(),
+                Optional.empty(), "compact_delete_stats")) {
+            for (FileScanTask task : tasks) {
+                count++;
+                Assertions.assertEquals(1, task.deletes().size());
+                DeleteFile delete = task.deletes().get(0);
+                Assertions.assertEquals(Set.of(equality ? 1 : pathId), delete.lowerBounds().keySet());
+                Assertions.assertEquals(Set.of(equality ? 1 : pathId), delete.upperBounds().keySet());
+                Assertions.assertEquals(1, delete.recordCount());
+                Assertions.assertEquals("/d/payload_delete.parquet", delete.path().toString());
+            }
+        }
+        Assertions.assertEquals(2, count);
+        if (cached) {
+            ManifestFile manifest = table.currentSnapshot().deleteManifests(table.io()).get(0);
+            Assertions.assertEquals(lower, cache.getCachedManifestValue(manifest, null)
+                    .getDeleteFiles().get(0).lowerBounds(), "request-local compaction must preserve cached statistics");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static CloseableIterable<FileScanTask> manifestTasks(IcebergScanPlanProvider provider, Table table,
+            TableScan scan, Optional<ConnectorExpression> filter, String name) throws Exception {
+        java.lang.reflect.Method method = IcebergScanPlanProvider.class.getDeclaredMethod("manifestFileScanTasks",
+                TableScan.class, ConnectorSession.class, Table.class, Optional.class, String.class,
+                IcebergTableHandle.class);
+        method.setAccessible(true);
+        return (CloseableIterable<FileScanTask>) method.invoke(provider, scan, emptySession(), table, filter,
+                null, new IcebergTableHandle("db1", name));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,1", "false,99", "true,1", "true,99"})
+    public void deletePayloadPredicateRunsBeforeStatisticsCompaction(boolean cached, int selected) throws Exception {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "payload", Types.IntegerType.get()));
+        Table table = createTable("delete_payload_filter", schema, PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        Map<Integer, ByteBuffer> lower = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1),
+                2, Conversions.toByteBuffer(Types.IntegerType.get(), 1));
+        Map<Integer, ByteBuffer> upper = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1000),
+                2, Conversions.toByteBuffer(Types.IntegerType.get(), 1000));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("/d/payload_" + i + ".parquet")
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(1000L, null, null, null, null, lower, upper)).build()).commit();
+        }
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(1)
+                .withPath("/d/with_payload.parquet").withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                .withMetrics(new Metrics(1L, null, null, null, null, lower, lower)).build()).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cached ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), new IcebergManifestCache());
+        int count = 0;
+        try (CloseableIterable<FileScanTask> tasks = manifestTasks(provider, table, table.newScan(),
+                Optional.of(eqInt("payload", selected)), "delete_payload_filter")) {
+            for (FileScanTask task : tasks) {
+                count++;
+                Assertions.assertEquals(selected == 1 ? 1 : 0, task.deletes().size(),
+                        "query predicates must see payload statistics before they are discarded");
+            }
+        }
+        Assertions.assertEquals(2, count);
+    }
+
+    @Test
+    public void borrowedManifestEntriesAreCopiedOnlyForRetainedFiles() throws IOException {
+        Table table = createTable("borrowed_files", SCHEMA, PartitionSpec.unpartitioned());
+        AppendFiles append = table.newFastAppend();
+        for (int i = 0; i < 3; i++) {
+            append.appendFile(dataFile(table.spec(), "/d/borrowed_" + i + ".parquet", 100, null, null));
+        }
+        append.commit();
+        ManifestFile manifest = table.currentSnapshot().dataManifests(table.io()).get(0);
+        DataFile firstBorrowed = null;
+        DataFile retained = null;
+        String originalPath = null;
+        int count = 0;
+        try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, table.io(), table.specs())) {
+            for (DataFile file : ManifestReaderAccess.liveFiles(reader)) {
+                count++;
+                if (firstBorrowed == null) {
+                    firstBorrowed = file;
+                    originalPath = file.path().toString();
+                    retained = file.copy();
+                } else {
+                    Assertions.assertSame(firstBorrowed, file, "the bridge must not copy rejected entries");
+                }
+            }
+        }
+        Assertions.assertEquals(3, count);
+        Assertions.assertEquals(originalPath, retained.path().toString());
+        Assertions.assertNotEquals(originalPath, firstBorrowed.path().toString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void uncachedStreamingReportsNativeScanMetrics(boolean historical, boolean earlyStop) throws IOException {
+        Table table = createTable("streaming_metrics", SCHEMA, PartitionSpec.unpartitioned());
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(dataFile(table.spec(), "/d/report_" + i + ".parquet",
+                    100, null, null)).commit();
+        }
+        long snapshot = table.currentSnapshot().snapshotId();
+        int schemaId = table.schema().schemaId();
+        table.updateSchema().renameColumn("id", "new_id").commit();
+        List<ScanReport> reports = new ArrayList<>();
+        ((BaseTable) table).combineMetricsReporter(report -> {
+            if (report instanceof ScanReport) {
+                reports.add((ScanReport) report);
+            }
+        });
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "streaming_metrics");
+        if (historical) {
+            handle = handle.withSnapshot(snapshot, null, schemaId);
+        }
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table),
+                new RecordingConnectorContext(), new IcebergManifestCache());
+        ConnectorSplitSource source = provider.streamSplits(emptySession(), scanOf(handle).build());
+        Assertions.assertTrue(reports.isEmpty(), "a lazy scan reports only after its source closes");
+        try {
+            if (earlyStop) {
+                Assertions.assertTrue(source.hasNext());
+                source.next();
+            } else {
+                Assertions.assertEquals(2, drain(source).size());
+            }
+        } finally {
+            source.close();
+        }
+        source.close();
+        Assertions.assertEquals(1, reports.size(), "close and iterator close must publish exactly one report");
+        ScanReport report = reports.get(0);
+        Assertions.assertEquals(snapshot, report.snapshotId());
+        Assertions.assertEquals(historical ? schemaId : table.schema().schemaId(), report.schemaId());
+        Assertions.assertEquals(2, report.scanMetrics().totalDataManifests().value());
+        Assertions.assertEquals(earlyStop ? 1 : 2, report.scanMetrics().resultDataFiles().value());
+        Assertions.assertEquals(earlyStop ? 100 : 200, report.scanMetrics().totalFileSizeInBytes().value());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,2", "true,2", "false,6", "true,6"})
+    public void uncachedDeleteManifestsReadInParallel(boolean cacheEnabled, int deleteCount) throws Exception {
+        Table table = createTable("parallel_delete_manifests", SCHEMA, PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(dataFile(table.spec(), "/d/parallel_" + i + ".parquet",
+                    1000, null, null)).commit();
+        }
+        for (int i = 0; i < deleteCount; i++) {
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("/d/delete_" + i + ".parquet").withFormat(FileFormat.PARQUET)
+                    .withReferencedDataFile("/d/parallel_0.parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        }
+        Set<String> deletes = table.currentSnapshot().deleteManifests(table.io()).stream()
+                .map(ManifestFile::path).collect(Collectors.toSet());
+        Assertions.assertEquals(deleteCount, deletes.size());
+        AtomicInteger reads = new AtomicInteger();
+        CountDownLatch concurrent = new CountDownLatch(2);
+        Table observed = tableWithScanIo(table, manifestStreamObserver(table.io(), deletes, path -> {
+            reads.incrementAndGet();
+            concurrent.countDown();
+            try {
+                Assertions.assertTrue(concurrent.await(5, TimeUnit.SECONDS),
+                        "the first delete-manifest read must overlap another read");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+        }));
+        ExecutorService workers = Executors.newFixedThreadPool(4);
+        ConnectorTaskScheduler scheduler = new ConnectorTaskScheduler() {
+            @Override
+            public void removeSpaceListener(Runnable onSpace) {
+            }
+
+            @Override
+            public boolean tryExecute(Runnable task, Consumer<Throwable> onFailure, Runnable onSpace) {
+                workers.execute(task);
+                return true;
+            }
+
+            @Override
+            public void execute(Runnable task) {
+                workers.execute(task);
+            }
+        };
+        ConnectorSession delegate = new FakeScanSession("UTC", Map.of("iceberg_manifest_load_concurrency", "2"));
+        ConnectorSession session = (ConnectorSession) Proxy.newProxyInstance(ConnectorSession.class.getClassLoader(),
+                new Class<?>[] {ConnectorSession.class}, (proxy, method, args) ->
+                        method.getName().equals("getTaskScheduler") ? scheduler : invoke(method, delegate, args));
+        try {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                    opsReturning(observed), null, new IcebergManifestCache());
+            List<ConnectorScanRange> actual = drain(provider.streamSplits(session,
+                    scanOf(new IcebergTableHandle("db1", "parallel_delete_manifests")).build()));
+            Assertions.assertEquals(2, actual.size());
+            Assertions.assertEquals(deletes.size(), reads.get());
+            Assertions.assertEquals(deleteCount, actual.stream().mapToInt(IcebergScanPlanProviderTest::deleteCount).sum());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    public void deleteManifestCancellationStopsQueuedReads() throws Exception {
+        Table table = createTable("cancel_delete_manifests", SCHEMA, PartitionSpec.unpartitioned(),
+                Map.of("format-version", "2"));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(dataFile(table.spec(), "/d/cancel_" + i + ".parquet",
+                    1000, null, null)).commit();
+        }
+        for (int i = 0; i < 4; i++) {
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("/d/cancel_delete_" + i + ".parquet").withFormat(FileFormat.PARQUET)
+                    .withReferencedDataFile("/d/cancel_0.parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        }
+        Set<String> deletes = table.currentSnapshot().deleteManifests(table.io()).stream()
+                .map(ManifestFile::path).collect(Collectors.toSet());
+        AtomicInteger reads = new AtomicInteger();
+        Table observed = tableWithScanIo(table, manifestStreamObserver(table.io(), deletes,
+                path -> reads.incrementAndGet()));
+        Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+        CountDownLatch submitted = new CountDownLatch(1);
+        ConnectorTaskScheduler scheduler = new ConnectorTaskScheduler() {
+            @Override
+            public void removeSpaceListener(Runnable onSpace) {
+            }
+
+            @Override
+            public boolean tryExecute(Runnable task, Consumer<Throwable> onFailure, Runnable onSpace) {
+                tasks.add(task);
+                submitted.countDown();
+                return true;
+            }
+
+            @Override
+            public void execute(Runnable task) {
+                tasks.add(task);
+            }
+        };
+        ConnectorSession delegate = emptySession();
+        ConnectorSession session = (ConnectorSession) Proxy.newProxyInstance(ConnectorSession.class.getClassLoader(),
+                new Class<?>[] {ConnectorSession.class}, (proxy, method, args) ->
+                        method.getName().equals("getTaskScheduler") ? scheduler : invoke(method, delegate, args));
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "cancel_delete_manifests")).build();
+        ExecutorService producer = Executors.newSingleThreadExecutor();
+        try {
+            Future<ConnectorSplitSource> result = producer.submit(() -> providerOver(observed).streamSplits(session, request));
+            Assertions.assertTrue(submitted.await(5, TimeUnit.SECONDS));
+            request.getScanContext().cancel();
+            ExecutionException failure = Assertions.assertThrows(ExecutionException.class,
+                    () -> result.get(5, TimeUnit.SECONDS));
+            Throwable cause = failure;
+            while (cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            Assertions.assertInstanceOf(CancellationException.class, cause);
+            Runnable task;
+            while ((task = tasks.poll()) != null) {
+                task.run();
+            }
+            Assertions.assertEquals(0, reads.get(), "cancelled queued loads must not open a manifest");
+        } finally {
+            request.getScanContext().cancel();
+            producer.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void streamingManifestSchedulingDoesNotRequireCaching(boolean cacheEnabled) throws IOException {
+        Table table = createTable("manifest_policy", SCHEMA, PartitionSpec.unpartitioned());
+        for (int i = 0; i < 12; i++) {
+            table.newFastAppend().appendFile(dataFile(table.spec(),
+                    "/d/policy_" + i + ".parquet", 100, null, null)).commit();
+        }
+        Set<String> manifests = table.currentSnapshot().dataManifests(table.io()).stream()
+                .map(ManifestFile::path).collect(Collectors.toSet());
+        AtomicInteger reads = new AtomicInteger();
+        Table observed = tableWithScanIo(table, manifestStreamObserver(table.io(), manifests,
+                path -> reads.incrementAndGet()));
+        IcebergManifestCache cache = new IcebergManifestCache();
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(observed), context, cache);
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "manifest_policy")).build();
+        List<String> expected = sortedPaths(providerOver(table).planScan(null, request));
+        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+            source.onMoreSplitsRequested();
+            Assertions.assertEquals(expected, sortedPaths(drain(source)));
+        }
+        Assertions.assertTrue(context.metadataSubmissions.get() > 0,
+                "cache policy must not select the SDK polling path");
+        Assertions.assertEquals(manifests.size(), reads.get());
+        Assertions.assertEquals(cacheEnabled ? manifests.size() : 0, cache.size());
+        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+            source.onMoreSplitsRequested();
+            Assertions.assertEquals(expected, sortedPaths(drain(source)));
+        }
+        Assertions.assertEquals(manifests.size() * (cacheEnabled ? 1 : 2), reads.get(),
+                "disabled caches must neither retain nor reuse parsed manifests");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void streamingManifestPolicyPreservesEvolvedPartitionsDeletesAndSnapshot(boolean cacheEnabled)
+            throws IOException {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("p").build();
+        Table table = createTable("manifest_versions", PART_SCHEMA, spec,
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "2"));
+        for (int partition = 1; partition <= 2; partition++) {
+            Map<Integer, ByteBuffer> bounds = Collections.singletonMap(2,
+                    Conversions.toByteBuffer(Types.IntegerType.get(), partition));
+            table.newFastAppend().appendFile(DataFiles.builder(spec)
+                    .withPath("/d/version_p" + partition + ".parquet").withPartitionPath("p=" + partition)
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100)
+                    .withMetrics(new Metrics(10L, null, null, null, null, bounds, bounds)).build()).commit();
+        }
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+        int originalSchema = table.schema().schemaId();
+        DeleteFile delete = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/d/version_delete.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(100).withRecordCount(1).withPartitionPath("p=1")
+                .withReferencedDataFile("/d/version_p1.parquet").build();
+        table.newRowDelta().addDeletes(delete).commit();
+        table.updateSchema().updateColumn("p", Types.LongType.get()).commit();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), new RecordingConnectorContext(), cache);
+        List<IcebergTableHandle> handles = List.of(new IcebergTableHandle("db1", "manifest_versions"),
+                new IcebergTableHandle("db1", "manifest_versions")
+                        .withSnapshot(originalSnapshot, null, originalSchema));
+        for (int pass = 0; pass < 2; pass++) {
+            for (IcebergTableHandle handle : handles) {
+                ConnectorScanRequest request = scanOf(handle).filter(Optional.of(eqInt("p", 1))).build();
+                List<ConnectorScanRange> expected = providerOver(table).planScan(null, request);
+                List<ConnectorScanRange> actual = drain(provider.streamSplits(emptySession(), request));
+                Assertions.assertEquals(sortedPaths(expected), sortedPaths(actual));
+                Assertions.assertEquals(1, actual.size());
+                Assertions.assertEquals(deleteCount(expected.get(0)), deleteCount(actual.get(0)));
+            }
+        }
+        Assertions.assertEquals(cacheEnabled, cache.size() > 0);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    public void streamingManifestPolicyReadsRewrittenDroppedPartitionSource(boolean cacheEnabled,
+            boolean expireWriterSnapshot) throws IOException {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("p").build();
+        Table table = createPersistedTable("dropped_source_stream", PART_SCHEMA, spec,
+                Map.of(TableProperties.FORMAT_VERSION, "2"));
+        DataFile surviving = dataFile(spec, "/d/dropped_survivor.parquet", 100, null, "p=7");
+        DataFile removed = DataFiles.builder(spec).withPath("/d/dropped_null.parquet")
+                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100).withRecordCount(1)
+                .withPartition(new PartitionData(spec.partitionType())).build();
+        table.newFastAppend().appendFile(surviving).appendFile(removed).commit();
+        table.updateSpec().removeField("p").commit();
+        table.updateSchema().deleteColumn("p").commit();
+        table.newFastAppend().appendFile(dataFile(table.spec(), "/d/dropped_new.parquet", 100, null, null)).commit();
+        // A metadata delete rewrites the old manifest under a schema that no longer has its source column.
+        table.newDelete().deleteFile(removed).commit();
+        if (expireWriterSnapshot) {
+            table.newFastAppend().appendFile(dataFile(table.spec(),
+                    "/d/dropped_after_rewrite.parquet", 100, null, null)).commit();
+            table.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1000)
+                    .retainLast(1).cleanExpiredMetadata(true).commit();
+        }
+        table = reloadPersistedTable(table);
+        int fileCount = expireWriterSnapshot ? 3 : 2;
+        Assertions.assertEquals(fileCount, table.currentSnapshot().dataManifests(table.io()).size());
+        Assertions.assertEquals(Type.TypeID.UNKNOWN,
+                table.specs().get(0).rawPartitionType().fields().get(0).type().typeId());
+        IcebergManifestCache cache = new IcebergManifestCache();
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), context, cache);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "dropped_source_stream")
+                .withSnapshot(table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
+        ConnectorScanRequest request = scanOf(handle).build();
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("num_files_in_batch_mode", "1"));
+        Assertions.assertEquals(fileCount, provider.streamingSplitEstimate(session, handle, Optional.empty(), false));
+        List<ConnectorScanRange> expected = providerOver(table).planScan(null, request);
+        Assertions.assertEquals(fileCount, expected.size());
+        try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
+            source.onMoreSplitsRequested();
+            Assertions.assertEquals(sortedPaths(expected), sortedPaths(drain(source)));
+        }
+        Assertions.assertTrue(context.metadataSubmissions.get() > 0, "keep bounded manifest scheduling");
+        Assertions.assertEquals(cacheEnabled ? fileCount : 0, cache.size());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false,false", "false,false,true", "false,true,false", "false,true,true",
+            "true,false,false", "true,false,true", "true,true,false", "true,true,true"})
+    public void manifestRewriteAcrossSourceRemovalPreservesDeleteAssociation(boolean cacheEnabled,
+            boolean floatingPartition, boolean equalityDelete) throws IOException {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", floatingPartition ? Types.FloatType.get() : Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createPersistedTable("rewrite_source_removal", schema, spec,
+                Map.of(TableProperties.FORMAT_VERSION, "2"));
+        for (int i = 0; i < 2; i++) {
+            table.newFastAppend().appendFile(dataFile(spec, "/d/rewrite_source_" + i + ".parquet",
+                    100, null, "p=7")).commit();
+        }
+        FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec);
+        if (equalityDelete) {
+            delete.ofEqualityDeletes(1);
+        } else {
+            delete.ofPositionDeletes();
+        }
+        table.newRowDelta().addDeletes(delete.withPath("/d/rewrite_source_delete.parquet")
+                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(100).withRecordCount(1)
+                .withPartitionPath("p=7").build()).commit();
+        String originalDeleteManifest = table.currentSnapshot().deleteManifests(table.io()).get(0).path();
+        // The rewrite captures the old typed specs; its commit snapshot uses the later schema without p.
+        RewriteManifests rewrite = table.rewriteManifests().clusterBy(file -> file.path().toString());
+        table.updateSpec().removeField("p").commit();
+        table.updateSchema().deleteColumn("p").commit();
+        rewrite.commit();
+        table = reloadPersistedTable(table);
+        Assertions.assertEquals(originalDeleteManifest,
+                table.currentSnapshot().deleteManifests(table.io()).get(0).path());
+        Assertions.assertEquals(2, table.currentSnapshot().dataManifests(table.io()).size());
+        Assertions.assertNull(table.schemas().get(table.currentSnapshot().schemaId()).findField(2));
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "rewrite_source_removal")).build();
+        List<ConnectorScanRange> expected = providerOver(table).planScan(null, request);
+        Assertions.assertEquals(2, expected.size());
+        expected.forEach(range -> Assertions.assertEquals(1, deleteCount(range), "native SDK matches the delete"));
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
+                opsReturning(table), context, cache);
+        for (int pass = 0; pass < 2; pass++) {
+            List<ConnectorScanRange> actual;
+            try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                source.onMoreSplitsRequested();
+                actual = drain(source);
+            }
+            Assertions.assertEquals(sortedPaths(expected), sortedPaths(actual));
+            for (ConnectorScanRange range : actual) {
+                Assertions.assertEquals(1, deleteCount(range), "keep every SDK-associated delete");
+                Assertions.assertEquals(Set.of("/d/rewrite_source_delete.parquet"), deletePaths(range),
+                        "rewritten data and retained deletes must use compatible partition keys");
+            }
+        }
+        Assertions.assertTrue(context.metadataSubmissions.get() > 0, "exercise bounded manifest scheduling");
+        Assertions.assertEquals(cacheEnabled ? 3 : 0, cache.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"equality_fields", "count_capability", "position_count", "streaming_estimate",
+            "data_key_probe"})
+    public void v4DirectManifestProbesHandleExpiredPartitionSources(String operation) throws IOException {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createPersistedTable("v4_direct_probes", schema, spec,
+                Map.of(TableProperties.FORMAT_VERSION, "4"));
+        DataFile original = dataFile(spec, "s3://example-bucket/data/first.parquet", 1000, null, "p=7");
+        table.newFastAppend().appendFile(original).commit();
+        boolean equality = operation.equals("equality_fields");
+        if (!operation.equals("data_key_probe")) {
+            FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec);
+            if (equality) {
+                delete.ofEqualityDeletes(1).withPath("s3://example-bucket/data/equality.parquet")
+                        .withFormat(FileFormat.PARQUET);
+            } else {
+                delete.ofPositionDeletes().withPath("s3://example-bucket/data/vector.puffin")
+                        .withFormat(FileFormat.PUFFIN).withReferencedDataFile(original.location())
+                        .withContentOffset(16).withContentSizeInBytes(64);
+            }
+            table.newRowDelta().addDeletes(delete.withFileSizeInBytes(128).withRecordCount(1)
+                    .withPartitionPath("p=7").build()).commit();
+        }
+        table.updateSpec().removeField("p").commit();
+        table.updateSchema().deleteColumn("p").commit();
+        table.newFastAppend().appendFile(dataFile(table.spec(), "s3://example-bucket/data/new.parquet",
+                1000, null, null)).commit();
+        table.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1000).retainLast(1)
+                .cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        table = reloadPersistedTable(table);
+        Assertions.assertEquals(Type.TypeID.UNKNOWN, table.specs().get(0).rawPartitionType().fields().get(0)
+                .type().typeId());
+        Assertions.assertTrue(table.currentSnapshot().allManifests(table.io()).stream()
+                .allMatch(manifest -> FileFormat.fromFileName(manifest.path()) == FileFormat.PARQUET));
+        IcebergScanPlanProvider provider = manifestProvider(manifestCacheProps(), table, new IcebergManifestCache());
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "v4_direct_probes");
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("ignore_iceberg_dangling_delete", "true"));
+        if (equality) {
+            Table view = provider.wrapTableForScan(table);
+            Assertions.assertEquals(Set.of(1), IcebergScanPlanProvider.applicableEqualityDeleteFieldIds(
+                    view, view.newScan()));
+            Assertions.assertFalse(provider.getScanNodeProperties(session, handle, Collections.emptyList(),
+                    Optional.empty()).isEmpty());
+        } else if (operation.equals("streaming_estimate")) {
+            Assertions.assertEquals(-1, provider.streamingSplitEstimate(session, handle, Optional.empty(), true));
+        } else if (operation.equals("position_count")) {
+            List<ConnectorScanRange> ranges = provider.planScan(session, scanOf(handle).countPushdown(true).build());
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(19, ranges.get(0).getPushDownRowCount());
+        } else {
+            Assertions.assertTrue(provider.canServeMetadataOnlyCount(session, handle, Optional.empty()));
+        }
+    }
+
+    @Test
+    public void uncachedStreamingManifestFailurePropagatesWithoutRetryingSdk() throws IOException {
+        Table table = createTable("uncached_failure", SCHEMA, PartitionSpec.unpartitioned());
+        table.newFastAppend().appendFile(dataFile(table.spec(), "/d/failure.parquet", 100, null, null)).commit();
+        table.newFastAppend().appendFile(dataFile(table.spec(), "/d/failure_later.parquet", 100, null, null)).commit();
+        Set<String> manifests = table.currentSnapshot().dataManifests(table.io()).stream()
+                .map(ManifestFile::path).collect(Collectors.toSet());
+        AtomicInteger reads = new AtomicInteger();
+        Table observed = tableWithScanIo(table, manifestStreamObserver(table.io(), manifests, path -> {
+            reads.incrementAndGet();
+            throw new IllegalStateException("injected uncached read failure");
+        }));
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(observed),
+                new RecordingConnectorContext(), cache);
+        try (ConnectorSplitSource source = provider.streamSplits(emptySession(),
+                scanOf(new IcebergTableHandle("db1", "uncached_failure")).build())) {
+            Assertions.assertThrows(IllegalStateException.class, source::hasNext);
+        }
+        Assertions.assertEquals(1, reads.get(), "a failed uncached read must not restart SDK planning");
+        Assertions.assertEquals(0, cache.size());
+    }
 
     @Test
     public void streamSplitsManifestCacheEnabledMatchesSdkPathAndConsumesCache() throws IOException {
@@ -5657,11 +7443,13 @@ public class IcebergScanPlanProviderTest {
         Table table = threeFileTable(ImmutableMap.of("format-version", "2", "write.format.default", "parquet"));
         ManifestFile manifest = table.currentSnapshot().dataManifests(table.io()).get(0);
         CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch bothReading = new CountDownLatch(2);
         CountDownLatch release = new CountDownLatch(1);
         AtomicInteger reads = new AtomicInteger();
         FileIO fileIO = manifestReadObserver(table.io(), Collections.singleton(manifest.path()), path -> {
             reads.incrementAndGet();
             reading.countDown();
+            bothReading.countDown();
             try {
                 Assertions.assertTrue(release.await(10, TimeUnit.SECONDS));
             } catch (InterruptedException e) {
@@ -5687,13 +7475,19 @@ public class IcebergScanPlanProviderTest {
                             ConnectorScanRequest.builder(handle, Collections.emptyList()).build()));
                 });
                 Assertions.assertTrue(consumerStarted.await(10, TimeUnit.SECONDS));
+                Assertions.assertTrue(bothReading.await(10, TimeUnit.SECONDS),
+                        "unclassified manifest loads must not share possible file-key metadata");
                 scanContext.cancel();
                 release.countDown();
                 ExecutionException stopped = Assertions.assertThrows(ExecutionException.class,
                         () -> cancelled.get(10, TimeUnit.SECONDS));
                 Assertions.assertInstanceOf(CancellationException.class, stopped.getCause());
                 Assertions.assertEquals(3, healthy.get(10, TimeUnit.SECONDS).size());
-                Assertions.assertEquals(1, reads.get(), "shared loading must remain single-flight and valid");
+                Assertions.assertEquals(2, reads.get(), "each unclassified read owns its IO");
+                Assertions.assertNotNull(cache.getCachedManifestValue(manifest, "completed"));
+                Assertions.assertEquals(3, drain(provider.streamSplits(emptySession(),
+                        ConnectorScanRequest.builder(handle, Collections.emptyList()).build())).size());
+                Assertions.assertEquals(2, reads.get(), "completed plaintext entries remain reusable");
             } finally {
                 release.countDown();
                 workers.shutdownNow();
@@ -5759,6 +7553,9 @@ public class IcebergScanPlanProviderTest {
         int manifestCount = 2 * workersInSdk + 3;
         Table table = createTable("sdk_cancel", SCHEMA, PartitionSpec.unpartitioned(),
                 ImmutableMap.of("format-version", "2", "write.format.default", "parquet"));
+        // On large hosts the worker count exceeds automatic manifest merging's threshold. Keep one
+        // manifest per append so this fixture can saturate every SDK worker before cancellation.
+        table.updateProperties().set(TableProperties.MANIFEST_MERGE_ENABLED, "false").commit();
         Map<Integer, ByteBuffer> bounds = Collections.singletonMap(1,
                 Conversions.toByteBuffer(Types.IntegerType.get(), 1));
         for (int i = 0; i < manifestCount; i++) {
@@ -5838,6 +7635,8 @@ public class IcebergScanPlanProviderTest {
         int workersInSdk = ThreadPools.WORKER_THREAD_POOL_SIZE;
         int manifestCount = 2 * workersInSdk + 3;
         Table table = threeFileTable(ImmutableMap.of("format-version", "2", "write.format.default", "parquet"));
+        // Automatic merging would collapse the queued reads when the SDK discovers many host CPUs.
+        table.updateProperties().set(TableProperties.MANIFEST_MERGE_ENABLED, "false").commit();
         for (int i = 0; i < manifestCount; i++) {
             table.newRowDelta().addDeletes(positionDeleteFile("/d/sdk-delete" + i + ".parquet",
                     FileFormat.PARQUET, null, null)).commit();
@@ -6058,7 +7857,7 @@ public class IcebergScanPlanProviderTest {
 
     @Test
     public void countPushdownManifestCacheEmptyNullSnapshotReturnsNoRanges() {
-        // A never-appended table has no current snapshot. cacheBackedFileScanTasks must keep the null-snapshot
+        // A never-appended table has no current snapshot. manifestFileScanTasks must keep the null-snapshot
         // guard (empty iterable), not NPE. MUTATION: dropping the guard -> NPE on scan.snapshot() -> red.
         Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
         IcebergManifestCache cache = new IcebergManifestCache();
@@ -6107,6 +7906,11 @@ public class IcebergScanPlanProviderTest {
             return 0;
         }
         return d.getTableFormatParams().getIcebergParams().getDeleteFiles().size();
+    }
+
+    private static Set<String> deletePaths(ConnectorScanRange range) {
+        return populate(range).getTableFormatParams().getIcebergParams().getDeleteFiles().stream()
+                .map(TIcebergDeleteFileDesc::getPath).collect(Collectors.toSet());
     }
 
     @Test
@@ -6284,8 +8088,8 @@ public class IcebergScanPlanProviderTest {
     // --- T09: vended credentials (extractVendedToken + static/vended location.* + URI threading) ---
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void extractVendedTokenMergesIoPropsAndStorageCredentials(boolean encryptedRest) {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    public void extractVendedTokenMergesIoPropsAndStorageCredentials(boolean encryptedRest, boolean v4) {
         FakeIcebergTable table = fakeTable("t1");
         Map<String, String> ioProps = new HashMap<>();
         ioProps.put("s3.endpoint", "ep");
@@ -6295,7 +8099,8 @@ public class IcebergScanPlanProviderTest {
         if (encryptedRest) {
             io = new IcebergRestEncryptionFileIO(io, new java.util.concurrent.atomic.AtomicReference<>(), false);
         }
-        table.setIo(io);
+        table.setIo(new IcebergScanFileIO(v4 ? new IcebergV4FileIO(io, "s3://example-bucket/table") : io,
+                () -> { }));
 
         Map<String, String> token = IcebergScanPlanProvider.extractVendedToken(table, true);
 

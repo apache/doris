@@ -34,6 +34,7 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exprs/bloom_filter_func.h"
@@ -45,6 +46,27 @@
 #include "runtime/workload_management/resource_context.h"
 
 namespace doris {
+
+TEST(BasicSharedStateTest, NotifyOnlySelectedEndpoint) {
+    BasicSharedState state;
+    state.create_source_dependencies(2, 1, 0, "source");
+    auto* sink = state.create_sink_dependency(2, 0, "sink");
+    ASSERT_FALSE(state.source_deps[1]->ready());
+    ASSERT_TRUE(sink->ready());
+    sink->block();
+
+    state.set_ready_to_read(1);
+    EXPECT_FALSE(state.source_deps[0]->ready());
+    EXPECT_TRUE(state.source_deps[1]->ready());
+    EXPECT_FALSE(sink->ready());
+
+    state.set_ready_to_write();
+    EXPECT_TRUE(sink->ready());
+    EXPECT_FALSE(state.source_deps[0]->ready());
+
+    state.set_ready_to_read();
+    EXPECT_TRUE(state.source_deps[0]->ready());
+}
 
 static void empty_function(RuntimeState*, Status*) {}
 
@@ -1144,6 +1166,17 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                               ->_runtime_filter_type,
                       RuntimeFilterType::IN_OR_BLOOM_FILTER);
             EXPECT_EQ(_pipeline_tasks[1][j]->_is_pending_finish(), false);
+            sink_local_state._finish_dependency->add();
+        }
+        // Notify the build after EOS while its RF size sync is still pending.
+        _pipelines[1]->make_all_runnable(_pipelines[0]->id());
+        for (int j = 0; j < parallelism; j++) {
+            auto& sink_local_state = _runtime_states[1][j]
+                                             ->get_sink_local_state()
+                                             ->cast<HashJoinBuildSinkLocalState>();
+            EXPECT_FALSE(_pipeline_tasks[1][j]->_wake_up_early.load());
+            EXPECT_FALSE(sink_local_state._finish_dependency->ready());
+            sink_local_state._finish_dependency->sub();
             auto wrapper =
                     sink_local_state._runtime_filter_producer_helper->_producers[0]->_wrapper;
             EXPECT_EQ(_pipeline_tasks[1][j]->close(Status::OK()), Status::OK());

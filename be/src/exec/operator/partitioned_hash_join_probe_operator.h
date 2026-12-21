@@ -27,7 +27,7 @@
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_utils.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"

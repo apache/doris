@@ -38,10 +38,12 @@
 #include "exec/operator/operator_helper.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/shared_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -270,7 +272,6 @@ struct BucketedAggOperatorTest : public testing::Test {
         for (int i = 0; i < NUM_INSTANCES; ++i) {
             auto sink_dep = std::make_shared<Dependency>(SOURCE_OPERATOR_ID, 0,
                                                          "BUCKETED_AGG_SINK_DEPENDENCY");
-            sink_dep->set_shared_state(shared_state.get());
             shared_state->sink_deps.push_back(sink_dep);
         }
         shared_state->create_source_dependencies(NUM_INSTANCES, SOURCE_OPERATOR_ID, 0,
@@ -305,14 +306,10 @@ struct BucketedAggOperatorTest : public testing::Test {
                             ->open(&source_ctx.state)
                             .ok());
 
-        saved_enable_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
     }
 
-    void TearDown() override {
-        DebugPoints::instance()->remove(FAIL_MERGE_DEBUG_POINT);
-        config::enable_debug_points = saved_enable_debug_points;
-    }
+    void TearDown() override { DebugPoints::instance()->remove(FAIL_MERGE_DEBUG_POINT); }
 
     Status sink(int instance, const std::vector<int64_t>& keys, bool eos) {
         Block block = ColumnHelper::create_block<DataTypeInt64>(keys);
@@ -375,7 +372,6 @@ struct BucketedAggOperatorTest : public testing::Test {
             shared_state_map;
     OperatorContext sink_ctxs[NUM_INSTANCES];
     OperatorContext source_ctx;
-    bool saved_enable_debug_points = false;
 };
 
 TEST_F(BucketedAggOperatorTest, merges_two_sinks) {

@@ -38,7 +38,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "format/format_common.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
@@ -50,12 +50,11 @@ using Tail = FlussUnionLakeReader::Tail;
 
 // The lake half, stood in for. Everything about how a paimon split is read is the sibling's answer;
 // what this reader adds is only what happens to the block afterwards, which is what these tests are.
-class RecordingLakeReader final : public format::TableReader {
+class RecordingLakeReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         prepared_ranges.push_back(options.current_range);
-        _current_split_pruned = prune_next_split;
-        return Status::OK();
+        return prune_next_split ? Status::SplitPruned() : Status::OK();
     }
 
     Status get_block(Block* block, bool* eos) override {
@@ -69,9 +68,15 @@ public:
         return Status::OK();
     }
 
-    Status refresh_conjuncts(VExprContextSPtrs conjuncts) override {
+    Status refresh_conjuncts(VExprContextSPtrs conjuncts,
+                             std::optional<uint64_t> condition_cache_digest = std::nullopt,
+                             bool all_runtime_filters_applied = false,
+                             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
+                                     nullptr) override {
         ++refresh_calls;
-        return format::TableReader::refresh_conjuncts(std::move(conjuncts));
+        return format::NativeTableReader::refresh_conjuncts(
+                std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
+                std::move(predicate_snapshot));
     }
 
     Status close() override {
@@ -472,7 +477,8 @@ TEST(FlussUnionLakeReaderTest, WithholdsAggregatePushdownFromTheLakeHalf) {
                             })
                         .ok());
     ASSERT_TRUE(reader._lake_reader != nullptr);
-    EXPECT_EQ(reader._lake_reader->_push_down_agg_type, TPushAggOp::type::NONE);
+    EXPECT_EQ(static_cast<TableReaderRuntime*>(reader._lake_reader.get())->_push_down_agg_type,
+              TPushAggOp::type::NONE);
     EXPECT_EQ(reader._push_down_agg_type, TPushAggOp::type::COUNT);
 }
 
@@ -873,9 +879,9 @@ TEST(FlussUnionLakeReaderTest, DoesNotReadTheTailOfAPrunedSplit) {
     SuppressionFixture fixture;
     ASSERT_TRUE(fixture.open(make_key_block({1}, {"a"})).ok());
     fixture.lake->prune_next_split = true;
-    ASSERT_TRUE(fixture.reader.prepare_split(fixture.split(":0:10:20")).ok());
+    EXPECT_TRUE(
+            fixture.reader.prepare_split(fixture.split(":0:10:20")).is<ErrorCode::SPLIT_PRUNED>());
     EXPECT_TRUE(fixture.tails_read.empty());
-    EXPECT_TRUE(fixture.reader.current_split_pruned());
 }
 
 // Every split reaches the sibling exactly as it was planned - its path, its byte extent, its paimon
@@ -902,7 +908,10 @@ TEST(FlussUnionLakeReaderTest, ForwardsLateConjunctsToTheLakeReader) {
     ASSERT_TRUE(init_reader(&reader, &scan_params).ok());
     auto* lake = install_lake_reader(&reader);
 
-    ASSERT_TRUE(reader.refresh_conjuncts({}).ok());
+    const auto snapshot = reader._predicate_snapshot;
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_TRUE(reader.refresh_conjuncts({}, std::nullopt, false, snapshot).ok());
+    EXPECT_EQ(lake->_predicate_snapshot, snapshot);
     EXPECT_EQ(lake->refresh_calls, 1);
 }
 

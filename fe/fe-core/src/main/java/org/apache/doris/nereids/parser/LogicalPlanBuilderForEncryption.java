@@ -29,6 +29,7 @@ import org.apache.doris.nereids.DorisParser.InsertTableContext;
 import org.apache.doris.nereids.DorisParser.JobFromToClauseContext;
 import org.apache.doris.nereids.trees.plans.commands.info.SetVarOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.SqlModeHelper;
 
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.apache.commons.collections4.MapUtils;
@@ -41,11 +42,41 @@ import java.util.Objects;
 /**LogicalPlanBuilderForEncryption*/
 public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     private final Map<Pair<Integer, Integer>, String> indexInSqlToString;
+    private final boolean preserveFormatting;
 
     public LogicalPlanBuilderForEncryption(Map<Integer, ParserRuleContext> selectHintMap,
                                            Map<Pair<Integer, Integer>, String> indexInSqlToString) {
+        this(selectHintMap, indexInSqlToString, false);
+    }
+
+    public LogicalPlanBuilderForEncryption(Map<Integer, ParserRuleContext> selectHintMap,
+            Map<Pair<Integer, Integer>, String> indexInSqlToString, boolean preserveFormatting) {
         super(selectHintMap);
         this.indexInSqlToString = Objects.requireNonNull(indexInSqlToString, "indexInSqlToString is null");
+        this.preserveFormatting = preserveFormatting;
+    }
+
+    @Override
+    public Map<String, String> visitPropertyItemList(DorisParser.PropertyItemListContext ctx) {
+        Map<String, String> properties = super.visitPropertyItemList(ctx);
+        if (preserveFormatting && ctx != null) {
+            for (DorisParser.PropertyItemContext property : ctx.properties) {
+                String key = parsePropertyKey(property.key);
+                String value = properties.get(key);
+                // Ordinary keys such as driver_url can carry credentials inside their URL values.
+                String redacted = DatasourcePrintableMap.HIDDEN_KEY.contains(key)
+                        ? DatasourcePrintableMap.PASSWORD_MASK : DatasourcePrintableMap.redactProperty(key, value);
+                if (!redacted.equals(value)) {
+                    // Keep whitespace, comments, key spelling and the surrounding SQL unchanged.
+                    String quote = property.value.getText().startsWith("\"") ? "\"" : "'";
+                    String escaped = SqlModeHelper.hasNoBackSlashEscapes()
+                            ? redacted : redacted.replace("\\", "\\\\");
+                    indexInSqlToString.put(Pair.of(property.value.start.getStartIndex(),
+                            property.value.stop.getStopIndex()), quote + escaped.replace(quote, quote + quote) + quote);
+                }
+            }
+        }
+        return properties;
     }
 
     // select into outfile clause
@@ -288,7 +319,7 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     }
 
     private void encryptProperty(Map<String, String> properties, int start, int stop) {
-        if (MapUtils.isNotEmpty(properties)) {
+        if (!preserveFormatting && MapUtils.isNotEmpty(properties)) {
             DatasourcePrintableMap<String, String> printableMap = new DatasourcePrintableMap<>(properties, "=",
                     true, false, true);
             indexInSqlToString.put(Pair.of(start, stop), printableMap.toString());

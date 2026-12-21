@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Exercise label-event routing and recoverable GitHub mutations without a network."""
+"""Exercise comment-command routing and recoverable GitHub mutations without a network."""
 
 import copy
 import datetime as dt
@@ -30,9 +30,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import reviewer_assignment as assignment
+import reviewer_assignment_model as model
 import reviewer_assignment_diagnostics as diagnostics
 import reviewer_assignment_usage as usage
 from reviewer_assignment_diff import git_changes, parse_numstat
@@ -48,6 +49,85 @@ PULL = PREFIX + "/pulls/42"
 
 def user(login):
     return {"login": login, "type": "User"}
+
+
+def comment_event(body="/assign-reviewers"):
+    return {"action": "created", "issue": {"number": 42, "pull_request": {}},
+            "comment": {"body": body, "user": {"id": 123, "login": "Writer"}},
+            "sender": {"id": 123, "login": "Writer"}}
+
+
+class RequestAuthorizationTest(unittest.TestCase):
+    def test_new_comment_normalizes_to_the_existing_assignment_request(self):
+        request = assignment.request_event(comment_event(), "issue_comment")
+        self.assertEqual(request["pull_request"]["number"], 42)
+        self.assertEqual(request["requester"], "Writer")
+        self.assertEqual(request["label"]["name"], "need-reviewers")
+
+    def test_rejects_edits_issues_arguments_and_spoofed_authors(self):
+        invalid = []
+        edited = comment_event()
+        edited["action"] = "edited"
+        invalid.append(edited)
+        issue = comment_event()
+        del issue["issue"]["pull_request"]
+        invalid.append(issue)
+        spoofed = comment_event()
+        spoofed["sender"]["id"] = 456
+        invalid.append(spoofed)
+        invalid.extend(comment_event(body) for body in (
+            "/assign-reviewers extra", "/assign-reviewers-other", "please /assign-reviewers"))
+        for event in invalid:
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                assignment.request_event(event, "issue_comment")
+
+    def test_permission_is_read_from_github_instead_of_author_association(self):
+        for permission in ("read", "triage", "none", "write", "maintain", "admin"):
+            with self.subTest(permission=permission):
+                api = Mock()
+                api.request.return_value = {"permission": permission}
+                request = assignment.request_event(comment_event(), "issue_comment")
+                if permission in {"write", "maintain", "admin"}:
+                    assignment.authorize_request(api, request, "apache/doris")
+                else:
+                    with self.assertRaisesRegex(ValueError, "repository writers"):
+                        assignment.authorize_request(api, request, "apache/doris")
+                api.request.assert_called_once_with("GET", PREFIX + "/collaborators/Writer/permission")
+
+    def test_manual_preview_still_has_no_requester(self):
+        request = assignment.request_event({"inputs": {"pr_number": "42"}}, "workflow_dispatch")
+        self.assertNotIn("requester", request)
+        self.assertEqual(request["pull_request"]["number"], 42)
+
+    def test_unauthorized_cli_cannot_prepare_inputs_or_apply_an_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps(comment_event()))
+            for mode in ("prepare", "apply"):
+                with self.subTest(mode=mode), patch.dict(os.environ, {
+                    "GITHUB_EVENT_NAME": "issue_comment", "GITHUB_EVENT_PATH": str(event),
+                    "GITHUB_REPOSITORY": "apache/doris"}), patch.object(sys, "argv", [
+                        "reviewer_assignment.py", mode, "--workspace", directory]), \
+                        patch.object(assignment, "GitHub") as github, \
+                        patch.object(assignment, "prepare") as prepare, \
+                        patch.object(assignment, "apply") as apply:
+                    github.return_value.request.return_value = {"permission": "read"}
+                    with self.assertRaisesRegex(ValueError, "repository writers"):
+                        assignment.main()
+                    prepare.assert_not_called()
+                    apply.assert_not_called()
+
+    def test_manual_cli_cannot_apply_even_with_a_supplied_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"inputs": {"pr_number": "42"}}))
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch",
+                 "GITHUB_EVENT_PATH": str(event)}), patch.object(sys, "argv", [
+                     "reviewer_assignment.py", "apply", "--workspace", directory]), \
+                    patch.object(assignment, "GitHub") as github:
+                with self.assertRaisesRegex(ValueError, "Manual runs"):
+                    assignment.main()
+                github.assert_not_called()
 
 
 def fixture_config():
@@ -197,7 +277,11 @@ class AssignmentTest(unittest.TestCase):
         self.assertTrue((self.workspace / "tools/reviewer-routing/README.md").exists())
         prompt = (self.workspace / "prompt.txt").read_text()
         self.assertIn("ADD ASSIGNEES", prompt)
-        self.assertIn("CI_GUIDE.md", prompt)
+        self.assertIn("complete_diff", prompt)
+        self.assertIn(self.api.pr["body"], prompt)
+        self.assertIn("+fixed_query();", prompt)
+        self.assertEqual(json.loads(prompt.split("ROUTING_INPUT_JSON:\n", 1)[1])["complete_diff"],
+                         (self.workspace / "pr.diff").read_text())
         summary = json.loads((self.workspace / "candidate-summary.json").read_text())
         self.assertEqual(summary["path_routing_modules"], ["search"])
         self.assertEqual([p["login"] for p in summary["modules"][0]["candidates"]], ["Alice", "Bob"])
@@ -205,9 +289,9 @@ class AssignmentTest(unittest.TestCase):
         self.assertEqual((self.workspace / "pr.diff").read_text(),
                          "diff --git a/query.cpp b/query.cpp\n+fixed_query();\n")
         self.assertEqual(json.loads((self.workspace / "schema.json").read_text())[
-            "properties"]["modules"]["maxItems"], 2)
+            "properties"]["modules"]["maxItems"], 1)
         self.assertEqual(json.loads((self.workspace / "schema.json").read_text())[
-            "properties"]["modules"]["items"]["enum"], sorted(self.config["modules"]))
+            "properties"]["modules"]["items"]["enum"], ["search"])
         self.assertEqual(json.loads((self.workspace / "pr.json").read_text())["existing_reviewers"], ["Bob"])
 
     def test_relabeling_creates_a_new_assignment_despite_done_label(self):
@@ -236,7 +320,7 @@ class AssignmentTest(unittest.TestCase):
 
     def test_module_output_is_sampled_saved_and_applied_without_github_selection_writes(self):
         self.prepare()
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
         selected = assignment.finalize_selection(self.workspace, self.tool)
         self.assertEqual(set(selected), {"Alice", "Bob"})
         self.assertEqual(self.mutations(), [])
@@ -250,7 +334,7 @@ class AssignmentTest(unittest.TestCase):
 
     def test_finalizing_or_recovering_a_saved_pair_never_draws_again(self):
         self.prepare()
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
         chosen = assignment.finalize_selection(self.workspace, self.tool)
         with patch.object(assignment, "sample_reviewers", side_effect=AssertionError("Unexpected second draw")):
             self.assertEqual(assignment.finalize_selection(self.workspace, self.tool), chosen)
@@ -261,14 +345,14 @@ class AssignmentTest(unittest.TestCase):
 
     def test_new_label_event_discards_local_selection_and_permits_a_fresh_draw(self):
         self.prepare()
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
         assignment.finalize_selection(self.workspace, self.tool)
         self.apply()
         self.assertFalse(self.prepare(run="101"))
         self.assertFalse((self.workspace / "selection.json").exists())
         self.assertFalse((self.workspace / "module-selection.json").exists())
         self.assertFalse((self.workspace / "selected-candidates.json").exists())
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
         with patch.object(selector.random, "SystemRandom") as source:
             source.return_value.choice.side_effect = lambda pairs: pairs[0]
             self.assertEqual(set(assignment.finalize_selection(self.workspace, self.tool)), {"Alice", "Bob"})
@@ -284,27 +368,25 @@ class AssignmentTest(unittest.TestCase):
                 self.assertFalse((self.workspace / "selection.json").exists())
         self.assertEqual(self.mutations(), [])
 
-    def test_empty_module_selection_uses_existing_manual_fallback(self):
+    def test_empty_module_selection_is_rejected_when_path_candidates_exist(self):
         self.prepare()
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": []})
-        selected = assignment.finalize_selection(self.workspace, self.tool)
-        self.assertEqual(selected, [])
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": [], "reason": "No relevant module"})
+        with self.assertRaisesRegex(ValueError, "despite eligible path modules: search"):
+            assignment.finalize_selection(self.workspace, self.tool)
+        self.assertFalse((self.workspace / "selection.json").exists())
+        self.assertEqual(self.mutations(), [])
         report = diagnostics.diagnostics_report(self.workspace, "", "")
-        self.assertEqual(report["files"]["module-selection.json"]["value"], {"modules": []})
-        self.assertEqual(report["files"]["candidate-summary.json"]["value"]["path_routing_modules"], ["search"])
-        self.assertEqual(report["files"]["selected-candidates.json"]["value"]["modules"], [])
-        result = self.apply(selected)
-        self.assertTrue(result["fallback"])
-        self.assertIn("No suitable reviewer was found. @morningman", self.api.comments[0]["body"])
+        self.assertEqual(report["files"]["validation.json"]["value"]["status"], "rejected")
 
     def test_diagnostics_distinguish_an_empty_selected_pool_from_no_selected_modules(self):
         self.config["modules"]["search"]["reviewers"] = []
         self.save_config()
         self.prepare()
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
-        self.assertEqual(assignment.finalize_selection(self.workspace, self.tool), [])
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
+        with self.assertRaisesRegex(ValueError, "without eligible candidates"):
+            assignment.finalize_selection(self.workspace, self.tool)
         report = diagnostics.diagnostics_report(self.workspace, "", "")
-        self.assertEqual(report["files"]["module-selection.json"]["value"], {"modules": ["search"]})
+        self.assertEqual(report["files"]["module-selection.json"]["value"], {"modules": ["search"], "reason": "Index query changes"})
         pools = report["files"]["selected-candidates.json"]["value"]["modules"]
         self.assertEqual(pools[0]["id"], "search")
         self.assertEqual(pools[0]["candidates"], [])
@@ -314,15 +396,15 @@ class AssignmentTest(unittest.TestCase):
         repository = self.root / "checkout"
         scripts = repository / ".github/scripts"
         scripts.mkdir(parents=True)
-        for name in ("reviewer_assignment.py", "reviewer_assignment_diff.py", "review_github_api.py"):
+        for name in ("reviewer_assignment.py", "reviewer_assignment_diff.py", "reviewer_assignment_model.py", "review_github_api.py"):
             shutil.copy2(Path(assignment.__file__).parent / name, scripts / name)
         shutil.copytree(assignment.TOOL, repository / "tools/reviewer-routing")
         (repository / "tools/reviewer-routing/reviewer-routing.json").write_text(json.dumps(self.config))
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"], "reason": "Index query changes"})
         event = self.root / "event.json"
-        assignment.write_json(event, self.event)
+        assignment.write_json(event, comment_event())
         env = {**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "apache/doris",
-               "GITHUB_RUN_ID": "100", "PYTHONDONTWRITEBYTECODE": "1"}
+               "GITHUB_RUN_ID": "100", "GITHUB_EVENT_NAME": "issue_comment", "PYTHONDONTWRITEBYTECODE": "1"}
         command = [sys.executable, str(scripts / "reviewer_assignment.py"), "validate", "--workspace", str(self.workspace)]
         result = subprocess.run(command, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -435,8 +517,8 @@ class AssignmentTest(unittest.TestCase):
         self.save_config()
         self.prepare()
         schema = json.loads((self.workspace / "schema.json").read_text())
-        self.assertEqual(schema["properties"]["modules"]["maxItems"], 2)
-        assignment.write_json(self.workspace / "module-selection.json", {"modules": ["search"]})
+        self.assertEqual(schema["properties"]["modules"]["maxItems"], 0)
+        assignment.write_json(self.workspace / "module-selection.json", {"modules": [], "reason": "No eligible candidate"})
         self.assertEqual(assignment.finalize_selection(self.workspace, self.tool), [])
         with self.assertRaisesRegex(ValueError, "active"):
             self.apply(("Alice",))
@@ -458,7 +540,7 @@ class AssignmentTest(unittest.TestCase):
             assignment.validate_selection({"reviewers": ["Bob"]}, "Author", allowed)
         self.assertTrue(self.apply(("Alice",))["assigned"])
 
-    def test_queued_labeled_event_runs_even_if_prior_run_removed_the_label(self):
+    def test_queued_command_runs_even_if_prior_run_removed_the_label(self):
         self.api.labels = {"bug", "reviewers-assigned"}
         self.assertFalse(self.prepare(run="102"))
         self.apply(("Alice",))
@@ -1205,10 +1287,8 @@ if code == 0:
 sys.exit(code)
 ''')
                 binary.chmod(0o700)
-                timeout = root / "timeout"
-                timeout.write_text('#!/bin/sh\nshift 3\nexec "$@"\n')
-                timeout.chmod(0o700)
-                (root / "prompt.txt").write_text("test prompt")
+                assignment.prepare(FakeGitHub(), {"action": "labeled", "label": {"name": "need-reviewers"},
+                                   "pull_request": {"number": 42}}, "apache/doris", "100", root)
                 output = root / "outputs"
                 env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
                        "RUNNER_TEMP": str(root), "ASSIGNMENT_WORKSPACE": str(root),
@@ -1243,12 +1323,46 @@ sys.exit(code)
                 self.assertNotIn("secret-context", saved + result.stdout)
 
 
+FAKE_OSS = r'''
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+root = Path(os.environ["FAKE_OSS_ROOT"])
+args = sys.argv[1:]
+op = next(arg for arg in args if arg in ("ls", "cp"))
+args = [arg for arg in args[args.index(op) + 1:] if not arg.startswith("-")]
+with (root / "calls.jsonl").open("a") as log:
+    log.write(json.dumps([op, *args]) + "\n")
+prefix = "oss://doris-community-ci/codex/"
+if os.environ.get("FAKE_OSS_FAIL") == f"{op}:{args[-1] if op == 'cp' else args[0]}":
+    sys.exit(1)
+if op == "ls":
+    for path in sorted((root / "objects").iterdir()):
+        name = prefix + path.name
+        if name.startswith(args[0]):
+            print(name)
+    sys.exit(0)
+source, destination = args
+if source.startswith(prefix):
+    source = root / "objects" / source.removeprefix(prefix)
+if destination.startswith(prefix):
+    destination = root / "objects" / destination.removeprefix(prefix)
+if not Path(source).exists():
+    sys.exit(1)
+shutil.copyfile(source, destination)
+# Simulate a concurrent replacement immediately after a candidate is downloaded.
+if os.environ.get("FAKE_OSS_REPLACE_AFTER_DOWNLOAD") == Path(source).name:
+    source.write_text(os.environ["FAKE_OSS_REPLACEMENT"])
+'''
+
+
 class AuthPoolShellTest(unittest.TestCase):
     PREFIX = "oss://doris-community-ci/codex/"
 
     def setUp(self):
-        # Reuse the reference workflow's fake OSS protocol and snapshot-race fixture.
-        from test_review_auth_quarantine import FAKE_OSS
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -1427,11 +1541,11 @@ class WorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = (assignment.ROOT / ".github/workflows/reviewer-assignment.yml").read_text()
-        cls.runner = (assignment.ROOT / ".github/workflows/code-review-runner.yml").read_text()
 
     def test_reapplication_is_an_event_not_a_one_time_flag(self):
-        self.assertIn("pull_request_target:\n    types: [labeled]", self.workflow)
-        self.assertIn("github.event.label.name == 'need-reviewers'", self.workflow)
+        self.assertIn("issue_comment:\n    types: [created]", self.workflow)
+        self.assertIn("github.event.comment.body == '/assign-reviewers'", self.workflow)
+        self.assertNotIn("pull_request_target", self.workflow)
         self.assertNotIn("contains(github.event.pull_request.labels", self.workflow)
         self.assertIn("queue: max", self.workflow)
         self.assertIn("cancel-in-progress: false", self.workflow)
@@ -1439,8 +1553,11 @@ class WorkflowTest(unittest.TestCase):
     def test_only_trusted_code_and_a_read_only_model_run(self):
         self.assertNotRegex(self.workflow, r"(?m)^\s+ref:")
         self.assertEqual(self.workflow.count("persist-credentials: false"), 2)
-        self.assertIn("--sandbox read-only", self.workflow)
-        self.assertIn("env -u GH_TOKEN -u GITHUB_TOKEN -u OSS_AK -u OSS_SK", self.workflow)
+        self.assertIn("reviewer_assignment_model.py", self.workflow)
+        source = Path(model.__file__).read_text()
+        self.assertIn('"--sandbox", "read-only"', source)
+        self.assertIn('"GH_TOKEN", "GITHUB_TOKEN", "OSS_AK", "OSS_SK"', source)
+        self.assertIn('"features.shell_tool=false"', source)
         self.assertNotIn("dangerously-bypass", self.workflow)
 
     def test_write_permissions_are_limited_to_the_final_job(self):
@@ -1451,6 +1568,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("issues: write", assign)
         self.assertNotIn("secrets.OSS_", assign)
         self.assertIn("needs: select", assign)
+        self.assertIn("if: github.event_name == 'issue_comment'", assign)
 
     def test_auth_reuses_reference_pool_and_optimistic_write_guard(self):
         self.assertIn("auth_prefix='oss://doris-community-ci/codex/auth.json.'", self.workflow)
@@ -1471,21 +1589,18 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("            .github/workflows", checkout)
         self.assertIn("            tools/reviewer-routing", checkout)
 
-    def test_github_token_and_write_permissions_are_a_subset_of_reference(self):
+    def test_github_token_and_job_permissions(self):
         self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", self.workflow)
         for permission in ("contents: read", "pull-requests: read", "issues: write"):
             self.assertIn(permission, self.workflow)
-        for permission in ("contents: read", "pull-requests: write", "issues: write"):
-            self.assertIn(permission, self.runner)
         self.assertNotIn("secrets.REVIEWER_ASSIGNMENT", self.workflow)
 
-    def test_runtime_and_checksums_match_the_existing_runner(self):
-        archive = re.search(r"oss://[^\s]+codex-exec-goal-[^\s]+\.tar\.gz", self.workflow)[0]
-        self.assertIn(archive, self.runner)
-        hashes = re.findall(r'echo "([0-9a-f]{64}) ', self.workflow)
-        self.assertEqual(len(hashes), 2)
-        for checksum in hashes:
-            self.assertIn(checksum, self.runner)
+    def test_archive_and_binary_are_verified_before_use(self):
+        checks = re.findall(r'echo "[0-9a-f]{64}  ([^"]+)" \| sha256sum --check', self.workflow)
+        self.assertEqual(["$archive", "$package/bin/codex"], checks)
+        self.assertLess(self.workflow.index('$archive" | sha256sum --check'), self.workflow.index('tar -xzf "$archive"'))
+        self.assertLess(self.workflow.index('$package/bin/codex" | sha256sum --check'),
+                        self.workflow.index('"$package/bin/codex" exec --help'))
 
     def test_no_auth_prompt_or_session_artifacts_are_uploaded(self):
         upload = self.workflow.split("      - name: Publish the validated assignment plan\n")[1]

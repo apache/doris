@@ -578,6 +578,11 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
                             }
                         }
 
+                        // Statistics reporting can read the workload group immediately after
+                        // registration. Publish only once all query initialization above succeeds.
+                        _exec_env->runtime_query_statistics_mgr()->register_resource_context(
+                                print_id(query_id), query_ctx->resource_ctx());
+
                         // There is some logic in query ctx's dctor, we could not check if exists and delete the
                         // temp query ctx now. For example, the query id maybe removed from workload group's queryset.
                         map.insert({query_id, query_ctx});

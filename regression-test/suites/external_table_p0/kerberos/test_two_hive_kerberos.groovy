@@ -21,16 +21,8 @@ import org.junit.Assert;
 import java.util.concurrent.*
 
 suite("test_two_hive_kerberos", "p0,external") {
-    def command = "sudo docker ps"
-    def process = command.execute() 
-    process.waitFor()               
-    
-    def output = process.in.text
-
     def keytab_root_dir = "/keytabs"
     
-    println "Docker containers:"
-    println output
     String enabled = context.config.otherConfigs.get("enableKerberosTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {

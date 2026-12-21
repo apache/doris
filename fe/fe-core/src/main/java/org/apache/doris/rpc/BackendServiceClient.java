@@ -28,6 +28,7 @@ import io.grpc.ManagedChannel;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +37,11 @@ public class BackendServiceClient {
     public static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
     private static final BackendServiceClientChannelProvider CHANNEL_PROVIDER =
             BackendServiceClientChannelProviderFactory.create();
+
+    public static boolean supportsPrivateFileKeys() {
+        return CHANNEL_PROVIDER.supportsPrivateFileKeys();
+    }
+
     private final TNetworkAddress address;
     private final PBackendServiceGrpc.PBackendServiceFutureStub stub;
     private final PBackendServiceGrpc.PBackendServiceBlockingStub blockingStub;
@@ -43,12 +49,20 @@ public class BackendServiceClient {
     private final long execPlanTimeout;
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor) {
+        this(address, resolvedIp, executor, true);
+    }
+
+    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
         this.address = address;
-        channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor);
+        channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
         stub = PBackendServiceGrpc.newFutureStub(channel);
         blockingStub = PBackendServiceGrpc.newBlockingStub(channel);
         // execPlanTimeout should be greater than future.get timeout, otherwise future will throw ExecutionException
         execPlanTimeout = Config.remote_fragment_exec_timeout_ms + 5000;
+    }
+
+    public static boolean supportsRemoteWorkers() {
+        return CHANNEL_PROVIDER.supportsRemoteWorkers();
     }
 
     // Is the underlying channel in a normal state? (That means the RPC call will not fail immediately)
@@ -216,6 +230,17 @@ public class BackendServiceClient {
     public Future<InternalService.PRequestCdcClientResult> requestCdcClient(
             InternalService.PRequestCdcClientRequest request, int timeoutSec) {
         return stub.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS).requestCdcClient(request);
+    }
+
+    // Start closing before returning to the DNS listener. The gRPC callback pool can discard work
+    // under load, so neither starting nor enforcing shutdown should depend on that pool.
+    void shutdownAsync() {
+        channel.shutdown();
+        CompletableFuture.delayedExecutor(5, TimeUnit.SECONDS).execute(() -> {
+            if (!channel.isTerminated()) {
+                channel.shutdownNow();
+            }
+        });
     }
 
     public void shutdown() {

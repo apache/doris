@@ -47,6 +47,7 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.rules.expression.rules.PartitionPruner;
 import org.apache.doris.nereids.rules.expression.rules.PartitionPruner.PartitionTableType;
@@ -74,6 +75,7 @@ import org.apache.doris.planner.GroupCommitBlockSink;
 import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TFileAttributes;
+import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileScanSlotInfo;
 import org.apache.doris.thrift.TFileType;
@@ -152,6 +154,11 @@ public class NereidsLoadPlanInfoCollector extends DefaultPlanVisitor<Void, PlanT
             TFileScanRangeParams params = new TFileScanRangeParams();
 
             params.setFileType(fileGroupInfo.getFileType());
+            // VARCHAR source slots must retain the instant before destination TIMESTAMPTZ casts.
+            // The scan range's format_type is assigned later, after this collector returns.
+            if (fileGroup.getFileFormatProperties().getFileFormatType() == TFileFormatType.FORMAT_AVRO) {
+                params.setEnableMappingTimestampTz(true);
+            }
 
             params.setSrcTupleId(srcTupleId.asInt());
 
@@ -359,7 +366,7 @@ public class NereidsLoadPlanInfoCollector extends DefaultPlanVisitor<Void, PlanT
                     output = TypeCoercionUtils.castIfNotSameType(output, targetType);
                 }
                 if (output instanceof Cast && output.getDataType().isAggStateType()) {
-                    output = ConvertAggStateCast.convert((Cast) output);
+                    output = CheckCast.validate(ConvertAggStateCast.convert((Cast) output));
                 }
             }
             Expr expr = ExpressionTranslator.translate(output, context);

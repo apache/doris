@@ -19,8 +19,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <vector>
 
+#include "core/assert_cast.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
@@ -177,6 +183,149 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderRandom) {
             bools.get(), size);
 }
 
+TEST_F(RlePageTest, BooleanBatchReadAcrossRuns) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    std::vector<uint8_t> values(1536);
+    for (size_t i = 128; i < 1392; ++i) {
+        values[i] = (i + 1) % 2;
+    }
+    std::fill(values.begin() + 1392, values.end(), 1);
+
+    segment_v2::PageBuilder* builder = nullptr;
+    ASSERT_TRUE(segment_v2::RlePageBuilder<type>::create(&builder, PageBuilderOptions {}).ok());
+    std::unique_ptr<segment_v2::PageBuilder> page_builder(builder);
+    size_t count = values.size();
+    ASSERT_TRUE(page_builder->add(values.data(), &count).ok());
+    ASSERT_EQ(values.size(), count);
+    OwnedSlice page;
+    ASSERT_TRUE(page_builder->finish(&page).ok());
+
+    PageDecoderOptions options;
+    segment_v2::RlePageDecoder<type> decoder(page.slice(), options);
+    ASSERT_TRUE(decoder.init().ok());
+    MutableColumnPtr column = ColumnUInt8::create();
+    auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+    data.push_back(1);
+    size_t offset = 0;
+    for (size_t batch_size : {131, 397, 65, 1000}) {
+        size_t n = batch_size;
+        ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(std::min(batch_size, values.size() - offset), n);
+        offset += n;
+        ASSERT_EQ(offset, decoder.current_index());
+        ASSERT_EQ(offset + 1, data.size());
+    }
+    ASSERT_EQ(values.size(), offset);
+    ASSERT_EQ(1, data[0]);
+    EXPECT_TRUE(std::equal(values.begin(), values.end(), data.begin() + 1));
+
+    ASSERT_TRUE(decoder.seek_to_position_in_page(126).ok());
+    const segment_v2::rowid_t rowids[] = {126, 127, 134, 135, 1390};
+    size_t n = std::size(rowids);
+    ASSERT_TRUE(decoder.read_by_rowids(rowids, 0, &n, column).ok());
+    ASSERT_EQ(std::size(rowids), n);
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(values[rowids[i]], data[values.size() + 1 + i]);
+    }
+    const auto next_row = rowids[n - 1] + 1;
+    n = 133;
+    ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+    ASSERT_EQ(133, n);
+    EXPECT_TRUE(
+            std::equal(values.begin() + next_row, values.begin() + next_row + n, data.end() - n));
+}
+
+TEST_F(RlePageTest, TruncatedBooleanSeekPreservesPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // Eight zeros followed by a literal run declaring 16 bits with only eight present.
+    const uint8_t bytes[] = {24, 0, 0, 0, 16, 0, 5, 0x55};
+    auto decoder = std::make_unique<segment_v2::RlePageDecoder<type>>(Slice(bytes, sizeof(bytes)),
+                                                                      PageDecoderOptions {});
+    ASSERT_TRUE(decoder->init().ok());
+    ASSERT_TRUE(decoder->seek_to_position_in_page(7).ok());
+    EXPECT_TRUE(decoder->seek_to_position_in_page(17).is<ErrorCode::CORRUPTION>());
+    EXPECT_EQ(7, decoder->current_index());
+
+    MutableColumnPtr column = ColumnUInt8::create();
+    size_t n = 2;
+    ASSERT_TRUE(decoder->next_batch(&n, column).ok());
+    const auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+    ASSERT_EQ(2, data.size());
+    EXPECT_EQ(0, data[0]);
+    EXPECT_EQ(1, data[1]);
+}
+
+TEST_F(RlePageTest, TruncatedBooleanRowIdsPreserveColumnAndPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // Row 8 fails on Get, row 9 on SkipValues. A missing repeated value throws in ReadHeader.
+    const uint8_t literal[] = {16, 0, 0, 0, 5, 0x55};
+    const uint8_t repeated[] = {16, 0, 0, 0, 3, 0x55, 16};
+    auto check = [](Slice page, segment_v2::rowid_t missing_row) {
+        auto decoder =
+                std::make_unique<segment_v2::RlePageDecoder<type>>(page, PageDecoderOptions {});
+        ASSERT_TRUE(decoder->init().ok());
+        ASSERT_TRUE(decoder->seek_to_position_in_page(3).ok());
+        MutableColumnPtr column = ColumnUInt8::create();
+        auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+        data.push_back(1);
+        // Rewind twice before the failure. The saved cursor and output prefix must survive.
+        const segment_v2::rowid_t rowids[] = {2, 2, missing_row};
+        size_t n = std::size(rowids);
+        EXPECT_TRUE(decoder->read_by_rowids(rowids, 0, &n, column).is<ErrorCode::CORRUPTION>());
+        EXPECT_EQ(std::size(rowids), n);
+        EXPECT_EQ(3, decoder->current_index());
+        ASSERT_EQ(1, data.size());
+        EXPECT_EQ(1, data[0]);
+        n = 1;
+        ASSERT_TRUE(decoder->next_batch(&n, column).ok());
+        ASSERT_EQ(2, data.size());
+        EXPECT_EQ(0, data[1]);
+    };
+    check(Slice(literal, sizeof(literal)), 8);
+    check(Slice(literal, sizeof(literal)), 9);
+    check(Slice(repeated, sizeof(repeated)), 8);
+}
+
+TEST_F(RlePageTest, SignedIntegerBatchReadAcrossRuns) {
+    auto check = [this]<FieldType type>() {
+        using T = typename TypeTraits<type>::CppType;
+        // A full-width literal run followed by a repeated negative value.
+        std::vector<T> values(128, -17);
+        for (int i = 0; i < 64; ++i) {
+            values[i] = std::numeric_limits<T>::min() + i;
+        }
+        test_encode_decode_page_template<type, segment_v2::RlePageBuilder<type>,
+                                         segment_v2::RlePageDecoder<type>>(values.data(),
+                                                                           values.size());
+    };
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_TINYINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_SMALLINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_INT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_BIGINT>();
+}
+
+TEST_F(RlePageTest, TruncatedInt32BatchPreservesColumnAndPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_INT;
+    for (const uint8_t indicator : {3, 16}) {
+        // One complete repeated value, then a run with only three bytes of its first INT32.
+        const uint8_t bytes[] = {9, 0, 0, 0, 2, 42, 0, 0, 0, indicator, 1, 2, 3};
+        segment_v2::RlePageDecoder<type> decoder(Slice(bytes, sizeof(bytes)), {});
+        ASSERT_TRUE(decoder.init().ok());
+        MutableColumnPtr column = ColumnInt32::create();
+        auto& data = assert_cast<ColumnInt32&>(*column).get_data();
+        data.push_back(-1);
+        size_t n = 9;
+        EXPECT_FALSE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(1, data.size());
+        EXPECT_EQ(-1, data[0]);
+        EXPECT_EQ(0, decoder.current_index());
+        n = 1;
+        ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(2, data.size());
+        EXPECT_EQ(42, data[1]);
+    }
+}
+
 TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
     size_t size = 100;
 
@@ -198,6 +347,72 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
     // 2 bytes indicate_value(): 0x64 << 1 | 1 = 201
     // 1 bytes values
     EXPECT_EQ(7, s.slice().size);
+}
+
+TEST_F(RlePageTest, TestReadByRowidsDuplicateOutOfOrderAndTailRepeat) {
+    constexpr size_t kSize = 64;
+    uint8_t bools[kSize];
+    for (size_t i = 0; i < kSize; ++i) {
+        bools[i] = (i < 20) ? 0 : ((i < 40) ? 1 : static_cast<uint8_t>(i & 1));
+    }
+
+    PageBuilderOptions builder_options;
+    builder_options.data_page_size = 256 * 1024;
+    segment_v2::PageBuilder* builder = nullptr;
+    ASSERT_TRUE(segment_v2::RlePageBuilder<FieldType::OLAP_FIELD_TYPE_BOOL>::create(&builder,
+                                                                                    builder_options)
+                        .ok());
+    std::unique_ptr<segment_v2::PageBuilder> page_builder(builder);
+    size_t add_count = kSize;
+    ASSERT_TRUE(page_builder->add(bools, &add_count).ok());
+    OwnedSlice slice;
+    ASSERT_TRUE(page_builder->finish(&slice).ok());
+
+    segment_v2::RlePageDecoder<FieldType::OLAP_FIELD_TYPE_BOOL> decoder(slice.slice(),
+                                                                        PageDecoderOptions {});
+    ASSERT_TRUE(decoder.init().ok());
+
+    const segment_v2::ordinal_t page_first_ordinal = 100;
+    const segment_v2::rowid_t rowids[] = {163, 163, 100, 145, 112, 112, 163, 200};
+    MutableColumnPtr col = ColumnUInt8::create();
+    size_t n = std::size(rowids);
+    ASSERT_TRUE(decoder.read_by_rowids(rowids, page_first_ordinal, &n, col).ok());
+    ASSERT_EQ(7u, n);
+    ASSERT_EQ(7u, col->size());
+    const auto& vals = assert_cast<const ColumnUInt8&>(*col).get_data();
+    for (size_t i = 0; i < 7; ++i) {
+        EXPECT_EQ(bools[rowids[i] - page_first_ordinal], vals[i]) << "i=" << i;
+    }
+
+    // Re-reading after reaching page tail (_cur_index == _num_elements).
+    ASSERT_EQ(kSize, decoder.current_index());
+    const segment_v2::rowid_t second_batch[] = {163, 105, 163};
+    size_t n2 = std::size(second_batch);
+    ASSERT_TRUE(decoder.read_by_rowids(second_batch, page_first_ordinal, &n2, col).ok());
+    ASSERT_EQ(3u, n2);
+    ASSERT_EQ(10u, col->size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(bools[second_batch[i] - page_first_ordinal], vals[7 + i]) << "i=" << i;
+    }
+
+    // Row IDs below page_first_ordinal stop cleanly at the page boundary.
+    const segment_v2::rowid_t backward_cross_page[] = {120, 99};
+    size_t n3 = std::size(backward_cross_page);
+    ASSERT_TRUE(decoder.read_by_rowids(backward_cross_page, page_first_ordinal, &n3, col).ok());
+    ASSERT_EQ(1u, n3);
+    ASSERT_EQ(11u, col->size());
+    EXPECT_EQ(bools[20], vals[10]);
+
+    // Truncated page (4-byte header declaring 8 elements, empty payload) returns Corruption.
+    const uint8_t truncated_page[segment_v2::RLE_PAGE_HEADER_SIZE] = {8, 0, 0, 0};
+    segment_v2::RlePageDecoder<FieldType::OLAP_FIELD_TYPE_BOOL> trunc_decoder(
+            Slice(truncated_page, sizeof(truncated_page)), PageDecoderOptions {});
+    ASSERT_TRUE(trunc_decoder.init().ok());
+    const segment_v2::rowid_t trunc_rowids[] = {0};
+    size_t trunc_n = 1;
+    MutableColumnPtr trunc_col = ColumnUInt8::create();
+    EXPECT_TRUE(trunc_decoder.read_by_rowids(trunc_rowids, 0, &trunc_n, trunc_col)
+                        .is<ErrorCode::CORRUPTION>());
 }
 
 } // namespace doris

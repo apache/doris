@@ -1765,7 +1765,6 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
             for (int i = 0; i < _num_instances; i++) {
                 auto sink_dep = std::make_shared<Dependency>(op->operator_id(), op->node_id(),
                                                              "BUCKETED_AGG_SINK_DEPENDENCY");
-                sink_dep->set_shared_state(shared_state.get());
                 shared_state->sink_deps.push_back(sink_dep);
             }
             shared_state->create_source_dependencies(_num_instances, op->operator_id(),
@@ -1845,7 +1844,6 @@ Status PipelineFragmentContext::_create_operator(ObjectPool* pool, const TPlanNo
             for (int i = 0; i < _num_instances; i++) {
                 auto sink_dep = std::make_shared<Dependency>(op->operator_id(), op->node_id(),
                                                              "HASH_JOIN_BUILD_DEPENDENCY");
-                sink_dep->set_shared_state(shared_state.get());
                 shared_state->sink_deps.push_back(sink_dep);
             }
             shared_state->create_source_dependencies(_num_instances, op->operator_id(),

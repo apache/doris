@@ -31,6 +31,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
 #include "util/slice.h"
@@ -825,7 +826,11 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::get_doris_type(
         const tparquet::SchemaElement& physical_schema, bool nullable) {
     std::pair<DataTypePtr, bool> ans = {std::make_shared<DataTypeNothing>(), false};
     if (physical_schema.__isset.logicalType) {
-        ans = convert_to_doris_type(physical_schema.logicalType, nullable);
+        const auto& logical_type = physical_schema.logicalType;
+        if (!(_spatial_annotations_as_bytes &&
+              (logical_type.__isset.GEOMETRY || logical_type.__isset.GEOGRAPHY))) {
+            ans = convert_to_doris_type(logical_type, nullable);
+        }
     } else if (physical_schema.__isset.converted_type) {
         ans = convert_to_doris_type(physical_schema, nullable);
     }
@@ -853,13 +858,9 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::get_doris_type(
             ans.first = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, nullable);
             break;
         case tparquet::Type::BYTE_ARRAY:
-            if (_enable_mapping_varbinary) {
-                // if physical_schema not set logicalType and converted_type,
-                // we treat BYTE_ARRAY as VARBINARY by default, so that we can read all data directly.
-                ans.first = DataTypeFactory::instance().create_data_type(TYPE_VARBINARY, nullable);
-            } else {
-                ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
-            }
+            // Raw bytes, such as WKB containing NUL or invalid UTF-8, must retain binary semantics
+            // even when an older scan plan omits the legacy binary-mapping flag.
+            ans.first = DataTypeFactory::instance().create_data_type(TYPE_VARBINARY, nullable);
             break;
         case tparquet::Type::FIXED_LEN_BYTE_ARRAY:
             ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
@@ -877,8 +878,23 @@ std::pair<DataTypePtr, bool> NativeFieldDescriptor::convert_to_doris_type(
         tparquet::LogicalType logicalType, bool nullable) {
     std::pair<DataTypePtr, bool> ans = {std::make_shared<DataTypeNothing>(), false};
     bool& is_type_compatibility = ans.second;
-    if (logicalType.__isset.STRING || logicalType.__isset.ENUM || logicalType.__isset.JSON ||
-        logicalType.__isset.BSON) {
+    if (logicalType.__isset.GEOMETRY) {
+        const std::string crs =
+                logicalType.GEOMETRY.__isset.crs ? logicalType.GEOMETRY.crs : "OGC:CRS84";
+        // OPTIONAL spatial fields must retain their definition-level threshold for COUNT.
+        auto spatial_type = std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, crs);
+        ans.first = nullable ? make_nullable(spatial_type) : spatial_type;
+    } else if (logicalType.__isset.GEOGRAPHY) {
+        const std::string crs =
+                logicalType.GEOGRAPHY.__isset.crs ? logicalType.GEOGRAPHY.crs : "OGC:CRS84";
+        const std::string algorithm = logicalType.GEOGRAPHY.__isset.algorithm
+                                              ? tparquet::to_string(logicalType.GEOGRAPHY.algorithm)
+                                              : "spherical";
+        // OPTIONAL spatial fields must retain their definition-level threshold for COUNT.
+        auto spatial_type = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, crs, algorithm);
+        ans.first = nullable ? make_nullable(spatial_type) : spatial_type;
+    } else if (logicalType.__isset.STRING || logicalType.__isset.ENUM || logicalType.__isset.JSON ||
+               logicalType.__isset.BSON) {
         ans.first = DataTypeFactory::instance().create_data_type(TYPE_STRING, nullable);
     } else if (logicalType.__isset.DECIMAL) {
         ans.first = DataTypeFactory::instance().create_data_type(TYPE_DECIMAL128I, nullable,

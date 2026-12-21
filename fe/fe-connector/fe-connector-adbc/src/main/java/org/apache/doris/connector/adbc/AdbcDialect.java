@@ -39,6 +39,11 @@ public interface AdbcDialect {
      */
     String name();
 
+    /** Whether UUID range comparisons use Doris unsigned byte ordering. */
+    default boolean supportsUuidOrdering() {
+        return false;
+    }
+
     /**
      * Whether {@code vendorName}, as reported by the driver through {@code getInfo(VENDOR_NAME)}, means this
      * dialect. The default matches the dialect's own name, which is what makes registration a one-liner for

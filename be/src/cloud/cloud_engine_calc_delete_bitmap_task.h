@@ -83,7 +83,7 @@ private:
     std::vector<TTabletId>* _error_tablet_ids;
     std::vector<TTabletId>* _succ_tablet_ids;
 
-    Status _res;
+    AtomicStatus _res;
 };
 
 } // namespace doris

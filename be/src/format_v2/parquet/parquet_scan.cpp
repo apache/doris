@@ -40,7 +40,9 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
@@ -53,6 +55,7 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "format_v2/parquet/selection_vector.h" // count_range_rows
+#include "format_v2/predicate_snapshot.h"
 #include "runtime/runtime_state.h"
 #include "util/defer_op.h"
 #include "util/time.h"
@@ -352,9 +355,17 @@ void collect_variant_projection_decisions(const tparquet::RowGroup& row_group,
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        if (detail::variant_leaf_projection_is_safe_for_row_group(row_group, schema, projection)) {
+        if (detail::variant_residual_columns_are_prunable_for_row_group(row_group, schema,
+                                                                        projection)) {
+            // The statistics prove no residual can contribute, so this row group reads pure leaves.
+            row_group_plan->prunable_variant_projection_ordinals.push_back(*candidate_ordinal);
             ++row_group_plan->variant_leaf_projection_columns;
+        } else if (detail::variant_projection_carries_residuals(schema, projection)) {
+            // The reader merges the rows stored outside the shredded leaves.
+            ++row_group_plan->variant_leaf_projection_columns;
+            ++row_group_plan->variant_residual_projection_columns;
         } else {
+            // Nothing proves the residual is empty and the projection cannot read it.
             row_group_plan->full_variant_projection_ordinals.push_back(*candidate_ordinal);
             ++row_group_plan->variant_full_projection_columns;
         }
@@ -387,6 +398,7 @@ void collect_variant_projection_decisions(
 
 void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
                                         format::LocalColumnIndex* projection,
+                                        std::span<const size_t> prunable_ordinals,
                                         std::span<const size_t> full_ordinals,
                                         size_t* candidate_ordinal) {
     DORIS_CHECK(projection != nullptr && candidate_ordinal != nullptr);
@@ -394,7 +406,9 @@ void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
+        if (std::ranges::binary_search(prunable_ordinals, *candidate_ordinal)) {
+            detail::prune_variant_residual_columns(schema, projection);
+        } else if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
             projection->project_all_children = true;
             projection->children.clear();
         }
@@ -404,14 +418,15 @@ void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
     for (auto& child_projection : projection->children) {
         const auto* child_schema = projection_schema_child(schema, child_projection.local_id());
         DORIS_CHECK(child_schema != nullptr);
-        apply_variant_projection_decisions(*child_schema, &child_projection, full_ordinals,
-                                           candidate_ordinal);
+        apply_variant_projection_decisions(*child_schema, &child_projection, prunable_ordinals,
+                                           full_ordinals, candidate_ordinal);
     }
 }
 
 void apply_variant_projection_decisions(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
-        std::vector<format::LocalColumnIndex>* projections, std::span<const size_t> full_ordinals,
+        std::vector<format::LocalColumnIndex>* projections,
+        std::span<const size_t> prunable_ordinals, std::span<const size_t> full_ordinals,
         size_t* candidate_ordinal) {
     DORIS_CHECK(projections != nullptr);
     for (auto& projection : *projections) {
@@ -420,8 +435,8 @@ void apply_variant_projection_decisions(
             file_schema[local_id] == nullptr || !file_schema[local_id]->contains_variant) {
             continue;
         }
-        apply_variant_projection_decisions(*file_schema[local_id], &projection, full_ordinals,
-                                           candidate_ordinal);
+        apply_variant_projection_decisions(*file_schema[local_id], &projection, prunable_ordinals,
+                                           full_ordinals, candidate_ordinal);
     }
 }
 
@@ -430,8 +445,10 @@ void prepare_row_group_physical_projection(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request, RowGroupReadPlan* row_group_plan) {
     DORIS_CHECK(row_group_plan != nullptr);
+    row_group_plan->prunable_variant_projection_ordinals.clear();
     row_group_plan->full_variant_projection_ordinals.clear();
     row_group_plan->variant_leaf_projection_columns = 0;
+    row_group_plan->variant_residual_projection_columns = 0;
     row_group_plan->variant_full_projection_columns = 0;
     size_t candidate_ordinal = 0;
     collect_variant_projection_decisions(row_group, file_schema, request.predicate_columns,
@@ -440,23 +457,17 @@ void prepare_row_group_physical_projection(
                                          &candidate_ordinal, row_group_plan);
 }
 
+// The row-group residual decision is written into the projection itself, so collecting the leaf
+// columns is a pure function of the projection shape.
 void collect_physical_leaf_column_ids(const ParquetColumnSchema& schema,
                                       const format::LocalColumnIndex& projection,
-                                      std::span<const size_t> full_ordinals,
-                                      size_t* candidate_ordinal,
                                       std::unordered_set<int>* leaf_column_ids) {
-    DORIS_CHECK(candidate_ordinal != nullptr && leaf_column_ids != nullptr);
+    DORIS_CHECK(leaf_column_ids != nullptr);
     if (projection.project_all_children) {
         collect_all_leaf_column_ids(schema, leaf_column_ids);
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
-            collect_all_leaf_column_ids(schema, leaf_column_ids);
-            ++*candidate_ordinal;
-            return;
-        }
-        ++*candidate_ordinal;
         collect_projected_leaf_column_ids(schema, projection, leaf_column_ids);
         return;
     }
@@ -467,27 +478,21 @@ void collect_physical_leaf_column_ids(const ParquetColumnSchema& schema,
     for (const auto& child_projection : projection.children) {
         const auto* child_schema = projection_schema_child(schema, child_projection.local_id());
         DORIS_CHECK(child_schema != nullptr);
-        collect_physical_leaf_column_ids(*child_schema, child_projection, full_ordinals,
-                                         candidate_ordinal, leaf_column_ids);
+        collect_physical_leaf_column_ids(*child_schema, child_projection, leaf_column_ids);
     }
 }
 
-std::unordered_set<int> request_leaf_column_ids(
+std::unordered_set<int> collect_request_leaf_column_ids(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request) {
-#ifdef BE_TEST
-    detail::physical_leaf_set_builds.fetch_add(1, std::memory_order_relaxed);
-#endif
     std::unordered_set<int> leaf_column_ids;
-    size_t candidate_ordinal = 0;
     const auto collect_projection = [&](const format::LocalColumnIndex& projection) {
         const int32_t local_id = projection.local_id();
         if (local_id < 0 || local_id >= static_cast<int32_t>(file_schema.size()) ||
             file_schema[local_id] == nullptr) {
             return;
         }
-        collect_physical_leaf_column_ids(*file_schema[local_id], projection, {}, &candidate_ordinal,
-                                         &leaf_column_ids);
+        collect_physical_leaf_column_ids(*file_schema[local_id], projection, &leaf_column_ids);
     };
     for (const auto& projection : request.predicate_columns) {
         collect_projection(projection);
@@ -500,54 +505,35 @@ std::unordered_set<int> request_leaf_column_ids(
     return leaf_column_ids;
 }
 
-void collect_full_variant_leaf_delta(const ParquetColumnSchema& schema,
-                                     const format::LocalColumnIndex& projection,
-                                     std::span<const size_t> full_ordinals,
-                                     size_t* candidate_ordinal,
-                                     std::unordered_set<int>* leaf_column_ids) {
-    DORIS_CHECK(candidate_ordinal != nullptr && leaf_column_ids != nullptr);
-    if (!format::is_partial_projection(&projection)) {
-        return;
-    }
-    if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
-            collect_all_leaf_column_ids(schema, leaf_column_ids);
-        }
-        ++*candidate_ordinal;
-        return;
-    }
-    for (const auto& child_projection : projection.children) {
-        const auto* child_schema = projection_schema_child(schema, child_projection.local_id());
-        DORIS_CHECK(child_schema != nullptr);
-        collect_full_variant_leaf_delta(*child_schema, child_projection, full_ordinals,
-                                        candidate_ordinal, leaf_column_ids);
-    }
+void materialize_row_group_projection(
+        const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
+        const format::FileScanRequest& request, const RowGroupReadPlan& row_group_plan,
+        format::FileScanRequest* physical_request);
+
+std::unordered_set<int> request_leaf_column_ids(
+        const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
+        const format::FileScanRequest& request) {
+#ifdef BE_TEST
+    detail::physical_leaf_set_builds.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return collect_request_leaf_column_ids(file_schema, request);
 }
 
 std::optional<std::unordered_set<int>> row_group_leaf_column_ids(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request, const RowGroupReadPlan& row_group_plan,
         const std::unordered_set<int>& request_leaf_ids) {
-    if (row_group_plan.full_variant_projection_ordinals.empty()) {
+    if (!row_group_plan.has_row_group_physical_projection()) {
         return std::nullopt;
     }
-    auto leaf_column_ids = request_leaf_ids;
-    size_t candidate_ordinal = 0;
-    const auto collect_projection = [&](const format::LocalColumnIndex& projection) {
-        const int32_t local_id = projection.local_id();
-        if (local_id < 0 || local_id >= static_cast<int32_t>(file_schema.size()) ||
-            file_schema[local_id] == nullptr || !file_schema[local_id]->contains_variant) {
-            return;
-        }
-        collect_full_variant_leaf_delta(*file_schema[local_id], projection,
-                                        row_group_plan.full_variant_projection_ordinals,
-                                        &candidate_ordinal, &leaf_column_ids);
-    };
-    for (const auto& projection : request.predicate_columns) {
-        collect_projection(projection);
-    }
-    for (const auto& projection : request.non_predicate_columns) {
-        collect_projection(projection);
+    // Pruning removes columns, so this set cannot be derived by adding to the request-level set:
+    // the same Variant can appear pruned under a predicate projection and unpruned under the
+    // deferred output projection at once. Rebuild it from the rewritten projections instead.
+    format::FileScanRequest physical_request;
+    materialize_row_group_projection(file_schema, request, row_group_plan, &physical_request);
+    auto leaf_column_ids = collect_request_leaf_column_ids(file_schema, physical_request);
+    if (leaf_column_ids == request_leaf_ids) {
+        return std::nullopt;
     }
     return leaf_column_ids;
 }
@@ -562,9 +548,11 @@ void materialize_row_group_projection(
     physical_request->count_star_placeholder_columns = request.count_star_placeholder_columns;
     size_t candidate_ordinal = 0;
     apply_variant_projection_decisions(file_schema, &physical_request->predicate_columns,
+                                       row_group_plan.prunable_variant_projection_ordinals,
                                        row_group_plan.full_variant_projection_ordinals,
                                        &candidate_ordinal);
     apply_variant_projection_decisions(file_schema, &physical_request->non_predicate_columns,
+                                       row_group_plan.prunable_variant_projection_ordinals,
                                        row_group_plan.full_variant_projection_ordinals,
                                        &candidate_ordinal);
 }
@@ -657,11 +645,53 @@ Status select_native_row_groups_by_scan_range(const tparquet::FileMetaData& meta
                                               std::vector<int64_t>* row_group_first_rows,
                                               std::vector<int>* selected_row_groups) {
     DORIS_CHECK(row_group_first_rows != nullptr && selected_row_groups != nullptr);
-    if (scan_range.start_offset < 0 || scan_range.size < -1 ||
+    row_group_first_rows->assign(metadata.row_groups.size(), 0);
+    int64_t next_first_row = 0;
+    for (size_t row_group_idx = 0; row_group_idx < metadata.row_groups.size(); ++row_group_idx) {
+        (*row_group_first_rows)[row_group_idx] = next_first_row;
+        const auto row_group_rows = metadata.row_groups[row_group_idx].num_rows;
+        if (row_group_rows < 0) {
+            return Status::Corruption("Invalid negative row count in parquet row group {}",
+                                      row_group_idx);
+        }
+        if (row_group_rows > std::numeric_limits<int64_t>::max() - next_first_row) {
+            return Status::Corruption("Parquet row counts overflow at row group {}", row_group_idx);
+        }
+        next_first_row += row_group_rows;
+    }
+    return select_native_row_groups_by_scan_range(metadata, scan_range, *row_group_first_rows,
+                                                  selected_row_groups);
+}
+
+Status select_native_row_groups_by_scan_range(const tparquet::FileMetaData& metadata,
+                                              const ParquetScanRange& scan_range,
+                                              const std::vector<int64_t>& row_group_first_rows,
+                                              std::vector<int>* selected_row_groups) {
+    DORIS_CHECK(selected_row_groups != nullptr);
+    DORIS_CHECK(row_group_first_rows.size() == metadata.row_groups.size());
+    if (scan_range.start_offset < 0 || scan_range.size < -1 || scan_range.row_group_id < -1 ||
+        scan_range.row_group_id_end < -1 ||
+        scan_range.row_group_id >= cast_set<int64_t>(metadata.row_groups.size()) ||
+        (scan_range.row_group_id_end >= 0 &&
+         (scan_range.row_group_id < 0 || scan_range.row_group_id_end < scan_range.row_group_id ||
+          scan_range.row_group_id_end >= cast_set<int64_t>(metadata.row_groups.size()))) ||
         (scan_range.size >= 0 &&
          scan_range.start_offset > std::numeric_limits<int64_t>::max() - scan_range.size)) {
         return Status::Corruption("Invalid Parquet scan range [{}, {})", scan_range.start_offset,
                                   scan_range.size);
+    }
+    selected_row_groups->clear();
+    if (scan_range.row_group_id >= 0) {
+        const int64_t row_group_id_end = scan_range.row_group_id_end >= 0
+                                                 ? scan_range.row_group_id_end
+                                                 : scan_range.row_group_id;
+        selected_row_groups->reserve(
+                cast_set<size_t>(row_group_id_end - scan_range.row_group_id + 1));
+        for (int64_t row_group_id = scan_range.row_group_id; row_group_id <= row_group_id_end;
+             ++row_group_id) {
+            selected_row_groups->push_back(cast_set<int>(row_group_id));
+        }
+        return Status::OK();
     }
     const uint64_t range_start = static_cast<uint64_t>(scan_range.start_offset);
     const uint64_t range_end = scan_range.size < 0
@@ -674,23 +704,16 @@ Status select_native_row_groups_by_scan_range(const tparquet::FileMetaData& meta
                                     range_end >= static_cast<uint64_t>(scan_range.file_size));
     const auto compat = native::parquet_reader_compat(
             metadata.__isset.created_by ? metadata.created_by : std::string {});
-    row_group_first_rows->assign(metadata.row_groups.size(), 0);
-    selected_row_groups->clear();
     selected_row_groups->reserve(metadata.row_groups.size());
-    int64_t next_first_row = 0;
     for (size_t row_group_idx = 0; row_group_idx < metadata.row_groups.size(); ++row_group_idx) {
-        (*row_group_first_rows)[row_group_idx] = next_first_row;
         const auto& row_group = metadata.row_groups[row_group_idx];
-        if (row_group.num_rows < 0) {
-            return Status::Corruption("Invalid negative row count in parquet row group {}",
-                                      row_group_idx);
-        }
-        if (row_group.num_rows > std::numeric_limits<int64_t>::max() - next_first_row) {
-            return Status::Corruption("Parquet row counts overflow at row group {}", row_group_idx);
-        }
-        next_first_row += row_group.num_rows;
         bool selected = full_file_range;
-        if (!full_file_range) {
+        // A root-only file has rows but no physical midpoint. If FE splits [0, 100) into
+        // [0, 50) and [50, 100), only the first nonempty range may own those rows.
+        if (!full_file_range && row_group.columns.empty() && metadata.schema.size() == 1 &&
+            metadata.schema[0].num_children == 0) {
+            selected = range_start == 0 && range_end > 0;
+        } else if (!full_file_range) {
             if (row_group.columns.empty()) {
                 return Status::Corruption("Parquet row group {} has no column chunks",
                                           row_group_idx);
@@ -723,6 +746,30 @@ Status select_native_row_groups_by_scan_range(const tparquet::FileMetaData& meta
 }
 
 } // namespace detail
+
+detail::ParquetAdaptiveSnapshot ParquetAdaptiveContext::restore(uint64_t predicate_digest) const {
+    std::scoped_lock lock(_lock);
+    const auto snapshot = _snapshots.find(predicate_digest);
+    return snapshot == _snapshots.end() ? detail::ParquetAdaptiveSnapshot {} : snapshot->second;
+}
+
+void ParquetAdaptiveContext::publish(uint64_t predicate_digest,
+                                     const detail::ParquetAdaptiveSnapshot& incoming_snapshot) {
+    std::scoped_lock lock(_lock);
+    auto& current = _snapshots[predicate_digest];
+    for (const auto& [position, incoming_stats] : incoming_snapshot.predicate_runtime_stats) {
+        auto& current_stats = current.predicate_runtime_stats[position];
+        if (incoming_stats.samples >= current_stats.samples) {
+            current_stats = incoming_stats;
+        }
+    }
+    if (incoming_snapshot.predicate_batch_sequence >= current.predicate_batch_sequence) {
+        current.predicate_batch_sequence = incoming_snapshot.predicate_batch_sequence;
+        current.predicate_survival_ratio = incoming_snapshot.predicate_survival_ratio;
+    }
+    current.empty_predicate_batch_rows = std::max(current.empty_predicate_batch_rows,
+                                                  incoming_snapshot.empty_predicate_batch_rows);
+}
 
 namespace {
 
@@ -867,10 +914,10 @@ Status plan_parquet_row_groups(const NativeParquetMetadata& metadata,
     plan->pruning_stats = {};
     plan->requested_leaf_column_ids = request_leaf_column_ids(file_schema, request);
     plan->enable_bloom_filter = enable_bloom_filter;
-    std::vector<int64_t> row_group_first_rows;
+    const auto& row_group_first_rows = metadata.row_group_first_rows();
     std::vector<int> scan_range_selected;
     RETURN_IF_ERROR(detail::select_native_row_groups_by_scan_range(
-            metadata.to_thrift(), scan_range, &row_group_first_rows, &scan_range_selected));
+            metadata.to_thrift(), scan_range, row_group_first_rows, &scan_range_selected));
     RETURN_IF_ERROR(build_native_row_group_read_plans(metadata, file_schema, request,
                                                       scan_range_selected, row_group_first_rows,
                                                       plan, timezone, runtime_state, file_context));
@@ -1246,14 +1293,19 @@ void ParquetScanScheduler::reset() {
     reset_current_row_group();
 }
 
-void ParquetScanScheduler::set_scan_request(std::shared_ptr<format::FileScanRequest> request) {
+void ParquetScanScheduler::set_scan_request(
+        std::shared_ptr<format::FileScanRequest> request,
+        std::shared_ptr<ParquetAdaptiveContext> adaptive_context) {
     DORIS_CHECK(request != nullptr);
+    _adaptive_context = std::move(adaptive_context);
     _active_request = std::move(request);
     _pending_request.reset();
     _predicate_schedule_request = nullptr;
+    _restore_adaptive_state();
 }
 
-void ParquetScanScheduler::queue_scan_request(std::shared_ptr<format::FileScanRequest> request) {
+void ParquetScanScheduler::set_pending_scan_request(
+        std::shared_ptr<format::FileScanRequest> request) {
     DORIS_CHECK(request != nullptr);
     _pending_request = std::move(request);
 }
@@ -1276,9 +1328,38 @@ void ParquetScanScheduler::activate_pending_scan_request_at_row_group_boundary()
     _predicate_indices_by_position_scratch.clear();
     _materialized_predicate_positions_scratch.clear();
     _ordered_predicate_positions_scratch.clear();
+    _restore_adaptive_state();
+}
+
+void ParquetScanScheduler::_restore_adaptive_state() {
     _predicate_runtime_stats.clear();
     _predicate_batch_sequence = 0;
     _predicate_survival_ratio = -1;
+    _empty_predicate_batch_rows = 0;
+    const auto& predicates = _active_request->predicate_snapshot;
+    _active_predicate_digest =
+            _adaptive_context && predicates ? predicates->digest() : std::nullopt;
+    if (!_active_predicate_digest.has_value()) {
+        return;
+    }
+    const auto snapshot = _adaptive_context->restore(*_active_predicate_digest);
+    _predicate_runtime_stats = snapshot.predicate_runtime_stats;
+    _predicate_batch_sequence = snapshot.predicate_batch_sequence;
+    _predicate_survival_ratio = snapshot.predicate_survival_ratio;
+    _empty_predicate_batch_rows = snapshot.empty_predicate_batch_rows;
+}
+
+void ParquetScanScheduler::_publish_adaptive_state() {
+    if (!_active_predicate_digest.has_value()) {
+        return;
+    }
+    // Concurrent children may publish in either order. The adaptive context keeps only monotonic
+    // sample progress for this exact predicate digest, so a cold sibling cannot erase warm state.
+    _adaptive_context->publish(*_active_predicate_digest,
+                               {.predicate_runtime_stats = _predicate_runtime_stats,
+                                .predicate_survival_ratio = _predicate_survival_ratio,
+                                .predicate_batch_sequence = _predicate_batch_sequence,
+                                .empty_predicate_batch_rows = _empty_predicate_batch_rows});
 }
 
 void ParquetScanScheduler::reset_current_row_group() {
@@ -1668,13 +1749,6 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_predicate_columns.clear();
     _current_non_predicate_columns.clear();
     _current_dictionary_filters.clear();
-    RETURN_IF_ERROR(prepare_current_dictionary_filters(file_context, file_schema, request,
-                                                       row_group_request.predicate_columns,
-                                                       row_group_idx, row_group_metadata));
-    // Dictionary probing is complete, so the native data-page readers can now share the same
-    // row-group-scoped MergeRangeFileReader policy as v1. Sharing one wrapper is important: a
-    // separate merge reader per leaf would duplicate its 128MB scratch capacity and defeat lazy
-    // materialization for wide schemas.
     const auto& thrift_metadata = file_context.native_metadata->to_thrift();
     const auto compat = native::parquet_reader_compat(
             thrift_metadata.__isset.created_by ? thrift_metadata.created_by : std::string {});
@@ -1682,17 +1756,26 @@ Status ParquetScanScheduler::open_next_row_group(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             thrift_metadata, file_schema, request_scan_columns(row_group_request), row_group_idx,
             file_context.native_file->size(), compat.parquet_816_padding, &native_ranges));
-    if (!request.row_ids.has_value() && request.non_predicate_positions.empty()) {
-        _current_merge_range_active = file_context.set_native_random_access_ranges(
-                native_ranges, detail::average_prefetch_range_size(native_ranges), _profile,
-                _merge_read_slice_size);
-    } else {
-        // Row-ID reads must not merge whole chunks containing unselected rows. Independent
-        // predicate/output readers also need random access: they can revisit one physical leaf
-        // at different cursors, while MergeRangeFileReader has one consumptive cache per range.
-        _current_merge_range_active = file_context.set_native_random_access_ranges(
-                {}, 0, _profile, _merge_read_slice_size);
+    if (request.row_ids.has_value()) {
+        // Sparse row-ID reads can skip pages, so keep both paths demand-driven.
+        native_ranges.clear();
     }
+    auto local_budget = file_context.local_read_ahead_budget(native_ranges, _merge_read_slice_size);
+    if (!request.non_predicate_positions.empty()) {
+        // Separate predicate and output readers may revisit a leaf. Disable merge routing,
+        // but continue sharing the bounded read-ahead budget across the local streams.
+        native_ranges.clear();
+    }
+    auto* local_read_ahead = local_budget ? &*local_budget : nullptr;
+    TEST_SYNC_POINT_CALLBACK("ParquetReader::local_read_ahead_budget", local_read_ahead);
+    // Probed predicate readers execute with the same budget as the other leaves. Their cursor
+    // stays on the base reader because the merge cache assumes sequential reads within a range.
+    RETURN_IF_ERROR(prepare_current_dictionary_filters(
+            file_context, file_schema, request, row_group_request.predicate_columns, row_group_idx,
+            row_group_metadata, local_read_ahead));
+    _current_merge_range_active = file_context.set_native_random_access_ranges(
+            native_ranges, detail::average_prefetch_range_size(native_ranges), _profile,
+            _merge_read_slice_size);
 
     for (const auto& col : row_group_request.predicate_columns) {
         const auto local_id = col.column_id();
@@ -1723,7 +1806,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader));
+                &column_reader, local_read_ahead));
         _current_predicate_columns[local_id] = std::move(column_reader);
     }
     // Start warming filter-column chunks as soon as their row group is selected. The native
@@ -1763,7 +1846,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                false, _scan_profile.column_reader_profile, &column_reader));
+                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
@@ -1781,6 +1864,9 @@ Status ParquetScanScheduler::open_next_row_group(
         update_counter_if_not_null(
                 _parquet_profile->variant_leaf_projection_row_group_columns,
                 cast_set<int64_t>(row_group_plan.variant_leaf_projection_columns));
+        update_counter_if_not_null(
+                _parquet_profile->variant_residual_projection_row_group_columns,
+                cast_set<int64_t>(row_group_plan.variant_residual_projection_columns));
         update_counter_if_not_null(
                 _parquet_profile->variant_full_projection_row_group_columns,
                 cast_set<int64_t>(row_group_plan.variant_full_projection_columns));
@@ -2083,63 +2169,19 @@ Status try_apply_runtime_filters_to_dictionary(size_t block_position,
     return Status::OK();
 }
 
-enum class StringDictionaryCompareOp {
-    EQ,
-    NE,
-    LT,
-    LE,
-    GT,
-    GE,
-};
-
-std::optional<StringDictionaryCompareOp> string_dictionary_compare_op(std::string_view name,
-                                                                      bool reverse) {
-    StringDictionaryCompareOp op;
-    if (name == "eq") {
-        op = StringDictionaryCompareOp::EQ;
-    } else if (name == "ne") {
-        op = StringDictionaryCompareOp::NE;
-    } else if (name == "lt") {
-        op = StringDictionaryCompareOp::LT;
-    } else if (name == "le") {
-        op = StringDictionaryCompareOp::LE;
-    } else if (name == "gt") {
-        op = StringDictionaryCompareOp::GT;
-    } else if (name == "ge") {
-        op = StringDictionaryCompareOp::GE;
-    } else {
-        return std::nullopt;
-    }
-    if (!reverse || op == StringDictionaryCompareOp::EQ || op == StringDictionaryCompareOp::NE) {
-        return op;
-    }
+bool string_compare_matches(int comparison, simd::RawComparisonOp op) {
     switch (op) {
-    case StringDictionaryCompareOp::LT:
-        return StringDictionaryCompareOp::GT;
-    case StringDictionaryCompareOp::LE:
-        return StringDictionaryCompareOp::GE;
-    case StringDictionaryCompareOp::GT:
-        return StringDictionaryCompareOp::LT;
-    case StringDictionaryCompareOp::GE:
-        return StringDictionaryCompareOp::LE;
-    default:
-        __builtin_unreachable();
-    }
-}
-
-bool string_compare_matches(int comparison, StringDictionaryCompareOp op) {
-    switch (op) {
-    case StringDictionaryCompareOp::EQ:
+    case simd::RawComparisonOp::EQ:
         return comparison == 0;
-    case StringDictionaryCompareOp::NE:
+    case simd::RawComparisonOp::NE:
         return comparison != 0;
-    case StringDictionaryCompareOp::LT:
+    case simd::RawComparisonOp::LT:
         return comparison < 0;
-    case StringDictionaryCompareOp::LE:
+    case simd::RawComparisonOp::LE:
         return comparison <= 0;
-    case StringDictionaryCompareOp::GT:
+    case simd::RawComparisonOp::GT:
         return comparison > 0;
-    case StringDictionaryCompareOp::GE:
+    case simd::RawComparisonOp::GE:
         return comparison >= 0;
     }
     __builtin_unreachable();
@@ -2149,7 +2191,9 @@ bool try_apply_string_dictionary_conjunct(size_t block_position, const DataTypeP
                                           const VExprSPtr& root, const IColumn& dictionary,
                                           IColumn::Filter* dictionary_filter) {
     const auto fn = std::dynamic_pointer_cast<VectorizedFnCall>(root);
-    if (fn == nullptr || (!dictionary.is_column_string() && !dictionary.is_column_string64())) {
+    if (fn == nullptr || fn->fn().binary_type != TFunctionBinaryType::BUILTIN ||
+        fn->op() == TExprOpcode::EQ_FOR_NULL ||
+        (!dictionary.is_column_string() && !dictionary.is_column_string64())) {
         return false;
     }
     const auto slot_literal = expr_zonemap::extract_slot_and_literal(fn->children());
@@ -2159,8 +2203,7 @@ bool try_apply_string_dictionary_conjunct(size_t block_position, const DataTypeP
         !remove_nullable(slot_literal->literal_type)->equals(*remove_nullable(column_type))) {
         return false;
     }
-    const auto op =
-            string_dictionary_compare_op(fn->function_name(), slot_literal->literal_on_left);
+    const auto op = raw_comparison_op(fn->op(), slot_literal->literal_on_left);
     if (!op.has_value()) {
         return false;
     }
@@ -2255,7 +2298,7 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request,
         const std::vector<format::LocalColumnIndex>& physical_predicate_columns, int row_group_idx,
-        const tparquet::RowGroup& row_group_metadata) {
+        const tparquet::RowGroup& row_group_metadata, ParquetLocalReadAhead* local_read_ahead) {
     _current_dictionary_filters.clear();
     _current_dictionary_residual_conjuncts.clear();
     if (request.conjuncts.empty()) {
@@ -2309,7 +2352,7 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                true, _scan_profile.column_reader_profile, &column_reader));
+                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);
@@ -2431,7 +2474,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             if (predicate_only) {
                 auto placeholder = old_column->clone_empty();
                 // Hidden predicate values are dead after the last filter, but every file-block
-                // column must retain the selected row count until TableReader drops hidden slots.
+                // column must retain the selected row count until NativeTableReader drops hidden slots.
                 placeholder->insert_many_defaults(*selected_rows);
                 file_block->replace_by_position(position, std::move(placeholder));
                 remember_column_selection(position);
@@ -3077,6 +3120,7 @@ Status ParquetScanScheduler::read_current_row_group_batch(
     _predicate_survival_ratio = _predicate_survival_ratio < 0
                                         ? batch_survival
                                         : 0.25 * batch_survival + 0.75 * _predicate_survival_ratio;
+    _publish_adaptive_state();
     if (_scan_profile.selected_rows != nullptr) {
         COUNTER_UPDATE(_scan_profile.selected_rows, selected_rows);
     }
@@ -3290,7 +3334,7 @@ Status ParquetScanScheduler::read_next_batch(
         *eof = false;
         return Status::OK();
     }
-    int64_t predicate_batch_rows = _batch_size;
+    int64_t predicate_batch_rows = std::max(_batch_size, _empty_predicate_batch_rows);
     const int64_t max_predicate_batch_rows = std::min<int64_t>(
             std::numeric_limits<uint16_t>::max(),
             std::max<int64_t>(DEFAULT_READ_BATCH_SIZE, _runtime_state == nullptr
@@ -3360,6 +3404,8 @@ Status ParquetScanScheduler::read_next_batch(
             // long empty prefixes cheaply; a later non-empty probe is sliced before lazy columns
             // are materialized, so this internal width cannot escape the caller's row cap.
             predicate_batch_rows = grow_empty_predicate_batch(predicate_batch_rows);
+            _empty_predicate_batch_rows = predicate_batch_rows;
+            _publish_adaptive_state();
             continue;
         }
         *eof = false;

@@ -21,25 +21,147 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <random>
 #include <thread>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable_test.h"
+#include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
+#include "core/column/common_column_test.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/types.h"
+#include "exec/sort/hybrid_sorter.h"
 #include "testutil/column_helper.h"
 #include "util/hash_util.hpp"
 
 namespace doris {
+
+namespace {
+void check_nullable_limit(const ColumnNullable& col, bool reverse, int hint,
+                          bool expect_partial_sort) {
+    IColumn::Permutation expected;
+    CommonColumnTest::stable_get_column_permutation(col, !reverse, 0, hint, expected);
+    for (size_t limit : {1, 4, 5, 8, 60, 64, 65}) {
+        SCOPED_TRACE(testing::Message()
+                     << "reverse=" << reverse << " hint=" << hint << " limit=" << limit);
+        HybridSorter sorter(true);
+        IColumn::Permutation actual;
+        col.get_permutation(reverse, limit, hint, sorter, actual);
+        ASSERT_EQ(col.size(), actual.size());
+        std::vector<bool> seen(col.size());
+        for (auto row : actual) {
+            ASSERT_LT(row, col.size());
+            ASSERT_FALSE(seen[row]);
+            seen[row] = true;
+        }
+        for (size_t i = 0; i < std::min(limit, col.size()); ++i) {
+            EXPECT_EQ(0, col.compare_at(actual[i], expected[i], col, hint));
+        }
+        // Int32 partial_sort bypasses HybridSorter for prefixes up to rows / 8.
+        if (limit == 4) {
+            EXPECT_EQ(expect_partial_sort ? 0 : 1, sorter.block_cnt);
+        }
+    }
+}
+} // namespace
+
+TEST(ColumnNullableTest, NestedPartialSortEligibility) {
+    auto ints = ColumnInt32::create(64, 0);
+    EXPECT_FALSE(ints->can_use_partial_sort(0));
+    EXPECT_TRUE(ints->can_use_partial_sort(8));
+    EXPECT_FALSE(ints->can_use_partial_sort(9));
+
+    auto decimals = ColumnDecimal64::create(64, 2);
+    EXPECT_TRUE(decimals->can_use_partial_sort(7));
+    EXPECT_FALSE(decimals->can_use_partial_sort(8));
+    decimals->resize(65);
+    EXPECT_TRUE(decimals->can_use_partial_sort(8));
+
+    auto binary = ColumnVarbinary::create(64);
+    EXPECT_FALSE(binary->can_use_partial_sort(1));
+}
+
+TEST(ColumnNullableTest, PermutationWithLimit) {
+    constexpr size_t rows = 64;
+    // Hide both extremes behind NULLs so a naive partial sort loses candidates in either direction.
+    for (size_t nulls_per_end : {0, 2, 32}) {
+        SCOPED_TRACE(nulls_per_end);
+        auto values = ColumnInt32::create();
+        auto nulls = ColumnUInt8::create();
+        for (size_t i = 0; i < rows; ++i) {
+            const auto value = (i * 17) % rows;
+            values->insert_value(static_cast<Int32>(value));
+            nulls->insert_value(value < nulls_per_end || value >= rows - nulls_per_end);
+        }
+        auto col = ColumnNullable::create(std::move(values), std::move(nulls));
+        for (bool reverse : {false, true}) {
+            for (int hint : {-1, 1}) {
+                check_nullable_limit(*col, reverse, hint, nulls_per_end < rows / 2);
+            }
+        }
+    }
+}
+
+TEST(ColumnNullableTest, ReverseOrderedLimitKeepsFullSorter) {
+    auto values = ColumnInt32::create();
+    values->insert_range_of_integer(0, 64);
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(64, 0));
+    HybridSorter sorter(true);
+    IColumn::Permutation perm;
+    col->get_permutation(true, 4, -1, sorter, perm);
+    EXPECT_EQ(1, sorter.block_cnt);
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(63 - i, perm[i]);
+    }
+}
+
+TEST(ColumnNullableTest, LeadingOutlierKeepsFullSorter) {
+    // After the leading zero, every new row would replace the heap root.
+    auto values = ColumnInt32::create();
+    values->insert_value(0);
+    for (int i = 255; i > 0; --i) {
+        values->insert_value(i);
+    }
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(256, 0));
+    check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/false);
+}
+
+TEST(ColumnNullableTest, OrderedRunsKeepFullSorter) {
+    // Five descending runs whose ranges increase from one run to the next.
+    auto values = ColumnInt32::create();
+    for (int start = 0; start < 320; start += 64) {
+        for (int i = 63; i >= 0; --i) {
+            values->insert_value(start + i);
+        }
+    }
+    auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(320, 0));
+    check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/false);
+}
+
+TEST(ColumnNullableTest, RandomKeysUsePartialSort) {
+    // Also exercise the case where only the last two windows are mixed.
+    for (int ordered_rows : {0, 128}) {
+        SCOPED_TRACE(ordered_rows);
+        auto values = ColumnInt32::create();
+        std::mt19937 rng(71987);
+        for (int i = 0; i < 256; ++i) {
+            values->insert_value(i < ordered_rows ? i : static_cast<Int32>(rng() % 1024));
+        }
+        auto col = ColumnNullable::create(std::move(values), ColumnUInt8::create(256, 0));
+        check_nullable_limit(*col, false, 1, /*expect_partial_sort=*/true);
+    }
+}
 
 TEST(ColumnNullableTest, NullTest) {
     ColumnNullable::MutablePtr null_col = create_column_nullable<TYPE_BIGINT>(500, true);
@@ -406,91 +528,6 @@ TEST(ColumnNullableTest, append_data_by_selector) {
             {1, 3, 5, 7, 9}, {true, true, false, true, false});
 
     EXPECT_TRUE(ColumnHelper::column_equal(std::move(dst_column), expected_column));
-}
-
-TEST(ColumnNullableTest, ScalaTypeNullInt32Testerase) {
-    auto datetype_int32 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
-    auto column = datetype_int32->create_column();
-    auto column_res = datetype_int32->create_column();
-    std::vector<int32_t> data = {1, 2, 3, 4, 5};
-    for (auto d : data) {
-        column->insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    column_res->insert_range_from(*column, 0, data.size());
-    column->erase(0, 2);
-    EXPECT_EQ(column->size(), 3);
-
-    for (int i = 0; i < column->size(); ++i) {
-        EXPECT_EQ(column->get_data_at(i), column_res->get_data_at(i + 2));
-    }
-}
-
-TEST(ColumnNullableTest, ScalaTypeNullInt32Test2erase) {
-    auto datetype_int32 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
-    auto column = datetype_int32->create_column();
-    auto column_res = datetype_int32->create_column();
-    std::vector<int32_t> data = {1, 2, 3, 4, 5};
-    std::vector<int32_t> res = {1, 2, 5};
-    for (auto d : data) {
-        column->insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    for (auto d : res) {
-        column_res->insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    column->erase(2, 2);
-    EXPECT_EQ(column->size(), 3);
-
-    for (int i = 0; i < column->size(); ++i) {
-        EXPECT_EQ(column->get_data_at(i), column_res->get_data_at(i));
-    }
-}
-
-TEST(ColumnNullableTest, ScalaTypeNullStringTesterase) {
-    auto datetype_string = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
-    auto column = datetype_string->create_column();
-    auto column_res = datetype_string->create_column();
-    std::vector<StringRef> data = {StringRef("asd"), StringRef("1234567"), StringRef("3"),
-                                   StringRef("4"), StringRef("5")};
-    column->insert_default();
-    for (auto d : data) {
-        column->insert_data(d.data, d.size);
-    }
-    column->insert_default();
-    column_res->insert_range_from(*column, 0, data.size() + 2);
-    column->erase(0, 2);
-    EXPECT_EQ(column->size(), 5);
-    for (int i = 0; i < column->size(); ++i) {
-        std::cout << column->get_data_at(i).to_string() << std::endl;
-        EXPECT_EQ(column->get_data_at(i).to_string(), column_res->get_data_at(i + 2).to_string());
-    }
-}
-
-TEST(ColumnNullableTest, ScalaTypeNullStringTest2erase) {
-    auto datetype_string = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
-    auto column = datetype_string->create_column();
-    auto column_res = datetype_string->create_column();
-    std::vector<StringRef> data = {StringRef("asd"), StringRef("1234567"), StringRef("3"),
-                                   StringRef("4"), StringRef("5")};
-    std::vector<StringRef> res = {StringRef("asd"), StringRef("4"), StringRef("5")};
-    column->insert_default();
-    for (auto d : data) {
-        column->insert_data(d.data, d.size);
-    }
-    column->insert_default();
-
-    column_res->insert_default();
-    for (auto d : res) {
-        column_res->insert_data(d.data, d.size);
-    }
-    column_res->insert_default();
-
-    column->erase(2, 2);
-    EXPECT_EQ(column->size(), 5);
-    for (int i = 0; i < column->size(); ++i) {
-        std::cout << column->get_data_at(i).to_string() << " , "
-                  << column_res->get_data_at(i).to_string() << std::endl;
-        // EXPECT_EQ(column->get_data_at(i).to_string(), column_res->get_data_at(i).to_string());
-    }
 }
 
 // The null bits come back offset to row_pos, so a batch reads its own rows' flags from

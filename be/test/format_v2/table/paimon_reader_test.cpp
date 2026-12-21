@@ -68,6 +68,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "storage/options.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/defer_op.h"
 #include "util/hash_util.hpp"
 #include "util/timezone_utils.h"
@@ -75,10 +76,22 @@
 namespace doris::format {
 namespace {
 
-class SlowInitTableReader final : public TableReader {
+Status init_metadata_reader(paimon::PaimonReader* reader,
+                            TFileScanRangeParams* scan_params = nullptr) {
+    // Schema and immutability tests prepare real splits, so init must establish filesystem state.
+    return reader->init({.projected_columns = {},
+                         .conjuncts = {},
+                         .format = FileFormat::PARQUET,
+                         .scan_params = scan_params,
+                         .io_ctx = nullptr,
+                         .runtime_state = nullptr,
+                         .scanner_profile = nullptr});
+}
+
+class SlowInitTableReader final : public NativeTableReader {
 public:
     Status init(TableReadOptions&& options) override {
-        RETURN_IF_ERROR(TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.init_timer);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -92,19 +105,25 @@ public:
     }
 };
 
-class RefreshTrackingTableReader final : public TableReader {
+class RefreshTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions&) override { return Status::OK(); }
 
-    Status refresh_conjuncts(VExprContextSPtrs conjuncts) override {
+    Status refresh_conjuncts(VExprContextSPtrs conjuncts,
+                             std::optional<uint64_t> condition_cache_digest = std::nullopt,
+                             bool all_runtime_filters_applied = false,
+                             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
+                                     nullptr) override {
         ++refresh_count;
-        return TableReader::refresh_conjuncts(std::move(conjuncts));
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
+                                                    all_runtime_filters_applied,
+                                                    std::move(predicate_snapshot));
     }
 
     int refresh_count = 0;
 };
 
-class SplitFormatTrackingTableReader final : public TableReader {
+class SplitFormatTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions& options) override {
         prepared_format = options.current_split_format;
@@ -374,10 +393,6 @@ TFileRangeDesc make_paimon_rust_range() {
     paimon_params.__set_file_format("parquet");
     paimon_params.__set_reader_type(TPaimonReaderType::PAIMON_RUST);
     paimon_params.__set_paimon_split("serialized-paimon-split");
-    paimon_params.__set_paimon_table("/paimon/warehouse/db.db/t");
-    paimon_params.__set_db_name("db");
-    paimon_params.__set_table_name("t");
-    paimon_params.__set_paimon_table_schema_json("{}");
     table_format_params.__set_paimon_params(paimon_params);
     range.__set_table_format_params(table_format_params);
     return range;
@@ -443,7 +458,7 @@ TEST(PaimonReaderTest, AnnotatesArrayAndMapFileSchemaFromSplitHistorySchema) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
@@ -495,7 +510,7 @@ TEST(PaimonReaderTest, AnnotatesTimestampSemanticsFromSplitHistorySchema) {
     scan_params.__set_history_schema_info({external_schema(100, {timestamp, timestamp_ltz})});
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
             make_paimon_schema_table_format_desc(100));
@@ -590,7 +605,7 @@ TEST(PaimonReaderTest, FallsBackToByNameWhenSplitHistorySchemaIsMissing) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(
@@ -657,7 +672,7 @@ TEST(PaimonReaderTest, DeletionVectorRejectsInvalidRange) {
 }
 
 TEST(PaimonReaderTest, DecodeDeletionVectorBufferUsesSharedFormatHelper) {
-    // Scenario: format_v2 TableReader reads a raw Paimon BitmapDeletionVector range and delegates
+    // Scenario: format_v2 NativeTableReader reads a raw Paimon BitmapDeletionVector range and delegates
     // the binary parsing to the same helper used by the format reader path.
     const auto buffer = build_paimon_deletion_vector_buffer({0, 3, 5});
     DeletionVector deletion_vector;
@@ -729,7 +744,8 @@ TEST(PaimonReaderTest, DecodeBitmap64DeletionVectorRejectsInvalidChecksum) {
 }
 
 TEST(PaimonReaderTest, ReadsEachDeletionVectorFormatAtEofInOneRead) {
-    const auto path = std::filesystem::temp_directory_path() / "doris_paimon_dv_single_read_test";
+    const doris::test::ScopedTempDirectory scoped_path("paimon_reader_test");
+    const auto path = scoped_path.path() / "doris_paimon_dv_single_read_test";
     Defer cleanup([&] { std::filesystem::remove(path); });
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     const auto scan_params = make_local_parquet_scan_params();
@@ -785,7 +801,7 @@ TEST(PaimonReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
     });
 
     paimon::PaimonReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_with_schema_id;
     split_with_schema_id.current_range.__set_table_format_params(
@@ -804,6 +820,7 @@ TEST(PaimonReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
 
 TEST(PaimonReaderTest, NativeDataFilesAreMarkedImmutableForPageCache) {
     paimon::PaimonReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader).ok());
 
     for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
         SplitReadOptions split_options;
@@ -822,8 +839,8 @@ TEST(PaimonReaderTest, NativeDataFilesAreMarkedImmutableForPageCache) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): exercise one file across mapping and projection combinations.
 TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
     TimezoneUtils::load_timezones_to_cache();
-    const auto path =
-            (std::filesystem::temp_directory_path() / "paimon_int96_history.parquet").string();
+    const doris::test::ScopedTempDirectory scoped_path("paimon_reader_test");
+    const auto path = (scoped_path.path() / "paimon_int96_history.parquet").string();
     const auto arrow_ts = arrow::timestamp(arrow::TimeUnit::MICRO);
     arrow::TimestampBuilder builder(arrow_ts, arrow::default_memory_pool());
     ASSERT_TRUE(builder.Append(0).ok());
@@ -1028,8 +1045,8 @@ void check_paimon_split_ids(paimon::PaimonReader& reader, const SplitReadOptions
 
 // Paimon can write both bitmap versions into the same index file. The last entry ends at EOF.
 TEST(PaimonReaderTest, AppliesMixedBitmapDeletionVectorFile) {
-    const auto test_dir =
-            std::filesystem::temp_directory_path() / "doris_paimon_deletion_vector_file_test";
+    const doris::test::ScopedTempDirectory scoped_test_dir("paimon_reader_test");
+    const auto test_dir = scoped_test_dir.path() / "doris_paimon_deletion_vector_file_test";
     std::filesystem::remove_all(test_dir);
     std::filesystem::create_directories(test_dir);
 
@@ -1113,8 +1130,8 @@ TEST(PaimonReaderTest, AppliesMixedBitmapDeletionVectorFile) {
 // A missing deletion vector must not report NOT_FOUND: FileScannerV2 would take it for a missing data
 // file and skip the whole split, surviving rows included.
 TEST(PaimonReaderTest, MissingDeletionVectorFileFailsSplit) {
-    const auto test_dir =
-            std::filesystem::temp_directory_path() / "doris_paimon_missing_deletion_vector_test";
+    const doris::test::ScopedTempDirectory scoped_test_dir("paimon_reader_test");
+    const auto test_dir = scoped_test_dir.path() / "doris_paimon_missing_deletion_vector_test";
     std::filesystem::remove_all(test_dir);
     std::filesystem::create_directories(test_dir);
 
@@ -1159,8 +1176,8 @@ TEST(PaimonReaderTest, MissingDeletionVectorFileFailsSplit) {
 // Only the deletion vector is snapshot metadata here: a missing data file still reports NOT_FOUND,
 // which FileScannerV2 skips under ignore_not_found_file_in_external_table.
 TEST(PaimonReaderTest, MissingDataFileWithDeletionVectorStillReportsNotFound) {
-    const auto test_dir =
-            std::filesystem::temp_directory_path() / "doris_paimon_missing_data_file_test";
+    const doris::test::ScopedTempDirectory scoped_test_dir("paimon_reader_test");
+    const auto test_dir = scoped_test_dir.path() / "doris_paimon_missing_data_file_test";
     std::filesystem::remove_all(test_dir);
     std::filesystem::create_directories(test_dir);
 
@@ -1273,8 +1290,8 @@ TEST(PaimonHybridReaderTest, NormalizesLegacyNativeSplitFormatBeforeChildPrepare
                 tracking_reader = child.get();
                 return child;
             },
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},
@@ -1322,8 +1339,8 @@ TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToActiveChild) {
                 child = tracking.get();
                 return tracking;
             },
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},
@@ -1340,13 +1357,17 @@ TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToActiveChild) {
     split.current_range = make_paimon_native_range(TFileFormatType::FORMAT_PARQUET);
     ASSERT_TRUE(reader.prepare_split(split).ok());
     ASSERT_NE(child, nullptr);
-    ASSERT_TRUE(reader.refresh_conjuncts({}).ok());
+    const auto snapshot = reader._predicate_snapshot;
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_EQ(child->_predicate_snapshot, snapshot);
+    ASSERT_TRUE(reader.refresh_conjuncts({}, std::nullopt, false, snapshot).ok());
+    EXPECT_EQ(child->_predicate_snapshot, snapshot);
     EXPECT_EQ(child->refresh_count, 1);
 }
 
 TEST(PaimonHybridReaderTest, NativeCountColumnReportsMetadataRowsThroughHybridReader) {
-    const auto test_dir =
-            std::filesystem::temp_directory_path() / "doris_paimon_hybrid_count_column_test";
+    const doris::test::ScopedTempDirectory scoped_test_dir("paimon_reader_test");
+    const auto test_dir = scoped_test_dir.path() / "doris_paimon_hybrid_count_column_test";
     std::filesystem::remove_all(test_dir);
     std::filesystem::create_directories(test_dir);
     const auto file_path = (test_dir / "data-file.parquet").string();
@@ -1391,7 +1412,7 @@ TEST(PaimonHybridReaderTest, NativeCountColumnReportsMetadataRowsThroughHybridRe
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     EXPECT_EQ(block.rows(), 3);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);
@@ -1438,8 +1459,8 @@ TEST(PaimonHybridReaderTest, DispatchesRustSplitToRustChild) {
     paimon::PaimonHybridReader reader;
     SplitFormatTrackingTableReader* tracking_reader = nullptr;
     reader.TEST_set_child_reader_factories(
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
             [&] {
                 auto child = std::make_unique<SplitFormatTrackingTableReader>();
                 tracking_reader = child.get();
@@ -1519,8 +1540,8 @@ TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToRustChild) {
     paimon::PaimonHybridReader reader;
     RefreshTrackingTableReader* rust_child = nullptr;
     reader.TEST_set_child_reader_factories(
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
             [&] {
                 auto tracking = std::make_unique<RefreshTrackingTableReader>();
                 rust_child = tracking.get();

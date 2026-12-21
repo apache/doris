@@ -33,11 +33,17 @@
 #include <rapidjson/rapidjson.h>
 #include <rapidjson/stringbuffer.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <future>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "common/config.h"
 #include "common/configbase.h"
@@ -47,12 +53,14 @@
 #include "common/util.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-service/meta_service_helper.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
 #include "mock_resource_manager.h"
 #include "resource-manager/resource_manager.h"
+#include "scoped_legacy_instance_rpc.h"
 
 namespace doris::cloud {
 
@@ -1194,6 +1202,7 @@ TEST(MetaServiceHttpTest, RetiredServiceMethods) {
 }
 
 TEST(MetaServiceHttpTest, AlterRamUserTest) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
     HttpContext ctx;
 
     brpc::Controller cntl;
@@ -1588,8 +1597,6 @@ TEST(MetaServiceHttpTest, ToUnknownUrlTest) {
 }
 
 TEST(MetaServiceHttpTest, UnknownFields) {
-    // LOG:
-    // parse http request 'get_tablet_stats': INVALID_ARGUMENT:an_unknown_field: Cannot find field. body="{"table_id": 1, "an_unknown_field": "xxxx"}"
     HttpContext ctx;
     std::string body =
             "{\"table_id\": 1, \"an_unknown_field\": \"xxxx\", \"cloud_unique_id\": "
@@ -1673,8 +1680,402 @@ TEST(MetaServiceHttpTest, InvalidToken) {
     HttpContext ctx(true);
     auto [status_code, content] = ctx.query<std::string>("get_value", "token=invalid_token", "");
     ASSERT_EQ(status_code, 403);
-    const char* invalid_token_output = "incorrect token, token=invalid_token\n";
+    const char* invalid_token_output = "incorrect token\n";
     ASSERT_EQ(content, invalid_token_output);
+}
+
+// Captures what the service logs, skipping the logs this file writes about the requests it sends.
+class ServerLogSink : public google::LogSink {
+public:
+    ServerLogSink() { google::AddLogSink(this); }
+    ~ServerLogSink() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity, const char*, const char* base_filename, int,
+              const google::LogMessageTime&, const char* message,
+              std::size_t message_len) override {
+        if (std::string_view(base_filename) == "meta_service_http_test.cpp") {
+            return;
+        }
+        std::lock_guard lock(mutex_);
+        messages_.emplace_back(message, message_len);
+    }
+
+    std::vector<std::string> messages() {
+        std::lock_guard lock(mutex_);
+        return messages_;
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<std::string> messages_;
+};
+
+TEST(MetaServiceHttpTest, InstanceValidationDoesNotLogCloudUniqueId) {
+    auto meta_service = get_meta_service(false);
+    const bool check_instance_id = config::enable_check_instance_id;
+    config::enable_check_instance_id = true;
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        config::enable_check_instance_id = check_instance_id;
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+
+    const std::string instance_id = "validation_log_instance";
+    const std::string cloud_unique_id = "1:" + instance_id + ":registered-secret-marker";
+    const std::string forged_cloud_unique_id = "1:" + instance_id + ":forged-secret-marker";
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    auto* cluster = instance.add_clusters();
+    cluster->set_cluster_id("validation_log_cluster");
+    cluster->set_cluster_name("validation_log_cluster");
+    cluster->set_type(ClusterPB::COMPUTE);
+    auto* node = cluster->add_nodes();
+    node->set_cloud_unique_id(cloud_unique_id);
+    node->set_ip("127.0.0.1");
+    node->set_heartbeat_port(9050);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(instance_key({instance_id}), instance.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    meta_service->resource_mgr()->refresh_instance(instance_id, instance);
+
+    auto get_cluster = [&](const std::string& unique_id, const std::string& request_instance_id) {
+        brpc::Controller ctrl;
+        GetClusterRequest req;
+        req.set_cloud_unique_id(unique_id);
+        req.set_instance_id(request_instance_id);
+        GetClusterResponse res;
+        meta_service->get_cluster(&ctrl, &req, &res, nullptr);
+        return res.status().code();
+    };
+    ServerLogSink sink;
+    ASSERT_EQ(get_cluster(cloud_unique_id, instance_id), MetaServiceCode::OK);
+    EXPECT_EQ(get_cluster(cloud_unique_id, "other_instance"), MetaServiceCode::INVALID_ARGUMENT);
+    EXPECT_EQ(get_cluster(forged_cloud_unique_id, ""), MetaServiceCode::INVALID_ARGUMENT);
+
+    sp->set_call_back("get_instance_id_err", [](auto&& args) {
+        *try_any_cast<std::string*>(args[0]) = "can't find node from cache";
+    });
+    sp->set_call_back("is_instance_id_registered", [](auto&& args) {
+        *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_TOO_OLD;
+    });
+    sp->enable_processing();
+    EXPECT_EQ(get_cluster(cloud_unique_id, ""), MetaServiceCode::INVALID_ARGUMENT);
+
+    std::string logs;
+    for (const auto& message : sink.messages()) {
+        logs += message + "\n";
+    }
+    EXPECT_NE(logs.find("instance_id does not belong to cloud_unique_id"), std::string::npos);
+    EXPECT_NE(logs.find("but node is not registered"), std::string::npos);
+    EXPECT_NE(logs.find("but failed to get instance"), std::string::npos);
+    EXPECT_NE(logs.find("instance_id=" + instance_id), std::string::npos);
+    EXPECT_EQ(logs.find("registered-secret-marker"), std::string::npos);
+    EXPECT_EQ(logs.find("forged-secret-marker"), std::string::npos);
+}
+
+TEST(MetaServiceHttpTest, HttpRequestLogsMaskCredentials) {
+    const int old_vlog_level = google::SetVLOGLevel("meta_service_http", -1);
+    DORIS_CLOUD_DEFER {
+        google::SetVLOGLevel("meta_service_http", old_vlog_level);
+    };
+    std::string origin_token = config::http_token;
+    config::http_token = "ms-http-token-secret";
+    DORIS_CLOUD_DEFER {
+        config::http_token = origin_token;
+    };
+    ServerLogSink sink;
+
+    HttpContext ctx(true);
+    const std::string_view body =
+            R"({"obj":{"ak":"ms-body-access-key","sk":"ms-body-secret","bucket":"review-bucket"}})";
+
+    auto [status_without_debug, ignored] =
+            ctx.query<std::string>("get_value", "token=ms-wrong-token-secret", body);
+    ASSERT_EQ(status_without_debug, 403);
+    bool request_summary_logged = false;
+    for (const auto& message : sink.messages()) {
+        EXPECT_EQ(message.find("http request details from"), std::string::npos) << message;
+        EXPECT_EQ(message.find("review-bucket"), std::string::npos) << message;
+        request_summary_logged |= message.find("/get_value ret=403") != std::string::npos;
+    }
+    EXPECT_TRUE(request_summary_logged);
+
+    google::SetVLOGLevel("meta_service_http", DEBUG);
+    ctx.query<std::string>("get_value", "key_type=InstanceKey&instance_id=not_exist", body);
+    auto [status_code, content] =
+            ctx.query<std::string>("get_value", "token=ms-wrong-token-secret", body);
+    ASSERT_EQ(status_code, 403);
+
+    int request_logs = 0;
+    for (const auto& message : sink.messages()) {
+        for (auto secret : {"ms-http-token-secret", "ms-wrong-token-secret", "ms-body-access-key",
+                            "ms-body-secret"}) {
+            EXPECT_EQ(message.find(secret), std::string::npos) << message;
+        }
+        if (message.find("\ntoken=***") != std::string::npos) {
+            ++request_logs;
+            EXPECT_NE(message.find("review-bucket"), std::string::npos) << message;
+        }
+    }
+    EXPECT_EQ(request_logs, 2);
+}
+
+TEST(MetaServiceHttpTest, MalformedRequestBodyNotLoggedWithoutDebug) {
+    const int old_vlog_level = google::SetVLOGLevel("meta_service_http", -1);
+    DORIS_CLOUD_DEFER {
+        google::SetVLOGLevel("meta_service_http", old_vlog_level);
+    };
+    HttpContext ctx(true);
+    ServerLogSink sink;
+    auto [status_code, body] = ctx.query<std::string>(
+            "get_cluster", "",
+            R"({"cloud_unique_id":"malformed-body-secret","sk":"another-secret")");
+    ASSERT_EQ(status_code, 400);
+    EXPECT_EQ(body.find("malformed-body-secret"), std::string::npos);
+    EXPECT_EQ(body.find("another-secret"), std::string::npos);
+    for (const auto& message : sink.messages()) {
+        EXPECT_EQ(message.find("malformed-body-secret"), std::string::npos) << message;
+        EXPECT_EQ(message.find("another-secret"), std::string::npos) << message;
+        EXPECT_EQ(message.find("http request details from"), std::string::npos) << message;
+    }
+}
+
+TEST(MetaServiceHttpTest, CloudUniqueIdNotLoggedWithoutDebug) {
+    const int old_vlog_level = google::SetVLOGLevel("meta_service_http", -1);
+    DORIS_CLOUD_DEFER {
+        google::SetVLOGLevel("meta_service_http", old_vlog_level);
+    };
+    HttpContext ctx;
+
+    InstanceInfoPB instance;
+    instance.set_instance_id(mock_instance);
+    ClusterPB* cluster = instance.add_clusters();
+    cluster->set_cluster_name(mock_cluster_name);
+    cluster->set_cluster_id(mock_cluster_id);
+    cluster->set_type(ClusterPB::COMPUTE);
+    cluster->set_cluster_status(ClusterStatus::NORMAL);
+    (*cluster->mutable_properties())["cloudUniqueId"] = "node-secret-property";
+    (*cluster->mutable_properties())["review_property"] = "retained-value";
+    cluster->add_nodes()->set_cloud_unique_id(fmt::format("1:{}:node-secret-b", mock_instance));
+    std::string key;
+    instance_key({mock_instance}, &key);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(ctx.meta_service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, instance.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    ServerLogSink sink;
+    GetClusterRequest req;
+    req.set_instance_id(mock_instance);
+    req.set_cloud_unique_id(fmt::format("1:{}:node-secret-a", mock_instance));
+    req.set_cluster_id(mock_cluster_id);
+    auto [status_code, resp] = ctx.forward_with_result<ClusterPB>("get_cluster", req);
+    ASSERT_EQ(status_code, 200);
+    ASSERT_TRUE(resp.result.has_value());
+    ASSERT_EQ(resp.result->nodes(0).cloud_unique_id(),
+              fmt::format("1:{}:node-secret-b", mock_instance));
+
+    AlterClusterRequest alter_req;
+    alter_req.set_instance_id(mock_instance);
+    alter_req.set_op(AlterClusterRequest::SET_CLUSTER_STATUS);
+    alter_req.mutable_cluster()->set_cluster_id(mock_cluster_id);
+    alter_req.mutable_cluster()->set_cluster_status(ClusterStatus::SUSPENDED);
+    auto [alter_code, alter_status] =
+            ctx.forward<MetaServiceResponseStatus>("set_cluster_status", alter_req);
+    ASSERT_EQ(alter_code, 200);
+    ASSERT_EQ(alter_status.code(), MetaServiceCode::OK);
+
+    auto [updated_code, updated] = ctx.forward_with_result<ClusterPB>("get_cluster", req);
+    ASSERT_EQ(updated_code, 200);
+    ASSERT_TRUE(updated.result.has_value());
+    EXPECT_EQ(updated.result->cluster_status(), ClusterStatus::SUSPENDED);
+    EXPECT_EQ(updated.result->properties().at("cloudUniqueId"), "node-secret-property");
+    ASSERT_EQ(updated.result->nodes_size(), 1);
+    EXPECT_EQ(updated.result->nodes(0).cloud_unique_id(),
+              fmt::format("1:{}:node-secret-b", mock_instance));
+
+    bool cluster_update_logged = false;
+    bool rpc_logs_cluster = false;
+    for (const auto& message : sink.messages()) {
+        EXPECT_EQ(message.find("node-secret"), std::string::npos) << message;
+        if (message.find("before update cluster original:") != std::string::npos) {
+            EXPECT_NE(message.find(" after update now: "), std::string::npos) << message;
+            EXPECT_NE(message.find("NORMAL"), std::string::npos) << message;
+            EXPECT_NE(message.find("SUSPENDED"), std::string::npos) << message;
+            EXPECT_NE(message.find("retained-value"), std::string::npos) << message;
+            EXPECT_NE(message.find(R"("cloud_unique_id":"***MASKED***")"), std::string::npos)
+                    << message;
+            EXPECT_NE(message.find(R"("cloudUniqueId":"***MASKED***")"), std::string::npos)
+                    << message;
+            cluster_update_logged = true;
+        }
+        rpc_logs_cluster |=
+                message.find("begin get_cluster ") != std::string::npos &&
+                message.find("cluster_id=" + std::string(mock_cluster_id)) != std::string::npos;
+    }
+    EXPECT_TRUE(rpc_logs_cluster);
+    EXPECT_TRUE(cluster_update_logged);
+}
+
+TEST(MetaServiceHttpTest, AkSkNotLogged) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
+    HttpContext ctx(true);
+    auto* ms = ctx.meta_service_.get();
+    const std::string ak = "AK_ID_VALUE_1234567";
+    const std::string sk = "SK_SECRET_VALUE_42";
+    ServerLogSink sink;
+
+    // Rejected requests are logged, but their status messages only describe the error.
+    AlterObjStoreInfoRequest alter_obj_req;
+    alter_obj_req.set_cloud_unique_id("test_cloud_unique_id");
+    alter_obj_req.set_op(AlterObjStoreInfoRequest::UNKNOWN);
+    alter_obj_req.mutable_obj()->set_ak(ak);
+    alter_obj_req.mutable_obj()->set_sk(sk);
+    {
+        brpc::Controller cntl;
+        AlterObjStoreInfoResponse res;
+        ms->alter_obj_store_info(&cntl, &alter_obj_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "unknown alter operation");
+    }
+    {
+        brpc::Controller cntl;
+        AlterObjStoreInfoResponse res;
+        ms->alter_storage_vault(&cntl, &alter_obj_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "unknown alter operation");
+    }
+    {
+        AlterRamUserRequest req;
+        req.set_instance_id(mock_instance);
+        req.mutable_ram_user()->set_ak(ak);
+        req.mutable_ram_user()->set_sk(sk);
+        brpc::Controller cntl;
+        AlterRamUserResponse res;
+        ms->alter_ram_user(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "ram_user fields must not be empty: user_id");
+    }
+    {
+        InstanceInfoPB instance;
+        instance.set_instance_id(mock_instance);
+        std::string key;
+        instance_key({mock_instance}, &key);
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(ms->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, instance.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        UpdateAkSkRequest req;
+        req.set_instance_id(mock_instance);
+        req.mutable_ram_user()->set_ak(ak);
+        req.mutable_ram_user()->set_sk(sk);
+        brpc::Controller cntl;
+        UpdateAkSkResponse res;
+        ms->update_ak_sk(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "ram_user fields must not be empty: user_id");
+    }
+
+    {
+        AlterRamUserRequest req;
+        req.set_instance_id(mock_instance);
+        req.mutable_ram_user()->set_user_id("ram_user");
+        brpc::Controller cntl;
+        AlterRamUserResponse res;
+        ms->alter_ram_user(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "ram_user fields must not be empty: ak, sk");
+    }
+    {
+        UpdateAkSkRequest req;
+        req.set_instance_id(mock_instance);
+        auto* user = req.add_internal_bucket_user();
+        user->set_user_id("bucket_user");
+        user->set_ak(ak);
+        brpc::Controller cntl;
+        UpdateAkSkResponse res;
+        ms->update_ak_sk(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        EXPECT_EQ(res.status().msg(), "internal_bucket_user[0] is missing: sk");
+    }
+
+    for (const auto& message : sink.messages()) {
+        EXPECT_EQ(message.find(sk), std::string::npos) << message;
+        EXPECT_EQ(message.find(ak), std::string::npos) << message;
+    }
+}
+
+TEST(MetaServiceHttpTest, CredentialUpdateLogs) {
+    HttpContext ctx(true);
+    const std::string old_ak = "old-access-key-marker";
+    const std::string old_sk = "old-stored-secret-marker";
+    const std::string update_ak = "update-access-key-marker";
+    const std::string update_sk = "update-secret-marker";
+    const std::string alter_ak = "alter-access-key-marker";
+    const std::string alter_sk = "alter-secret-marker";
+
+    InstanceInfoPB instance;
+    instance.set_instance_id(mock_instance);
+    auto* ram_user = instance.mutable_ram_user();
+    ram_user->set_user_id("ram_user");
+    ram_user->set_ak(old_ak);
+    ram_user->set_sk(old_sk);
+    std::string key;
+    instance_key({mock_instance}, &key);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(ctx.meta_service_->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, instance.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    ServerLogSink sink;
+    UpdateAkSkRequest update;
+    update.set_instance_id(mock_instance);
+    update.mutable_ram_user()->set_user_id("ram_user");
+    update.mutable_ram_user()->set_ak(update_ak);
+    update.mutable_ram_user()->set_sk(update_sk);
+    auto [update_http_code, update_status] =
+            ctx.forward<MetaServiceResponseStatus>("update_ak_sk", update);
+    ASSERT_EQ(update_http_code, 200);
+    ASSERT_EQ(update_status.code(), MetaServiceCode::OK);
+    const auto updated_instance = ctx.get_instance_info(mock_instance);
+    ASSERT_EQ(updated_instance.ram_user().ak(), update_ak);
+    ASSERT_FALSE(updated_instance.ram_user().sk().empty());
+
+    AlterRamUserRequest alter;
+    alter.set_instance_id(mock_instance);
+    alter.mutable_ram_user()->set_user_id("ram_user");
+    alter.mutable_ram_user()->set_ak(alter_ak);
+    alter.mutable_ram_user()->set_sk(alter_sk);
+    auto [alter_http_code, alter_status] =
+            ctx.forward<MetaServiceResponseStatus>("alter_ram_user", alter);
+    ASSERT_EQ(alter_http_code, 200);
+    ASSERT_EQ(alter_status.code(), MetaServiceCode::OK);
+    const auto altered_instance = ctx.get_instance_info(mock_instance);
+    ASSERT_EQ(altered_instance.ram_user().ak(), alter_ak);
+    ASSERT_FALSE(altered_instance.ram_user().sk().empty());
+
+    const auto messages = sink.messages();
+    for (auto rpc : {"update_ak_sk", "alter_ram_user"}) {
+        EXPECT_NE(std::ranges::find(messages,
+                                    fmt::format("begin {} instance_id={}", rpc, mock_instance)),
+                  messages.end());
+    }
+    const std::string_view credentials[] = {old_ak,
+                                            old_sk,
+                                            update_ak,
+                                            update_sk,
+                                            alter_ak,
+                                            alter_sk,
+                                            updated_instance.ram_user().sk(),
+                                            altered_instance.ram_user().sk()};
+    for (const auto& message : messages) {
+        for (std::string_view credential : credentials) {
+            EXPECT_EQ(message.find(credential), std::string::npos) << message;
+        }
+    }
 }
 
 TEST(MetaServiceHttpTest, TxnLazyCommit) {
@@ -2354,6 +2755,7 @@ TEST(HttpEncodeKeyTest, ProcessHttpSetValue) {
 }
 
 TEST(MetaServiceHttpTest, CreateInstanceWithIamRoleTest) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
     HttpContext ctx;
 
     brpc::Controller cntl;
@@ -3352,6 +3754,763 @@ TEST(MetaServiceHttpTest, FixTabletIndexDbId) {
     TabletIndexPB tablet_index;
     ASSERT_TRUE(tablet_index.ParseFromString(value));
     ASSERT_EQ(tablet_index.db_id(), 2000);
+}
+
+class RotateCloudUniqueIdTest : public testing::Test {
+protected:
+    class FailingReload : public ResourceManager {
+    public:
+        using ResourceManager::ResourceManager;
+        using ResourceManager::refresh_instance;
+        std::pair<MetaServiceCode, std::string> refresh_instance(const std::string& id) override {
+            if (id == "inst1") {
+                return {MetaServiceCode::KV_TXN_GET_ERR, "injected read failure"};
+            }
+            return ResourceManager::refresh_instance(id);
+        }
+    };
+
+    void SetUp() override {
+        config::enable_check_instance_id = true;
+        seed("inst1");
+        seed("inst2");
+    }
+
+    void TearDown() override { config::enable_check_instance_id = original_check; }
+
+    void seed(const std::string& id) {
+        InstanceInfoPB instance;
+        instance.set_instance_id(id);
+        auto* sql = instance.add_clusters();
+        sql->set_cluster_id("fe");
+        sql->set_cluster_name("sql");
+        sql->set_type(ClusterPB::SQL);
+        auto* fe = sql->add_nodes();
+        fe->set_host("fe.internal");
+        fe->set_edit_log_port(9010);
+        fe->set_node_type(NodeInfoPB::FE_MASTER);
+        fe->set_cloud_unique_id("1:" + id + ":fe-old");
+
+        // Both compute nodes initially share a legacy opaque ID.
+        auto* compute = instance.add_clusters();
+        compute->set_cluster_id("cg1");
+        compute->set_cluster_name("compute");
+        compute->set_type(ClusterPB::COMPUTE);
+        compute->set_mtime(123456);
+        for (const auto* ip : {"10.0.0.1", "10.0.0.2"}) {
+            auto* be = compute->add_nodes();
+            be->set_ip(ip);
+            be->set_heartbeat_port(9050);
+            be->set_cloud_unique_id(id + "-shared");
+        }
+        persist(instance);
+    }
+
+    void persist(const InstanceInfoPB& instance) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(ms->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key({instance.instance_id()}), instance.SerializeAsString());
+        txn->atomic_add(system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        rm->refresh_instance(instance.instance_id(), instance);
+    }
+
+    // An empty grace omits grace_period_seconds from the request.
+    std::string rotate(const std::string& nodes, int expected_status = 200,
+                       const std::string& grace = "") {
+        const auto head = grace.empty() ? "{" : R"({"grace_period_seconds":)" + grace + ",";
+        auto [code, body] = ctx.query<std::string>("rotate_cloud_unique_id", "",
+                                                   head + R"("nodes":[)" + nodes + "]}");
+        EXPECT_EQ(code, expected_status) << body;
+        return body;
+    }
+
+    // get_instance_id() can fall back to KV for v1 IDs, masking a stale cache.
+    static std::string cached_instance_id(const std::shared_ptr<ResourceManager>& manager,
+                                          const std::string& id) {
+        std::vector<NodeInfo> nodes;
+        manager->get_node(id, &nodes);
+        return nodes.empty() ? "" : nodes.front().instance_id;
+    }
+
+    std::string watcher_value() {
+        std::unique_ptr<Transaction> txn;
+        std::string value;
+        EXPECT_EQ(ms->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        EXPECT_EQ(txn->get(system_meta_service_instance_update_key(), &value),
+                  TxnErrorCode::TXN_OK);
+        return value;
+    }
+
+    const bool original_check = config::enable_check_instance_id;
+    HttpContext ctx;
+    MetaServiceProxy* ms = ctx.meta_service_.get();
+    std::shared_ptr<ResourceManager> rm = ms->resource_mgr();
+    SyncPoint* sp = SyncPoint::get_instance();
+    const std::string fe = R"({"instance_id":"inst1","cluster_id":"fe","host":"fe.internal",
+                               "port":9010,"new_cloud_unique_id":"1:inst1:new-fe"})";
+    const std::string be = R"({"instance_id":"inst1","cluster_name":"compute","host":"10.0.0.1",
+                               "port":9050,"new_cloud_unique_id":"1:inst1:new-be"})";
+};
+
+// Keep the restart sequence together; GTest expands every assertion into branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(RotateCloudUniqueIdTest, RollingRestart) {
+    const auto stale = ctx.get_instance_info("inst1");
+    auto replica = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(replica->init(), 0);
+    const auto batch = fe + "," + be;
+    const auto body = rotate(batch);
+    for (const auto* id : {"1:inst1:new-fe", "1:inst1:new-be", "fe-old", "inst1-shared"}) {
+        EXPECT_EQ(body.find(id), std::string::npos);
+    }
+    rapidjson::Document response;
+    ASSERT_FALSE(response.Parse(body.c_str()).HasParseError());
+    ASSERT_TRUE(response.HasMember("result"));
+    const auto& nodes = response["result"]["nodes"];
+    ASSERT_EQ(nodes.Size(), 2);
+
+    EXPECT_EQ(nodes[0]["port"].GetInt(), 9010);
+    EXPECT_STREQ(nodes[1]["cluster_name"].GetString(), "compute");
+    EXPECT_EQ(nodes[1]["port"].GetInt(), 9050);
+    auto persisted = ctx.get_instance_info("inst1");
+    EXPECT_EQ(persisted.clusters(1).mtime(), 123456);
+    EXPECT_EQ(persisted.clusters(0).nodes(0).cloud_unique_id(), "1:inst1:new-fe");
+    EXPECT_EQ(persisted.clusters(1).nodes(0).cloud_unique_id(), "1:inst1:new-be");
+    EXPECT_EQ(persisted.clusters(1).nodes(1).cloud_unique_id(), "inst1-shared");
+    EXPECT_FALSE(nodes[0].HasMember("mtime"));
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-be"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "inst1-shared"), "inst1"); // BE2 still owns this ID.
+
+    ASSERT_EQ(replica->refresh_instance("inst1").first, MetaServiceCode::OK);
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:fe-old"), "inst1");
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:new-be"), "inst1");
+
+    // Simulate an MS that missed the first refresh. A retry repairs it without a commit.
+    rm->refresh_instance("inst1", stale);
+    ASSERT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "");
+    ASSERT_EQ(cached_instance_id(rm, "1:inst1:new-be"), "");
+    sp->set_call_back("ResourceManager::rotate_cloud_unique_id:commit", [](auto&& args) {
+        *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_CONFLICT;
+    });
+    EXPECT_EQ(rotate(batch), body);
+    sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:commit");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-be"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "inst1");
+
+    rotate(R"({"instance_id":"inst1","cluster_name":"compute","host":"10.0.0.2",
+               "port":9050,"new_cloud_unique_id":"1:inst1:new-be"})");
+    EXPECT_EQ(cached_instance_id(rm, "inst1-shared"), "inst1");
+    auto restarted = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(restarted->init(), 0);
+    EXPECT_EQ(cached_instance_id(restarted, "1:inst1:fe-old"), "inst1");
+    EXPECT_EQ(cached_instance_id(restarted, "inst1-shared"), "inst1");
+    EXPECT_EQ(cached_instance_id(restarted, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(restarted, "1:inst1:new-be"), "inst1");
+}
+
+// Check the same deadline across retries; GTest counts assertion branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(RotateCloudUniqueIdTest, ExpireAtDeadlineWithoutRefreshOrRetryExtension) {
+    int64_t now = 1700000000123;
+    const int64_t deadline = now + 3 * 3600 * 1000; // The default grace period.
+    sp->set_call_back("ResourceManager::now_ms",
+                      [&](auto&& args) { *try_any_cast<int64_t*>(args[0]) = now; });
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back("ResourceManager::now_ms");
+    };
+    const auto body = rotate(fe + "," + be);
+    rapidjson::Document response;
+    ASSERT_FALSE(response.Parse(body.c_str()).HasParseError());
+    const auto& rotated = response["result"]["nodes"];
+    ASSERT_EQ(rotated.Size(), 2);
+    for (const auto& node : rotated.GetArray()) {
+        ASSERT_TRUE(node.HasMember("previous_expire_at_ms"));
+        EXPECT_EQ(node["previous_expire_at_ms"].GetString(), std::to_string(deadline));
+    }
+    const auto before = watcher_value();
+    const std::string again = R"({"instance_id":"inst1","cluster_id":"fe","host":"fe.internal",
+                                  "port":9010,"new_cloud_unique_id":"1:inst1:third"})";
+    now = deadline - 1;
+    rotate(again, 400);
+    // A retry with another grace period neither extends nor shortens the deadline.
+    EXPECT_EQ(rotate(fe + "," + be, 200, "60"), body);
+    EXPECT_EQ(watcher_value(), before);
+    // Caches rebuilt near the deadline must reuse the persisted value.
+    ASSERT_EQ(rm->refresh_instance("inst1").first, MetaServiceCode::OK);
+    auto restarted = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(restarted->init(), 0);
+    auto uncached = std::make_shared<ResourceManager>(ms->txn_kv());
+    for (const auto& mgr : {rm, restarted, uncached}) {
+        EXPECT_EQ(get_instance_id(mgr, "1:inst1:fe-old"), "inst1");
+    }
+    std::vector<NodeInfo> nodes;
+    ASSERT_TRUE(rm->get_node("inst1-shared", &nodes).empty());
+    EXPECT_EQ(nodes.size(), 2);
+    now = deadline;
+    for (const auto& mgr : {rm, restarted, uncached}) {
+        EXPECT_EQ(get_instance_id(mgr, "1:inst1:fe-old"), "");
+        EXPECT_EQ(get_instance_id(mgr, "1:inst1:new-fe"), "inst1");
+    }
+    nodes.clear();
+    ASSERT_TRUE(rm->get_node("inst1-shared", &nodes).empty());
+    ASSERT_EQ(nodes.size(), 1); // BE2 is still using this ID.
+    EXPECT_EQ(nodes.front().node_info.ip(), "10.0.0.2");
+    EXPECT_EQ(rotate(fe + "," + be), body);
+    EXPECT_EQ(watcher_value(), before);
+    now = deadline + 1;
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "");
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:fe-old"), "");
+    config::enable_check_instance_id = false;
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:fe-old"), "");
+    config::enable_check_instance_id = true;
+    {
+        // Exercise the explicit instance fallback without the RPC proxy cross-check.
+        auto [status, ignored] = ctx.query<std::string>(
+                "get_cluster", "", R"({"instance_id":"inst1","cloud_unique_id":"1:inst1:fe-old"})");
+        EXPECT_EQ(status, 400);
+    }
+    rotate(again);
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:fe-old"), "");
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:third"), "inst1");
+}
+
+// Compare both sides of the status update; GTest adds branches per assertion.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(RotateCloudUniqueIdTest, PreviousIdIsInternalAndSurvivesStatusUpdate) {
+    rotate(fe + "," + be);
+    const auto instance = ctx.get_instance_info("inst1");
+    const auto& persisted = instance.clusters(0).nodes(0);
+    ASSERT_EQ(persisted.previous_cloud_unique_id(), "1:inst1:fe-old");
+    ASSERT_TRUE(persisted.has_previous_cloud_unique_id_expire_at_ms());
+    // Node requests cannot supply server-managed rotation history.
+    ClusterPB forged = instance.clusters(0);
+    forged.mutable_nodes(0)->clear_previous_cloud_unique_id();
+    std::string err;
+    EXPECT_FALSE(rm->check_cluster_params_valid(forged, &err, false, false));
+    EXPECT_EQ(err, "cloud_unique_id rotation history is server-managed");
+    auto check_public_node = [](const NodeInfoPB& node) {
+        EXPECT_EQ(node.cloud_unique_id(), "1:inst1:new-fe");
+        EXPECT_FALSE(node.has_previous_cloud_unique_id());
+        EXPECT_FALSE(node.has_previous_cloud_unique_id_expire_at_ms());
+    };
+    {
+        brpc::Controller cntl;
+        GetInstanceRequest req;
+        req.set_cloud_unique_id("1:inst1:fe-old");
+        GetInstanceResponse res;
+        ms->get_instance(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+        ASSERT_EQ(res.instance().clusters_size(), 2);
+        check_public_node(res.instance().clusters(0).nodes(0));
+    }
+    {
+        brpc::Controller cntl;
+        GetClusterRequest req;
+        req.set_cloud_unique_id("1:inst1:fe-old");
+        req.set_cluster_id("fe");
+        GetClusterResponse res;
+        ms->get_cluster(&cntl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.cluster_size(), 1);
+        check_public_node(res.cluster(0).nodes(0));
+    }
+    auto [status, resp] =
+            ctx.query_with_result<InstanceInfoPB>("get_instance", "instance_id=inst1");
+    ASSERT_EQ(status, 200);
+    ASSERT_TRUE(resp.result.has_value());
+    check_public_node(resp.result->clusters(0).nodes(0));
+
+    // The caller still knows the old BE identity. An ordinary node status update
+    // must not change the rotation deadline, even though it updates node mtime.
+    brpc::Controller cntl;
+    AlterClusterRequest req;
+    req.set_cloud_unique_id("1:inst1:fe-old");
+    req.set_op(AlterClusterRequest::DECOMMISSION_NODE);
+    auto* cluster = req.mutable_cluster();
+    cluster->set_type(ClusterPB::COMPUTE);
+    auto* node = cluster->add_nodes();
+    node->set_ip("10.0.0.1");
+    node->set_heartbeat_port(9050);
+    node->set_cloud_unique_id("inst1-shared");
+    AlterClusterResponse res;
+    ms->alter_cluster(&cntl, &req, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+    const auto after = ctx.get_instance_info("inst1");
+    const auto& updated = after.clusters(1).nodes(0);
+    EXPECT_EQ(updated.status(), NodeStatusPB::NODE_STATUS_DECOMMISSIONING);
+    EXPECT_EQ(updated.cloud_unique_id(), "1:inst1:new-be");
+    EXPECT_EQ(updated.previous_cloud_unique_id(), "inst1-shared");
+    EXPECT_EQ(updated.previous_cloud_unique_id_expire_at_ms(),
+              instance.clusters(1).nodes(0).previous_cloud_unique_id_expire_at_ms());
+}
+
+// Keep the grace period cases together; GTest expands assertions into branches.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(RotateCloudUniqueIdTest, GracePeriodFromRequest) {
+    int64_t now = 1700000000123;
+    sp->set_call_back("ResourceManager::now_ms",
+                      [&](auto&& args) { *try_any_cast<int64_t*>(args[0]) = now; });
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back("ResourceManager::now_ms");
+    };
+    auto replica = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(replica->init(), 0);
+
+    // Invalid values, including ms conversion and deadline overflow, write nothing.
+    const auto initial = ctx.get_instance_info("inst1").SerializeAsString();
+    const auto watcher = watcher_value();
+    for (const auto* grace :
+         {"-1", "-9223372036854775808", "1.5", "3600.0", "1e3", R"("3600")", "null", "true",
+          "false", "[]", "{}", "9223372036854775808", "9223372036854776", "9223370336854776"}) {
+        SCOPED_TRACE(grace);
+        rotate(fe + "," + be, 400, grace);
+    }
+    EXPECT_EQ(ctx.get_instance_info("inst1").SerializeAsString(), initial);
+    EXPECT_EQ(watcher_value(), watcher);
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "");
+
+    auto expire_at = [](const std::string& body) {
+        rapidjson::Document doc;
+        doc.Parse(body.c_str());
+        return std::string(doc["result"]["nodes"][0]["previous_expire_at_ms"].GetString());
+    };
+    // Retries keep the first deadline, whether they pass another value or none.
+    const auto custom = rotate(fe, 200, "3600");
+    const int64_t deadline = now + 3600 * 1000;
+    EXPECT_EQ(expire_at(custom), std::to_string(deadline));
+    EXPECT_EQ(ctx.get_instance_info("inst1")
+                      .clusters(0)
+                      .nodes(0)
+                      .previous_cloud_unique_id_expire_at_ms(),
+              deadline);
+    now += 1000;
+    EXPECT_EQ(rotate(fe, 200, "0"), custom);
+    EXPECT_EQ(rotate(fe), custom);
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:fe-old"), "inst1");
+
+    // Zero expires BE1's old ID at once. BE2 still holds it as its current ID.
+    const auto immediate = rotate(be, 200, "0");
+    EXPECT_EQ(expire_at(immediate), std::to_string(now));
+    ASSERT_EQ(replica->refresh_instance("inst1").first, MetaServiceCode::OK);
+    auto restarted = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(restarted->init(), 0);
+    for (const auto& mgr : {rm, replica, restarted}) {
+        std::vector<NodeInfo> nodes;
+        ASSERT_TRUE(mgr->get_node("inst1-shared", &nodes).empty());
+        ASSERT_EQ(nodes.size(), 1);
+        EXPECT_EQ(nodes.front().node_info.ip(), "10.0.0.2");
+        EXPECT_EQ(cached_instance_id(mgr, "1:inst1:fe-old"), "inst1");
+    }
+    EXPECT_EQ(rotate(be), immediate);
+    rotate(R"({"instance_id":"inst1","cluster_name":"compute","host":"10.0.0.1",
+               "port":9050,"new_cloud_unique_id":"1:inst1:be-next"})");
+
+    // The kept rotation marker stops even the unchecked KV fallback from accepting it.
+    rotate(R"({"instance_id":"inst2","cluster_id":"fe","host":"fe.internal",
+               "port":9010,"new_cloud_unique_id":"1:inst2:new-fe"})",
+           200, "0");
+    config::enable_check_instance_id = false;
+    EXPECT_EQ(get_instance_id(rm, "1:inst2:fe-old"), "");
+    config::enable_check_instance_id = true;
+    EXPECT_EQ(get_instance_id(rm, "1:inst2:fe-old"), "");
+    EXPECT_EQ(get_instance_id(rm, "1:inst2:new-fe"), "inst2");
+
+    now = deadline - 1;
+    for (const auto& mgr : {rm, replica, restarted}) {
+        EXPECT_EQ(cached_instance_id(mgr, "1:inst1:fe-old"), "inst1");
+    }
+    now = deadline;
+    ASSERT_EQ(rm->refresh_instance("inst1").first, MetaServiceCode::OK);
+    for (const auto& mgr : {rm, replica, restarted}) {
+        EXPECT_EQ(cached_instance_id(mgr, "1:inst1:fe-old"), "");
+        EXPECT_EQ(get_instance_id(mgr, "1:inst1:fe-old"), "");
+    }
+}
+
+TEST_F(RotateCloudUniqueIdTest, ZeroGraceDoesNotRestorePreviousIdOnSlowReplica) {
+    int64_t now = 1700000000123;
+    sp->set_call_back("ResourceManager::now_ms",
+                      [&](auto&& args) { *try_any_cast<int64_t*>(args[0]) = now; });
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back("ResourceManager::now_ms");
+    };
+
+    // Start with an expired previous generation that must also be cleared.
+    rotate(R"({"instance_id":"inst1","cluster_id":"fe","host":"fe.internal",
+               "port":9010,"new_cloud_unique_id":"1:inst1:middle-fe"})",
+           200, "1");
+    now += 1000;
+    const auto response = rotate(fe, 200, "0");
+    EXPECT_FALSE(
+            ctx.get_instance_info("inst1").clusters(0).nodes(0).has_previous_cloud_unique_id());
+    const auto before = watcher_value();
+    // The replica has the committed metadata, but its clock is behind the writer's.
+    now -= 40;
+    auto replica = std::make_shared<ResourceManager>(ms->txn_kv());
+    ASSERT_EQ(replica->refresh_instance("inst1").first, MetaServiceCode::OK);
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:middle-fe"), "");
+    EXPECT_EQ(get_instance_id(rm, "1:inst1:middle-fe"), "");
+
+    EXPECT_EQ(rotate(fe), response);
+    EXPECT_EQ(watcher_value(), before);
+    rotate(R"({"instance_id":"inst1","cluster_id":"fe","host":"fe.internal",
+               "port":9010,"new_cloud_unique_id":"1:inst1:next-fe"})");
+}
+
+TEST_F(RotateCloudUniqueIdTest, RetryNotifiesEachInstanceWithoutAdvancingWatcher) {
+    rotate(fe + "," + be);
+    const auto before = watcher_value();
+    std::vector<RotateCloudUniqueIdNodeResult> result;
+    std::vector<std::string> notify;
+    auto [code, msg] = rm->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                                    .cluster_id = "fe",
+                                                    .host = "fe.internal",
+                                                    .port = 9010,
+                                                    .new_cloud_unique_id = "1:inst1:new-fe"},
+                                                   {.instance_id = "inst1",
+                                                    .cluster_name = "compute",
+                                                    .host = "10.0.0.1",
+                                                    .port = 9050,
+                                                    .new_cloud_unique_id = "1:inst1:new-be"}},
+                                                  3 * 3600, &result, &notify);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    EXPECT_EQ(notify, std::vector<std::string> {"inst1"});
+    EXPECT_EQ(watcher_value(), before);
+}
+
+TEST_F(RotateCloudUniqueIdTest, BootstrapPublishesVersionPolicyWithoutReload) {
+    // Bootstrap the first FE on a pre-provisioned multi-version instance.
+    auto instance = ctx.get_instance_info("inst1");
+    BootstrapInstanceRequest request;
+    request.set_instance_id(instance.instance_id());
+    request.mutable_initial_fe_cluster()->CopyFrom(instance.clusters(0));
+    instance.clear_clusters();
+    instance.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    persist(instance);
+
+    auto replica = std::make_shared<FailingReload>(ms->txn_kv());
+    MetaServiceImpl service(ms->txn_kv(), replica, std::make_shared<RateLimiter>(), nullptr);
+    brpc::Controller ctrl;
+    CreateInstanceResponse response;
+    service.bootstrap_instance(&ctrl, &request, &response, nullptr);
+    ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
+    EXPECT_TRUE(replica->is_version_write_enabled("inst1"));
+
+    // A KV fallback can resolve the FE even when the local write policy is missing.
+    brpc::Controller tablet_ctrl;
+    CreateTabletsRequest tablets;
+    CreateTabletsResponse result;
+    tablets.set_cloud_unique_id(request.initial_fe_cluster().nodes(0).cloud_unique_id());
+    tablets.set_db_id(1);
+    add_tablet(tablets, 2, 3, 4, 5);
+    service.create_tablets(&tablet_ctrl, &tablets, &result, nullptr);
+    ASSERT_EQ(result.status().code(), MetaServiceCode::OK) << result.status().msg();
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(ms->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    EXPECT_EQ(txn->get(versioned::tablet_index_key({"inst1", 5}), &value), TxnErrorCode::TXN_OK);
+}
+
+TEST_F(RotateCloudUniqueIdTest, DropPublishesCommittedInstanceWithoutReload) {
+    rotate(be);
+    auto replica = std::make_shared<FailingReload>(ms->txn_kv());
+    ASSERT_EQ(replica->init(), 0);
+    ASSERT_EQ(cached_instance_id(replica, "1:inst1:new-be"), "inst1");
+    ASSERT_EQ(cached_instance_id(replica, "inst1-shared"), "inst1");
+
+    ClusterInfo cluster;
+    cluster.cluster.set_cluster_id("cg1");
+    auto [code, msg] = replica->drop_cluster("inst1", cluster);
+    ASSERT_EQ(code, MetaServiceCode::OK) << msg;
+    ASSERT_EQ(ctx.get_instance_info("inst1").clusters_size(), 1);
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:new-be"), "");
+    EXPECT_EQ(cached_instance_id(replica, "inst1-shared"), "");
+    EXPECT_EQ(cached_instance_id(replica, "1:inst1:fe-old"), "inst1");
+}
+
+TEST_F(RotateCloudUniqueIdTest, MixedBatchStillNotifiesOnLocalReloadFailure) {
+    // Fail the first reload regardless of the instance map's iteration order.
+    class FailFirstReload : public ResourceManager {
+    public:
+        using ResourceManager::ResourceManager;
+        using ResourceManager::refresh_instance;
+        std::vector<std::string> attempts;
+        std::pair<MetaServiceCode, std::string> refresh_instance(const std::string& id) override {
+            attempts.push_back(id);
+            if (attempts.size() == 1) {
+                return {MetaServiceCode::KV_TXN_GET_ERR, "injected read failure"};
+            }
+            return ResourceManager::refresh_instance(id);
+        }
+    };
+
+    rotate(fe);
+    auto replica = std::make_shared<FailFirstReload>(ms->txn_kv());
+    std::vector<RotateCloudUniqueIdNodeResult> result;
+    std::vector<std::string> notify;
+    auto [code, msg] =
+            replica->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                              .cluster_id = "fe",
+                                              .host = "fe.internal",
+                                              .port = 9010,
+                                              .new_cloud_unique_id = "1:inst1:new-fe"},
+                                             {.instance_id = "inst2",
+                                              .cluster_id = "fe",
+                                              .host = "fe.internal",
+                                              .port = 9010,
+                                              .new_cloud_unique_id = "1:inst2:other-fe"}},
+                                            3 * 3600, &result, &notify);
+    EXPECT_EQ(code, MetaServiceCode::KV_TXN_GET_ERR);
+    EXPECT_NE(msg.find("already persisted"), std::string::npos);
+    EXPECT_EQ(ctx.get_instance_info("inst2").clusters(0).nodes(0).cloud_unique_id(),
+              "1:inst2:other-fe");
+    ASSERT_EQ(replica->attempts.size(), 2);
+    EXPECT_NE(replica->attempts[0], replica->attempts[1]);
+    const auto& second = replica->attempts[1];
+    const auto* id = second == "inst1" ? "1:inst1:new-fe" : "1:inst2:other-fe";
+    EXPECT_EQ(cached_instance_id(replica, id), second);
+    std::ranges::sort(notify);
+    EXPECT_EQ(notify, (std::vector<std::string> {"inst1", "inst2"}));
+}
+
+TEST_F(RotateCloudUniqueIdTest, RejectInvalidBatchesAtomically) {
+    EXPECT_EQ(std::get<0>(ctx.query<std::string>("rotate_cloud_unique_id", "")), 405);
+    EXPECT_EQ(std::get<0>(ctx.query<std::string>("rotate_cloud_unique_id", "token=invalid_token",
+                                                 "{}")),
+              403);
+    rotate("", 400);
+    rotate(fe + "," + fe, 400);
+    rotate(fe + R"(,{"instance_id":"inst1","cluster_name":"sql","host":"fe.internal",
+                     "port":9010,"new_cloud_unique_id":"1:inst1:alias"})",
+           400);
+    rotate(fe + R"(,{"instance_id":"missing","cluster_id":"fe","host":"fe.internal",
+                     "port":9010,"new_cloud_unique_id":"1:missing:other"})",
+           404);
+    rotate(fe + R"(,{"instance_id":"inst1","cluster_id":"missing","host":"fe.internal",
+                     "port":9010,"new_cloud_unique_id":"1:inst1:other"})",
+           404);
+    rotate(fe + R"(,{"instance_id":"inst2","cluster_id":"fe","host":"fe.internal",
+                     "port":9010,"new_cloud_unique_id":"1:inst1:new-fe"})",
+           400);
+    for (const auto* id :
+         {"", "opaque", "1:inst1:", "2:inst1:be", "1x:inst1:be", "1:inst2:be", "1:inst1:be:extra",
+          "1::inst1:be", "1:inst1:be:", "1:inst1: be", "1:inst1:be ", R"(1:inst1:a\nb)",
+          R"(1:inst1:a\\b)", "1:inst1:a$b", "1:inst1:a#b", R"(1:inst1:a\u0000b)"}) {
+        rotate(fe + R"(,{"instance_id":"inst1","cluster_name":"compute","host":"10.0.0.1",
+                         "port":9050,"new_cloud_unique_id":")" +
+                       id + R"("})",
+               400);
+    }
+    // A legacy instance can already hold an ID encoding a different instance.
+    auto superseded = ctx.get_instance_info("inst2");
+    superseded.mutable_clusters(0)->mutable_nodes(0)->set_cloud_unique_id("1:inst1:new-fe");
+    persist(superseded);
+    EXPECT_NE(rotate(fe, 400).find("occupied by another instance"), std::string::npos);
+    superseded.mutable_clusters(0)->mutable_nodes(0)->set_cloud_unique_id("1:inst2:fe-old");
+    superseded.set_successor_instance_id("inst1");
+    persist(superseded);
+    rotate(R"({"instance_id":"inst2","cluster_id":"fe","host":"fe.internal",
+               "port":9010,"new_cloud_unique_id":"1:inst2:other"})",
+           400);
+
+    sp->set_call_back("ResourceManager::rotate_cloud_unique_id:commit", [](auto&& args) {
+        *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_CONFLICT;
+    });
+    rotate(fe + "," + be, 500);
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-be"), "");
+    EXPECT_EQ(ctx.get_instance_info("inst1").clusters(0).nodes(0).cloud_unique_id(),
+              "1:inst1:fe-old");
+}
+
+TEST_F(RotateCloudUniqueIdTest, RejectUnindexableComputeBeforeWritingBatch) {
+    auto instance = ctx.get_instance_info("inst1");
+    auto* compute = instance.mutable_clusters(1);
+    compute->clear_cluster_id();
+    persist(instance);
+    const auto before = watcher_value();
+    EXPECT_NE(rotate(fe + "," + be, 400).find("stored cluster_id"), std::string::npos);
+    EXPECT_EQ(watcher_value(), before);
+    EXPECT_EQ(ctx.get_instance_info("inst1").SerializeAsString(), instance.SerializeAsString());
+
+    compute->set_cluster_id("cg1");
+    compute->clear_cluster_name();
+    persist(instance);
+    rotate(R"({"instance_id":"inst1","cluster_id":"cg1","host":"10.0.0.1",
+               "port":9050,"new_cloud_unique_id":"1:inst1:new-be"})",
+           400);
+    EXPECT_EQ(ctx.get_instance_info("inst1").SerializeAsString(), instance.SerializeAsString());
+}
+
+TEST_F(RotateCloudUniqueIdTest, ValidateClusterOwnershipAfterWholeBatch) {
+    auto instance = ctx.get_instance_info("inst1");
+    auto* other = instance.add_clusters();
+    other->set_type(ClusterPB::COMPUTE);
+    other->set_cluster_id("cg2");
+    other->set_cluster_name("other");
+    auto* node = other->add_nodes();
+    node->set_ip("10.0.0.3");
+    node->set_heartbeat_port(9050);
+    node->set_cloud_unique_id("1:inst1:other");
+    persist(instance);
+
+    // A new ID shared by two groups, or a single node claiming an existing group's ID.
+    const std::string claim = R"({"instance_id":"inst1","cluster_id":"cg2","host":"10.0.0.3",
+                                    "port":9050,"new_cloud_unique_id":"1:inst1:new-be"})";
+    rotate(be + "," + claim, 400);
+    rotate(R"({"instance_id":"inst1","cluster_id":"cg1","host":"10.0.0.1",
+               "port":9050,"new_cloud_unique_id":"1:inst1:fe-old"})",
+           400);
+    const std::string move = R"({"instance_id":"inst1","cluster_id":"cg1","host":"10.0.0.1",
+                                   "port":9050,"new_cloud_unique_id":"1:inst1:other"})";
+    rotate(move, 400);
+    EXPECT_EQ(ctx.get_instance_info("inst1").SerializeAsString(), instance.SerializeAsString());
+
+    // A swap would leave each ID resolving to two groups during the grace period.
+    auto initial = instance;
+    initial.mutable_clusters(1)->mutable_nodes(0)->set_cloud_unique_id("1:inst1:new-be");
+    persist(initial);
+    rotate(move + "," + claim, 400);
+    EXPECT_EQ(ctx.get_instance_info("inst1").SerializeAsString(), initial.SerializeAsString());
+    rotate(R"({"instance_id":"inst1","cluster_id":"cg2","host":"10.0.0.3",
+               "port":9050,"new_cloud_unique_id":"1:inst1:fresh"})");
+    rotate(move, 400); // Still held by cg2 as its previous ID.
+    brpc::Controller cntl;
+    GetClusterStatusRequest req;
+    req.add_cloud_unique_ids("1:inst1:other");
+    GetClusterStatusResponse res;
+    ms->get_cluster_status(&cntl, &req, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    EXPECT_EQ(res.requester_cluster_id(), "cg2");
+    std::vector<NodeInfo> nodes;
+    ASSERT_TRUE(rm->get_node("1:inst1:fresh", &nodes).empty());
+    ASSERT_EQ(nodes.size(), 1);
+    EXPECT_EQ(nodes.front().cluster_id, "cg2");
+}
+
+TEST_F(RotateCloudUniqueIdTest, RetryDoesNotRejectExistingCrossClusterSharing) {
+    auto instance = ctx.get_instance_info("inst1");
+    for (auto& cluster : *instance.mutable_clusters()) {
+        cluster.mutable_nodes(0)->set_cloud_unique_id("1:inst1:new-fe");
+    }
+    persist(instance);
+    const auto before = watcher_value();
+    rotate(fe);
+    EXPECT_EQ(watcher_value(), before);
+    // Rotating the BE out of the shared ID must still be possible.
+    rotate(be);
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-be"), "inst1");
+}
+
+// Check the same transaction across retries; GTest adds branches per assertion.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(RotateCloudUniqueIdTest, RetryUnknownCommitOutcome) {
+    for (bool committed : {false, true}) {
+        SCOPED_TRACE(committed);
+        seed("inst1");
+        const auto before = watcher_value();
+        const auto* point = committed ? "ResourceManager::rotate_cloud_unique_id:after_commit"
+                                      : "ResourceManager::rotate_cloud_unique_id:commit";
+        sp->set_call_back(point, [](auto&& args) {
+            *try_any_cast<TxnErrorCode*>(args[0]) = TxnErrorCode::TXN_MAYBE_COMMITTED;
+        });
+        const auto body = rotate(fe, 500);
+        sp->clear_call_back(point);
+        EXPECT_NE(body.find("commit outcome is unknown"), std::string::npos);
+        EXPECT_NE(body.find("retry the same batch"), std::string::npos);
+        EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "");
+        const auto persisted = ctx.get_instance_info("inst1");
+        EXPECT_EQ(persisted.clusters(0).nodes(0).cloud_unique_id(),
+                  committed ? "1:inst1:new-fe" : "1:inst1:fe-old");
+        const auto after = watcher_value();
+        EXPECT_EQ(after != before, committed);
+
+        rotate(fe);
+        EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "inst1");
+        EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "inst1");
+        const auto recovered = ctx.get_instance_info("inst1");
+        EXPECT_EQ(recovered.clusters(0).nodes(0).cloud_unique_id(), "1:inst1:new-fe");
+        EXPECT_EQ(watcher_value() == after, committed);
+        if (committed) {
+            EXPECT_EQ(recovered.SerializeAsString(), persisted.SerializeAsString());
+        }
+    }
+}
+
+TEST_F(RotateCloudUniqueIdTest, OldRefreshCannotOverwriteRotation) {
+    using namespace std::chrono_literals;
+    std::promise<void> read, release, pending;
+    const char* after_read = "ResourceManager::refresh_instance:after_read_before_publish";
+    sp->set_call_back(after_read, [&](auto&&) {
+        sp->clear_call_back(after_read);
+        read.set_value();
+        EXPECT_EQ(release.get_future().wait_for(10s), std::future_status::ready);
+    });
+    auto old = std::async(std::launch::async, [&] { return rm->refresh_instance("inst1"); });
+    ASSERT_EQ(read.get_future().wait_for(5s), std::future_status::ready);
+
+    // Rotation can commit, but its reload must wait for the older read to publish.
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "ResourceManager::refresh_instance:before_lock", [&](auto&&) { pending.set_value(); },
+            &guard);
+    auto rotation = std::async(std::launch::async, [&] { rotate(fe); });
+    EXPECT_EQ(pending.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(rotation.wait_for(100ms), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(old.get().first, MetaServiceCode::OK);
+    rotation.get();
+
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:new-fe"), "inst1");
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "inst1");
+    sp->set_call_back("ResourceManager::now_ms",
+                      [](auto&& args) { *try_any_cast<int64_t*>(args[0]) = INT64_MAX; });
+    EXPECT_EQ(cached_instance_id(rm, "1:inst1:fe-old"), "");
+}
+
+TEST_F(RotateCloudUniqueIdTest, ConcurrentRotationsCannotOverwriteCommittedChanges) {
+    // Another MS commits a BE rotation after our FE rotation read the same instance.
+    auto peer = std::make_shared<ResourceManager>(ms->txn_kv());
+    sp->set_call_back("ResourceManager::rotate_cloud_unique_id:before_commit", [&](auto&&) {
+        sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:before_commit");
+        std::vector<RotateCloudUniqueIdNodeResult> result;
+        std::vector<std::string> changed;
+        auto [code, msg] = peer->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                                          .cluster_id = "cg1",
+                                                          .host = "10.0.0.1",
+                                                          .port = 9050,
+                                                          .new_cloud_unique_id = "1:inst1:new-be"}},
+                                                        3 * 3600, &result, &changed);
+        EXPECT_EQ(code, MetaServiceCode::OK) << msg;
+    });
+    rotate(fe, 500);
+    EXPECT_EQ(cached_instance_id(peer, "1:inst1:new-be"), "inst1");
+    EXPECT_EQ(ctx.get_instance_info("inst1").clusters(1).nodes(0).cloud_unique_id(),
+              "1:inst1:new-be");
+    EXPECT_EQ(ctx.get_instance_info("inst1").clusters(0).nodes(0).cloud_unique_id(),
+              "1:inst1:fe-old");
+}
+
+TEST_F(RotateCloudUniqueIdTest, RedactRequestBody) {
+    const int old_level = google::SetVLOGLevel("meta_service_http", DEBUG);
+    DORIS_CLOUD_DEFER {
+        google::SetVLOGLevel("meta_service_http", old_level);
+    };
+    ServerLogSink sink;
+    rotate(fe);
+    bool saw_redacted_body = false;
+    for (const auto& msg : sink.messages()) {
+        saw_redacted_body |= msg.find("body=(redacted)") != std::string::npos;
+        EXPECT_EQ(msg.find("1:inst1:new-fe"), std::string::npos) << msg;
+    }
+    EXPECT_TRUE(saw_redacted_body);
 }
 
 } // namespace doris::cloud

@@ -298,7 +298,7 @@ Status NativeColumnReader::create(
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
         bool enable_dictionary_filter, ParquetColumnReaderProfile profile,
-        std::unique_ptr<ParquetColumnReader>* reader) {
+        std::unique_ptr<ParquetColumnReader>* reader, ParquetLocalReadAhead* local_read_ahead) {
     if (reader == nullptr) {
         return Status::InvalidArgument("Native parquet reader result is null");
     }
@@ -349,7 +349,7 @@ Status NativeColumnReader::create(
             std::move(file), metadata, row_group_id, field, std::move(schema_node),
             std::move(projected_ids), selected_ranges, offset_indexes, timezone,
             int96_timezone_override, io_ctx, runtime_state, enable_page_cache, page_cache_file_key,
-            enable_dictionary_filter));
+            enable_dictionary_filter, local_read_ahead));
     *reader = std::move(native_reader);
     return Status::OK();
 }
@@ -362,7 +362,7 @@ Status NativeColumnReader::init(
         const cctz::time_zone* timezone,
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
-        bool enable_dictionary_filter) {
+        bool enable_dictionary_filter, ParquetLocalReadAhead* local_read_ahead) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(metadata != nullptr);
     DORIS_CHECK(field != nullptr);
@@ -399,6 +399,7 @@ Status NativeColumnReader::init(
             .row_group_ordinal = row_group.__isset.ordinal ? row_group.ordinal : row_group_id,
             .io_ctx = io_ctx,
             .options = {.max_buf_size = max_buffer_size,
+                        .local_read_ahead = local_read_ahead,
                         .timezone = timezone,
                         .int96_timezone_override = int96_timezone_override,
                         .enable_page_cache = enable_page_cache,
@@ -543,6 +544,16 @@ Status NativeColumnReader::read_with_fixed_width_filter(
             row_filter->clear();
             return Status::OK();
         }
+        // A skipped page can advance the native cursor without evaluating a predicate. Its NONE
+        // execution kind must not replace or conflict with the preceding data page's kind.
+        if (loop_rows == 0) {
+            if (!eof && ++consecutive_empty_calls > _row_group_rows + 1) {
+                return Status::Corruption(
+                        "Native parquet fixed-width predicate made no progress for column {}",
+                        _name);
+            }
+            continue;
+        }
         if (*execution_kind == DirectPredicateExecutionKind::NONE) {
             *execution_kind = loop_kind;
         } else if (loop_kind != DirectPredicateExecutionKind::DEFINITION_LEVEL) {
@@ -551,14 +562,6 @@ Status NativeColumnReader::read_with_fixed_width_filter(
             *execution_kind = loop_kind;
         }
         row_filter->insert(row_filter->end(), loop_filter.begin(), loop_filter.end());
-        if (loop_rows == 0 && !eof) {
-            if (++consecutive_empty_calls > _row_group_rows + 1) {
-                return Status::Corruption(
-                        "Native parquet fixed-width predicate made no progress for column {}",
-                        _name);
-            }
-            continue;
-        }
         consecutive_empty_calls = 0;
         *rows_read += static_cast<int64_t>(loop_rows);
     }
