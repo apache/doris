@@ -20,9 +20,6 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <glog/logging.h>
 
-#include "cloud/cloud_meta_mgr.h"
-#include "cloud/cloud_storage_engine.h"
-#include "cloud/cloud_tablet_mgr.h"
 #include "cloud/cloud_tablets_channel.h"
 #include "cloud/config.h"
 #include "common/logging.h"
@@ -35,7 +32,6 @@
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/storage_engine.h"
-#include "storage/tablet/tablet_meta.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -167,22 +163,6 @@ Status LoadChannel::open(const PTabletWriterOpenRequest& params) {
         RETURN_IF_ERROR(channel->incremental_open(params));
     } else {
         RETURN_IF_ERROR(channel->open(params));
-    }
-
-    if (config::is_cloud_mode() && _unique_mow_state.load(std::memory_order_relaxed) < 0 &&
-        !params.tablets().empty()) {
-        auto& cloud_engine = ExecEnv::GetInstance()->storage_engine().to_cloud();
-        const int64_t tablet_id = params.tablets(0).tablet_id();
-        TabletMetaSharedPtr tablet_meta;
-        if (cloud_engine.tablet_mgr().peek_tablet_meta(tablet_id, &tablet_meta) &&
-            tablet_meta != nullptr) {
-            set_is_unique_mow(tablet_meta->enable_unique_key_merge_on_write());
-        } else if (cloud_engine.meta_mgr().get_tablet_meta(tablet_id, &tablet_meta).ok() &&
-                   tablet_meta != nullptr) {
-            // Read only tablet meta without calling get_tablet(..., sync_delete_bitmap=false),
-            // which would cache an un-synced MoW CloudTablet in CloudTabletMgr.
-            set_is_unique_mow(tablet_meta->enable_unique_key_merge_on_write());
-        }
     }
 
     _opened = true;

@@ -43,11 +43,9 @@ struct DeleteBitmapQueueSnapshot {
     int64_t commit_seg_queued = 0;
     int64_t commit_tablet_queued = 0;
 
-    int64_t total_queued() const { return load_queued + commit_seg_queued + commit_tablet_queued; }
-
-    bool has_queued_tasks() const {
-        return load_queued > 0 || commit_seg_queued > 0 || commit_tablet_queued > 0;
-    }
+    // Backpressure only on commit-phase delete bitmap pools (TabletCalcDeleteBitmapThreadPool and
+    // TabletCalDeleteBitmapThreadPool); load_queued is still sampled for observability.
+    bool has_queued_tasks() const { return commit_seg_queued > 0 || commit_tablet_queued > 0; }
 };
 class MemTableMemoryLimiter {
 public:
@@ -62,12 +60,8 @@ public:
     // when memory is not available.
     void handle_memtable_flush(std::function<bool()> cancel_check, WorkloadGroup* wg = nullptr);
     void handle_table_memtable_backpressure(std::function<bool()> cancel_check, int64_t table_id);
-    static constexpr int64_t kMaxDeleteBitmapBackoffMs = 1000;
-
     void handle_delete_bitmap_backpressure(std::function<bool()> cancel_check);
     bool is_delete_bitmap_backpressure_active() const;
-    int64_t calc_delete_bitmap_backoff_ms() const;
-    void record_delete_bitmap_backoff_ms(int64_t backoff_ms) const;
 
     void register_writer(std::weak_ptr<MemTableWriter> writer);
 

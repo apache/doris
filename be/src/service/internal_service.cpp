@@ -86,12 +86,10 @@
 #include "io/fs/stream_load_pipe.h"
 #include "io/io_common.h"
 #include "load/channel/eos_completion.h"
-#include "load/channel/load_channel.h"
 #include "load/channel/load_channel_mgr.h"
 #include "load/channel/load_stream_mgr.h"
 #include "load/delta_writer/delta_writer.h"
 #include "load/group_commit/wal/wal_manager.h"
-#include "load/memtable/memtable_memory_limiter.h"
 #include "load/routine_load/routine_load_task_executor.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
@@ -361,15 +359,6 @@ void PInternalService::tablet_writer_open(google::protobuf::RpcController* contr
             LOG(WARNING) << "load channel open failed, message=" << st << ", id=" << request->id()
                          << ", index_id=" << request->index_id()
                          << ", txn_id=" << request->txn_id();
-        } else if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure) {
-            auto channel = _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
-            if (channel != nullptr && channel->is_unique_mow()) {
-                const int64_t backoff_ms =
-                        _exec_env->memtable_memory_limiter()->calc_delete_bitmap_backoff_ms();
-                if (backoff_ms > 0) {
-                    response->set_delete_bitmap_backoff_ms(backoff_ms);
-                }
-            }
         }
         st.to_protobuf(response->mutable_status());
     });
@@ -568,17 +557,6 @@ void PInternalService::tablet_writer_add_block(google::protobuf::RpcController* 
                              << ", id=" << request->id() << ", index_id=" << request->index_id()
                              << ", sender_id=" << request->sender_id()
                              << ", backend id=" << request->backend_id();
-            } else if (config::is_cloud_mode() && config::enable_delete_bitmap_backpressure &&
-                       !(request->has_eos() && request->eos())) {
-                auto channel =
-                        _exec_env->load_channel_mgr()->get_load_channel(UniqueId(request->id()));
-                if (channel != nullptr && channel->is_unique_mow()) {
-                    const int64_t backoff_ms =
-                            _exec_env->memtable_memory_limiter()->calc_delete_bitmap_backoff_ms();
-                    if (backoff_ms > 0) {
-                        response->set_delete_bitmap_backoff_ms(backoff_ms);
-                    }
-                }
             }
             st.to_protobuf(response->mutable_status());
         }

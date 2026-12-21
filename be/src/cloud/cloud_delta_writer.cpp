@@ -89,13 +89,17 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
     if (rows.row_idxs.empty()) [[unlikely]] {
         return Status::OK();
     }
+    auto cancel_check = [this]() {
+        std::lock_guard lock(_mtx);
+        return _is_cancelled || !_get_load_cancel_status().ok();
+    };
     if (_req.enable_table_memtable_backpressure && !_req.is_high_priority) {
         ExecEnv::GetInstance()->memtable_memory_limiter()->handle_table_memtable_backpressure(
-                [this]() {
-                    std::lock_guard lock(_mtx);
-                    return _is_cancelled || !_get_load_cancel_status().ok();
-                },
-                table_id());
+                cancel_check, table_id());
+    }
+    if (_is_unique_mow.load(std::memory_order_relaxed)) {
+        ExecEnv::GetInstance()->memtable_memory_limiter()->handle_delete_bitmap_backpressure(
+                cancel_check);
     }
     std::lock_guard lock(_mtx);
     CHECK(_is_init || _is_cancelled);

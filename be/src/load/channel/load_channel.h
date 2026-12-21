@@ -78,11 +78,6 @@ public:
 
     bool is_high_priority() const { return _is_high_priority; }
 
-    bool is_unique_mow() const { return _unique_mow_state.load(std::memory_order_relaxed) == 1; }
-    void set_is_unique_mow(bool is_unique_mow) {
-        _unique_mow_state.store(is_unique_mow ? 1 : 0, std::memory_order_relaxed);
-    }
-
     bool is_cancelled() const;
 
     WorkloadGroupPtr workload_group() const { return _resource_ctx->workload_group(); }
@@ -138,9 +133,6 @@ private:
 
     // true if this is a high priority load task
     bool _is_high_priority = false;
-
-    // -1: unknown, 0: non-MoW, 1: Unique Key Merge-on-Write (cloud mode)
-    std::atomic<int8_t> _unique_mow_state {-1};
 
     // the ip where tablet sink locate
     std::string _sender_ip;

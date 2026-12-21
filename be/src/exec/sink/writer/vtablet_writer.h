@@ -350,7 +350,6 @@ protected:
     void _refresh_back_pressure_version_wait_time(
             const ::google::protobuf::RepeatedPtrField<::doris::PTabletLoadRowsetInfo>&
                     tablet_load_infos);
-    void _apply_delete_bitmap_backoff(int64_t backoff_ms);
 
     VTabletWriter* _parent = nullptr;
     IndexChannel* _index_channel = nullptr;
@@ -450,8 +449,6 @@ protected:
 
     std::atomic<int64_t> _write_bytes {0};
     std::atomic<int64_t> _load_back_pressure_version_wait_time_ms {0};
-    std::atomic<int64_t> _delete_bitmap_backoff_ms {0};
-    std::atomic<int64_t> _delete_bitmap_backoff_until_ns {0};
 };
 
 // an IndexChannel is related to specific table and its rollup and mv
