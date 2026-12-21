@@ -18,7 +18,7 @@
 #pragma once
 
 #include "core/block/block.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 
 namespace doris {
 struct JoinDataVariants;

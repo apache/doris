@@ -249,7 +249,7 @@ Status GroupJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* block,
                     state, shared->build_block.rows() - 1, local._finish_dependency));
             local._filter_size_sent = true;
         }
-        local._dependency->set_ready_to_read();
+        shared->set_ready_to_read();
     }
     return Status::OK();
 }
