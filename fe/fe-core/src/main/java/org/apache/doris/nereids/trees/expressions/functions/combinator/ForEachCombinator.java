@@ -22,6 +22,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesQuantilesDoublesUnionAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
@@ -50,6 +51,7 @@ public class ForEachCombinator extends NullableAggregateFunction
             add("percentile_approx");
             add("percentile_approx_array");
             add("percentile_approx_weighted");
+            add(DataSketchesQuantilesDoublesUnionAgg.NAME);
             // k is a scalar constant; the foreach combinator would turn it into an array.
             add("min_topk");
             add("max_topk");

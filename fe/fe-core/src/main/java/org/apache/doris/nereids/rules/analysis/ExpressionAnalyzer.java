@@ -716,6 +716,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     public Expression visitWindow(WindowExpression windowExpression, ExpressionRewriteContext context) {
         windowExpression = (WindowExpression) super.visitWindow(windowExpression, context);
         Expression function = windowExpression.getFunction();
+        // An empty input can eliminate the window before frame standardization.
+        WindowFunctionChecker.checkWindowFunctionSupport(function);
         if (function instanceof NullableAggregateFunction) {
             return windowExpression.withFunction(((NullableAggregateFunction) function).withAlwaysNullable(true));
         }

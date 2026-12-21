@@ -5617,6 +5617,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 // TODO use function binder to check function exists
                 throw new ParseException("Can not found function '" + functionName + "'", ctx);
             }
+            if (BuiltinAggregateFunctions.INSTANCE.notSupportAggStateDdlFuncNames.contains(functionName)) {
+                throw new ParseException("Aggregate function '" + functionName + "' does not support AGG_STATE", ctx);
+            }
             return AggStateType.declaration(functionName, dataTypes, nullables,
                     BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.get(functionName));
         });

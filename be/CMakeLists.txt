@@ -282,6 +282,8 @@ add_subdirectory(
 target_include_directories(
     hll SYSTEM INTERFACE $<BUILD_INTERFACE:${CONTRIB_PATH}/datasketches-cpp/hll/include>)
 target_include_directories(
+    quantiles SYSTEM INTERFACE $<BUILD_INTERFACE:${CONTRIB_PATH}/datasketches-cpp/quantiles/include>)
+target_include_directories(
     common SYSTEM INTERFACE $<BUILD_INTERFACE:${CONTRIB_PATH}/datasketches-cpp/common/include>)
 
 # Out of source build need to set the binary dir
