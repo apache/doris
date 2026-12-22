@@ -1286,6 +1286,8 @@ Status NestedLoopJoinProbeOperatorX::pull(RuntimeState* state, Block* block, boo
         !local_state._join_block.empty()) {
         local_state._join_block.set_applied_runtime_filters(
                 local_state._child_block->applied_runtime_filters());
+        local_state._join_block.add_applied_runtime_filters(
+                local_state._shared_state->build_filters);
     }
     size_t join_block_column_size = local_state._join_block.columns();
     {

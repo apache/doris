@@ -41,10 +41,9 @@
 
 namespace doris {
 MultiCastBlock::MultiCastBlock(Block* block, int un_finish_copy, size_t mem_size)
-        : _un_finish_copy(un_finish_copy), _mem_size(mem_size) {
-    _block = Block::create_unique(block->get_columns_with_type_and_name());
-    block->clear();
-}
+        : _block(Block::create_unique(std::move(*block))),
+          _un_finish_copy(un_finish_copy),
+          _mem_size(mem_size) {}
 
 Status MultiCastDataStreamer::pull(RuntimeState* state, int sender_idx, Block* block,
                                    bool* eos) NO_THREAD_SAFETY_ANALYSIS {
@@ -314,8 +313,7 @@ Status MultiCastDataStreamer::push(RuntimeState* state, doris::Block* block, boo
                 bool spilled = false;
                 RETURN_IF_ERROR(_trigger_spill_if_need(state, &spilled));
                 if (spilled) {
-                    _pending_block = Block::create_unique(block->get_columns_with_type_and_name());
-                    block->clear();
+                    _pending_block = Block::create_unique(std::move(*block));
                     return Status::OK();
                 }
             }

@@ -901,6 +901,8 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
             RETURN_IF_ERROR(local_state._do_evaluate(*in_block, local_state._build_expr_ctxs,
                                                      *local_state._build_expr_call_timer,
                                                      res_col_ids));
+            local_state._shared_state->merge_build_filters(*in_block,
+                                                           local_state._build_side_rows == 0);
             local_state._build_side_rows += in_block->rows();
             if (local_state._build_side_rows > std::numeric_limits<uint32_t>::max()) {
                 return Status::NotSupported(
