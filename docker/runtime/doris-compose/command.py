@@ -842,8 +842,8 @@ class UpCommand(Command):
                                 cluster.remote_master_fe)
 
                         LOG.info("After connect to remote FE...")
-            else:
-                # Wait for FE master to be elected
+            elif add_fe_ids:
+                # Only newly added FEs can satisfy this election check.
                 LOG.info("Waiting for FE master to be elected...")
                 expire_ts = time.time() + 30
                 while expire_ts > time.time():
