@@ -192,8 +192,9 @@ public:
             if (_lru_cache_type == LRUCacheType::SIZE) {
                 LOG(INFO) << fmt::format(
                         "[MemoryGC] {} not need prune stale, LRUCacheType::SIZE consumption {} "
-                        "usage {}, CACHE_MIN_PRUNE_SIZE {}",
-                        type_string(_type), mem_consumption(), get_usage(), CACHE_MIN_PRUNE_SIZE);
+                        "less "
+                        "than CACHE_MIN_PRUNE_SIZE {}",
+                        type_string(_type), mem_consumption(), CACHE_MIN_PRUNE_SIZE);
             } else if (_lru_cache_type == LRUCacheType::NUMBER) {
                 LOG(INFO) << fmt::format(
                         "[MemoryGC] {} not need prune stale, LRUCacheType::NUMBER usage {} less "
@@ -233,9 +234,9 @@ public:
             if (_lru_cache_type == LRUCacheType::SIZE) {
                 LOG(INFO) << fmt::format(
                         "[MemoryGC] {} not need prune all, force is {}, LRUCacheType::SIZE "
-                        "consumption {}, usage {}, CACHE_MIN_PRUNE_SIZE {}",
-                        type_string(_type), force, mem_consumption(), get_usage(),
-                        CACHE_MIN_PRUNE_SIZE);
+                        "consumption {}, "
+                        "CACHE_MIN_PRUNE_SIZE {}",
+                        type_string(_type), force, mem_consumption(), CACHE_MIN_PRUNE_SIZE);
             } else if (_lru_cache_type == LRUCacheType::NUMBER) {
                 LOG(INFO) << fmt::format(
                         "[MemoryGC] {} not need prune all, force is {}, LRUCacheType::NUMBER "

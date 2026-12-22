@@ -20,7 +20,6 @@
 #include <functional>
 #include <utility>
 
-#include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
@@ -160,47 +159,19 @@ bool CacheSourceLocalState::_account_write_back(int64_t rows, int64_t bytes) {
     return true;
 }
 
-void CacheSourceLocalState::_append_block_for_write_back(const Block& block) {
+Status CacheSourceLocalState::_append_block_for_write_back(const Block& block) {
     if (!_account_write_back(block.rows(), block.allocated_bytes())) {
-        return;
+        return Status::OK();
     }
-    // The decision pins these COW columns until the new entry owns its snapshots.
+    // Zero-copy snapshot: inserting shares the COW column pointers instead
+    // of cloning the payload. The cached columns stay alive (and immutable)
+    // through the decision's entry pin until QueryCache::insert() deep-copies
+    // the accumulated set once.
     auto& kept = _local_cache_blocks.emplace_back(Block::create_unique());
     for (const auto& column : block.get_columns_with_type_and_name()) {
         kept->insert(column);
     }
-}
-
-Status CacheSourceLocalState::_commit_entry_if_finished(bool eos) {
-    if (!eos) {
-        return Status::OK();
-    }
-    custom_profile()->add_info_string("InsertCache", std::to_string(_need_insert_cache));
-    if (!_need_insert_cache) {
-        return Status::OK();
-    }
-
-    // Optional write-back must not spend the query's GC wait allowance.
-    auto& memory = *thread_context()->thread_mem_tracker_mgr;
-    const bool wait_gc = memory.wait_gc();
-    memory.disable_wait_gc();
-    Defer restore_wait_gc {[&] {
-        if (wait_gc) {
-            memory.enable_wait_gc();
-        }
-    }};
-    const auto& cache_param = _parent->cast<CacheSourceOperatorX>()._cache_param;
-    auto st = _global_cache->insert(_cache_key, _version, _local_cache_blocks, _slot_orders,
-                                    _current_query_cache_bytes, _insert_delta_count,
-                                    cache_param.entry_max_bytes);
-    _local_cache_blocks.clear();
-    // A repeated poll after EOS must not overwrite the result with an empty entry.
-    _need_insert_cache = false;
-    if (st.is<ErrorCode::MEM_LIMIT_EXCEEDED>() || st.is<ErrorCode::MEM_ALLOC_FAILED>()) {
-        LOG(WARNING) << "Skip query cache write-back due to memory limit: " << st.msg();
-        return Status::OK();
-    }
-    return st;
+    return Status::OK();
 }
 
 std::string CacheSourceLocalState::debug_string(int indentation_level) const {
@@ -213,26 +184,13 @@ std::string CacheSourceLocalState::debug_string(int indentation_level) const {
     return fmt::to_string(debug_string_buffer);
 }
 
-// The input stays available for incremental write-back. Only a cache hit needs
-// reader-local copies of pending digests in the output.
-static Status copy_cache_output(const Block& input, Block* output,
-                                QueryCache::DigestReader* reader = nullptr) {
-    if (output->columns() == 0) {
-        *output = input.clone_empty();
-    }
-    ScopedMutableBlock scoped(output);
-    RETURN_IF_ERROR(scoped.mutable_block().merge(input));
-    if (reader) {
-        RETURN_IF_CATCH_EXCEPTION(reader->copy_pending_digests(scoped.mutable_block()));
-    }
-    return Status::OK();
-}
-
 Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, bool* eos) {
     auto& local_state = get_local_state(state);
     SCOPED_TIMER(local_state.exec_time_counter());
 
     block->clear_column_data(_row_descriptor.num_slots());
+    bool need_clone_empty = block->columns() == 0;
+
     const bool has_cached_block =
             local_state._hit_cache_results != nullptr &&
             local_state._hit_cache_pos < local_state._hit_cache_results->size();
@@ -271,17 +229,22 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
             }
             cache_block_to_merge = &reordered_cache_block;
         }
-        auto* reader = local_state._cache_decision->handle.has_digests()
-                               ? &local_state._quantile_reader
-                               : nullptr;
-        RETURN_IF_ERROR(copy_cache_output(*cache_block_to_merge, block, reader));
+        if (need_clone_empty) {
+            *block = cache_block_to_merge->clone_empty();
+        }
+        {
+            ScopedMutableBlock scoped_mutable_block(block);
+            auto& mutable_block = scoped_mutable_block.mutable_block();
+            RETURN_IF_ERROR(mutable_block.merge(*cache_block_to_merge));
+            scoped_mutable_block.restore();
+        }
         if (local_state._is_incremental && local_state._need_insert_cache) {
             // Snapshot the cached block (already in this query's slot order)
             // for the write-back, so the new entry holds "cached + delta"
             // under one consistent slot order. The snapshot shares the COW
             // columns of the pinned entry, so no payload is copied before
             // the insert-time materialization.
-            local_state._append_block_for_write_back(*cache_block_to_merge);
+            RETURN_IF_ERROR(local_state._append_block_for_write_back(*cache_block_to_merge));
         }
     } else if (local_state._hit_cache_results != nullptr && !local_state._is_incremental) {
         // HIT: all cached blocks are emitted.
@@ -293,16 +256,68 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         // BEFORE the block is merged, so a deferred/unconditional commit
         // would publish an entry that is missing the failed block under the
         // current version, and a later exact hit would silently serve it.
+        auto commit_entry_if_finished = [&]() -> Status {
+            if (*eos) {
+                local_state.custom_profile()->add_info_string(
+                        "InsertCache", std::to_string(local_state._need_insert_cache));
+                if (local_state._need_insert_cache) {
+                    // Cache write-back is optional once the result block is ready. Avoid
+                    // stalling on GC waits or consuming the thread's wait_gc allowance.
+                    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+                    const bool wait_gc = memory.wait_gc();
+                    memory.disable_wait_gc();
+                    Defer restore_wait_gc {[&] {
+                        if (wait_gc) {
+                            memory.enable_wait_gc();
+                        }
+                    }};
+                    auto st = local_state._global_cache->insert(
+                            local_state._cache_key, local_state._version,
+                            local_state._local_cache_blocks, local_state._slot_orders,
+                            local_state._current_query_cache_bytes, local_state._insert_delta_count,
+                            _cache_param.entry_max_bytes);
+                    local_state._local_cache_blocks.clear();
+                    // Latch off so the commit is exactly-once by construction:
+                    // a spurious re-poll after eos (no in-tree driver does
+                    // this today) would otherwise re-publish the now-cleared,
+                    // EMPTY block set over the entry just inserted, and later
+                    // exact hits would silently serve an empty result. This
+                    // is the only source operator whose eos path carries a
+                    // global side effect, so it must not rely on the pull
+                    // protocol never poking it again.
+                    local_state._need_insert_cache = false;
+                    if (!st.ok()) {
+                        // Cache write-back is optional once the result block is ready.
+                        // Skip caching on memory exhaustion instead of failing the query.
+                        if (st.is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
+                            st.is<ErrorCode::MEM_ALLOC_FAILED>()) {
+                            LOG(WARNING) << "Skip query cache write-back due to memory limit: "
+                                         << st.msg();
+                            return Status::OK();
+                        }
+                        return st;
+                    }
+                }
+            }
+            return Status::OK();
+        };
+
         auto queue_block = DORIS_TRY(local_state._shared_state->data_queue.get_block_from_queue());
         *eos = queue_block.eos;
 
         if (!queue_block.block) {
-            return local_state._commit_entry_if_finished(*eos);
+            return commit_entry_if_finished();
         }
 
         auto& output_block = queue_block.block;
         if (local_state._need_insert_cache) {
-            RETURN_IF_ERROR(copy_cache_output(*output_block, block));
+            if (need_clone_empty) {
+                *block = output_block->clone_empty();
+            }
+            ScopedMutableBlock scoped_mutable_block(block);
+            auto& mutable_block = scoped_mutable_block.mutable_block();
+            RETURN_IF_ERROR(mutable_block.merge(*output_block));
+            scoped_mutable_block.restore();
             if (local_state._account_write_back(output_block->rows(),
                                                 output_block->allocated_bytes())) {
                 local_state._local_cache_blocks.emplace_back(std::move(output_block));
@@ -310,7 +325,7 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         } else {
             *block = std::move(*output_block);
         }
-        RETURN_IF_ERROR(local_state._commit_entry_if_finished(*eos));
+        RETURN_IF_ERROR(commit_entry_if_finished());
     }
 
     local_state.reached_limit(block, eos);

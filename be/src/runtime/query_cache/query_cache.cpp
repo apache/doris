@@ -50,12 +50,6 @@ CacheResult* QueryCacheHandle::get_cache_result() {
     return &((QueryCache::CacheValue*)(result_ptr))->result;
 }
 
-bool QueryCacheHandle::has_digests() const {
-    DCHECK(_handle);
-    auto* value = reinterpret_cast<LRUHandle*>(_handle)->value;
-    return static_cast<const QueryCache::CacheValue*>(value)->digest_bytes != nullptr;
-}
-
 int64_t QueryCacheHandle::get_cache_version() {
     DCHECK(_handle);
     auto result_ptr = reinterpret_cast<LRUHandle*>(_handle)->value;
@@ -95,7 +89,6 @@ struct CachedDigest final : TDigestHolder {
     }
 
     std::shared_ptr<std::atomic<size_t>> bytes;
-    size_t aliases = 0;
 };
 
 // The source blocks pin all keys through staging. Reuse the preflight map to
@@ -112,6 +105,12 @@ struct DigestSnapshots {
                     return;
                 }
                 std::shared_lock lock(holder->mutex);
+                // Compressing a partial before a downstream union can change its median.
+                // Skip the whole entry instead of mutating shared samples on a cache hit.
+                if (holder->digest.have_unprocessed()) {
+                    ok = false;
+                    return;
+                }
                 const auto charge = sizeof(CachedDigest) + holder->digest.compact_bytes();
                 if (charge > budget) {
                     ok = false;
@@ -130,11 +129,10 @@ struct DigestSnapshots {
 
     bool copy(TDigestHolder::Ptr& holder, size_t& budget) {
         auto& snapshot = copies.at(holder.get());
-        if (snapshot) {
-            ++snapshot->aliases;
-        } else {
-            // A concurrent read may have compressed the source since preflight.
+        if (!snapshot) {
             std::shared_lock lock(holder->mutex);
+            // The staged blocks pin their holders. Any new write must detach.
+            DCHECK(!holder->digest.have_unprocessed());
             if (sizeof(CachedDigest) + holder->digest.compact_bytes() > budget) {
                 return false;
             }
@@ -164,32 +162,6 @@ size_t QueryCache::digest_holder_bytes() {
     return sizeof(CachedDigest);
 }
 #endif
-
-void QueryCache::DigestReader::copy_pending_digests(MutableBlock& output) {
-    TDigestHolder::visit(output, 0, [&](TDigestHolder::Ptr& holder) {
-        // All holders in a published cache entry were created by DigestSnapshots.
-        DCHECK(holder->immutable);
-        const auto& source = static_cast<const CachedDigest&>(*holder);
-        if (!source.digest.have_unprocessed()) {
-            return;
-        }
-        if (source.aliases == 0) {
-            holder = std::make_shared<TDigestHolder>(source.digest);
-            return;
-        }
-        // A scalar read on a previous block can affect the next alias's union.
-        auto [it, inserted] = _aliases.try_emplace(holder.get());
-        auto& entry = it->second;
-        if (inserted) {
-            entry.copy = std::make_shared<TDigestHolder>(source.digest);
-            entry.remaining = source.aliases + 1;
-        }
-        holder = entry.copy;
-        if (--entry.remaining == 0) {
-            _aliases.erase(it);
-        }
-    });
-}
 
 Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res,
                           const std::vector<int>& slot_orders, int64_t cache_size,

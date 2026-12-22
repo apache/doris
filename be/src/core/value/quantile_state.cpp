@@ -84,16 +84,8 @@ auto TDigestHolder::read_processed(Read read) {
     if (!digest.have_unprocessed()) {
         return read(digest);
     }
-    if (immutable) {
-        // A direct read of a snapshot must leave its pending samples intact.
-        TDigest copy(digest);
-        read_lock.unlock();
-#ifdef BE_TEST
-        TEST_SYNC_POINT("QuantileState::read_processed:compress");
-#endif
-        copy.compress();
-        return read(copy);
-    }
+    // Cache admission rejects pending samples, so a snapshot never grows on read.
+    DCHECK(!immutable);
 
     read_lock.unlock();
     {

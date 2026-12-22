@@ -50,7 +50,6 @@ namespace doris {
 
 class BaseTablet;
 struct TabletReadSource;
-struct TDigestHolder;
 
 using CacheResult = std::vector<BlockUPtr>;
 // A handle for mid-result from query lru cache.
@@ -90,8 +89,6 @@ public:
 
     CacheResult* get_cache_result();
 
-    bool has_digests() const;
-
     int64_t get_cache_version();
 
     // How many incremental merges have been accumulated on this entry since the
@@ -113,19 +110,6 @@ private:
 class QueryCache : public LRUCachePolicy {
 public:
     using LRUCachePolicy::insert;
-
-    // Per source, shared across pulls. The decision pins the input snapshots.
-    class DigestReader {
-    public:
-        void copy_pending_digests(MutableBlock& output);
-
-    private:
-        struct Entry {
-            std::shared_ptr<TDigestHolder> copy;
-            size_t remaining;
-        };
-        std::map<const TDigestHolder*, Entry> _aliases;
-    };
 
 #ifdef BE_TEST
     static size_t digest_holder_bytes();

@@ -60,8 +60,7 @@ private:
     // until QueryCache::insert() performs the single cache-owned
     // materialization, so a replacement peaks at old entry + new entry
     // instead of three full payloads.
-    void _append_block_for_write_back(const Block& block);
-    Status _commit_entry_if_finished(bool eos);
+    Status _append_block_for_write_back(const Block& block);
 
     QueryCache* _global_cache = QueryCache::instance();
 
@@ -88,7 +87,6 @@ private:
     std::vector<BlockUPtr>* _hit_cache_results = nullptr;
     std::vector<int> _hit_cache_column_orders;
     int _hit_cache_pos = 0;
-    QueryCache::DigestReader _quantile_reader;
 };
 
 class CacheSourceOperatorX final : public OperatorX<CacheSourceLocalState> {
