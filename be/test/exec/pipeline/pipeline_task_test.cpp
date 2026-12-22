@@ -710,12 +710,6 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     }
 
     // Cancellation can close a waiting task without executing it again.
-    HybridTaskScheduler scheduler(1, 1, "test_late_wake", nullptr);
-    _query_ctx->_task_scheduler = &scheduler;
-    Defer cleanup {[&] {
-        scheduler.stop();
-        _query_ctx->_task_scheduler = _task_scheduler.get();
-    }};
     task->_exec_state = PipelineTask::State::RUNNABLE;
     auto dep = _query_ctx->get_execution_dependency();
     ASSERT_TRUE(task->_is_blocked_by(dep.get()));
@@ -725,13 +719,13 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     task->_wake_up_early = true;
     dep->set_ready();
-    expect_empty_queues(scheduler);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     EXPECT_FALSE(task->_state_transition(PipelineTask::State::RUNNABLE).ok());
 
     ASSERT_TRUE(task->finalize().ok());
     task->wake_up();
-    expect_empty_queues(scheduler);
+    EXPECT_EQ(_task_scheduler->_task_queue->take(0), task);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
     EXPECT_FALSE(task->_state_transition(PipelineTask::State::RUNNABLE).ok());
 }
@@ -888,7 +882,7 @@ TEST_F(PipelineTaskTest, TEST_STOP_IF_FINISHED_EXCLUDES_FINALIZE) {
     EXPECT_FALSE(task->_wake_up_early);
 }
 
-TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE) {
+TEST_F(PipelineTaskTest, SubmitDuringCloseDoesNotInspectOperators) {
     auto num_instances = 1;
     auto pip_id = 0;
     auto task_id = 0;
@@ -925,10 +919,12 @@ TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE)
 
     HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
     EXPECT_TRUE(scheduler.submit(task).ok());
-    expect_empty_queues(scheduler);
+    EXPECT_EQ(scheduler._simple_scheduler._task_queue._prio_task_queues.front()
+                      ._total_task_size.load(),
+              1);
     EXPECT_EQ(blockable_checks.load(std::memory_order_relaxed), 0);
-    scheduler.stop();
     EXPECT_TRUE(task->finalize().ok());
+    scheduler.stop();
 }
 
 TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
@@ -1068,43 +1064,55 @@ TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
     EXPECT_TRUE(_context->is_canceled());
 }
 
-TEST_F(PipelineTaskTest, TEST_FINALIZED_TASK_REJECTS_HYBRID_SUBMIT) {
-    auto num_instances = 1;
-    auto pip_id = 0;
-    auto task_id = 0;
-    auto pip = std::make_shared<Pipeline>(pip_id, num_instances, num_instances);
-    OperatorPtr source_op;
-    source_op.reset(new DummyOperator());
-    EXPECT_TRUE(pip->add_operator(source_op, num_instances).ok());
+TEST_F(PipelineTaskTest, WorkerDiscardsLateWakeAfterFinalization) {
+    class LateWakeTask final : public PipelineTask {
+    public:
+        using PipelineTask::PipelineTask;
+        bool is_finalized() const override {
+            EXPECT_TRUE(_running.load());
+            return PipelineTask::is_finalized();
+        }
 
-    int op_id = 1;
-    int node_id = 2;
-    int dest_id = 3;
-    DataSinkOperatorPtr sink_op;
-    sink_op.reset(new DummySinkOperatorX(op_id, node_id, dest_id));
-    EXPECT_TRUE(pip->set_sink(sink_op).ok());
+        bool is_blockable() const override {
+            ADD_FAILURE() << "Worker inspected operators after finalization";
+            return false;
+        }
 
-    auto profile = std::make_shared<RuntimeProfile>("Pipeline : " + std::to_string(pip_id));
-    std::map<int,
-             std::pair<std::shared_ptr<BasicSharedState>, std::vector<std::shared_ptr<Dependency>>>>
-            shared_state_map;
+        void _on_skipped() override { skipped.set_value(); }
+        std::promise<void> skipped;
+    };
+
+    auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+    OperatorPtr source(new DummyOperator());
+    ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
+    DataSinkOperatorPtr sink(new DummySinkOperatorX(1, 2, 3));
+    ASSERT_TRUE(pipeline->set_sink(sink).ok());
+    RuntimeProfile profile("late wake");
     _runtime_state->resize_op_id_to_local_state(-1);
-    auto task = std::make_shared<PipelineTask>(pip, task_id, _runtime_state.get(), _context,
-                                               profile.get(), shared_state_map, task_id);
-    task->_exec_time_slice = 10'000'000'000ULL;
+    decltype(PipelineTask::_shared_state_map) shared_state_map;
+    auto task = std::make_shared<LateWakeTask>(pipeline, 0, _runtime_state.get(), _context,
+                                               &profile, shared_state_map, 0);
+    ASSERT_TRUE(task->prepare({}, 0, TDataSink {}).ok());
+    ASSERT_TRUE(task->_wait_to_start());
+    ASSERT_TRUE(task->close(Status::OK()).ok());
+    ASSERT_TRUE(task->finalize().ok());
+    ASSERT_EQ(task->_sink, nullptr);
 
-    std::vector<TScanRangeParams> scan_range;
-    int sender_id = 0;
-    TDataSink tsink;
-    EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
-    EXPECT_TRUE(task->close(Status::OK()).ok());
-    EXPECT_TRUE(task->finalize().ok());
-    EXPECT_EQ(task->_sink, nullptr);
-
-    HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
-    EXPECT_TRUE(scheduler.submit(task).ok());
+    HybridTaskScheduler scheduler(1, 1, "test_late_wake", nullptr);
+    _query_ctx->_task_scheduler = &scheduler;
+    Defer cleanup {[&] {
+        scheduler.stop();
+        _query_ctx->_task_scheduler = _task_scheduler.get();
+    }};
+    auto skipped = task->skipped.get_future();
+    _query_ctx->get_execution_dependency()->set_ready();
+    auto& queue = scheduler._simple_scheduler._task_queue;
+    ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+    ASSERT_TRUE(scheduler._simple_scheduler.start().ok());
+    ASSERT_EQ(skipped.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     expect_empty_queues(scheduler);
-    scheduler.stop();
+    EXPECT_FALSE(task->is_running());
+    EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
 }
 
 TEST_F(PipelineTaskTest, TEST_SINK_FINISHED) {

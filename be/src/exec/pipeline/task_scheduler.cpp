@@ -110,9 +110,11 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        // A queued wake-up can outlive close() on the previous worker.
-        if (task->skip_if_terminal()) {
+        // A wake-up may have been queued while the previous worker was finishing.
+        // That worker holds the running flag through both close() and finalize().
+        if (task->is_finalized()) {
             task->set_running(false);
+            task->_on_skipped();
             continue;
         }
 
@@ -187,9 +189,6 @@ void TaskScheduler::stop() {
 }
 
 Status HybridTaskScheduler::submit(PipelineTaskSPtr task) {
-    if (task->skip_if_terminal()) {
-        return Status::OK();
-    }
     auto& scheduler = task->_blockable_hint ? _blocking_scheduler : _simple_scheduler;
     return scheduler.submit(std::move(task));
 }

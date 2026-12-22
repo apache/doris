@@ -53,16 +53,6 @@ public:
 
     bool is_finalized() const override { return _task->is_finalized(); }
 
-    bool skip_if_terminal() override {
-        if (!_task->skip_if_terminal()) {
-            return false;
-        }
-        // The underlying task finished before we could run do_revoke_memory().
-        // Its share of the spill must still complete so the query can resume.
-        _spill_context->on_task_finished();
-        return true;
-    }
-
     std::weak_ptr<PipelineFragmentContext>& fragment_context() override {
         return _task->fragment_context();
     }
@@ -78,6 +68,8 @@ public:
     bool is_blockable() const override { return true; }
 
 private:
+    void _on_skipped() override { _spill_context->on_task_finished(); }
+
     PipelineTaskSPtr _task;
     std::shared_ptr<SpillContext> _spill_context;
 };

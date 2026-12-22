@@ -124,12 +124,6 @@ public:
     int task_id() const { return _index; };
     virtual bool is_finalized() const { return _exec_state == State::FINALIZED; }
 
-    // Called once per submission or dequeue. Returning true consumes this queue entry.
-    virtual bool skip_if_terminal() {
-        const auto state = _exec_state.load();
-        return state == State::FINISHED || state == State::FINALIZED;
-    }
-
     void set_wake_up_early(PipelineId wake_by = -1) {
         _wake_up_early = true;
         _wake_by = wake_by;
@@ -204,6 +198,9 @@ protected:
 private:
     friend class HybridTaskScheduler;
     friend class TaskScheduler;
+
+    // A queued revocation still owes a completion notification if the task finalized.
+    virtual void _on_skipped() {}
 
     bool _is_blocked_by(Dependency* dep);
     void wake_up();
