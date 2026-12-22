@@ -171,12 +171,19 @@ class PipelineCoordinatorCancellationTest {
             assertEquals(2, polls.get());
             assertTrue(finished.get());
             assertEquals(0, commits.get());
+            assertNoWriter(coordinator, request.getJobId());
         } finally {
             coordinator.closeTaskScheduler();
             coordinator.closeJobStreamLoad(request.getJobId());
             env.close(request.getJobId());
             frontend.stop(0);
         }
+    }
+
+    private static void assertNoWriter(PipelineCoordinator coordinator, String jobId) throws Exception {
+        Field field = PipelineCoordinator.class.getDeclaredField("batchStreamLoadMap");
+        field.setAccessible(true);
+        assertNull(((Map<?, ?>) field.get(coordinator)).get(jobId));
     }
 
     private static void installReader(

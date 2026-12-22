@@ -18,6 +18,7 @@
 package org.apache.doris.cdcclient.itcase;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
@@ -93,11 +94,13 @@ class PostgresWriteResumeITCase {
 
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
+            assertWriterStopped();
             harness.enterBinlog(splits);
 
             insert(3, "carol");
             List<Integer> first = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
             assertThat(first).containsExactly(3);
+            assertWriterStopped();
 
             insert(4, "dave");
             List<Integer> second = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
@@ -105,6 +108,13 @@ class PostgresWriteResumeITCase {
             assertThat(second).containsExactly(4);
             assertThat(second).doesNotContain(3);
         }
+    }
+
+    private void assertWriterStopped() {
+        String name = "-stream-load-executor-" + jobId + "-";
+        await().atMost(Duration.ofSeconds(5))
+                .until(() -> Thread.getAllStackTraces().keySet().stream()
+                        .noneMatch(thread -> thread.getName().contains(name)));
     }
 
     private List<Integer> ids(List<String> records) throws Exception {

@@ -17,7 +17,6 @@
 
 package org.apache.doris.cdcclient.itcase;
 
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.STANDALONE_TVF;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.apache.doris.cdcclient.common.CdcResourceManager;
@@ -152,12 +151,12 @@ class MySqlSnapshotResumeITCase {
         CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
         int totalSlots =
                 (int)
-                        (resources.getReaderMemoryQuotaBytes()
-                                / resources.getReaderReservationBytes());
+                        (resources.getSnapshotQuotaBytes()
+                                / resources.getBytesPerSnapshotReader());
         assertThat(totalSlots).isGreaterThanOrEqualTo(2);
         try (MockDorisServer mock = new MockDorisServer();
                 CdcResourceManager.SnapshotQuota occupied =
-                        resources.newSnapshotQuota("holder", STANDALONE_TVF);
+                        resources.newSnapshotQuota("holder");
                 CdcClientWriteHarness harness =
                         CdcClientWriteHarness.mysql(
                                         jobId,

@@ -135,7 +135,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     private int nextPollReader;
 
     // Binlog reader (single reader for binlog split)
-    private ManagedReader<BinlogSplitReader> binlogReader;
+    private BinlogSplitReader binlogReader;
     private MySqlBinlogSplit binlogSplit;
     private MySqlBinlogSplitState binlogSplitState;
     // Null until detected; snapshot and binlog preparation serialize the first query.
@@ -342,14 +342,10 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                 states.put(split.splitId(), state);
             }
             result.setSplitStates(states);
-            try {
-                quota = prepareSnapshotReaders(baseReq, splits.size());
-            } catch (RuntimeException failure) {
-                finishSplitRecords();
-                throw failure;
-            }
+            quota = newSnapshotQuota(baseReq.getJobId());
         }
         try {
+            prepareSnapshotReaders(quota, baseReq, splits.size());
             startSnapshotReaders(quota);
             LOG.info(
                     "Success prepared {} snapshot splits for reading, jobId={}",
@@ -413,19 +409,12 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             this.binlogReader = null;
         }
 
-        this.binlogReader =
-                createIncrementalReader(
-                        baseReq,
-                        () -> getBinlogSplitReader(baseReq),
-                        r -> {
-                            r.close();
-                            return r.getExecutorService();
-                        });
+        this.binlogReader = getBinlogSplitReader(baseReq);
 
         try {
             LOG.info("Prepare binlog split: {}", this.binlogSplit.toString());
 
-            this.binlogReader.getReader().submitSplit(this.binlogSplit);
+            this.binlogReader.submitSplit(this.binlogSplit);
             this.binlogSplitState = new MySqlBinlogSplitState(this.binlogSplit);
         } catch (Exception failure) {
             try {
@@ -654,16 +643,15 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
 
     /** Poll records from binlog reader */
     private ReaderBatch<SourceRecord> pollRecordsFromBinlogReader() throws InterruptedException {
-        ManagedReader<BinlogSplitReader> managedReader = binlogReader;
+        BinlogSplitReader reader = binlogReader;
         MySqlBinlogSplit split = binlogSplit;
         MySqlBinlogSplitState state = binlogSplitState;
-        if (managedReader == null || split == null || state == null) {
+        if (reader == null || split == null || state == null) {
             LOG.info("Binlog reader is null at poll start, returning empty");
             return ReaderBatch.wrap(Collections.emptyIterator());
         }
 
-        return managedReader.pollBatch(
-                reader -> filteredRecords(reader.pollSplitRecords(), split.splitId(), state));
+        return ReaderBatch.wrap(filteredRecords(reader.pollSplitRecords(), split.splitId(), state));
     }
 
     private static Iterator<SourceRecord> filteredRecords(
@@ -862,7 +850,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         return new SnapshotSplitReader(statefulTaskContext, subtaskId);
     }
 
-    private BinlogSplitReader getBinlogSplitReader(JobBaseConfig config) {
+    protected BinlogSplitReader getBinlogSplitReader(JobBaseConfig config) {
         MySqlSourceConfig sourceConfig = getSourceConfig(config, 0);
         LOG.info(
                 "MySQL CDC binlog reader for job {} using server_id={}",

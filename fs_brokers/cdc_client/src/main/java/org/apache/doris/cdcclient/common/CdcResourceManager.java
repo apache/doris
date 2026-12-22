@@ -19,12 +19,14 @@ package org.apache.doris.cdcclient.common;
 
 import org.apache.doris.cdcclient.utils.ConfigUtil;
 
-import java.util.EnumMap;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -32,24 +34,19 @@ import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Process-wide sink accounting and reader admission. */
+/** Process-wide sink accounting and snapshot reader admission. */
 public class CdcResourceManager {
     private static final Logger LOG = LoggerFactory.getLogger(CdcResourceManager.class);
 
-    public enum ReaderGroup {
-        JOB_SNAPSHOT,
-        JOB_INCREMENTAL,
-        STANDALONE_TVF
-    }
-
     private final long sinkByteLimit;
+    private final long sinkEarlyFlushMinBytes;
     private final AtomicLong sinkBufferedBytes = new AtomicLong();
-    private final long readerMemoryQuotaBytes;
-    private final long readerReservationBytes;
-    private final EnumMap<ReaderGroup, Long> reservedReaderBytesByGroup =
-            new EnumMap<>(ReaderGroup.class);
-    private long totalReservedReaderBytes;
-    private int waitingIncrementalReaders;
+    private final long snapshotQuotaBytes;
+    private final long bytesPerSnapshotReader;
+    private final int maxSnapshotReaders;
+    private final Semaphore snapshotSlots;
+    // Only for task status. The semaphore owns the wait order.
+    private final Set<String> waitingSnapshotTasks = ConcurrentHashMap.newKeySet();
     private final Set<ManagedReader<?>> closingReaders = ConcurrentHashMap.newKeySet();
 
     public CdcResourceManager() {
@@ -60,32 +57,43 @@ public class CdcResourceManager {
         String defaultRatio = Double.toString(1.0 / 3);
         double sinkRatio =
                 Double.parseDouble(config.getProperty("cdc.sink.memory.ratio", defaultRatio));
-        double readerRatio =
-                Double.parseDouble(config.getProperty("cdc.reader.memory.ratio", defaultRatio));
+        double snapshotRatio =
+                Double.parseDouble(
+                        config.getProperty("cdc.snapshot.reader.memory.ratio", defaultRatio));
         sinkByteLimit = (long) (heapBytes * sinkRatio);
-        readerMemoryQuotaBytes = (long) (heapBytes * readerRatio);
-        if (sinkByteLimit <= 0 || readerMemoryQuotaBytes <= 0 || !(sinkRatio + readerRatio < 1)) {
+        snapshotQuotaBytes = (long) (heapBytes * snapshotRatio);
+        if (sinkByteLimit <= 0 || snapshotQuotaBytes <= 0 || !(sinkRatio + snapshotRatio < 1)) {
             throw new IllegalArgumentException(
                     "cdc.sink.memory.ratio ("
                             + sinkRatio
-                            + ") and cdc.reader.memory.ratio ("
-                            + readerRatio
+                            + ") and cdc.snapshot.reader.memory.ratio ("
+                            + snapshotRatio
                             + ") must each allow at least one byte and sum to less than 1");
         }
-        readerReservationBytes = resolveReaderReservationBytes(config, heapBytes);
-        for (ReaderGroup group : ReaderGroup.values()) {
-            reservedReaderBytesByGroup.put(group, 0L);
+        sinkEarlyFlushMinBytes =
+                Long.parseLong(
+                        config.getProperty(
+                                "cdc.sink.early.flush.min.bytes",
+                                Long.toString(10L * 1024 * 1024)));
+        if (sinkEarlyFlushMinBytes <= 0) {
+            throw new IllegalArgumentException("cdc.sink.early.flush.min.bytes must be positive");
         }
+        bytesPerSnapshotReader = resolveBytesPerSnapshotReader(config, heapBytes);
+        maxSnapshotReaders =
+                (int) Math.min(Integer.MAX_VALUE, snapshotQuotaBytes / bytesPerSnapshotReader);
+        snapshotSlots = new Semaphore(maxSnapshotReaders, true);
         LOG.info(
                 "CDC memory allocation initialized: maxHeapBytes={}, sinkSoftLimitBytes={}, "
-                        + "readerMemoryQuotaBytes={}, readerReservationBytes={}",
+                        + "sinkEarlyFlushMinBytes={}, snapshotQuotaBytes={}, bytesPerSnapshotReader={}, maxSnapshotReaders={}",
                 heapBytes,
                 sinkByteLimit,
-                readerMemoryQuotaBytes,
-                readerReservationBytes);
+                sinkEarlyFlushMinBytes,
+                snapshotQuotaBytes,
+                bytesPerSnapshotReader,
+                maxSnapshotReaders);
     }
 
-    private static long resolveReaderReservationBytes(Properties config, long heapBytes) {
+    private static long resolveBytesPerSnapshotReader(Properties config, long heapBytes) {
         long queueBytes = ConfigUtil.resolveMaxQueueSizeInBytes(config, heapBytes);
         if (queueBytes == 0) {
             queueBytes = ConfigUtil.defaultMaxQueueSizeInBytes(heapBytes);
@@ -93,7 +101,7 @@ public class CdcResourceManager {
         // this estimate needs workload calibration; it is not a heap usage bound.
         double reservationBytes = Math.ceil(queueBytes * 1.5);
         if (reservationBytes >= Long.MAX_VALUE) {
-            throw new ArithmeticException("CDC reader reservation bytes overflow");
+            throw new ArithmeticException("CDC snapshot reader reservation bytes overflow");
         }
         return (long) reservationBytes;
     }
@@ -110,136 +118,53 @@ public class CdcResourceManager {
         return sinkByteLimit;
     }
 
-    public long getReaderMemoryQuotaBytes() {
-        return readerMemoryQuotaBytes;
+    public long getSinkEarlyFlushMinBytes() {
+        return sinkEarlyFlushMinBytes;
     }
 
-    public long getReaderReservationBytes() {
-        return readerReservationBytes;
+    public long getSnapshotQuotaBytes() {
+        return snapshotQuotaBytes;
     }
 
-    public synchronized String getReaderWaitReason(ReaderGroup group) {
-        return "Waiting for CDC reader memory quota: group="
-                + group
-                + ", requestedBytes="
-                + readerReservationBytes
+    public long getBytesPerSnapshotReader() {
+        return bytesPerSnapshotReader;
+    }
+
+    public boolean isWaitingForSnapshot(String taskId) {
+        return waitingSnapshotTasks.contains(taskId);
+    }
+
+    public String getSnapshotQuotaWaitReason() {
+        return "Waiting for CDC snapshot reader memory quota: requestedBytes="
+                + bytesPerSnapshotReader
                 + ", availableBytes="
-                + getAvailableReaderBytes(group)
-                + ", readerMemoryQuotaBytes="
-                + readerMemoryQuotaBytes
-                + ", incrementalReadersWaiting="
-                + waitingIncrementalReaders;
-    }
-
-    public synchronized void setWaitingIncrementalReaders(int readers) {
-        waitingIncrementalReaders = readers;
+                + getAvailableSnapshotBytes()
+                + ", snapshotQuotaBytes="
+                + snapshotQuotaBytes;
     }
 
     public void refreshClosingReaders() {
         closingReaders.forEach(ManagedReader::releaseIfTerminated);
     }
 
-    public synchronized long getReaderBytes(ReaderGroup group) {
-        return reservedReaderBytesByGroup.get(group);
+    public long getReservedSnapshotBytes() {
+        return (maxSnapshotReaders - snapshotSlots.availablePermits()) * bytesPerSnapshotReader;
     }
 
-    /** Returns shared free quota, giving waiting incremental readers priority over other groups. */
-    public synchronized long getAvailableReaderBytes(ReaderGroup group) {
-        long availableBytes = readerMemoryQuotaBytes - totalReservedReaderBytes;
-        if (group == ReaderGroup.JOB_INCREMENTAL || waitingIncrementalReaders == 0) {
-            return availableBytes;
-        }
-        long availableReaders = availableBytes / readerReservationBytes;
-        if (waitingIncrementalReaders > availableReaders) {
-            return 0;
-        }
-        long incrementalPriorityBytes = waitingIncrementalReaders * readerReservationBytes;
-        return availableBytes - incrementalPriorityBytes;
+    public long getAvailableSnapshotBytes() {
+        return snapshotQuotaBytes - getReservedSnapshotBytes();
     }
 
-    /** Returns null when another reader must release its reservation first. */
-    public <R> ManagedReader<R> createIncrementalReader(
-            String jobId,
-            ReaderGroup group,
-            Supplier<R> factory,
-            Function<R, ExecutorService> closeReader) {
-        refreshClosingReaders();
-        if (reserveReaderSlots(group, 1) == 0) {
-            return null;
-        }
-        ManagedReader<R> reader =
-                openReader(
-                        jobId,
-                        group,
-                        factory,
-                        closeReader,
-                        () -> releaseReader(group, readerReservationBytes));
-        if (group == ReaderGroup.JOB_INCREMENTAL) {
-            LOG.info(
-                    "Registered CDC reader reservation, jobId={}, group={}, reservationBytes={}, "
-                            + "groupReservedBytes={}, availableReaderBytes={}, readerMemoryQuotaBytes={}",
-                    jobId,
-                    group,
-                    readerReservationBytes,
-                    getReaderBytes(group),
-                    getAvailableReaderBytes(group),
-                    readerMemoryQuotaBytes);
-        }
-        return reader;
-    }
-
-    private synchronized int reserveReaderSlots(ReaderGroup group, int requestedReaders) {
-        if (readerReservationBytes > readerMemoryQuotaBytes) {
+    private void checkSnapshotCapacity() {
+        if (bytesPerSnapshotReader > snapshotQuotaBytes) {
             throw new IllegalArgumentException(
-                    "CDC reader reservation exceeds memory quota: group="
-                            + group
-                            + ", requestedBytes="
-                            + readerReservationBytes
+                    "CDC snapshot reader reservation exceeds memory quota: requestedBytes="
+                            + bytesPerSnapshotReader
                             + ", limitBytes="
-                            + readerMemoryQuotaBytes
-                            + "; check cdc.reader.memory.ratio and "
+                            + snapshotQuotaBytes
+                            + "; check cdc.snapshot.reader.memory.ratio and "
                             + ConfigUtil.MAX_QUEUE_BYTES_SYS_PROP);
         }
-        long availableBytes = getAvailableReaderBytes(group);
-        long availableReaders = availableBytes / readerReservationBytes;
-        int admittedReaders = (int) Math.min(requestedReaders, availableReaders);
-        long reservationBytes = admittedReaders * readerReservationBytes;
-
-        reservedReaderBytesByGroup.put(
-                group, reservedReaderBytesByGroup.get(group) + reservationBytes);
-        totalReservedReaderBytes += reservationBytes;
-        return admittedReaders;
-    }
-
-    private <R> ManagedReader<R> openReader(
-            String jobId,
-            ReaderGroup group,
-            Supplier<R> factory,
-            Function<R, ExecutorService> closeReader,
-            Runnable releaseQuota) {
-        boolean created = false;
-        try {
-            Objects.requireNonNull(closeReader, "reader closer");
-            ManagedReader<R> managedReader =
-                    new ManagedReader<>(
-                            this,
-                            jobId,
-                            group,
-                            Objects.requireNonNull(factory.get(), "created reader"),
-                            closeReader,
-                            releaseQuota);
-            created = true;
-            return managedReader;
-        } finally {
-            if (!created) {
-                releaseQuota.run();
-            }
-        }
-    }
-
-    private synchronized void releaseReader(ReaderGroup group, long bytes) {
-        reservedReaderBytesByGroup.put(group, reservedReaderBytesByGroup.get(group) - bytes);
-        totalReservedReaderBytes -= bytes;
     }
 
     void retryClosingReaders() {
@@ -247,7 +172,7 @@ public class CdcResourceManager {
             try {
                 reader.close();
             } catch (RuntimeException e) {
-                LOG.warn("Failed to close CDC reader", e);
+                LOG.warn("Failed to close CDC snapshot reader", e);
             }
         }
     }
@@ -260,29 +185,80 @@ public class CdcResourceManager {
         closingReaders.remove(reader);
     }
 
-    public SnapshotQuota newSnapshotQuota(String jobId, ReaderGroup group) {
-        return new SnapshotQuota(jobId, group);
+    public SnapshotQuota newSnapshotQuota(String jobId) {
+        return new SnapshotQuota(jobId);
     }
 
     /** A snapshot task keeps its admitted slots across split boundaries. */
     public final class SnapshotQuota implements AutoCloseable {
         private final String jobId;
-        private final ReaderGroup group;
         private int availableSlots;
         private boolean closed;
+        private Thread waitingThread;
 
-        private SnapshotQuota(String jobId, ReaderGroup group) {
+        private SnapshotQuota(String jobId) {
             this.jobId = jobId;
-            this.group = group;
         }
 
-        /** The scheduler stops calling this after the first successful reservation. */
-        public synchronized int tryReserveSlots(int requestedReaders) {
-            if (closed) {
-                return 0;
+        public int tryReserveSlots(int requestedReaders) {
+            return reserveSlots(requestedReaders, null);
+        }
+
+        /** Only a scheduled job waits for its first slot. Extra slots must never delay a split. */
+        public int reserveSlots(int requestedReaders, String taskId) {
+            checkSnapshotCapacity();
+            refreshClosingReaders();
+            int acquired = 0;
+            try {
+                // Timed tryAcquire respects FIFO even at zero timeout. Plain tryAcquire can barge.
+                while (acquired < requestedReaders) {
+                    if (!snapshotSlots.tryAcquire(0, TimeUnit.SECONDS)) {
+                        if (acquired > 0 || taskId == null) {
+                            break;
+                        }
+                        awaitFirstSlot(taskId);
+                    }
+                    acquired++;
+                }
+                synchronized (this) {
+                    if (closed) {
+                        throw new CancellationException("Snapshot closed for job " + jobId);
+                    }
+                    availableSlots = acquired;
+                    acquired = 0; // Ownership passed to this quota.
+                    return availableSlots;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new CancellationException("Snapshot admission interrupted for job " + jobId);
+            } finally {
+                if (acquired > 0) {
+                    snapshotSlots.release(acquired);
+                }
             }
-            availableSlots = reserveReaderSlots(group, requestedReaders);
-            return availableSlots;
+        }
+
+        private void awaitFirstSlot(String taskId) throws InterruptedException {
+            synchronized (this) {
+                if (closed) {
+                    throw new CancellationException("Snapshot closed for job " + jobId);
+                }
+                waitingThread = Thread.currentThread();
+            }
+            try {
+                LOG.info(
+                        "CDC snapshot waiting for reader memory quota, jobId={}, taskId={}, reason={}",
+                        jobId,
+                        taskId,
+                        getSnapshotQuotaWaitReason());
+                waitingSnapshotTasks.add(taskId);
+                snapshotSlots.acquire();
+            } finally {
+                waitingSnapshotTasks.remove(taskId);
+                synchronized (this) {
+                    waitingThread = null;
+                }
+            }
         }
 
         public <R> ManagedReader<R> createSnapshotReader(
@@ -295,12 +271,20 @@ public class CdcResourceManager {
                 }
                 availableSlots--;
             }
-            return openReader(jobId, group, factory, closer, this::returnSlot);
+            try {
+                Objects.requireNonNull(closer, "reader closer");
+                R reader = Objects.requireNonNull(factory.get(), "created reader");
+                return new ManagedReader<>(
+                        CdcResourceManager.this, jobId, reader, closer, this::returnSlot);
+            } catch (RuntimeException | Error failure) {
+                returnSlot();
+                throw failure;
+            }
         }
 
         private synchronized void returnSlot() {
             if (closed) {
-                releaseReader(group, readerReservationBytes);
+                snapshotSlots.release();
             } else {
                 availableSlots++;
             }
@@ -310,7 +294,12 @@ public class CdcResourceManager {
         public synchronized void close() {
             if (!closed) {
                 closed = true;
-                releaseReader(group, availableSlots * readerReservationBytes);
+                if (waitingThread != null) {
+                    waitingThread.interrupt();
+                }
+                if (availableSlots > 0) {
+                    snapshotSlots.release(availableSlots);
+                }
                 availableSlots = 0;
             }
         }

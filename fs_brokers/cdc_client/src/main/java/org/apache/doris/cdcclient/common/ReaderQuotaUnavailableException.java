@@ -17,11 +17,11 @@
 
 package org.apache.doris.cdcclient.common;
 
-/** Signals that a task must wait outside its worker until a reader reservation is available. */
+/** A non-waiting request could not reserve a snapshot reader. */
 public final class ReaderQuotaUnavailableException extends RuntimeException {
     public ReaderQuotaUnavailableException(String jobId, long requested, long available) {
         super(
-                "CDC reader memory quota unavailable: jobId="
+                "CDC snapshot reader memory quota unavailable: jobId="
                         + jobId
                         + ", requestedBytes="
                         + requested

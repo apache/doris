@@ -17,7 +17,6 @@
 
 package org.apache.doris.cdcclient.itcase;
 
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.STANDALONE_TVF;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -139,8 +138,8 @@ class PostgresSnapshotResumeITCase {
         CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
         int totalSlots =
                 (int)
-                        (resources.getReaderMemoryQuotaBytes()
-                                / resources.getReaderReservationBytes());
+                        (resources.getSnapshotQuotaBytes()
+                                / resources.getBytesPerSnapshotReader());
         assertThat(totalSlots).isPositive();
         String taskId = jobId + "-quota";
         try (CdcClientReadHarness harness =
@@ -156,9 +155,9 @@ class PostgresSnapshotResumeITCase {
                                         "initial")
                                 .withSplitSize(4);
                 CdcResourceManager.SnapshotQuota occupied =
-                        resources.newSnapshotQuota("holder", STANDALONE_TVF);
+                        resources.newSnapshotQuota("holder");
                 CdcResourceManager.SnapshotQuota lastSlot =
-                        resources.newSnapshotQuota("last-slot", STANDALONE_TVF)) {
+                        resources.newSnapshotQuota("last-slot")) {
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             assertThat(splits).hasSizeGreaterThan(1);
             assertThat(occupied.tryReserveSlots(totalSlots - 1)).isEqualTo(totalSlots - 1);

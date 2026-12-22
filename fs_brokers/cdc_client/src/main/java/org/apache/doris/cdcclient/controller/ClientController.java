@@ -18,9 +18,12 @@
 package org.apache.doris.cdcclient.controller;
 
 import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.exception.CommonException;
+import org.apache.doris.cdcclient.exception.StreamException;
 import org.apache.doris.cdcclient.model.rest.RestResponse;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
+import org.apache.doris.cdcclient.utils.ConfigUtil;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
@@ -31,6 +34,9 @@ import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
+import java.io.OutputStream;
+
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +46,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.NativeWebRequest;
+import org.springframework.web.context.request.async.DeferredResult;
+import org.springframework.web.context.request.async.DeferredResultProcessingInterceptor;
+import org.springframework.web.context.request.async.WebAsyncUtils;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 @RestController
@@ -84,13 +94,59 @@ public class ClientController {
     }
 
     @RequestMapping(path = "/api/fetchRecordStream", method = RequestMethod.POST)
-    public StreamingResponseBody fetchRecordStream(
-            @RequestBody FetchRecordRequest recordReq, HttpServletResponse response)
+    public Object fetchRecordStream(
+            @RequestBody FetchRecordRequest recordReq,
+            HttpServletRequest request,
+            HttpServletResponse response)
             throws Exception {
+        LOG.info(
+                "Fetch record request with meta {}, jobId={}, taskId={}",
+                recordReq.getMeta(),
+                recordReq.getJobId(),
+                recordReq.getTaskId());
         // Spring MVC 7.0.11 suppresses flush on the callback stream. Flush before reader cleanup.
         var servletOutput = response.getOutputStream();
+        if (ConfigUtil.isJobDrivenTvf(recordReq.getJobId())) {
+            return deferJobTvfResponse(recordReq, request, servletOutput);
+        }
         StreamingResponseBody body = pipelineCoordinator.fetchRecordStream(recordReq);
-        return ignored -> body.writeTo(servletOutput);
+        return (StreamingResponseBody) ignored -> body.writeTo(servletOutput);
+    }
+
+    private DeferredResult<Void> deferJobTvfResponse(
+            FetchRecordRequest recordReq, HttpServletRequest request, OutputStream output) {
+        // Submit only after Servlet async processing starts, without occupying an MVC worker.
+        WebAsyncUtils.getAsyncManager(request)
+                .registerDeferredResultInterceptor(
+                        ClientController.class,
+                        new DeferredResultProcessingInterceptor() {
+                            @Override
+                            public <T> void preProcess(
+                                    NativeWebRequest webRequest, DeferredResult<T> response) {
+                                startJobTvf(recordReq, output, response);
+                            }
+                        });
+        return new DeferredResult<>();
+    }
+
+    private void startJobTvf(
+            FetchRecordRequest request, OutputStream output, DeferredResult<?> response) {
+        var task = pipelineCoordinator.submitJobTvf(request, output);
+        Runnable cancel = () -> pipelineCoordinator.cancelJobTvf(request.getTaskId(), task);
+        response.onTimeout(cancel);
+        response.onError(error -> cancel.run());
+        response.onCompletion(cancel);
+        task.whenComplete(
+                (ignored, failure) -> {
+                    if (failure == null) {
+                        response.setResult(null);
+                    } else if (failure instanceof CommonException
+                            || failure instanceof StreamException) {
+                        response.setErrorResult(failure);
+                    } else {
+                        response.setErrorResult(new StreamException(failure));
+                    }
+                });
     }
 
     /** Fetch records from source reader and Write records to backend */
@@ -178,7 +234,7 @@ public class ClientController {
                     taskId);
             return RestResponse.success(true);
         }
-        // Upstream-only: stop engine, keep slot. Loader is job-scoped, cleaned up by /api/close.
+        // Stop the engine but keep the replication slot for the next task.
         reader.release(jobConfig);
         return RestResponse.success(true);
     }

@@ -32,7 +32,6 @@ import org.apache.doris.job.cdc.split.BinlogSplit;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 
 import org.apache.commons.collections.CollectionUtils;
-import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.cdc.common.utils.Preconditions;
@@ -55,7 +54,6 @@ import org.apache.flink.cdc.connectors.base.source.meta.wartermark.WatermarkEven
 import org.apache.flink.cdc.connectors.base.source.reader.external.FetchTask;
 import org.apache.flink.cdc.connectors.base.source.reader.external.Fetcher;
 import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceScanFetcher;
-import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceStreamFetcher;
 import org.apache.flink.cdc.connectors.base.source.utils.JdbcChunkUtils;
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.table.api.DataTypes;
@@ -98,7 +96,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     private final List<
                     SnapshotReaderContext<
                             org.apache.flink.cdc.connectors.base.source.meta.split.SnapshotSplit,
-                            Fetcher<SourceRecords, SourceSplitBase>,
+                            IncrementalSourceScanFetcher,
                             SnapshotSplitState>>
             snapshotReaderContexts = new ArrayList<>();
     private final Set<String> completedSplitIds = new HashSet<>();
@@ -106,7 +104,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     private int nextPollReader;
 
     // Stream/binlog reader (single reader for stream split)
-    private ManagedReader<Fetcher<SourceRecords, SourceSplitBase>> streamReader;
+    private Fetcher<SourceRecords, SourceSplitBase> streamReader;
     private StreamSplit streamSplit;
     private StreamSplitState streamSplitState;
     protected volatile FetchTask<SourceSplitBase> currentFetchTask;
@@ -292,14 +290,10 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
                 states.put(split.splitId(), state);
             }
             result.setSplitStates(states);
-            try {
-                quota = prepareSnapshotReaders(baseReq, splits.size());
-            } catch (RuntimeException failure) {
-                finishSplitRecords();
-                throw failure;
-            }
+            quota = newSnapshotQuota(baseReq.getJobId());
         }
         try {
+            prepareSnapshotReaders(quota, baseReq, splits.size());
             startSnapshotReaders(quota);
             LOG.info(
                     "Success prepared {} snapshot splits for reading, jobId={}",
@@ -380,11 +374,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         // silently re-locating from a lost offset.
         validateStreamSource(newStreamSplit.getStartingOffset(), baseReq);
 
-        this.streamReader =
-                createIncrementalReader(
-                        baseReq,
-                        () -> getBinlogSplitReader(baseReq),
-                        JdbcIncrementalSourceReader::closeFetcher);
+        this.streamReader = getBinlogSplitReader(baseReq);
 
         try {
             LOG.info("Prepare stream split: {}", this.streamSplit.toString());
@@ -392,7 +382,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
             // Submit split
             FetchTask<SourceSplitBase> splitFetchTask =
                     createFetchTaskFromSplit(baseReq, this.streamSplit);
-            this.streamReader.getReader().submitTask(splitFetchTask);
+            this.streamReader.submitTask(splitFetchTask);
             this.setCurrentFetchTask(splitFetchTask);
 
             this.streamSplitState = new StreamSplitState(this.streamSplit);
@@ -469,10 +459,10 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         for (int i = firstSplit; i < splitCount; i++) {
             int index = i;
             // Construction may open a connection; cancellation must not wait for this lock.
-            ManagedReader<Fetcher<SourceRecords, SourceSplitBase>> reader =
+            ManagedReader<IncrementalSourceScanFetcher> reader =
                     quota.createSnapshotReader(
                             () -> getSnapshotSplitReader(request, index),
-                            JdbcIncrementalSourceReader::closeFetcher);
+                            JdbcIncrementalSourceReader::closeSnapshotFetcher);
             if (reader == null) {
                 return;
             }
@@ -574,7 +564,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     }
 
     private void refreshCompletedSplits(SnapshotQuota quota) {
-        List<ManagedReader<Fetcher<SourceRecords, SourceSplitBase>>> completed = new ArrayList<>();
+        List<ManagedReader<IncrementalSourceScanFetcher>> completed = new ArrayList<>();
         synchronized (this) {
             if (snapshotQuota != quota) {
                 return;
@@ -626,16 +616,15 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     /** Poll records from stream reader */
     private ReaderBatch<SourceRecord> pollRecordsFromStreamReader() throws InterruptedException {
-        ManagedReader<Fetcher<SourceRecords, SourceSplitBase>> managedReader = streamReader;
+        Fetcher<SourceRecords, SourceSplitBase> reader = streamReader;
         StreamSplit split = streamSplit;
         StreamSplitState state = streamSplitState;
-        if (managedReader == null || split == null || state == null) {
+        if (reader == null || split == null || state == null) {
             LOG.info("Stream reader is null at poll start, returning empty");
             return ReaderBatch.wrap(Collections.emptyIterator());
         }
 
-        return managedReader.pollBatch(
-                reader -> filteredRecords(reader.pollSplitRecords(), split.splitId(), state));
+        return ReaderBatch.wrap(filteredRecords(reader.pollSplitRecords(), split.splitId(), state));
     }
 
     private Iterator<SourceRecord> filteredRecords(
@@ -649,25 +638,15 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     protected abstract DataType fromDbzColumn(Column splitColumn);
 
-    protected abstract Fetcher<SourceRecords, SourceSplitBase> getSnapshotSplitReader(
+    protected abstract IncrementalSourceScanFetcher getSnapshotSplitReader(
             JobBaseConfig jobConfig, int subtaskId);
 
     protected abstract Fetcher<SourceRecords, SourceSplitBase> getBinlogSplitReader(
             JobBaseConfig jobConfig);
 
-    static ExecutorService closeFetcher(Fetcher<SourceRecords, SourceSplitBase> fetcher) {
+    static ExecutorService closeSnapshotFetcher(IncrementalSourceScanFetcher fetcher) {
         fetcher.close();
-        if (fetcher instanceof IncrementalSourceScanFetcher) {
-            return ((IncrementalSourceScanFetcher) fetcher).getExecutorService();
-        }
-        // Flink CDC 3.6 exposes the scan executor, but only stores the stream executor privately.
-        try {
-            return (ExecutorService)
-                    FieldUtils.readField(
-                            (IncrementalSourceStreamFetcher) fetcher, "executorService", true);
-        } catch (IllegalAccessException e) {
-            throw new IllegalStateException("Cannot confirm stream reader termination", e);
-        }
+        return fetcher.getExecutorService();
     }
 
     protected abstract OffsetFactory getOffsetFactory();
