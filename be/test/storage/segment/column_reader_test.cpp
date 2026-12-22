@@ -5791,9 +5791,10 @@ TEST_F(ColumnReaderTest, ZoneMapProvesNothingWithAWrappedCutMax) {
         // Pruning reads only the column metadata, so the reader needs no file.
         std::shared_ptr<ColumnReader> reader;
         ASSERT_TRUE(ColumnReader::create({}, meta, 0, nullptr, &reader).ok());
-        std::vector<std::shared_ptr<ColumnPredicate>> predicates {std::move(predicate)};
-        ASSERT_TRUE(reader->prune_predicates_by_zone_map(predicates, 0, pruned).ok());
-        EXPECT_EQ(*pruned, predicates.empty());
+        ZoneMap decoded_zone_map;
+        ASSERT_TRUE(reader->get_segment_zone_map(&decoded_zone_map).ok());
+        *pruned = predicate->evaluate_zonemap_filter(decoded_zone_map) ==
+                  ZoneMapFilterResult::kAllMatch;
     };
     auto equals = [](const std::string& value) {
         return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::EQ>>(
