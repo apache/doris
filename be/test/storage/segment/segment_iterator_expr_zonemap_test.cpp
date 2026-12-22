@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <roaring/roaring.hh>
 #include <set>
 #include <string>
 #include <vector>
@@ -29,16 +30,22 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
+#include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/row_cursor.h"
+#include "storage/segment/condition_cache.h"
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "util/defer_op.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -239,6 +246,74 @@ TEST_F(SegmentIteratorExprZonemapTest, ApplyExprZonemapPrunesPageRowRanges) {
     EXPECT_GT(row_ranges.from(), 0);
     EXPECT_LT(row_ranges.count(), kNumRows);
     EXPECT_EQ(kNumRows, row_ranges.to());
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, ConditionCacheOnlyPublishesVersionIndependentResults) {
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
+    auto schema = make_read_schema(_tablet_schema);
+
+    // Isolate the cache registration as well as the cache itself across BE tests.
+    auto* env = ExecEnv::GetInstance();
+    CacheManager manager;
+    auto* old_manager = env->get_cache_manager();
+    env->set_cache_manager(&manager);
+    Defer restore_manager([&] { env->set_cache_manager(old_manager); });
+    ConditionCache cache(1024 * 1024, 4);
+    auto* old_cache = env->get_condition_cache();
+    env->_condition_cache = &cache;
+    Defer restore_cache([&] { env->_condition_cache = old_cache; });
+
+    // Only the second half matches. The page zone maps prune the first pages before MoW deletes.
+    constexpr int half = kNumRows / 2;
+    auto scan = [&](int delete_begin, int delete_end, int expected_rows, int expected_hits) {
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.runtime_state = &_runtime_state;
+        opts.tablet_schema = _tablet_schema;
+        opts.rowset_id = kRowsetId;
+        opts.condition_cache_digest = 12345;
+        auto pred = create_comparison_predicate<PredicateType::GE>(
+                1, schema->column(1)->name(), Schema::get_data_type_ptr(*schema->column(1)),
+                int_field(500), false);
+        opts.column_predicates.push_back(pred);
+        auto block_pred = AndBlockColumnPredicate::create_shared();
+        block_pred->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
+        opts.col_id_to_predicates.emplace(1, std::move(block_pred));
+        if (delete_begin < delete_end) {
+            auto deleted = std::make_shared<roaring::Roaring>();
+            deleted->addRange(delete_begin, delete_end);
+            opts.delete_bitmap.emplace(segment->id(), std::move(deleted));
+        }
+
+        std::unique_ptr<RowwiseIterator> iter;
+        auto st = segment->new_iterator(schema, opts, &iter);
+        ASSERT_TRUE(st.ok()) << st;
+        auto block = _tablet_schema->create_block();
+        int rows = 0;
+        do {
+            block.clear_column_data();
+            st = iter->next_batch(&block);
+            ASSERT_TRUE(st.ok() || st.is<ErrorCode::END_OF_FILE>()) << st;
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ASSERT_EQ(half + rows, block.get_by_position(0).column->get_int(i));
+                ++rows;
+            }
+        } while (st.ok());
+        EXPECT_EQ(expected_rows, rows);
+        EXPECT_EQ(expected_hits, stats.condition_cache_hit_seg_nums);
+    };
+
+    // Newer snapshots remove all matches or just the last granule. Neither may poison older reads.
+    constexpr int last = kNumRows - SegmentIterator::CONDITION_CACHE_OFFSET;
+    ASSERT_NO_FATAL_FAILURE(scan(0, kNumRows, 0, 0));
+    ASSERT_NO_FATAL_FAILURE(scan(last, kNumRows, last - half, 0));
+    // Row 0 was already pruned by the zone map, so this scan may populate the cache.
+    ASSERT_NO_FATAL_FAILURE(scan(0, 1, half, 0));
+    // A cache hit must still apply this reader's own deletes and leave the cached result intact.
+    ASSERT_NO_FATAL_FAILURE(scan(last, kNumRows, last - half, 1));
+    ASSERT_NO_FATAL_FAILURE(scan(0, 0, half, 1));
 }
 
 } // namespace doris::segment_v2

@@ -339,6 +339,7 @@ private:
     void _prepare_score_column_materialization();
 
     void _init_row_bitmap_by_condition_cache();
+    void _apply_delete_bitmap();
 
     void _init_segment_prefetchers();
 

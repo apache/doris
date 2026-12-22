@@ -469,6 +469,24 @@ Status SegmentIterator::init_iterators() {
     return Status::OK();
 }
 
+void SegmentIterator::_apply_delete_bitmap() {
+    if (auto it = _opts.delete_bitmap.find(segment_id());
+        it != _opts.delete_bitmap.end() && it->second != nullptr) {
+        const auto pre_size = _row_bitmap.cardinality();
+        _row_bitmap -= *it->second;
+        const auto deleted_rows = pre_size - _row_bitmap.cardinality();
+        _opts.stats->rows_del_by_bitmap += deleted_rows;
+        // The cache key omits the read version. Never publish a result that lost
+        // candidate rows to this snapshot's delete bitmap.
+        if (deleted_rows > 0) {
+            _opts.condition_cache_digest = 0;
+        }
+        VLOG_DEBUG << "read on segment: " << segment_id()
+                   << ", delete bitmap cardinality: " << it->second->cardinality() << ", "
+                   << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
+    }
+}
+
 Status SegmentIterator::_lazy_init(Block* block) {
     if (_lazy_inited) {
         return Status::OK();
@@ -485,16 +503,7 @@ Status SegmentIterator::_lazy_init(Block* block) {
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
     RETURN_IF_ERROR(_vec_init_lazy_materialization());
-    // Remove rows that have been marked deleted
-    if (_opts.delete_bitmap.count(segment_id()) > 0 &&
-        _opts.delete_bitmap.at(segment_id()) != nullptr) {
-        size_t pre_size = _row_bitmap.cardinality();
-        _row_bitmap -= *(_opts.delete_bitmap.at(segment_id()));
-        _opts.stats->rows_del_by_bitmap += (pre_size - _row_bitmap.cardinality());
-        VLOG_DEBUG << "read on segment: " << segment_id() << ", delete bitmap cardinality: "
-                   << _opts.delete_bitmap.at(segment_id())->cardinality() << ", "
-                   << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
-    }
+    _apply_delete_bitmap();
 
     if (!_opts.row_ranges.is_empty()) {
         _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
