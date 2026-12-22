@@ -33,8 +33,11 @@ import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
@@ -63,6 +66,7 @@ import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
+import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.MoreFieldsThread;
@@ -561,6 +565,8 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
             return rewriteLambda((Lambda) e, fillAccessPath);
         } else if (e instanceof Cast) {
             return rewriteCast((Cast) e, fillAccessPath);
+        } else if (e instanceof ElementAt) {
+            return rewriteElementAt((ElementAt) e, fillAccessPath);
         } else if (e instanceof SlotReference) {
             AccessPathInfo accessPathInfo = replacedDataTypes.get(((SlotReference) e).getExprId().asInt());
             if (accessPathInfo != null) {
@@ -637,6 +643,29 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
         // inner element_at. Constructing a Cast here would silently downgrade the whole-value
         // TRY_CAST into a strict CAST, turning its NULL result into a cast error.
         return cast.withChildren(ImmutableList.of(newChild)).withTargetType(newType);
+    }
+
+    private Expression rewriteElementAt(ElementAt elementAt, boolean fillAccessPath) {
+        Expression oldTarget = elementAt.child(0);
+        Expression oldIndex = elementAt.child(1);
+        DataType oldTargetType = oldTarget.getDataType();
+        Expression newTarget = doRewriteExpression(oldTarget, fillAccessPath);
+        Expression newIndex = doRewriteExpression(oldIndex, fillAccessPath);
+        if (newTarget == oldTarget && newIndex == oldIndex) {
+            return elementAt;
+        }
+        // Resolve numeric struct selectors against the original struct before replacing the target
+        // so dropping leading fields cannot shift an ordinal onto another field or out of bounds.
+        if (oldTargetType instanceof StructType
+                && oldIndex instanceof IntegerLikeLiteral
+                && !oldTargetType.equals(newTarget.getDataType())) {
+            StructField selected = ((StructType) oldTargetType)
+                    .getFieldByOrdinal(((IntegerLikeLiteral) oldIndex).getBigDecimalValue());
+            if (selected != null) {
+                newIndex = new StringLiteral(selected.getName());
+            }
+        }
+        return elementAt.withChildren(ImmutableList.of(newTarget, newIndex));
     }
 
     private List<ColumnAccessPath> replaceAccessPathToFieldId(

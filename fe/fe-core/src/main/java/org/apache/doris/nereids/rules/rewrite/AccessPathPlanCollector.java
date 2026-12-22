@@ -125,6 +125,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             }
                         }
                     }
+                    boolean useWholeItem = false;
+                    Set<Integer> coveredChildIndex = new TreeSet<>();
                     for (CollectAccessPathResult accessPath : accessPaths) {
                         List<String> path = accessPath.getPath();
                         if (function.arity() == 1) {
@@ -136,12 +138,14 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             }
                             argumentContext.getAccessPathBuilder().addSuffix(path.subList(1, path.size()));
                             function.child(0).accept(exprCollector, argumentContext);
+                            coveredChildIndex.add(0);
                             continue;
-                        } else if (path.size() >= 2) {
+                        } else if (path.size() >= 2 && path.get(1).startsWith(StructLiteral.COL_PREFIX)) {
                             // $c$1.col1.VALUES.b will be extract 'col1'
                             String colName = path.get(1);
                             // extract '1' in 'col1'
                             int colIndex = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
+                            coveredChildIndex.add(colIndex);
                             CollectorContext argumentContext = new CollectorContext(context, false);
                             argumentContext.setType(accessPath.getType());
                             if (function.child(colIndex).getDataType().isVariantType()
@@ -159,9 +163,19 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             function.child(colIndex).accept(exprCollector, argumentContext);
                             continue;
                         }
+                        useWholeItem = true;
+                        break;
+                    }
+                    if (useWholeItem) {
                         // use the whole column
                         for (Expression child : function.children()) {
                             exprCollector.collect(child);
+                        }
+                    } else {
+                        for (int j = 0; j < function.arity(); j++) {
+                            if (!coveredChildIndex.contains(j)) {
+                                exprCollector.collect(function.child(j));
+                            }
                         }
                     }
                 }
