@@ -25,6 +25,7 @@
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -193,20 +194,41 @@ Status ResultBlockBuffer<ResultCtxType>::add_batch(RuntimeState* state,
         return _status;
     }
 
+    std::optional<SwitchThreadMemTrackerLimiter> result_tracker;
     if constexpr (std::is_same_v<InBlockType, Block>) {
-        // A waiting RPC borrows the producer's digests synchronously. Otherwise stage
-        // ownership without blocking an earlier fetch that could free memory for us.
+        // A waiting RPC can borrow the producer's digests and memory reservation.
+        // Leave the RPC queued so cancellation can complete it while we allocate.
+        if (!_waiting_rpc.empty()) {
+            l.unlock();
+            auto st = QuantileState::prepare_for_serialization(*result);
+            if (!st.ok()) {
+                cancel(st);
+                return st;
+            }
+            l.lock();
+            RETURN_IF_ERROR(_status);
+        }
+
+        result_tracker.emplace(_mem_tracker);
+        // Another producer may have served the waiter. Only owned blocks can be queued.
         if (_waiting_rpc.empty()) {
             l.unlock();
-            RETURN_IF_CATCH_EXCEPTION({
-                ScopedMutableBlock batch(result.get());
-                QuantileState::own_batch_digests(batch.mutable_block(), 0);
-            });
-            l.lock();
-            // Cancellation or an RPC may have arrived during a checked allocation.
-            if (!_status.ok()) {
-                return _status;
+            Status st;
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                    {
+                        ScopedMutableBlock batch(result.get());
+                        QuantileState::own_batch_digests(batch.mutable_block(), 0);
+                    },
+                    st);
+            if (st.ok()) {
+                st = QuantileState::prepare_for_serialization(*result);
             }
+            if (!st.ok()) {
+                cancel(st);
+                return st;
+            }
+            l.lock();
+            RETURN_IF_ERROR(_status);
         }
     }
 

@@ -434,7 +434,7 @@ TEST_F(ArrowResultBlockBufferTest, QuantileResultOnlyRetainedForSend) {
     }
 }
 
-TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringOwnershipCopy) {
+static void check_drain_during_preparation(const std::string& point) {
     MockRuntimeState state;
     auto input = quantile_result_block();
     VExprContextSPtrs exprs {VExprContext::create_shared(
@@ -453,7 +453,7 @@ TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringOwnershipCopy) {
     SyncPoint::CallbackGuard guard;
     std::future<void> fetch;
     sync->set_call_back(
-            "QuantileState::own_batch_digests:copy",
+            point,
             [&](auto&&) {
                 if (fetch.valid()) {
                     return;
@@ -482,19 +482,34 @@ TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringOwnershipCopy) {
     EXPECT_TRUE(buffer->_result_batch_queue.empty());
 }
 
-TEST_F(ArrowResultBlockBufferTest, CancellationDuringOwnershipCopyDiscardsBatch) {
+TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringOwnershipCopy) {
+    check_drain_during_preparation("QuantileState::own_batch_digests:copy");
+}
+
+TEST_F(ArrowResultBlockBufferTest, DrainAndWaitDuringCompression) {
+    check_drain_during_preparation("QuantileState::read_processed:compress");
+}
+
+static void check_cancel_during_preparation(bool waiting) {
     MockRuntimeState state;
     auto input = quantile_result_block();
     auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
     auto* sync = SyncPoint::get_instance();
     SyncPoint::CallbackGuard guard;
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    if (waiting) {
+        ASSERT_TRUE(buffer->get_batch(GetArrowResultBatchCtx::create_shared(&result, &done)).ok());
+    }
     std::future<void> cancellation;
     sync->set_call_back(
-            "QuantileState::own_batch_digests:copy",
+            waiting ? "QuantileState::read_processed:compress"
+                    : "QuantileState::own_batch_digests:copy",
             [&](auto&&) {
                 if (!cancellation.valid()) {
                     cancellation = std::async(std::launch::async, [&] {
-                        buffer->cancel(Status::Cancelled("cancel while copying"));
+                        buffer->cancel(Status::Cancelled("cancel during result preparation"));
                     });
                     EXPECT_EQ(std::future_status::ready,
                               cancellation.wait_for(std::chrono::seconds(10)));
@@ -509,6 +524,60 @@ TEST_F(ArrowResultBlockBufferTest, CancellationDuringOwnershipCopyDiscardsBatch)
     cancellation.get();
     EXPECT_TRUE(buffer->_result_batch_queue.empty());
     EXPECT_TRUE(buffer->_instance_rows_in_queue.empty());
+    EXPECT_EQ(waiting ? 1 : 0, calls);
+    if (waiting) {
+        EXPECT_EQ(ErrorCode::CANCELLED, result.status().status_code());
+        EXPECT_FALSE(result.has_block());
+        EXPECT_EQ(0, buffer->_packet_num);
+    }
+}
+
+TEST_F(ArrowResultBlockBufferTest, CancellationDuringOwnershipCopyDiscardsBatch) {
+    check_cancel_during_preparation(false);
+}
+
+TEST_F(ArrowResultBlockBufferTest, CancellationDuringCompressionCompletesWaitingFetch) {
+    check_cancel_during_preparation(true);
+}
+
+TEST_F(ArrowResultBlockBufferTest, WaitingFetchUsesProducerReservation) {
+    MockRuntimeState state;
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "producer");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+    auto input = quantile_result_block();
+    VExprContextSPtrs exprs {VExprContext::create_shared(
+            VSlotRef::create_shared(0, 0, -1, input->get_data_type(0), "q"))};
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    ASSERT_TRUE(buffer->get_batch(GetArrowResultBatchCtx::create_shared(&result, &done)).ok());
+
+    auto& mgr = *thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(mgr.try_reserve(1024 * 1024).ok());
+    DEFER_RELEASE_RESERVED();
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    int compressions = 0;
+    sync->set_call_back(
+            "QuantileState::read_processed:compress",
+            [&](auto&&) {
+                ++compressions;
+                EXPECT_EQ(producer.get(), mgr.limiter_mem_tracker());
+                EXPECT_GT(mgr.reserved_mem(), 0);
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable {[&] { sync->disable_processing(); }};
+    ASSERT_TRUE(writer.write(&state, *input).ok());
+    EXPECT_EQ(1, compressions);
+    EXPECT_LT(mgr.reserved_mem(), 1024 * 1024);
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(result.has_block());
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
 }
 
 TEST_F(ArrowResultBlockBufferTest, WaitingFetchReusesProcessedQuantile) {
@@ -610,10 +679,14 @@ TEST_F(ArrowResultBlockBufferTest, QuantileSerializeFailureCompletesFetch) {
             auto input = quantile_result_block();
             // Only the first read of the pending samples needs a new digest buffer.
             buffer.mem_tracker()->set_limit(1024);
-            ASSERT_TRUE(
-                    (waiter_first ? buffer.get_batch(ctx) : buffer.add_batch(&state, input)).ok());
-            auto status = waiter_first ? buffer.add_batch(&state, input) : buffer.get_batch(ctx);
+            if (waiter_first) {
+                ASSERT_TRUE(buffer.get_batch(ctx).ok());
+            }
+            auto status = buffer.add_batch(&state, input);
             EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+            if (!waiter_first) {
+                EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, buffer.get_batch(ctx).code());
+            }
         });
         fetch.join();
         EXPECT_FALSE(result.has_block());

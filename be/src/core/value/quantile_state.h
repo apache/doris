@@ -29,6 +29,7 @@
 
 namespace doris {
 
+class Block;
 class MutableBlock;
 class TDigest;
 struct TDigestHolder;
@@ -54,6 +55,9 @@ public:
     // Charge the newly retained rows [first_row, end) to the current limiter.
     // The destination block must own its columns, including nested columns.
     static void own_batch_digests(MutableBlock& block, size_t first_row);
+
+    // Finish pending digests before entering a queue's serialization critical section.
+    static Status prepare_for_serialization(const Block& block);
 
     // A compact, independent value for retained window results.
     QuantileState copy_for_result() const;

@@ -28,7 +28,9 @@
 #include <type_traits>
 #include <utility>
 
+#include "common/exception.h"
 #include "common/logging.h"
+#include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
@@ -155,6 +157,13 @@ void TDigestHolder::visit(MutableBlock& block, size_t first_row,
             }
         });
     }
+}
+
+Status QuantileState::prepare_for_serialization(const Block& block) {
+    RETURN_IF_CATCH_EXCEPTION(TDigestHolder::visit(block, [](const TDigestHolder::Ptr& holder) {
+        holder->read_processed([](const TDigest&) {});
+    }));
+    return Status::OK();
 }
 
 void QuantileState::own_batch_digests(MutableBlock& block, size_t first_row) {
