@@ -296,8 +296,8 @@ Status ExchangeSourceOperatorX::get_block_impl(RuntimeState* state, Block* block
         // before RF pruning. For example, LIMIT 2 on [1, 2, 3] with RF {3} must not return 3.
         // get_block_after_projects() projects only after this function returns, so these
         // expressions still see the receiver's input slots, including on a final nonempty block.
-        RETURN_IF_ERROR(VExprContext::filter_block(local_state._runtime_filter_conjuncts, block,
-                                                   block->columns()));
+        return VExprContext::filter_block_by_runtime_filters(local_state._runtime_filter_conjuncts,
+                                                             block);
     }
     return Status::OK();
 }

@@ -124,6 +124,17 @@ const std::string& RuntimeFilterExpr::expr_name() const {
     return _expr_name;
 }
 
+bool RuntimeFilterExpr::is_already_applied(const Block& block) const {
+    return _dedup_skipped_rows != nullptr && block.applied_runtime_filters().test(_filter_id);
+}
+
+void RuntimeFilterExpr::update_already_applied_rows(size_t rows) const {
+    // Both MIN_MAX expressions skip, but a row is counted once per RF.
+    if (_dedup_component != DedupComponent::MIN) {
+        COUNTER_UPDATE(_dedup_skipped_rows, rows);
+    }
+}
+
 Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* block,
                                          uint8_t* __restrict result_filter_data, size_t rows,
                                          bool accept_null, bool* can_filter_all,
@@ -134,12 +145,8 @@ Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* blo
                 "Runtime filter does not support accept_null in execute_filter");
     }
 
-    if (applied != nullptr && _dedup_skipped_rows != nullptr &&
-        block->applied_runtime_filters().test(_filter_id)) {
-        // Both MIN_MAX expressions skip, but a row is counted once per RF.
-        if (_dedup_component != DedupComponent::MIN) {
-            COUNTER_UPDATE(_dedup_skipped_rows, rows);
-        }
+    if (applied != nullptr && is_already_applied(*block)) {
+        update_already_applied_rows(rows);
         return Status::OK();
     }
 
