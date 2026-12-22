@@ -58,6 +58,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
@@ -89,6 +90,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 /**
  * Process one connection, the life cycle is the same as connection
@@ -180,10 +182,20 @@ public abstract class ConnectProcessor {
 
     protected void auditAfterExec(String origStmt, StatementBase parsedStmt,
             Data.PQueryStatistics statistics, boolean printFuzzyVariables) {
+        auditAfterExec(origStmt, parsedStmt, statistics, printFuzzyVariables, null, null);
+    }
+
+    protected void auditAfterExec(String origStmt, StatementBase parsedStmt, Data.PQueryStatistics statistics,
+            boolean printFuzzyVariables, String sqlHash, UnaryOperator<String> auditSqlRedactor) {
         if (Config.enable_bdbje_debug_mode) {
             return;
         }
-        AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        if (sqlHash == null && auditSqlRedactor == null) {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        } else {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables,
+                    auditSqlRedactor, sqlHash);
+        }
     }
 
     /**
@@ -476,26 +488,44 @@ public abstract class ConnectProcessor {
             SessionVariable sessionVariable) throws ConnectionException {
         try {
             return new NereidsParser().parseSQL(convertedStmt, sessionVariable);
-        } catch (NotSupportedException | SyntaxParseException e) {
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(e, convertedStmt, null, null);
-                return null;
-            }
-            return stmts;
         } catch (Exception e) {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
-                        e.getMessage(), convertedStmt, e);
-            }
-            Throwable exception = new AnalysisException(e.getMessage(), e);
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(exception, originStmt, null, null);
+            if (VariableMgr.isAuditPolicyRejection(e)) {
+                handleAuditPolicyParseRejection(e, convertedStmt, sessionVariable);
                 return null;
             }
-            return stmts;
+            List<StatementBase> stmts;
+            try {
+                stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
+            } catch (RuntimeException auditRejection) {
+                handleAuditPolicyParseRejection(auditRejection, originStmt, sessionVariable);
+                return null;
+            }
+            if (stmts != null) {
+                return stmts;
+            }
+            if (e instanceof NotSupportedException || e instanceof SyntaxParseException) {
+                handleQueryException(e, convertedStmt, null, null);
+            } else {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
+                            e.getMessage(), convertedStmt, e);
+                }
+                handleQueryException(new AnalysisException(e.getMessage(), e), originStmt, null, null);
+            }
+            return null;
         }
+    }
+
+    private void handleAuditPolicyParseRejection(Throwable error, String sql, SessionVariable session)
+            throws ConnectionException {
+        // The parser may already have applied SET_VAR values. No executor will run to restore them.
+        VariableMgr.restoreTemporaryAuditHintValues(session);
+        executor = null;
+        ctx.setExecutor(null);
+        ctx.setEffectiveCloudCluster("");
+        ctx.setStmtId(0);
+        ctx.setSqlHash(DigestUtils.md5Hex(sql));
+        handleQueryException(new AnalysisException(error.getMessage(), error), sql, null, null);
     }
 
     /**
@@ -513,6 +543,9 @@ public abstract class ConnectProcessor {
                 ctx.setSqlHash(originalSqlHash);
                 return stmts;
             } catch (Exception e) {
+                if (VariableMgr.isAuditPolicyRejection(e)) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
+                }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Retry with original SQL failed. "
                                     + "Reason: {}. Original Statement: \"{}\". Converted Statement: \"{}\".",
@@ -559,7 +592,11 @@ public abstract class ConnectProcessor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Process one query failed because: {}", throwable.getMessage());
         }
-        auditAfterExec(origStmt, parsedStmt, statistics, true);
+        if (parsedStmt == null && VariableMgr.isAuditPolicyRejection(throwable)) {
+            auditAfterExec(origStmt, null, statistics, true, null, NeedAuditEncryption::maskSqlForAudit);
+        } else {
+            auditAfterExec(origStmt, parsedStmt, statistics, true);
+        }
     }
 
     // Get the column definitions of a table
@@ -698,6 +735,8 @@ public abstract class ConnectProcessor {
             ctx.getSessionVariable().setEnableFoldConstantByBe(request.foldConstantByBe);
         }
 
+        ctx.setPreparedAuditByReceiver(request.isSetSessionVariables() && Boolean.parseBoolean(
+                request.getSessionVariables().get(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER)));
         if (request.isSetSessionVariables()) {
             ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
         }
@@ -793,19 +832,7 @@ public abstract class ConnectProcessor {
         }
         result.setPacket(getResultPacket());
         result.setClientDeprecatedEofApplied(ctx.getMysqlChannel().clientDeprecatedEOF());
-        result.setStatus(ctx.getState().toString());
-        if (ctx.getState().getStateType() == MysqlStateType.OK) {
-            result.setStatusCode(0);
-            result.setAffectedRows(ctx.getState().getAffectedRows());
-        } else {
-            ErrorCode errorCode = ctx.getState().getErrorCode();
-            if (errorCode != null) {
-                result.setStatusCode(errorCode.getCode());
-            } else {
-                result.setStatusCode(ErrorCode.ERR_UNKNOWN_ERROR.getCode());
-            }
-            result.setErrMessage(ctx.getState().getErrorMessage());
-        }
+        setProxyResultState(result);
         if (request.isSetTxnLoadInfo()) {
             TransactionEntry transactionEntry = ConnectContext.get().getTxnEntry();
             // null if this is a commit or rollback command
@@ -821,6 +848,28 @@ public abstract class ConnectProcessor {
             }
         }
         return result;
+    }
+
+    void setProxyResultState(TMasterOpResult result) {
+        result.setStatus(ctx.getState().toString());
+        MysqlStateType state = ctx.getState().getStateType();
+        if (state == MysqlStateType.OK) {
+            result.setStatusCode(0);
+            result.setAffectedRows(ctx.getState().getAffectedRows());
+        } else if (state == MysqlStateType.EOF && ctx.getCommand() == MysqlCommand.COM_STMT_EXECUTE
+                && ctx.isPreparedAuditByReceiver()) {
+            // The receiving FE writes the audit record before sending the buffered rows to the client.
+            result.setStatusCode(0);
+            result.setAffectedRows(ctx.getReturnRows());
+        } else {
+            ErrorCode errorCode = ctx.getState().getErrorCode();
+            if (errorCode != null) {
+                result.setStatusCode(errorCode.getCode());
+            } else {
+                result.setStatusCode(ErrorCode.ERR_UNKNOWN_ERROR.getCode());
+            }
+            result.setErrMessage(ctx.getState().getErrorMessage());
+        }
     }
 
     static void restoreForwardedMysqlContext(ConnectContext context, TMasterOpRequest request) {

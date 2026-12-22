@@ -53,7 +53,7 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
 
     private static final String ENDPOINT_REGEX = "[-A-Za-z0-9+&@#/%?=~_|!:,.;]+[-A-Za-z0-9+&@#/%=~_|]";
 
-    private static final String CUSTOM_KAFKA_PROPERTY_PREFIX = "property.";
+    public static final String CUSTOM_KAFKA_PROPERTY_PREFIX = "property.";
     private static final String AWS_PROPERTY_PREFIX = "aws.";
 
     @Getter

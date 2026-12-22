@@ -64,12 +64,14 @@ public final class GlobalVariable {
     public static final String VALIDATE_PASSWORD_DICTIONARY_FILE = "validate_password_dictionary_file";
 
     public static final String SQL_CONVERTER_SERVICE_URL = "sql_converter_service_url";
-    public static final String ENABLE_AUDIT_PLUGIN = "enable_audit_plugin";
-    public static final String AUDIT_PLUGIN_MAX_BATCH_BYTES = "audit_plugin_max_batch_bytes";
-    public static final String AUDIT_PLUGIN_MAX_BATCH_INTERVAL_SEC = "audit_plugin_max_batch_interval_sec";
-    public static final String AUDIT_PLUGIN_MAX_SQL_LENGTH = "audit_plugin_max_sql_length";
-    public static final String AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH = "audit_plugin_max_insert_stmt_length";
-    public static final String AUDIT_PLUGIN_LOAD_TIMEOUT = "audit_plugin_load_timeout";
+    public static final String ENABLE_AUDIT_PLUGIN = QueryAuditPolicy.ENABLE_AUDIT_PLUGIN;
+    public static final String AUDIT_PLUGIN_MAX_BATCH_BYTES = QueryAuditPolicy.AUDIT_PLUGIN_MAX_BATCH_BYTES;
+    public static final String AUDIT_PLUGIN_MAX_BATCH_INTERVAL_SEC =
+            QueryAuditPolicy.AUDIT_PLUGIN_MAX_BATCH_INTERVAL_SEC;
+    public static final String AUDIT_PLUGIN_MAX_SQL_LENGTH = QueryAuditPolicy.AUDIT_PLUGIN_MAX_SQL_LENGTH;
+    public static final String AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH =
+            QueryAuditPolicy.AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH;
+    public static final String AUDIT_PLUGIN_LOAD_TIMEOUT = QueryAuditPolicy.AUDIT_PLUGIN_LOAD_TIMEOUT;
 
     public static final String ENABLE_GET_ROW_COUNT_FROM_FILE_LIST = "enable_get_row_count_from_file_list";
     public static final String READ_ONLY = "read_only";
@@ -171,13 +173,13 @@ public final class GlobalVariable {
     public static boolean enableAuditLoader = true;
 
     @VariableMgr.VarAttr(name = AUDIT_PLUGIN_MAX_BATCH_BYTES, flag = VariableMgr.GLOBAL)
-    public static long auditPluginMaxBatchBytes = 50 * 1024 * 1024;
+    public static long auditPluginMaxBatchBytes = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_MAX_BATCH_BYTES;
 
     @VariableMgr.VarAttr(name = AUDIT_PLUGIN_MAX_BATCH_INTERVAL_SEC, flag = VariableMgr.GLOBAL)
-    public static long auditPluginMaxBatchInternalSec = 60;
+    public static long auditPluginMaxBatchInternalSec = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_MAX_BATCH_INTERVAL_SEC;
 
     @VariableMgr.VarAttr(name = AUDIT_PLUGIN_MAX_SQL_LENGTH, flag = VariableMgr.GLOBAL)
-    public static int auditPluginMaxSqlLength = 2097152;
+    public static int auditPluginMaxSqlLength = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_MAX_SQL_LENGTH;
 
     @VariableMgr.VarAttr(name = AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH, flag = VariableMgr.GLOBAL,
             description = {"专门用于限制 INSERT 语句的长度。如果该值大于 AUDIT_PLUGIN_MAX_SQL_LENGTH，"
@@ -187,10 +189,10 @@ public final class GlobalVariable {
                             + "If this value is greater than AUDIT_PLUGIN_MAX_SQL_LENGTH, "
                             + "it will use the value of AUDIT_PLUGIN_MAX_SQL_LENGTH. "
                             + "If an INSERT statement exceeds this length, it will be truncated."})
-    public static int auditPluginMaxInsertStmtLength = Integer.MAX_VALUE;
+    public static int auditPluginMaxInsertStmtLength = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_MAX_INSERT_STMT_LENGTH;
 
     @VariableMgr.VarAttr(name = AUDIT_PLUGIN_LOAD_TIMEOUT, flag = VariableMgr.GLOBAL)
-    public static int auditPluginLoadTimeoutS = 600;
+    public static int auditPluginLoadTimeoutS = QueryAuditPolicy.DEFAULT_AUDIT_PLUGIN_LOAD_TIMEOUT_S;
 
     @VariableMgr.VarAttr(name = ENABLE_GET_ROW_COUNT_FROM_FILE_LIST, flag = VariableMgr.GLOBAL,
             description = {
