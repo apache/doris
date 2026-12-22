@@ -136,7 +136,7 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
         def matchWithRange = """
             from ann_index_only_scan_compound_debug_point
             where comment match_any 'people'
-              and l2_distance_approximate(embedding, ${v}) < 200.0
+              and l2_distance_approximate(embedding, ${v}) < 150.0
             order by l2_distance_approximate(embedding, ${v})
             limit 5;
         """
