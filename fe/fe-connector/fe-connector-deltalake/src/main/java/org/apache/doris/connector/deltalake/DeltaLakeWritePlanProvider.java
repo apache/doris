@@ -283,16 +283,13 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         var targets = scan.candidates();
         var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
                 .setDeleteTargetFiles(targets);
-        String capability;
         DeltaLakeWriteSchema rewrite = null;
         if (DeltaKernelCompat.writesDeletionVectors(base)) {
-            capability = "deltalake-delete-dv";
             sink.setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setTargetFileSizeBytes(targetFileSize(base))
                     .setDvRandomPrefixLength(DeltaKernelCompat.vectorPrefixLength(base));
         } else {
             boolean cdf = DeltaKernelCompat.changeDataFeedEnabled(base);
             boolean tracking = DeltaKernelCompat.rowTrackingEnabled(base);
-            capability = cdf || tracking ? "deltalake-delete-cow-v2" : "deltalake-delete-cow";
             if (tracking) {
                 DeltaKernelCompat.configureRowTracking(base, sink);
                 for (var file : targets.values()) {
@@ -325,7 +322,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                         sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled()),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
-                .setRequiredWorkerCapability(capability).setDeltalakeTableSink(sink));
+                .setRequiredWorkerCapability("deltalake-delete").setDeltalakeTableSink(sink));
     }
 
     static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,

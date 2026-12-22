@@ -317,9 +317,10 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
         }
     }
 
-    @Test
-    void cowHasADedicatedFullSchemaAndNeverLeaksThePointLookupFilter() throws Exception {
-        fixture("p");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cowHasADedicatedFullSchemaAndNeverLeaksThePointLookupFilter(boolean cdf) throws Exception {
+        fixture("p", cdf);
         var handle = new DeltaLakeTableHandle("db", "t", base);
         var txn = new DeltaLakeConnectorTransaction(10, runtime, QUERY);
         var session = new TestingConnectorSession(QUERY) {
@@ -337,9 +338,10 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
             String identity = writes.getWriteMetadataIdentity(session, handle);
             var request = new DeltaLakeDeleteCommitTest.Request(handle, identity);
             var plan = writes.planWrite(session, request).getDataSink();
-            Assertions.assertEquals("deltalake-delete-cow", plan.getRequiredWorkerCapability());
+            Assertions.assertEquals("deltalake-delete", plan.getRequiredWorkerCapability());
             var sink = plan.getDeltalakeTableSink();
             Assertions.assertEquals(TDeltaLakeWriteMode.DELETE_COW, sink.getWriteMode());
+            Assertions.assertEquals(cdf, sink.isChangeDataFeedEnabled());
             Assertions.assertFalse(sink.isSetWriteSchema());
             Assertions.assertEquals(2, sink.getCowWriteSchema().getRootField().getFieldsSize());
             Assertions.assertEquals(List.of(1), sink.getPartitionColumnIndices());

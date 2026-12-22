@@ -54,7 +54,7 @@ public class BackendPaimonRustCapabilityTest {
         Backend backend = new Backend(1, "127.0.0.1", 9050);
         BackendHbResponse response = heartbeat();
         response.setPaimonRustReaderSupported(true);
-        response.setConnectorCapabilities(Set.of("deltalake-delete-dv", "deltalake-delete-cow"));
+        response.setConnectorCapabilities(Set.of("deltalake-delete", "other-connector"));
         backend.handleHbResponse(response, false);
         Set<String> snapshot = backend.getConnectorCapabilities();
         Assertions.assertSame(snapshot, backend.getConnectorCapabilities());
@@ -71,11 +71,11 @@ public class BackendPaimonRustCapabilityTest {
         backend.handleHbResponse(replay, true);
         Assertions.assertEquals(snapshot, backend.getConnectorCapabilities());
 
-        replay.setConnectorCapabilities(Set.of("deltalake-delete-dv"));
+        replay.setConnectorCapabilities(Set.of("deltalake-delete"));
         Assertions.assertTrue(backend.handleHbResponse(replay, true));
-        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete-dv"),
+        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete"),
                 backend.getConnectorCapabilities());
-        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete-dv", "deltalake-delete-cow"), snapshot);
+        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete", "other-connector"), snapshot);
         backend.handleHbResponse(new BackendHbResponse(1, "127.0.0.1", 1000, "unavailable"), false);
         Assertions.assertEquals(Set.of("paimon-rust-reader"), backend.getConnectorCapabilities());
         backend.handleHbResponse(response, false);
