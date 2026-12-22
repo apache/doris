@@ -2152,6 +2152,8 @@ public class IcebergScanPlanProviderTest {
                 .filter(Optional.of(eqInt("p", 1))).build());
         Assertions.assertEquals(1, filtered.size());
         Assertions.assertEquals("s3://b/db/pt/p1.parquet", filtered.get(0).getPath().get());
+        Assertions.assertTrue(provider.supportsPartitionEnforcedFilters());
+        Assertions.assertEquals(Collections.singleton(0), filtered.get(0).getPartitionEnforcedConjuncts());
 
         // Sanity: with no predicate, both partitions' files are enumerated.
         List<ConnectorScanRange> all = provider.planScan(null,

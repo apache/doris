@@ -24,6 +24,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TableScanParams;
@@ -214,6 +215,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     private Map<String, String> scanNodeProperties;
     // Maps filtered conjunct indices (after CAST removal) back to original conjunct indices
     private List<Integer> filteredToOriginalIndex;
+    private Set<SlotId> filterOnlySlots = Collections.emptySet();
+    private Set<SlotId> partitionFilterInputs;
 
     // Memoized resolveScanProvider() result, keyed on currentHandle identity. See resolveScanProvider().
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
@@ -2042,6 +2045,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                         () -> scanProvider.planScan(connectorSession, request))),
                 () -> collectAndAppendConnectorScanProfiles(scanProvider));
 
+        // Only eager planning has the complete range list. A streaming prefix cannot prove a scan-wide filter.
+        if (remainingFilter.isPresent() && !ranges.isEmpty()) {
+            onPluginClassLoader(scanProvider, () -> {
+                if (scanProvider.supportsPartitionEnforcedFilters()) {
+                    trackPartitionFilters(ranges, remainingFilter.get());
+                }
+                return null;
+            });
+        }
+
         if (variantCompatibilityDeferred) {
             checkVariantBackendCompatibility(
                     plannedScanDecodesVariant(projectsComputeVariant(desc), countPushdown, ranges),
@@ -2835,6 +2848,40 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         props.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, String.valueOf(countStarOnly));
     }
 
+    public void setFilterOnlySlots(Set<SlotId> slots) {
+        filterOnlySlots = slots;
+    }
+
+    void trackPartitionFilters(List<ConnectorScanRange> ranges, ConnectorExpression filter) {
+        Set<Integer> first = ranges.get(0).getPartitionEnforcedConjuncts();
+        if (first.isEmpty()) {
+            return;
+        }
+        int count = filteredToOriginalIndex == null ? conjuncts.size() : filteredToOriginalIndex.size();
+        // A single compound root can also convert to AND. Its children have no independent scan IDs.
+        if (count == 1 && filter instanceof ConnectorAnd) {
+            return;
+        }
+        Set<Integer> common = new HashSet<>(first);
+        for (int i = 1; i < ranges.size() && !common.isEmpty(); i++) {
+            common.retainAll(ranges.get(i).getPartitionEnforcedConjuncts());
+        }
+        if (common.isEmpty()) {
+            return;
+        }
+        ScanNodePropertiesResult properties = getOrLoadPropertiesResult();
+        Set<Integer> residuals = new HashSet<>();
+        partitionFilterInputs = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            if (common.contains(i)) {
+                int original = filteredToOriginalIndex == null ? i : filteredToOriginalIndex.get(i);
+                Expr.extractSlots(conjuncts.get(original), partitionFilterInputs);
+            } else if (!properties.hasConjunctTracking() || properties.getNotPushedConjunctIndices().contains(i)) {
+                residuals.add(i);
+            }
+        }
+        cachedPropertiesResult = ScanNodePropertiesResult.withPushdownTracking(properties.getProperties(), residuals);
+    }
 
     /**
      * Prunes pushed-down conjuncts using the structured result from
@@ -2849,6 +2896,19 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      */
     private void pruneConjunctsFromNodeProperties() {
         List<Expr> remaining = remainingConjunctsFromNodeProperties();
+        if (partitionFilterInputs != null && !filterOnlySlots.isEmpty()
+                && runtimeFilters.isEmpty() && !useTopnFilter()
+                && pushDownAggNoGroupingOp == TPushAggOp.NONE && !hasTopnLazyMaterializeSlot(desc.getSlots())) {
+            Set<SlotId> unused = partitionFilterInputs;
+            unused.retainAll(filterOnlySlots);
+            Set<SlotId> referenced = new HashSet<>();
+            remaining.forEach(expr -> Expr.extractSlots(expr, referenced));
+            unused.removeAll(referenced);
+            // Keep a physical driver for constant projections. updateRequiredSlots follows immediately.
+            if (desc.getSlots().stream().anyMatch(slot -> !unused.contains(slot.getId()))) {
+                desc.getSlots().removeIf(slot -> unused.contains(slot.getId()));
+            }
+        }
         conjuncts.clear();
         conjuncts.addAll(remaining);
     }

@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 53 adds query-wide BLOB resource binding on top of the view dialect write API.
-        Assertions.assertEquals("53.0", version.getProperty("api.version"));
+        // Major 54 adds per-range partition proofs after the major 53 BLOB resource API.
+        Assertions.assertEquals("54.0", version.getProperty("api.version"));
     }
 
     @Test

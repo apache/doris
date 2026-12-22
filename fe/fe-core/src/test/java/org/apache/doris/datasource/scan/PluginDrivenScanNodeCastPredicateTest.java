@@ -18,13 +18,20 @@
 package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -33,9 +40,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Guards how {@link PluginDrivenScanNode} keeps CAST predicates in Doris for a connector that cannot
@@ -89,6 +98,36 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
                 Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
         // ... and every conjunct must remain for Doris to evaluate.
         Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @Test
+    public void onlyCommonProofsPruneThePredicateAndItsLastInput() throws Exception {
+        List<Expr> planned = planConjuncts("cast(code as int) = 5 and id = 1");
+        Expr cast = planned.stream().filter(PluginDrivenScanNode::containsCastExpr).findFirst().get();
+        Expr plain = planned.stream().filter(expr -> !PluginDrivenScanNode.containsCastExpr(expr)).findFirst().get();
+        ConnectorScanRange day = Mockito.mock(ConnectorScanRange.class);
+        ConnectorScanRange month = Mockito.mock(ConnectorScanRange.class);
+        Mockito.when(day.getPartitionEnforcedConjuncts()).thenReturn(Set.of(0));
+        for (boolean mixed : List.of(true, false)) {
+            List<Expr> conjuncts = new ArrayList<>(List.of(cast, plain));
+            PluginDrivenScanNode node = nodeWith(conjuncts, false);
+            Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+            TupleDescriptor desc = new TupleDescriptor(new TupleId(1));
+            SlotId input = plain.getInputSlotRef().iterator().next().getSlotId();
+            SlotId output = cast.getInputSlotRef().iterator().next().getSlotId();
+            desc.addSlot(new SlotDescriptor(input, desc.getId()));
+            desc.addSlot(new SlotDescriptor(output, desc.getId()));
+            Deencapsulation.setField(node, "desc", desc);
+            Deencapsulation.setField(node, "runtimeFilters", Collections.emptyList());
+            Deencapsulation.setField(node, "pushDownAggNoGroupingOp", TPushAggOp.NONE);
+            Deencapsulation.setField(node, "cachedPropertiesResult", ScanNodePropertiesResult.of(Collections.emptyMap()));
+            Mockito.doReturn(false).when(node).useTopnFilter();
+            node.setFilterOnlySlots(Set.of(input));
+            node.trackPartitionFilters(List.of(day, mixed ? month : day), filter.get());
+            Deencapsulation.invoke(node, "pruneConjunctsFromNodeProperties");
+            Assertions.assertEquals(mixed ? List.of(cast, plain) : List.of(cast), conjuncts);
+            Assertions.assertEquals(mixed ? List.of(input, output) : List.of(output), desc.getAllSlotIds());
+        }
     }
 
     @Test
