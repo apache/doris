@@ -18,6 +18,7 @@
 package org.apache.doris.mysql;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.CIDR;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.mysql.ProxyProtocolHandler.ProtocolType;
@@ -30,6 +31,7 @@ import org.apache.doris.qe.MysqlConnectProcessor;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.net.InetAddresses;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.xnio.ChannelListener;
@@ -38,6 +40,10 @@ import org.xnio.StreamConnection;
 import org.xnio.channels.AcceptingChannel;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
@@ -46,9 +52,42 @@ import java.util.concurrent.RejectedExecutionException;
 public class AcceptListener implements ChannelListener<AcceptingChannel<StreamConnection>> {
     private static final Logger LOG = LogManager.getLogger(AcceptListener.class);
     private final ConnectScheduler connectScheduler;
+    private final List<CIDR> trustedProxyNetworks;
 
     public AcceptListener(ConnectScheduler connectScheduler) {
         this.connectScheduler = connectScheduler;
+        trustedProxyNetworks = Config.enable_proxy_protocol
+                ? parseTrustedProxyNetworks(Config.proxy_protocol_networks) : List.of();
+        if (Config.enable_proxy_protocol && trustedProxyNetworks.isEmpty()) {
+            LOG.warn("enable_proxy_protocol is true but proxy_protocol_networks is empty. "
+                    + "MySQL connections with PROXY protocol headers will be rejected.");
+        }
+    }
+
+    private static List<CIDR> parseTrustedProxyNetworks(String networks) {
+        List<CIDR> trustedNetworks = new ArrayList<>();
+        for (String entry : networks.split(";")) {
+            String network = entry.trim();
+            if (network.isEmpty()) {
+                continue;
+            }
+            String address = network.split("/", 2)[0];
+            try {
+                Preconditions.checkArgument(InetAddresses.isInetAddress(address), "Expected a literal IP address");
+                trustedNetworks.add(new CIDR(network));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid proxy_protocol_networks entry: " + network, e);
+            }
+        }
+        return List.copyOf(trustedNetworks);
+    }
+
+    private boolean isTrustedProxy(SocketAddress peerAddress) {
+        if (!(peerAddress instanceof InetSocketAddress) || ((InetSocketAddress) peerAddress).isUnresolved()) {
+            return false;
+        }
+        String peerIp = ((InetSocketAddress) peerAddress).getAddress().getHostAddress();
+        return trustedProxyNetworks.stream().anyMatch(network -> network.contains(peerIp));
     }
 
     @Override
@@ -94,18 +133,25 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             context.setConnectScheduler(connectScheduler);
 
             if (Config.enable_proxy_protocol) {
-                ProxyProtocolResult result = ProxyProtocolHandler.handle(context.getMysqlChannel());
-                Preconditions.checkNotNull(result);
-                ProtocolType pType = result.pType;
-                if (pType != ProtocolType.NOT_PROXY_PROTOCOL) {
-                    context.getMysqlChannel().setProxyProtocol();
+                MysqlChannel mysqlChannel = context.getMysqlChannel();
+                SocketAddress peerAddress = connection.getPeerAddress();
+                boolean trustedProxy = isTrustedProxy(peerAddress);
+                ProxyProtocolResult result = ProxyProtocolHandler.handle(mysqlChannel);
+                if (result.pType != ProtocolType.NOT_PROXY_PROTOCOL && !trustedProxy) {
+                    String message = "Proxy protocol header is not accepted from "
+                            + mysqlChannel.getRemoteHostPortString();
+                    LOG.warn("Proxy protocol header rejected from untrusted TCP peer {}", peerAddress);
+                    context.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, message);
+                    MysqlProto.sendResponsePacket(context);
+                    throw new AfterConnectedException(message);
                 }
-                if (pType == ProtocolType.PROTOCOL_WITH_IP) {
-                    context.getMysqlChannel().setRemoteAddr(result.sourceIP, result.sourcePort);
+                if (trustedProxy) {
+                    // A colocated proxy is ineligible for local password recovery without a forwarded address, too.
+                    mysqlChannel.markProxiedConnection();
                 }
-                // For PROTOCOL_WITHOUT_IP, and just use IP from MySQL protocol.
-                // which is already set when creating MysqlChannel.
-                // For NOT_PROXY_PROTOCOL, just ignore to let connection with no proxy protocol in.
+                if (result.pType == ProtocolType.PROTOCOL_WITH_IP) {
+                    mysqlChannel.setRemoteAddr(result.sourceIP, result.sourcePort);
+                }
             }
 
             // authenticate check failed.

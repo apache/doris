@@ -251,6 +251,11 @@ class BootstrapAuthenticationTest {
         Config.skip_localhost_auth_check = true;
         auth.checkPassword("root", "127.0.0.1", new byte[0], new byte[20], new ArrayList<>(),
                 AuthenticationProtocol.OTHER);
+        Assertions.assertFalse(auth.checkPassword("root", "127.0.0.1", new byte[0], new byte[20], new ArrayList<>(),
+                AuthenticationProtocol.MYSQL));
+        Assertions.assertThrows(AuthenticationException.class,
+                () -> auth.checkPassword("root", "127.0.0.1", new byte[0], new byte[20], new ArrayList<>(),
+                        AuthenticationProtocol.PROXIED_MYSQL));
         Assertions.assertThrows(AuthenticationException.class,
                 () -> auth.checkPassword("root", "::1", new byte[0], new byte[20], new ArrayList<>(),
                         AuthenticationProtocol.OTHER));

@@ -277,7 +277,7 @@ Operational assumptions:
 | Knob | Default | Maintainer stance | Effect on model |
 |---|---|---|---|
 | `allow_empty_password_for_root_admin` (FE) | **off**, **not runtime-mutable** | Explicit test compatibility setting; edit the effective configuration and restart each FE | On: removes the empty-password restrictions of §4.8 (14); does not bypass a configured nonempty password |
-| `skip_localhost_auth_check` (FE MySQL) | **off**, **not runtime-mutable** | Explicit local password-recovery setting; remove it after recovery | On: local root/admin password verification is deliberately bypassed. New secure clusters exclude PROXY protocol connections from recovery; unmarked clusters retain their previous recovery behavior |
+| `skip_localhost_auth_check` (FE MySQL) | **off**, **not runtime-mutable** | Explicit local password-recovery setting; remove it after recovery | On: local root/admin password verification is deliberately bypassed. Configured MySQL proxy peers are ineligible for recovery on all clusters. Unmarked clusters retain their previous recovery behavior for other connections |
 | `enable_ssl` (FE MySQL/HTTP) | **off** | (Q7) Off **IS** supported production posture | §4.9 disclaims wire confidentiality unconditionally |
 | `enable_ssl` (Arrow Flight) | **off** | Same as above | Same |
 | `enable_java_udf` (FE) | **on** *(maintainer, M10)* | Intentional | §4.10 (4) "treat SUPER as RCE" is load-bearing in default |
