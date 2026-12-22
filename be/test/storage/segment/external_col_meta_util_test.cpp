@@ -38,6 +38,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "storage/index/index_iterator.h"
@@ -635,6 +636,86 @@ TEST_F(VariantExternalMetaReaderTest, ColdVariantPathDoesNotRelockRootMetadata) 
         }
     }
 }
+
+#if defined(__GLIBC__)
+TEST_F(VariantExternalMetaReaderTest, ConcurrentExternalMetaLoadDoesNotDeadlock) {
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    parent.set_path_info(PathInData("v1.key0"));
+
+    const auto previous_death_test_style = ::testing::GTEST_FLAG(death_test_style);
+    Defer restore_death_test_style(
+            [&] { ::testing::GTEST_FLAG(death_test_style) = previous_death_test_style; });
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+
+    // Isolate the watchdog exit so a regression reports a failed test instead of hanging BE UT.
+    ASSERT_EXIT(
+            {
+                auto& mutex = reader->_subcolumns_meta_mutex;
+                auto* rwlock = static_cast<pthread_rwlock_t*>(mutex.native_handle());
+                pthread_rwlockattr_t attr;
+                if (pthread_rwlockattr_init(&attr) != 0 ||
+                    pthread_rwlockattr_setkind_np(
+                            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) != 0 ||
+                    pthread_rwlock_destroy(rwlock) != 0 ||
+                    pthread_rwlock_init(rwlock, &attr) != 0) {
+                    std::_Exit(2);
+                }
+                pthread_rwlockattr_destroy(&attr);
+
+                std::atomic<bool> completed {false};
+                std::thread watchdog([&] {
+                    for (int i = 0; i < 1000 && !completed.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (!completed.load()) {
+                        fprintf(stderr, "deadlock timeout\n");
+                        std::_Exit(86);
+                    }
+                });
+                std::thread writer;
+                Status writer_status;
+                ColumnReaderCache cache(
+                        segment->_column_meta_accessor.get(), segment->tablet_schema(),
+                        recording_fr, footer.num_rows(),
+                        [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                            const io::IOContext*) {
+                            out = std::make_shared<SegmentFooterPB>(footer);
+                            writer = std::thread([&] {
+                                SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->orphan_mem_tracker());
+                                OlapReaderStatistics stats;
+                                writer_status = reader->load_external_meta_once(&stats);
+                            });
+                            // The outer read lock is held here. A failed try_lock_shared
+                            // confirms the writer is queued before path creation continues.
+                            std::thread probe([&] {
+                                while (mutex.try_lock_shared()) {
+                                    mutex.unlock_shared();
+                                    std::this_thread::yield();
+                                }
+                            });
+                            probe.join();
+                            fprintf(stderr, "writer queued; new reader blocked\n");
+                            return Status::OK();
+                        });
+                cache._insert_direct({root_uid, {}}, reader);
+                DataTypePtr type;
+                Status read_status =
+                        reader->infer_data_type_for_path(&type, parent, read_opts, &cache);
+                fprintf(stderr, "reader finished %s\n", read_status.to_string().c_str());
+                writer.join();
+                fprintf(stderr, "writer finished %s\n", writer_status.to_string().c_str());
+                completed.store(true);
+                watchdog.join();
+                if (!read_status.ok() || !writer_status.ok() || !type ||
+                    type->get_primitive_type() != TYPE_INT) {
+                    std::_Exit(1);
+                }
+                fprintf(stderr, "both threads finished successfully\n");
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), "both threads finished successfully");
+}
+#endif
 
 TEST_F(VariantExternalMetaReaderTest, ExternalReadsPreserveQueryContext) {
     ASSERT_NO_FATAL_FAILURE(init(0));
