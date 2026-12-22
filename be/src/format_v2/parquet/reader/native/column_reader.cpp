@@ -1132,18 +1132,17 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     // default and mark this matching nullable output row instead of shortening the column.
     const size_t materialization_start_row = data_column->size();
     IColumn::Filter compatibility_scratch;
-    // An empty window still validates dictionary IDs but cannot report conversion failures.
+    // An empty selection still validates dictionary IDs but cannot report conversion failures.
     if (map_data_column && map_data_column->size() > materialization_start_row) {
         _materialization_state.conversion_failure_null_map = conversion_failure_map(
                 *_field_schema, type, _materialization_state.enable_strict_mode, map_data_column,
                 &compatibility_scratch);
     }
-    BaseDictDecoder::RowWindow window(
+    const bool filtered_dict =
             filter_map.has_filter() &&
-                            _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY
-                    ? _chunk_reader->dictionary_decoder()
-                    : nullptr,
-            _chunk_reader->remaining_num_values(), _null_run_lengths);
+            _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY;
+    BaseDictDecoder::RowWindow window(filtered_dict ? _chunk_reader->dictionary_decoder() : nullptr,
+                                      _chunk_reader->remaining_num_values(), _null_run_lengths);
     const auto status =
             use_fused_nullable_selection
                     ? _chunk_reader->materialize_fused_nullable_values(
@@ -1156,6 +1155,13 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
         mark_local_timestamp_defaults(*_field_schema, type,
                                       _materialization_state.enable_strict_mode, *data_column,
                                       map_data_column, materialization_start_row);
+    } else if (filtered_dict && map_data_column) {
+        // Selection appends null bits before decoding. A bad ID in a later window
+        // must not leave them (or an earlier window's values) in the output.
+        map_data_column->resize(materialization_start_row);
+        if (data_column->size() > materialization_start_row) {
+            data_column->pop_back(data_column->size() - materialization_start_row);
+        }
     }
     return status;
 }
@@ -1880,12 +1886,6 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
             }
             // load page data to decode or skip values
             RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
-            // Split only within a page we already decided to read. Returning early here
-            // would let the page-skip path bypass validation of a filtered dictionary tail.
-            const size_t window =
-                    _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY
-                            ? BaseDictDecoder::batch_size(batch_size, filter_map.filter_ratio())
-                            : batch_size;
             size_t has_read = 0;
             for (size_t idx = 0; idx < read_ranges.range_size(); idx++) {
                 auto range = read_ranges.get_range(idx);
@@ -1899,12 +1899,8 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
                 if (skip_whole_batch) {
                     RETURN_IF_ERROR(_skip_values(read_values));
                 } else {
-                    for (size_t left = read_values; left > 0;) {
-                        const size_t count = std::min(left, window);
-                        RETURN_IF_ERROR(_read_values(count, doris_column, materialization_type,
-                                                     filter_map, is_dict_filter));
-                        left -= count;
-                    }
+                    RETURN_IF_ERROR(_read_values(read_values, doris_column, materialization_type,
+                                                 filter_map, is_dict_filter));
                 }
                 has_read += read_values;
                 *read_rows += read_values;

@@ -63,6 +63,7 @@
 #include "format_v2/parquet/reader/variant_column_reader.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_reader.h"
+#include "runtime/thread_context.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
 #include "util/faststring.h"
@@ -946,10 +947,11 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                 if (predicate && filtered_tail) {
                     ASSERT_TRUE(native->dictionary_values(field.data_type).has_value());
                 }
+                auto* chunk_reader = native->_chunk_reader.get();
                 reader._native_reader = std::move(native);
                 reader._row_group_rows = total_rows;
                 if (predicate && filtered_tail) {
-                    // A later window may fail after the first one appended a value.
+                    // One candidate followed by a long gap must stay on the range path.
                     reader._selected_ranges = {{0, page_rows}};
                     reader._dictionary_filter_enabled = true;
                     auto projected = make_nullable(field.data_type)->create_column();
@@ -976,6 +978,9 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                         EXPECT_TRUE(used);
                         EXPECT_EQ(survivors, 1);
                         EXPECT_EQ(nulls, (NullMap {1, 0}));
+                        EXPECT_LT(chunk_reader->_selected_dictionary_indices.capacity(), 4096);
+                        EXPECT_LE(chunk_reader->dictionary_decoder()->retained_scratch_bytes(),
+                                  4096 * sizeof(uint32_t));
                     }
                     continue;
                 }
@@ -1018,6 +1023,11 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                 ASSERT_TRUE(status.ok()) << status;
                 EXPECT_EQ(rows, mask.size());
                 ASSERT_EQ(output->size(), expected);
+                if (!predicate) {
+                    // Plan the logical selection once per page, regardless of ID batch size.
+                    EXPECT_EQ(chunk_reader->chunk_statistics().hybrid_selection_batches,
+                              filtered_tail ? 1 : 2);
+                }
                 if (filtered_tail) {
                     continue;
                 }
@@ -1034,6 +1044,45 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
             }
         }
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterRollsBackNullableProjectionAcrossPages) {
+    // The first page appends a survivor. The final ID on the second page is invalid.
+    tparquet::ColumnChunk chunk;
+    auto file = make_test_dictionary_chunk({{1, 4, 0}, {1, 2, 0, 2, 1}}, 2, &chunk);
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    const auto ranges = segment_v2::RowRanges::create_single(0, 4);
+    auto native = std::make_unique<ScalarColumnReader<false, false>>(ranges, 4, chunk, nullptr,
+                                                                     nullptr, nullptr);
+    ASSERT_TRUE(native->init(file, &field, file->size(), nullptr, {}, {}, true).ok());
+    ASSERT_TRUE(native->dictionary_values(field.data_type).has_value());
+    ParquetColumnSchema schema;
+    schema.name = "value";
+    schema.type = field.data_type;
+    NativeColumnReader reader(schema, schema.type, schema.type, nullptr, {});
+    reader._native_reader = std::move(native);
+    reader._row_group_rows = 4;
+    reader._selected_ranges = {{0, 4}};
+    reader._dictionary_filter_enabled = true;
+    auto projected = make_nullable(field.data_type)->create_column();
+    projected->insert_default();
+    SelectionVector selection(2);
+    selection.set_index(0, 0);
+    selection.set_index(1, 2);
+    IColumn::Filter matches;
+    uint16_t survivors = 0;
+    bool used = false;
+    const auto st = reader.select_with_dictionary_filter(
+            selection, 2, 4, IColumn::Filter {1}, projected.get(), &matches, &survivors, &used);
+    ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_NE(st.to_string().find("row 1 "), std::string::npos) << st;
+    const auto& nullable = assert_cast<const ColumnNullable&>(*projected);
+    EXPECT_EQ(nullable.get_nested_column().size(), 1);
+    EXPECT_EQ(nullable.get_null_map_data(), (NullMap {1}));
 }
 
 TEST(ParquetV2NativeDecoderTest, DictionaryFilterHandlesEmptyIdSectionBetweenPages) {
@@ -1121,6 +1170,17 @@ TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsLogicalRowsAcrossNullRun
             EXPECT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
             EXPECT_NE(st.to_string().find("row 4 "), std::string::npos) << st;
         }
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterAccumulatesNullRunsAfterPrefix) {
+    // Two valid prefix rows, then [valid, NULL, valid, NULL, bad ID].
+    const std::vector<uint8_t> page {10, 0, 0, 0, 6, 1, 2, 0, 2, 1, 2, 0, 2, 1, 1, 8, 0, 2, 1};
+    for (uint8_t keep : std::array<uint8_t, 2> {0, 1}) {
+        const auto st = read_test_dictionary_ids(page, std::array<uint8_t, 5> {1, 0, 0, 0, keep},
+                                                 true, nullptr, true);
+        ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+        EXPECT_NE(st.to_string().find("row 6 "), std::string::npos) << st;
     }
 }
 
@@ -2561,11 +2621,11 @@ TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryReferencesOwnedPageAndValida
     EXPECT_TRUE(decoder.set_data(&oversized_bit_width_slice).is<ErrorCode::CORRUPTION>());
 }
 
-std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt) {
+std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt, size_t bad_row = 20) {
     faststring ids;
     RleEncoder<uint32_t> encoder(&ids, 2);
     for (size_t row = 0; row < count; ++row) {
-        encoder.Put(corrupt && row == 20 ? 3 : row % 2);
+        encoder.Put(corrupt && row == bad_row ? 3 : row % 2);
     }
     // Parquet bit-packed literal runs contain complete groups of eight values.
     for (size_t padding = count; padding % 8 != 0; ++padding) {
@@ -2608,7 +2668,9 @@ void check_sparse_dictionary_selection(size_t count, bool corrupt, size_t stride
     }
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_TRUE(index_status.ok()) << index_status.to_string();
-    EXPECT_EQ(consumer.consume_calls, count <= 8192 ? 1 : expected.size());
+    // The 8193rd ID is filtered in both stride fixtures, but still needs validation.
+    EXPECT_EQ(consumer.consume_calls, 1);
+    EXPECT_LE(decoder.retained_scratch_bytes(), 8192 * sizeof(uint32_t));
     EXPECT_EQ(consumer.indices, expected);
     EXPECT_EQ(indices, expected);
 }
@@ -2627,6 +2689,159 @@ TEST(ParquetV2NativeDecoderTest, FragmentedLongGapsStillValidateUnselectedIds) {
         SCOPED_TRACE(count);
         check_sparse_dictionary_selection(count, false, 128);
         check_sparse_dictionary_selection(count, true, 128);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryBoundsRetainedScratch) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "dict-scratch");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto charged = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    const auto before = charged();
+    // One fewer physical ID in the first fragment must not double the next allocation.
+    for (size_t count : {8191, 8192}) {
+        auto payload = make_sparse_dictionary_ids(count, false);
+        Slice data(payload.data(), payload.size());
+        ASSERT_TRUE(decoder.set_data(&data).ok());
+        ParquetSelection selection {.total_values = count, .selected_values = 32, .ranges = {}};
+        for (size_t row = 0; row < count; row += 256) {
+            selection.ranges.push_back({.first = row, .count = 1});
+        }
+        CaptureDictionaryConsumer consumer;
+        ASSERT_TRUE(decoder.decode_selected_dictionary_values(selection, consumer).ok());
+        EXPECT_EQ(consumer.consume_calls, 1);
+        EXPECT_EQ(consumer.indices, std::vector<uint32_t>(32, 0));
+        EXPECT_LE(decoder.retained_scratch_bytes(), 8192 * sizeof(uint32_t));
+        EXPECT_EQ(charged() - before, decoder.retained_scratch_bytes());
+    }
+    decoder.release_scratch(0);
+    EXPECT_EQ(charged(), before);
+}
+
+TEST(ParquetV2NativeDecoderTest, NullableDictionaryChecksLaterWindowBeforeCommittingRows) {
+    constexpr size_t rows = 32768;
+    faststring levels;
+    RleEncoder<uint32_t> encoder(&levels, 1);
+    std::vector<uint8_t> mask(rows, 0);
+    for (size_t i = 0; i < rows; ++i) {
+        encoder.Put(i % 2 == 0);
+    }
+    // Keep a value and its neighboring NULL. Select ID 0 in window one and ID 1 in window two.
+    for (size_t i = 0; i < rows; i += 256) {
+        const size_t first = i < rows / 2 ? i : i + 2;
+        mask[first] = mask[first + 1] = 1;
+    }
+    encoder.Flush();
+    for (bool corrupt : {false, true}) {
+        SCOPED_TRACE(corrupt);
+        std::vector<uint8_t> page(4);
+        encode_fixed32_le(page.data(), cast_set<uint32_t>(levels.size()));
+        page.insert(page.end(), levels.data(), levels.data() + levels.size());
+        auto ids = make_sparse_dictionary_ids(rows / 2, corrupt, 8209);
+        page.insert(page.end(), ids.begin(), ids.end());
+        tparquet::ColumnChunk chunk;
+        auto file = make_test_dictionary_chunk({page}, rows, &chunk, {10, 20});
+        NativeFieldSchema field;
+        field.physical_type = tparquet::Type::INT32;
+        field.definition_level = 1;
+        field.data_type = make_nullable(std::make_shared<DataTypeInt32>());
+        field.parquet_schema.__set_type(tparquet::Type::INT32);
+        field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+        const auto ranges = RowRanges::create_single(0, rows);
+        ScalarColumnReader<false, false> reader(ranges, rows, chunk, nullptr, nullptr, nullptr);
+        ASSERT_TRUE(
+                reader.init(file, &field, file->size(), nullptr, "", ParquetReaderCompat {}, true)
+                        .ok());
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(mask.data(), mask.size(), false).ok());
+        auto prefix = field.data_type->create_column();
+        prefix->insert_default();
+        ColumnPtr output = std::move(prefix);
+        size_t read = 0;
+        bool eof = false;
+        auto status = reader.read_column_data(output, field.data_type, nullptr, filter, rows, &read,
+                                              &eof, false);
+        const auto& column = assert_cast<const ColumnNullable&>(*output);
+        const auto& values = assert_cast<const ColumnInt32&>(column.get_nested_column());
+        const auto& stats = reader._chunk_reader->chunk_statistics();
+        EXPECT_EQ(stats.hybrid_selection_batches, 1);
+        EXPECT_EQ(stats.hybrid_selection_ranges, 128);
+        EXPECT_EQ(stats.hybrid_selection_null_fallback_batches, 0);
+        if (corrupt) {
+            ASSERT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+            // ID 8209 is in a filtered gap, in the second 8192-ID window.
+            EXPECT_NE(status.to_string().find("row 16418 "), std::string::npos) << status;
+            EXPECT_EQ(values.size(), 1);
+            EXPECT_EQ(column.get_null_map_data().size(), 1);
+            EXPECT_TRUE(column.is_null_at(0));
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(read, rows);
+            ASSERT_EQ(values.size(), 257);
+            ASSERT_EQ(column.get_null_map_data().size(), 257);
+            EXPECT_TRUE(column.is_null_at(0));
+            for (size_t i = 1; i < values.size(); i += 2) {
+                EXPECT_EQ(values.get_element(i), i <= 128 ? 10 : 20);
+                EXPECT_FALSE(column.is_null_at(i));
+                EXPECT_TRUE(column.is_null_at(i + 1));
+            }
+        }
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryCarriesRangesAndValidatesEmptyWindows) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+    constexpr size_t count = 3 * 8192 + 1;
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    std::vector<uint32_t> expected;
+    for (size_t row = 1; row < 8188; row += 63) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        expected.push_back(row % 2);
+    }
+    selection.ranges.push_back({.first = 8188, .count = 8});
+    for (size_t row = 8188; row < 8196; ++row) {
+        expected.push_back(row % 2);
+    }
+    selection.ranges.push_back({.first = count - 1, .count = 1});
+    expected.push_back(0);
+    selection.selected_values = expected.size();
+    // Exercise the second half of a crossing range, an entirely rejected window and success.
+    for (size_t bad_row : {size_t {8193}, size_t {16401}, count}) {
+        SCOPED_TRACE(bad_row);
+        auto payload = make_sparse_dictionary_ids(count, bad_row < count, bad_row);
+        Slice data(payload.data(), payload.size());
+        ASSERT_TRUE(decoder.set_data(&data).ok());
+        CaptureDictionaryConsumer consumer;
+        auto status = decoder.decode_selected_dictionary_values(selection, consumer);
+        ASSERT_TRUE(decoder.set_data(&data).ok());
+        std::vector<uint32_t> ids(expected.size());
+        auto index_status = decoder.decode_selected_dictionary_indices_into(selection, ids, 7);
+        EXPECT_LE(decoder.retained_scratch_bytes(), 8192 * sizeof(uint32_t));
+        if (bad_row < count) {
+            ASSERT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+            ASSERT_TRUE(index_status.is<ErrorCode::CORRUPTION>()) << index_status;
+            EXPECT_NE(status.to_string().find("row " + std::to_string(bad_row) + " "),
+                      std::string::npos)
+                    << status;
+            EXPECT_NE(index_status.to_string().find("row " + std::to_string(bad_row + 7) + " "),
+                      std::string::npos)
+                    << index_status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_TRUE(index_status.ok()) << index_status;
+            EXPECT_EQ(consumer.consume_calls, 3);
+            EXPECT_EQ(consumer.indices, expected);
+            EXPECT_EQ(ids, expected);
+        }
     }
 }
 

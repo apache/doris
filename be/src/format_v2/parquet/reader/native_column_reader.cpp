@@ -605,14 +605,10 @@ Status NativeColumnReader::read_with_dictionary_filter(
         size_t loop_survivors = 0;
         bool loop_projected_directly = false;
         bool loop_used = false;
-        // Retain the filter cursor across fragments. Wide sparse probes otherwise
-        // fall back to one decode and validation call per gap.
-        const size_t request = native::BaseDictDecoder::batch_size(
-                static_cast<size_t>(rows - *rows_read), filter.filter_ratio());
         RETURN_IF_ERROR(_native_reader->read_dictionary_filter(
-                dictionary_filter, filter, request, typed_dictionary, projected_values,
-                matched_dictionary_ids, row_filter, &loop_survivors, &loop_rows, &eof,
-                &loop_projected_directly, &loop_used));
+                dictionary_filter, filter, static_cast<size_t>(rows - *rows_read), typed_dictionary,
+                projected_values, matched_dictionary_ids, row_filter, &loop_survivors, &loop_rows,
+                &eof, &loop_projected_directly, &loop_used));
         if (!loop_used) {
             if (UNLIKELY(*rows_read != 0)) {
                 return Status::Corruption(
@@ -815,7 +811,7 @@ Status NativeColumnReader::select_with_dictionary_filter(
             projected_values, direct_matched_ids, row_filter, &direct_survivor_count,
             &direct_rows_read, &projected_directly, &direct_filter_used);
     if (!status.ok()) {
-        // Direct projection appends values per window, but commits null bits only
+        // Direct projection appends values per page, but commits null bits only
         // after the full request succeeds. Discard any uncommitted values.
         if (projected_nullable != nullptr) {
             const size_t committed = projected_nullable->get_null_map_data().size();

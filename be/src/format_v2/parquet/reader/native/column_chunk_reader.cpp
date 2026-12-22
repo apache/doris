@@ -2559,25 +2559,16 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     }
     if (num_nulls == 0) {
         SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
-        if (num_selected == 0) {
-            // A fully filtered window still validates skipped IDs at their page offsets.
-            const ParquetSelection skipped {
-                    .total_values = num_values, .selected_values = 0, .ranges = {}};
-            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
-            RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(skipped, {}, row_offset));
-        } else if (num_selected <= num_values / 16 &&
-                   num_values > BaseDictDecoder::MAX_SPARSE_BATCH_VALUES) {
-            // A short survivor run should not require a full-page ID allocation. The range
-            // decoder still validates the IDs in the skipped gaps.
+        const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+        if (select_vector.has_filter() && num_selected <= num_values / 16) {
+            // An empty selection still validates all skipped IDs at their page offsets.
             const auto selection = select_vector.consume_filtered_non_null_selection();
             _selected_dictionary_indices.resize(num_selected);
-            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
             RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(
                     selection, _selected_dictionary_indices, row_offset));
         } else {
             // Decode and validate every ID before compacting dense or fragmented selections.
             _selected_dictionary_indices.resize(num_values);
-            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
             RETURN_IF_ERROR(
                     dict.decode_dictionary_indices_into(_selected_dictionary_indices, row_offset));
             if (select_vector.has_filter()) {
@@ -2631,13 +2622,9 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
         DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
                        select_vector.num_values() - select_vector.num_filtered());
         SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
-        if (selection.selected_values == 0) {
-            RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
-        } else {
-            _selected_dictionary_indices.resize(selection.selected_values);
-            RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(
-                    selection, _selected_dictionary_indices));
-        }
+        _selected_dictionary_indices.resize(selection.selected_values);
+        RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(selection,
+                                                                     _selected_dictionary_indices));
         DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
     }
 
