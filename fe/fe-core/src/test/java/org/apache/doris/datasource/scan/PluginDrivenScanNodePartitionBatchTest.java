@@ -62,6 +62,7 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -287,6 +288,8 @@ class PluginDrivenScanNodePartitionBatchTest {
         }).when(fixture.provider).planScanForPartitionBatch(Mockito.any(), Mockito.any(), Mockito.any());
         fixture.start(100, 1, 2);
         fixture.executor.runUntilIdle();
+        // Cancellation closes queued producers on the cleanup executor.
+        fixture.assignment.getTerminationFuture().get(5, TimeUnit.SECONDS);
         Assertions.assertEquals(Collections.singletonList(Collections.singletonList("0")), fixture.loaded);
         Assertions.assertEquals(2, fixture.finished.get());
     }
