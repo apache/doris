@@ -130,6 +130,9 @@ void TaskScheduler::_do_work(int index) {
         int64_t exec_ns = 0;
         SCOPED_RAW_TIMER(&exec_ns);
         Defer task_running_defer {[&]() {
+            // A wake or a handoff to the blocking pool can already be queued.
+            // Finish accounting before the next worker can change the thread id.
+            _task_queue.update_statistics(task.get(), exec_ns);
             // If fragment is finished, fragment context will be de-constructed with all tasks in it.
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();
@@ -139,7 +142,6 @@ void TaskScheduler::_do_work(int index) {
             } else {
                 task->set_running(false);
             }
-            _task_queue.update_statistics(task.get(), exec_ns);
         }};
         bool canceled = fragment_context->is_canceled();
 
@@ -152,6 +154,13 @@ void TaskScheduler::_do_work(int index) {
 
         // Main logics of execution
         try {
+            // A dependency notification only enqueues. Check dynamic operator state
+            // (e.g. a spill during the wait) here, after acquiring the execution right.
+            if (_blocking_target && task->_exec_state == PipelineTask::State::BLOCKED &&
+                task->is_blockable()) {
+                status = _blocking_target->submit(task);
+                continue;
+            }
             ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = task->execute(&done), status);
         } catch (const std::exception& e) {
             status = Status::InternalError("Catch std::exception: {}", e.what());
