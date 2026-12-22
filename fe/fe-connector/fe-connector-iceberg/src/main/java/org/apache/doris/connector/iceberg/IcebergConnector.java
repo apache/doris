@@ -93,6 +93,7 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -980,8 +981,9 @@ public class IcebergConnector implements Connector {
                         ? producingCatalogFileIo : restCatalogFileIO(catalog);
                 tableOwned = catalogFileIO != null
                         ? shouldCloseTableFileIO(flavor, table.io(), catalogFileIO)
-                        : table.io() instanceof SupportsStorageCredentials
-                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty();
+                        : table.io() instanceof VendedS3FileIO
+                                || (table.io() instanceof SupportsStorageCredentials
+                                && !((SupportsStorageCredentials) table.io()).credentials().isEmpty());
             }
         } catch (Exception e) {
             LOG.warn("Failed to determine Iceberg table FileIO ownership", e);
@@ -1255,12 +1257,15 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
+        IcebergVendedCredentials credentials = restProperties.isVendedCredentialsEnabled()
+                ? new IcebergVendedCredentials(Duration.ofSeconds(restProperties.getVendedCredentialsMaxAgeSeconds()))
+                : null;
         RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
                 .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
                         restProperties.isFormatVersionFenceEnabled()))
-                .build(), IcebergConnector::restCatalogFileIO);
+                .build(), IcebergConnector::restCatalogFileIO, credentials);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;

@@ -2547,20 +2547,23 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * gate is the catalog flag ({@code vendedEnabled}) checked BEFORE extraction, equivalent to legacy's
      * "metastore is REST and vended enabled" guard; returns empty when disabled, the table/FileIO is null, so
      * the downstream {@code vendStorageCredentials} / {@code normalizeStorageUri} overlays are no-ops for
-     * non-REST reads. Iceberg (unlike paimon's {@code RESTTokenFileIO.validToken()}) has no explicit token
-     * refresh — the credentials are fresh because the REST catalog reloads the table per query.
+     * non-REST reads. Renewable S3 tables use the same credential source as FE request signing.
      */
     static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled) {
         if (!vendedEnabled || table == null || table.io() == null) {
             return Collections.emptyMap();
         }
         FileIO fileIO = table.io();
-        Map<String, String> ioProps = new HashMap<>(fileIO.properties());
+        Map<String, String> properties = fileIO.properties();
         // REST credentials live outside properties(). Authentication decorators must not hide them from BE.
         while (fileIO instanceof IcebergV4FileIO.Delegating || fileIO instanceof IcebergV4FileIO) {
             fileIO = fileIO instanceof IcebergV4FileIO.Delegating
                     ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
+        if (fileIO instanceof VendedS3FileIO) {
+            return ((VendedS3FileIO) fileIO).currentProperties();
+        }
+        Map<String, String> ioProps = new HashMap<>(properties);
         if (fileIO instanceof SupportsStorageCredentials) {
             for (StorageCredential storageCredential : ((SupportsStorageCredentials) fileIO).credentials()) {
                 ioProps.putAll(storageCredential.config());
