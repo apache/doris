@@ -54,10 +54,10 @@ public:
 private:
     friend class AssertNumRowsLocalState;
 
-    int64_t _desired_num_rows;
+    int64_t _desired_num_rows = 0;
     const std::string _subquery_string;
-    TAssertion::type _assertion;
-    bool _should_convert_output_to_nullable;
+    TAssertion::type _assertion = TAssertion::EQ;
+    bool _should_convert_output_to_nullable = false;
 };
 
 #include "common/compile_check_end.h"

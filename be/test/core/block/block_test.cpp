@@ -1656,4 +1656,18 @@ TEST(BlockTest, ScopedMutableBlockConstructorFailureRestoresBlockColumns) {
     EXPECT_EQ(block.get_by_position(1).column->size(), 2);
 }
 
+TEST(BlockTest, IteratorRowRefDefaultInitialized) {
+    IteratorRowRef ref;
+    EXPECT_EQ(ref.block, nullptr);
+    EXPECT_EQ(ref.row_pos, -1);
+    EXPECT_FALSE(ref.is_same);
+
+    ref.row_pos = 7;
+    ref.is_same = true;
+    ref.reset();
+    EXPECT_EQ(ref.block, nullptr);
+    EXPECT_EQ(ref.row_pos, -1);
+    EXPECT_FALSE(ref.is_same);
+}
+
 } // namespace doris

@@ -431,7 +431,7 @@ bool TabletColumn::has_char_type() const {
     }
 }
 
-TabletColumn::TabletColumn() : _aggregation(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE) {}
+TabletColumn::TabletColumn() = default;
 
 TabletColumn::TabletColumn(FieldAggregationMethod agg, FieldType type) {
     _aggregation = agg;
@@ -508,6 +508,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     if (column.has_aggregation()) {
         _aggregation = get_aggregation_type_by_string(column.aggregation());
         _aggregation_name = column.aggregation();
+    } else {
+        _aggregation = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
+        _aggregation_name.clear();
     }
 
     if (_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
