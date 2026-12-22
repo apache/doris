@@ -38,7 +38,7 @@ set(jemalloc_prefix "${CMAKE_CURRENT_BINARY_DIR}/${JEMALLOC_VERSION}-${patch_has
 set(jemalloc_install "${jemalloc_prefix}/installed")
 set(jemalloc_include "${jemalloc_install}/include")
 set(jemalloc_library "${jemalloc_install}/lib/libjemalloc_doris.a")
-file(MAKE_DIRECTORY "${jemalloc_include}")
+file(MAKE_DIRECTORY "${jemalloc_include}/jemalloc" "${jemalloc_install}/lib")
 
 # Autoconf runs outside CMake's compiler rules. Pass the selected compiler and its
 # launcher explicitly, without inheriting BE's C++/sanitizer flags.
@@ -84,12 +84,13 @@ ExternalProject_Add(jemalloc_ep
         "CPPFLAGS=${jemalloc_cppflags}" "LDFLAGS=${jemalloc_ldflags}" "LIBS=${jemalloc_libs}"
         <SOURCE_DIR>/configure "--prefix=${jemalloc_install}" ${jemalloc_options}
         COMMAND ${jemalloc_verify_command}
-    # Ninja checks BUILD_BYPRODUCTS when this step finishes. Publish the archive
-    # and header here so a configure-only change relinks consumers on the first build.
+    # Publish both byproducts in the build step so Ninja sees changes immediately.
+    # Changing -j reruns this step even if make has nothing to rebuild.
     BUILD_COMMAND "${JEMALLOC_MAKE_EXECUTABLE}" "-j${JEMALLOC_BUILD_JOBS}"
-        COMMAND "${JEMALLOC_MAKE_EXECUTABLE}" install_lib_static install_include
-        COMMAND "${CMAKE_COMMAND}" -E rename
-            "${jemalloc_include}/jemalloc/jemalloc_doris.h"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "<BINARY_DIR>/lib/libjemalloc_doris.a" "${jemalloc_library}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "<BINARY_DIR>/include/jemalloc/jemalloc_doris.h"
             "${jemalloc_include}/jemalloc/jemalloc.h"
     BUILD_BYPRODUCTS "${jemalloc_library}" "${jemalloc_include}/jemalloc/jemalloc.h"
     INSTALL_COMMAND "")
