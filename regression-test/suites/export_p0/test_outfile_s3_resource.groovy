@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.JdbcUtils
+
 suite("test_outfile_s3_resource", "p0") {
     if ("Azure".equalsIgnoreCase(getS3Provider())) {
         logger.info("Skipping named S3 OUTFILE because only Azure Blob Storage is configured")
@@ -22,11 +24,13 @@ suite("test_outfile_s3_resource", "p0") {
     }
     def bucket = getS3BucketName()
     def client = getS3Client()
+    def token = getS3SessionToken()
+    def session = token ? """ "s3.session_token" = "${token}", """ : ""
     def keys = { String path -> client.listObjects(bucket, path).objectSummaries.collect { it.key } }
     def storage = """
         "s3.endpoint" = "${getS3Endpoint()}", "s3.region" = "${getS3Region()}",
         "s3.access_key" = "${getS3AK()}", "s3.secret_key" = "${getS3SK()}",
-        "provider" = "${getS3Provider()}"
+        ${session}"provider" = "${getS3Provider()}"
     """
     def suffix = UUID.randomUUID().toString().replace("-", "")
     def resource = "outfile_store_${suffix}"
@@ -42,10 +46,10 @@ suite("test_outfile_s3_resource", "p0") {
     def url = "jdbc:mysql://${context.config.jdbcUrl.split('/')[2]}/information_schema"
 
     try {
-        sql """CREATE RESOURCE "${resource}" PROPERTIES (
+        JdbcUtils.executeToList(context.getConnection(), """CREATE RESOURCE "${resource}" PROPERTIES (
             "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${prefix}",
-            "s3_validity_check" = "false", ${storage})"""
-        sql "CREATE USER '${user}' IDENTIFIED BY '${password}'"
+            "s3_validity_check" = "false", ${storage})""")
+        JdbcUtils.executeToList(context.getConnection(), "CREATE USER '${user}' IDENTIFIED BY '${password}'")
         if (isCloudMode()) {
             def cluster = (sql "SHOW CLUSTERS")[0][0]
             sql "GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO '${user}'"
@@ -62,8 +66,11 @@ suite("test_outfile_s3_resource", "p0") {
         }
 
         assertTrue(keys(prefix).contains(prefix + "part_SUCCESS"))
-        qt_read_back """SELECT id FROM S3("uri" = "${target}*.orc", "format" = "orc",
-                ${storage}) ORDER BY id"""
+        // The suite SQL logger prints full statements. Compare only the data for credential-bearing queries.
+        def (rows, _) = JdbcUtils.executeToList(context.getConnection(),
+                """SELECT id FROM S3("uri" = "${target}*.orc", "format" = "orc", ${storage}) ORDER BY id""")
+        assertEquals(1, rows.size())
+        assertEquals("42", rows[0][0].toString())
 
         test {
             sql """SELECT 1 INTO OUTFILE "${target}" PROPERTIES (
@@ -76,10 +83,10 @@ suite("test_outfile_s3_resource", "p0") {
             exception "outside the S3 resource"
         }
         String spaced = prefix + "export archive/"
-        sql """CREATE RESOURCE "${spacedResource}" PROPERTIES (
+        JdbcUtils.executeToList(context.getConnection(), """CREATE RESOURCE "${spacedResource}" PROPERTIES (
             "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${spaced}",
             "fs.s3.support" = "true", "s3.credentials_provider_type" = "ENVIRONMENT",
-            "s3_validity_check" = "false", ${storage})"""
+            "s3_validity_check" = "false", ${storage})""")
         sql """SELECT 1 INTO OUTFILE "s3://${bucket}/${spaced}part"
             PROPERTIES ("s3.resource" = "${spacedResource}", "file_suffix" = "", "success_file_name" = "_SUCCESS")"""
         def spacedKeys = keys(spaced)

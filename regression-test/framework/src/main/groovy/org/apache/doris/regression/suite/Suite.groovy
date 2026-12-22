@@ -19,6 +19,7 @@ package org.apache.doris.regression.suite
 
 import com.amazonaws.auth.AWSStaticCredentialsProvider
 import com.amazonaws.auth.BasicAWSCredentials
+import com.amazonaws.auth.BasicSessionCredentials
 import com.amazonaws.client.builder.AwsClientBuilder
 import com.amazonaws.services.s3.AmazonS3
 import com.amazonaws.services.s3.AmazonS3ClientBuilder
@@ -1415,6 +1416,11 @@ class Suite implements GroovyInterceptable {
         return sk
     }
 
+    String getS3SessionToken() {
+        // Only use a token supplied with this fixture's key pair, never an unrelated process identity.
+        return context.config.otherConfigs.get("s3SessionToken")
+    }
+
     String getS3Url() {
         String s3BucketName = context.config.otherConfigs.get("s3BucketName");
         if (context.config.otherConfigs.get("s3Provider").toUpperCase() == "AZURE") {
@@ -1429,7 +1435,9 @@ class Suite implements GroovyInterceptable {
 
     synchronized AmazonS3 getS3Client() {
         if (s3Client == null) {
-            def credentials = new BasicAWSCredentials(getS3AK(), getS3SK())
+            def token = getS3SessionToken()
+            def credentials = token ? new BasicSessionCredentials(getS3AK(), getS3SK(), token)
+                                    : new BasicAWSCredentials(getS3AK(), getS3SK())
             def endpointConfiguration = new AwsClientBuilder.EndpointConfiguration(getS3Endpoint(), getS3Region())
             s3Client = AmazonS3ClientBuilder.standard().withEndpointConfiguration(endpointConfiguration)
                     .withCredentials(new AWSStaticCredentialsProvider(credentials)).build()

@@ -16,6 +16,7 @@
 // under the License.
 
 import org.apache.doris.regression.suite.ClusterOptions
+import org.apache.doris.regression.util.JdbcUtils
 
 suite("test_outfile_s3_resource_cleanup", "docker") {
     if ("Azure".equalsIgnoreCase(getS3Provider())) {
@@ -30,16 +31,18 @@ suite("test_outfile_s3_resource_cleanup", "docker") {
         assertTrue(config[0][1].toBoolean())
 
         def client = getS3Client()
+        def token = getS3SessionToken()
+        def session = token ? """ "s3.session_token" = "${token}", """ : ""
         String bucket = getS3BucketName()
         String prefix = "regression/test_outfile_s3_resource_cleanup/${UUID.randomUUID()}/"
         String target = "s3://${bucket}/${prefix}part"
         def keys = { client.listObjects(bucket, prefix).objectSummaries.collect { it.key }.toSet() }
         try {
-            sql """CREATE RESOURCE "cleanup_store" PROPERTIES (
+            JdbcUtils.executeToList(context.getConnection(), """CREATE RESOURCE "cleanup_store" PROPERTIES (
                 "type" = "s3", "s3.bucket" = "${bucket}", "s3.root.path" = "${prefix}",
                 "s3.endpoint" = "${getS3Endpoint()}", "s3.region" = "${getS3Region()}",
                 "s3.access_key" = "${getS3AK()}", "s3.secret_key" = "${getS3SK()}",
-                "provider" = "${getS3Provider()}", "s3_validity_check" = "false")"""
+                ${session}"provider" = "${getS3Provider()}", "s3_validity_check" = "false")""")
             sql """SELECT 1 INTO OUTFILE "${target}" PROPERTIES (
                 "s3.resource" = "cleanup_store", "success_file_name" = "_SUCCESS")"""
             def previous = keys()
@@ -53,6 +56,22 @@ suite("test_outfile_s3_resource_cleanup", "docker") {
                 exception "Invalid file_suffix for s3.resource"
             }
             assertEquals(previous, keys())
+
+            test {
+                sql """SELECT 2 INTO OUTFILE "${target}" FORMAT AS JSON PROPERTIES (
+                    "s3.resource" = "cleanup_store", "delete_existing_files" = "true")"""
+                exception "Unsupported s3.resource OUTFILE format"
+            }
+            assertEquals(previous, keys())
+
+            sql """ALTER RESOURCE "cleanup_store" PROPERTIES ("use_path_style" = "0")"""
+            test {
+                sql """SELECT 2 INTO OUTFILE "${target}" PROPERTIES (
+                    "s3.resource" = "cleanup_store", "delete_existing_files" = "true")"""
+                exception "Invalid use_path_style"
+            }
+            assertEquals(previous, keys())
+            sql """ALTER RESOURCE "cleanup_store" PROPERTIES ("use_path_style" = "false")"""
 
             // A malformed writer timeout must fail before FE cleanup can remove a valid export.
             sql """ALTER RESOURCE "cleanup_store" PROPERTIES ("s3.connection.request.timeout" = "3s")"""

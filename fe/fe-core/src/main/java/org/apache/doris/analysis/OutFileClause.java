@@ -36,6 +36,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ParseUtil;
 import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.common.util.S3Util;
 import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
@@ -55,6 +56,7 @@ import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.base.Utf8;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -75,6 +77,11 @@ import java.util.regex.Pattern;
 public class OutFileClause {
     private static final Logger LOG = LogManager.getLogger(OutFileClause.class);
 
+    private static final int S3_KEY_MAX_BYTES = 1024;
+    // VFileResultWriter appends two hex longs separated by '-', '_', an int index and '.'.
+    // Padding is a minimum width, so reserve all ten digits even when the first file uses only one.
+    private static final int S3_GENERATED_NAME_BYTES = 16 + 1 + 16 + 1 + 10 + 1;
+    private static final Pattern S3_PATH_STYLE = Pattern.compile("true|false", Pattern.CASE_INSENSITIVE);
     private static final Pattern S3_RESOURCE_FILE_SUFFIX =
             Pattern.compile("[\\p{L}\\p{N}_-]+(?:\\.[\\p{L}\\p{N}_-]+)*+");
 
@@ -676,6 +683,7 @@ public class OutFileClause {
             throw new AnalysisException("Invalid file_suffix for s3.resource. Use non-empty parts separated by dots, "
                     + "each containing only letters, numbers, underscores or hyphens (for example, csv.gz)");
         }
+        String originalPath = filePath;
         filePath = brokerDesc.getFileLocationForExport(filePath);
         String bucket = storage.get(S3Properties.BUCKET);
         String prefix = "s3://" + bucket + "/";
@@ -688,9 +696,13 @@ public class OutFileClause {
                 || StringUtils.containsAny(filePath, '?', '#') || filePath.indexOf("://", prefix.length()) >= 0) {
             throw new AnalysisException(outside);
         }
-        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
-        // Reject ambiguous keys before either operation can target the wrong directory.
         String key = filePath.substring(prefix.length());
+        // OSS may shorten bucket.endpoint to bucket. Decoding %2F in the key would delete another prefix.
+        int separator = originalPath.indexOf('/', "s3://".length());
+        if (separator < 0 || !key.equals(originalPath.substring(separator + 1))) {
+            throw new AnalysisException("s3.resource normalization changed the object key");
+        }
+        // The BE AWS SDK drops empty path segments while FE cleanup uses a literal prefix.
         if (key.startsWith("/") || key.contains("//") || StringUtils.contains(root, "//")) {
             throw new AnalysisException("s3.resource does not support repeated slashes in S3 keys");
         }
@@ -700,10 +712,68 @@ public class OutFileClause {
                 || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
             throw new AnalysisException(outside);
         }
+        validateS3Output(key);
     }
 
-    private static void normalizeS3Resource(Map<String, String> storage) {
+    private void validateS3Output(String key) throws AnalysisException {
+        // The shared format parser also accepts input-only formats. Check the BE writer before cleanup.
+        String extension;
+        switch (getFileFormatType()) {
+            case FORMAT_CSV_PLAIN:
+                extension = csvWriterExtension();
+                break;
+            case FORMAT_PARQUET:
+                extension = "parquet";
+                break;
+            case FORMAT_ORC:
+                extension = "orc";
+                break;
+            default:
+                throw new AnalysisException("Unsupported s3.resource OUTFILE format: " + getFileFormatType());
+        }
+        if (!Strings.isNullOrEmpty(fileSuffix)) {
+            extension = fileSuffix;
+        }
+        int remaining = S3_KEY_MAX_BYTES - Utf8.encodedLength(key);
+        if (remaining < S3_GENERATED_NAME_BYTES + Utf8.encodedLength(extension)) {
+            throw new AnalysisException("Generated OUTFILE object key can exceed 1024 UTF-8 bytes");
+        }
+        // The success marker uses the same prefix but has no generated instance ID or extension.
+        if (!Strings.isNullOrEmpty(successFileName) && remaining < Utf8.encodedLength(successFileName)) {
+            throw new AnalysisException("OUTFILE success marker key exceeds 1024 UTF-8 bytes");
+        }
+    }
+
+    private String csvWriterExtension() {
+        switch (fileFormatProperties.getCompressionType()) {
+            case GZ:
+                return "csv.gz";
+            case BZ2:
+                return "csv.bz2";
+            case SNAPPYBLOCK:
+                return "csv.snappy";
+            case LZ4BLOCK:
+                return "csv.lz4";
+            case ZSTD:
+                return "csv.zstd";
+            default:
+                return "csv";
+        }
+    }
+
+    private static void normalizeS3Resource(Map<String, String> storage) throws AnalysisException {
         S3Properties.convertToStdProperties(storage);
+        // Pin the scheme used by FE cleanup so a different BE default cannot redirect writes or the marker.
+        String configured = storage.get(S3Properties.ENDPOINT);
+        if (StringUtils.isBlank(configured)) {
+            throw new AnalysisException("s3.resource requires a non-empty endpoint");
+        }
+        String endpoint = S3Util.buildEndpointUrl(configured);
+        if (configured.contains("://") && !configured.equals(endpoint)) {
+            throw new AnalysisException("s3.resource endpoint must use HTTP or HTTPS");
+        }
+        storage.put(S3Properties.ENDPOINT, endpoint);
+        storage.put(S3Properties.Env.ENDPOINT, endpoint);
         // ALTER can leave old AWS_* aliases behind. MinIO gives the two aliases different precedence.
         if (storage.containsKey(S3Properties.ACCESS_KEY) && storage.containsKey(S3Properties.SECRET_KEY)) {
             storage.remove(S3Properties.Env.ACCESS_KEY);
@@ -745,6 +815,11 @@ public class OutFileClause {
         // The Glue endpoint conversion can also match a private hostname containing "glue".
         if (!StringUtils.equals(storage.get(S3Properties.ENDPOINT), writer.get(S3Properties.Env.ENDPOINT))) {
             throw new AnalysisException("s3.resource binding changed the configured endpoint");
+        }
+        // Match the BE's ASCII boolean syntax. Boolean.parseBoolean silently treats invalid values as false.
+        String pathStyle = writer.get(S3Properties.USE_PATH_STYLE);
+        if (pathStyle != null && !S3_PATH_STYLE.matcher(pathStyle).matches()) {
+            throw new AnalysisException("Invalid use_path_style for s3.resource, expected true or false");
         }
         // The FE ping uses fixed timeouts. Validate the actual writer values before deleting any objects.
         for (String key : Lists.newArrayList(S3Properties.Env.MAX_CONNECTIONS, S3Properties.Env.REQUEST_TIMEOUT_MS,

@@ -27,6 +27,7 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TResultFileSinkOptions;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
@@ -171,6 +172,90 @@ class OutFileS3ResourceTest extends TestWithFeService {
         Assertions.assertEquals("0", writer.get("AWS_MAX_CONNECTIONS"));
         Assertions.assertEquals("-1", writer.get("AWS_REQUEST_TIMEOUT_MS"));
         Assertions.assertEquals("2147483647", writer.get("AWS_CONNECTION_TIMEOUT_MS"));
+    }
+
+    @Test
+    void rejectsOssKeyDecodingBeforeCleanup() throws Exception {
+        executeSql("CREATE RESOURCE 'oss_store' PROPERTIES ('type'='s3', 's3.bucket'='example-bucket',"
+                + "'s3.endpoint'='https://oss-cn-hangzhou.aliyuncs.com', 's3.root.path'='exports',"
+                + "'s3.access_key'='example', 's3.secret_key'='example', 's3_validity_check'='false')");
+        String authority = "s3://example-bucket.oss-cn-hangzhou.aliyuncs.com/exports/";
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            Map<String, String> props = ImmutableMap.of("s3.resource", "oss_store", "delete_existing_files", "true");
+            assertRejected(authority + "old%2Fyear/part", props, "changed the object key");
+            Assertions.assertEquals("s3://example-bucket/exports/old/year/part",
+                    analyze(authority + "old/year/part", "csv", props).toSinkOptions().getFilePath());
+            String literal = "s3://example-bucket/exports/old%2Fyear/part";
+            Assertions.assertEquals(literal, analyze(literal, "csv", props).toSinkOptions().getFilePath());
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+    }
+
+    @Test
+    void rejectsInputOnlyFormatEvenWithCustomSuffix() {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> analyze(DESTINATION, "json",
+                ImmutableMap.of("s3.resource", "role_store", "file_suffix", "csv")));
+        Assertions.assertTrue(error.getMessage().contains("Unsupported s3.resource OUTFILE format"), error.getMessage());
+    }
+
+    @Test
+    void checksGeneratedKeysInUtf8Bytes() throws Exception {
+        String prefix = "s3://example-bucket/exports/";
+        // The prefix contributes 8 bytes, the writer reserves 45, and csv.snappy adds 10.
+        String path = prefix + Strings.repeat("a", 958) + "年";
+        Map<String, String> compressed = ImmutableMap.of("s3.resource", "role_store", "compress_type", "snappyblock",
+                "file_name_padding", "10");
+        Assertions.assertEquals(path, analyze(path, "csv", compressed).toSinkOptions().getFilePath());
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> analyze(path + "x", "csv", compressed));
+        Assertions.assertTrue(error.getMessage().contains("1024 UTF-8 bytes"), error.getMessage());
+        Map<String, String> custom = ImmutableMap.of("s3.resource", "role_store", "file_suffix", "年");
+        Assertions.assertEquals(path, analyze(path, "parquet", custom).toSinkOptions().getFilePath());
+        assertRejected(DESTINATION, ImmutableMap.of("s3.resource", "role_store", "file_suffix",
+                Strings.repeat("x", 1024)), "1024 UTF-8 bytes");
+        Map<String, String> marker = ImmutableMap.of("s3.resource", "role_store", "success_file_name",
+                Strings.repeat("m", 55));
+        Assertions.assertEquals(path, analyze(path, "orc", marker).toSinkOptions().getFilePath());
+        assertRejected(path + "x", marker, "success marker key exceeds");
+    }
+
+    @Test
+    void pinsBareEndpointAndValidatesBoundPathStyle() throws Exception {
+        executeSql("CREATE RESOURCE 'bare_store' PROPERTIES ('type'='s3', 's3.bucket'='example-bucket',"
+                + "'s3.endpoint'='objects.example.org:9000', 's3.region'='us-east-1',"
+                + "'minio.use_path_style'='TrUe', 's3_validity_check'='false')");
+        String previous = Config.s3_client_http_scheme;
+        Map<String, String> props = ImmutableMap.of("s3.resource", "bare_store");
+        try {
+            Config.s3_client_http_scheme = "http";
+            OutFileClause clause = analyze(DESTINATION, "orc", props);
+            Config.s3_client_http_scheme = "https";
+            TestSink sink = new TestSink(clause);
+            String endpoint = "http://objects.example.org:9000";
+            Assertions.assertEquals(endpoint, clause.getBrokerDesc().getProperties().get("s3.endpoint"));
+            Assertions.assertEquals(endpoint, sink.writerOptions().getBrokerProperties().get("AWS_ENDPOINT"));
+            Assertions.assertEquals(endpoint, sink.getSuccessFileOptions().getBrokerProperties().get("AWS_ENDPOINT"));
+            Assertions.assertEquals("https://objects.example.org:9000",
+                    analyze(DESTINATION, "orc", props).toSinkOptions().getBrokerProperties().get("AWS_ENDPOINT"));
+            executeSql("ALTER RESOURCE 'bare_store' PROPERTIES ('minio.use_path_style'='0')");
+            assertRejected(DESTINATION, props, "Invalid use_path_style");
+            // Java equalsIgnoreCase accepts the long s, but the BE only folds ASCII bytes.
+            String longS = Character.toString((char) 0x017F);
+            executeSql("ALTER RESOURCE 'bare_store' PROPERTIES ('minio.use_path_style'='fal" + longS + "e')");
+            assertRejected(DESTINATION, props, "Invalid use_path_style");
+        } finally {
+            Config.s3_client_http_scheme = previous;
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedEndpointScheme() throws Exception {
+        executeSql("CREATE RESOURCE 'scheme_store' PROPERTIES ('type'='s3', 's3.bucket'='example-bucket',"
+                + "'s3.endpoint'='ftp://objects.example.org', 's3.region'='us-east-1', 's3_validity_check'='false')");
+        assertRejected(DESTINATION, ImmutableMap.of("s3.resource", "scheme_store"), "must use HTTP or HTTPS");
     }
 
     @Test
