@@ -43,6 +43,8 @@ TEST(FunctionUrlTEST, DomainTest) {
             {{STRING("//paul@www.example.com")}, STRING("www.example.com")},
             {{STRING("www.example.com")}, STRING("www.example.com")},
             {{STRING("example.com")}, STRING("example.com")},
+            {{STRING("/")}, STRING("")},
+            {{STRING("")}, STRING("")},
     };
 
     static_cast<void>(check_function<DataTypeString, true>(func_name, input_types, data_set));
