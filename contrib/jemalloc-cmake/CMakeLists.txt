@@ -84,12 +84,15 @@ ExternalProject_Add(jemalloc_ep
         "CPPFLAGS=${jemalloc_cppflags}" "LDFLAGS=${jemalloc_ldflags}" "LIBS=${jemalloc_libs}"
         <SOURCE_DIR>/configure "--prefix=${jemalloc_install}" ${jemalloc_options}
         COMMAND ${jemalloc_verify_command}
+    # Ninja checks BUILD_BYPRODUCTS when this step finishes. Publish the archive
+    # and header here so a configure-only change relinks consumers on the first build.
     BUILD_COMMAND "${JEMALLOC_MAKE_EXECUTABLE}" "-j${JEMALLOC_BUILD_JOBS}"
-    INSTALL_COMMAND "${JEMALLOC_MAKE_EXECUTABLE}" install_lib_static install_include
+        COMMAND "${JEMALLOC_MAKE_EXECUTABLE}" install_lib_static install_include
         COMMAND "${CMAKE_COMMAND}" -E rename
             "${jemalloc_include}/jemalloc/jemalloc_doris.h"
             "${jemalloc_include}/jemalloc/jemalloc.h"
-    BUILD_BYPRODUCTS "${jemalloc_library}" "${jemalloc_include}/jemalloc/jemalloc.h")
+    BUILD_BYPRODUCTS "${jemalloc_library}" "${jemalloc_include}/jemalloc/jemalloc.h"
+    INSTALL_COMMAND "")
 
 # A verifier change must also invalidate an already completed configure step.
 ExternalProject_Add_StepDependencies(jemalloc_ep configure

@@ -49,6 +49,7 @@ add_executable(jemalloc_hook_test
     jemalloc_hook_test.cpp
     "${DORIS_SOURCE_DIR}/be/src/runtime/memory/jemalloc_hook.cpp")
 target_include_directories(jemalloc_hook_test BEFORE PRIVATE "${JEMALLOC_INCLUDE_DIR}")
+target_include_directories(jemalloc_hook_test PRIVATE "${DORIS_SOURCE_DIR}/be/test")
 target_include_directories(jemalloc_hook_test SYSTEM PRIVATE "${THIRDPARTY_DIR}/include")
 target_compile_definitions(jemalloc_hook_test PRIVATE
     JEMALLOC_HOOK_TEST_DSO="$<TARGET_FILE:jemalloc_hook_test_dso>")

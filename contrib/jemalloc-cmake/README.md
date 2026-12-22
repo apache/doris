@@ -23,6 +23,14 @@ IDs within the automatic arena range, including CPUs added after startup.
 This also protects the dedicated arena used at the 64 MiB oversize threshold.
 Remove this patch once the release includes both commits.
 
+To restore the previous oversize allocation policy, change only
+`oversize_threshold:67108864` to `oversize_threshold:0` and restart the service.
+
+- BE reads `JEMALLOC_CONF` from `be.conf`. An existing explicit zero still applies.
+- Cloud's launcher (`cloud/script/start.sh`, packaged as `ms/bin/start.sh`)
+  overwrites `JEMALLOC_CONF` after reading the environment and configuration.
+  Change the value in the launcher's `export JEMALLOC_CONF` line.
+
 To exercise a sparse CPU mask, choose an allowed nonzero CPU (here 27) and run
 `taskset -c 27 bash run-be-ut.sh --jemalloc-hook --run --filter='JemallocArenaTest.*' -j 1`.
 The test checks that ordinary allocations use arena 0 and 64 MiB allocations

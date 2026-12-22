@@ -32,6 +32,8 @@
 #include <string>
 #include <thread>
 
+#include "testutil/scoped_temp_dir.h"
+
 extern "C" void* doris_memalign(size_t alignment, size_t size) noexcept;
 
 namespace doris {
@@ -153,22 +155,19 @@ TEST_F(JemallocHookTest, VersionAndHeapProfiling) {
     // Sample every allocation so a small test deterministically produces a profile.
     size_t lg_sample = 0;
     ASSERT_EQ(0, jemallctl("prof.reset", nullptr, nullptr, &lg_sample, sizeof(lg_sample)));
-    char profile_path[] = "jemalloc-profile-XXXXXX";
-    int fd = mkstemp(profile_path);
-    ASSERT_GE(fd, 0);
-    close(fd);
+    const test::ScopedTempDirectory temp_dir("jemalloc-profile");
+    const auto profile_path = temp_dir.path() / "profile.heap";
     bool active = true;
     ASSERT_EQ(0, jemallctl("prof.active", nullptr, nullptr, &active, sizeof(active)));
     std::unique_ptr<void, decltype(&std::free)> allocation(std::malloc(1024 * 1024), &std::free);
     EXPECT_NE(nullptr, allocation);
-    const char* filename = profile_path;
+    const char* filename = profile_path.c_str();
     int dump_result = jemallctl("prof.dump", nullptr, nullptr, &filename, sizeof(filename));
     active = false;
     EXPECT_EQ(0, jemallctl("prof.active", nullptr, nullptr, &active, sizeof(active)));
     EXPECT_EQ(0, dump_result);
 
     std::ifstream profile(profile_path);
-    unlink(profile_path);
     ASSERT_TRUE(profile.is_open());
     std::string header;
     std::getline(profile, header);
