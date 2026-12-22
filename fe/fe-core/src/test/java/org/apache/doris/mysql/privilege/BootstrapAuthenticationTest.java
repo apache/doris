@@ -329,7 +329,7 @@ class BootstrapAuthenticationTest {
         ConnectContext job = InsertTask.makeConnectContext(UserIdentity.ADMIN, "");
         Assertions.assertFalse(job.isPasswordResetRequired());
         BootstrapPasswordGuard.check(job, new NereidsParser().parseSingle("SELECT * FROM internal_job_table"));
-        ConnectContext mv = MTMVPlanUtil.createBasicMvContext(null, List.of(), Map.of());
+        ConnectContext mv = MTMVPlanUtil.createBasicMvContext(null, List.of(), Map.of(), UserIdentity.ADMIN);
         Assertions.assertEquals(UserIdentity.ADMIN, mv.getCurrentUserIdentity());
         Assertions.assertFalse(mv.isPasswordResetRequired());
         BootstrapPasswordGuard.check(mv, new NereidsParser().parseSingle("SELECT * FROM internal_mtmv_table"));
