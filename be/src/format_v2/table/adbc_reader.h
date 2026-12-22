@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "common/status.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
@@ -86,6 +86,7 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _materialize_record_batch(const arrow::RecordBatch& batch, Block* file_block,

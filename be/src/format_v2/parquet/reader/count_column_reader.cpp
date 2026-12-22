@@ -37,7 +37,7 @@ Status find_count_leaf(const ParquetColumnSchema& schema,
                        const ParquetColumnSchema** leaf) {
     switch (schema.kind) {
     case ParquetColumnSchemaKind::PRIMITIVE:
-        if (format::is_partial_projection(projection)) {
+        if (format::is_pruned_projection(projection)) {
             return Status::InvalidArgument("Parquet COUNT projection is invalid for column {}",
                                            schema.name);
         }
@@ -45,7 +45,8 @@ Status find_count_leaf(const ParquetColumnSchema& schema,
         return Status::OK();
     case ParquetColumnSchemaKind::STRUCT: {
         DORIS_CHECK(!schema.children.empty());
-        if (!format::is_partial_projection(projection)) {
+        // A presence carrier needs the same reference levels as a full STRUCT count.
+        if (format::is_full_projection(projection) || projection->is_null_only()) {
             return find_count_leaf(*schema.children.front(), nullptr, leaf);
         }
         DORIS_CHECK(!projection->children.empty());

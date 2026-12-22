@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 
 namespace doris {
@@ -64,10 +64,11 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _next_page();
-    Status _read_block(Block* block, size_t* rows, bool* eof);
+    Status _read_rows(Block* block, size_t* rows, bool* eof);
 
     const TFileRangeDesc _range;
     const TFileScanRangeParams& _params;

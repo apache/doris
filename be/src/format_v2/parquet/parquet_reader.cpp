@@ -38,7 +38,6 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
-#include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/parquet_scan.h"
@@ -121,7 +120,7 @@ bool variant_residual_columns_are_prunable_impl(const tparquet::RowGroup& row_gr
                                                 const ParquetColumnSchema& schema,
                                                 const format::LocalColumnIndex& projection) {
     if (schema.kind != ParquetColumnSchemaKind::VARIANT || schema.max_repetition_level != 0 ||
-        !format::is_partial_projection(&projection)) {
+        !format::is_pruned_projection(&projection)) {
         return false;
     }
     std::vector<int> residual_leaf_ids;
@@ -240,7 +239,7 @@ bool detail::variant_projection_carries_residuals(const ParquetColumnSchema& sch
 void detail::prune_variant_residual_columns(const ParquetColumnSchema& schema,
                                             format::LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
-    if (format::is_partial_projection(projection)) {
+    if (format::is_pruned_projection(projection)) {
         prune_variant_residual_columns_impl(schema, projection);
     }
 }
@@ -251,7 +250,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
                                                               size_t* residual_projections,
                                                               size_t* full_projections) {
     DORIS_CHECK(projection != nullptr);
-    if (!format::is_partial_projection(projection)) {
+    if (!format::is_pruned_projection(projection)) {
         return 0;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -271,7 +270,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
         // Nothing proves the residual is empty and the projection cannot read it. Restore the
         // complete Variant wrapper for only this reader so another row group can still keep its
         // typed-leaf projection.
-        projection->project_all_children = true;
+        projection->mode = ProjectionMode::FULL;
         projection->children.clear();
         if (full_projections != nullptr) {
             ++*full_projections;
@@ -292,7 +291,7 @@ size_t detail::finalize_variant_leaf_projection_for_row_group(const tparquet::Ro
 
 size_t count_variant_leaf_projection_candidates(const ParquetColumnSchema& schema,
                                                 const format::LocalColumnIndex& projection) {
-    if (!format::is_partial_projection(&projection)) {
+    if (!format::is_pruned_projection(&projection)) {
         return 0;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -345,11 +344,30 @@ Status validate_all_projected_leaves_supported(const ParquetColumnSchema& column
 
 Status validate_projected_leaves_supported(const ParquetColumnSchema& column_schema,
                                            const format::LocalColumnIndex& projection) {
-    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE ||
-        projection.project_all_children || projection.children.empty()) {
+    if (projection.is_null_only()) {
+        if (column_schema.kind != ParquetColumnSchemaKind::STRUCT ||
+            column_schema.children.empty()) {
+            return Status::InvalidArgument(
+                    "Parquet nullability projection requires a nonempty STRUCT");
+        }
+        // No child payload is decoded, so unsupported logical leaf types are immaterial.
+        return Status::OK();
+    }
+    if (column_schema.kind == ParquetColumnSchemaKind::PRIMITIVE || projection.is_full()) {
         return validate_all_projected_leaves_supported(column_schema);
     }
+    if (column_schema.kind == ParquetColumnSchemaKind::MAP) {
+        // A MAP always consumes all keys, even when the request only names the value.
+        if (format::find_child_projection(&projection, 1) == nullptr) {
+            return Status::InvalidArgument("Parquet MAP projection must include a value");
+        }
+        RETURN_IF_ERROR(validate_all_projected_leaves_supported(*column_schema.children[0]));
+    }
     for (const auto& child_projection : projection.children) {
+        if (column_schema.kind == ParquetColumnSchemaKind::MAP &&
+            child_projection.local_id() == 0) {
+            continue;
+        }
         const auto child_it =
                 std::ranges::find_if(column_schema.children, [&](const auto& child_schema) {
                     return child_schema->local_id == child_projection.local_id();
@@ -611,7 +629,7 @@ static Status find_projected_minmax_leaf(const ParquetColumnSchema& column_schem
                                          const format::LocalColumnIndex& projection,
                                          const ParquetColumnSchema** leaf_schema) {
     DORIS_CHECK(leaf_schema != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         if (column_schema.leaf_column_id < 0) {
             return Status::NotSupported(
                     "Parquet aggregate pushdown only supports primitive column {}",
@@ -960,11 +978,6 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
         file_schema->push_back(format::global_rowid_column_definition());
     }
     return Status::OK();
-}
-
-std::unique_ptr<format::TableColumnMapper> ParquetReader::create_column_mapper(
-        format::TableColumnMapperOptions options) const {
-    return std::make_unique<format::ParquetColumnMapper>(std::move(options));
 }
 
 Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {

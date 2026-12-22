@@ -4993,14 +4993,8 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyPreservesNullableParent
     }
 }
 
-// An older Parquet file holds a nullable payload {existing, ts}, `ts` an INT96 timestamptz as
-// Spark writes it, and the table later added payload.k with the default 7. An equality delete on k
-// reads the whole `payload` for its NULLs: rows under a non-NULL payload take the key 7, the row
-// under the NULL one keeps a NULL key. FE's marker turns `ts` into TIMESTAMPTZ in the annotated
-// file schema, so that ancestor read must carry the marker too, or Parquet still decodes `ts` as
-// DATETIMEV2 and the scan fails the reader's type check. A query projecting `payload` failed the
-// same way: reading the root as a predicate column replaced the projection its mapping had marked.
-// A plan without the marker keeps the file types and reads as before.
+// A missing key with default 7 needs only payload presence. If output also needs its
+// INT96 sibling, merging the two requests must retain the timestamp marker on that child.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): marker, projection, tombstone cases.
 TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyAncestorKeepsInt96TimestampTzMarker) {
     TimezoneUtils::load_timezones_to_cache();
