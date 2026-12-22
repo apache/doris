@@ -3820,7 +3820,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
         stack.emplace(root_expr);
 
         while (!stack.empty()) {
-            const auto& expr = stack.top();
+            auto expr = std::move(stack.top());
             stack.pop();
 
             for (const auto& child : expr->children()) {
@@ -3836,7 +3836,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                         vir_stack.emplace(vir_expr);
 
                         while (!vir_stack.empty()) {
-                            const auto& vir_node = vir_stack.top();
+                            auto vir_node = std::move(vir_stack.top());
                             vir_stack.pop();
 
                             for (const auto& vir_child : vir_node->children()) {

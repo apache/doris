@@ -322,14 +322,14 @@ private:
     // Relative path passed to `open`, used to derive the inverted index path (see
     // _open_index_file_reader).
     std::string _seg_path;
-    uint32_t _segment_id;
-    uint32_t _num_rows;
+    uint32_t _segment_id = 0;
+    uint32_t _num_rows = 0;
     AtomicStatus _healthy_status;
 
     // 1. Tracking memory use by segment meta data such as footer or index page.
     // 2. Tracking memory use by segment column reader
     // The memory consumed by querying is tracked in segment iterator.
-    int64_t _meta_mem_usage;
+    int64_t _meta_mem_usage = 0;
     int64_t _tracked_meta_mem_usage = 0;
     std::atomic<size_t> _pk_index_cache_bytes {0};
     std::function<void(size_t)> _cache_charge_callback;
