@@ -574,6 +574,51 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsWhenOnlyOneDescriptorHasABudget) {
     EXPECT_TRUE(_local_state->waits_for_runtime_filters());
 }
 
+static auto scoped_filter_timer_queue(ExecEnv* exec_env) {
+    auto* previous_queue = exec_env->runtime_filter_timer_queue();
+    exec_env->_init_runtime_filter_timer_queue();
+    return Defer([exec_env, previous_queue] {
+        exec_env->runtime_filter_timer_queue()->stop();
+        delete exec_env->runtime_filter_timer_queue();
+        exec_env->_runtime_filter_timer_queue = previous_queue;
+    });
+}
+
+static bool wait_for_exchange_dependency(const DependencySPtr& dependency) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!dependency->ready() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return dependency->ready();
+}
+
+TEST_F(ExchangeRuntimeFilterTest, ProfilesDependencyWaitWithoutPublication) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_runtime_filter_wait_time_ms(20);
+    ASSERT_NO_FATAL_FAILURE(init_op());
+    auto* exec_env = state->exec_env();
+    auto restore_queue = scoped_filter_timer_queue(exec_env);
+    std::unique_lock<std::mutex> worker_lock(exec_env->runtime_filter_timer_queue()->cv_m);
+    ASSERT_TRUE(_local_state->init_runtime_filters(state, {}).ok());
+    const auto& deps = _local_state->runtime_filter_dependencies();
+    ASSERT_EQ(deps.size(), 1);
+    // Start the watcher as the scheduler would before letting the queue expire the RF.
+    ASSERT_FALSE(deps.front()->ready());
+    deps.front()->start_watcher();
+    worker_lock.unlock();
+    ASSERT_TRUE(wait_for_exchange_dependency(deps.front()));
+    const auto elapsed = deps.front()->watcher_elapse_time();
+    ASSERT_GT(elapsed, 0);
+    ASSERT_TRUE(_local_state->open(state).ok());
+    ASSERT_TRUE(_local_state->close(state).ok());
+    auto* wait = _local_state->common_profile()->get_counter("WaitForRuntimeFilter");
+    ASSERT_NE(wait, nullptr);
+    EXPECT_EQ(wait->value(), elapsed);
+    auto* publication = _local_state->custom_profile()->get_counter("RF0 WaitTime");
+    ASSERT_NE(publication, nullptr);
+    EXPECT_EQ(publication->value(), 0);
+}
+
 TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTimeout) {
     auto* state = _runtime_states[0].get();
     state->_query_options.__set_runtime_filter_wait_time_ms(20);
@@ -581,13 +626,7 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
     ASSERT_TRUE(_local_state->waits_for_runtime_filters());
 
     auto* exec_env = state->exec_env();
-    auto* previous_queue = exec_env->runtime_filter_timer_queue();
-    exec_env->_init_runtime_filter_timer_queue();
-    Defer restore_queue([&] {
-        exec_env->runtime_filter_timer_queue()->stop();
-        delete exec_env->runtime_filter_timer_queue();
-        exec_env->_runtime_filter_timer_queue = previous_queue;
-    });
+    auto restore_queue = scoped_filter_timer_queue(exec_env);
 
     // Hold the worker at its condition mutex while checking prerequisites explicitly.
     // Enqueue under this mutex too, so its first notification cannot be missed.
@@ -622,11 +661,7 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
             std::make_shared<RuntimeFilterTimer>(MonotonicMillis() - 1, 0, poll_dependency);
     exec_env->runtime_filter_timer_queue()->push_filter_timer({poll_timer});
     worker_lock.unlock();
-    const auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!poll_dependency->ready() && std::chrono::steady_clock::now() < poll_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    ASSERT_TRUE(poll_dependency->ready());
+    ASSERT_TRUE(wait_for_exchange_dependency(poll_dependency));
     worker_lock.lock();
     EXPECT_FALSE(filter_dependency->ready());
     const auto ready_at = MonotonicMillis();
@@ -638,11 +673,7 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
     // Advance the timer past its budget, then let the real queue release the dependency.
     timer->_wait_start_time = MonotonicMillis() - timer->wait_time_ms() - 1;
     worker_lock.unlock();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!filter_dependency->ready() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    ASSERT_TRUE(filter_dependency->ready());
+    ASSERT_TRUE(wait_for_exchange_dependency(filter_dependency));
 
     ASSERT_TRUE(_local_state->open(state).ok());
     feed({1, 2, 3});
