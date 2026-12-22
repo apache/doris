@@ -100,9 +100,6 @@ public:
     Status open(RuntimeState* state) override { return Status::OK(); }
     Status close(RuntimeState* state, Status status) override { return Status::OK(); }
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override { return 0; }
-    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override {
-        return 0;
-    }
 };
 
 class MockHashJoinBuildOperator : public HashJoinBuildSinkOperatorX {
@@ -217,8 +214,6 @@ public:
 
         _memory_used_counter =
                 _common_profile->AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES, "", 1);
-        _memory_usage_reserved =
-                ADD_COUNTER_WITH_LEVEL(custom_profile(), "MemoryUsageReserved", TUnit::BYTES, 1);
 
         _operator_profile->add_child(_custom_profile, true);
         _operator_profile->add_child(_common_profile, true);

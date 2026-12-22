@@ -35,10 +35,9 @@ inline bool fits(const uint8_t* chars, size_t end, size_t length, size_t max_len
 
 template <typename Offset>
 size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t rows,
-                            const uint8_t* null_map = nullptr, size_t first_row = 1) {
-    // Recovery sees a real key at row 0. The inner build prepends a mock row.
+                            const uint8_t* null_map = nullptr) {
     size_t max_length = 1;
-    for (size_t i = first_row; i < rows; ++i) {
+    for (size_t i = 1; i < rows; ++i) {
         // As in prepare(), NULL uses a separate bucket, so its bytes need not fit the key.
         if (null_map && null_map[i]) {
             continue;

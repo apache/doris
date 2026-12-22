@@ -17,11 +17,10 @@
 
 #pragma once
 
-#include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "exec/common/hash_table/join_hash_table.h"
 #include "exec/common/join_op_utils.h"
@@ -35,151 +34,142 @@ inline bool use_dense_asof_grouping(size_t rows, size_t bucket_size) {
     return rows >= MIN_ROWS && bucket_size <= MAX_BUCKETS;
 }
 
-// Reserve before insertion, when neither the number of distinct keys nor their
-// distribution is known. The retained size after finalize misses both peaks.
-// `bucket_rows` sizes the per-row bucket scratch when known NULL equality rows
-// are skipped before entering groups (`rows` counts only eligible build rows).
-template <typename IntType>
-size_t estimate_asof_index_bytes(size_t rows, size_t max_groups, bool dense,
-                                 size_t bucket_rows = 0) {
-    using Group = AsofIndexGroup<IntType>;
-    bucket_rows = std::max(bucket_rows, rows);
-    if (bucket_rows == 0) {
-        return 0;
+// Reuse direct bucket heads as counts, then replace each nonzero count
+// with a one-based group ID. The last head is the NULL equality bucket.
+template <bool HasNullTime, typename IntType, typename ReadValue>
+void build_dense_asof_groups(std::span<const uint32_t> buckets, std::span<uint32_t> heads,
+                             bool keep_null_key, const uint8_t* time_nulls, ReadValue read_value,
+                             std::vector<AsofIndexGroup<IntType>>& groups) {
+    const auto last = static_cast<uint32_t>(buckets.size() - 1);
+    for (uint32_t row = 1; row <= last; ++row) {
+        if constexpr (HasNullTime) {
+            heads[buckets[row]] += !time_nulls[row];
+        } else {
+            ++heads[buckets[row]];
+        }
     }
-    const size_t buckets = bucket_rows * sizeof(uint32_t);
-    if (rows == 0 || max_groups == 0) {
-        return buckets;
+    if (!keep_null_key) {
+        heads.back() = 0;
     }
-    // Dense grouping pre-reserves both the group array and each group's entries
-    // from bucket counts, so neither doubles. A hashed group also has a
-    // representative row and a link to the next group and grows by doubling.
-    const size_t slots = dense ? max_groups : std::bit_ceil(max_groups);
-    const size_t groups = slots * (sizeof(Group) + (dense ? 0 : 2 * sizeof(uint32_t)));
-    const size_t entries = rows * sizeof(typename Group::Entry);
-    const size_t search = rows * (sizeof(IntType) + sizeof(uint32_t));
+    size_t num_groups = 0;
+    for (uint32_t head : heads) {
+        num_groups += head != 0;
+    }
+    groups.reserve(num_groups);
+    for (auto& head : heads) {
+        if (head != 0) {
+            groups.emplace_back().entries.reserve(head);
+            head = static_cast<uint32_t>(groups.size());
+        }
+    }
+    for (uint32_t row = last; row != 0; --row) {
+        if constexpr (HasNullTime) {
+            if (time_nulls[row]) {
+                continue;
+            }
+        }
+        const auto id = heads[buckets[row]];
+        if (id != 0) {
+            groups[id - 1].add_row(read_value(row), row);
+        }
+    }
+}
 
-    // A growing entry vector can temporarily hold both its old and new storage.
-    // Only one vector grows at a time. Finalization instead keeps entries alive
-    // while allocating the time and row ID arrays (28 bytes/row for one dense
-    // DATETIMEV2 group). The bucket numbers are released before that phase.
-    const size_t growth = dense ? 0 : std::max(entries, slots / 2 * sizeof(Group));
-    const size_t grouping = buckets + growth;
-    return groups + (dense ? entries : 2 * entries) + std::max(grouping, search);
+template <typename Key, typename Hash, bool DirectMapping>
+uint32_t JoinHashTable<Key, Hash, DirectMapping>::_find_or_insert_asof_group(
+        uint32_t& head, uint32_t row, uint32_t preferred_row) {
+    uint32_t prev = 0;
+    for (uint32_t id = head; id != 0;) {
+        const auto& link = asof_key_links[id - 1];
+        if (build_keys[link.build_row] == build_keys[row]) {
+            return id;
+        }
+        prev = id;
+        id = link.next;
+    }
+
+    // Cap the last vector growth when the distinct count is just over a power of two.
+    const size_t max_links = _num_elem - 1;
+    if (asof_key_links.size() == asof_key_links.capacity() &&
+        asof_key_links.size() > max_links / 2) {
+        asof_key_links.reserve(max_links);
+    }
+    const bool prepend =
+            prev == 0 || (preferred_row != 0 && build_keys[preferred_row] == build_keys[row]);
+    asof_key_links.push_back({row, prepend ? head : 0});
+    const auto id = static_cast<uint32_t>(asof_key_links.size());
+    if (prepend) {
+        head = id;
+    } else {
+        asof_key_links[prev - 1].next = id;
+    }
+    return id;
 }
 
 // Skip the mock build row at 0. Bucket bucket_size holds NULL keys and the
 // following slot is reserved for probe misses.
 template <typename Key, typename Hash, bool DirectMapping>
 template <typename IntType, typename ReadValue>
-void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(std::span<const uint32_t> buckets,
-                                                                const uint8_t* time_nulls,
-                                                                ReadValue read_value,
-                                                                AsofIndexGroups<IntType>& groups) {
+void JoinHashTable<Key, Hash, DirectMapping>::build_asof_groups(
+        std::span<uint32_t> buckets, const uint8_t* time_nulls, ReadValue read_value,
+        std::vector<AsofIndexGroup<IntType>>& groups) {
     const auto null_bucket = bucket_size;
     auto heads = std::span {first.data(), bucket_size + 1};
     const auto last = static_cast<uint32_t>(buckets.size() - 1);
     if constexpr (DirectMapping) {
         if (use_dense_asof_grouping(buckets.size(), null_bucket)) {
-            // Reuse heads as counts before assigning one-based group IDs.
-            // Rows with NULL ASOF times can never match, so omit them entirely.
             if (time_nulls) {
-                for (uint32_t row = 1; row <= last; ++row) {
-                    heads[buckets[row]] += !time_nulls[row];
-                }
+                build_dense_asof_groups<true>(buckets, heads, _keep_null_key, time_nulls,
+                                              read_value, groups);
             } else {
-                for (uint32_t row = 1; row <= last; ++row) {
-                    ++heads[buckets[row]];
-                }
-            }
-            if (!_keep_null_key) {
-                heads[null_bucket] = 0;
-            }
-            size_t num_groups = 0;
-            for (uint32_t head : heads) {
-                num_groups += head != 0;
-            }
-            groups.reserve(num_groups);
-            for (auto& head : heads) {
-                if (head != 0) {
-                    groups.emplace_back().entries.reserve(head);
-                    head = static_cast<uint32_t>(groups.size());
-                }
-            }
-            if (time_nulls) {
-                for (uint32_t row = last; row != 0; --row) {
-                    if (time_nulls[row]) {
-                        continue;
-                    }
-                    const auto id = heads[buckets[row]];
-                    if (id != 0) {
-                        groups[id - 1].add_row(read_value(row), row);
-                    }
-                }
-            } else {
-                for (uint32_t row = last; row != 0; --row) {
-                    const auto id = heads[buckets[row]];
-                    if (id != 0) {
-                        groups[id - 1].add_row(read_value(row), row);
-                    }
-                }
+                build_dense_asof_groups<false>(buckets, heads, _keep_null_key, nullptr, read_value,
+                                               groups);
             }
             return;
         }
     }
 
-    // Match the old prepend-and-traverse order, including ties. For example,
-    // rows A1, B2, A3 in one bucket create two groups with A3 before A1.
-    // Append colliding keys at the tail so the first-encountered key stays at
-    // the bucket head for subsequent build rows and probes.
+    // Walk backwards to preserve the old per-key order, including tied times.
+    // With nullable times the last row of a hashed bucket may be ineligible.
+    // Remember its key so it still leads the chain if an earlier row can match.
+    // Reuse that row's consumed bucket slot for the live group ID.
+    const bool remember_last = !DirectMapping && time_nulls != nullptr;
     for (uint32_t row = last; row != 0; --row) {
-        if (time_nulls && time_nulls[row]) {
-            continue;
-        }
         const uint32_t bucket = buckets[row];
         if (!_keep_null_key && bucket == null_bucket) {
             continue;
         }
-        auto& head = heads[bucket];
+        auto& first_row = heads[bucket];
+        if (remember_last && first_row == 0) {
+            first_row = row;
+            buckets[row] = 0;
+        }
+        if (time_nulls && time_nulls[row]) {
+            continue;
+        }
+        auto& head = remember_last ? buckets[first_row] : first_row;
         uint32_t id = head;
-        if constexpr (!DirectMapping) {
-            uint32_t prev = 0;
-            while (id != 0) {
-                const auto& link = asof_key_links[id - 1];
-                if (build_keys[link.build_row] == build_keys[row]) {
-                    break;
-                }
-                prev = id;
-                id = link.next;
-            }
+        if constexpr (DirectMapping) {
             if (id == 0) {
-                asof_key_links.push_back({row, 0});
                 groups.emplace_back();
-                id = static_cast<uint32_t>(groups.size());
-                if (prev == 0) {
-                    head = id;
-                } else {
-                    asof_key_links[prev - 1].next = id;
-                }
+                head = id = static_cast<uint32_t>(groups.size());
             }
-        } else if (id == 0) {
-            groups.emplace_back();
-            head = id = static_cast<uint32_t>(groups.size());
+        } else {
+            const uint32_t preferred = remember_last && time_nulls[first_row] ? first_row : 0;
+            id = _find_or_insert_asof_group(head, row, preferred);
+            if (id > groups.size()) {
+                groups.emplace_back();
+            }
         }
         groups[id - 1].add_row(read_value(row), row);
     }
-}
-
-// Account for retained capacity as we finalize each group.
-template <typename IntType>
-size_t finalize_asof_groups(AsofIndexGroups<IntType>& groups) {
-    auto bytes = [](const auto& v) { return v.capacity() * sizeof(v[0]); };
-    size_t retained = bytes(groups);
-    for (auto& group : groups) {
-        group.sort_and_finalize();
-        retained += bytes(group.entries) + bytes(group.asof_values) + bytes(group.row_indexes);
+    if (remember_last) {
+        for (auto& head : heads) {
+            if (head != 0) {
+                head = buckets[head];
+            }
+        }
     }
-    return retained;
 }
 
 } // namespace doris

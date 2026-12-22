@@ -21,6 +21,7 @@
 
 #include <limits>
 #include <span>
+#include <vector>
 
 #include "common/exception.h"
 #include "common/status.h"
@@ -103,10 +104,11 @@ public:
         _keep_null_key = keep_null_key;
     }
 
-    // Defined in asof_grouping.h so ordinary joins need no time-index definitions.
+    // Consumes the per-row bucket scratch. Defined in asof_grouping.h so
+    // ordinary joins need no time-index definitions.
     template <typename IntType, typename ReadValue>
-    void build_asof_groups(std::span<const uint32_t> buckets, const uint8_t* time_nulls,
-                           ReadValue read_value, DorisVector<AsofIndexGroup<IntType>>& groups);
+    void build_asof_groups(std::span<uint32_t> buckets, const uint8_t* time_nulls,
+                           ReadValue read_value, std::vector<AsofIndexGroup<IntType>>& groups);
 
     uint32_t find_asof_group(uint32_t head, const Key& key) const {
         static_assert(!DirectMapping);
@@ -271,6 +273,8 @@ public:
     }
 
 private:
+    uint32_t _find_or_insert_asof_group(uint32_t& head, uint32_t row, uint32_t preferred_row);
+
     bool _eq(const Key& lhs, const Key& rhs) const {
         if (DirectMapping) {
             return true;

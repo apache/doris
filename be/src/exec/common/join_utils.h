@@ -18,11 +18,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
-#include <limits>
-#include <optional>
 #include <variant>
 
 #include "exec/common/hash_table/hash_crc32_return32.h"
@@ -210,244 +205,63 @@ struct JoinDataVariants {
     }
 };
 
-// Maximum inclusive key range for direct mapping of keys wider than UInt16.
-inline constexpr size_t MAX_DIRECT_MAPPING_RANGE = (1U << 23) - 1;
-
-// The direct directory has one out-of-range slot in addition to the key range.
-// With a real NULL, hiding a zero payload can make [100000000, 108000000, NULL]
-// look compact. Keep wide masked keys within the ordinary hash directory.
-inline size_t direct_mapping_range_limit(size_t width, size_t build_slots, bool has_null_key) {
-    switch (width) {
-    case sizeof(UInt8):
-        return 1U << 8;
-    case sizeof(UInt16):
-        return 1U << 16;
-    case sizeof(UInt32):
-    case sizeof(UInt64):
-    case sizeof(UInt128):
-        return has_null_key
-                       ? std::min<size_t>(MAX_DIRECT_MAPPING_RANGE,
-                                          hash_join_table_calc_bucket_size(build_slots + 1) - 1)
-                       : MAX_DIRECT_MAPPING_RANGE;
-    default:
-        return 0;
-    }
-}
-
-template <typename FieldType>
-struct PrimaryKeyBounds {
-    FieldType min_key = std::numeric_limits<FieldType>::max();
-    FieldType max_key = std::numeric_limits<FieldType>::min();
-    // Exclusive upper bound of rows already reflected in [min_key, max_key].
-    // 0 means uninitialized so the first call starts from `first_row` (1 for a
-    // build block with a mock row, 0 for a recovered spill block); later calls
-    // extend only [scanned_rows, num_rows).
-    size_t scanned_rows = 0;
-    // Number of non-NULL keys observed in [first_row, scanned_rows).
-    size_t non_null_rows = 0;
-
-    bool empty() const { return max_key < min_key; }
-
-    // Distinct unsigned key span in [min_key, max_key], capped before adding 1
-    // because a 64-bit/128-bit column can span all of uint64_t/UInt128.
-    // Returns 0 when no non-NULL keys were observed.
-    size_t capped_range() const {
-        if (empty()) {
-            return 0;
-        }
-        const FieldType span = max_key - min_key;
-        if constexpr (sizeof(FieldType) <= sizeof(uint32_t)) {
-            return static_cast<size_t>(span) + 1;
-        } else {
-            constexpr FieldType max_span =
-                    static_cast<FieldType>(std::numeric_limits<uint32_t>::max());
-            return static_cast<size_t>(span < max_span ? span : max_span) + 1;
-        }
-    }
-};
-
-using PrimaryKeyBoundsVariant =
-        std::variant<std::monostate, PrimaryKeyBounds<UInt8>, PrimaryKeyBounds<UInt16>,
-                     PrimaryKeyBounds<UInt32>, PrimaryKeyBounds<UInt64>, PrimaryKeyBounds<UInt128>>;
-
-inline void reset_primary_key_bounds_cursor(PrimaryKeyBoundsVariant& bounds) {
-    std::visit(
-            [](auto& b) {
-                if constexpr (!std::is_same_v<std::decay_t<decltype(b)>, std::monostate>) {
-                    b.scanned_rows = 0;
-                }
-            },
-            bounds);
-}
-
-inline void shift_primary_key_bounds_for_mock_row(PrimaryKeyBoundsVariant& bounds,
-                                                  size_t expected_rows) {
-    std::visit(
-            [expected_rows](auto& b) {
-                if constexpr (!std::is_same_v<std::decay_t<decltype(b)>, std::monostate>) {
-                    DORIS_CHECK(b.scanned_rows == expected_rows);
-                    ++b.scanned_rows;
-                }
-            },
-            bounds);
-}
-
-// Scan unsigned primary join keys in [start, num_rows) and widen `bounds`.
-// Reused across ASOF EOS reservation (which scans the accumulated prefix, e.g.
-// rows [1, N)) and direct-mapping selection (which extends only the appended
-// final batch [N, N + K)) so both paths agree on unsigned keys, NULLs and row 0.
-template <typename FieldType>
-void update_primary_key_bounds(const IColumn& column, size_t first_row, const uint8_t* null_map,
-                               PrimaryKeyBounds<FieldType>& bounds) {
-    const size_t num_rows = column.size();
-    const size_t start = bounds.scanned_rows == 0 ? first_row : bounds.scanned_rows;
-    DORIS_CHECK(start <= num_rows);
-    if (start == num_rows) {
-        bounds.scanned_rows = num_rows;
-        return;
-    }
-
-    if (const auto* const_col = check_and_get_column<ColumnConst>(&column)) {
-        // A recovered spill block can hold an unmaterialized constant slot before
-        // _do_evaluate() expands it; all rows share element 0 (or are NULL).
-        DORIS_CHECK(null_map == nullptr);
-        if (!const_col->is_null_at(0)) {
-            const IColumn* nested = &const_col->get_data_column();
-            if (const auto* nullable = check_and_get_column<ColumnNullable>(nested)) {
-                nested = &nullable->get_nested_column();
-            }
-            const auto elem = nested->get_data_at(0);
-            DORIS_CHECK(elem.size == sizeof(FieldType));
-            FieldType value {};
-            std::memcpy(&value, elem.data, sizeof(FieldType));
-            bounds.min_key = std::min(bounds.min_key, value);
-            bounds.max_key = std::max(bounds.max_key, value);
-            bounds.non_null_rows += num_rows - start;
-        }
-        bounds.scanned_rows = num_rows;
-        return;
-    }
-
-    const IColumn* nested = &column;
-    if (const auto* nullable = check_and_get_column<ColumnNullable>(nested)) {
-        nested = &nullable->get_nested_column();
-        if (null_map == nullptr) {
-            null_map = nullable->get_null_map_data().data();
-        }
-    }
-
-    const auto raw = nested->get_raw_data();
-    // ColumnVector::get_raw_data() and ColumnDecimal::get_raw_data() store
-    // element count (not bytes) in StringRef::size; get_data_at(0) checks byte width.
-    DORIS_CHECK(raw.size == num_rows);
-    DORIS_CHECK(nested->get_data_at(0).size == sizeof(FieldType));
-    const auto* input_keys = reinterpret_cast<const FieldType*>(raw.data);
-    FieldType min_key = bounds.min_key;
-    FieldType max_key = bounds.max_key;
-    size_t non_null = 0;
-    if (null_map != nullptr) {
-        for (size_t i = start; i < num_rows; ++i) {
-            if (null_map[i]) {
-                continue;
-            }
-            ++non_null;
-            min_key = std::min(min_key, input_keys[i]);
-            max_key = std::max(max_key, input_keys[i]);
-        }
-    } else {
-        for (size_t i = start; i < num_rows; ++i) {
-            min_key = std::min(min_key, input_keys[i]);
-            max_key = std::max(max_key, input_keys[i]);
-        }
-        non_null = num_rows - start;
-    }
-    bounds.min_key = min_key;
-    bounds.max_key = max_key;
-    bounds.non_null_rows += non_null;
-    bounds.scanned_rows = num_rows;
-}
-
-struct PrimaryKeyRangeStats {
-    size_t range = 0;
-    size_t non_null_rows = 0;
-};
-
-// Both the observed-key scan and the upper bound for unseen keys must
-// exclude types dispatched to serialized or string hash methods.
-inline size_t primary_key_width(const DataTypePtr& data_type) {
-    auto t = remove_nullable(data_type);
-    if (is_complex_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_VARIANT ||
-        !t->have_maximum_size_of_value()) {
-        return 0;
-    }
-    return t->get_size_of_value_in_memory();
-}
-
-// Dispatch a single build key type matching get_hash_key_type() for direct-mapping
-// candidates (1/2/4/8/16-byte fixed-width keys). Returns std::nullopt otherwise.
-inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
-        const DataTypePtr& data_type, const IColumn& column, size_t first_row,
-        PrimaryKeyBoundsVariant& cached_bounds) {
-    auto scan = [&]<typename FieldType>() -> PrimaryKeyRangeStats {
-        auto* bounds = std::get_if<PrimaryKeyBounds<FieldType>>(&cached_bounds);
-        if (bounds == nullptr) {
-            bounds = &cached_bounds.emplace<PrimaryKeyBounds<FieldType>>();
-        }
-        update_primary_key_bounds(column, first_row, nullptr, *bounds);
-        return {bounds->capped_range(), bounds->non_null_rows};
-    };
-    switch (primary_key_width(data_type)) {
-    case sizeof(UInt8):
-        return scan.template operator()<UInt8>();
-    case sizeof(UInt16):
-        return scan.template operator()<UInt16>();
-    case sizeof(UInt32):
-        return scan.template operator()<UInt32>();
-    case sizeof(UInt64):
-        return scan.template operator()<UInt64>();
-    case sizeof(UInt128):
-        return scan.template operator()<UInt128>();
-    default:
-        return std::nullopt;
-    }
-}
-
 template <typename Method>
 void try_convert_to_direct_mapping(Method*, const ColumnRawPtrs&, const uint8_t*,
-                                   const std::vector<std::shared_ptr<JoinDataVariants>>&,
-                                   PrimaryKeyBoundsVariant*) {}
+                                   const std::vector<std::shared_ptr<JoinDataVariants>>&) {}
 
 template <typename FieldType>
     requires(sizeof(FieldType) <= sizeof(UInt128))
 void try_convert_to_direct_mapping(
         PrimaryTypeHashTableContext<FieldType>*, const ColumnRawPtrs& key_columns,
-        const uint8_t* null_map, const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        PrimaryKeyBoundsVariant* cached_bounds) {
+        const uint8_t* null_map,
+        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
+    // _extract_join_column has already split the NULL flags from this single key.
+    // A hidden zero in [8000000, 8000001, NULL] must not widen the range.
     DCHECK_EQ(key_columns.size(), 1);
     DCHECK(!is_column_nullable(*key_columns[0]));
     const size_t num_rows = key_columns[0]->size();
     if (num_rows <= 1) {
         return; // No real build rows, only the mock row.
     }
-    PrimaryKeyBounds<FieldType> local_bounds;
-    auto* bounds = &local_bounds;
-    if (cached_bounds != nullptr) {
-        if (auto* existing = std::get_if<PrimaryKeyBounds<FieldType>>(cached_bounds)) {
-            bounds = existing;
-        } else {
-            bounds = &cached_bounds->emplace<PrimaryKeyBounds<FieldType>>();
+    const auto* input_keys =
+            reinterpret_cast<const FieldType*>(key_columns[0]->get_raw_data().data);
+    FieldType max_key = std::numeric_limits<FieldType>::min();
+    FieldType min_key = std::numeric_limits<FieldType>::max();
+
+    // Skip the mock row at index 0.
+    if (null_map) {
+        for (size_t i = 1; i < num_rows; i++) {
+            if (null_map[i]) {
+                continue;
+            }
+            max_key = std::max(max_key, input_keys[i]);
+            min_key = std::min(min_key, input_keys[i]);
+        }
+        if (max_key < min_key) {
+            // All rows use the NULL bucket. Map [0, 0] so the directory stays small;
+            // a probe for zero still hits an empty bucket, not the NULL bucket.
+            min_key = 0;
+            max_key = 0;
+        }
+    } else {
+        for (size_t i = 1; i < num_rows; i++) {
+            max_key = std::max(max_key, input_keys[i]);
+            min_key = std::min(min_key, input_keys[i]);
         }
     }
-    update_primary_key_bounds(*key_columns[0], 1, null_map, *bounds);
-    const size_t limit =
-            direct_mapping_range_limit(sizeof(FieldType), num_rows, null_map != nullptr);
-    if (bounds->capped_range() > limit) {
+
+    constexpr uint32_t MAX_MAPPING_RANGE = 1 << 23;
+    uint32_t limit = MAX_MAPPING_RANGE;
+    // Only wider keys can cross the cap when NULLs are masked. For example,
+    // [100000000, 108000000, NULL] with a hidden zero would switch from ordinary
+    // hashing to 8M buckets. Keep such sparse builds within the ordinary table size.
+    if (null_map && sizeof(FieldType) > sizeof(UInt16)) {
+        limit = std::min(limit, hash_join_table_calc_bucket_size(num_rows + 1));
+    }
+    // The direct range includes two slots. Subtract before comparing to avoid overflow.
+    if (max_key - min_key > limit - 2) {
         return;
     }
-    // All-NULL builds map [0, 0] with a separate NULL bucket. Leave the
-    // cached bounds empty so they still describe the observed non-NULL keys.
-    const FieldType min_key = bounds->empty() ? FieldType {} : bounds->min_key;
-    const FieldType max_key = bounds->empty() ? FieldType {} : bounds->max_key;
     for (const auto& variant_ptr : variant_ptrs) {
         variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(max_key,
                                                                                           min_key);

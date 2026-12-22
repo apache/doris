@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <span>
-
 #include "common/thread_safety_annotations.h"
 #include "exec/operator/join_build_sink_operator.h"
 #include "exec/operator/operator.h"
@@ -53,12 +51,6 @@ public:
     Status close(RuntimeState* state, Status exec_status) override;
 
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
-    [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos,
-                                                            const Block* block);
-
-    void set_recovered_build_key_bounds(PrimaryKeyBoundsVariant bounds) {
-        _build_key_bounds = std::move(bounds);
-    }
 
 protected:
     Status _hash_table_init(const ColumnRawPtrs& raw_ptrs, const uint8_t* null_map,
@@ -86,12 +78,6 @@ protected:
     int _task_idx;
 
     MutableBlock _build_side_mutable_block;
-    // Cached min/max bounds for a single primary key, populated during ASOF EOS
-    // memory reservation and extended over any final-block rows at hash table init.
-    PrimaryKeyBoundsVariant _build_key_bounds;
-    // The materialized prefix is immutable across failed EOS admissions.
-    size_t _asof_prefix_groups = 0;
-    std::vector<size_t> _asof_prefix_widths;
     std::shared_ptr<RuntimeFilterProducerHelper> _runtime_filter_producer_helper;
 
     /*
@@ -138,16 +124,6 @@ public:
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
-    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
-
-    size_t get_recovered_asof_reserve_mem_size(const MutableBlock& block,
-                                               PrimaryKeyBoundsVariant& cached_bounds) const;
-
-    size_t get_asof_reserve_mem_size(const MutableBlock& block, size_t rows,
-                                     std::span<const int> key_ids = {},
-                                     PrimaryKeyBoundsVariant* cached_bounds = nullptr,
-                                     const Block* pending_block = nullptr,
-                                     size_t* cached_prefix_groups = nullptr) const;
 
     [[nodiscard]] size_t get_memory_usage(RuntimeState* state) const;
 

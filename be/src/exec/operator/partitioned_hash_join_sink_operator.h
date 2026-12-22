@@ -49,8 +49,7 @@ public:
     Status revoke_memory(RuntimeState* state);
     size_t revocable_mem_size(RuntimeState* state) const;
     Status terminate(RuntimeState* state) override;
-    [[nodiscard]] size_t get_reserve_mem_size(RuntimeState* state, bool eos,
-                                              const Block* block = nullptr);
+    [[nodiscard]] size_t get_reserve_mem_size(RuntimeState* state, bool eos);
     void update_memory_usage();
     MOCK_FUNCTION void update_profile_from_inner();
 
@@ -126,7 +125,6 @@ public:
     Status revoke_memory(RuntimeState* state) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;
-    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override;
 
     DataDistribution required_data_distribution(RuntimeState* /*state*/) const override {
         if (_join_op == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN) {
