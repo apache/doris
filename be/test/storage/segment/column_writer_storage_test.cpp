@@ -39,6 +39,7 @@
 #include "storage/segment/column_writer.h"
 #include "storage/segment/frame_of_reference_page.h"
 #include "storage/segment/plain_page.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -286,8 +287,7 @@ TEST(ColumnWriterStorageTest, FixedArrayWritesElementsBeforeIndexingWholeDocumen
 TEST(ColumnWriterStorageTest, NullableV1ArrayPreservesScalarPagesAndIndexValues) {
     auto dates = ColumnDate::create();
     auto nulls = ColumnUInt8::create();
-    VecDateTimeValue date;
-    ASSERT_TRUE(date.from_date_int64(20200101));
+    const auto date = make_date_v1(2020, 1, 1);
     for (size_t i = 0; i < 4005; ++i) {
         dates->insert_value(date);
         nulls->insert_value(i == 2502);

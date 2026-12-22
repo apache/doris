@@ -54,7 +54,8 @@ public:
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
 
 protected:
-    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs);
+    Status _hash_table_init(const ColumnRawPtrs& raw_ptrs, const uint8_t* null_map,
+                            bool short_circuit);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
     Status _do_evaluate(Block& block, VExprContextSPtrs& exprs,
                         RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids,
@@ -219,18 +220,8 @@ struct ProcessHashTableBuild {
               _state(state) {}
 
     template <TJoinOp::type JoinOpType>
-    Status run(HashTableContext& hash_table_ctx, ConstNullMapPtr null_map, bool* has_null_key,
-               bool short_circuit_for_null, bool with_other_conjuncts) {
-        if (null_map) {
-            // first row is mocked and is null
-            if (simd::contain_one(null_map->data() + 1, _rows - 1)) {
-                *has_null_key = true;
-            }
-            if (short_circuit_for_null && *has_null_key) {
-                return Status::OK();
-            }
-        }
-
+    Status run(HashTableContext& hash_table_ctx, ConstNullMapPtr null_map, bool has_null_key,
+               bool with_other_conjuncts) {
         SCOPED_TIMER(_parent->_build_table_insert_timer);
         // only 2 cases need to access the null value in hash table
         bool keep_null_key = false;
@@ -251,7 +242,7 @@ struct ProcessHashTableBuild {
         }
 
         build_join_hash_table<JoinOpType>(hash_table_ctx, _build_raw_ptrs, _rows, _batch_size,
-                                          null_map ? null_map->data() : nullptr, *has_null_key,
+                                          null_map ? null_map->data() : nullptr, has_null_key,
                                           keep_null_key);
 
         COUNTER_SET(_parent->_hash_table_memory_usage,

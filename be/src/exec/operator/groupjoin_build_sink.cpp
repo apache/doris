@@ -270,17 +270,17 @@ Status GroupJoinBuildSinkOperatorX::_build_hash_table(RuntimeState* state,
                                                    raw_keys, null_map));
     const auto* nulls = null_map ? null_map->get_data().data() : nullptr;
     std::vector<DataTypePtr> key_types;
-    ColumnRawPtrs nullable_keys;
-    for (size_t i = 0; i < local._key_exprs.size(); ++i) {
-        key_types.push_back(remove_nullable(local._key_exprs[i]->root()->data_type()));
-        nullable_keys.push_back(shared->build_keys[i].get());
+    for (const auto& expr : local._key_exprs) {
+        key_types.push_back(remove_nullable(expr->root()->data_type()));
     }
     RETURN_IF_ERROR(
             init_hash_method<JoinDataVariants>(shared->build_context.get(), key_types, true));
-    // Use the ordinary Join conversion, retaining the NULL map during min/max selection.
+    const auto rows = static_cast<uint32_t>(shared->build_block.rows());
+    const bool has_null_key = nulls && simd::contain_one(nulls + 1, rows - 1);
     std::visit(
             [&](auto& method) {
-                try_convert_to_direct_mapping(&method, nullable_keys, {shared->build_context});
+                try_convert_to_direct_mapping(&method, raw_keys, has_null_key ? nulls : nullptr,
+                                              {shared->build_context});
             },
             shared->build_context->method_variant);
     shared->short_circuit_for_probe =
@@ -288,12 +288,11 @@ Status GroupJoinBuildSinkOperatorX::_build_hash_table(RuntimeState* state,
                                     [](uint8_t value) { return value != 0; });
     {
         SCOPED_TIMER(local._build_table_timer);
-        const auto rows = static_cast<uint32_t>(shared->build_block.rows());
         std::visit(Overload {[](std::monostate&) { DORIS_CHECK(false); },
                              [&](auto& method) {
                                  build_join_hash_table<TJoinOp::INNER_JOIN>(
                                          method, raw_keys, rows, state->batch_size(), nulls,
-                                         nulls && simd::contain_one(nulls + 1, rows - 1), false);
+                                         has_null_key, false);
                                  COUNTER_SET(local._memory_used_counter,
                                              shared->build_block.allocated_bytes() +
                                                      method.hash_table->get_byte_size() +

@@ -961,7 +961,9 @@ public class EditLog {
                 case OperationType.OP_CREATE_LOAD_JOB: {
                     org.apache.doris.load.loadv2.LoadJob loadJob =
                             (org.apache.doris.load.loadv2.LoadJob) journal.getData();
-                    env.getLoadManager().replayCreateLoadJob(loadJob);
+                    if (loadJob != null) {
+                        env.getLoadManager().replayCreateLoadJob(loadJob);
+                    }
                     break;
                 }
                 case OperationType.OP_END_LOAD_JOB: {

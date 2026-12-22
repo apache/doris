@@ -97,7 +97,7 @@ private:
     FunctionBasePtr _function;
     std::string _expr_name;
 
-    MOCK_REMOVE(const) bool _is_not_in;
+    MOCK_REMOVE(const) bool _is_not_in = false;
     static const constexpr char* function_name = "in";
     uint32_t _in_list_value_count_threshold = 10;
     bool _is_args_all_constant = false;

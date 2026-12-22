@@ -93,23 +93,22 @@ public class DescribeCommand extends ShowCommand {
 
     private PartitionNamesInfo partitionNames;
 
-    private TableValuedFunctionRefInfo tableValuedFunctionRefInfo;
-    private boolean isTableValuedFunction;
+    private final TvfDefinition tvfDefinition;
 
-    private List<List<String>> rows = new LinkedList<List<String>>();
+    private record TvfDefinition(String name, String alias, Map<String, String> params) {
+    }
 
     public DescribeCommand(TableNameInfo dbTableName, boolean isAllTables, PartitionNamesInfo partitionNames) {
         super(PlanType.DESCRIBE);
         this.dbTableName = dbTableName;
         this.isAllTables = isAllTables;
         this.partitionNames = partitionNames;
+        this.tvfDefinition = null;
     }
 
-    public DescribeCommand(TableValuedFunctionRefInfo tableValuedFunctionRefInfo) {
+    public DescribeCommand(String tvfName, String alias, Map<String, String> params) {
         super(PlanType.DESCRIBE);
-        this.tableValuedFunctionRefInfo = tableValuedFunctionRefInfo;
-        this.isTableValuedFunction = true;
-        this.isAllTables = false;
+        this.tvfDefinition = new TvfDefinition(tvfName, alias, params);
     }
 
     /**
@@ -197,6 +196,8 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        List<List<String>> rows = new LinkedList<>();
+        TableValuedFunctionRefInfo tvfRef = null;
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
@@ -234,15 +235,18 @@ public class DescribeCommand extends ShowCommand {
                         return new ShowResultSet(getMetaData(), rows);
                     }
 
-                    isTableValuedFunction = true;
-                    tableValuedFunctionRefInfo = sysTableDescribe.getTvfRef();
+                    tvfRef = sysTableDescribe.getTvfRef();
                 }
             }
         }
 
-        if (!isAllTables && isTableValuedFunction) {
-            validateTableValuedFunction(ctx, tableValuedFunctionRefInfo.getTableFunction().getTableName());
-            List<Column> columns = tableValuedFunctionRefInfo.getTableFunction().getTableColumns();
+        if (tvfDefinition != null) {
+            tvfRef = new TableValuedFunctionRefInfo(
+                    tvfDefinition.name(), tvfDefinition.alias(), tvfDefinition.params());
+        }
+        if (!isAllTables && tvfRef != null) {
+            validateTableValuedFunction(ctx, tvfRef.getTableFunction().getTableName());
+            List<Column> columns = tvfRef.getTableFunction().getTableColumns();
             for (Column column : columns) {
                 List<String> row = Arrays.asList(
                         column.getName(),

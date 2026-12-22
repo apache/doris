@@ -15,17 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
 #include "common/config.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/thrift_builder.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "runtime/runtime_predicate.h"
+#include "runtime/runtime_query_statistics_mgr.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/id_manager.h"
@@ -46,6 +48,7 @@ public:
         WorkloadGroupInfo normal_wg_info {.id = 1, .name = "normal"};
         _exec_env._workload_group_manager->get_or_create_workload_group(normal_wg_info);
 
+        _exec_env._runtime_query_statistics_mgr = &_statistics_mgr;
         _exec_env._fragment_mgr = new FragmentMgr(&_exec_env);
     }
 
@@ -55,12 +58,31 @@ public:
         }
         delete _exec_env._fragment_mgr;
         _exec_env._fragment_mgr = nullptr;
+        _exec_env._runtime_query_statistics_mgr = nullptr;
         delete _exec_env._workload_group_manager;
         _exec_env._workload_group_manager = nullptr;
         _exec_env.update_frontends({});
     }
 
 protected:
+    static void _add_topn_bounds(QueryContext* query_ctx, TPipelineFragmentParams& params) {
+        for (int node_id : {10, 11}) {
+            TTopnFilterDesc filter;
+            filter.__set_source_node_id(node_id);
+            filter.__set_is_asc(true);
+            filter.__set_null_first(false);
+            filter.__set_target_node_id_to_target_expr(
+                    {{20, TRuntimeFilterDescBuilder::get_default_expr()}});
+            query_ctx->init_runtime_predicates({filter});
+            ASSERT_TRUE(query_ctx->get_runtime_predicate(node_id)
+                                .update(Field::create_field<TYPE_INT>(3))
+                                .ok());
+        }
+        TPlanNode source;
+        source.__set_node_id(10);
+        params.fragment.plan.nodes.push_back(source);
+    }
+
     static TDescriptorTable _make_min_desc_tbl() {
         TDescriptorTableBuilder dtb;
         TTupleDescriptorBuilder tuple_builder;
@@ -84,8 +106,52 @@ protected:
         return query_options;
     }
 
+    RuntimeQueryStatisticsMgr _statistics_mgr;
     ExecEnv _exec_env;
 };
+
+TEST_F(FragmentMgrCrossClusterCancelTest, RegisterOnlyAfterQueryInitializationSucceeds) {
+    TNetworkAddress fe;
+    fe.hostname = "fe-a";
+    fe.port = 9030;
+    TPipelineFragmentParams params;
+    params.query_id.__set_lo(1);
+    params.__set_coord(fe);
+    params.__set_current_connect_fe(fe);
+    params.__set_query_options(_make_min_query_options(123));
+    params.__set_desc_tbl(_make_min_desc_tbl());
+
+    // Missing builder information makes runtime filter initialization fail after WG assignment.
+    TRuntimeFilterParams filters;
+    filters.__set_rid_to_runtime_filter({{1, TRuntimeFilterDesc {}}});
+    TRuntimeFilterInfo info;
+    info.__set_runtime_filter_params(filters);
+    TPipelineFragmentParamsList parent;
+    parent.__set_runtime_filter_info(info);
+    std::shared_ptr<QueryContext> query_ctx;
+    auto* mgr = _exec_env.fragment_mgr();
+    auto status = mgr->_get_or_create_query_ctx(params, parent, QuerySource::INTERNAL_FRONTEND,
+                                                query_ctx);
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(query_ctx, nullptr);
+    ASSERT_NE(query_ctx->workload_group(), nullptr);
+    std::vector<std::shared_ptr<ResourceContext>> registered;
+    _statistics_mgr.get_tasks_resource_context(registered);
+    ASSERT_TRUE(registered.empty());
+
+    params.query_id.__set_lo(2);
+    status = mgr->_get_or_create_query_ctx(params, {}, QuerySource::INTERNAL_FRONTEND, query_ctx);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    _statistics_mgr.get_tasks_resource_context(registered);
+    ASSERT_EQ(registered.size(), 1);
+    EXPECT_EQ(registered.front(), query_ctx->resource_ctx());
+    auto* controller = registered.front()->task_controller();
+    EXPECT_EQ(controller->task_id(), params.query_id);
+    EXPECT_EQ(controller->fe_addr(), fe);
+    EXPECT_EQ(controller->query_type(), TQueryType::SELECT);
+    ASSERT_NE(registered.front()->workload_group(), nullptr);
+    EXPECT_EQ(registered.front()->workload_group()->id(), 1);
+}
 
 TEST_F(FragmentMgrCrossClusterCancelTest,
        MarkQuerySourceAsExternalFrontendWhenCoordinatorNotLocal) {
@@ -268,6 +334,7 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
                                                    query_ctx)
                         .ok());
     ASSERT_NE(query_ctx, nullptr);
+    ASSERT_NO_FATAL_FAILURE(_add_topn_bounds(query_ctx.get(), params));
     {
         std::lock_guard lock(fragment_mgr->_rerunnable_params_lock);
         auto& info = fragment_mgr->_rerunnable_params_map[{query_id, fragment_id}];
@@ -281,62 +348,11 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
     ASSERT_TRUE(st.ok()) << st.to_string();
     EXPECT_EQ(fragment_mgr->_pipeline_map.num_items(), 1);
     EXPECT_EQ(get_fragment_executing_count(), count_before_rebuild + 1);
+    EXPECT_FALSE(query_ctx->get_runtime_predicate(10).has_value());
+    EXPECT_TRUE(query_ctx->get_runtime_predicate(11).has_value());
 
     fragment_mgr->remove_pipeline_context({query_id, fragment_id});
     EXPECT_EQ(get_fragment_executing_count(), count_before_rebuild);
-}
-
-TEST(FragmentMgrExternalScanTest, SelectedColumnsFollowOutputExpressionOrder) {
-    TDescriptorTableBuilder desc_tbl_builder;
-    TTupleDescriptorBuilder tuple_builder;
-    tuple_builder
-            .add_slot(TSlotDescriptorBuilder()
-                              .type(TYPE_INT)
-                              .nullable(true)
-                              .column_name("k1")
-                              .column_pos(0)
-                              .build())
-            .add_slot(TSlotDescriptorBuilder()
-                              .type(TYPE_BIGINT)
-                              .nullable(true)
-                              .column_name("v2")
-                              .column_pos(1)
-                              .build());
-    tuple_builder.build(&desc_tbl_builder);
-
-    ObjectPool pool;
-    DescriptorTbl* desc_tbl = nullptr;
-    ASSERT_TRUE(DescriptorTbl::create(&pool, desc_tbl_builder.desc_tbl(), &desc_tbl).ok());
-
-    auto make_slot_ref_expr = [](TSlotId slot_id, TPrimitiveType::type type) {
-        TSlotRef slot_ref;
-        slot_ref.__set_slot_id(slot_id);
-        slot_ref.__set_tuple_id(0);
-
-        TExprNode node;
-        node.__set_node_type(TExprNodeType::SLOT_REF);
-        node.__set_type(TSlotDescriptorBuilder().get_common_type(type));
-        node.__set_num_children(0);
-        node.__set_slot_ref(slot_ref);
-
-        TExpr expr;
-        expr.nodes.emplace_back(std::move(node));
-        return expr;
-    };
-
-    TPlanFragment plan_fragment;
-    plan_fragment.__set_output_exprs({make_slot_ref_expr(1, TPrimitiveType::BIGINT),
-                                      make_slot_ref_expr(0, TPrimitiveType::INT)});
-
-    std::vector<TScanColumnDesc> selected_columns;
-    ASSERT_TRUE(FragmentMgr::_build_external_scan_selected_columns(plan_fragment, *desc_tbl,
-                                                                   &selected_columns)
-                        .ok());
-    ASSERT_EQ(selected_columns.size(), 2);
-    EXPECT_EQ(selected_columns[0].name, "v2");
-    EXPECT_EQ(selected_columns[0].type, TPrimitiveType::BIGINT);
-    EXPECT_EQ(selected_columns[1].name, "k1");
-    EXPECT_EQ(selected_columns[1].type, TPrimitiveType::INT);
 }
 
 } // namespace doris

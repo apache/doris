@@ -69,7 +69,9 @@ SlotDescriptor::SlotDescriptor(const TSlotDescriptor& tdesc)
                                           ? tdesc.predicate_access_paths
                                           : TColumnAccessPaths {}),
           _is_auto_increment(tdesc.__isset.is_auto_increment ? tdesc.is_auto_increment : false),
-          _col_default_value(tdesc.__isset.col_default_value ? tdesc.col_default_value : "") {
+          _col_default_value(tdesc.__isset.col_default_value
+                                     ? std::optional(tdesc.col_default_value)
+                                     : std::nullopt) {
     if (tdesc.__isset.virtual_column_expr) {
         // Make sure virtual column is valid.
         if (tdesc.virtual_column_expr.nodes.empty()) {
