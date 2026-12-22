@@ -2083,18 +2083,18 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
         // A data file can hold a key in a wider type than the delete file, e.g. a LONG written
         // after an INT -> LONG promotion against INT tombstones written before it. The tombstones
         // are then widened once per scanner and cached, instead of narrowing every data value.
-        EqualityDeleteFilter converted;
+        Block converted;
         const bool needs_conversion = !std::ranges::equal(
                 filter.delete_key_types, comparison_types,
                 [](const DataTypePtr& delete_type, const DataTypePtr& comparison_type) {
                     return remove_nullable(delete_type)->equals(*comparison_type);
                 });
         if (needs_conversion) {
-            RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
+            RETURN_IF_ERROR(_convert_equality_delete_block(filter, comparison_types, &converted));
         }
-        const auto& compared = needs_conversion ? converted : filter;
+        const auto& compared = needs_conversion ? converted : filter.delete_block;
         auto delete_predicate =
-                std::make_shared<EqualityDeletePredicate>(compared.delete_block, filter.field_ids);
+                std::make_shared<EqualityDeletePredicate>(compared, filter.field_ids);
         for (auto& key_expr : key_exprs) {
             delete_predicate->add_child(std::move(key_expr));
         }
@@ -2107,59 +2107,47 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
     return Status::OK();
 }
 
-Status IcebergTableReader::_convert_equality_delete_filter(const EqualityDeleteFilter& filter,
-                                                           const DataTypes& comparison_types,
-                                                           EqualityDeleteFilter* result) {
-    DORIS_CHECK(_split_cache != nullptr);
-    DORIS_CHECK(result != nullptr);
-    DORIS_CHECK(comparison_types.size() == filter.delete_key_types.size());
-    std::ostringstream cache_key;
-    cache_key << filter.cache_key << ":compare";
-    // Decimal names omit storage width. ORC and Parquet can hash the same decimal
-    // using different byte widths, so their converted delete blocks cannot be shared.
-    for (const auto& type : comparison_types) {
-        cache_key << ':' << static_cast<int>(type->get_primitive_type()) << ':' << type->get_name();
-    }
-    Status convert_status = Status::OK();
-    auto* cached_filter = _split_cache->get<EqualityDeleteFilter>(
-            cache_key.str(), [&]() -> EqualityDeleteFilter* {
-                auto converted = std::make_unique<EqualityDeleteFilter>();
-                convert_status = _build_converted_equality_delete_filter(filter, comparison_types,
-                                                                         converted.get());
-                if (!convert_status.ok()) {
-                    return nullptr;
-                }
-                converted->cache_key = cache_key.str();
-                return converted.release();
-            });
-    RETURN_IF_ERROR(convert_status);
-    DORIS_CHECK(cached_filter != nullptr);
-    *result = *cached_filter;
+static Status convert_delete_column(const ColumnWithTypeAndName& entry, const DataTypePtr& type,
+                                    RuntimeState* state, ColumnWithTypeAndName* result) {
+    Block input {entry};
+    auto slot = VSlotRef::create_shared(0, 0, -1, entry.type, entry.name);
+    auto context = VExprContext::create_shared(cast_equality_delete_key(std::move(slot), type));
+    RowDescriptor row_desc;
+    RETURN_IF_ERROR(context->prepare(state, row_desc));
+    RETURN_IF_ERROR(context->open(state));
+    RETURN_IF_ERROR(context->execute(&input, *result));
+    result->name = entry.name;
     return Status::OK();
 }
 
-Status IcebergTableReader::_build_converted_equality_delete_filter(
-        const EqualityDeleteFilter& filter, const DataTypes& comparison_types,
-        EqualityDeleteFilter* result) const {
+Status IcebergTableReader::_convert_equality_delete_block(const EqualityDeleteFilter& filter,
+                                                          const DataTypes& comparison_types,
+                                                          Block* result) {
+    DORIS_CHECK(_split_cache != nullptr);
     DORIS_CHECK(result != nullptr);
-    result->field_ids = filter.field_ids;
-    result->field_names = filter.field_names;
-    result->key_types = filter.key_types;
-    Block delete_block = filter.delete_block;
-    RowDescriptor row_desc;
-    for (size_t index = 0; index < comparison_types.size(); ++index) {
-        const auto& entry = delete_block.get_by_position(index);
-        VExprSPtr key_expr = VSlotRef::create_shared(cast_set<int>(index), cast_set<int>(index), -1,
-                                                     entry.type, entry.name);
-        auto context = VExprContext::create_shared(
-                cast_equality_delete_key(std::move(key_expr), comparison_types[index]));
-        RETURN_IF_ERROR(context->prepare(_runtime_state, row_desc));
-        RETURN_IF_ERROR(context->open(_runtime_state));
-        ColumnWithTypeAndName key;
-        RETURN_IF_ERROR(context->execute(&delete_block, key));
-        key.name = entry.name;
-        result->delete_key_types.push_back(key.type);
-        result->delete_block.insert(std::move(key));
+    DORIS_CHECK(comparison_types.size() == filter.delete_key_types.size());
+    for (size_t i = 0; i < comparison_types.size(); ++i) {
+        const auto& entry = filter.delete_block.get_by_position(i);
+        const auto& type = comparison_types[i];
+        if (remove_nullable(entry.type)->equals(*type)) {
+            result->insert(entry);
+            continue;
+        }
+        // Different splits can widen overlapping subsets of the same delete keys. Cache each
+        // conversion once, including the storage width omitted by decimal type names.
+        std::ostringstream key;
+        key << filter.cache_key << ":compare:" << i << ':'
+            << static_cast<int>(type->get_primitive_type()) << ':' << type->get_name();
+        Status status = Status::OK();
+        auto* column = _split_cache->get<ColumnWithTypeAndName>(
+                key.str(), [&]() -> ColumnWithTypeAndName* {
+                    auto converted = std::make_unique<ColumnWithTypeAndName>();
+                    status = convert_delete_column(entry, type, _runtime_state, converted.get());
+                    return status.ok() ? converted.release() : nullptr;
+                });
+        RETURN_IF_ERROR(status);
+        DORIS_CHECK(column != nullptr);
+        result->insert(*column);
     }
     return Status::OK();
 }

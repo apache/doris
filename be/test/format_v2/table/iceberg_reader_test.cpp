@@ -7846,6 +7846,32 @@ TEST(IcebergV2ReaderTest, IcebergEqualityDeleteFileIsReusedAcrossSplits) {
     std::filesystem::remove_all(test_dir);
 }
 
+TEST(IcebergV2ReaderTest, ConvertedKeysAreSharedAcrossComparisonLayouts) {
+    RuntimeState state {TQueryGlobals()};
+    ShardedKVCache cache(1);
+    iceberg::IcebergTableReader reader;
+    reader._runtime_state = &state;
+    reader._split_cache = &cache;
+    using Filter = iceberg::IcebergTableReader::EqualityDeleteFilter;
+    Filter filter;
+    filter.cache_key = "delete";
+    const auto narrow = std::make_shared<DataTypeInt32>();
+    const auto wide = std::make_shared<DataTypeInt64>();
+    for (int i : {0, 1}) {
+        auto values = ColumnInt32::create();
+        values->insert_value(7 + i);
+        filter.delete_key_types.push_back(narrow);
+        filter.delete_block.insert({std::move(values), narrow, std::to_string(i)});
+    }
+    Block first;
+    Block second;
+    ASSERT_TRUE(reader._convert_equality_delete_block(filter, {wide, narrow}, &first).ok());
+    ASSERT_TRUE(reader._convert_equality_delete_block(filter, {wide, wide}, &second).ok());
+    EXPECT_EQ(first.get_by_position(0).column.get(), second.get_by_position(0).column.get());
+    EXPECT_EQ(second.get_by_position(0).column->get_int(0), 7);
+    EXPECT_EQ(second.get_by_position(1).column->get_int(0), 8);
+}
+
 TEST(IcebergV2ReaderTest, IcebergEqualityDeleteCacheIsScopedByFileSystem) {
     const auto test_dir = std::filesystem::temp_directory_path() /
                           "doris_iceberg_equality_delete_filesystem_cache_test";

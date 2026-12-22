@@ -187,13 +187,8 @@ private:
                                                    format::FileScanRequest* request,
                                                    VExprSPtr* key_expr,
                                                    DataTypePtr* comparison_type);
-    // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
-    Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
-                                           const DataTypes& comparison_types,
-                                           EqualityDeleteFilter* result);
-    Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
-                                                   const DataTypes& comparison_types,
-                                                   EqualityDeleteFilter* result) const;
+    Status _convert_equality_delete_block(const EqualityDeleteFilter& filter,
+                                          const DataTypes& comparison_types, Block* result);
     Status _find_equality_delete_data_field(const EqualityDeleteFilter& filter, size_t key_idx,
                                             EqualityDeleteColumnPath* data_path,
                                             bool* complete_path) const;
@@ -253,11 +248,10 @@ private:
         // as TIMESTAMPTZ, and a STRING placeholder (an Iceberg TIME or timestamptz_ns, which
         // Doris cannot represent) lets an ORC TIME key and its text default compare as TIMEV2.
         std::vector<DataTypePtr> key_types;
-        // Types of the delete block columns: the delete file's own key types, or the comparison
-        // types of a converted filter.
+        // Types of the delete block columns: the delete file's own key types.
         std::vector<DataTypePtr> delete_key_types;
         Block delete_block;
-        // Split-cache key of this filter, extended by the comparison types for converted copies.
+        // Split-cache key of this filter, extended by key ordinal and destination type for conversions.
         std::string cache_key;
     };
     std::vector<EqualityDeleteFilter> _equality_delete_filters;

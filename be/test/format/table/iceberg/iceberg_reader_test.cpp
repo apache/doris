@@ -1298,6 +1298,79 @@ TEST_F(IcebergReaderTest, rejects_missing_required_top_level_field_with_v1_reade
     EXPECT_NE(status.to_string().find("has no initial default"), std::string::npos);
 }
 
+TEST_F(IcebergReaderTest, LegacyPromotedCarrierKeepsBothDeleteNames) {
+    for (auto format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
+        const bool parquet = format == TFileFormatType::FORMAT_PARQUET;
+        const std::string path =
+                parquet ? "./be/test/exec/test_data/nested_user_profiles_parquet/"
+                          "part-00000-64a7a390-1a03-4efc-ab51-557e9369a1f9-c000.snappy.parquet"
+                        : "./be/test/exec/test_data/nested_user_profiles_orc/"
+                          "part-00000-62614f23-05d1-4043-a533-b155ef52b720-c000.snappy.orc";
+        for (bool reverse : {false, true}) {
+            SCOPED_TRACE(path + (reverse ? " reversed" : " original"));
+            RuntimeProfile profile("test_profile");
+            RuntimeState state {TQueryGlobals()};
+            TFileScanRangeParams params;
+            params.__set_format_type(format);
+            auto key = iceberg_int_field("current_key", 7, true);
+            key->type.__set_type(TPrimitiveType::BIGINT);
+            schema::external::TFieldPtr ptr;
+            ptr.__set_field_ptr(key);
+            schema::external::TStructField root;
+            root.__set_fields({ptr});
+            schema::external::TSchema schema;
+            schema.__set_schema_id(100);
+            schema.__set_root_field(root);
+            params.__set_current_schema_id(100);
+            params.__set_history_schema_info({schema});
+            io::FileReaderSPtr file;
+            ASSERT_TRUE(io::global_local_filesystem()->open_file(path, &file).ok());
+            TFileRangeDesc range;
+            range.__set_path(path);
+            range.__set_size(file->size());
+            TupleDescriptor tuple {TTupleDescriptor()};
+            std::unordered_map<std::string, uint32_t> positions;
+            auto register_keys = [&](IcebergTableReader& reader) {
+                // Both spellings must bind to the physical id column after promotion.
+                for (bool wide : {reverse, !reverse}) {
+                    DataTypePtr type = std::make_shared<DataTypeInt32>();
+                    if (wide) {
+                        type = std::make_shared<DataTypeInt64>();
+                    }
+                    DataTypePtr common;
+                    ASSERT_TRUE(reader._resolve_equality_key_type(7, nullptr, type, &common).ok());
+                    reader._get_or_register_equality_delete_carrier(7, wide ? "id" : "old_id",
+                                                                    common);
+                }
+                ASSERT_EQ(reader._expand_columns.size(), 1);
+            };
+            if (parquet) {
+                auto physical = ParquetReader::create_unique(
+                        &profile, params, range, 1024, &timezone_obj, nullptr, &state, cache.get());
+                physical->set_file_reader(file);
+                IcebergParquetReader reader(std::move(physical), &profile, &state, params, range,
+                                            nullptr, nullptr, cache.get());
+                register_keys(reader);
+                phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>> predicates;
+                auto status = reader.init_reader({}, &positions, {}, predicates, &tuple, nullptr,
+                                                 nullptr, nullptr, nullptr);
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(reader._nested_equality_delete_columns.size(), 1);
+            } else {
+                auto physical = OrcReader::create_unique(&profile, &state, params, range, 1024,
+                                                         "UTC", nullptr, cache.get());
+                IcebergOrcReader reader(std::move(physical), &profile, &state, params, range,
+                                        nullptr, nullptr, cache.get());
+                register_keys(reader);
+                auto status = reader.init_reader({}, &positions, {}, &tuple, nullptr, nullptr,
+                                                 nullptr, nullptr);
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(reader._nested_equality_delete_columns.size(), 1);
+            }
+        }
+    }
+}
+
 TEST_F(IcebergReaderTest, LegacyHiddenTimeAndInstantKeys) {
     RuntimeProfile profile("test_profile");
     RuntimeState state {TQueryGlobals()};

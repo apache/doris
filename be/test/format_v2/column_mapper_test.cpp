@@ -4576,6 +4576,14 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
     EXPECT_EQ(request.local_positions.at(LocalColumnId(0)), LocalIndex(0));
     EXPECT_EQ(request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(0)));
+
+    // A hidden equality key requires the whole eager root while the deferred output stays full.
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    ASSERT_TRUE(FileScanRequestBuilder(&request).add_predicate_column(LocalColumnId(0)).ok());
+    ASSERT_TRUE(mapper.reconcile_scan_request_after_customization(&request).ok());
+    EXPECT_TRUE(request.conjuncts.empty());
+    EXPECT_EQ(request.metadata_pruning_safe_conjunct_count, 0);
+    EXPECT_EQ(request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
 }
 
 TEST(ColumnMapperTest, RejectedMissingStructPredicateRestoresFullOutputMapping) {
