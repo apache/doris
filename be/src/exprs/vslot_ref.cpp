@@ -89,9 +89,7 @@ Status VSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor&
 Status VSlotRef::open(RuntimeState* state, VExprContext* context,
                       FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _mark_open_finished(scope);
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 Status VSlotRef::execute(VExprContext* context, Block* block, int* result_column_id) const {

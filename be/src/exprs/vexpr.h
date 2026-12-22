@@ -127,12 +127,10 @@ public:
     virtual Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                            VExprContext* context);
 
-    /// Initializes 'context' for execution. If scope if FRAGMENT_LOCAL, both fragment- and
-    /// thread-local state should be initialized. Otherwise, if scope is THREAD_LOCAL, only
-    /// thread-local state should be initialized.
-    //
-    /// Subclasses overriding this function should call VExpr::Open() to recursively call
-    /// Open() on the expr tree
+    /// FRAGMENT_LOCAL initializes both fragment- and thread-local state. Clones open
+    /// only THREAD_LOCAL state and must not modify the shared expression tree.
+    /// Overrides that open children themselves instead of calling VExpr::open() must
+    /// call _mark_open_finished(scope) after all initialization succeeds.
     virtual Status open(RuntimeState* state, VExprContext* context,
                         FunctionContext::FunctionStateScope scope);
 

@@ -100,9 +100,7 @@ Status VirtualSlotRef::open(RuntimeState* state, VExprContext* context,
                             FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
     RETURN_IF_ERROR(_virtual_column_expr->open(state, context, scope));
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _mark_open_finished(scope);
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* block,

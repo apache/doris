@@ -39,9 +39,7 @@ Status VConditionExpr::prepare(RuntimeState* state, const RowDescriptor& desc,
 Status VConditionExpr::open(RuntimeState* state, VExprContext* context,
                             FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    RETURN_IF_ERROR(VExpr::open(state, context, scope));
-    _mark_open_finished(scope);
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void VConditionExpr::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
