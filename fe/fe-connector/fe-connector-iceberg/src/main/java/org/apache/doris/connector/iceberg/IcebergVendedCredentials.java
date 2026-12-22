@@ -41,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** S3 vending policy for one REST session catalog. */
@@ -51,14 +52,16 @@ public final class IcebergVendedCredentials {
     private static final String EXPIRY = S3FileIOProperties.SESSION_TOKEN_EXPIRES_AT_MS;
 
     private final Duration maxAge;
+    private final LongSupplier clock;
 
     // On 304 the SDK rebuilds FileIO from the same session's load response. A new FileIO must not
     // restart the age of that response. Weak identity keys isolate different loads of the same table.
     private final Cache<TableMetadata, RefreshingCredential<Map<String, String>>> credentials =
             Caffeine.newBuilder().weakKeys().build();
 
-    IcebergVendedCredentials(Duration maxAge) {
+    IcebergVendedCredentials(Duration maxAge, LongSupplier clock) {
         this.maxAge = maxAge;
+        this.clock = clock;
     }
 
     public FileIO wrap(FileIO io, Map<String, String> catalogProperties, TableMetadata metadata,
@@ -69,20 +72,23 @@ public final class IcebergVendedCredentials {
         }
         List<StorageCredential> scopes = ((SupportsStorageCredentials) io).credentials();
         // BE accepts one credential per scan. Never collapse multiple independent scopes into one provider.
-        if (scopes.size() > 1 || !metadata.location().startsWith("s3://")) {
+        if (scopes.size() > 1 || !isS3Location(metadata.location())) {
             return io;
         }
-        String prefix = scopes.isEmpty() ? metadata.location() : scopes.get(0).prefix();
+        // A config-only session has no declared scope. Keep routing limited to the table even
+        // when the service later supplies a credential covering its parent directory.
+        boolean declaredScope = !scopes.isEmpty();
+        String prefix = declaredScope ? scopes.get(0).prefix() : metadata.location();
         if (!covers(prefix, metadata.location())) {
             return io;
         }
-        Map<String, String> initial = scopes.isEmpty() ? io.properties() : scopes.get(0).config();
+        Map<String, String> initial = declaredScope ? scopes.get(0).config() : io.properties();
         if (!complete(initial)) {
             return io;
         }
         // The SDK merges catalog options into every table. A catalog session inherited by a table
         // with unrelated overrides must not be replaced by a table-scoped credential.
-        if (scopes.isEmpty() && initial.get(S3FileIOProperties.SESSION_TOKEN)
+        if (!declaredScope && initial.get(S3FileIOProperties.SESSION_TOKEN)
                 .equals(catalogProperties.get(S3FileIOProperties.SESSION_TOKEN))) {
             return io;
         }
@@ -93,9 +99,9 @@ public final class IcebergVendedCredentials {
         }
         RefreshingCredential<Map<String, String>> cache = credentials.get(metadata,
                 ignored -> new RefreshingCredential<>(session(initial), IcebergVendedCredentials::expiry,
-                        REFRESH_AHEAD, maxAge, System::currentTimeMillis));
+                        REFRESH_AHEAD, maxAge, clock));
         return new VendedS3FileIO((DelegateFileIO) io, prefix, options,
-                () -> cache.get(() -> refreshed(load.get(), prefix)));
+                () -> cache.get(() -> refreshed(load.get(), prefix, declaredScope)));
     }
 
     private static boolean supportsRefresh(Map<String, String> options, String path, boolean advertised) {
@@ -118,6 +124,10 @@ public final class IcebergVendedCredentials {
                 || (base != null && endpoint.equals((base.endsWith("/") ? base : base + "/") + path));
     }
 
+    private static boolean isS3Location(String location) {
+        return location.startsWith("s3://") || location.startsWith("s3a://") || location.startsWith("s3n://");
+    }
+
     static boolean covers(String prefix, String location) {
         int length = prefix.endsWith("/") ? prefix.length() - 1 : prefix.length();
         return length > 0 && location.regionMatches(0, prefix, 0, length)
@@ -128,9 +138,10 @@ public final class IcebergVendedCredentials {
         return SESSION_KEYS.stream().allMatch(key -> !config.getOrDefault(key, "").isBlank());
     }
 
-    private static Map<String, String> refreshed(List<Credential> response, String prefix) {
+    private static Map<String, String> refreshed(List<Credential> response, String prefix, boolean declaredScope) {
         if (response.size() != 1 || !covers(response.get(0).prefix(), prefix)
-                || !covers(prefix, response.get(0).prefix()) || !complete(response.get(0).config())) {
+                || (declaredScope && !covers(prefix, response.get(0).prefix()))
+                || !complete(response.get(0).config())) {
             throw new IllegalStateException("Expected one complete S3 session credential for the original prefix");
         }
         return session(response.get(0).config());

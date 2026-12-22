@@ -18,6 +18,7 @@
 suite("test_iceberg_vended_credentials", "p0,external") {
     String catalog = "test_iceberg_vended_credentials"
     String maxAge = "iceberg.rest.vended-credentials-max-age-seconds"
+    String viewEnabled = "iceberg.rest.view-enabled"
     String properties = """
         'type' = 'iceberg', 'iceberg.catalog.type' = 'rest',
         'uri' = 'https://catalog.example.invalid', 'warehouse' = 'fixture',
@@ -29,10 +30,13 @@ suite("test_iceberg_vended_credentials", "p0,external") {
         exception "${maxAge} must be positive"
     }
     sql "CREATE CATALOG ${catalog} PROPERTIES (${properties}, '${maxAge}' = '60')"
-    sql "ALTER CATALOG ${catalog} SET PROPERTIES ('${maxAge}' = '300')"
+    // SHOW masks credential settings. Check atomic updates with a visible companion property.
+    sql "ALTER CATALOG ${catalog} SET PROPERTIES ('${maxAge}' = '300', '${viewEnabled}' = 'false')"
+    def showViewEnabled = { sql("SHOW CATALOG ${catalog}").find { it[0] == viewEnabled }[1] }
+    assertEquals("false", showViewEnabled())
     test {
-        sql "ALTER CATALOG ${catalog} SET PROPERTIES ('${maxAge}' = '-1')"
+        sql "ALTER CATALOG ${catalog} SET PROPERTIES ('${maxAge}' = '-1', '${viewEnabled}' = 'true')"
         exception "${maxAge} must be positive"
     }
-    assertTrue(sql("SHOW CREATE CATALOG ${catalog}")[0][1].contains(maxAge))
+    assertEquals("false", showViewEnabled())
 }

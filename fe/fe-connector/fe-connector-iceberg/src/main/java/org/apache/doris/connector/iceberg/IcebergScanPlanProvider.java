@@ -2671,7 +2671,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
         // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
         // table yields no vended token (flag off / non-REST -> empty -> no-op).
-        if (context != null) {
+        // Labels are carried in the task and an empty pin produces no ranges. Neither should
+        // depend on a storage credential request. Table admission above still applies to both.
+        boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
+        if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
             Map<String, String> vendedBeProps =
                     storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
             vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));

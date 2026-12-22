@@ -116,6 +116,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
      * (an empty/null token -> empty result, mirroring {@code DefaultConnectorContext} — so a test can prove the
      * catalog-flag GATE end-to-end: flag off -> empty token -> no vended {@code location.*}). */
     Map<String, String> vendedBeProps = Collections.emptyMap();
+    UnaryOperator<Map<String, String>> vendConverter = raw -> vendedBeProps;
     Map<String, String> lastVendRequest;
 
     /** Raw URIs the connector routed through {@link #normalizeStorageUri} (data/delete-path normalization). */
@@ -193,7 +194,7 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
         // configured BE-canonical creds. The real normalization (StorageProperties.createAll ->
         // getBackendPropertiesFromStorageMap) is covered by fe-core's DefaultConnectorContext tests.
         return (rawVendedCredentials == null || rawVendedCredentials.isEmpty())
-                ? Collections.emptyMap() : vendedBeProps;
+                ? Collections.emptyMap() : vendConverter.apply(rawVendedCredentials);
     }
 
     /** The type the wrapper forwarded to {@link #createSiblingConnector} (proves the decorator delegates it). */

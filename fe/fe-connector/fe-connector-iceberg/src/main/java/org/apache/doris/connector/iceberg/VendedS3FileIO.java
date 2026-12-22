@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
+
 import com.google.common.collect.Iterables;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.aws.AwsClientProperties;
@@ -81,7 +83,14 @@ final class VendedS3FileIO implements DelegateFileIO {
     }
 
     Map<String, String> currentProperties() {
-        return rotate(s3.properties(), credentials.get());
+        Map<String, String> session = credentials.get();
+        Map<String, String> current = rotate(s3.properties(), session);
+        // The BE converter prefers Doris aliases over SDK names. Publish the entire session together
+        // so an inherited alias cannot pair an old access key with a renewed token.
+        current.put(S3FileSystemProperties.ACCESS_KEY, session.get(S3FileIOProperties.ACCESS_KEY_ID));
+        current.put(S3FileSystemProperties.SECRET_KEY, session.get(S3FileIOProperties.SECRET_ACCESS_KEY));
+        current.put(S3FileSystemProperties.SESSION_TOKEN, session.get(S3FileIOProperties.SESSION_TOKEN));
+        return current;
     }
 
     private static Map<String, String> rotate(Map<String, String> options, Map<String, String> session) {
@@ -89,6 +98,13 @@ final class VendedS3FileIO implements DelegateFileIO {
         current.remove(S3FileIOProperties.SESSION_TOKEN_EXPIRES_AT_MS);
         current.putAll(session);
         return current;
+    }
+
+    private static Map<String, String> snapshot(Map<String, String> options, Map<String, String> session) {
+        Map<String, String> frozen = rotate(options, session);
+        // Detached SDK clients would otherwise fetch credentials again and reject sessions without expiry.
+        frozen.put(AwsClientProperties.REFRESH_CREDENTIALS_ENABLED, "false");
+        return frozen;
     }
 
     private Object writeReplace() {
@@ -99,10 +115,10 @@ final class VendedS3FileIO implements DelegateFileIO {
         Map<String, String> root = original.properties();
         if (scopes.isEmpty() || s3.properties().get(S3FileIOProperties.SESSION_TOKEN)
                 .equals(root.get(S3FileIOProperties.SESSION_TOKEN))) {
-            root = rotate(root, session);
+            root = snapshot(root, session);
         }
         if (!scopes.isEmpty()) {
-            scopes = List.of(StorageCredential.create(prefix, rotate(scopes.get(0).config(), session)));
+            scopes = List.of(StorageCredential.create(prefix, snapshot(scopes.get(0).config(), session)));
         }
         return CatalogUtil.loadFileIO(original.getClass().getName(), root, conf, scopes);
     }
