@@ -47,6 +47,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
@@ -485,6 +486,29 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public boolean supportsTopNLazyMaterialize() {
         return hasCapability(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE);
+    }
+
+    /**
+     * Path keys a connector can identify before scan translation. A partition source column
+     * (for example, the input to a bucket transform) can still be a regular file column.
+     */
+    public Set<String> getKnownPathPartitionKeys() {
+        if (!isPartitionedTable()) {
+            return Collections.emptySet();
+        }
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        Connector connector = pluginCatalog.getConnector();
+        ConnectorSession session = pluginCatalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        return resolveConnectorTableHandle(session, metadata)
+                .flatMap(handle -> {
+                    ConnectorScanPlanProvider provider = withPluginContextClassLoader(connector,
+                            () -> connector.getScanPlanProvider(handle));
+                    return withPluginContextClassLoader(provider, () -> provider.getPathPartitionKeys(session, handle));
+                })
+                .orElse(Collections.emptyList()).stream()
+                .map(key -> metadata.fromRemoteColumnName(session, db.getRemoteName(), getRemoteName(), key))
+                .collect(Collectors.toSet());
     }
 
     /**

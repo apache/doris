@@ -17,10 +17,15 @@
 
 package org.apache.doris.nereids.processor.post.materialize;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.IntegerType;
 
 import com.google.common.collect.ImmutableList;
@@ -36,6 +41,25 @@ import java.util.Map;
 import java.util.Set;
 
 public class LazyMaterializeTopNTest {
+
+    @Test
+    public void testFileScanKeepsOnlySplitSuppliedPartitionKeys() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(true);
+        Mockito.when(table.getKnownPathPartitionKeys()).thenReturn(ImmutableSet.of("file_id"));
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getTable()).thenReturn(table);
+        Slot fileId = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("file_id", Type.INT), "alias", ImmutableList.of());
+        Slot payload = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                new Column("payload", Type.STRING), "file_id", ImmutableList.of());
+        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(fileId, payload));
+        Set<Slot> required = new HashSet<>();
+
+        LazyMaterializeTopN.collectProjectAndScanInputs(scan, required);
+
+        Assertions.assertEquals(ImmutableSet.of(fileId), required);
+    }
 
     @Test
     public void testAliasIsRequiredWhenItsBaseSlotIsMaterialized() {

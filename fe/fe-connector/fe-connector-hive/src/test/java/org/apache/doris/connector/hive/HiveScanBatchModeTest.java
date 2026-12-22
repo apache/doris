@@ -1944,6 +1944,7 @@ public class HiveScanBatchModeTest {
                     () -> Assertions.assertEquals("q", props.get(ScanNodePropertyKeys.TEXT_ENCLOSE)),
                     () -> Assertions.assertEquals("e", props.get(ScanNodePropertyKeys.TEXT_ESCAPE)),
                     () -> Assertions.assertEquals("false", props.get(ScanNodePropertyKeys.TEXT_TRIM_DOUBLE_QUOTES)));
+            Assertions.assertEquals(Optional.of(partitionKeys), provider.getPathPartitionKeys(new FakeSession(), handle));
             Assertions.assertEquals(partitionKeys.isEmpty() ? null : "bucket",
                     props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
         }
