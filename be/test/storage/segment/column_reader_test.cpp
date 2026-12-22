@@ -5740,4 +5740,28 @@ TEST_F(ColumnReaderTest, RleReadByRowidsCursorSyncAndPageTailRepeat) {
     }
 }
 
+TEST_F(ColumnReaderTest, DefaultAndTypedConstructorsInitializeMembers) {
+    ColumnReader default_reader;
+    EXPECT_EQ(0, default_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_children_column_type);
+    EXPECT_FALSE(default_reader.is_nullable());
+    EXPECT_FALSE(default_reader._use_index_page_cache);
+    EXPECT_EQ(NO_COMPRESSION, default_reader.get_compression());
+    EXPECT_EQ(0, default_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              default_reader._dict_encoding_type);
+
+    ColumnReader typed_reader(FieldType::OLAP_FIELD_TYPE_ARRAY, FieldType::OLAP_FIELD_TYPE_INT);
+    EXPECT_EQ(0, typed_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_ARRAY, typed_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_INT, typed_reader._meta_children_column_type);
+    EXPECT_FALSE(typed_reader.is_nullable());
+    EXPECT_FALSE(typed_reader._use_index_page_cache);
+    EXPECT_EQ(NO_COMPRESSION, typed_reader.get_compression());
+    EXPECT_EQ(0, typed_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              typed_reader._dict_encoding_type);
+}
+
 } // namespace doris::segment_v2
