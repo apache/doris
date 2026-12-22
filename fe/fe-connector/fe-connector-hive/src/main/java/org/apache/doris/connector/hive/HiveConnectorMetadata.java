@@ -28,6 +28,7 @@ import org.apache.doris.connector.hms.HmsCreateTableRequest;
 import org.apache.doris.connector.hms.HmsPartitionBatchResult;
 import org.apache.doris.connector.hms.HmsPartitionBatchStats;
 import org.apache.doris.connector.hms.HmsPartitionFilterSaturatedException;
+import org.apache.doris.connector.hms.HmsPartitionIdentity;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.hms.HmsTableInfo.RelationKind;
@@ -234,9 +235,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     // the on/off feature gate (enable_get_row_count_from_file_list) is still honored, fe-core side.
     private static final int STATS_PARTITION_SAMPLE_SIZE = 30;
 
-    // Upper bound on partitions listed from HMS for the file-list estimate, matching HiveScanPlanProvider.
-    private static final int MAX_PARTITIONS_FOR_STATS = 100000;
-
     private final HmsClient hmsClient;
     // iceberg.view.dialect-mode=true: classify HMS objects by their markers and read Iceberg views through the
     // Iceberg sibling. Off keeps the original rule, under which any object carrying view text is a Hive view.
@@ -257,13 +255,14 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     // PERF-06 (S6): cross-query DERIVED partition-view cache A (generic ConnectorMetadataCache), injected by
     // the owning HiveConnector; null = no cross-query derived layer (the convenience/test ctors below pass null,
     // matching every existing direct-construction test). Layered ABOVE the raw per-name HMS listing served by
-    // CachingHmsClient: a hit skips both the derived-view BUILD (the per-name HiveWriteUtils.toPartitionValues
-    // parse + ConnectorPartitionInfo construction in listPartitions) and the collectPartitionNames call, keyed by
-    // (db, table, snapshotId=-1, schemaId=-1) — hive is snapshot-less (beginQuerySnapshot always pins -1) and its
-    // handle carries no schema version, so both axes are pinned "unversioned". Consumed only by listPartitions:
+    // CachingHmsClient: a hit skips the derived-view BUILD (the per-name HiveWriteUtils.toPartitionValues
+    // parse + ConnectorPartitionInfo construction in listPartitions), and counts only for the listing the view was
+    // built from (HivePartitionView). Keyed by (db, table, snapshotId=-1, schemaId=-1) — hive is snapshot-less
+    // (beginQuerySnapshot always pins -1) and its handle carries no schema version, so both axes are pinned
+    // "unversioned". Consumed only by listPartitions:
     // getMvccPartitionView returns Optional.empty() for a real hive handle (the SPI default), so fe-core's generic
     // MTMV model already falls back to listPartitions for hive — there is no second enumeration hook to wrap.
-    private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache;
+    private final ConnectorMetadataCache<HivePartitionView> partitionViewCache;
 
     public HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context) {
         this(hmsClient, properties, context, type -> {
@@ -284,7 +283,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             Function<HiveTableType, SiblingConnector> siblingFactory,
             Function<ConnectorTableHandle, SiblingConnector> siblingOwnerResolver,
             HiveFileListingCache fileListingCache,
-            ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache) {
+            ConnectorMetadataCache<HivePartitionView> partitionViewCache) {
         this.hmsClient = hmsClient;
         this.viewDialectMode = properties.viewDialectModeEnabled();
         this.context = context;
@@ -1017,8 +1016,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
 
     /**
      * Resolves the data locations to list: the table location for an unpartitioned table, else every
-     * partition's location (bounded by {@link #MAX_PARTITIONS_FOR_STATS}). A partition or table with no
-     * location contributes nothing.
+     * partition's location. A partition or table with no location contributes nothing.
      */
     private List<PartitionRef> resolvePartitionRefs(HiveTableHandle handle) {
         List<String> partKeyNames = handle.getPartitionKeyNames();
@@ -1028,8 +1026,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
                     ? Collections.emptyList()
                     : Collections.singletonList(new PartitionRef(location, Collections.emptyList()));
         }
-        List<String> partNames = hmsClient.listPartitionNames(
-                handle.getDbName(), handle.getTableName(), MAX_PARTITIONS_FOR_STATS);
+        List<String> partNames = collectPartitionNames(handle, false);
         if (partNames.isEmpty()) {
             return Collections.emptyList();
         }
@@ -1127,8 +1124,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
      *
      * <p>PERF-06 cache A: the BUILT {@code List<ConnectorPartitionInfo>} is memoized across queries in
      * {@link #partitionViewCache}, keyed by {@code (db, table, -1, -1)} (hive is snapshot-less and carries no
-     * schema version — see the field javadoc) — a hit skips both {@link #collectPartitionNames} (which is itself
-     * already CACHED by {@code CachingHmsClient}) and the per-name value-parse/derive loop below. The cache is
+     * schema version — see the field javadoc) — a hit skips the per-name value-parse/derive loop below. The names
+     * are read first on every call, from {@code CachingHmsClient}'s cache, and a view built from another listing is
+     * rebuilt: the names cache alone decides how fresh the partitions are. The view cache is
      * BYPASSED (compute directly, never populated) when {@code partitionViewCache} is {@code null} (the
      * convenience/test ctors) or {@code filter} is present (not the pruning path, and not keyed by filter).
      */
@@ -1148,19 +1146,44 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
                 return toConnectorPartitionInfos(pruningResult.partitions, hiveHandle.getPartitionKeyNames());
             }
         }
+        // Query partition pruning: CACHED listing (use_meta_cache contract; legacy pruned off HiveExternalMetaCache).
+        List<String> partitionNames = collectPartitionNames(hiveHandle, false);
         if (partitionViewCache == null || filter.isPresent()) {
-            return listPartitionsUncached(hiveHandle);
+            return buildPartitionView(hiveHandle, partitionNames).getPartitions();
         }
         ConnectorTableKey key = new ConnectorTableKey(
                 hiveHandle.getDbName(), hiveHandle.getTableName(), -1L, -1L);
-        return partitionViewCache.get(key, () -> listPartitionsUncached(hiveHandle));
+        return partitionViewCache.get(key,
+                view -> view.isBuiltFrom(partitionNames, hiveHandle.getPartitionKeyNames()),
+                () -> buildPartitionView(hiveHandle, partitionNames)).getPartitions();
     }
 
-    /** The derivation seam PERF-06 cache A wraps: builds the full partition-view list, uncached. */
-    private List<ConnectorPartitionInfo> listPartitionsUncached(HiveTableHandle hiveHandle) {
+    /**
+     * Refuses a listing whose names carry other partition keys than the table, or the same keys in another order.
+     *
+     * <p>The table and its partition names are cached separately, so after the table is re-created outside Doris they
+     * can describe different tables for a while. The values are labelled with the table's partition keys by position,
+     * so such names would be mislabelled, and a scan would pass over the directories that are gone.
+     */
+    static void checkPartitionKeys(HiveTableHandle hiveHandle, List<String> partitionNames) {
         List<String> partKeyNames = hiveHandle.getPartitionKeyNames();
-        // Query partition pruning: CACHED listing (use_meta_cache contract; legacy pruned off HiveExternalMetaCache).
-        List<String> partitionNames = collectPartitionNames(hiveHandle, false);
+        List<String> expectedKeys = partKeyNames.stream()
+                .map(name -> name.toLowerCase(Locale.ROOT))
+                .collect(Collectors.toList());
+        for (String partitionName : partitionNames) {
+            if (!HmsPartitionIdentity.keysFromName(partitionName).equals(expectedKeys)) {
+                throw new DorisConnectorException("Partition " + partitionName + " of Hive table "
+                        + hiveHandle.getDbName() + "." + hiveHandle.getTableName() + " does not match the table's "
+                        + "partition keys " + partKeyNames + ". The table was probably re-created outside Doris: "
+                        + "run REFRESH TABLE and retry");
+            }
+        }
+    }
+
+    /** The derivation seam PERF-06 cache A wraps: one {@link ConnectorPartitionInfo} per rendered partition name. */
+    private static HivePartitionView buildPartitionView(HiveTableHandle hiveHandle, List<String> partitionNames) {
+        checkPartitionKeys(hiveHandle, partitionNames);
+        List<String> partKeyNames = hiveHandle.getPartitionKeyNames();
         List<ConnectorPartitionInfo> result = new ArrayList<>(partitionNames.size());
         for (String partitionName : partitionNames) {
             // Parse the ordered values ONCE (connector-side); supply them to fe-core so it does not re-run the
@@ -1172,7 +1195,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
                     orderedValues,
                     toPartitionValueNullFlags(orderedValues)));
         }
-        return result;
+        return new HivePartitionView(partitionNames, partKeyNames, result);
     }
 
     private PartitionPruningResult prunePartitions(ConnectorSession session, HiveTableHandle hiveHandle,
@@ -2781,19 +2804,23 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
      * the segments in the table's partition-key order, but it LOWERCASES the rendered key, so a declared key
      * such as {@code P-X} comes back as {@code p-x}. Matching the rendered spelling against the declared one
      * would find no value for that key, reject every real partition, and — because this prefilter's result
-     * becomes the logical selected view — make the query return no rows. The key spelling is therefore not
-     * trusted at all; only the value order is.</p>
+     * becomes the logical selected view — make the query return no rows. The keys are therefore compared
+     * ignoring case.</p>
      *
-     * <p>{@code null} means "not interpretable" (a segment count that does not match the declared key count),
-     * NOT "matches nothing": the caller must keep such a name rather than drop it.</p>
+     * <p>{@code null} means "not interpretable" (a segment count that does not match the declared key count, or
+     * other keys than the declared ones in their order), NOT "matches nothing": the caller must keep such a name
+     * rather than drop it. The full view, which the engine asks for when nothing is pruned, refuses names that
+     * carry other keys ({@link #buildPartitionView}).</p>
      */
     static Map<String, String> parsePartitionName(String partName,
             List<String> partKeyNames) {
         String[] parts = partName.split("/");
+        List<String> renderedKeys = new ArrayList<>(parts.length);
         List<String> decodedValues = new ArrayList<>(parts.length);
         for (String part : parts) {
             int eq = part.indexOf('=');
             if (eq > 0) {
+                renderedKeys.add(HiveWriteUtils.unescapePathName(part.substring(0, eq)));
                 // Unescape the VALUE: HMS get_partition_names returns Hive-escaped names (e.g. "%3A" for ':').
                 // The predicate literal side (extractLiteralValue) is unescaped, so matchesPredicates' string
                 // compare needs the value unescaped too — otherwise an escaped partition value silently drops
@@ -2807,6 +2834,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
         }
         Map<String, String> values = new HashMap<>();
         for (int index = 0; index < partKeyNames.size(); index++) {
+            if (!renderedKeys.get(index).equalsIgnoreCase(partKeyNames.get(index))) {
+                return null;
+            }
             values.put(partKeyNames.get(index), decodedValues.get(index));
         }
         return values;

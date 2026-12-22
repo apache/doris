@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.metacache;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.connector.cache.CacheSpec;
 
 import org.junit.jupiter.api.Assertions;
@@ -72,6 +73,25 @@ public class FeMetaCacheEntryTest {
             Assertions.assertEquals(-1L, stats.getGlobalMaxWeight());
             Assertions.assertEquals(-1L, stats.getGlobalEstimatedWeight());
         } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testEntryIsBuiltWithAnyRefreshInterval() {
+        // Every external catalog builds such entries for its names when it initializes. 200,000,000 minutes fit a
+        // Duration but not its nanoseconds. MUTATION: Duration.ofMinutes(minutes) -> "long overflow" -> red.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try {
+            for (long minutes : new long[] {-Long.MAX_VALUE, 0L, 200_000_000L, Long.MAX_VALUE}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                FeMetaCacheEntry<String, Integer> entry = new FeMetaCacheEntry<>(
+                        "names", String::length, CacheSpec.of(true, 60L, 100L), executor, true);
+                Assertions.assertEquals(Integer.valueOf(3), entry.get("key"), "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
             executor.shutdownNow();
         }
     }

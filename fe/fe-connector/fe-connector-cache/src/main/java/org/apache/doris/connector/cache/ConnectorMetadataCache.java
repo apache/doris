@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -111,6 +112,25 @@ public final class ConnectorMetadataCache<V> {
     public V get(ConnectorTableKey key, Supplier<V> loader) {
         Objects.requireNonNull(loader, "loader can not be null");
         return entry.get(key, ignored -> loader.get());
+    }
+
+    /**
+     * Like {@link #get(ConnectorTableKey, Supplier)}, for a value derived from another cached value (its source).
+     * {@code isCurrent} tells whether a value was derived from the source the caller holds, which {@code loader}
+     * derives it from; one that was not is dropped and loaded again. So a derived value follows its source and has
+     * no freshness of its own: whatever its TTL, and however a reload or an invalidation of the source interleaves
+     * with this call, the caller gets a value of its own source. Callers holding the same source share one load.
+     */
+    public V get(ConnectorTableKey key, Predicate<V> isCurrent, Supplier<V> loader) {
+        Objects.requireNonNull(isCurrent, "isCurrent can not be null");
+        V value = get(key, loader);
+        if (isCurrent.test(value)) {
+            return value;
+        }
+        entry.compareAndSet(key, value, null);
+        V reloaded = get(key, loader);
+        // Another caller, holding another source, can have loaded meanwhile: serve this one without caching.
+        return isCurrent.test(reloaded) ? reloaded : loader.get();
     }
 
     /** Evicts every cached snapshot/schema entry of one (db, table). Backs REFRESH TABLE / table-level invalidation. */

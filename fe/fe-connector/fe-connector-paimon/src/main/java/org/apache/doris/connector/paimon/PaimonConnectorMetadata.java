@@ -109,7 +109,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
 
     // FIX-4: per-catalog latest-snapshot-id cache (injected by PaimonConnector, the long-lived owner) so the
     // query-begin pin serves a STABLE snapshot id across queries within the TTL (restores the legacy table
-    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl<=0 => always live) so the
+    // cache). The 3-arg / 4-arg ctors give each metadata its OWN disabled cache (ttl=0 => always live) so the
     // existing direct-construction tests compile unchanged; production goes through the 5-arg ctor.
     private final PaimonLatestSnapshotCache latestSnapshotCache;
 
@@ -342,21 +342,21 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         // resolveTable branches on isSystemTable() to pick the 4-arg sys Identifier vs the 2-arg
         // base Identifier on a transient-table-null reload, so a sys handle reads its OWN rowType.
         Table table = resolveTable(paimonHandle);
-        // For a non-system data table, read the LATEST schema FRESH via the connector's schema manager
-        // (schemaManager().latest()), NOT the cached Table's rowType(): paimon's CachingCatalog returns a
-        // Table instance whose rowType() is FROZEN at load time, while an external ALTER ADD COLUMNS bumps
-        // the schema file (new schema id) WITHOUT a new snapshot — so rowType() (and the latest snapshot's
-        // schemaId) stay behind while schemaManager().latest() advances. Reading latest restores legacy
-        // PaimonExternalTable parity so a no-cache catalog (meta.cache.paimon.table.ttl-second=0) — and a
-        // with-cache catalog after REFRESH busts the FE schema cache — reflects the external schema change.
-        // partitionKeys/primaryKeys also come from the resolved latest schema (parity with the at-snapshot
-        // path; the handle's keys were built from the stale cached table). latestSchema() is empty for a
-        // non-DataTable backend (e.g. FormatTable) or a schema-less table -> fall back to rowType(). System
-        // tables (isSystemTable()) always keep their synthetic rowType() (no schema-version history; some
-        // are not DataTable). Sharing buildTableSchema with the at-snapshot path keeps the two from drifting.
+        // For a non-system data table, read the LATEST schema from the connector's schema manager, NOT the cached
+        // Table's rowType(): paimon's CachingCatalog returns a Table instance whose rowType() is FROZEN at load
+        // time, while an external ALTER ADD COLUMNS bumps the schema file (new schema id) WITHOUT a new snapshot —
+        // so rowType() (and the latest snapshot's schemaId) stay behind while schemaManager().latest() advances.
+        // The latest schema is the one pinned with the latest snapshot (latestPin), which a query binds too, so
+        // DESC (served from this read through the FE schema cache) and a query agree until the pin is reloaded or
+        // REFRESH invalidates it; it is read live on a miss and always when caching is off (ttl-second=0), which
+        // keeps legacy PaimonExternalTable parity for a no-cache catalog. partitionKeys/primaryKeys also come from
+        // that schema (parity with the at-snapshot path; the handle's keys were built from the stale cached
+        // table). It is empty for a non-DataTable backend (e.g. FormatTable) or a schema-less table -> fall back
+        // to rowType(). System tables (isSystemTable()) always keep their synthetic rowType() (no schema-version
+        // history; some are not DataTable). Sharing buildTableSchema with the at-snapshot path keeps the two from
+        // drifting.
         if (!paimonHandle.isSystemTable()) {
-            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest =
-                    readMetadataAuthenticated(() -> catalogOps.latestSchema(table));
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = latestPin(paimonHandle).schema;
             if (latest.isPresent()) {
                 PaimonCatalogOps.PaimonSchemaSnapshot schema = latest.get();
                 return buildTableSchema(
@@ -663,16 +663,44 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         if (paimonHandle.isSystemTable()) {
             return Optional.empty();
         }
-        // FIX-4: serve the latest snapshot id through the per-catalog cache so the with-cache catalog pins a
-        // STABLE id across queries (an external write made after the pin is invisible until the entry expires
-        // or REFRESH TABLE/CATALOG invalidates it). The live read (resolveTable + latestSnapshotId) runs only
-        // on a miss; when caching is disabled (ttl-second<=0, the no-cache catalog) it runs every call.
-        Identifier identifier = Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName());
-        long id = latestSnapshotCache.getOrLoad(identifier,
-                () -> readMetadataAuthenticated(
-                        () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L)));
-        StatementPin pin = statementPin(paimonHandle, resolveTable(paimonHandle), id);
+        // FIX-4: serve the latest snapshot id and schema id through the per-catalog cache so the with-cache
+        // catalog pins a STABLE pair across queries (an external write or schema change made after the pin is
+        // invisible until the entry is refreshed or REFRESH TABLE/CATALOG invalidates it). The live read runs only
+        // on a miss; when caching is disabled (ttl-second=0, the no-cache catalog) it runs every call.
+        StatementPin pin = latestStatementPin(paimonHandle);
         return Optional.of(partitionSnapshot(pin.snapshotId, pin.schemaId(), pin.coordinates));
+    }
+
+    /**
+     * Pins a statement to the latest pin of its table. A cached pin can outlive the files it names: another engine
+     * dropped the table and created it again, or the pinned snapshot expired. A new statement then drops everything
+     * cached for the table and pins its current state, or every retry would fail on the same pin until it is
+     * reloaded (with ttl-second=-1, until REFRESH). A statement that is pinned already keeps its pin, so a table
+     * replaced while it runs still fails it.
+     */
+    private StatementPin latestStatementPin(PaimonTableHandle handle) {
+        try {
+            return pinLatest(handle);
+        } catch (RuntimeException e) {
+            if (!PaimonSchemaPin.isOutdated(e)) {
+                throw e;
+            }
+            latestSnapshotCache.invalidate(Identifier.create(handle.getDatabaseName(), handle.getTableName()));
+            // The handle can hold the replaced table object as well. Only loading by name tells a dropped table from
+            // an empty one.
+            handle.setPaimonTable(null);
+            Table current = resolveTable(handle);
+            if (!handle.getPartitionKeys().equals(current.partitionKeys())) {
+                throw PaimonSchemaPin.changed(e);
+            }
+            handle.setPaimonTable(current);
+            return pinLatest(handle);
+        }
+    }
+
+    private StatementPin pinLatest(PaimonTableHandle handle) {
+        PaimonLatestSnapshotCache.LatestPin latest = latestPin(handle);
+        return statementPin(handle, resolveTable(handle), latest.snapshotId, () -> latest.schema);
     }
 
     private ConnectorMvccSnapshot partitionSnapshot(long snapshotId, long schemaId, Map<String, String> coordinates) {
@@ -687,6 +715,27 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             }
         }
         return snapshot.build();
+    }
+
+    /**
+     * The latest pin of a table, served by {@link #latestSnapshotCache}: read live on a miss, and on every call when
+     * caching is off (ttl-second=0).
+     */
+    private PaimonLatestSnapshotCache.LatestPin latestPin(PaimonTableHandle handle) {
+        Identifier identifier = Identifier.create(handle.getDatabaseName(), handle.getTableName());
+        return latestSnapshotCache.getOrLoad(identifier,
+                () -> readMetadataAuthenticated(() -> readLatestPin(catalogOps, resolveTable(handle))));
+    }
+
+    /**
+     * Reads a table's latest snapshot id, then its latest schema. The schema is read second, so it is never older
+     * than the one the snapshot was written with; it can be newer (a schema change without a new snapshot), which
+     * a query reads the snapshot's data files with. Shared by a query's miss and the cache's background refresh
+     * ({@code PaimonConnector#loadLatestPin}).
+     */
+    static PaimonLatestSnapshotCache.LatestPin readLatestPin(PaimonCatalogOps catalogOps, Table table) {
+        long snapshotId = catalogOps.latestSnapshotId(table).orElse(-1L);
+        return new PaimonLatestSnapshotCache.LatestPin(snapshotId, catalogOps.latestSchema(table));
     }
 
     @Override
@@ -715,9 +764,14 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         }
     }
 
-    private StatementPin statementPin(PaimonTableHandle handle, Table table, long snapshotId) {
+    /**
+     * The statement's pin of {@code handle}: {@code snapshotId} with the schema {@code schemaRead} returns, both read
+     * once per statement inside the authenticated context.
+     */
+    private StatementPin statementPin(PaimonTableHandle handle, Table table, long snapshotId,
+            Supplier<Optional<PaimonCatalogOps.PaimonSchemaSnapshot>> schemaRead) {
         return statementPins.computeIfAbsent(handle, ignored -> readMetadataAuthenticated(() -> {
-            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> schema = catalogOps.latestSchema(table);
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> schema = schemaRead.get();
             long schemaId = schema.map(PaimonCatalogOps.PaimonSchemaSnapshot::schemaId).orElse(-1L);
             Map<String, String> coordinates = PaimonSchemaPin.capture(table, schemaId, snapshotId);
             // Detect recreation between reading the schema and capturing its physical file coordinates.
@@ -908,7 +962,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
                 long snapshotId = catalogOps.latestSnapshotId(branchTable).orElse(-1L);
                 // A schema-only ALTER advances the branch schema without creating a data snapshot.
                 // Bind the branch's exact current schema independently of its latest data snapshot.
-                StatementPin pin = statementPin(paimonHandle.withBranch(branchName), branchTable, snapshotId);
+                StatementPin pin = statementPin(paimonHandle.withBranch(branchName), branchTable, snapshotId,
+                        () -> catalogOps.latestSchema(branchTable));
                 long schemaId = pin.schemaId();
                 // Carry the branch identity to applySnapshot via an internal sentinel
                 // (CoreOptions.BRANCH key). Branch is a handle-IDENTITY change, not a scan-copy
@@ -959,7 +1014,8 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
                         : pinnedSnapshotId(table, resolved);
                 // The statement fence pins data visibility, not schema time travel. Planning-only
                 // aliases must retain the latest-schema projection used by the plain relation.
-                StatementPin pin = usesStatementFence ? statementPin(paimonHandle, table, pinnedId) : null;
+                StatementPin pin = usesStatementFence ? statementPin(paimonHandle, table, pinnedId,
+                        () -> latestPin(paimonHandle).schema) : null;
                 long schemaId = pin != null ? pin.schemaId()
                         : pinnedId < 0 ? -1L : catalogOps.snapshotSchemaId(table, pinnedId).orElse(-1L);
                 if (pin != null) {
@@ -1619,9 +1675,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             return buildColumnHandles(schemaForPin(paimonHandle, table, boundSchema.get()).fields(),
                     !paimonHandle.isSystemTable());
         }
-        // Mirror getTableSchema(session, handle): for a non-system data table read the LATEST schema FRESH
-        // via schemaManager().latest(), NOT the cached Table's rowType(). paimon's CachingCatalog freezes
-        // rowType() at load time, while an external ALTER (e.g. RENAME COLUMN) bumps the schema file WITHOUT
+        // Mirror getTableSchema(session, handle): for a non-system data table read the LATEST schema, the one
+        // pinned with the latest snapshot (latestPin), NOT the cached Table's rowType(). paimon's CachingCatalog
+        // freezes rowType() at load time, while an external ALTER (e.g. RENAME COLUMN) bumps the schema file WITHOUT
         // a new snapshot — so a stale rowType() keeps the OLD column names. The handle map would then be
         // keyed by the old names, the renamed scan slot would miss the map and be silently dropped from the
         // scan's `columns`, and the schema-evolution dict's current(-1) entry would omit it -> the BE
@@ -1629,8 +1685,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         // (aborts the BE). latestSchema() is empty for a non-DataTable/schema-less backend -> fall back to
         // rowType(). System tables keep their synthetic rowType() (no schema-version history).
         if (!paimonHandle.isSystemTable()) {
-            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest =
-                    readMetadataAuthenticated(() -> catalogOps.latestSchema(table));
+            Optional<PaimonCatalogOps.PaimonSchemaSnapshot> latest = latestPin(paimonHandle).schema;
             if (latest.isPresent()) {
                 return buildColumnHandles(latest.get().fields(), true);
             }
@@ -1809,10 +1864,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
      * post-creation, so schema evolution (e.g. ADD COLUMN) does not change what this method computes.
      */
     private ConnectorTableKey partitionViewCacheKey(PaimonTableHandle paimonHandle) {
-        Identifier identifier = Identifier.create(paimonHandle.getDatabaseName(), paimonHandle.getTableName());
-        long snapshotId = latestSnapshotCache.getOrLoad(identifier,
-                () -> readMetadataAuthenticated(
-                        () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L)));
+        long snapshotId = latestPin(paimonHandle).snapshotId;
         return new ConnectorTableKey(
                 paimonHandle.getDatabaseName(), paimonHandle.getTableName(), snapshotId, -1L);
     }

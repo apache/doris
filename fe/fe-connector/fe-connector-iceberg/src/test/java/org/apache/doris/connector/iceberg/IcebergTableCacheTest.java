@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.cache.MetaCacheCleanup;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -54,11 +55,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -590,7 +594,7 @@ public class IcebergTableCacheTest {
             loads.incrementAndGet();
             return table("second");
         });
-        // ttl-second=0 (the no-cache catalog) reads live every time. MUTATION: caching despite ttl<=0 ->
+        // ttl-second=0 (the no-cache catalog) reads live every time. MUTATION: caching despite ttl=0 ->
         // second=="first" / loads==1 -> red.
         Assertions.assertEquals("second", second.name(), "ttl-second=0 must always read the live table");
         Assertions.assertEquals(2, loads.get());
@@ -599,9 +603,38 @@ public class IcebergTableCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
-        // ttl-second=-1 (or any negative) is still the no-cache catalog. Guards the CacheSpec trap where
-        // ttl == -1 means "no expiration (enabled)": the adapter must translate "<= 0" to disabled.
+    public void hotTableIsReplacedByTheCatalogLoaderAndEachOwnerReleasedOnce() throws Exception {
+        // A cached table read again after the refresh interval is replaced in the background by an owner built from
+        // the catalog-level loader (never the query's). The replaced owner is released; the refreshed one has no
+        // borrower reference, so it is released exactly once when it leaves the cache. MUTATION: a refreshed owner
+        // with the borrower's extra reference -> it is never cleaned up -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        Map<String, AtomicInteger> cleanups = new ConcurrentHashMap<>();
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergTableCache cache = new IcebergTableCache(owner, CacheSpec.of(true, 3600, 1000),
+                    table -> () -> cleanups.computeIfAbsent(table.name(), k -> new AtomicInteger()).incrementAndGet(),
+                    new IcebergCatalogResourceTracker(), identifier -> table("refreshed"));
+            Assertions.assertEquals("first", cache.getOrLoad(id(), () -> table("first")).name());
+            Thread.sleep(2);
+            Assertions.assertEquals("first", cache.getOrLoad(id(), () -> table("query")).name());
+            Assertions.assertEquals(1, refreshes.size());
+            refreshes.poll().run();
+            Assertions.assertEquals("refreshed", cache.getOrLoad(id(), () -> table("query")).name());
+            Assertions.assertEquals(1, cleanups.get("first").get(), "the replaced owner is released");
+            Assertions.assertNull(cleanups.get("refreshed"), "the cache still owns the refreshed table");
+            Assertions.assertNull(cleanups.get("query"), "a refresh never runs the query's loader");
+            cache.invalidate(id());
+            Assertions.assertEquals(1, cleanups.get("refreshed").get());
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergTableCache c = new IcebergTableCache(-1, 1000);
         c.getOrLoad(id(), () -> {
@@ -612,9 +645,9 @@ public class IcebergTableCacheTest {
             loads.incrementAndGet();
             return table("second");
         });
-        Assertions.assertEquals("second", second.name(), "ttl-second=-1 must always read the live table");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals("first", second.name(), "ttl-second=-1 keeps the cached table");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test

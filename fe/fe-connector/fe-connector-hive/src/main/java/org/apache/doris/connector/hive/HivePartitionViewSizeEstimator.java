@@ -31,6 +31,7 @@ import java.util.Map;
 /** Publication-time estimate of Hive's derived partition view, including every variable-length value. */
 final class HivePartitionViewSizeEstimator {
     private static final long KEY_SHALLOW_BYTES = JvmSizeUtils.instanceSize(ConnectorTableKey.class);
+    private static final long VIEW_SHALLOW_BYTES = JvmSizeUtils.instanceSize(HivePartitionView.class);
     private static final long PARTITION_SHALLOW_BYTES = JvmSizeUtils.instanceSize(ConnectorPartitionInfo.class);
     private static final long ARRAY_LIST_SHALLOW_BYTES = JvmSizeUtils.instanceSize(ArrayList.class);
     private static final long UNMODIFIABLE_LIST_SHALLOW_BYTES = JvmSizeUtils.instanceSize(
@@ -43,10 +44,16 @@ final class HivePartitionViewSizeEstimator {
     private HivePartitionViewSizeEstimator() {
     }
 
-    static MetaCacheSizeEstimate estimateEntry(ConnectorTableKey key, List<ConnectorPartitionInfo> partitions) {
+    static MetaCacheSizeEstimate estimateEntry(ConnectorTableKey key, HivePartitionView view) {
+        List<ConnectorPartitionInfo> partitions = view.getPartitions();
         long bytes = KEY_SHALLOW_BYTES;
         bytes = add(bytes, JvmSizeUtils.stringSize(key.getDb()));
         bytes = add(bytes, JvmSizeUtils.stringSize(key.getTable()));
+        bytes = add(bytes, VIEW_SHALLOW_BYTES);
+        // The strings of the listing and of the keys are the partition names and the map keys counted below.
+        bytes = add(bytes, ARRAY_LIST_SHALLOW_BYTES);
+        bytes = add(bytes, JvmSizeUtils.objectArraySize(view.getPartitionNames().size()));
+        bytes = add(bytes, estimateReferenceList(view.getPartitionKeys()));
         bytes = add(bytes, ARRAY_LIST_SHALLOW_BYTES);
         bytes = add(bytes, JvmSizeUtils.objectArraySize(partitions.size()));
         ConnectorPartitionInfo previous = null;

@@ -20,6 +20,7 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
+import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.hms.CachingHmsClient;
 import org.apache.doris.connector.hms.HmsClient;
@@ -34,7 +35,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
-import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -96,16 +96,17 @@ public class HiveConnector implements Connector {
 
     // PERF-06 (S6): cross-query DERIVED partition-view cache ("cache A", the generic ConnectorMetadataCache
     // from fe-connector-cache), layered ABOVE the raw per-name HMS listing served by CachingHmsClient: it
-    // memoizes the BUILT List<ConnectorPartitionInfo> (HiveConnectorMetadata#listPartitionsUncached's per-name
+    // memoizes the BUILT List<ConnectorPartitionInfo> (HiveConnectorMetadata#buildPartitionView's per-name
     // HiveWriteUtils.toPartitionValues parse + ConnectorPartitionInfo construction), keyed by
     // (db, table, -1, -1) — hive is snapshot-less (beginQuerySnapshot always pins -1) and its handle carries no
-    // schema version, so every query for a table shares ONE entry, invalidated by the hooks below + TTL. ONE
+    // schema version, so every query for a table shares ONE entry, rebuilt when the cached names change
+    // (HivePartitionView) and invalidated by the hooks below + TTL. ONE
     // typed field (like paimon): hive's getMvccPartitionView returns the SPI default (Optional.empty()) for a
     // real hive handle, so listPartitions is the only enumeration hook to wrap. Unlike iceberg, hive has NO
     // session=user / per-user credential-isolation cache-disabling convention (its per-catalog caches —
     // CachingHmsClient, HiveFileListingCache — are already built unconditionally below), so this is constructed
     // unconditionally too.
-    private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache;
+    private final ConnectorMetadataCache<HivePartitionView> partitionViewCache;
 
     // Publish an immutable snapshot on the first use of each format. Routing and invalidation only
     // inspect already built plugins. Construction and detachment serialize on the catalog monitor.
@@ -119,8 +120,10 @@ public class HiveConnector implements Connector {
         this.context = context;
         this.metaCache = CatalogMetaCache.managed(context.getCatalogId(), "hive", this.properties);
         this.fileListingCache = new HiveFileListingCache(metaCache, props);
-        // The derived view must inherit the partition-name TTL when no view TTL is specified. Otherwise
-        // partition.cache.ttl-second=0 still leaves a 24h cached view, and batch scans miss new partitions.
+        // The derived view inherits the partition-name TTL when no view TTL is specified, so that disabling the names
+        // cache (partition.cache.ttl-second=0) disables the view too. The view's TTL only limits how long the parsed
+        // form is kept: a read serves it only for the cached names it was built from (HivePartitionView), which is
+        // also why it needs no background refresh of its own.
         this.partitionViewCache = new ConnectorMetadataCache<>(metaCache, "hive-partition-view",
                 "hive", "partition_view", partitionViewProperties(this.properties),
                 key -> ScopePath.partitionCollection(key.getDb(), key.getTable()),
@@ -365,8 +368,13 @@ public class HiveConnector implements Connector {
         return fileListingCache;
     }
 
+    /** Test-only: one of this catalog's metadata caches, by its name. */
+    MetaCache<?, ?> metaCacheEntryForTest(String name) {
+        return metaCache.entries().get(name);
+    }
+
     /** Test-only: the derived listPartitions view cache (PERF-06). Never null (hive has no session=user gate). */
-    ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCacheForTest() {
+    ConnectorMetadataCache<HivePartitionView> partitionViewCacheForTest() {
         return partitionViewCache;
     }
 

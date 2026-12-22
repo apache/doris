@@ -28,11 +28,14 @@ suite("test_paimon_table_meta_cache", "p0,external") {
     String catalogWithCache = "test_paimon_table_cache_with_cache"
     String catalogNoCache = "test_paimon_table_cache_no_cache"
     String catalogWeighted = "test_paimon_table_cache_weighted"
+    // ttl-second = -1: cached without expiry or background refresh, until REFRESH (not the no-cache catalog)
+    String catalogNoExpiry = "test_paimon_table_cache_no_expiry"
     String testDb = "paimon_cache_test_db"
 
     sql """drop catalog if exists ${catalogWithCache}"""
     sql """drop catalog if exists ${catalogNoCache}"""
     sql """drop catalog if exists ${catalogWeighted}"""
+    sql """drop catalog if exists ${catalogNoExpiry}"""
 
     sql """
         CREATE CATALOG ${catalogWithCache} PROPERTIES (
@@ -82,6 +85,18 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         exception "is wrong"
     }
 
+    sql """
+        CREATE CATALOG ${catalogNoExpiry} PROPERTIES (
+            'type' = 'paimon',
+            'warehouse' = 's3://warehouse/wh',
+            's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
+            's3.access_key' = 'admin',
+            's3.secret_key' = 'password',
+            's3.path.style.access' = 'true',
+            'meta.cache.paimon.table.ttl-second' = '-1'
+        );
+    """
+
     // A catalog-level memory bound puts the table handle and snapshot projections under weight.
     sql """
         CREATE CATALOG ${catalogWeighted} PROPERTIES (
@@ -112,6 +127,10 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         def result1NoCache = sql """select * from ${testDb}.test_insert order by id"""
         assertEquals(1, result1NoCache.size())
 
+        sql """switch ${catalogNoExpiry}"""
+        def result1NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(1, result1NoExpiry.size())
+
         spark_paimon "INSERT INTO paimon.${testDb}.test_insert VALUES (2, 'external_insert')"
 
         // The cached catalog keeps reading the latest snapshot it cached until REFRESH (or its TTL).
@@ -122,6 +141,14 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         sql """switch ${catalogNoCache}"""
         def result2NoCache = sql """select * from ${testDb}.test_insert order by id"""
         assertEquals(2, result2NoCache.size())
+
+        // -1 keeps the pinned snapshot like a cached catalog (it used to disable caching like 0)
+        sql """switch ${catalogNoExpiry}"""
+        def result2NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(1, result2NoExpiry.size())
+        sql """refresh table ${testDb}.test_insert"""
+        def result3NoExpiry = sql """select * from ${testDb}.test_insert order by id"""
+        assertEquals(2, result3NoExpiry.size())
 
         sql """switch ${catalogWithCache}"""
         sql """refresh table ${testDb}.test_insert"""
@@ -211,6 +238,27 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         sql """refresh table ${testDb}.test_add_column"""
         def addColDesc3 = sql """desc ${testDb}.test_add_column"""
         assertEquals(3, addColDesc3.size())
+
+        // ==================== Test 3: RENAME COLUMN with ttl-second = -1 ====================
+        // -1 keeps the pinned snapshot and the schema read with it until REFRESH: after an external rename, DESC
+        // and a query both still use the old column name, and REFRESH moves both to the new one.
+        logger.info("========== Test 3: RENAME COLUMN with ttl-second = -1 ==========")
+        spark_paimon "DROP TABLE IF EXISTS paimon.${testDb}.test_rename_column"
+        spark_paimon "CREATE TABLE paimon.${testDb}.test_rename_column (id INT, name STRING) USING paimon"
+        spark_paimon "INSERT INTO paimon.${testDb}.test_rename_column VALUES (1, 'a')"
+
+        sql """switch ${catalogNoExpiry}"""
+        order_qt_no_expiry_desc_before_rename """desc ${testDb}.test_rename_column"""
+        order_qt_no_expiry_select_before_rename """select id, name from ${testDb}.test_rename_column"""
+
+        spark_paimon "ALTER TABLE paimon.${testDb}.test_rename_column RENAME COLUMN name TO new_name"
+
+        order_qt_no_expiry_desc_after_rename """desc ${testDb}.test_rename_column"""
+        order_qt_no_expiry_select_after_rename """select id, name from ${testDb}.test_rename_column"""
+
+        sql """refresh table ${testDb}.test_rename_column"""
+        order_qt_no_expiry_desc_after_refresh """desc ${testDb}.test_rename_column"""
+        order_qt_no_expiry_select_after_refresh """select id, new_name from ${testDb}.test_rename_column"""
     } finally {
         try {
             spark_paimon "DROP TABLE IF EXISTS paimon.${testDb}.test_insert"
@@ -221,5 +269,6 @@ suite("test_paimon_table_meta_cache", "p0,external") {
         sql """drop catalog if exists ${catalogWithCache}"""
         sql """drop catalog if exists ${catalogNoCache}"""
         sql """drop catalog if exists ${catalogWeighted}"""
+        sql """drop catalog if exists ${catalogNoExpiry}"""
     }
 }
