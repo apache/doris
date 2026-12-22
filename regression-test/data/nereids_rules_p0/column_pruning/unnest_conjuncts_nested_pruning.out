@@ -53,6 +53,41 @@
 1	9
 2	7
 
+-- !nested_cast_ordinal_prune_on --
+1	42
+2	99
+3	\N
+4	\N
+
+-- !map_contains_key_is_null_prune_on --
+1
+2
+3
+4
+4
+
+-- !loose_cast_on_prune_on --
+1
+1
+1
+2
+2
+
+-- !array_sort_comparator_prune_on --
+1
+
+-- !if_struct_branches_prune_on --
+1
+2
+2
+3
+
+-- !second_array_inner_offset_prune_on --
+1	\N
+1	10
+2	30
+3	\N
+
 -- !ordinal_on_prune_off --
 1
 
@@ -66,6 +101,41 @@
 -- !ordinal_trailing_prune_off --
 1	9
 2	7
+
+-- !nested_cast_ordinal_prune_off --
+1	42
+2	99
+3	\N
+4	\N
+
+-- !map_contains_key_is_null_prune_off --
+1
+2
+3
+4
+4
+
+-- !loose_cast_on_prune_off --
+1
+1
+1
+2
+2
+
+-- !array_sort_comparator_prune_off --
+1
+
+-- !if_struct_branches_prune_off --
+1
+2
+2
+3
+
+-- !second_array_inner_offset_prune_off --
+1	\N
+1	10
+2	30
+3	\N
 
 -- !inner_drop_leading_prune_off --
 1	11
