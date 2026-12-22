@@ -3470,6 +3470,13 @@ public class Config extends ConfigBase {
     })
     public static boolean enable_proxy_protocol = false;
 
+    @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery. IPv4-mapped IPv6 addresses are treated as IPv4, and their CIDR "
+            + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
+    public static String proxy_protocol_networks = "";
+
     @ConfField(description = {
             "Profile 异步收集过期时间，在 query 完成后，如果在该参数指定的时长内 profile 没有收集完成，则未完成的 profile 会被放弃。",
             "Profile async collect expire time, after the query is completed, if the profile is not collected within "
