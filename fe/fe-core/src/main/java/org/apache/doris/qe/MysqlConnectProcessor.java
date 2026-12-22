@@ -321,13 +321,11 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             AuditLogHelper.updateMetrics(ctx);
             return;
         }
-        OriginStatement original = prepared.command.getOriginalStmt();
-        String originalSql = original == null ? null : original.originStmt;
         String sqlHash = null;
         if (alwaysOn) {
             sqlHash = prepared.getSqlHash();
             if (sqlHash == null) {
-                sqlHash = DigestUtils.md5Hex(Strings.nullToEmpty(originalSql));
+                sqlHash = DigestUtils.md5Hex(Strings.nullToEmpty(prepared.getOriginalSql()));
             }
         }
         if (executor == null) {
@@ -336,7 +334,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         // Audit the template before rendering any bound values.
         Supplier<String> executeDisplay = executeStmt == null || prepared.shouldMaskAuditTemplate()
                 ? null : executeStmt::toSql;
-        AuditLogHelper.logPreparedAuditLog(ctx, originalSql, prepared.prepareSqlMode,
+        AuditLogHelper.logPreparedAuditLog(ctx, prepared,
                 executor == null ? null : executor.getParsedStmt(),
                 executor == null ? null : executor.getQueryStatisticsForAuditLog(), sqlHash, executeDisplay);
     }

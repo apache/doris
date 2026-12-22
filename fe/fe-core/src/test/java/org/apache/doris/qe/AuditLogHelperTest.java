@@ -30,6 +30,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
+import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.plugin.audit.AuditLogBuilder;
@@ -44,6 +45,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+
+import java.util.List;
 
 public class AuditLogHelperTest {
     private static final String PLACEHOLDER = "synthetic-audit-credential";
@@ -230,7 +233,7 @@ public class AuditLogHelperTest {
         ConnectContext ctx = createMockContext(false, false);
         ctx.getState().setError("Cannot process " + PLACEHOLDER);
         AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
-                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, null, () -> {
+                ctx, preparedAuditContext(ctx, sql), null, null, null, () -> {
                     throw new AssertionError("Credential-bearing statements must skip binding display");
                 }));
         Assertions.assertTrue(event.stmt.contains("*XXX"));
@@ -244,12 +247,39 @@ public class AuditLogHelperTest {
         ctx.getState().setError("Cannot process " + PLACEHOLDER);
         String sql = "UPDATE " + PLACEHOLDER + " SET";
         AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
-                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, null, () -> {
+                ctx, preparedAuditContext(ctx, sql), null, null, null, () -> {
                     throw new AssertionError("An unparseable statement must skip binding display");
                 }));
         Assertions.assertEquals("[statement redacted]", event.stmt);
         Assertions.assertEquals("Statement failed (credential details redacted)", event.errorMessage);
         assertMaskedInBothSinks(event);
+    }
+
+    @Test
+    public void testPreparedAuditUsesUpdatedSensitivePropertyPattern() {
+        ConnectContext ctx = createMockContext(false, false);
+        String sql = "CREATE CATALOG audit_catalog PROPERTIES ('custom.value'='" + PLACEHOLDER + "')";
+        PreparedStatementContext prepared = preparedAuditContext(ctx, sql);
+        String originalPattern = Config.datasource_sensitive_property_pattern;
+        try {
+            Config.datasource_sensitive_property_pattern = "(?!)";
+            AuditEvent before = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
+                    ctx, prepared, null, null, null, null));
+            Assertions.assertEquals(sql, before.stmt);
+
+            Config.datasource_sensitive_property_pattern = "custom[.]value";
+            AuditEvent after = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
+                    ctx, prepared, null, null, null, null));
+            Assertions.assertTrue(after.stmt.contains("*XXX"));
+            assertMaskedInBothSinks(after);
+        } finally {
+            Config.datasource_sensitive_property_pattern = originalPattern;
+        }
+    }
+
+    private PreparedStatementContext preparedAuditContext(ConnectContext ctx, String sql) {
+        PrepareCommand command = new PrepareCommand("7", null, List.of(), new OriginStatement(sql, 0));
+        return new PreparedStatementContext(command, ctx, null, "7", SqlModeHelper.MODE_DEFAULT);
     }
 
     private void assertCredentialMaskedInBothSinks(String template) {

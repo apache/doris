@@ -115,12 +115,14 @@ public class AuditLogHelper {
         logAuditLogSafely(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql, sqlHash);
     }
 
-    static void logPreparedAuditLog(ConnectContext ctx, String originalSql, long prepareSqlMode,
+    static void logPreparedAuditLog(ConnectContext ctx, PreparedStatementContext prepared,
             StatementBase parsedStmt, org.apache.doris.proto.Data.PQueryStatistics statistics,
             String sqlHash, Supplier<String> executeDisplay) {
         if (!Config.enable_bdbje_debug_mode) {
+            String originalSql = prepared.getOriginalSql();
             logAuditLogSafely(ctx, originalSql, parsedStmt, statistics, true,
-                    () -> renderPreparedAuditSql(originalSql, prepareSqlMode, executeDisplay), sqlHash);
+                    () -> renderPreparedAuditSql(prepared.getRedactedAuditTemplate(), originalSql, executeDisplay),
+                    sqlHash);
         }
     }
 
@@ -495,14 +497,17 @@ public class AuditLogHelper {
                 () -> redactSql(() -> AuditSqlRedactor.redactStatements(sql, normalizeProperties)));
     }
 
-    private static RedactedCommand renderPreparedAuditSql(
-            String originalSql, long prepareSqlMode, Supplier<String> executeDisplay) {
+    static RedactedCommand redactPreparedAuditTemplate(String originalSql, long prepareSqlMode) {
         if (Strings.isNullOrEmpty(originalSql)) {
             return REDACTED_STATEMENT;
         }
         // A session can change sql_mode between PREPARE and EXECUTE.
-        RedactedCommand redacted = SqlModeHelper.withSqlMode(prepareSqlMode,
+        return SqlModeHelper.withSqlMode(prepareSqlMode,
                 () -> redactSql(() -> AuditSqlRedactor.redactCommand(originalSql, false)));
+    }
+
+    private static RedactedCommand renderPreparedAuditSql(
+            RedactedCommand redacted, String originalSql, Supplier<String> executeDisplay) {
         if (redacted.hasCredentials() || executeDisplay == null) {
             return redacted;
         }

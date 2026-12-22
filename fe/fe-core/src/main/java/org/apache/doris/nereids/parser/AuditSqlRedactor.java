@@ -45,13 +45,17 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     private final TreeMap<Pair<Integer, Integer>, String> replacements = new TreeMap<>(new Pair.PairComparator<>());
     private final boolean normalizeProperties;
     private boolean hasCredentials;
+    private boolean usesDynamicPropertyMasking;
 
     private AuditSqlRedactor(boolean normalizeProperties) {
         this.normalizeProperties = normalizeProperties;
     }
 
     /** SQL safe for the audit event, with the credential flag used to suppress unsafe error details. */
-    public record RedactedCommand(String sql, boolean hasCredentials) {
+    public record RedactedCommand(String sql, boolean hasCredentials, boolean usesDynamicPropertyMasking) {
+        public RedactedCommand(String sql, boolean hasCredentials) {
+            this(sql, hasCredentials, false);
+        }
     }
 
     /** Collect credential ranges from the parsed statement and apply them to the original SQL. */
@@ -87,7 +91,7 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
                 multiStatement ? DorisParser::multiStatements : DorisParser::singleStatement);
         redactor.visit(tree);
         String rendered = redactor.replacements.isEmpty() ? sql : BaseViewInfo.rewriteSql(redactor.replacements, sql);
-        return new RedactedCommand(rendered, redactor.hasCredentials);
+        return new RedactedCommand(rendered, redactor.hasCredentials, redactor.usesDynamicPropertyMasking);
     }
 
     @Override
@@ -107,6 +111,7 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
             properties.put(key, masked == null ? value : masked);
             hasCredentials |= masked != null;
         }
+        usesDynamicPropertyMasking = true;
         String rendered = new DatasourcePrintableMap<>(properties, "=", true, false).toString();
         replace(ctx.start, ctx.stop, rendered);
         return null;
@@ -156,7 +161,8 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
                 || ctx.value.constant() instanceof DorisParser.PlaceholderContext;
     }
 
-    private static String maskProperty(String key, String value) {
+    private String maskProperty(String key, String value) {
+        usesDynamicPropertyMasking = true;
         if (isAdditionalCredentialProperty(key) || DatasourcePrintableMap.HIDDEN_KEY.contains(key)) {
             return DatasourcePrintableMap.PASSWORD_MASK;
         }
@@ -240,6 +246,7 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     }
 
     private void redactLocation(Token location, String value) {
+        usesDynamicPropertyMasking = true;
         String masked = DatasourcePrintableMap.redactProperty("location", value);
         if (!value.equals(masked)) {
             hasCredentials = true;

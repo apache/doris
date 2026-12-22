@@ -33,6 +33,7 @@ import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.AuditSqlRedactor;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -288,13 +289,15 @@ public class MysqlConnectProcessorLongDataTest {
         h.context.setStartTime();
         ConnectContext previous = ConnectContext.get();
         h.context.setThreadLocalInfo();
-        try {
+        try (MockedStatic<AuditSqlRedactor> redactor = Mockito.mockStatic(
+                AuditSqlRedactor.class, Mockito.CALLS_REAL_METHODS)) {
             var parsed = new NereidsParser().parseMultiple(originalSql).get(0);
             h.prepared.command = new PrepareCommand("7", parsed.first, h.prepared.command.getPlaceholders(),
                     new OriginStatement(originalSql, 0));
             LogicalPlanAdapter statement = new LogicalPlanAdapter(parsed.first, parsed.second);
             h.context.getSessionVariable().setSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
             for (boolean failed : new boolean[] {false, true}) {
+                int boundValue = failed ? 43 : 42;
                 h.context.getState().reset();
                 Env env = Mockito.mock(Env.class);
                 WorkloadRuntimeStatusMgr sink = Mockito.mock(WorkloadRuntimeStatusMgr.class);
@@ -315,13 +318,13 @@ public class MysqlConnectProcessorLongDataTest {
                                     }).when(executor).execute();
                                 })) {
                     currentEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    ByteBuffer parameters = ByteBuffer.wrap(new byte[] {0, 0, 42, 0, 0, 0})
+                    ByteBuffer parameters = ByteBuffer.wrap(new byte[] {0, 0, (byte) boundValue, 0, 0, 0})
                             .order(ByteOrder.LITTLE_ENDIAN);
                     h.processor.handleExecute(h.prepared.command, 7, h.prepared, parameters, null);
                     Mockito.verify(executors.constructed().get(0)).execute();
                     ArgumentCaptor<AuditEvent> event = ArgumentCaptor.forClass(AuditEvent.class);
                     Mockito.verify(sink).submitFinishQueryToAudit(event.capture());
-                    Assertions.assertEquals("EXECUTE `7` USING 42 /*originalSql = " + originalSql + "*/",
+                    Assertions.assertEquals("EXECUTE `7` USING " + boundValue + " /*originalSql = " + originalSql + "*/",
                             event.getValue().stmt);
                     Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES,
                             h.context.getSessionVariable().getSqlMode());
@@ -330,6 +333,7 @@ public class MysqlConnectProcessorLongDataTest {
                     }
                 }
             }
+            redactor.verify(() -> AuditSqlRedactor.redactCommand(originalSql, false), Mockito.times(1));
         } finally {
             if (previous == null) {
                 ConnectContext.remove();
@@ -375,9 +379,8 @@ public class MysqlConnectProcessorLongDataTest {
             Harness master = new Harness(1);
             master.context.getSessionVariable().enablePreparedStmtAuditLog = true;
             master.execute(new byte[] {0, 1, 3, 0, 42, 0, 0, 0}, audit -> audit.verify(
-                    () -> AuditLogHelper.logPreparedAuditLog(Mockito.same(master.context), Mockito.eq("select ?"),
-                            Mockito.eq(master.prepared.prepareSqlMode), Mockito.isNull(), Mockito.isNull(),
-                            Mockito.isNull(), Mockito.argThat(display -> display != null
+                    () -> AuditLogHelper.logPreparedAuditLog(Mockito.same(master.context), Mockito.same(master.prepared),
+                            Mockito.isNull(), Mockito.isNull(), Mockito.isNull(), Mockito.argThat(display -> display != null
                                     && display.get().equals("EXECUTE `7` USING 42")))));
         });
     }
@@ -393,9 +396,8 @@ public class MysqlConnectProcessorLongDataTest {
             h.upload(7, 0, new byte[] {67, 68});
             Assertions.assertNotNull(h.context.queryId());
             h.executeError(new byte[] {0, 0}, "max_allowed_packet", audit -> audit.verify(() -> AuditLogHelper
-                    .logPreparedAuditLog(Mockito.same(h.context), Mockito.eq("select ?"),
-                            Mockito.eq(h.prepared.prepareSqlMode), Mockito.isNull(), Mockito.isNull(),
-                            Mockito.eq("1fe1379fe2a31b8d16219655761820a2"), Mockito.isNull())));
+                    .logPreparedAuditLog(Mockito.same(h.context), Mockito.same(h.prepared),
+                            Mockito.isNull(), Mockito.isNull(), Mockito.eq("1fe1379fe2a31b8d16219655761820a2"), Mockito.isNull())));
             Assertions.assertNull(h.context.queryId());
         });
     }
@@ -407,9 +409,8 @@ public class MysqlConnectProcessorLongDataTest {
             Harness h = new Harness(MysqlColType.MYSQL_TYPE_LONG);
             h.upload(7, 0, new byte[] {65});
             h.executeError(new byte[] {0, 0}, "Invalid MySQL type for long data", audit -> audit.verify(
-                    () -> AuditLogHelper.logPreparedAuditLog(Mockito.same(h.context), Mockito.eq("select ?"),
-                            Mockito.eq(h.prepared.prepareSqlMode), Mockito.isNull(), Mockito.isNull(),
-                            Mockito.eq("1fe1379fe2a31b8d16219655761820a2"), Mockito.isNull())));
+                    () -> AuditLogHelper.logPreparedAuditLog(Mockito.same(h.context), Mockito.same(h.prepared),
+                            Mockito.isNull(), Mockito.isNull(), Mockito.eq("1fe1379fe2a31b8d16219655761820a2"), Mockito.isNull())));
         });
     }
 
