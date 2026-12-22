@@ -788,8 +788,8 @@ TEST_F(HashJoinBuildSinkTest, EmptyPartitionedJoinBypassesLowerShuffleWait) {
     for (const auto& op : task->_operators) {
         state->get_local_state(op->operator_id())->register_probe_rf_dependencies({filter});
     }
-    task->_read_dependencies = {{first->source_deps[0].get()}, {second->source_deps[0].get()}};
-    task->_execution_dependencies.push_back(filter.get());
+    task->_read_dependencies = {{first->source_deps[0]}, {second->source_deps[0]}};
+    task->_execution_dependencies.push_back(filter);
     task->_exec_state = PipelineTask::State::RUNNABLE;
     state->get_query_ctx()->get_execution_dependency()->set_ready();
     ASSERT_TRUE(task->_wait_to_start());
@@ -835,8 +835,8 @@ TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {
     auto& task = _helper.pipeline_task;
     task->_task_profile = std::make_unique<RuntimeProfile>("probe");
     task->_operators.insert(task->_operators.begin(), std::make_shared<DummyOperator>());
-    task->_read_dependencies = {{lower_build.get()}, {shared->source_deps[0].get()}};
-    task->_execution_dependencies.push_back(filter.get());
+    task->_read_dependencies = {{lower_build}, {shared->source_deps[0]}};
+    task->_execution_dependencies.push_back(filter);
     task->_exec_state = PipelineTask::State::RUNNABLE;
     state->get_query_ctx()->get_execution_dependency()->set_ready();
     ASSERT_TRUE(task->_wait_to_start());
@@ -845,7 +845,7 @@ TEST_F(SharedHashTableSignalTest, EmptyUpperBuildReleasesOnlyItsProbeChannel) {
                                                 task->_shared_state_map, 1);
     other->_task_profile = std::make_unique<RuntimeProfile>("other probe");
     other->_exec_state = PipelineTask::State::RUNNABLE;
-    other->_execution_dependencies.push_back(other_filter.get());
+    other->_execution_dependencies.push_back(other_filter);
     ASSERT_TRUE(other->_wait_to_start());
     ASSERT_EQ(other->_blocked_dep, other_filter.get());
 
