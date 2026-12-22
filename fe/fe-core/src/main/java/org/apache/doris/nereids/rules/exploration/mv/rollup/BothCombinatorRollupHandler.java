@@ -25,7 +25,6 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.Combinator;
 
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * Handle the combinator aggregate function roll up, both query and view are combinator
@@ -50,7 +49,8 @@ public class BothCombinatorRollupHandler extends AggFunctionRollUpHandler {
             Combinator queryCombinator = extractRollupCombinator((Combinator) queryAggregateFunction);
             Combinator viewCombinator = extractRollupCombinator((Combinator) viewFunction);
             // construct actual aggregate function in combinator and compare
-            return Objects.equals(queryCombinator.getNestedFunction().withChildren(queryCombinator.getArguments()),
+            return equalsForRollup(
+                    queryCombinator.getNestedFunction().withChildren(queryCombinator.getArguments()),
                     viewCombinator.getNestedFunction().withChildren(viewCombinator.getArguments()));
         }
         return false;
