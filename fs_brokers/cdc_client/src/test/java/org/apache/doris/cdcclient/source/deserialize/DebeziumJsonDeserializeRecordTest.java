@@ -203,6 +203,34 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     @Test
+    void updateWithoutFullSourceKeyWritesOnlyAfter() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        Struct before = row(1, "B", "1.00");
+        Struct after = row(1, "C", "1.00");
+
+        // Another source row may already own B in Doris.
+        decoder.setTargetKeyProvider(table -> Set.of("name"));
+        var rows = decoder.deserialize(Map.of(), update(before, after)).getRecords();
+        assertEquals(1, rows.size());
+        JsonNode written = MAPPER.readTree(rows.get(0));
+        assertEquals("C", written.get("name").asText());
+        assertEquals(0, written.get(DELETE_SIGN).asInt());
+
+        decoder.setTargetKeyProvider(table -> Set.of("id", "name"));
+        Schema composite =
+                SchemaBuilder.struct()
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("amount", rowSchema.field("amount").schema())
+                        .build();
+        Struct key = new Struct(composite).put("id", 1).put("amount", before.get("amount"));
+        Struct value = envelopeValue(Envelope.Operation.UPDATE, before, after);
+        SourceRecord partial =
+                new SourceRecord(null, null, "t1", composite, key, envelope.schema(), value);
+        assertEquals(rows, decoder.deserialize(Map.of(), partial).getRecords());
+        assertEquals(rows, decoder.deserialize(Map.of(), record(value)).getRecords());
+    }
+
+    @Test
     void incompleteUpdateSkipsTargetKeyLookup() throws Exception {
         DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
         decoder.setTargetKeyProvider(
@@ -219,7 +247,7 @@ class DebeziumJsonDeserializeRecordTest {
     @Test
     void missingCompositeKeyColumnWritesOnlyAfterEvenIfFirstColumnChanged() throws Exception {
         DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
-        decoder.setTargetKeyProvider(table -> new LinkedHashSet<>(List.of("name", "missing")));
+        decoder.setTargetKeyProvider(table -> new LinkedHashSet<>(List.of("name", "id", "missing")));
         var rows = decoder.deserialize(Map.of(), update(row(1, "old", "1.00"), row(1, "new", "2.00")))
                 .getRecords();
         assertEquals(1, rows.size());
@@ -229,7 +257,10 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     private SourceRecord update(Struct before, Struct after) {
-        return record(envelopeValue(Envelope.Operation.UPDATE, before, after));
+        Schema keySchema = SchemaBuilder.struct().field("id", Schema.INT32_SCHEMA).build();
+        Struct key = new Struct(keySchema).put("id", (before != null ? before : after).get("id"));
+        Struct value = envelopeValue(Envelope.Operation.UPDATE, before, after);
+        return new SourceRecord(null, null, "t1", keySchema, key, envelope.schema(), value);
     }
 
     // ─── helpers ───────────────────────────────────────────────────────────────

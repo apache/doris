@@ -26,6 +26,7 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.debezium.utils.TemporalConversions;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.kafka.connect.data.Decimal;
+import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -150,7 +151,8 @@ public class DebeziumJsonDeserializer
         Struct value = (Struct) record.value();
         Schema valueSchema = record.valueSchema();
         if (Envelope.Operation.DELETE.equals(op)
-                || (Envelope.Operation.UPDATE.equals(op) && targetKeyChanged(value, tableName))) {
+                || (Envelope.Operation.UPDATE.equals(op)
+                        && shouldDeleteOnUpdate(value, record.keySchema(), tableName))) {
             String deleteRow = extractBeforeRow(value, valueSchema, excludeColumns);
             if (StringUtils.isNotEmpty(deleteRow)) {
                 rows.add(deleteRow);
@@ -167,8 +169,8 @@ public class DebeziumJsonDeserializer
         return rows;
     }
 
-    private boolean targetKeyChanged(Struct value, String table) {
-        if (targetKeyProvider == null) {
+    private boolean shouldDeleteOnUpdate(Struct value, Schema sourceKey, String table) {
+        if (targetKeyProvider == null || sourceKey == null || sourceKey.fields().isEmpty()) {
             return false;
         }
         Struct before = value.getStruct(Envelope.FieldName.BEFORE);
@@ -178,6 +180,12 @@ public class DebeziumJsonDeserializer
         }
 
         Set<String> keys = targetKeyProvider.apply(resolveTargetTable(table));
+        // Without the full source key, deleting the old Doris key could remove another row.
+        for (Field field : sourceKey.fields()) {
+            if (!keys.contains(field.name())) {
+                return false;
+            }
+        }
         boolean changed = false;
         for (String key : keys) {
             if (before.schema().field(key) == null || after.schema().field(key) == null) {
