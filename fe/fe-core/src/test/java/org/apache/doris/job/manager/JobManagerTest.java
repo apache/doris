@@ -23,10 +23,20 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
+import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.extensions.insert.InsertJob;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Like;
+import org.apache.doris.nereids.trees.expressions.Or;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -34,7 +44,9 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 
 public class JobManagerTest {
@@ -98,5 +110,50 @@ public class JobManagerTest {
         } catch (JobException e) {
             Assertions.assertTrue(e.getMessage().contains("streaming job not support"));
         }
+    }
+
+    private static InsertJob mockInsertJob(String label, JobStatus status) {
+        InsertJob job = Mockito.mock(InsertJob.class);
+        Mockito.when(job.isCancelled()).thenReturn(false);
+        Mockito.when(job.getLabelName()).thenReturn(label);
+        Mockito.when(job.getJobStatus()).thenReturn(status);
+        return job;
+    }
+
+    @Test
+    public void testAddNeedCancelLoadJob() throws AnalysisException {
+        InsertJob pendingJob = mockInsertJob("pending_label", JobStatus.PENDING);
+        InsertJob finishedJob = mockInsertJob("finished_label", JobStatus.FINISHED);
+        List<InsertJob> loadJobs = Lists.newArrayList(pendingJob, finishedJob);
+
+        // CANCEL LOAD WHERE STATE = "PENDING": a single predicate leaves label null and
+        // must not be treated as a compound predicate.
+        Expression stateEqual = new EqualTo(new UnboundSlot(Lists.newArrayList("STATE")),
+                new StringLiteral("PENDING"));
+        List<InsertJob> matched = new ArrayList<>();
+        JobManager.addNeedCancelLoadJob(null, "PENDING", stateEqual, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(pendingJob), matched);
+
+        Expression labelEqual = new EqualTo(new UnboundSlot(Lists.newArrayList("LABEL")),
+                new StringLiteral("finished_label"));
+        matched.clear();
+        JobManager.addNeedCancelLoadJob("finished_label", null, labelEqual, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(finishedJob), matched);
+
+        Expression labelLike = new Like(new UnboundSlot(Lists.newArrayList("LABEL")),
+                new StringLiteral("pending%"));
+        matched.clear();
+        JobManager.addNeedCancelLoadJob("pending%", null, labelLike, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(pendingJob), matched);
+
+        matched.clear();
+        JobManager.addNeedCancelLoadJob("finished_label", "PENDING",
+                new And(labelEqual, stateEqual), loadJobs, matched);
+        Assertions.assertTrue(matched.isEmpty());
+
+        matched.clear();
+        JobManager.addNeedCancelLoadJob("finished_label", "PENDING",
+                new Or(labelEqual, stateEqual), loadJobs, matched);
+        Assertions.assertEquals(loadJobs, matched);
     }
 }

@@ -25,7 +25,15 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeMetaVersion;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Like;
+import org.apache.doris.nereids.trees.expressions.Or;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 
+import com.google.common.collect.Lists;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +46,7 @@ import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -170,6 +179,44 @@ public class LoadManagerTest {
             Assertions.assertEquals("job2", loadJob.getLabel());
             Assertions.assertNotNull(dbIdToLabelToLoadJobs.get(1L).get("job2"));
         }
+    }
+
+    @Test
+    public void testAddNeedCancelLoadJob() throws Exception {
+        LoadJob pendingJob = new InsertLoadJob(1L, "pending_label", 1L);
+        LoadJob finishedJob = new InsertLoadJob(1L, "finished_label", 2L);
+        Deencapsulation.setField(finishedJob, "state", JobState.FINISHED);
+        List<LoadJob> loadJobs = Lists.newArrayList(pendingJob, finishedJob);
+
+        // CANCEL LOAD WHERE STATE = "PENDING": a single predicate leaves label null and
+        // must not be treated as a compound predicate.
+        Expression stateEqual = new EqualTo(new UnboundSlot(Lists.newArrayList("STATE")),
+                new StringLiteral("PENDING"));
+        List<LoadJob> matched = new ArrayList<>();
+        LoadManager.addNeedCancelLoadJob(null, "PENDING", stateEqual, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(pendingJob), matched);
+
+        Expression labelEqual = new EqualTo(new UnboundSlot(Lists.newArrayList("LABEL")),
+                new StringLiteral("finished_label"));
+        matched.clear();
+        LoadManager.addNeedCancelLoadJob("finished_label", null, labelEqual, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(finishedJob), matched);
+
+        Expression labelLike = new Like(new UnboundSlot(Lists.newArrayList("LABEL")),
+                new StringLiteral("pending%"));
+        matched.clear();
+        LoadManager.addNeedCancelLoadJob("pending%", null, labelLike, loadJobs, matched);
+        Assertions.assertEquals(Lists.newArrayList(pendingJob), matched);
+
+        matched.clear();
+        LoadManager.addNeedCancelLoadJob("finished_label", "PENDING",
+                new And(labelEqual, stateEqual), loadJobs, matched);
+        Assertions.assertTrue(matched.isEmpty());
+
+        matched.clear();
+        LoadManager.addNeedCancelLoadJob("finished_label", "PENDING",
+                new Or(labelEqual, stateEqual), loadJobs, matched);
+        Assertions.assertEquals(loadJobs, matched);
     }
 
     private File serializeToFile(LoadManager loadManager) throws Exception {
