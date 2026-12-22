@@ -18,22 +18,28 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.ColumnRenameClause;
+import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.remote.RemoteFileSystem;
 import org.apache.doris.mysql.MysqlChannel;
 import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlSerializer;
@@ -56,23 +62,36 @@ import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecut
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.planner.DataPartition;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.PlanFragmentId;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
+import org.apache.doris.proto.InternalService.POutfileWriteSuccessRequest;
+import org.apache.doris.proto.InternalService.POutfileWriteSuccessResult;
+import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TQueryOptions;
+import org.apache.doris.thrift.TResultBatch;
+import org.apache.doris.thrift.TResultFileSink;
+import org.apache.doris.thrift.TResultFileSinkOptions;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import org.apache.thrift.TDeserializer;
 import org.junit.Assert;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -88,6 +107,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -96,6 +116,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 public class StmtExecutorTest extends TestWithFeService {
@@ -965,22 +986,89 @@ public class StmtExecutorTest extends TestWithFeService {
 
     @Test
     public void testClearDeleteExistingFilesInPlan() throws Exception {
+        executeSql("CREATE RESOURCE 'rotating_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://objects.example.org', 's3.region'='us-east-1', 's3.bucket'='example-bucket',"
+                + "'AWS_ACCESS_KEY'='original', 'AWS_SECRET_KEY'='original-secret', 's3_validity_check'='false')");
+        String path = "s3://example-bucket/exports/part";
+        Map<String, String> props = ImmutableMap.of("s3.resource", "rotating_store", "success_file_name", "_SUCCESS",
+                "delete_existing_files", "true");
+        OutFileClause planned = new OutFileClause(path, "orc", props);
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            planned.analyze(Lists.newArrayList(new SlotRef(Type.INT, true)), Lists.newArrayList("id"));
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+        ResultFileSink sink = new ResultFileSink(new PlanNodeId(1), planned, Lists.newArrayList("id"));
+        executeSql("ALTER RESOURCE 'rotating_store' PROPERTIES ('s3.access_key'='rotated',"
+                + "'s3.secret_key'='rotated-secret')");
+        RemoteFileSystem fs = Mockito.mock(RemoteFileSystem.class);
+        Mockito.when(fs.deleteDirectory("s3://example-bucket/exports/")).thenReturn(org.apache.doris.backup.Status.OK);
+        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), null, DataPartition.UNPARTITIONED);
+        fragment.setSink(sink);
         Planner planner = Mockito.mock(Planner.class);
-        PlanFragment fragment = Mockito.mock(PlanFragment.class);
-        ResultFileSink resultFileSink = Mockito.mock(ResultFileSink.class);
-        Mockito.when(fragment.getSink()).thenReturn(resultFileSink);
-        Mockito.when(planner.getFragments()).thenReturn(Lists.newArrayList(fragment));
-
-        StmtExecutor executor = new StmtExecutor(connectContext, "");
-        Field plannerField = StmtExecutor.class.getDeclaredField("planner");
-        plannerField.setAccessible(true);
-        plannerField.set(executor, planner);
-
-        Method clearMethod = StmtExecutor.class.getDeclaredMethod("clearDeleteExistingFilesInPlan");
-        clearMethod.setAccessible(true);
-        clearMethod.invoke(executor);
-
-        Mockito.verify(resultFileSink).setDeleteExistingFiles(false);
+        Mockito.when(planner.getFragments()).thenReturn(Collections.singletonList(fragment));
+        StmtExecutor executor = new StmtExecutor(connectContext, "select 1");
+        executor.setPlanner(planner);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        RowBatch end = new RowBatch();
+        TResultBatch statistics = new TResultBatch();
+        statistics.addToRows(ByteBuffer.wrap(new byte[] {1, '1'}));
+        end.setBatch(statistics);
+        end.setEos(true);
+        Mockito.when(coordinator.getNext()).thenReturn(end);
+        AtomicReference<TResultFileSinkOptions> writer = new AtomicReference<>();
+        Mockito.doAnswer(invocation -> {
+            // A BE fallback delete could hide a missing FE cleanup in a serial export.
+            Mockito.verify(fs).deleteDirectory("s3://example-bucket/exports/");
+            writer.set(fragment.toThrift().getOutputSink().getResultFileSink().getFileOptions().deepCopy());
+            Assertions.assertFalse(writer.get().isDeleteExistingFiles());
+            return null;
+        }).when(coordinator).exec();
+        EnvFactory factory = Mockito.mock(EnvFactory.class);
+        Mockito.when(factory.createCoordinator(connectContext, planner, connectContext.getStatsErrorEstimator()))
+                .thenReturn(coordinator);
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        POutfileWriteSuccessResult success = POutfileWriteSuccessResult.newBuilder()
+                .setStatus(PStatus.newBuilder().setStatusCode(TStatusCode.OK.getValue())).build();
+        Mockito.when(proxy.outfileWriteSuccessAsync(Mockito.any(), Mockito.any()))
+                .thenReturn(CompletableFuture.completedFuture(success));
+        TUniqueId previousId = connectContext.queryId();
+        TUniqueId queryId = new TUniqueId(1, 2);
+        connectContext.setQueryId(queryId);
+        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class);
+                MockedStatic<EnvFactory> factories = Mockito.mockStatic(EnvFactory.class);
+                MockedStatic<BackendServiceProxy> proxies = Mockito.mockStatic(BackendServiceProxy.class)) {
+            factories.when(EnvFactory::getInstance).thenReturn(factory);
+            proxies.when(BackendServiceProxy::getInstance).thenReturn(proxy);
+            files.when(() -> FileSystemFactory.get(planned.getBrokerDesc().getStorageProperties())).thenReturn(fs);
+            Assertions.assertTrue(sink.getSuccessFileOptions().isDeleteExistingFiles());
+            executor.executeAndSendResult(true, false, null, connectContext.getMysqlChannel(), null, null);
+            Mockito.verify(coordinator).exec();
+            // Inspect the actual RPC after rotation, since the marker must use the dispatched snapshot.
+            ArgumentCaptor<POutfileWriteSuccessRequest> marker = ArgumentCaptor.forClass(
+                    POutfileWriteSuccessRequest.class);
+            Mockito.verify(proxy).outfileWriteSuccessAsync(Mockito.any(), marker.capture());
+            TResultFileSink decoded = new TResultFileSink();
+            new TDeserializer().deserialize(decoded, marker.getValue().getResultFileSink().toByteArray());
+            Assertions.assertEquals(writer.get(), decoded.getFileOptions());
+            Mockito.verify(fs).deleteDirectory("s3://example-bucket/exports/");
+            Mockito.verify(fs).close();
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+            connectContext.setQueryId(previousId);
+        }
+        Assertions.assertFalse(sink.getSuccessFileOptions().isDeleteExistingFiles());
+        Assertions.assertEquals("original", planned.getBrokerDesc().getBackendConfigProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("original", writer.get().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("original-secret", writer.get().getBrokerProperties().get("AWS_SECRET_KEY"));
+        OutFileClause next = new OutFileClause(path, "orc", ImmutableMap.of("s3.resource", "rotating_store"));
+        next.analyze(Lists.newArrayList(new SlotRef(Type.INT, true)), Lists.newArrayList("id"));
+        Map<String, String> rotated = next.toSinkOptions().getBrokerProperties();
+        Assertions.assertEquals("rotated", rotated.get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("rotated-secret", rotated.get("AWS_SECRET_KEY"));
     }
 
     @Test
