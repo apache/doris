@@ -152,6 +152,51 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testHadoopExportNormalizesDefaultFsAlias() throws Exception {
+        String sql = "export table T1 to 's3a://exports/results/out_' with hdfs "
+                + "('FS.DEFAULTFS'=' s3a://exports/ ', 'dfs.replication'='2')";
+        ExportJob job = generateExportJob((ExportCommand) new NereidsParser().parseSingle(sql));
+        Map<String, String> properties = job.getBrokerDesc().getBackendConfigProperties();
+        Assertions.assertEquals("s3a://exports/", properties.get("fs.defaultFS"));
+        Assertions.assertEquals("2", properties.get("dfs.replication"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "s3a://exports-other/results, s3a://exports",
+            "s3a://exports/results, gs://exports",
+            "webhdfs://nn:9870/results, webhdfs://nn:9871",
+            "abfss://a@account/results, abfss://b@account",
+            "gs://exports/results, gs://exports/results",
+            "ftp://host/results, ftp://host?option=true",
+            "ftp://host/results, ftp://host#fragment",
+            "gs:///results, gs:///",
+            "file://host/results, file://host",
+            "unknown://host/results, unknown://host",
+            "s3a://exports/results, relative"
+    })
+    public void rejectsInvalidHadoopExportRoot(String path, String defaultFs) {
+        String sql = "export table T1 to '" + path + "' with hdfs ('fs.defaultFS'='" + defaultFs + "')";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NereidsParser().parseSingle(sql));
+        Assertions.assertTrue(error.getMessage().contains("Default filesystem"), error::getMessage);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "hdfs, broker.fs.defaultFS",
+            "hdfs, oss.hdfs.fs.defaultFS",
+            "s3, fs.defaultFS"
+    })
+    public void limitsHadoopExportRootToDirectHdfsProperties(String storage, String property) {
+        String sql = "export table T1 to 's3a://exports/results' with " + storage
+                + " ('" + property + "'='s3a://exports')";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NereidsParser().parseSingle(sql));
+        Assertions.assertTrue(error.getMessage().contains("Default filesystem"), error::getMessage);
+    }
+
+    @Test
     public void rejectsLocalExportWithLegacyOptionEnabled() {
         boolean previous = Config.enable_outfile_to_local;
         try {

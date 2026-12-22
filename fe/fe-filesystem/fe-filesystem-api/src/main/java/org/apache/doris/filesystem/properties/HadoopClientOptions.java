@@ -33,6 +33,8 @@ import java.util.stream.Stream;
 public final class HadoopClientOptions {
     private static final Set<String> HDFS_SCHEMES = Set.of("hdfs", "viewfs", "jfs");
     private static final Set<String> REMOTE_SCHEMES = Set.of("hdfs", "viewfs", "jfs", "oss");
+    private static final Set<String> ADDITIONAL_EXPORT_SCHEMES = Set.of(
+            "webhdfs", "swebhdfs", "abfss", "wasbs", "gs", "obs", "s3a", "ftp");
     private static final String VIEWFS_MOUNT_PREFIX = "fs.viewfs.mounttable.";
     private static final Pattern HADOOP_ROOT = Pattern.compile("(?i)^(?:viewfs|hdfs):/(?:/[^/?#]+)?");
     // A table name may contain dots. Match the entry before inspecting its source path.
@@ -251,6 +253,27 @@ public final class HadoopClientOptions {
     }
 
     public static Map<String, String> forStatement(Map<String, String> properties) {
+        return forStatement(properties, null);
+    }
+
+    /** Direct Hadoop exports may repeat the destination filesystem as fs.defaultFS. */
+    public static Map<String, String> forHdfsExport(Map<String, String> properties, String destination) {
+        URI uri = remoteUri(destination, ADDITIONAL_EXPORT_SCHEMES);
+        // Keep the complete authority, including the container in abfss://container@account.
+        String root = uri != null && uri.getRawAuthority() != null
+                ? uri.getScheme() + "://" + uri.getRawAuthority() : null;
+        return forStatement(properties, root);
+    }
+
+    private static boolean validDefaultFs(String value, String exportRoot) {
+        if (exportRoot != null && (value.equals(exportRoot) || value.equals(exportRoot + "/"))) {
+            return true;
+        }
+        URI uri = remoteUri(value, REMOTE_SCHEMES);
+        return uri != null && (uri.getRawAuthority() != null || "viewfs".equalsIgnoreCase(uri.getScheme()));
+    }
+
+    private static Map<String, String> forStatement(Map<String, String> properties, String exportRoot) {
         // SQL options precede path binding and resource resolution. Check that a mount has
         // a valid interpretation here. The provider validates its exact type after binding.
         Map<String, String> result = new LinkedHashMap<>();
@@ -268,8 +291,7 @@ public final class HadoopClientOptions {
             }
             if (lower.equals("fs.defaultfs") || lower.equals("oss.hdfs.fs.defaultfs")) {
                 value = value.trim();
-                URI uri = remoteUri(value, REMOTE_SCHEMES);
-                if (uri == null || (uri.getRawAuthority() == null && !"viewfs".equalsIgnoreCase(uri.getScheme()))) {
+                if (!validDefaultFs(value, name.equals("fs.defaultFS") ? exportRoot : null)) {
                     throw new IllegalArgumentException("Default filesystem must have a remote scheme and authority"
                             + " (authority is optional for ViewFS): " + name);
                 }

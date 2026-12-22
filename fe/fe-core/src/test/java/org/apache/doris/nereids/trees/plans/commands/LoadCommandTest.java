@@ -85,6 +85,15 @@ public class LoadCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testLoadDoesNotInheritHadoopExportSchemes() {
+        String sql = "load label hadoop_load (data infile ('s3a://exports/in') into table customer) "
+                + "with hdfs ('fs.defaultFS'='s3a://exports')";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NereidsParser().parseSingle(sql));
+        Assertions.assertTrue(error.getMessage().contains("Default filesystem"), error::getMessage);
+    }
+
+    @Test
     public void testViewFsMountUsesLoadSource() {
         String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
         String sql = "load label viewfs_load (data infile ('viewfs://team.reporting/warehouse/in') "

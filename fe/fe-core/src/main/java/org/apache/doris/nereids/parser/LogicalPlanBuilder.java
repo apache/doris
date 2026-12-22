@@ -2473,8 +2473,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     protected BrokerDesc buildBrokerDesc(WithRemoteStorageSystemContext ctx, List<String> paths) {
         BrokerDesc brokerDesc = null;
 
-        Map<String, String> brokerPropertiesMap =
-                HadoopClientOptions.forStatement(visitPropertyItemList(ctx.brokerProperties));
+        Map<String, String> properties = visitPropertyItemList(ctx.brokerProperties);
+        boolean hdfsExport = ctx.HDFS() != null && ctx.getParent() instanceof ExportContext && paths.size() == 1;
+        Map<String, String> brokerPropertiesMap = hdfsExport
+                ? HadoopClientOptions.forHdfsExport(properties, paths.get(0))
+                : HadoopClientOptions.forStatement(properties);
 
         if (ctx.S3() != null) {
             brokerDesc = new BrokerDesc("S3", StorageBackend.StorageType.S3, brokerPropertiesMap);
