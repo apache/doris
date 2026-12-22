@@ -71,10 +71,20 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             if (network.isEmpty()) {
                 continue;
             }
-            String address = network.split("/", 2)[0];
+            String[] parts = network.split("/", 2);
+            String address = parts[0];
             try {
                 Preconditions.checkArgument(InetAddresses.isInetAddress(address), "Expected a literal IP address");
-                trustedNetworks.add(new CIDR(network));
+                if (InetAddresses.isMappedIPv4Address(address)) {
+                    int prefix = parts.length == 2 ? Integer.parseInt(parts[1]) : 128;
+                    Preconditions.checkArgument(prefix >= 96 && prefix <= 128,
+                            "IPv4-mapped IPv6 prefix must be between 96 and 128");
+                    // XNIO exposes mapped peers as IPv4 through Java's InetAddress.
+                    String ipv4 = InetAddresses.forString(address).getHostAddress();
+                    trustedNetworks.add(new CIDR(ipv4 + "/" + (prefix - 96)));
+                } else {
+                    trustedNetworks.add(new CIDR(network));
+                }
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException("Invalid proxy_protocol_networks entry: " + network, e);
             }

@@ -27,6 +27,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.xnio.StreamConnection;
@@ -97,6 +99,43 @@ class ProxyProtocolTrustedNetworksTest {
             Assertions.assertTrue(channel.isProxiedConnection());
             mysql.verify(() -> MysqlProto.negotiate(context));
         }
+    }
+
+    @Test
+    void mappedIpv6SubnetMatchesOnlyItsIpv4Range() throws Exception {
+        Config.proxy_protocol_networks = "::ffff:198.51.100.0/120";
+        try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
+            TestChannel trusted = handleConnection("198.51.100.7", HEADER);
+            Assertions.assertEquals(FORWARDED_IP, trusted.getRemoteIp());
+            Assertions.assertTrue(trusted.isProxiedConnection());
+
+            TestChannel untrusted = handleConnection("203.0.113.5", HEADER);
+            Assertions.assertEquals("203.0.113.5", untrusted.getRemoteIp());
+            Assertions.assertFalse(untrusted.isProxiedConnection());
+            Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
+            mysql.verify(() -> MysqlProto.negotiate(context));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"::ffff:198.51.100.7", "::ffff:c633:6407/128"})
+    void mappedIpv6HostMatchesItsIpv4Address(String network) throws Exception {
+        Config.proxy_protocol_networks = network;
+        try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
+            Assertions.assertTrue(handleConnection("198.51.100.7", HEADER).isProxiedConnection());
+            Assertions.assertFalse(handleConnection("198.51.100.8", HEADER).isProxiedConnection());
+            mysql.verify(() -> MysqlProto.negotiate(context));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"::ffff:198.51.100.0/95", "::ffff:198.51.100.0/129"})
+    void rejectsMappedIpv6PrefixOutsideSupportedRange(String network) {
+        Config.proxy_protocol_networks = network;
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new AcceptListener(scheduler));
+        Assertions.assertTrue(error.getMessage().contains("proxy_protocol_networks"));
+        Assertions.assertTrue(error.getCause().getMessage().contains("96 and 128"));
     }
 
     @Test
