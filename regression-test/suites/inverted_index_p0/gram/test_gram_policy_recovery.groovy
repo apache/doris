@@ -25,33 +25,10 @@ suite("test_gram_policy_recovery", "p0") {
     // degenerate into a tautology.
     sql "SET enable_condition_cache=false"
 
-    def waitAnalyzerInstalledNamed = { String name, int expectedTokenCount ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                def result = sql """SELECT JSON_LENGTH(TOKENIZE('abcdef',
-                    '"analyzer"="${name}"'))"""
-                // The replacement has the same name: successful lookup alone could still
-                // observe the old policy before BE receives the next heartbeat update.
-                if (result[0][0].toString() == expectedTokenCount.toString()) {
-                    return
-                }
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-            }
-            sleep(1000)
-        }
-        throw new IllegalStateException(
-                "${name} did not produce ${expectedTokenCount} tokens on BE",
-                lastNotFound)
-    }
-    def waitAnalyzerInstalled = { int expectedTokenCount ->
-        waitAnalyzerInstalledNamed("gram_recovery_analyzer", expectedTokenCount)
-    }
+    // A successful lookup can still find the previous policy under the same name.
+    def dense3 = ["abc", "bcd", "cde", "def"]
+    def dense4 = ["abcd", "bcde", "cdef"]
+    def bigrams = ["ab", "bc", "cd", "de", "ef"]
 
     sql "DROP TABLE IF EXISTS test_gram_policy_recovery"
     sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_recovery_analyzer"
@@ -60,7 +37,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_recovery_analyzer
         PROPERTIES ("tokenizer"="gram_recovery_tokenizer")"""
-    waitAnalyzerInstalled(4)
+    waitAnalyzerReady("gram_recovery_analyzer", "abcdef", dense3)
     qt_dense3_tokens """SELECT TOKENIZE('abcdef', '"analyzer"="gram_recovery_analyzer"')"""
 
     sql """CREATE TABLE test_gram_policy_recovery (
@@ -82,7 +59,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "mode"="dense", "min_gram"="4")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_recovery_analyzer
         PROPERTIES ("tokenizer"="gram_recovery_tokenizer")"""
-    waitAnalyzerInstalled(3)
+    waitAnalyzerReady("gram_recovery_analyzer", "abcdef", dense4)
     qt_dense4_tokens """SELECT TOKENIZE('abcdef', '"analyzer"="gram_recovery_analyzer"')"""
     sql "RECOVER TABLE test_gram_policy_recovery"
 
@@ -156,7 +133,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "min_gram"="2", "max_gram"="2")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_legacy_analyzer
         PROPERTIES ("tokenizer"="gram_legacy_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_legacy_analyzer", 5)
+    waitAnalyzerReady("gram_legacy_analyzer", "abcdef", bigrams)
 
     sql """CREATE TABLE test_gram_legacy_recovery (
         id INT,
@@ -176,7 +153,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_legacy_analyzer
         PROPERTIES ("tokenizer"="gram_legacy_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_legacy_analyzer", 4)
+    waitAnalyzerReady("gram_legacy_analyzer", "abcdef", dense3)
     sql "RECOVER TABLE test_gram_legacy_recovery"
 
     [false, true].each { useIndex ->
@@ -205,7 +182,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_reverse_analyzer
         PROPERTIES ("tokenizer"="gram_reverse_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_reverse_analyzer", 4)
+    waitAnalyzerReady("gram_reverse_analyzer", "abcdef", dense3)
 
     sql """CREATE TABLE test_gram_reverse_recovery (
         id INT,
@@ -226,7 +203,7 @@ suite("test_gram_policy_recovery", "p0") {
         "type"="ngram", "min_gram"="2", "max_gram"="2")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_reverse_analyzer
         PROPERTIES ("tokenizer"="gram_reverse_tokenizer")"""
-    waitAnalyzerInstalledNamed("gram_reverse_analyzer", 5)
+    waitAnalyzerReady("gram_reverse_analyzer", "abcdef", bigrams)
     sql "RECOVER TABLE test_gram_reverse_recovery"
 
     def reverseIds = { String predicate ->

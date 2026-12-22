@@ -19,10 +19,64 @@ import org.apache.doris.regression.suite.Suite
 import org.apache.doris.regression.util.Http
 
 import groovy.json.JsonSlurper
+import org.awaitility.core.ConditionTimeoutException
+import java.sql.SQLException
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 def delta_time = 1000
+
+// A successful unqualified TOKENIZE only checks one BE. On same-name recreation,
+// pass a sample and ordered tokens that distinguish the new analyzer from the old one.
+Suite.metaClass.waitAnalyzerReady = { String name, String text = "abcdefgh", List<String> expectedTokens = null ->
+    Suite suite = delegate as Suite
+    String input = text.replace('\\', '\\\\').replace("'", "\\'")
+    // backend_configuration is scoped to the current compute group. Include the
+    // start time so a BE restart invalidates an otherwise successful round.
+    def backends = {
+        suite.sql("""SELECT /*+ SET_VAR(enable_sql_cache=false) */ c.BE_ID, b.LastStartTime
+                     FROM information_schema.backend_configuration c
+                     JOIN backends() b ON b.BackendId = c.BE_ID
+                     WHERE c.CONFIG_NAME = 'be_port' AND b.Alive""") as Set
+    }
+
+    def pending = [:]
+    try {
+        suite.awaitUntil(180) {
+            def targets = backends()
+            pending.clear()
+            for (def target : targets) {
+                def beId = target[0]
+                def rows
+                try {
+                    // BE_ID pins the scan. Constant folding could evaluate TOKENIZE on another BE.
+                    rows = suite.sql("""SELECT /*+ SET_VAR(enable_fold_constant_by_be=false, enable_sql_cache=false) */
+                                          BE_ID, TOKENIZE('${input}', '"analyzer"="${name}"')
+                                      FROM information_schema.backend_configuration
+                                      WHERE CONFIG_NAME = 'be_port' AND BE_ID = ${beId}""")
+                } catch (SQLException e) {
+                    if (!e.message.contains("[E33] Policy not found with name: ${name}")) {
+                        throw e
+                    }
+                    pending[beId] = "policy not found"
+                    continue
+                }
+                if (rows.size() != 1 || rows[0][0] != beId) {
+                    pending[beId] = "unexpected result: ${rows}"
+                } else if (expectedTokens != null) {
+                    def tokens = suite.parseJson(rows[0][1])*.token
+                    if (tokens != expectedTokens) {
+                        pending[beId] = tokens
+                    }
+                }
+            }
+            return !targets.isEmpty() && pending.isEmpty() && targets == backends()
+        }
+    } catch (ConditionTimeoutException e) {
+        throw new IllegalStateException("Analyzer ${name} not ready on all BEs, expected tokens: ${expectedTokens}, " +
+                "pending: ${pending}", e)
+    }
+}
 
 Suite.metaClass.wait_for_last_build_index_finish = {table_name, OpTimeout ->
     def useTime = 0

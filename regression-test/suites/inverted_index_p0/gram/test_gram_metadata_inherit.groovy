@@ -26,20 +26,6 @@ suite("test_gram_metadata_inherit", "p0") {
         return
     }
 
-    def waitAnalyzerInstalled = { String name ->
-        awaitUntil(180) {
-            try {
-                sql """SELECT TOKENIZE('abcdefgh', '"analyzer"="${name}"')"""
-                return true
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                return false
-            }
-        }
-    }
-
     sql "DROP TABLE IF EXISTS test_gram_metadata_inherit"
     ['dense', 'sparse'].each { name ->
         sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_inherit_${name}"
@@ -53,7 +39,7 @@ suite("test_gram_metadata_inherit", "p0") {
     ['dense', 'sparse'].each { name ->
         sql """CREATE INVERTED INDEX ANALYZER gram_inherit_${name}
             PROPERTIES ("tokenizer"="gram_inherit_${name}_tok")"""
-        waitAnalyzerInstalled("gram_inherit_${name}")
+        waitAnalyzerReady("gram_inherit_${name}")
     }
 
     sql """CREATE TABLE test_gram_metadata_inherit (

@@ -31,24 +31,6 @@
 // every existing benchmark and suite for this index does, which is exactly why this path had
 // no coverage.
 suite("test_gram_compaction", "p0") {
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '"analyzer"="${name}"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound)
-    }
-
     def tableName = "test_gram_compaction"
 
     // The table goes first: a policy still referenced by a table left behind by an earlier run
@@ -60,7 +42,7 @@ suite("test_gram_compaction", "p0") {
         "type"="ngram", "mode"="sparse", "min_gram"="3", "max_gram"="8", "density"="0.5")"""
     sql """CREATE INVERTED INDEX ANALYZER gram_compact_ana
         PROPERTIES ("tokenizer"="gram_compact_tok")"""
-    waitAnalyzerInstalled("gram_compact_ana")
+    waitAnalyzerReady("gram_compact_ana")
 
     sql "DROP TABLE IF EXISTS ${tableName}"
     sql """CREATE TABLE ${tableName} (

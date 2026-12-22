@@ -26,24 +26,6 @@ suite("test_gram_pattern_recall", "p0") {
         "'" + value.replace('\\', '\\\\').replace("'", "\\'")
                 .replace('\u0000', '\\0') + "'"
     }
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '"analyzer"="${name}"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e;
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound);
-    }
-
     // Both tables use the analyzers below, and a failed run can leave either one behind.
     sql "DROP TABLE IF EXISTS test_gram_pattern_recall_engines"
     sql "DROP TABLE IF EXISTS test_gram_pattern_recall"
@@ -57,7 +39,7 @@ suite("test_gram_pattern_recall", "p0") {
             "lower_case"="${properties[1]}")"""
         sql """CREATE INVERTED INDEX ANALYZER gram_recall_${name}
             PROPERTIES ("tokenizer"="gram_recall_${name}_tok")"""
-        waitAnalyzerInstalled("gram_recall_${name}")
+        waitAnalyzerReady("gram_recall_${name}")
     }
     sql """CREATE TABLE test_gram_pattern_recall (
         id INT,

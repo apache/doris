@@ -50,20 +50,7 @@ suite("test_ngram_max_diff_custom_analyzer", "p0") {
         PROPERTIES ("tokenizer" = "${ngramTokenizer}")
     """
 
-    int maxRetry = 30
-    Exception lastException = null
-    for (int i = 0; i < maxRetry; i++) {
-        try {
-            sql """SELECT TOKENIZE('probe', '"analyzer"="${ngramAnalyzer}"')"""
-            lastException = null
-            break
-        } catch (Exception e) {
-            lastException = e
-            sleep(1000)
-        }
-    }
-    assertTrue(lastException == null,
-            "Analyzer ${ngramAnalyzer} was not ready: ${lastException?.message}")
+    waitAnalyzerReady(ngramAnalyzer)
 
     qt_ngram_tokens """SELECT TOKENIZE('abcdefgh', '"analyzer"="${ngramAnalyzer}"')"""
 }
