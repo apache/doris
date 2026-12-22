@@ -311,6 +311,15 @@ Status ExchangeLocalState::close(RuntimeState* state) {
     if (_runtime_filter_consumer_helper) {
         _runtime_filter_consumer_helper->collect_realtime_profile(custom_profile());
     }
+    // A dependency can time out before publication updates the per-filter WaitTime.
+    if (!_filter_dependencies.empty()) {
+        int64_t rf_time = 0;
+        for (const auto& dep : _filter_dependencies) {
+            rf_time += dep->watcher_elapse_time();
+        }
+        auto* wait_for_rf = ADD_TIMER(common_profile(), "WaitForRuntimeFilter");
+        COUNTER_SET(wait_for_rf, rf_time);
+    }
     const auto& queues = stream_recvr->sender_queues();
     for (size_t i = 0; i < deps.size(); i++) {
         COUNTER_SET(metrics[i], deps[i]->watcher_elapse_time());
