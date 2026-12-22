@@ -1138,6 +1138,20 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, get_reserve_mem_size) {
     local_state->_child_eos = true;
     ASSERT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()),
               _helper.runtime_state->minimum_operator_memory_required_bytes());
+
+    // 7,167 recovered rows + the inner sink's mock row cross the 8,192-bucket boundary.
+    local_state->_current_partition = JoinSpillPartitionInfo(nullptr, nullptr, 0);
+    auto block = ColumnHelper::create_block<DataTypeInt32>(std::vector<int32_t>(7167, 10));
+    local_state->_recovered_build_block = MutableBlock::create_unique(std::move(block));
+    ASSERT_LE(_helper.runtime_state->batch_size(), 7168);
+    const size_t baseline = _helper.runtime_state->minimum_operator_memory_required_bytes();
+    // The recovered INT expression has not been evaluated. Bound first[] by 1.25 * 16,384
+    // including both sentinels and next[] by the mock-inclusive row count.
+    EXPECT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()),
+              baseline + local_state->_recovered_build_block->allocated_bytes() +
+                      (20480 + 7168) * sizeof(uint32_t));
+    local_state->_current_partition.build_finished = true;
+    EXPECT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()), baseline);
 }
 
 TEST_F(PartitionedHashJoinProbeOperatorTest, RecoverBuildBlocksFromDiskEmpty) {
