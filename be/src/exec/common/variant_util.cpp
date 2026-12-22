@@ -255,15 +255,15 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
-    // Materialized scalar leaves already contain Variant values. Reuse the physical column
-    // and preserve missing paths as SQL NULLs in the outer map.
+    // Shredding omits JSON null members. Missing leaves have valid default payloads and
+    // are SQL NULLs only, so the typed column has no Variant nulls to stringify.
     if (type->get_primitive_type() == TYPE_VARIANT && type->is_nullable() &&
         arg.type->is_nullable() && !is_column_const(*arg.column) &&
         is_supported_variant_typed_identity(arg.type->get_primitive_type())) {
         const auto& leaf = assert_cast<const ColumnNullable&>(*arg.column);
-        auto typed = ColumnVariantV2::create_typed(arg.column, remove_nullable(arg.type));
-        *result = ColumnNullable::create(std::move(typed),
-                                         leaf.get_null_map_column().clone_resized(leaf.size()));
+        auto nested = leaf.has_null() ? make_nullable(leaf.get_nested_column_ptr()) : arg.column;
+        auto typed = ColumnVariantV2::create_typed(std::move(nested), remove_nullable(arg.type));
+        *result = ColumnNullable::create(std::move(typed), leaf.get_null_map_column_ptr());
         return Status::OK();
     }
 

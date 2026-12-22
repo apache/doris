@@ -161,45 +161,15 @@ Status cast_values_to_string(RuntimeState* state, size_t rows, ForcedNulls force
                                   std::move(fallback_nulls), fallback_rows, rows, output);
 }
 
-// IF can leave a non-empty payload under SQL NULL. Sharing it would also ship those bytes.
-bool has_hidden_string_bytes(const ColumnNullable& strings) {
-    if (!strings.has_null()) {
-        return false;
-    }
-    const auto& nulls = strings.get_null_map_data();
-    const auto& offsets =
-            assert_cast<const ColumnString&>(strings.get_nested_column()).get_offsets();
-    for (size_t row = 0; row < nulls.size(); ++row) {
-        if (nulls[row] != 0 && offsets[row] != offsets[row - 1]) {
-            return true;
-        }
-    }
-    return false;
-}
-
 Status cast_typed_variant_to_string(RuntimeState* state, const ColumnVariantV2& source, size_t rows,
                                     ForcedNulls forced_nulls, ColumnPtr* output) {
     const auto& typed = assert_cast<const ColumnNullable&>(source.typed_column());
     const PrimitiveType source_primitive = source.typed_type()->get_primitive_type();
     const NullMap& inner_nulls = typed.get_null_map_data();
-    if (is_string_type(source_primitive)) {
-        // A nullable scalar wrapped as Variant carries the same nulls in both layers.
-        // Only a visible inner null needs to be rendered as the literal "null".
-        if (std::ranges::equal(inner_nulls, forced_nulls) && !has_hidden_string_bytes(typed)) {
-            // In-place filtering can leave a large allocation behind a few short strings.
-            // Allow normal doubling and small buffers, but compact excess capacity before
-            // a downstream exchange accounts for the whole allocation.
-            constexpr size_t SMALL_BUFFER = 64 * 1024;
-            if (typed.allocated_bytes() > 2 * typed.byte_size() + SMALL_BUFFER) {
-                *output = typed.clone_resized(rows);
-            } else {
-                *output = typed.get_ptr();
-            }
-            return Status::OK();
-        }
-        if (!typed.has_null()) {
-            return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
-        }
+    if (is_string_type(source_primitive) && !typed.has_null()) {
+        // The physical payload already has the requested representation. An inner null is a
+        // Variant null and must still stringify as literal "null".
+        return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
     }
 
     const DataTypePtr string_type = std::make_shared<DataTypeString>();
