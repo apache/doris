@@ -84,6 +84,10 @@ import java.util.stream.IntStream;
  * Representation of the common elements of all scan nodes.
  */
 public abstract class ScanNode extends PlanNode implements SplitGenerator {
+
+    public void stopSplitGeneration() {
+    }
+
     private static final Logger LOG = LogManager.getLogger(ScanNode.class);
     protected static final int NUM_SPLITS_PER_PARTITION = 10;
     protected static final int NUM_SPLITTERS_ON_FLIGHT = Config.max_external_cache_loader_thread_pool_size;

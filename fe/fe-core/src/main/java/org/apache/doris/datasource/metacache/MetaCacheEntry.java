@@ -1396,6 +1396,38 @@ public class MetaCacheEntry<K, V> {
                 || Config.enable_external_meta_cache_manual_miss_load;
     }
 
+    /** Reuse completed values while keeping a cancellable reader's in-flight load private. */
+    public V getWithIsolatedLoad(K key, Function<K, V> loadFunction) {
+        V hit = getIfPresent(key);
+        if (hit != null) {
+            return hit;
+        }
+        // Do not publish through a Caffeine map bin that may be held by a synchronous loader.
+        if (!effectiveEnabled || closed.get() || !isManualMissLoadEnabled()) {
+            return loadAndTrack(key, loadFunction);
+        }
+        KeyMutationToken mutation = beginKeyMutation(key);
+        try {
+            V loaded = loadAndTrack(key, loadFunction);
+            if (loaded == null || !isManualMissLoadEnabled()) {
+                return loaded;
+            }
+            if (weightBounded) {
+                admitWeightedValue(key, loaded, null, true, mutation, -1L, true);
+            } else {
+                synchronized (admissionLock) {
+                    if (!closed.get() && isKeyMutationCurrent(key, mutation) && data.getIfPresent(key) == null) {
+                        advanceKeyMutation(key);
+                        putNonWeightedValue(key, loaded);
+                    }
+                }
+            }
+            return loaded;
+        } finally {
+            endKeyMutation(key, mutation);
+        }
+    }
+
     // Execute slow miss loads outside Caffeine's sync load path and suppress stale write-back after invalidation.
     private V getWithManualLoad(K key, Function<K, V> loadFunction) {
         if (!effectiveEnabled || closed.get()) {

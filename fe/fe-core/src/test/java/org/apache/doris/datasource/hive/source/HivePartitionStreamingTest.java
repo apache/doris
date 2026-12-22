@@ -224,7 +224,7 @@ class HivePartitionStreamingTest {
     @Test
     void remoteFailureWakesSplitReadersAndPreservesRootCause() throws Exception {
         try (Fixture fixture = new Fixture(1000, false, false)) {
-            Mockito.when(fixture.cache.getExistingPartitionsWithCache(Mockito.any(), Mockito.anyList()))
+            Mockito.when(fixture.cache.getExistingPartitionsWithCache(Mockito.any(), Mockito.anyList(), Mockito.any()))
                     .thenThrow(new IllegalStateException("HMS request failed"));
             fixture.start();
             fixture.splits.runAll();
@@ -352,14 +352,14 @@ class HivePartitionStreamingTest {
             node.setSelectedPartitions(new SelectedPartitions(count, items, true, false));
             Mockito.when(cache.getCachedPartitions(Mockito.same(mapping), Mockito.anyList())).thenAnswer(call ->
                     warm ? Optional.of(partitions(mapping, call.getArgument(1))) : Optional.empty());
-            Mockito.when(cache.getExistingPartitionsWithCache(Mockito.same(mapping), Mockito.anyList()))
+            Mockito.when(cache.getExistingPartitionsWithCache(Mockito.same(mapping), Mockito.anyList(), Mockito.any()))
                     .thenAnswer(call -> {
                         List<List<String>> values = call.getArgument(1);
                         requests.add(values.size());
                         return partitions(mapping, values);
                     });
             Mockito.when(cache.getFilesByPartitions(Mockito.anyList(), Mockito.anyBoolean(), Mockito.anyBoolean(),
-                    Mockito.isNull(), Mockito.same(table))).thenAnswer(call -> {
+                    Mockito.isNull(), Mockito.same(table), Mockito.any())).thenAnswer(call -> {
                         beforeListing.run();
                         List<FileCacheValue> files = new ArrayList<>();
                         for (HivePartition partition : call.<List<HivePartition>>getArgument(0)) {

@@ -836,6 +836,12 @@ public class Coordinator implements CoordInterface {
         return false;
     }
 
+    public void stopSplitGeneration() {
+        for (ScanNode scanNode : scanNodes) {
+            scanNode.stopSplitGeneration();
+        }
+    }
+
     @Override
     public void close() {
         // NOTE: all close method should be no exception
@@ -1379,6 +1385,9 @@ public class Coordinator implements CoordInterface {
 
         if (reachedLimit) {
             resultBatch.setEos(true);
+        }
+        if (resultBatch.isEos()) {
+            stopSplitGeneration();
         }
         return resultBatch;
     }

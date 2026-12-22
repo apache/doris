@@ -151,16 +151,18 @@ public class FileQueryScanNodeTest {
     }
 
     @Test
-    public void testStopRemovesEverySourceAfterPlanningFailure() {
+    public void testStopRemovesEverySourceAfterPlanningFailure() throws UserException {
         SplitAssignment assignment = new SplitAssignment(
                 null, null, null, Collections.emptyMap(), Collections.emptyList(), false);
-        assignment.registerSource(11L);
-        assignment.registerSource(12L);
-        assignment.setException(new UserException("planning failed"));
+        SplitSource first = new SplitSource(null, assignment, 1000);
+        SplitSource second = new SplitSource(null, assignment, 1000);
         TestFileQueryScanNode node = new TestFileQueryScanNode(new SessionVariable());
         node.setSplitAssignment(assignment);
         Env env = Mockito.mock(Env.class);
         SplitSourceManager manager = Mockito.mock(SplitSourceManager.class);
+        assignment.publishSource(first, manager);
+        assignment.publishSource(second, manager);
+        assignment.setException(new UserException("planning failed"));
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
@@ -169,8 +171,8 @@ public class FileQueryScanNodeTest {
             node.stop();
         }
 
-        Mockito.verify(manager).removeSplitSource(11L);
-        Mockito.verify(manager).removeSplitSource(12L);
+        Mockito.verify(manager).removeSplitSource(first.getUniqueId());
+        Mockito.verify(manager).removeSplitSource(second.getUniqueId());
     }
 
     @Test

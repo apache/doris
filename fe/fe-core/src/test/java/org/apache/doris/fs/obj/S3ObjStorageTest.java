@@ -72,6 +72,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class S3ObjStorageTest {
     private S3ObjStorage storage;
@@ -343,6 +345,24 @@ public class S3ObjStorageTest {
 
         Assertions.assertEquals(Status.OK, status);
         Assertions.assertEquals(2, result.size());
+    }
+
+    @Test
+    public void cancellationAfterFirstResponseStopsS3Pagination() {
+        AtomicBoolean cancelled = new AtomicBoolean();
+        ListObjectsV2Response first = ListObjectsV2Response.builder().nextContinuationToken("next-page").build();
+        Mockito.when(mockClient.listObjectsV2(Mockito.any(ListObjectsV2Request.class))).thenAnswer(call -> {
+            cancelled.set(true);
+            return first;
+        });
+
+        Assertions.assertThrows(CancellationException.class,
+                () -> storage.listFiles("s3://test-bucket/folder/", true, new ArrayList<>(), () -> {
+                    if (cancelled.get()) {
+                        throw new CancellationException("query stopped");
+                    }
+                }));
+        Mockito.verify(mockClient).listObjectsV2(Mockito.any(ListObjectsV2Request.class));
     }
 
     @Test

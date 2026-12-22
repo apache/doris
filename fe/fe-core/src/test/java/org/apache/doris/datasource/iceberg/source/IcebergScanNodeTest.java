@@ -4545,6 +4545,34 @@ public class IcebergScanNodeTest {
     }
 
     @Test
+    public void testRequestFileIOKeepsNativeManifestPlanningAndProjection() {
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "payload", Types.StringType.get()));
+        TableMetadata metadata = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(),
+                "file:/tmp/scoped-iceberg-scan", Collections.emptyMap());
+        FileIO sharedIO = Mockito.mock(FileIO.class);
+        Table table = new BaseTable(new StaticTableOperations(metadata, sharedIO,
+                Mockito.mock(org.apache.iceberg.io.LocationProvider.class)), "scoped_table");
+        TableScan scan = DorisDataTableScan.wrap(table.newScan()).select("id").filter(Expressions.notNull("payload"));
+        ExecutorService workers = Executors.newSingleThreadExecutor();
+        try {
+            FileIO view = Mockito.mock(FileIO.class);
+            TableScan scoped = DorisDataTableScan.withFileIO(scan, input -> {
+                Assert.assertSame(sharedIO, input);
+                return view;
+            }, workers).get();
+            Assert.assertSame(view, scoped.table().io());
+            Assert.assertSame(sharedIO, table.io());
+            Assert.assertEquals(scan.schema().asStruct(), scoped.schema().asStruct());
+            Assert.assertEquals(scan.filter(), scoped.filter());
+            Assert.assertTrue(DorisDataTableScan.supportsLocalManifestPlanning(scoped));
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
     public void testSnapshotSelectableMetadataTableUsesFrozenBaseGeneration() throws Exception {
         Schema schema = new Schema(21, ImmutableList.of(
                 Types.NestedField.optional(1, "id", Types.IntegerType.get())));

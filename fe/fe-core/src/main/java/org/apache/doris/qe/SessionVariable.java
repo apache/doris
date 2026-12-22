@@ -30,6 +30,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.SplitAssignment;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -606,6 +607,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ICEBERG_WRITE_TARGET_FILE_SIZE_BYTES = "iceberg_write_target_file_size_bytes";
     public static final String ENABLE_ICEBERG_MERGE_PARTITIONING = "enable_iceberg_merge_partitioning";
 
+    public static final String FIRST_SPLIT_WAIT_TIMEOUT_MS = "first_split_wait_timeout_ms";
+    public static final String SPLIT_PRODUCER_PARALLELISM = "split_producer_parallelism";
     public static final String SPLIT_BATCH_SIZE = "split_batch_size";
     public static final String SPLIT_QUEUE_CAPACITY = "split_queue_capacity";
     public static final String SPLIT_PARTITION_BATCH_SIZE = "split_partition_batch_size";
@@ -2764,6 +2767,30 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = SPLIT_PARTITION_BATCH_SIZE, checker = "checkSplitPartitionBatchSize",
             needForward = true)
     public int splitPartitionBatchSize = 16;
+
+    @VariableMgr.VarAttr(name = FIRST_SPLIT_WAIT_TIMEOUT_MS,
+            checker = "checkFirstSplitWaitTimeoutMs", needForward = true)
+    public long firstSplitWaitTimeoutMs = SplitAssignment.DEFAULT_FIRST_SPLIT_WAIT_MS;
+
+    @VariableMgr.VarAttr(name = SPLIT_PRODUCER_PARALLELISM,
+            checker = "checkSplitProducerParallelism", needForward = true)
+    public int splitProducerParallelism = 0;
+
+    public long getFirstSplitWaitTimeoutMs() {
+        return firstSplitWaitTimeoutMs;
+    }
+
+    public int getSplitProducerParallelism() {
+        return splitProducerParallelism;
+    }
+
+    public void checkFirstSplitWaitTimeoutMs(String value) throws Exception {
+        checkFieldLongValue(FIRST_SPLIT_WAIT_TIMEOUT_MS, 1, value);
+    }
+
+    public void checkSplitProducerParallelism(String value) throws Exception {
+        checkFieldValue(SPLIT_PRODUCER_PARALLELISM, 0, value);
+    }
 
     public void checkFetchSplitsMaxWaitTime(String value) throws Exception {
         checkFieldLongValue(FETCH_SPLITS_MAX_WAIT_TIME, 1, value);

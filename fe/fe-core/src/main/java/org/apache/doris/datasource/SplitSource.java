@@ -66,7 +66,6 @@ public class SplitSource {
         this.splitAssignment = splitAssignment;
         this.maxWaitTime = maxWaitTime;
         this.isLastBatch = new AtomicBoolean(false);
-        splitAssignment.registerSource(uniqueId);
     }
 
     /** Close this backend's shared consumer without stopping other backends of the scan. */

@@ -93,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -130,7 +131,12 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
      * @return Status.OK if successful, or an appropriate error status
      */
     public Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result) {
+        return listFiles(remotePath, recursive, result, () -> { });
+    }
+
+    public Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result, Runnable checkCancelled) {
         try {
+            checkCancelled.run();
             S3URI s3Uri = S3URI.create(remotePath, isUsePathStyle, forceParsingByStandardUri);
             String bucket = s3Uri.getBucket();
             // prefix should end with '/' for directories
@@ -154,7 +160,9 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
                     requestBuilder.continuationToken(continuationToken);
                 }
 
+                checkCancelled.run();
                 ListObjectsV2Response response = s3.listObjectsV2(requestBuilder.build());
+                checkCancelled.run();
                 // Files
                 for (S3Object s3Object : response.contents()) {
                     if (s3Object.key().equals(prefix)) {
@@ -190,6 +198,8 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
 
             } while (continuationToken != null);
 
+        } catch (CancellationException e) {
+            throw e;
         } catch (NoSuchKeyException e) {
             return Status.OK;
         } catch (Exception e) {

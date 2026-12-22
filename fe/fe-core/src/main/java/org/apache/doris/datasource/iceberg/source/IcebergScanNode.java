@@ -1755,24 +1755,40 @@ public class IcebergScanNode extends FileQueryScanNode {
     public void doStartSplit() throws UserException {
         TableScan scan = createTableScan();
         Executor executor = getSplitTaskExecutor();
+        IcebergScanPlanningScope scope = DorisDataTableScan.supportsRequestScopedFileIO(scan)
+                ? new IcebergScanPlanningScope(getPlanningExecutor()) : null;
+        TableScan planningScan = scope == null ? scan : DorisDataTableScan.withFileIO(scan,
+                io -> new IcebergScanFileIO(io, scope::checkCancelled), scope)
+                .orElseThrow(() -> new IllegalStateException("Native Iceberg scan must support a scoped FileIO"));
         Closeable generationLease = IcebergUtils.retainTableGenerationForAsyncPlanning(
                 source.getTargetTable(), frozenGenerationSource);
+        Closeable stopPlanning = scope == null ? null : scope::shutdown;
+        if (stopPlanning != null) {
+            splitAssignment.addCloseable(stopPlanning);
+        }
         long started = System.currentTimeMillis();
         SplitProducer.BatchSource batches = new SplitProducer.BatchSource() {
             private CloseableIterable<FileScanTask> tasks;
             private CloseableIterator<FileScanTask> iterator;
+            private String lastFile;
 
             @Override
             public List<Split> getNextBatch() throws Exception {
                 return preExecutionAuthenticator.execute(() -> {
                     if (tasks == null) {
-                        tasks = planFileScanTask(scan);
+                        tasks = planFileScanTask(planningScan);
                         iterator = tasks.iterator();
                     }
                     List<Split> batch = SplitProducer.newBatch(splitAssignment.getSplitBatchSize());
                     while (batch.size() < splitAssignment.getSplitBatchSize()
                             && splitAssignment.needMoreSplit() && iterator.hasNext()) {
-                        batch.add(createIcebergSplit(iterator.next()));
+                        FileScanTask task = iterator.next();
+                        String file = task.file().path().toString();
+                        if (!file.equals(lastFile)) {
+                            splitAssignment.recordFileEnumeration(0, 1);
+                            lastFile = file;
+                        }
+                        batch.add(createIcebergSplit(task));
                     }
                     return batch;
                 });
@@ -1780,27 +1796,31 @@ public class IcebergScanNode extends FileQueryScanNode {
 
             @Override
             public void close() throws IOException {
-                try {
-                    if (tasks != null) {
-                        tasks.close();
+                try (Closeable retainedGeneration = generationLease; CloseableIterable<FileScanTask> files = tasks) {
+                    // A completed or cancelled SDK future can still have a live supplier.
+                    if (scope != null) {
+                        scope.close();
                     }
                 } finally {
-                    generationLease.close();
+                    if (stopPlanning != null) {
+                        splitAssignment.removeCloseable(stopPlanning);
+                    }
                 }
             }
         };
         new SplitProducer(splitAssignment, executor, batches, failure -> {
-            if (failure != null) {
-                Optional<NotSupportedException> unsupported = checkNotSupportedException(failure);
-                splitAssignment.setException(new UserException(
-                        unsupported.isPresent() ? unsupported.get().getMessage() : failure.getMessage(), failure));
-            } else {
+            if (failure == null) {
                 splitAssignment.finishSchedule();
             }
             if (getSummaryProfile() != null) {
                 getSummaryProfile().addExternalTableGetFileScanTasksTime(System.currentTimeMillis() - started);
             }
             recordManifestCacheProfile();
+        }, failure -> {
+            Exception cause = failure instanceof Exception ? (Exception) failure : new RuntimeException(failure);
+            Optional<NotSupportedException> unsupported = checkNotSupportedException(cause);
+            return new UserException(unsupported.isPresent() ? unsupported.get().getMessage() : cause.getMessage(),
+                    cause);
         }).start();
     }
 
@@ -2574,8 +2594,8 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (!(source.getTargetTable() instanceof ExternalTable)) {
             throw new RuntimeException("Iceberg scan target table is not an external table");
         }
-        List<ManifestFile> dataManifestList = snapshot.dataManifests(icebergTable.io());
-        List<ManifestFile> deleteManifests = snapshot.deleteManifests(icebergTable.io());
+        List<ManifestFile> dataManifestList = snapshot.dataManifests(scan.table().io());
+        List<ManifestFile> deleteManifests = snapshot.deleteManifests(scan.table().io());
         if (scanMetrics != null) {
             scanMetrics.totalDataManifests().increment(dataManifestList.size());
             scanMetrics.totalDeleteManifests().increment(deleteManifests.size());
@@ -2627,7 +2647,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         if (!deleteManifests.isEmpty()) {
             Function<ManifestFile, ManifestCacheValue> deleteLoader = cacheEnabled ? null
                     : IcebergManifestLoader.uncachedLoader(
-                            icebergTable, null, filters, this::checkScanPlanningCancelled);
+                            scan.table(), null, filters, this::checkScanPlanningCancelled);
             try (CloseableIterable<ManifestFile> matchingDeletes = getMatchingManifest(
                     deleteManifests, specsById, filterExpr, this::checkScanPlanningCancelled, scanMetrics, true);
                     NativeManifestPrefetcher prefetch = prefetchManifests(
@@ -2672,7 +2692,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         DorisDataTableScan.DataFileProjection dataProjection = cacheEnabled ? null
                 : DorisDataTableScan.dataFileProjection(scan, requiredStats, hasPredicate);
         Function<ManifestFile, ManifestCacheValue> dataLoader = cacheEnabled ? null
-                : IcebergManifestLoader.uncachedLoader(icebergTable, dataProjection.manifestColumns(), filters,
+                : IcebergManifestLoader.uncachedLoader(scan.table(), dataProjection.manifestColumns(), filters,
                         dataProjection::copyForManifest, this::checkScanPlanningCancelled);
 
         // A batch scan retains only the current manifest view and the bounded prefetch window.

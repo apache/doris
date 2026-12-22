@@ -18,6 +18,7 @@
 package org.apache.iceberg;
 
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.metrics.ScanMetrics;
 import org.apache.iceberg.util.ContentFileUtil;
 
@@ -26,8 +27,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
 /** Keeps partition pruning aligned with the schema selected by the Doris relation. */
 public class DorisDataTableScan extends DataTableScan {
@@ -43,10 +47,47 @@ public class DorisDataTableScan extends DataTableScan {
         return new DorisDataTableScan(dataScan.table(), dataScan.tableSchema(), dataScan.context());
     }
 
+    /** Only native data scans can borrow a request-local FileIO without losing scan semantics. */
+    public static boolean supportsRequestScopedFileIO(TableScan scan) {
+        return (scan.getClass() == DataTableScan.class || scan.getClass() == DorisDataTableScan.class)
+                && scan.table().getClass() == BaseTable.class;
+    }
+
+    /** Bind a request-local FileIO and executor without changing the scan projection or snapshot. */
+    public static Optional<TableScan> withFileIO(TableScan scan, UnaryOperator<FileIO> wrapIO,
+            ExecutorService executor) {
+        if (!supportsRequestScopedFileIO(scan)) {
+            return Optional.empty();
+        }
+        BaseTable table = (BaseTable) scan.table();
+        Table view = new ScanTable(table, wrapIO.apply(table.io()));
+        DataTableScan nativeScan = (DataTableScan) scan;
+        // schema() may be a projection excluding predicate columns. Keep the original binding schema too.
+        TableScan scoped = scan.getClass() == DorisDataTableScan.class
+                ? new DorisDataTableScan(view, nativeScan.tableSchema(), nativeScan.context())
+                : new DataTableScan(view, nativeScan.tableSchema(), nativeScan.context());
+        // An explicit planWith would override the SDK's plan-in-worker-pool=false setting.
+        return Optional.of(nativeScan.shouldPlanWithExecutor() ? scoped.planWith(executor) : scoped);
+    }
+
     /** Only native data scans can be replaced by local manifest planning without losing custom semantics. */
     public static boolean supportsLocalManifestPlanning(TableScan scan) {
         return (scan.getClass() == DataTableScan.class || scan.getClass() == DorisDataTableScan.class)
-                && scan.table().getClass() == BaseTable.class;
+                && (scan.table().getClass() == BaseTable.class || scan.table() instanceof ScanTable);
+    }
+
+    private static final class ScanTable extends BaseTable {
+        private final FileIO scanIO;
+
+        private ScanTable(BaseTable table, FileIO scanIO) {
+            super(table.operations(), table.name(), table.reporter());
+            this.scanIO = scanIO;
+        }
+
+        @Override
+        public FileIO io() {
+            return scanIO;
+        }
     }
 
     /** Separate predicate-read statistics, window retention and the native task's requested statistics. */

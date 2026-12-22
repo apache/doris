@@ -67,6 +67,11 @@ public class S3FileSystem extends ObjFileSystem {
         return objStorage.listFiles(remotePath, recursive, result);
     }
 
+    @Override
+    public Status listFiles(String remotePath, boolean recursive, List<RemoteFile> result, Runnable checkCancelled) {
+        return ((S3ObjStorage) objStorage).listFiles(remotePath, recursive, result, checkCancelled);
+    }
+
     // broker file pattern glob is too complex, so we use hadoop directly
     @Override
     public Status globList(String remotePath, List<RemoteFile> result, boolean fileNameOnly) {

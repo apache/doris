@@ -26,7 +26,6 @@ import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
 import mockit.Expectations;
 import mockit.Injectable;
-import mockit.MockUp;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -148,27 +147,14 @@ public class SplitAssignmentTest {
 
     @Test
     void testInitTimeout() throws Exception {
-        // Use MockUp to simulate timeout behavior quickly instead of waiting 30 seconds
-        SplitAssignment testAssignment = new SplitAssignment(
-                mockBackendPolicy,
-                mockSplitGenerator,
-                mockSplitToScanRange,
-                locationProperties,
-                pathPartitionKeys,
-                true
-        );
-
-        new MockUp<SplitAssignment>() {
-            @mockit.Mock
-            public void init() throws UserException {
-                // Directly throw timeout exception to simulate the timeout scenario quickly
-                throw new UserException("Failed to get first split after waiting for 0 seconds.");
-            }
-        };
-
-        // Test & Verify - should timeout immediately now
-        UserException exception = Assertions.assertThrows(UserException.class, () -> testAssignment.init());
-        Assertions.assertTrue(exception.getMessage().contains("Failed to get first split after waiting for"));
+        splitAssignment.setTotalPartitions(10);
+        splitAssignment.recordFileEnumeration(2, 5);
+        long started = System.nanoTime();
+        UserException exception = Assertions.assertThrows(UserException.class, () -> splitAssignment.init(20));
+        Assertions.assertTrue(System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(20));
+        Assertions.assertTrue(exception.getMessage().contains("processed/total partitions: 2/10"));
+        Assertions.assertTrue(exception.getMessage().contains("enumerated files: 5"));
+        Assertions.assertTrue(splitAssignment.isStop());
     }
 
     @Test
