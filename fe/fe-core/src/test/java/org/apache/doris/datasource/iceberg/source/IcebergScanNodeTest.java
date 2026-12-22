@@ -2833,22 +2833,95 @@ public class IcebergScanNodeTest {
         }
     }
 
+    private List<TField> droppedKeyCarriers(TestIcebergScanNode node, Schema target) throws Exception {
+        TSchema query = node.initializeAndGetIcebergSchemaInfo(target, ImmutableSet.of(7)).getHistorySchemaInfo().get(0);
+        FileScanTask task = fileScanTask("file:///data.orc", equalityDeleteFile(7, "file:///delete.parquet"));
+        Mockito.when(task.file().format()).thenReturn(FileFormat.ORC);
+        IcebergSplit split = createIcebergSplit(node, task);
+        List<TField> keys = new ArrayList<>();
+        for (TSchema schema : ImmutableList.of(query, split.getEqualityDeleteSchema())) {
+            keys.add(schema.getRootField().getFields().stream().map(ptr -> ptr.getFieldPtr())
+                    .filter(field -> field.getId() == 7).findFirst().get());
+        }
+        return keys;
+    }
+
     @Test
     public void conflictingTagsDoNotTypeAnExpiredNullableKey() throws Exception {
         Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
         Schema unknown = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.UnknownType.get())));
-        Schema strings = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.StringType.get())));
         Schema ints = new Schema(3, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.IntegerType.get())));
         Schema target = new Schema(4, ImmutableList.of(id));
-        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, strings, ints, target),
-                ImmutableList.of(mockSnapshot(100L, strings, null), mockSnapshot(101L, ints, null),
+        for (org.apache.iceberg.types.Type type : ImmutableList.of(Types.StringType.get(),
+                Types.TimestampType.withZone(), Types.TimestampType.withoutZone())) {
+            Schema tag = new Schema(2, ImmutableList.of(id, Types.NestedField.optional(7, "k", type)));
+            TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, tag, ints, target),
+                    ImmutableList.of(mockSnapshot(100L, tag, null), mockSnapshot(101L, ints, null),
+                            mockSnapshot(103L, target, 102L)));
+            for (TField key : droppedKeyCarriers(node, target)) {
+                Assert.assertTrue(key.isIsOptional());
+                Assert.assertFalse(key.isSetInitialDefaultValue());
+                Assert.assertEquals(TPrimitiveType.STRING, key.getType().getType());
+            }
+        }
+    }
+
+    @Test
+    public void unusedInstantCannotOverrideWallClockFilesAfterExpiration() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema unknown = new Schema(1, ImmutableList.of(id, Types.NestedField.optional(7, "k", Types.UnknownType.get())));
+        Schema instant = new Schema(2, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampType.withZone())));
+        Schema wall = new Schema(3, ImmutableList.of(id,
+                Types.NestedField.optional(7, "k", Types.TimestampType.withoutZone())));
+        Schema target = new Schema(4, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(unknown, instant, wall, target),
+                ImmutableList.of(mockSnapshot(100L, unknown, null), mockSnapshot(101L, wall, 100L),
                         mockSnapshot(103L, target, 102L)));
-        TSchema query = node.initializeAndGetIcebergSchemaInfo(target, ImmutableSet.of(7)).getHistorySchemaInfo().get(0);
-        TField key = query.getRootField().getFields().get(1).getFieldPtr();
-        Assert.assertEquals(7, key.getId());
-        Assert.assertTrue(key.isIsOptional());
-        Assert.assertFalse(key.isSetInitialDefaultValue());
-        Assert.assertEquals(TPrimitiveType.STRING, key.getType().getType());
+        for (TField key : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(key.isTimestampIsAdjustedToUtc());
+        }
+    }
+
+    @Test
+    public void unusedOptionalSchemaCannotNullOutRequiredPartitionKey() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        Schema required = new Schema(1, ImmutableList.of(id, Types.NestedField.required(7, "k", Types.IntegerType.get())));
+        Schema optional = new Schema(2, ImmutableList.of(id, required.findField(7).asOptional()));
+        Schema target = new Schema(3, ImmutableList.of(id));
+        TestIcebergScanNode node = droppedKeyScan(ImmutableList.of(required, optional, target),
+                ImmutableList.of(mockSnapshot(100L, required, null), mockSnapshot(101L, target, 100L)));
+        for (TField key : droppedKeyCarriers(node, target)) {
+            Assert.assertFalse(key.isIsOptional());
+            Assert.assertFalse(key.isSetInitialDefaultValue());
+        }
+    }
+
+    @Test
+    public void denseHistoryRetainsOnlyRequestedKeysAndAncestors() throws Exception {
+        Types.NestedField id = Types.NestedField.required(1, "id", Types.LongType.get());
+        List<Types.NestedField> children = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            children.add(Types.NestedField.optional(7 + i, "k" + i, Types.IntegerType.get()));
+        }
+        List<Schema> versions = new ArrayList<>();
+        for (int i = 1; i <= 100; i++) {
+            versions.add(new Schema(i, ImmutableList.of(id,
+                    Types.NestedField.optional(2, "s" + i, Types.StructType.of(children)))));
+        }
+        Schema target = new Schema(101, ImmutableList.of(id));
+        versions.add(target);
+        TestIcebergScanNode node = droppedKeyScan(versions,
+                ImmutableList.of(mockSnapshot(100L, versions.get(99), null), mockSnapshot(101L, target, 100L)));
+        Field history = IcebergScanNode.class.getDeclaredField("equalityHistory");
+        history.setAccessible(true);
+        Field intermediate = history.getType().getDeclaredField("intermediate");
+        intermediate.setAccessible(true);
+        for (int key : ImmutableList.of(7, 8)) {
+            node.getSchemaFieldsForScan(target, ImmutableSet.of(key));
+            Map<?, ?> index = (Map<?, ?>) intermediate.get(history.get(node));
+            Assert.assertEquals(key == 7 ? ImmutableSet.of(2, 7) : ImmutableSet.of(2, 7, 8), index.keySet());
+        }
     }
 
     @Test

@@ -4506,6 +4506,34 @@ TEST_F(ColumnMapperCastTest, ColumnMapperKeepsTableSlotIdWhenFileBlockPositionCh
     conjunct->close();
 }
 
+TEST(ColumnMapperTest, WideShreddedVariantMergesIndividualPaths) {
+    auto table = field_id_col("v", 10, variant_v2());
+    std::vector<ColumnDefinition> wrappers;
+    for (int i = 0; i < 1000; ++i) {
+        const auto name = "k" + std::to_string(i);
+        table.variant_access_paths.push_back({name});
+        wrappers.push_back(struct_name_col(
+                name, {name_col("value", varbinary(), 0), name_col("typed_value", i64(), 1)}, i));
+    }
+    table.variant_access_paths.push_back({"k42"});
+    auto file = field_id_col("v", 10, variant_v2(), 0);
+    file.children = {name_col("metadata", varbinary(), 0), name_col("value", varbinary(), 1),
+                     struct_name_col("typed_value", std::move(wrappers), 2)};
+    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({}, {table}, &request).ok());
+    ASSERT_EQ(request.non_predicate_columns.size(), 1);
+    const auto& root = request.non_predicate_columns.front();
+    ASSERT_EQ(root.children.size(), 2);
+    const auto& typed = root.children.back();
+    ASSERT_EQ(typed.children.size(), 1000);
+    for (int i = 0; i < 1000; ++i) {
+        EXPECT_EQ(typed.children[i].local_id(), i);
+        EXPECT_EQ(typed.children[i].children.size(), 2);
+    }
+}
+
 TEST(ColumnMapperTest, VariantAccessPathProjectsTypedLeafWithResidualAndMetadata) {
     auto table_variant = field_id_col("v", 10, variant_v2());
     table_variant.variant_access_paths = {{"typed_col"}};

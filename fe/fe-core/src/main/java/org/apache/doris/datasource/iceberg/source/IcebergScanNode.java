@@ -851,6 +851,7 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
 
         EqualitySchemaHistory history = equalitySchemaHistory(scanSchema);
+        history.indexKeys(missingFieldIds);
         Map<Integer, Set<Integer>> selectedBySchema = new TreeMap<>();
         for (int fieldId : missingFieldIds) {
             Integer index = history.nearest.get(fieldId);
@@ -909,6 +910,8 @@ public class IcebergScanNode extends FileQueryScanNode {
         private final Map<Integer, List<NestedField>> lineage = new HashMap<>();
         private final Map<Integer, List<NestedField>> intermediate = new HashMap<>();
         private final Map<Integer, List<NestedField>> other = new HashMap<>();
+        private final int lineageEnd;
+        private final int intermediateEnd;
         private final boolean complete;
 
         private EqualitySchemaHistory(TableMetadata metadata, Schema scanSchema,
@@ -918,9 +921,10 @@ public class IcebergScanNode extends FileQueryScanNode {
             Set<Integer> seen = new HashSet<>();
             for (Schema schema : ancestors) {
                 if (seen.add(schema.schemaId())) {
-                    indexSchema(schema, lineage);
+                    candidates.add(schema);
                 }
             }
+            lineageEnd = candidates.size();
             // QueryScopedTable.snapshots() copies every snapshot via JSON. Only the schema
             // IDs are needed here, so read them directly from the pinned metadata once.
             Set<Integer> referenced = new HashSet<>();
@@ -930,27 +934,42 @@ public class IcebergScanNode extends FileQueryScanNode {
             for (Schema schema : retained) {
                 if (schema.schemaId() < scanSchema.schemaId() && !referenced.contains(schema.schemaId())
                         && seen.add(schema.schemaId())) {
-                    indexSchema(schema, intermediate);
+                    candidates.add(schema);
                 }
             }
+            intermediateEnd = candidates.size();
             // A reused schema ID or an expired parent can leave the only definition outside
             // the lineage. Look there last so a later rename cannot override a known name.
             for (int i = retained.size() - 1; i >= 0; i--) {
                 Schema schema = retained.get(i);
                 if (seen.add(schema.schemaId())) {
-                    indexSchema(schema, other);
+                    candidates.add(schema);
                 }
             }
         }
 
-        // Probe only definitions of this ID when a composite key spans many historical schemas.
-        private void indexSchema(Schema schema, Map<Integer, List<NestedField>> definitions) {
-            int index = candidates.size();
-            candidates.add(schema);
-            TypeUtil.indexById(schema.asStruct()).forEach((id, field) -> {
-                nearest.putIfAbsent(id, index);
-                definitions.computeIfAbsent(id, ignored -> new ArrayList<>()).add(field);
-            });
+        // Split planning can discover new keys. Project just those paths so a single dropped
+        // leaf does not retain every sibling in every schema version for the life of the scan.
+        private void indexKeys(Set<Integer> ids) {
+            Set<Integer> pending = new HashSet<>(ids);
+            pending.removeAll(nearest.keySet());
+            if (pending.isEmpty()) {
+                return;
+            }
+            Map<Integer, Integer> found = new HashMap<>();
+            for (int i = 0; i < candidates.size(); i++) {
+                Map<Integer, List<NestedField>> definitions = i < lineageEnd ? lineage
+                        : (i < intermediateEnd ? intermediate : other);
+                Types.StructType selected = TypeUtil.select(candidates.get(i).asStruct(), pending);
+                for (NestedField field : TypeUtil.indexById(selected).values()) {
+                    int id = field.fieldId();
+                    if (!nearest.containsKey(id)) {
+                        found.putIfAbsent(id, i);
+                        definitions.computeIfAbsent(id, ignored -> new ArrayList<>()).add(field);
+                    }
+                }
+            }
+            nearest.putAll(found);
         }
     }
 
@@ -1058,9 +1077,22 @@ public class IcebergScanNode extends FileQueryScanNode {
             boolean unknownFallback = type.typeId() == Type.TypeID.UNKNOWN && promotions.isEmpty();
             optional |= collectRelaxations(field, history.intermediate, promotions,
                     allowPromotion && (type.typeId() != Type.TypeID.UNKNOWN || unknownFallback));
-            boolean truncated = unknownFallback && !history.complete;
-            if (truncated) {
-                optional |= collectRelaxations(field, history.other, promotions, true);
+            boolean truncated = !history.complete && (unknownFallback
+                    || !history.lineage.containsKey(field.fieldId()));
+            if (truncated && type.isPrimitiveType()) {
+                // A schema without a snapshot may be an unused promotion from UNKNOWN. A
+                // conflicting tag must not impose instant semantics on wall-clock files.
+                if (type.typeId() == Type.TypeID.UNKNOWN) {
+                    optional |= collectRelaxations(field, history.other, promotions, true);
+                } else {
+                    collectConflictingTypes(field, history.intermediate, promotions);
+                    collectConflictingTypes(field, history.other, promotions);
+                }
+            }
+            // An old identity partition can be the only copy of a dropped required key.
+            // Relaxing it without a default would silently turn a missing value into NULL.
+            if (field.isRequired() && field.initialDefaultLiteral() == null) {
+                optional = false;
             }
             if (type.isPrimitiveType()) {
                 type = widestPromotion(field, promotions, truncated);
@@ -1075,6 +1107,19 @@ public class IcebergScanNode extends FileQueryScanNode {
                             .build());
         }
         return relaxed;
+    }
+
+    private static void collectConflictingTypes(NestedField field, Map<Integer, List<NestedField>> definitions,
+            List<Type.PrimitiveType> promotions) {
+        Type.PrimitiveType key = field.type().asPrimitiveType();
+        for (NestedField retained : definitions.getOrDefault(field.fieldId(), Collections.emptyList())) {
+            if (retained.type().isPrimitiveType()) {
+                Type.PrimitiveType candidate = retained.type().asPrimitiveType();
+                if (!isWideningPromotion(candidate, key) && !isWideningPromotion(key, candidate)) {
+                    promotions.add(candidate);
+                }
+            }
+        }
     }
 
     private static boolean collectRelaxations(NestedField field, Map<Integer, List<NestedField>> definitions,
@@ -1092,7 +1137,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     }
 
     private static Type.PrimitiveType widestPromotion(NestedField field, List<Type.PrimitiveType> promotions,
-            boolean truncatedUnknown) {
+            boolean truncated) {
         Type.PrimitiveType widest = field.type().asPrimitiveType();
         for (Type.PrimitiveType promotion : promotions) {
             if (isWideningPromotion(widest, promotion)) {
@@ -1101,12 +1146,9 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
         for (Type.PrimitiveType promotion : promotions) {
             if (!isWideningPromotion(promotion, widest)) {
-                // Incompatible tags cannot identify the expired parent. For a nullable UNKNOWN
-                // with no default, STRING carries only the field identity. The BE compares actual
-                // file types and uses a typed NULL for absence. Temporal keys need logical metadata.
-                if (truncatedUnknown && field.isOptional() && field.initialDefaultLiteral() == null
-                        && promotions.stream().noneMatch(type -> type.typeId() == Type.TypeID.TIMESTAMP
-                                || type.typeId() == Type.TypeID.TIMESTAMP_NANO || type.typeId() == Type.TypeID.TIME)) {
+                // Incompatible tags cannot identify the expired parent. STRING carries only
+                // identity so the BE compares the physical pair without a guessed UTC marker.
+                if (truncated && field.isOptional() && field.initialDefaultLiteral() == null) {
                     return Types.StringType.get();
                 }
                 throw new IllegalStateException("Iceberg equality-delete field " + field.fieldId() + " ("

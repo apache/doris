@@ -5303,6 +5303,116 @@ TEST(IcebergV2ReaderTest, IcebergEqualityDeleteComparesNanosecondTombstonesInNan
     EXPECT_EQ(ids, (std::vector<std::vector<int32_t>> {{1, 2}}));
 }
 
+TEST(IcebergV2ReaderTest, OrcTemporalKeysWithParquetEqualityDeletes) {
+    const auto dir = std::filesystem::temp_directory_path() / "iceberg_orc_temporal_deletes";
+    std::filesystem::create_directories(dir);
+    const auto data = (dir / "data.orc").string();
+    const auto deletion = (dir / "delete.parquet").string();
+    constexpr int64_t midnight = (DAYS_2024_01_02 - 1) * MICROS_PER_DAY;
+    for (bool dates : {true, false}) {
+        auto schema = ::orc::Type::buildTypeFromString(dates ? "struct<id:int,k:date>"
+                                                             : "struct<id:int,k:timestamp>");
+        schema->getSubtype(0)->setAttribute("iceberg.id", "0");
+        schema->getSubtype(1)->setAttribute("iceberg.id", "1");
+        MemoryOutputStream stream(1024 * 1024);
+        ::orc::WriterOptions options;
+        options.setTimezoneName("UTC");
+        auto writer = ::orc::createWriter(*schema, &stream, options);
+        auto batch = writer->createRowBatch(3);
+        auto& fields = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        auto& ids = dynamic_cast<::orc::LongVectorBatch&>(*fields.fields[0]);
+        const size_t rows = dates ? 3 : 2;
+        for (size_t i = 0; i < rows; ++i) {
+            ids.data[i] = i + 1;
+        }
+        if (dates) {
+            auto& keys = dynamic_cast<::orc::LongVectorBatch&>(*fields.fields[1]);
+            keys.data[0] = DAYS_1000_01_01;
+            keys.data[1] = DAYS_2024_01_02;
+            keys.data[2] = DAYS_2024_01_02 - 1;
+        } else {
+            auto& keys = dynamic_cast<::orc::TimestampVectorBatch&>(*fields.fields[1]);
+            for (size_t i = 0; i < rows; ++i) {
+                keys.data[i] = midnight / 1000000 + (i + 1) * 8 * 3600;
+                keys.nanoseconds[i] = 0;
+            }
+        }
+        fields.numElements = ids.numElements = fields.fields[1]->numElements = rows;
+        writer->add(*batch);
+        writer->close();
+        std::ofstream output(data, std::ios::binary);
+        output.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+        output.close();
+        auto tombstone = dates ? build_timestamp_keys(arrow::TimeUnit::NANO, {midnight * 1000})
+                               : build_timestamp_keys(arrow::TimeUnit::MICRO,
+                                                      {midnight + 8LL * 3600 * 1000000});
+        auto field = arrow::field("k", tombstone->type(), true,
+                                  arrow::key_value_metadata({"PARQUET:field_id"}, {"1"}));
+        write_parquet_table(deletion, arrow::Table::Make(arrow::schema({field}), {tombstone}));
+        for (bool filtered : {false, true}) {
+            if (filtered && !dates) {
+                continue;
+            }
+            SCOPED_TRACE(testing::Message() << "dates=" << dates << " filtered=" << filtered);
+            RuntimeProfile profile("test_profile");
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            state.set_timezone("Asia/Shanghai");
+            io::FileReaderStats stats;
+            io::FileCacheStatistics cache_stats;
+            auto io_ctx = make_io_context(&stats, &cache_stats);
+            ShardedKVCache cache(1);
+            auto params = make_local_scan_params(FileFormat::ORC);
+            params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+            params.__set_current_schema_id(100);
+            // Conflicting tags leave the wall clock key with only its field identity.
+            auto key =
+                    external_schema_field("k", 1, {}, std::nullopt,
+                                          external_primitive_type(dates ? TPrimitiveType::DATEV2
+                                                                        : TPrimitiveType::STRING),
+                                          false, true);
+            params.__set_history_schema_info(
+                    {external_schema(100, {external_schema_field("id", 0), key})});
+            std::vector<ColumnDefinition> columns = {
+                    make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+            VExprContextSPtrs conjuncts;
+            if (filtered) {
+                conjuncts.push_back(
+                        prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 1)));
+            }
+            doris::format::iceberg::IcebergTableReader reader;
+            ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                     .conjuncts = conjuncts,
+                                     .format = FileFormat::ORC,
+                                     .scan_params = &params,
+                                     .io_ctx = io_ctx,
+                                     .runtime_state = &state,
+                                     .scanner_profile = &profile})
+                                .ok());
+            auto split = build_split_options(data);
+            split.cache = &cache;
+            split.current_split_format = FileFormat::ORC;
+            split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+                    data, {make_iceberg_equality_delete_file(deletion, {1})}, 3));
+            auto status = reader.prepare_split(split);
+            ASSERT_TRUE(status.ok()) << status;
+            if (dates && !filtered) {
+                Block block = build_table_block(columns);
+                bool eos = false;
+                status = reader.get_block(&block, &eos);
+                EXPECT_NE(status.to_string().find("TIMESTAMP_NS overflow"), std::string::npos)
+                        << status;
+            } else {
+                EXPECT_EQ(read_iceberg_ids(&reader, columns), std::vector<int32_t>({2}));
+            }
+            ASSERT_TRUE(reader.close().ok());
+            for (auto& conjunct : conjuncts) {
+                conjunct->close();
+            }
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // Comparing microsecond keys in nanoseconds must fail for a key outside 1677-09-21..2262-04-11.
 // A non-strict cast would turn 1600-01-01 into NULL, and the NULL tombstone would delete it.
 TEST(IcebergV2ReaderTest, IcebergEqualityDeleteRejectsMicrosOutsideNanosecondRange) {

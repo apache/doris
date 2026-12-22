@@ -425,7 +425,7 @@ std::vector<std::string> equality_field_name_candidates(
     return candidates;
 }
 
-bool find_parquet_equality_field_prefix_by_name_path(
+Status find_parquet_equality_field_prefix_by_name_path(
         const FieldDescriptor* descriptor,
         const std::vector<const schema::external::TField*>& table_path,
         const std::set<std::string>& leaf_fallback, ParquetEqualityFieldPath* result) {
@@ -442,23 +442,25 @@ bool find_parquet_equality_field_prefix_by_name_path(
         size_t match_index = 0;
         const size_t child_count =
                 children == nullptr ? cast_set<size_t>(descriptor->size()) : children->size();
-        for (const auto& name : names) {
-            for (size_t child_index = 0; child_index < child_count; ++child_index) {
-                const auto* child = children == nullptr
-                                            ? descriptor->get_column(cast_set<int>(child_index))
-                                            : &(*children)[child_index];
-                if (child != nullptr && iequal(child->name, name)) {
-                    match = child;
-                    match_index = child_index;
-                    break;
+        for (size_t child_index = 0; child_index < child_count; ++child_index) {
+            const auto* child = children == nullptr
+                                        ? descriptor->get_column(cast_set<int>(child_index))
+                                        : &(*children)[child_index];
+            if (child != nullptr && std::ranges::any_of(names, [&](const auto& name) {
+                    return iequal(child->name, name);
+                })) {
+                // Alias order cannot identify a field after a historical name was reused.
+                if (match != nullptr) {
+                    return Status::InvalidArgument(
+                            "Ambiguous Iceberg equality key names for field id {}",
+                            table_field->id);
                 }
-            }
-            if (match != nullptr) {
-                break;
+                match = child;
+                match_index = child_index;
             }
         }
         if (match == nullptr) {
-            return false;
+            return Status::OK();
         }
         if (!result->fields.empty()) {
             result->child_indexes.push_back(match_index);
@@ -466,7 +468,7 @@ bool find_parquet_equality_field_prefix_by_name_path(
         result->fields.push_back(match);
         children = &match->children;
     }
-    return true;
+    return Status::OK();
 }
 
 struct OrcEqualityFieldPath {
@@ -552,7 +554,7 @@ bool find_orc_equality_field_prefix_by_id_path(
     return true;
 }
 
-bool find_orc_equality_field_prefix_by_name_path(
+Status find_orc_equality_field_prefix_by_name_path(
         const orc::Type* root, const std::vector<const schema::external::TField*>& table_path,
         const std::set<std::string>& leaf_fallback, OrcEqualityFieldPath* result) {
     DORIS_CHECK(root != nullptr);
@@ -566,20 +568,22 @@ bool find_orc_equality_field_prefix_by_name_path(
                 *table_field, path_index + 1 == table_path.size() ? &leaf_fallback : nullptr);
         const orc::Type* match = nullptr;
         size_t match_index = 0;
-        for (const auto& name : names) {
-            for (size_t child_index = 0; child_index < parent->getSubtypeCount(); ++child_index) {
-                if (iequal(parent->getFieldName(child_index), name)) {
-                    match = parent->getSubtype(child_index);
-                    match_index = child_index;
-                    break;
+        for (size_t child_index = 0; child_index < parent->getSubtypeCount(); ++child_index) {
+            if (std::ranges::any_of(names, [&](const auto& name) {
+                    return iequal(parent->getFieldName(child_index), name);
+                })) {
+                // Alias order cannot identify a field after a historical name was reused.
+                if (match != nullptr) {
+                    return Status::InvalidArgument(
+                            "Ambiguous Iceberg equality key names for field id {}",
+                            table_field->id);
                 }
-            }
-            if (match != nullptr) {
-                break;
+                match = parent->getSubtype(child_index);
+                match_index = child_index;
             }
         }
         if (match == nullptr) {
-            return false;
+            return Status::OK();
         }
         if (!result->fields.empty()) {
             result->child_indexes.push_back(match_index);
@@ -588,7 +592,7 @@ bool find_orc_equality_field_prefix_by_name_path(
         result->names.push_back(parent->getFieldName(match_index));
         parent = match;
     }
-    return true;
+    return Status::OK();
 }
 
 } // namespace
@@ -1718,9 +1722,10 @@ Status IcebergParquetReader::init_reader(
         } else {
             const auto& table_path = _find_schema_field_path(field_id);
             if (!table_path.empty()) {
-                complete_file_path = find_parquet_equality_field_prefix_by_name_path(
+                RETURN_IF_ERROR(find_parquet_equality_field_prefix_by_name_path(
                         _data_file_field_desc, table_path, _equality_key_names.at(field_id),
-                        &file_path);
+                        &file_path));
+                complete_file_path = file_path.fields.size() == table_path.size();
                 if (!file_path.fields.empty()) {
                     file_column = file_path.fields.front();
                 }
@@ -1965,9 +1970,10 @@ Status IcebergOrcReader::init_reader(
         } else {
             const auto& table_path = _find_schema_field_path(field_id);
             if (!table_path.empty()) {
-                complete_file_path = find_orc_equality_field_prefix_by_name_path(
+                RETURN_IF_ERROR(find_orc_equality_field_prefix_by_name_path(
                         _data_file_type_desc, table_path, _equality_key_names.at(field_id),
-                        &file_path);
+                        &file_path));
+                complete_file_path = file_path.fields.size() == table_path.size();
                 if (!file_path.fields.empty()) {
                     file_column = file_path.fields.front();
                 }

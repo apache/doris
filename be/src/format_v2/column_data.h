@@ -462,6 +462,19 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
     if (source.children.empty()) {
         return Status::OK();
     }
+    // Shredded Variant paths arrive one leaf at a time. Rebuilding the sibling map
+    // for each leaf would allocate a node for every previously merged path.
+    if (source.children.size() == 1) {
+        const auto& child = source.children.front();
+        auto it = std::find_if(
+                target->children.begin(), target->children.end(),
+                [&](const auto& existing) { return existing.local_id() == child.local_id(); });
+        if (it != target->children.end()) {
+            return merge_local_column_index(&*it, child);
+        }
+        target->children.push_back(child);
+        return Status::OK();
+    }
     auto positions = target->child_positions();
     for (const auto& source_child : source.children) {
         auto [it, inserted] =
