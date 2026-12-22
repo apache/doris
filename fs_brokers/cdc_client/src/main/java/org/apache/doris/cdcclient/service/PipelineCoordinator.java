@@ -569,7 +569,8 @@ public class PipelineCoordinator {
             releaseDetachedReader(writeRecordRequest, sourceReader);
             return;
         }
-        DorisBatchStreamLoad.TaskWriter batchStreamLoad = null;
+        String taskId = writeRecordRequest.getTaskId();
+        DorisBatchStreamLoad batchStreamLoad;
         long scannedRows = 0L;
         int heartbeatCount = 0;
         int ddlCount = 0;
@@ -723,7 +724,7 @@ public class PipelineCoordinator {
 
                     if (result.getType() == DeserializeResult.Type.SCHEMA_CHANGE) {
                         // Flush pending data before DDL
-                        batchStreamLoad.forceFlush();
+                        batchStreamLoad.forceFlush(taskId);
                         validateUnsupportedSchemaChange(writeRecordRequest, result);
                         if (!CollectionUtils.isEmpty(result.getSchemaChanges())) {
                             ddlCount += result.getSchemaChanges().size();
@@ -744,7 +745,7 @@ public class PipelineCoordinator {
                         for (String record : result.getRecords()) {
                             scannedRows++;
                             batchStreamLoad.writeRecord(
-                                    targetDb, dorisTable, record.getBytes(StandardCharsets.UTF_8));
+                                    taskId, dorisTable, record.getBytes(StandardCharsets.UTF_8));
                         }
                         // Mark last message as data (not heartbeat)
                         lastMessageIsHeartbeat = false;
@@ -792,7 +793,7 @@ public class PipelineCoordinator {
         // 3. Extract offset from split state
         List<Map<String, String>> metaResponse = extractOffsetMeta(sourceReader, readResult);
         // 4. wait all stream load finish
-        batchStreamLoad.forceFlush();
+        batchStreamLoad.forceFlush(taskId);
 
         if (cancelled.getAsBoolean()
                 || !Env.getCurrentEnv()
@@ -810,7 +811,7 @@ public class PipelineCoordinator {
         if (hasSchemaChanges || (!isSnapshotSplit && sourceReader.isSchemaReportRequired())) {
             tableSchemas = sourceReader.serializeTableSchemas();
         }
-        batchStreamLoad.commitOffset(metaResponse, scannedRows, tableSchemas);
+        batchStreamLoad.commitOffset(taskId, metaResponse, scannedRows, tableSchemas);
     }
 
     private void releaseDetachedReader(WriteRecordRequest request, SourceReader reader) {
@@ -933,7 +934,7 @@ public class PipelineCoordinator {
         return false;
     }
 
-    private synchronized DorisBatchStreamLoad.TaskWriter getOrCreateBatchStreamLoad(
+    private synchronized DorisBatchStreamLoad getOrCreateBatchStreamLoad(
             WriteRecordRequest request, BooleanSupplier cancelled) {
         String jobId = request.getJobId();
         String taskId = request.getTaskId();
@@ -943,13 +944,8 @@ public class PipelineCoordinator {
         }
         DorisBatchStreamLoad writer =
                 batchStreamLoadMap.computeIfAbsent(jobId, DorisBatchStreamLoad::new);
-        DorisBatchStreamLoad.TaskWriter task =
-                writer.prepareTaskWriter(taskId, request.getTargetDb());
-        task.setFrontendAddress(request.getFrontendAddress());
-        task.setToken(request.getToken());
-        task.setDorisUser(request.getDorisUser());
-        task.setLoadProps(request.getStreamLoadProps());
-        return task;
+        writer.prepareTask(request);
+        return writer;
     }
 
     private synchronized void closeTaskStreamLoad(String jobId, String taskId) {
