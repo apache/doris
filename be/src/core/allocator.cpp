@@ -30,6 +30,7 @@
 // Allocator is used by too many files. For compilation speed, put dependencies in `.cpp` as much as possible.
 #include "common/compiler_util.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/jemalloc_control.h"
 #include "runtime/memory/memory_reclamation.h"
@@ -132,6 +133,9 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
     if (sys_memory_exceed(size, &err_msg)) {
         auto* thread_mem_ctx = doris::thread_context()->thread_mem_tracker_mgr.get();
         if (thread_mem_ctx->wait_gc()) {
+#ifdef BE_TEST
+            TEST_SYNC_POINT("Allocator::sys_memory_check:wait_gc");
+#endif
             int64_t wait_milliseconds = 0;
             LOG(INFO) << fmt::format(
                     "Task:{} waiting for enough memory in thread id:{}, maximum {}ms, {}.",

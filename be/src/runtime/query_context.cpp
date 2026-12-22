@@ -67,6 +67,14 @@ public:
     std::unique_ptr<ThreadPoolToken> token_;
 };
 
+void QueryContext::init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs) {
+    // Initialize before publishing QueryContext: scans can cache their comparison function
+    // before the source SortSink is initialized. The FE-selected mode stays immutable.
+    for (const auto& desc : topn_filter_descs) {
+        _runtime_predicates.try_emplace(desc.source_node_id, desc);
+    }
+}
+
 const std::string toString(QuerySource queryType) {
     switch (queryType) {
     case QuerySource::INTERNAL_FRONTEND:
@@ -110,9 +118,9 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
     _init_resource_context();
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_mem_tracker());
     _query_watcher.start();
-    _execution_dependency = Dependency::create_unique(-1, -1, "ExecutionDependency", false);
+    _execution_dependency = Dependency::create_shared(-1, -1, "ExecutionDependency", false);
     _memory_sufficient_dependency =
-            Dependency::create_unique(-1, -1, "MemorySufficientDependency", true);
+            Dependency::create_shared(-1, -1, "MemorySufficientDependency", true);
 
     _runtime_filter_mgr = std::make_unique<RuntimeFilterMgr>(true);
 

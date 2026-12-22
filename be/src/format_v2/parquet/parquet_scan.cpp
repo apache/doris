@@ -298,11 +298,30 @@ void collect_projected_leaf_column_ids(const ParquetColumnSchema& column_schema,
                                        const format::LocalColumnIndex& projection,
                                        std::unordered_set<int>* leaf_column_ids) {
     DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_null_only()) {
+        // A single descendant supplies the STRUCT repetition and definition levels.
+        const auto* leaf = &column_schema;
+        while (!leaf->children.empty()) {
+            leaf = leaf->children.front().get();
+        }
+        DORIS_CHECK(leaf->leaf_column_id >= 0);
+        leaf_column_ids->insert(leaf->leaf_column_id);
+        return;
+    }
+    if (projection.is_full()) {
         collect_all_leaf_column_ids(column_schema, leaf_column_ids);
         return;
     }
+    // MAP offsets come from complete keys, including for a value-only request.
+    // Prefetch and row-group planning must use the same leaves as the native reader.
+    if (column_schema.kind == ParquetColumnSchemaKind::MAP) {
+        collect_all_leaf_column_ids(*column_schema.children[0], leaf_column_ids);
+    }
     for (const auto& child_projection : projection.children) {
+        if (column_schema.kind == ParquetColumnSchemaKind::MAP &&
+            child_projection.local_id() == 0) {
+            continue;
+        }
         const auto child_it =
                 std::ranges::find_if(column_schema.children, [&](const auto& child_schema) {
                     return child_schema->local_id == child_projection.local_id();
@@ -351,7 +370,7 @@ void collect_variant_projection_decisions(const tparquet::RowGroup& row_group,
                                           size_t* candidate_ordinal,
                                           RowGroupReadPlan* row_group_plan) {
     DORIS_CHECK(candidate_ordinal != nullptr && row_group_plan != nullptr);
-    if (!format::is_partial_projection(&projection)) {
+    if (!format::is_pruned_projection(&projection)) {
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -402,14 +421,14 @@ void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
                                         std::span<const size_t> full_ordinals,
                                         size_t* candidate_ordinal) {
     DORIS_CHECK(projection != nullptr && candidate_ordinal != nullptr);
-    if (!format::is_partial_projection(projection)) {
+    if (!format::is_pruned_projection(projection)) {
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
         if (std::ranges::binary_search(prunable_ordinals, *candidate_ordinal)) {
             detail::prune_variant_residual_columns(schema, projection);
         } else if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
-            projection->project_all_children = true;
+            projection->mode = ProjectionMode::FULL;
             projection->children.clear();
         }
         ++*candidate_ordinal;
@@ -457,31 +476,6 @@ void prepare_row_group_physical_projection(
                                          &candidate_ordinal, row_group_plan);
 }
 
-// The row-group residual decision is written into the projection itself, so collecting the leaf
-// columns is a pure function of the projection shape.
-void collect_physical_leaf_column_ids(const ParquetColumnSchema& schema,
-                                      const format::LocalColumnIndex& projection,
-                                      std::unordered_set<int>* leaf_column_ids) {
-    DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children) {
-        collect_all_leaf_column_ids(schema, leaf_column_ids);
-        return;
-    }
-    if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        collect_projected_leaf_column_ids(schema, projection, leaf_column_ids);
-        return;
-    }
-    if (projection.children.empty()) {
-        collect_all_leaf_column_ids(schema, leaf_column_ids);
-        return;
-    }
-    for (const auto& child_projection : projection.children) {
-        const auto* child_schema = projection_schema_child(schema, child_projection.local_id());
-        DORIS_CHECK(child_schema != nullptr);
-        collect_physical_leaf_column_ids(*child_schema, child_projection, leaf_column_ids);
-    }
-}
-
 std::unordered_set<int> collect_request_leaf_column_ids(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request) {
@@ -492,7 +486,7 @@ std::unordered_set<int> collect_request_leaf_column_ids(
             file_schema[local_id] == nullptr) {
             return;
         }
-        collect_physical_leaf_column_ids(*file_schema[local_id], projection, &leaf_column_ids);
+        collect_projected_leaf_column_ids(*file_schema[local_id], projection, &leaf_column_ids);
     };
     for (const auto& projection : request.predicate_columns) {
         collect_projection(projection);

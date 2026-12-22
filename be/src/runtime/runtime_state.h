@@ -918,14 +918,10 @@ public:
         params.ivf_nprobe = _query_options.ivf_nprobe;
         params.ivf_nprobe_ratio =
                 _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
-        params.ann_index_candidate_rows_threshold =
-                _query_options.__isset.ann_index_candidate_rows_threshold
-                        ? _query_options.ann_index_candidate_rows_threshold
-                        : 0;
-        params.ann_index_candidate_rows_percent_threshold =
-                _query_options.__isset.ann_index_candidate_rows_percent_threshold
-                        ? _query_options.ann_index_candidate_rows_percent_threshold
-                        : 0.3;
+        if (_query_options.__isset.ann_index_max_distance_computations) {
+            params.ann_index_max_distance_computations =
+                    _query_options.ann_index_max_distance_computations;
+        }
         return params;
     }
 

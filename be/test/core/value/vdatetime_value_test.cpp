@@ -29,6 +29,7 @@
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 
@@ -61,8 +62,7 @@ TEST(VDateTimeValueTest, DstGapUnixTimestampPreservesPosition) {
     EXPECT_EQ(timestamp.first, seconds);
     EXPECT_EQ(timestamp.second, 123456);
 
-    VecDateTimeValue legacy;
-    ASSERT_TRUE(legacy.from_date_int64(20240310023000));
+    const auto legacy = make_datetime_v1(2024, 3, 10, 2, 30, 0);
     legacy.unix_timestamp(&seconds, zone);
     EXPECT_EQ(seconds, 1710055800);
 }
@@ -422,6 +422,21 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero
     }
 }
 
+TEST(VDateTimeValueTest, ParseNumericDateFields) {
+    DateV2Value<DateV2ValueType> date;
+    auto parse = [&](std::string_view format, std::string_view input) {
+        return date.from_date_format_str(format.data(), format.size(), input.data(), input.size());
+    };
+    ASSERT_TRUE(parse("%Y%m%d", "20240229"));
+    EXPECT_EQ("2024-02-29", date.to_string());
+    ASSERT_TRUE(parse("%Y-%c-%e", "69-2-3"));
+    EXPECT_EQ("2069-02-03", date.to_string());
+    ASSERT_TRUE(parse("%y-%m-%D", "70-+2-3rd"));
+    EXPECT_EQ("1970-02-03", date.to_string());
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-2x-03"));
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-02-+"));
+}
+
 TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
     uint16_t year = 2022;
     uint8_t month = 5;
@@ -628,70 +643,34 @@ TEST(VDateTimeValueTest, date_diff_test) {
         EXPECT_TRUE(datetime_diff<TimeUnit::SECOND>(date_v2_1, date_v2_2) ==
                     31 * 24 * 60 * 60 + 3601);
     }
+}
 
-    {
-        VecDateTimeValue date_v2_1;
-        std::string origin_date1 = "2022-05-24";
-        std::string date_format1 = "%Y-%m-%d";
-        EXPECT_TRUE(date_v2_1.from_date_format_str(date_format1.data(), date_format1.size(),
-                                                   origin_date1.data(), origin_date1.size()));
+TEST(VDateTimeValueTest, DateDiffAfterLegacyConversion) {
+    const auto date = make_date_v1(2022, 5, 24);
+    const auto start = make_datetime_v1(2022, 5, 24, 6, 0, 0);
+    const auto end = make_datetime_v1(2022, 6, 24, 6, 0, 0);
+    const DateV2Value<DateTimeV2ValueType> end_v2(end.to_datetime_v2());
 
-        VecDateTimeValue date_v2_2;
-        std::string origin_date2 = "2022-06-24 06:00:00";
-        std::string date_format2 = "%Y-%m-%d %H:%i:%s";
-        EXPECT_TRUE(date_v2_2.from_date_format_str(date_format2.data(), date_format2.size(),
-                                                   origin_date2.data(), origin_date2.size()));
+    auto check_diff = [&](const auto& from, int hours) {
+        EXPECT_EQ(datetime_diff<TimeUnit::DAY>(from, end_v2), 31);
+        EXPECT_EQ(datetime_diff<TimeUnit::YEAR>(from, end_v2), 0);
+        EXPECT_EQ(datetime_diff<TimeUnit::MONTH>(from, end_v2), 1);
+        EXPECT_EQ(datetime_diff<TimeUnit::HOUR>(from, end_v2), hours);
+        EXPECT_EQ(datetime_diff<TimeUnit::MINUTE>(from, end_v2), hours * 60);
+        EXPECT_EQ(datetime_diff<TimeUnit::SECOND>(from, end_v2), hours * 3600);
+    };
+    check_diff(DateV2Value<DateV2ValueType>(date.to_date_v2()), 31 * 24 + 6);
+    check_diff(DateV2Value<DateTimeV2ValueType>(start.to_datetime_v2()), 31 * 24);
 
-        EXPECT_TRUE(datetime_diff<TimeUnit::DAY>(date_v2_1, date_v2_2) == 31);
-        EXPECT_TRUE(datetime_diff<TimeUnit::YEAR>(date_v2_1, date_v2_2) == 0);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MONTH>(date_v2_1, date_v2_2) == 1);
-        EXPECT_TRUE(datetime_diff<TimeUnit::HOUR>(date_v2_1, date_v2_2) == 31 * 24 + 6);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MINUTE>(date_v2_1, date_v2_2) == (31 * 24 + 6) * 60);
-        EXPECT_TRUE(datetime_diff<TimeUnit::SECOND>(date_v2_1, date_v2_2) ==
-                    (31 * 24 + 6) * 60 * 60);
-    }
-
-    {
-        VecDateTimeValue date_v2_1;
-        std::string origin_date1 = "2022-05-24 06:00:00";
-        std::string date_format1 = "%Y-%m-%d %H:%i:%s";
-        EXPECT_TRUE(date_v2_1.from_date_format_str(date_format1.data(), date_format1.size(),
-                                                   origin_date1.data(), origin_date1.size()));
-
-        VecDateTimeValue date_v2_2;
-        std::string origin_date2 = "2022-06-24 06:00:00";
-        std::string date_format2 = "%Y-%m-%d %H:%i:%s";
-        EXPECT_TRUE(date_v2_2.from_date_format_str(date_format2.data(), date_format2.size(),
-                                                   origin_date2.data(), origin_date2.size()));
-
-        EXPECT_TRUE(datetime_diff<TimeUnit::DAY>(date_v2_1, date_v2_2) == 31);
-        EXPECT_TRUE(datetime_diff<TimeUnit::YEAR>(date_v2_1, date_v2_2) == 0);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MONTH>(date_v2_1, date_v2_2) == 1);
-        EXPECT_TRUE(datetime_diff<TimeUnit::HOUR>(date_v2_1, date_v2_2) == 31 * 24);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MINUTE>(date_v2_1, date_v2_2) == 31 * 24 * 60);
-        EXPECT_TRUE(datetime_diff<TimeUnit::SECOND>(date_v2_1, date_v2_2) == 31 * 24 * 60 * 60);
-    }
-
-    {
-        VecDateTimeValue date_v2_1;
-        std::string origin_date1 = "2022-05-24 06:00:00";
-        std::string date_format1 = "%Y-%m-%d %H:%i:%s";
-        EXPECT_TRUE(date_v2_1.from_date_format_str(date_format1.data(), date_format1.size(),
-                                                   origin_date1.data(), origin_date1.size()));
-
-        VecDateTimeValue date_v2_2;
-        std::string origin_date2 = "2022-06-24 06:00:00.123 AM";
-        std::string date_format2 = "%Y-%m-%d %h:%i:%s.%f %p";
-        EXPECT_TRUE(date_v2_2.from_date_format_str(date_format2.data(), date_format2.size(),
-                                                   origin_date2.data(), origin_date2.size()));
-
-        EXPECT_TRUE(datetime_diff<TimeUnit::DAY>(date_v2_1, date_v2_2) == 31);
-        EXPECT_TRUE(datetime_diff<TimeUnit::YEAR>(date_v2_1, date_v2_2) == 0);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MONTH>(date_v2_1, date_v2_2) == 1);
-        EXPECT_TRUE(datetime_diff<TimeUnit::HOUR>(date_v2_1, date_v2_2) == 31 * 24);
-        EXPECT_TRUE(datetime_diff<TimeUnit::MINUTE>(date_v2_1, date_v2_2) == 31 * 24 * 60);
-        EXPECT_TRUE(datetime_diff<TimeUnit::SECOND>(date_v2_1, date_v2_2) == 31 * 24 * 60 * 60);
-    }
+    DateV2Value<DateTimeV2ValueType> fractional;
+    const std::string input = "2022-06-24 06:00:00.123 AM";
+    const std::string format = "%Y-%m-%d %h:%i:%s.%f %p";
+    ASSERT_TRUE(fractional.from_date_format_str(format.data(), format.size(), input.data(),
+                                                input.size()));
+    ASSERT_EQ(fractional.microsecond(), 123000);
+    VecDateTimeValue legacy;
+    legacy.create_from_date_v2(fractional, TIME_DATETIME);
+    EXPECT_EQ(legacy.to_datetime_v2(), end.to_datetime_v2());
 }
 
 TEST(VDateTimeValueTest, date_v2_to_string_test) {
@@ -937,20 +916,6 @@ TEST(VDateTimeValueTest, date_v2_from_date_format_str_with_all_space) {
 
         {
             DateV2Value<DateV2ValueType> date;
-            EXPECT_FALSE(date.from_date_format_str(format_str.data(), format_str.size(),
-                                                   date_str.data(), date_str.size()));
-        }
-
-        {
-            VecDateTimeValue date;
-            date._type = TIME_DATE;
-            EXPECT_FALSE(date.from_date_format_str(format_str.data(), format_str.size(),
-                                                   date_str.data(), date_str.size()));
-        }
-
-        {
-            VecDateTimeValue date;
-            date._type = TIME_DATETIME;
             EXPECT_FALSE(date.from_date_format_str(format_str.data(), format_str.size(),
                                                    date_str.data(), date_str.size()));
         }
@@ -1567,21 +1532,6 @@ TEST(VDateTimeValueTest, date_set_interval_negative_test) {
     // Test YEAR unit with negative interval (should throw)
     {
         DateV2Value<DateTimeV2ValueType> result = dt;
-        TimeInterval interval;
-        interval.year = 1;
-        interval.is_neg = true;
-
-        EXPECT_THROW(result.date_set_interval<TimeUnit::YEAR>(interval), Exception);
-    }
-
-    {
-        VecDateTimeValue data;
-        {
-            CastParameters p;
-            CastToDatetimeV2::from_string_strict_mode<DatelikeParseMode::STRICT>(
-                    {"2022-06-15 15:30:45", 19}, dt, nullptr, -1, p);
-        }
-        VecDateTimeValue result = data;
         TimeInterval interval;
         interval.year = 1;
         interval.is_neg = true;
