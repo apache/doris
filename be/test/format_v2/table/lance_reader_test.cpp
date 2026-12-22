@@ -5780,6 +5780,141 @@ TEST(LanceTableReaderSnapshotTest, ProfileReportsObservedSessionCacheMisses) {
     EXPECT_EQ(misses->value(), before_close);
 }
 
+TEST(LanceTableReaderSnapshotTest, DataCacheCountersAccumulateAcrossSharedProfileReaders) {
+    // Use file-object-store:// so liblance_c engages Foyer data cache without a socket server.
+    const std::string normalized_path =
+            std::filesystem::absolute("./be/test/format_v2/table/lance/data/all_types.lance")
+                    .generic_string();
+    const std::string dataset_uri =
+            std::string("file-object-store://") +
+            ((normalized_path.empty() || normalized_path.front() != '/') ? "/" : "") +
+            normalized_path;
+    TFileRangeDesc range;
+    range.__set_path(dataset_uri);
+    range.__set_table_format_params(TTableFormatFileDesc());
+    range.table_format_params.__set_table_format_type("lance");
+    TLanceFileDesc lance_params;
+    lance_params.__set_dataset_uri(dataset_uri);
+    lance_params.__set_version(0);
+    range.table_format_params.__set_lance_params(lance_params);
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    TFileScanRangeParams scan_params;
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false)};
+
+    // Case 1: an idle second reader closing on the same profile must preserve the exact counts
+    // recorded by the first reader, and repeated close must contribute nothing.
+    {
+        RuntimeProfile profile("lance_data_cache_idle_shared_profile");
+        LanceTableReader first_reader;
+        const auto init1 = init_reader(&first_reader, columns, &state, &profile, &scan_params);
+        ASSERT_TRUE(init1.ok()) << init1.to_string();
+        const auto prep1 = prepare_range(&first_reader, range);
+        ASSERT_TRUE(prep1.ok()) << prep1.to_string();
+        Block block;
+        add_output_columns(&block, columns);
+        bool eos = false;
+        while (!eos) {
+            const auto st = first_reader.get_block(&block, &eos);
+            ASSERT_TRUE(st.ok()) << st.to_string();
+        }
+        LanceDataCacheStatistics first_stats {};
+        ASSERT_NE(first_reader._dataset, nullptr);
+        ASSERT_EQ(0, lance_dataset_get_data_cache_statistics(first_reader._dataset, &first_stats));
+        ASSERT_GT(first_stats.bytes_read_from_cache + first_stats.bytes_read_from_remote, 0);
+        ASSERT_TRUE(first_reader.close().ok());
+
+        auto* cache_counter = profile.get_counter("LanceDataCacheBytesReadFromCache");
+        auto* remote_counter = profile.get_counter("LanceDataCacheBytesReadFromRemote");
+        ASSERT_NE(cache_counter, nullptr);
+        ASSERT_NE(remote_counter, nullptr);
+        EXPECT_EQ(cache_counter->value(), static_cast<int64_t>(first_stats.bytes_read_from_cache));
+        EXPECT_EQ(remote_counter->value(),
+                  static_cast<int64_t>(first_stats.bytes_read_from_remote));
+
+        LanceTableReader idle_reader;
+        const auto init2 = init_reader(&idle_reader, columns, &state, &profile, &scan_params);
+        ASSERT_TRUE(init2.ok()) << init2.to_string();
+        const auto prep2 = prepare_range(&idle_reader, range);
+        ASSERT_TRUE(prep2.ok()) << prep2.to_string();
+        LanceDataCacheStatistics idle_stats {};
+        ASSERT_NE(idle_reader._dataset, nullptr);
+        ASSERT_EQ(0, lance_dataset_get_data_cache_statistics(idle_reader._dataset, &idle_stats));
+        ASSERT_TRUE(idle_reader.close().ok());
+
+        const int64_t expected_cache = static_cast<int64_t>(first_stats.bytes_read_from_cache +
+                                                            idle_stats.bytes_read_from_cache);
+        const int64_t expected_remote = static_cast<int64_t>(first_stats.bytes_read_from_remote +
+                                                             idle_stats.bytes_read_from_remote);
+        EXPECT_EQ(cache_counter->value(), expected_cache);
+        EXPECT_EQ(remote_counter->value(), expected_remote);
+
+        ASSERT_TRUE(first_reader.close().ok());
+        ASSERT_TRUE(idle_reader.close().ok());
+        EXPECT_EQ(cache_counter->value(), expected_cache);
+        EXPECT_EQ(remote_counter->value(), expected_remote);
+    }
+
+    // Case 2: two readers that both scan on the same profile must produce the exact sum of their
+    // individual per-handle snapshots for both cache and remote counters, and repeated close must
+    // not double count.
+    {
+        RuntimeProfile profile("lance_data_cache_scanning_shared_profile");
+        LanceTableReader first_reader;
+        const auto init1 = init_reader(&first_reader, columns, &state, &profile, &scan_params);
+        ASSERT_TRUE(init1.ok()) << init1.to_string();
+        const auto prep1 = prepare_range(&first_reader, range);
+        ASSERT_TRUE(prep1.ok()) << prep1.to_string();
+        Block block1;
+        add_output_columns(&block1, columns);
+        bool eos1 = false;
+        while (!eos1) {
+            const auto st = first_reader.get_block(&block1, &eos1);
+            ASSERT_TRUE(st.ok()) << st.to_string();
+        }
+        LanceDataCacheStatistics first_stats {};
+        ASSERT_NE(first_reader._dataset, nullptr);
+        ASSERT_EQ(0, lance_dataset_get_data_cache_statistics(first_reader._dataset, &first_stats));
+        ASSERT_GT(first_stats.bytes_read_from_cache + first_stats.bytes_read_from_remote, 0);
+        ASSERT_TRUE(first_reader.close().ok());
+
+        LanceTableReader second_reader;
+        const auto init2 = init_reader(&second_reader, columns, &state, &profile, &scan_params);
+        ASSERT_TRUE(init2.ok()) << init2.to_string();
+        const auto prep2 = prepare_range(&second_reader, range);
+        ASSERT_TRUE(prep2.ok()) << prep2.to_string();
+        Block block2;
+        add_output_columns(&block2, columns);
+        bool eos2 = false;
+        while (!eos2) {
+            const auto st = second_reader.get_block(&block2, &eos2);
+            ASSERT_TRUE(st.ok()) << st.to_string();
+        }
+        LanceDataCacheStatistics second_stats {};
+        ASSERT_NE(second_reader._dataset, nullptr);
+        ASSERT_EQ(0,
+                  lance_dataset_get_data_cache_statistics(second_reader._dataset, &second_stats));
+        ASSERT_GT(second_stats.bytes_read_from_cache + second_stats.bytes_read_from_remote, 0);
+        ASSERT_TRUE(second_reader.close().ok());
+
+        auto* cache_counter = profile.get_counter("LanceDataCacheBytesReadFromCache");
+        auto* remote_counter = profile.get_counter("LanceDataCacheBytesReadFromRemote");
+        ASSERT_NE(cache_counter, nullptr);
+        ASSERT_NE(remote_counter, nullptr);
+        const int64_t expected_cache = static_cast<int64_t>(first_stats.bytes_read_from_cache +
+                                                            second_stats.bytes_read_from_cache);
+        const int64_t expected_remote = static_cast<int64_t>(first_stats.bytes_read_from_remote +
+                                                             second_stats.bytes_read_from_remote);
+        EXPECT_EQ(cache_counter->value(), expected_cache);
+        EXPECT_EQ(remote_counter->value(), expected_remote);
+
+        ASSERT_TRUE(first_reader.close().ok());
+        ASSERT_TRUE(second_reader.close().ok());
+        EXPECT_EQ(cache_counter->value(), expected_cache);
+        EXPECT_EQ(remote_counter->value(), expected_remote);
+    }
+}
+
 TEST(LanceTableReaderVectorSearchTest, ValidatesApproxModeBeforeOpeningDataset) {
     TQueryGlobals globals;
     RuntimeState state(TQueryOptions(), globals);
