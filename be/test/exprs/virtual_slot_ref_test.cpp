@@ -105,6 +105,7 @@ TEST_F(VirtualSlotRefTest, ConstructorWithSlotDescriptor) {
     auto* slot_desc = create_slot_descriptor(2, "col_name");
     VirtualSlotRef virtual_slot_ref(slot_desc);
 
+    EXPECT_EQ(virtual_slot_ref.node_type(), TExprNodeType::VIRTUAL_SLOT_REF);
     EXPECT_EQ(virtual_slot_ref.slot_id(), 2);
     EXPECT_EQ(virtual_slot_ref.column_id(), -1); // Should be -1 initially
 }
@@ -189,7 +190,7 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_WithDifferentTypes) {
     // Create a different type of expression (mock)
     class MockVExpr : public VExpr {
     public:
-        MockVExpr() : VExpr(std::make_shared<DataTypeString>(), false) {}
+        MockVExpr() : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::FUNCTION_CALL) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }
@@ -308,9 +309,7 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_TestAllBranches) {
     // 1. Test base VExpr::equals() call - different node types should fail
     class DifferentVExpr : public VExpr {
     public:
-        DifferentVExpr() : VExpr(std::make_shared<DataTypeString>(), false) {
-            _node_type = TExprNodeType::SLOT_REF; // Different from VIRTUAL_SLOT_REF
-        }
+        DifferentVExpr() : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::SLOT_REF) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }
@@ -335,9 +334,8 @@ TEST_F(VirtualSlotRefTest, EqualsFunction_TestAllBranches) {
     // 2. Test dynamic_cast failure with non-VirtualSlotRef
     class NonVirtualSlotRefExpr : public VExpr {
     public:
-        NonVirtualSlotRefExpr() : VExpr(std::make_shared<DataTypeString>(), false) {
-            _node_type = TExprNodeType::VIRTUAL_SLOT_REF; // Same type but different class
-        }
+        NonVirtualSlotRefExpr()
+                : VExpr(std::make_shared<DataTypeString>(), TExprNodeType::VIRTUAL_SLOT_REF) {}
         Status execute(VExprContext* context, Block* block, int* result_column_id) const override {
             return Status::OK();
         }

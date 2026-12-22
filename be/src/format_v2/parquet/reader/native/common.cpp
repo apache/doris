@@ -388,19 +388,25 @@ size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices)
 }
 
 ParquetSelection ColumnSelectVector::consume_filtered_non_null_selection() {
+    ParquetSelection selection;
+    consume_filtered_non_null_selection(selection);
+    return selection;
+}
+
+void ColumnSelectVector::consume_filtered_non_null_selection(ParquetSelection& selection) {
     DCHECK(_has_filter);
     DCHECK_EQ(_num_nulls, 0);
     DCHECK_EQ(_read_index, 0);
-    ParquetSelection selection {.total_values = _num_values,
-                                .selected_values = _num_values - _num_filtered,
-                                .ranges = {}};
+    selection.total_values = _num_values;
+    selection.selected_values = _num_values - _num_filtered;
+    selection.ranges.clear();
     _read_index = _num_values;
     if (selection.selected_values == 0) {
-        return selection;
+        return;
     }
     if (_num_filtered == 0) {
         selection.ranges.push_back({.first = 0, .count = _num_values});
-        return selection;
+        return;
     }
 
     const auto append = [&selection](size_t first, size_t count) {
@@ -439,7 +445,6 @@ ParquetSelection ColumnSelectVector::consume_filtered_non_null_selection() {
         }
         append(first, row - first);
     }
-    return selection;
 }
 
 void ColumnSelectVector::reset(bool has_filter) {

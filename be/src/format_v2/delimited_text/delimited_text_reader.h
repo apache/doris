@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "core/data_type_serde/data_type_serde.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "util/slice.h"
@@ -177,6 +177,7 @@ protected:
     DelimitedTextProfile _text_profile;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
     Status _open_file();

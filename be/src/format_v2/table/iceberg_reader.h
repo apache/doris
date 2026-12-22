@@ -43,8 +43,6 @@ struct FileSystemProperties;
 
 namespace doris::format::iceberg {
 
-Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column);
-
 // Iceberg table-level reader.
 // It reuses NativeTableReader for split orchestration, dynamic partition pruning and table-block
 // finalization, while composing a FileReader for physical data-file reads instead of inheriting
@@ -126,7 +124,22 @@ protected:
     Status _init_delete_predicates(const TTableFormatFileDesc& t_desc);
 
 private:
-    struct EqualityDeleteFilter;
+    struct EqualityDeleteKey {
+        int field_id;
+        // Fallback name for historical files without field IDs.
+        std::string field_name;
+        // The table type resolves defaults and timestamp semantics. Compare the actual file types.
+        DataTypePtr table_type;
+        DataTypePtr delete_type;
+    };
+    struct EqualityDeleteFilter {
+        std::vector<EqualityDeleteKey> keys;
+        Block delete_block;
+        std::shared_ptr<const EqualityDeleteHashIndex> hash_index;
+        // Empty for encrypted filters: neither the original nor converted plaintext may be cached.
+        // Other filters extend this split-cache key with the comparison types for converted copies.
+        std::string cache_key;
+    };
     static constexpr int MIN_SUPPORT_DELETE_FILES_VERSION = 2;
     static constexpr int POSITION_DELETE = 1;
     static constexpr int EQUALITY_DELETE = 2;
@@ -192,25 +205,28 @@ private:
     // Append equality delete predicates to file scan request based on the delete files in iceberg
     // params. DeleteVector and position delete files use the common DeleteRows path in NativeTableReader.
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
+    // Request-local paths reference the original file schema. Bind compact child positions only
+    // after merging every delete key and output projection for this request.
+    struct EqualityDeleteKeyBinding {
+        explicit EqualityDeleteKeyBinding(const EqualityDeleteKey& key_) : key(key_) {}
+        const EqualityDeleteKey& key;
+        EqualityDeleteColumnPath data_path;
+        VExprSPtr default_expr;
+        DataTypePtr comparison_type;
+
+        void use_null();
+        Status build_expr(const std::vector<format::ColumnDefinition>& projected_schema,
+                          const format::FileScanRequest& request, VExprSPtr* result) const;
+    };
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
     Status _append_equality_delete_predicate(
             const EqualityDeleteFilter& filter,
+            const std::vector<EqualityDeleteKeyBinding>& bindings,
             const std::vector<format::ColumnDefinition>& projected_schema,
             format::FileScanRequest* request);
-    Status _append_equality_delete_column(const EqualityDeleteFilter& filter, size_t key_idx,
-                                          format::FileScanRequest* request,
-                                          const format::ColumnDefinition** root);
-    Status _collect_equality_delete_columns(
-            format::FileScanRequest* request,
-            std::vector<format::ColumnDefinition>* projected_schema);
-    Status _resolve_missing_equality_delete_path(
-            const EqualityDeleteFilter& filter, size_t key_idx, size_t existing_depth,
-            std::vector<format::ColumnDefinition>* missing_path) const;
-    Status _build_missing_equality_delete_key_expr(
-            const EqualityDeleteFilter& filter, size_t key_idx,
-            const EqualityDeleteColumnPath& data_path,
-            const std::vector<format::ColumnDefinition>& projected_schema,
-            format::FileScanRequest* request, VExprSPtr* key_expr, DataTypePtr* comparison_type);
+    Status _resolve_equality_delete_key(format::FileScanRequest* request,
+                                        EqualityDeleteKeyBinding* binding);
+    Status _resolve_missing_equality_delete_key(EqualityDeleteKeyBinding* binding) const;
     // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
@@ -219,10 +235,9 @@ private:
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
     Status _find_equality_delete_data_field(
-            const EqualityDeleteFilter& filter, size_t key_idx,
-            const std::vector<format::ColumnDefinition>& file_schema,
+            const EqualityDeleteKey& key, const std::vector<format::ColumnDefinition>& file_schema,
             EqualityDeleteColumnPath* data_path, bool* complete_path) const;
-    Status _find_equality_delete_table_field(const EqualityDeleteFilter& filter, size_t key_idx,
+    Status _find_equality_delete_table_field(const EqualityDeleteKey& key,
                                              format::ColumnDefinition* table_field) const;
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
     std::string _delete_file_cache_key(const char* prefix, const std::string& path) const;
@@ -283,26 +298,6 @@ private:
     // fields. Observability only; the decision itself lives in annotate_file_schema().
     bool _positional_id_fallback = false;
     format::DeleteRows _position_delete_rows_storage;
-    struct EqualityDeleteFilter {
-        std::vector<int> field_ids;
-        // Delete-file names are retained for Iceberg tables imported from formats that did not
-        // persist field ids. In BY_NAME mode they are the fallback binding key.
-        std::vector<std::string> field_names;
-        // Table-side types of the keys, from the scan's schema metadata. They resolve table
-        // fields and build defaults for keys a data file lacks. The comparison type comes from
-        // the file types; a table type only lets a timestamptz key read as DATETIMEV2 compare
-        // as TIMESTAMPTZ, and a STRING placeholder (an Iceberg TIME or timestamptz_ns, which
-        // Doris cannot represent) lets an ORC TIME key and its text default compare as TIMEV2.
-        std::vector<DataTypePtr> key_types;
-        // Types of the delete block columns: the delete file's own key types, or the comparison
-        // types of a converted filter.
-        std::vector<DataTypePtr> delete_key_types;
-        Block delete_block;
-        std::shared_ptr<const EqualityDeleteHashIndex> hash_index;
-        // Empty for encrypted filters: neither the original nor converted plaintext may be cached.
-        // Other filters extend this split-cache key with the comparison types for converted copies.
-        std::string cache_key;
-    };
     std::vector<EqualityDeleteFilter> _equality_delete_filters;
     // Scanner-shared cache supplied in SplitReadOptions. Parsed delete files outlive one data-file
     // split and can be reused by every split referencing the same delete file.

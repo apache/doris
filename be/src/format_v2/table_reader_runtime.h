@@ -77,14 +77,12 @@ public:
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr) override;
-    // Expose the result of the shared partition-pruning phase.
-    bool current_split_pruned() const override { return _current_split_pruned; }
     // Shared preparation selects table-metadata COUNT; native readers also report file aggregates.
     bool current_split_uses_aggregate_pushdown() const override {
         return _current_split_uses_aggregate_pushdown;
     }
     // Default to no refinement without I/O. Native implementations or wrappers can override it.
-    Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*, bool*) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
     // Reset shared split flags/count state only; derived implementations release their resources.
     Status abort_split() override;
     // Apply the shared abort reset only. This cannot close a JNI/Arrow/native resource it does not own.
@@ -252,6 +250,5 @@ protected:
     bool _all_runtime_filters_applied_for_split = true;
     std::optional<GlobalRowIdContext> _global_rowid_context;
     std::optional<std::vector<int64_t>> _row_ids;
-    bool _current_split_pruned = false;
 };
 } // namespace doris::format

@@ -118,7 +118,7 @@ Status NestedLoopJoinBuildSinkOperatorX::sink_impl(doris::RuntimeState* state, B
     }
 
     if (eos) {
-        local_state._dependency->set_ready_to_read();
+        local_state._shared_state->set_ready_to_read();
     }
 
     return Status::OK();

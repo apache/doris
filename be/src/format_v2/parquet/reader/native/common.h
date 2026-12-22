@@ -80,6 +80,7 @@ public:
 
     size_t compact_non_null_indices(std::span<uint32_t> indices);
     ParquetSelection consume_filtered_non_null_selection();
+    void consume_filtered_non_null_selection(ParquetSelection& selection);
 
     template <bool has_filter>
     size_t get_next_run(DataReadType* data_read_type) {

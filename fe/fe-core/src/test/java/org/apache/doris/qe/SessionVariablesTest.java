@@ -494,6 +494,24 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testAnnIndexMaxDistanceComputations() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        String name = SessionVariable.ANN_INDEX_MAX_DISTANCE_COMPUTATIONS;
+        Assertions.assertEquals(2_048_000L, sv.toThrift().getAnnIndexMaxDistanceComputations());
+
+        for (long budget : new long[] {0, 9, 3_000_000_000L}) {
+            VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(budget)));
+            TQueryOptions options = sv.toThrift();
+            Assertions.assertTrue(options.isSetAnnIndexMaxDistanceComputations());
+            Assertions.assertEquals(budget, options.getAnnIndexMaxDistanceComputations());
+        }
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(-1))));
+        Assertions.assertTrue(error.getMessage().contains(name + " should be greater than or equal to 0"));
+        Assertions.assertEquals(3_000_000_000L, sv.annIndexMaxDistanceComputations);
+    }
+
+    @Test
     public void testAnnSessionVariableChecker() throws Exception {
         SessionVariable sv = new SessionVariable();
 

@@ -1682,6 +1682,11 @@ public class Config extends ConfigBase {
     @ConfField(description = "The time without GRPC read activity before sending a keepalive ping")
     public static int grpc_keep_alive_second = 10;
 
+    @ConfField(mutable = true, minValue = "1", description = "FE to BE gRPC TCP connect timeout in milliseconds "
+            + "(positive). An address nobody answers, such as the old IP of a recreated BE Pod, otherwise holds "
+            + "every RPC on the channel for Netty's default of 30 seconds. Applies to channels created afterwards.")
+    public static volatile int grpc_connect_timeout_ms = 5000;
+
     /**
      * Whether to use gRPC directExecutor() for BackendServiceClient.
      *
@@ -2708,6 +2713,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false)
     public static boolean skip_localhost_auth_check = false;
+
+    @ConfField(mutable = false, description = "Allow empty root and admin passwords on securely initialized "
+            + "clusters. This restores empty-password access from any host and is intended only for tests.")
+    public static boolean allow_empty_password_for_root_admin = false;
 
     @ConfField(mutable = true)
     public static boolean enable_round_robin_create_tablet = true;

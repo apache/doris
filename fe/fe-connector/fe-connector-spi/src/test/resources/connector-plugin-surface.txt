@@ -39,6 +39,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_USER_SESSION
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW_DIALECT_WRITE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW_METADATA
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_WRITE_ONLY_DEFAULTS
 org.apache.doris.connector.spi.ConnectorColumn#equals(java.lang.Object):boolean
@@ -235,6 +236,17 @@ org.apache.doris.connector.spi.ConnectorViewDefinition#getDialect():java.lang.St
 org.apache.doris.connector.spi.ConnectorViewDefinition#getSql():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewDefinition#hashCode():int
 org.apache.doris.connector.spi.ConnectorViewDefinition#toString():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange#base():org.apache.doris.connector.spi.ConnectorViewMetadata$Version
+org.apache.doris.connector.spi.ConnectorViewDialectChange#dialect():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange#engineName():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange#engineVersion():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange#equals(java.lang.Object):boolean
+org.apache.doris.connector.spi.ConnectorViewDialectChange#hashCode():int
+org.apache.doris.connector.spi.ConnectorViewDialectChange#operation():org.apache.doris.connector.spi.ConnectorViewDialectChange$Operation
+org.apache.doris.connector.spi.ConnectorViewDialectChange#sql():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange#toString():java.lang.String
+org.apache.doris.connector.spi.ConnectorViewDialectChange$Operation#enum:ADD
+org.apache.doris.connector.spi.ConnectorViewDialectChange$Operation#enum:MODIFY
 org.apache.doris.connector.spi.ConnectorViewMetadata#backendCatalog():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewMetadata#catalogMapping():java.util.Map
 org.apache.doris.connector.spi.ConnectorViewMetadata#columns():java.util.List
@@ -269,6 +281,7 @@ org.apache.doris.connector.spi.ConnectorViewMetadata$Version#summary():java.util
 org.apache.doris.connector.spi.ConnectorViewMetadata$Version#toString():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewMetadata$Version#uuid():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewMetadata$Version#versionId():int
+org.apache.doris.connector.spi.ConnectorViewOps#alterViewDialect(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,java.lang.String,org.apache.doris.connector.spi.ConnectorViewDialectChange):void
 org.apache.doris.connector.spi.ConnectorViewOps#checkViewLookupMiss(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,java.lang.String):void
 org.apache.doris.connector.spi.ConnectorViewOps#dropView(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,java.lang.String):void
 org.apache.doris.connector.spi.ConnectorViewOps#getViewDefinition(org.apache.doris.connector.spi.ConnectorSession,java.lang.String,java.lang.String):org.apache.doris.connector.spi.ConnectorViewDefinition
@@ -377,6 +390,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanContext#whenCancelled(java.lang
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#adjustFileCompressType(org.apache.doris.thrift.TFileCompressType):org.apache.doris.thrift.TFileCompressType
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#appendExplainInfo(java.lang.StringBuilder,java.lang.String,java.util.Map):void
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#applyColumnDefaultsOnRead():boolean
+org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#bindBlobReadResources(org.apache.doris.thrift.TFileRangeDesc,java.util.Map):void
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#canServeMetadataOnlyCount(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.util.Optional):boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#classifyColumn(java.lang.String):org.apache.doris.connector.spi.scan.ConnectorColumnCategory
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#collectScanProfiles(org.apache.doris.connector.spi.ConnectorSession):java.util.List

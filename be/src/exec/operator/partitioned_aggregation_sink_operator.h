@@ -21,7 +21,7 @@
 
 #include "exec/operator/aggregation_sink_operator.h"
 #include "exec/operator/operator.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_manager.h"
 #include "exec/spill/spill_file_writer.h"

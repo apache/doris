@@ -68,8 +68,10 @@ OrcDecodedColumnView make_child_orc_view(const OrcDecodedColumnView& parent_view
                                          const ::orc::ColumnVectorBatch* batch, size_t rows,
                                          const std::vector<size_t>* selected_rows);
 
-Status read_orc_child_column(const DataTypeSerDeSPtr& child_serde, MutableColumnPtr& child_column,
-                             const OrcDecodedColumnView& child_view);
+// Dispatch both top-level fields and children of STRUCT, LIST and MAP. An ORC STRUCT
+// selected without any children carries presence only, even inside a collection.
+Status read_orc_column(const DataTypeSerDeSPtr& serde, MutableColumnPtr& column,
+                       const OrcDecodedColumnView& view);
 
 inline void copy_orc_string_data_to_arena(orc::ColumnVectorBatch* batch, Arena& arena) {
     if (auto* strings = dynamic_cast<orc::StringVectorBatch*>(batch)) {

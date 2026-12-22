@@ -276,6 +276,8 @@ Operational assumptions:
 
 | Knob | Default | Maintainer stance | Effect on model |
 |---|---|---|---|
+| `allow_empty_password_for_root_admin` (FE) | **off**, **not runtime-mutable** | Explicit test compatibility setting; edit the effective configuration and restart each FE | On: removes the empty-password restrictions of §4.8 (14); does not bypass a configured nonempty password |
+| `skip_localhost_auth_check` (FE MySQL) | **off**, **not runtime-mutable** | Explicit local password-recovery setting; remove it after recovery | On: local root/admin password verification is deliberately bypassed. New secure clusters exclude PROXY protocol connections from recovery; unmarked clusters retain their previous recovery behavior |
 | `enable_ssl` (FE MySQL/HTTP) | **off** | (Q7) Off **IS** supported production posture | §4.9 disclaims wire confidentiality unconditionally |
 | `enable_ssl` (Arrow Flight) | **off** | Same as above | Same |
 | `enable_java_udf` (FE) | **on** *(maintainer, M10)* | Intentional | §4.10 (4) "treat SUPER as RCE" is load-bearing in default |
@@ -580,10 +582,6 @@ provenance.
       any valid account can journal a global storage policy, whereas
       the SQL equivalent (`CREATE POLICY`) requires global
       `ADMIN_PRIV`. This is a **privilege gap, not a design choice**.
-    - `GET /rest/v2/api/es_catalog/get_mapping` and
-      `POST /rest/v2/api/es_catalog/search` (`ESCatalogAction`) — any
-      valid account can issue raw mapping/search requests through the
-      catalog's server-side credentials with no `SHOW`/`SELECT` check.
     - `POST /rest/v2/api/import/file_review` (`ImportAction`) — any
       valid account can make FE list and read a caller-supplied
       external location with no `LOAD` or `ADMIN` check (outbound
@@ -608,6 +606,15 @@ provenance.
     `BY-DESIGN: property-disclaimed` **with this section cited**, and
     should be filed against the §4.14 follow-up rather than closed as
     noise.
+
+    **ES HTTP passthrough is administrator-only.** `GET
+    /rest/v2/api/es_catalog/get_mapping` and `POST
+    /rest/v2/api/es_catalog/search` always authenticate and require
+    global `ADMIN_PRIV`, independently of `enable_all_http_auth`.
+    They accept one literal index or alias and reject URL injection
+    and index-selection expressions before initializing the catalog.
+    Table `SELECT` alone is insufficient: raw ES DSL can reference
+    other indices without passing through Doris SQL authorization.
 
 13. **Query audit that database accounts cannot turn off, when
     `query_audit_always_on` is on** *(maintainer, M20)*. *Condition*:
@@ -636,6 +643,22 @@ provenance.
     and reliable delivery under resource constraints. A full queue, a
     failed load or an FE crash can still lose events. *Severity*: to be
     set by the maintainers under the tiers above when M20 is accepted.
+
+14. **Restricted empty-password access for built-in accounts on securely
+    initialized clusters** *(code-verified)*. *Condition*: cluster metadata
+    carries the secure-initialization marker and
+    `allow_empty_password_for_root_admin=false`, with
+    `skip_localhost_auth_check=false`. Empty-password root is accepted only
+    over direct MySQL connections from `127.0.0.1` or IPv6 loopback, and the
+    authenticated client must set a nonempty password before normal SQL.
+    Empty-password admin cannot authenticate as a client. This policy does
+    not disable either identity for FE-internal JOB, MTMV, statistics or
+    other internal execution contexts. Unmarked, upgraded clusters retain
+    their previous authentication behavior. *Violation symptom*: a new
+    client session obtains unrestricted built-in-account access contrary to
+    these conditions. *Severity*: **security-critical**. Existing sessions
+    continue to follow their original session lifetime; this property is
+    not a session-revocation mechanism.
 
 **Resource properties** — *threshold*: **NONE**. Doris explicitly
 makes **no** quantitative or categorical resource guarantee on a
@@ -838,6 +861,17 @@ The operator MUST:
     resting state — it re-opens the §4.9 exposure and puts the
     cluster outside §4.8 (11).
 
+13. **Complete new-cluster account initialization before exposing client
+    access.** Set a hashed `initial_root_password` before the first start,
+    or connect locally as root and set its password. Enable admin with a
+    password only if client access to that account is needed; internal
+    background jobs do not need an admin password. Keep
+    `allow_empty_password_for_root_admin` restricted to test environments.
+    Use `skip_localhost_auth_check` only for local recovery and remove it
+    afterwards. Check both `fe.conf` and `fe_custom.conf` on every FE, and
+    restrict port forwards and proxies that can make untrusted clients
+    appear to originate from the FE host.
+
 ---
 
 ## 4.11 Known misuse patterns
@@ -949,7 +983,7 @@ primary; cite externally only when closing a specific report**
   nothing else; the token is the credential. A report that they accept
   an *absent or invalid* token is `VALID`.
 - **"An authenticated low-privilege user could create a storage
-  policy / query Elasticsearch / make FE fetch an external URL over
+  policy / make FE fetch an external URL over
   HTTP."** — `BY-DESIGN: property-disclaimed` per §4.8 (12) known
   gaps (M19), and file against the §4.14 follow-up. These handlers
   authenticate but do not authorize; that is a recorded open gap, not
@@ -1068,7 +1102,7 @@ the body. Summary table:
 
 | ID | Topic | Outcome |
 |---|---|---|
-| M19 | `enable_all_http_auth` (FE) | **FE default flipped to `true` on 2026-07-29, and the flag is not runtime-mutable** — it can only be changed on disk (`fe.conf`, or `fe_custom.conf` which overwrites it) with a restart, so the running posture is auditable from disk and cannot be silently dropped at runtime — but auditing it means reading **both** files, since a pre-flip release could have persisted `false` into `fe_custom.conf` (§4.5a). FE HTTP **authentication** is now a default-config property (§4.8 (11)); unauthenticated access to the FE 8030 `/api/**` and `/rest/v2/**` surface is `VALID`, not disclaimed. **Authorization is a separate, narrower property** (§4.8 (12)): the flip did not add a centralized privilege check, and `AddStoragePolicyAction`, `ESCatalogAction` and `ImportAction` remain password-only — a recorded open gap tracked in §4.14, not a claim this release makes. **Carve-outs**: FE `/metrics` and FE `/api/health` stay public by design and are not gated by the flag (§4.9, §4.8 (11) (b), code-verified); the cluster-token endpoints (including `/api/streaming/*`) authenticate by token, not password (§4.8 (11) (d)); and the **BE default is unchanged (off)** — BE 8040 stays governed by Zone-2 network isolation and its `NONE`-privilege handlers stay disclaimed (§4.9, §4.11a). Extending the flip to BE is tracked as a §4.12 trigger. Turning the FE flag off is a migration aid for upgrades (§4.10 (12)), lands findings in `OUT-OF-MODEL: non-default-build` (§4.5a), and is a misuse pattern as a resting state (§4.11) |
+| M19 | `enable_all_http_auth` (FE) | **FE default flipped to `true` on 2026-07-29, and the flag is not runtime-mutable** — it can only be changed on disk (`fe.conf`, or `fe_custom.conf` which overwrites it) with a restart, so the running posture is auditable from disk and cannot be silently dropped at runtime — but auditing it means reading **both** files, since a pre-flip release could have persisted `false` into `fe_custom.conf` (§4.5a). FE HTTP **authentication** is now a default-config property (§4.8 (11)); unauthenticated access to the FE 8030 `/api/**` and `/rest/v2/**` surface is `VALID`, not disclaimed. **Authorization is a separate, narrower property** (§4.8 (12)): the flip did not add a centralized privilege check, and `AddStoragePolicyAction` and `ImportAction` remain password-only — a recorded open gap tracked in §4.14, not a claim this release makes. **Carve-outs**: FE `/metrics` and FE `/api/health` stay public by design and are not gated by the flag (§4.9, §4.8 (11) (b), code-verified); the cluster-token endpoints (including `/api/streaming/*`) authenticate by token, not password (§4.8 (11) (d)); and the **BE default is unchanged (off)** — BE 8040 stays governed by Zone-2 network isolation and its `NONE`-privilege handlers stay disclaimed (§4.9, §4.11a). Extending the flip to BE is tracked as a §4.12 trigger. Turning the FE flag off is a migration aid for upgrades (§4.10 (12)), lands findings in `OUT-OF-MODEL: non-default-build` (§4.5a), and is a misuse pattern as a resting state (§4.11) |
 
 **Wave 6 — PROPOSED 2026-11-03, pending maintainer agreement.** Query
 audit:
@@ -1098,12 +1132,11 @@ audit:
   required to be off end-user networks by §4.3 (2). Tracked as a
   §4.12 trigger.
 - Per M19, **the password-only FE handlers listed under §4.8 (12) are
-  an open gap**: `AddStoragePolicyAction`, `ESCatalogAction`,
+  an open gap**: `AddStoragePolicyAction`,
   `ImportAction`, `StatisticAction` and `StmtExecutionAction`'s
   `query_schema` authenticate but perform no SQL-equivalent
   authorization, so any valid account can respectively journal a
-  global storage policy, query Elasticsearch through the catalog's
-  server-side credentials, make FE read a caller-supplied external
+  global storage policy, make FE read a caller-supplied external
   location, read cluster-wide capacity statistics, and dump arbitrary
   table DDL. The default flip does not close these — it only means the
   caller must now hold *some* account. Adding the privilege checks

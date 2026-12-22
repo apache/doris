@@ -400,6 +400,12 @@ DECLARE_mInt32(dns_cache_max_consecutive_failures);
 // Set <= 0 to disable the negative cache.
 DECLARE_mInt32(dns_cache_negative_ttl_seconds);
 
+// DNS cache: seconds between two background lookups of every cached hostname. A hostname
+// whose connections start failing is also looked up again right away (at most once per
+// second), so this only bounds how long an IP that nobody has failed to reach yet can stay
+// stale. A new value takes effect after the current interval ends.
+DECLARE_mInt32(dns_cache_refresh_interval_seconds);
+
 // deprecated, use env var LOG_DIR in be.conf
 DECLARE_String(sys_log_dir);
 // for udf
@@ -930,14 +936,6 @@ DECLARE_mInt32(max_consumer_num_per_group);
 // the max size of thread pool for routine load task.
 // this should be larger than FE config 'max_routine_load_task_num_per_be' (default 5)
 DECLARE_Int32(max_routine_load_thread_pool_size);
-
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DECLARE_mInt32(max_memory_sink_batch_count);
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DECLARE_mInt32(scan_context_gc_interval_min);
 
 // es scroll keep-alive
 DECLARE_String(es_scroll_keepalive);
@@ -1570,9 +1568,18 @@ DECLARE_mBool(inverted_index_ram_dir_enable);
 DECLARE_mBool(inverted_index_ram_dir_enable_when_base_compaction);
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DECLARE_mBool(inverted_index_skip_norms_for_variant);
+// This setting affects only new writes to V3 inverted indexes on VARIANT paths. When enabled,
+// only rows that hold the path need a norm byte. Scores stay the same.
+// Sparse norms can save space when few rows contain the path. When most rows contain it,
+// the bitmap can make sparse norms larger than dense norms.
+// Turning it off does not rewrite existing indexes. BEs that support sparse norms use the
+// on-disk flag to read them even with the setting off. Older BEs without sparse norms support
+// see no norms for the field. MATCH still works, but score() fails. Enable only after all BEs
+// have been upgraded to support sparse norms.
+DECLARE_mBool(inverted_index_sparse_norms_for_variant);
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DECLARE_Int32(num_broadcast_buffer);
 
@@ -1748,6 +1755,10 @@ DECLARE_mInt32(group_commit_queue_mem_limit);
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
+// Startup flag: at EOS, require async loads to wait for local WAL sync before ACK (default off).
+DECLARE_Bool(group_commit_wal_sync_before_ack);
+// Positive startup limit for WAL sync workers shared across all WALs on a BE (default 8).
+DECLARE_Int32(group_commit_wal_sync_max_threads);
 // Max WAL count for one table before rejecting async group commit loads. 0 means no limit.
 DECLARE_mInt32(group_commit_max_wal_num_per_table);
 // Max time(ms) to wait for creating group commit plan fragment. 0 means no timeout.
