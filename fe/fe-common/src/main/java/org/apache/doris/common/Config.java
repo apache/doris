@@ -2714,6 +2714,10 @@ public class Config extends ConfigBase {
     @ConfField(mutable = false)
     public static boolean skip_localhost_auth_check = false;
 
+    @ConfField(mutable = false, description = "Allow empty root and admin passwords on securely initialized "
+            + "clusters. This restores empty-password access from any host and is intended only for tests.")
+    public static boolean allow_empty_password_for_root_admin = false;
+
     @ConfField(mutable = true)
     public static boolean enable_round_robin_create_tablet = true;
 
@@ -3551,43 +3555,6 @@ public class Config extends ConfigBase {
     // For example, a batch size of -1 moves the snapshot or tablet cursor backwards.
     @ConfField(minValue = "1")
     public static int cloud_txn_tablet_batch_size = 50;
-
-    /**
-     * Default number of waiting copy jobs for the whole cluster
-     */
-    @ConfField(mutable = true)
-    public static int cluster_max_waiting_copy_jobs = 100;
-
-    /**
-     * Default number of max file num for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_file_num_per_copy_into_job = 50;
-
-    /**
-     * Default number of max meta size for per copy into job
-     */
-    @ConfField(mutable = true)
-    public static int max_meta_size_per_copy_into_job = 51200;
-
-    // 0 means no limit
-    @ConfField(mutable = true)
-    public static int cloud_max_copy_job_per_table = 10000;
-
-    @ConfField(mutable = true)
-    public static int cloud_filter_copy_file_num_limit = 100;
-
-    @ConfField(mutable = true, masterOnly = true)
-    public static boolean cloud_delete_loaded_internal_stage_files = false;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_txn_conflict_error_retry_num = 5;
-
-    @ConfField(mutable = false)
-    public static int cloud_copy_into_statement_submitter_threads_num = 64;
-
-    @ConfField
-    public static int drop_user_notify_ms_max_times = 86400;
 
     @ConfField(mutable = true, masterOnly = true)
     public static long cloud_tablet_rebalancer_interval_second = 1;

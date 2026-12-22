@@ -19,20 +19,30 @@
 
 #include <crc32c/crc32c.h>
 
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/exception.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
+#include "exprs/vexpr_context.h"
 #include "gtest/gtest.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "storage/index/index_iterator.h"
 #include "storage/iterators.h"
+#include "storage/schema.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
@@ -44,6 +54,8 @@
 #include "storage/types.h"
 #include "testutil/scoped_temp_dir.h"
 #include "util/coding.h"
+#include "util/countdown_latch.h"
+#include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 
 using namespace doris;
@@ -56,6 +68,7 @@ constexpr std::string_view kTestDir = "./ut_dir/external_col_meta_util_test";
 
 struct RecordedRead {
     size_t offset = 0;
+    int64_t tracked_bytes = 0;
     ReaderType reader_type = ReaderType::UNKNOWN;
     const TUniqueId* query_id = nullptr;
     io::FileCacheStatistics* file_cache_stats = nullptr;
@@ -86,6 +99,8 @@ protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const io::IOContext* io_ctx) override {
         RecordedRead record {.offset = offset};
+        record.tracked_bytes =
+                thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->consumption();
         if (io_ctx != nullptr) {
             record.reader_type = io_ctx->reader_type;
             record.query_id = io_ctx->query_id;
@@ -115,9 +130,6 @@ std::string make_test_file_path(const std::string& file_name) {
     return std::string(kTestDir) + "/" + file_name;
 }
 
-// Helper to write a simple "segment-like" footer trailer. Current tests do not call
-// Segment::_parse_footer, so the exact magic value is not important as long as the
-// layout is self‑consistent.
 Status append_footer_trailer(io::FileWriter* fw, SegmentFooterPB* footer) {
     std::string footer_buf;
     if (!footer->SerializeToString(&footer_buf)) {
@@ -377,12 +389,26 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     st = fs->open_file(file_path, &fr, &opts);
     ASSERT_TRUE(st.ok()) << st.to_json();
 
+    for (bool other_root : {false, true}) {
+        auto missing = std::make_shared<SegmentFooterPB>();
+        if (other_root) {
+            missing->CopyFrom(footer);
+        }
+        std::weak_ptr<SegmentFooterPB> weak_footer = missing;
+        VariantExternalMetaReader reader;
+        ASSERT_TRUE(reader.init_from_footer(missing, fr, root_uid + 1).ok());
+        EXPECT_FALSE(reader.available());
+        missing.reset();
+        EXPECT_TRUE(weak_footer.expired()) << "other_root=" << other_root;
+    }
+
     VariantExternalMetaReader reader_new;
     auto footer_sp = std::make_shared<SegmentFooterPB>();
     footer_sp->CopyFrom(footer);
     st = reader_new.init_from_footer(footer_sp, fr, root_uid);
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_new.available());
+    footer_sp.reset();
 
     // 6. Lookup meta by relative path and verify content.
     ColumnMetaPB loaded_meta;
@@ -413,6 +439,7 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     st = reader_legacy.init_from_footer(legacy_footer_sp, fr, root_uid);
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_legacy.available());
+    legacy_footer_sp.reset();
 
     ColumnMetaPB loaded_meta_legacy;
     st = reader_legacy.lookup_meta_by_path("key0", &loaded_meta_legacy);
@@ -449,63 +476,116 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     EXPECT_TRUE(has);
 }
 
-static void write_variant_external_meta(SegmentFooterPB& footer, io::FileReaderSPtr& fr,
-                                        const std::string& file_path) {
-    footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
-    const int32_t root_uid = 1;
-    ColumnMetaPB* root = footer.add_columns();
-    root->set_unique_id(root_uid);
-    root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
-    root->set_encoding(PLAIN_ENCODING);
-    {
-        PathInData root_path("v1");
-        root_path.to_protobuf(root->mutable_column_path_info(),
-                              /*parent_col_unique_id=*/root_uid);
+class VariantExternalMetaReaderTest : public testing::Test {
+protected:
+    static constexpr int32_t root_uid = 1;
+
+    void init(uint32_t encoding, int sparse_limit = 2) {
+        footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+        auto add_column = [&](const char* path, FieldType type) {
+            auto* col = footer.add_columns();
+            col->set_type(static_cast<int>(type));
+            col->set_encoding(PLAIN_ENCODING);
+            PathInData(path).to_protobuf(col->mutable_column_path_info(), root_uid);
+            return col;
+        };
+        auto* root = add_column("v1", FieldType::OLAP_FIELD_TYPE_VARIANT);
+        root->set_unique_id(root_uid);
+        root->set_variant_path_encoding(encoding);
+        add_column("v1.key0", FieldType::OLAP_FIELD_TYPE_INT)->set_none_null_size(123);
+        add_column("v1.parent.branch.child", FieldType::OLAP_FIELD_TYPE_INT)
+                ->set_none_null_size(42);
+        auto* sparse = add_column("v1.__DORIS_VARIANT_SPARSE__", FieldType::OLAP_FIELD_TYPE_STRING);
+        (*sparse->mutable_variant_statistics()->mutable_sparse_column_non_null_size())["a"] = 1;
+
+        io::FileWriterPtr fw;
+        auto fs = io::global_local_filesystem();
+        const auto file_path = dir.path() / "variant.bin";
+        ASSERT_TRUE(fs->create_file(file_path, &fw).ok());
+        ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
+                            fw.get(), &footer, CompressionTypePB::LZ4,
+                            [&](const std::vector<Slice>& slices) {
+                                return fw->appendv(slices.data(), slices.size());
+                            })
+                            .ok());
+        ASSERT_TRUE(append_footer_trailer(fw.get(), &footer).ok());
+        ASSERT_TRUE(fw->close().ok());
+        io::FileReaderSPtr fr;
+        io::FileReaderOptions opts;
+        ASSERT_TRUE(fs->open_file(file_path, &fr, &opts).ok());
+        recording_fr = std::make_shared<RecordingFileReader>(fr);
+        io_ctx.reader_type = ReaderType::READER_QUERY;
+        io_ctx.query_id = &query_id;
+        io_ctx.remote_scan_cache_write_limiter = &limiter;
+
+        TabletColumn root_col;
+        root_col.set_name("v1");
+        root_col.set_unique_id(root_uid);
+        root_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        root_col.set_variant_max_sparse_column_statistics_size(sparse_limit);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->append_column(std::move(root_col));
+        segment = std::make_shared<Segment>(0, RowsetId {}, schema);
+        segment->_file_reader = recording_fr;
+        auto st = segment->_open(&reader_stats, &io_ctx);
+        ASSERT_TRUE(st.ok()) << st;
+        parent.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        parent.set_unique_id(-1);
+        parent.set_parent_unique_id(root_uid);
+        parent.set_path_info(PathInData("v1.parent"));
+        read_opts.io_ctx = io_ctx;
+        st = segment->get_variant_root_reader(parent, read_opts, &reader);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(reader->path_encoding(), encoding);
     }
 
-    ColumnMetaPB* non_sparse = footer.add_columns();
-    non_sparse->set_unique_id(2);
-    non_sparse->set_encoding(PLAIN_ENCODING);
-    non_sparse->add_indexes()->set_type(ORDINAL_INDEX);
-    non_sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
-    {
-        PathInData full_path("v1.key0");
-        full_path.to_protobuf(non_sparse->mutable_column_path_info(),
-                              /*parent_col_unique_id=*/root_uid);
-        non_sparse->set_none_null_size(123);
+    void reset_recording(std::string_view suffix) {
+        recording_fr->set_cache_key_suffix(suffix);
+        recording_fr->clear_records();
     }
 
-    io::FileWriterPtr fw;
-    auto fs = io::global_local_filesystem();
-    Status st = fs->create_file(file_path, &fw);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-
-    std::vector<ColumnMetaPB> out_metas;
-    {
-        VariantExtMetaWriter ext_writer(fw.get(), CompressionTypePB::LZ4);
-        st = ext_writer.externalize_from_footer(&footer, &out_metas);
-        ASSERT_TRUE(st.ok()) << st.to_json();
+    void expect_recorded_reads_with_limiter(std::string_view label) {
+        const auto& records = recording_fr->records();
+        ASSERT_FALSE(records.empty()) << label;
+        for (const auto& record : records) {
+            EXPECT_EQ(record.reader_type, ReaderType::READER_QUERY) << label;
+            EXPECT_EQ(record.query_id, &query_id) << label;
+            EXPECT_EQ(record.file_cache_stats, &reader_stats.file_cache_stats) << label;
+            EXPECT_EQ(record.remote_scan_cache_write_limiter, &limiter) << label;
+            EXPECT_TRUE(record.is_index_data) << label;
+        }
+        recording_fr->clear_records();
     }
-    footer.clear_column_meta_entries();
-    footer.set_col_meta_region_start(fw->bytes_appended());
-    for (const auto& meta : out_metas) {
-        std::string meta_bytes;
-        ASSERT_TRUE(meta.SerializeToString(&meta_bytes));
-        ASSERT_TRUE(fw->append(Slice(meta_bytes)).ok());
-        auto* entry = footer.add_column_meta_entries();
-        entry->set_unique_id(meta.unique_id());
-        entry->set_length(meta_bytes.size());
+
+    Status is_absent(const PathInData& path, bool* absent) {
+        std::vector<std::unique_ptr<segment_v2::IndexIterator>> no_indexes;
+        std::vector<IndexFieldNameAndTypePair> types;
+        std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+        ColumnIteratorOptions iter_opts;
+        iter_opts.stats = &reader_stats;
+        iter_opts.io_ctx = io_ctx;
+        auto schema = std::make_shared<ReadSchema>(
+                std::vector<TabletColumnPtr> {std::make_shared<TabletColumn>(parent)});
+        IndexExecContext ctx(no_indexes, types, status_map, nullptr, segment.get(), iter_opts,
+                             schema);
+
+        return ctx.is_variant_path_absent(0, path, absent);
     }
-    st = append_footer_trailer(fw.get(), &footer);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-    ASSERT_TRUE(fw->close().ok());
 
-    io::FileReaderOptions opts;
-    st = fs->open_file(file_path, &fr, &opts);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-}
+    test::ScopedTempDirectory dir {"variant_ext_meta"};
+    SegmentFooterPB footer;
+    TUniqueId query_id {};
+    io::RemoteScanCacheWriteLimiter limiter {query_id, 1024};
+    OlapReaderStatistics reader_stats;
+    io::IOContext io_ctx;
+    StorageReadOptions read_opts {reader_stats};
+    TabletColumn parent;
+    std::shared_ptr<RecordingFileReader> recording_fr;
+    std::shared_ptr<Segment> segment;
+    std::shared_ptr<VariantColumnReader> reader;
+};
 
-TEST(ExternalColMetaUtilTest, ColdVariantPathDoesNotRelockRootMetadata) {
+TEST_F(VariantExternalMetaReaderTest, ColdVariantPathDoesNotRelockRootMetadata) {
     // A second lookup would recursively lock the same shared_mutex. Detect it
     // before locking so the test also fails on reader-preferring platforms.
     class TrackingReader final : public VariantColumnReader {
@@ -517,159 +597,475 @@ TEST(ExternalColMetaUtilTest, ColdVariantPathDoesNotRelockRootMetadata) {
         }
     };
 
-    auto footer = std::make_shared<SegmentFooterPB>();
-    io::FileReaderSPtr fr;
-    ASSERT_NO_FATAL_FAILURE(
-            write_variant_external_meta(*footer, fr, make_test_file_path("variant_cold_path.bin")));
-    constexpr int32_t root_uid = 1;
-    TabletColumn root;
-    root.set_name("v1");
-    root.set_unique_id(root_uid);
-    root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    auto footer_sp = std::make_shared<SegmentFooterPB>(footer);
     ColumnReaderOptions opts;
-    opts.tablet_schema = std::make_shared<TabletSchema>();
-    opts.tablet_schema->append_column(root);
+    opts.tablet_schema = segment->tablet_schema();
     ColumnMetaAccessor accessor;
-    ASSERT_TRUE(accessor.init(*footer, fr).ok());
-    OlapReaderStatistics stats;
-    StorageReadOptions read_opts(stats);
-    read_opts.io_ctx.reader_type = ReaderType::READER_QUERY;
-    auto reader = std::make_shared<TrackingReader>();
-    ASSERT_TRUE(
-            reader->init(opts, &accessor, footer, root_uid, footer->num_rows(), fr, &stats).ok());
-    TabletColumn leaf;
-    leaf.set_name("v1.key0");
-    leaf.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
-    leaf.set_unique_id(-1);
-    leaf.set_parent_unique_id(root_uid);
-    leaf.set_path_info(PathInData("v1.key0"));
+    ASSERT_TRUE(accessor.init(footer, recording_fr).ok());
+    reader = std::make_shared<TrackingReader>();
+    ASSERT_TRUE(reader->init(opts, &accessor, footer_sp, root_uid, footer.num_rows(), recording_fr,
+                             &reader_stats)
+                        .ok());
+    parent.set_path_info(PathInData("v1.key0"));
 
     // Use a fresh path cache for each plan, including after the tree is populated.
     for (auto mode : {ReaderType::READER_QUERY, ReaderType::READER_CHECKSUM}) {
         if (mode == ReaderType::READER_CHECKSUM) {
             read_opts.io_ctx.reader_type = mode;
             read_opts.tablet_has_extracted_variant_columns = true;
-            ASSERT_TRUE(reader->load_external_meta_once(&stats).ok());
+            ASSERT_TRUE(reader->load_external_meta_once(&reader_stats).ok());
         }
-        ColumnReaderCache cache(&accessor, opts.tablet_schema, fr, footer->num_rows(),
+        ColumnReaderCache cache(&accessor, opts.tablet_schema, recording_fr, footer.num_rows(),
                                 [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
                                     const io::IOContext*) {
-                                    out = footer;
+                                    out = footer_sp;
                                     return Status::OK();
                                 });
         cache._insert_direct({root_uid, {}}, reader);
         DataTypePtr type;
-        auto st = reader->infer_data_type_for_path(&type, leaf, read_opts, &cache);
+        auto st = reader->infer_data_type_for_path(&type, parent, read_opts, &cache);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_NE(type, nullptr);
         EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
         if (mode == ReaderType::READER_CHECKSUM) {
-            leaf.set_path_info(PathInData("v1.missing"));
-            ASSERT_TRUE(reader->infer_data_type_for_path(&type, leaf, read_opts, &cache).ok());
+            parent.set_path_info(PathInData("v1.missing"));
+            ASSERT_TRUE(reader->infer_data_type_for_path(&type, parent, read_opts, &cache).ok());
             EXPECT_EQ(type->get_primitive_type(), TYPE_VARIANT);
         }
     }
 }
 
-TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailure) {
-    SegmentFooterPB footer;
-    const int32_t root_uid = 1;
-    io::FileReaderSPtr fr;
-    ASSERT_NO_FATAL_FAILURE(write_variant_external_meta(
-            footer, fr, make_test_file_path("variant_ext_meta_limiter.bin")));
-    auto recording_fr = std::make_shared<RecordingFileReader>(fr);
-    Status st;
-    TUniqueId query_id;
-    query_id.hi = 100;
-    query_id.lo = 200;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 1024);
-    OlapReaderStatistics reader_stats;
-    io::IOContext io_ctx;
-    io_ctx.reader_type = ReaderType::READER_QUERY;
-    io_ctx.query_id = &query_id;
-    io_ctx.remote_scan_cache_write_limiter = &limiter;
+TEST_F(VariantExternalMetaReaderTest, ExternalReadsPreserveQueryContext) {
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    VariantExternalMetaReader external;
+    ASSERT_TRUE(external.init_from_footer(std::make_shared<SegmentFooterPB>(footer), recording_fr,
+                                          root_uid, &reader_stats, &io_ctx)
+                        .ok());
+    ColumnMetaPB meta;
+    reset_recording("#lookup");
+    ASSERT_TRUE(external.lookup_meta_by_path("key0", &meta, &reader_stats, &io_ctx).ok());
+    expect_recorded_reads_with_limiter("lookup");
+    EXPECT_EQ(meta.none_null_size(), 123);
+    bool has = false;
+    reset_recording("#prefix");
+    ASSERT_TRUE(external.has_prefix("key", &has, &reader_stats, &io_ctx).ok());
+    EXPECT_TRUE(has);
+    expect_recorded_reads_with_limiter("prefix");
 
-    auto reset_recording = [&](std::string_view suffix) {
-        recording_fr->set_cache_key_suffix(suffix);
-        recording_fr->clear_records();
+    reset_recording("#merge");
+    recording_fr->fail_next_read_with_allocation_error();
+    auto st = reader->load_external_meta_once(&reader_stats, &io_ctx);
+    ASSERT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+    expect_recorded_reads_with_limiter("first batch");
+    ASSERT_TRUE(reader->healthy_status().ok());
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    EXPECT_EQ(recording_fr->records().size(), 1);
+    expect_recorded_reads_with_limiter("retry");
+    const auto& counts = reader->get_stats()->subcolumns_non_null_size;
+    EXPECT_EQ(counts.at("key0"), 123);
+    EXPECT_EQ(counts.at("parent.branch.child"), 42);
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+TEST_F(VariantExternalMetaReaderTest, CappedSparseStatsAvoidUnnecessaryProbes) {
+    ASSERT_NO_FATAL_FAILURE(init(1, 1));
+    ASSERT_TRUE(reader->is_exceeded_sparse_column_limit());
+    reset_recording("#prefix_failure");
+    recording_fr->fail_next_read_with_allocation_error();
+    auto* cache = segment->_column_reader_cache.get();
+    DataTypePtr type;
+    parent.set_path_info(PathInData("v1.a"));
+    auto st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(recording_fr->records().empty());
+
+    // Before the merge only the key index can tell us about parent.branch.child.
+    parent.set_path_info(PathInData("v1.parent"));
+    type.reset();
+    st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+    expect_recorded_reads_with_limiter("prefix failure");
+    ASSERT_TRUE(reader->infer_data_type_for_path(&type, parent, read_opts, cache).ok());
+    ASSERT_NE(type, nullptr);
+
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    reset_recording("#capped");
+    bool absent = true;
+    ASSERT_TRUE(is_absent(PathInData("missing"), &absent).ok());
+    EXPECT_FALSE(absent);
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+TEST_F(VariantExternalMetaReaderTest, LegacyLookupProbesOnlyInconclusivePaths) {
+    ASSERT_NO_FATAL_FAILURE(init(0));
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    reset_recording("#absence");
+    recording_fr->fail_next_read_with_allocation_error();
+    bool absent = true;
+    for (const auto& path : {PathInData("a"), PathInData("key0"),
+                             PathInData(std::vector<std::string> {"parent.branch"})}) {
+        auto st = is_absent(path, &absent);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_FALSE(absent);
+    }
+    EXPECT_TRUE(recording_fr->records().empty());
+    const PathInData missing("b");
+    auto st = is_absent(missing, &absent);
+    EXPECT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
+    ASSERT_TRUE(is_absent(missing, &absent).ok());
+    EXPECT_TRUE(absent);
+}
+
+TEST_F(VariantExternalMetaReaderTest, EscapedPathsUseMergedTree) {
+    ASSERT_NO_FATAL_FAILURE(init(1));
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    parent.set_path_info(PathInData("v1.key0"));
+    auto* cache = segment->_column_reader_cache.get();
+    DataTypePtr type;
+    auto st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_NE(type, nullptr);
+    EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
+    reset_recording("#cold");
+    recording_fr->fail_next_read_with_allocation_error();
+    type.reset();
+    st = reader->infer_data_type_for_path(&type, parent, read_opts, cache);
+    EXPECT_TRUE(st.ok()) << st;
+    ASSERT_NE(type, nullptr);
+    EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+TEST_F(VariantExternalMetaReaderTest, EscapedMissingPathUsesMergedTree) {
+    ASSERT_NO_FATAL_FAILURE(init(1));
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    reset_recording("#missing");
+    bool absent = false;
+    ASSERT_TRUE(
+            is_absent(PathInData(encode_variant_path_component("parent.branch")), &absent).ok());
+    EXPECT_TRUE(absent);
+    ASSERT_TRUE(is_absent(PathInData("parent.branch"), &absent).ok());
+    EXPECT_FALSE(absent);
+    recording_fr->fail_next_read_with_allocation_error();
+    parent.set_path_info(PathInData("v1.missing"));
+    DataTypePtr type;
+    auto st = reader->infer_data_type_for_path(&type, parent, read_opts,
+                                               segment->_column_reader_cache.get());
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+TEST_F(VariantExternalMetaReaderTest, EscapedLeafCacheMissReadsOnlyExistingPaths) {
+    ASSERT_NO_FATAL_FAILURE(init(1));
+    ASSERT_TRUE(reader->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    // Keep the footer cached. The merge has not read the external key page.
+    recording_fr->clear_records();
+    auto* cache = segment->_column_reader_cache.get();
+    std::shared_ptr<ColumnReader> leaf;
+    auto lookup = [&](const char* path) {
+        return cache->get_path_column_reader(root_uid, PathInData(path), &leaf, &reader_stats,
+                                             std::nullopt, &io_ctx);
     };
-    auto expect_recorded_reads_with_limiter = [&](std::string_view label) {
-        const auto& records = recording_fr->records();
-        ASSERT_FALSE(records.empty()) << label;
-        for (const auto& record : records) {
-            EXPECT_EQ(record.reader_type, ReaderType::READER_QUERY) << label;
-            EXPECT_EQ(record.query_id, &query_id) << label;
-            EXPECT_EQ(record.file_cache_stats, &reader_stats.file_cache_stats) << label;
-            EXPECT_EQ(record.remote_scan_cache_write_limiter, &limiter) << label;
-            EXPECT_TRUE(record.is_index_data) << label;
+    EXPECT_TRUE(lookup("missing").is<ErrorCode::NOT_FOUND>());
+    EXPECT_TRUE(recording_fr->records().empty());
+    auto st = lookup("key0");
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_NE(leaf, nullptr);
+    expect_recorded_reads_with_limiter("uncached leaf");
+}
+
+class VariantExternalMetaBatchTest : public testing::Test {
+protected:
+    void write_batches(const std::vector<size_t>& sizes) {
+        footer->set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+        auto* root = footer->add_columns();
+        root->set_unique_id(1);
+        root->set_encoding(PLAIN_ENCODING);
+        root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
+        PathInData("v").to_protobuf(root->mutable_column_path_info(), 1);
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            auto* child = footer->add_columns();
+            child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+            PathInData("v.k" + std::to_string(i)).to_protobuf(child->mutable_column_path_info(), 1);
+            child->set_none_null_size(i + 1);
+            child->set_function_name(std::string(sizes[i], 'x'));
         }
-        recording_fr->clear_records();
-    };
+        auto fs = io::global_local_filesystem();
+        auto path = make_test_file_path("variant_ext_meta_batches.bin");
+        io::FileWriterPtr fw;
+        ASSERT_TRUE(fs->create_file(path, &fw).ok());
+        ASSERT_TRUE(ExternalColMetaUtil::write_external_column_meta(
+                            fw.get(), footer.get(), CompressionTypePB::LZ4,
+                            [&](const std::vector<Slice>& slices) {
+                                return fw->appendv(slices.data(), slices.size());
+                            })
+                            .ok());
+        ASSERT_TRUE(fw->close().ok());
 
-    VariantExternalMetaReader reader;
-    auto footer_sp = std::make_shared<SegmentFooterPB>();
-    footer_sp->CopyFrom(footer);
-    st = reader.init_from_footer(footer_sp, recording_fr, root_uid, &reader_stats, &io_ctx);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-    ASSERT_TRUE(reader.available());
+        io::FileReaderOptions opts;
+        ASSERT_TRUE(fs->open_file(path, &fr, &opts).ok());
+    }
 
-    ColumnMetaPB loaded_meta;
-    reset_recording("#lookup_meta_by_path");
-    st = reader.lookup_meta_by_path("key0", &loaded_meta, &reader_stats, &io_ctx);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-    expect_recorded_reads_with_limiter("lookup_meta_by_path");
-    EXPECT_EQ(loaded_meta.none_null_size(), 123);
+    void init_cache() {
+        TabletColumn root;
+        root.set_name("v");
+        root.set_unique_id(1);
+        root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->append_column(std::move(root));
 
-    TabletColumn tablet_column;
-    tablet_column.set_name("v1");
-    tablet_column.set_unique_id(root_uid);
-    tablet_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
-    ColumnReaderOptions column_opts;
-    column_opts.tablet_schema = std::make_shared<TabletSchema>();
-    column_opts.tablet_schema->append_column(std::move(tablet_column));
+        ASSERT_TRUE(accessor.init(*footer, fr).ok());
+        cache = std::make_unique<ColumnReaderCache>(
+                &accessor, schema, fr, footer->num_rows(),
+                [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                    const io::IOContext*) {
+                    out = footer;
+                    return Status::OK();
+                });
+
+        ASSERT_TRUE(cache->get_column_reader(1, &cached, &reader_stats).ok());
+    }
+
     ColumnMetaAccessor accessor;
-    ASSERT_TRUE(accessor.init(*footer_sp, recording_fr).ok());
-    ColumnReaderCache cache(&accessor, column_opts.tablet_schema, recording_fr, footer.num_rows(),
-                            [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
-                                const io::IOContext*) {
-                                out = footer_sp;
-                                return Status::OK();
-                            });
+    std::unique_ptr<ColumnReaderCache> cache;
     std::shared_ptr<ColumnReader> cached;
-    ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
+    OlapReaderStatistics reader_stats;
+    std::shared_ptr<SegmentFooterPB> footer = std::make_shared<SegmentFooterPB>();
+    io::FileReaderSPtr fr;
+};
+
+TEST_F(VariantExternalMetaBatchTest, FirstBatchLimitAllowsAnotherQueryToRetry) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
+    ASSERT_NO_FATAL_FAILURE(init_cache());
+    auto reader = std::static_pointer_cast<VariantColumnReader>(cached);
+    constexpr auto before_lock = "VariantColumnReader::load_external_meta_once:before_lock";
+    constexpr auto before_merge = "VariantColumnReader::load_external_meta_once:before_merge";
+    auto* sync = SyncPoint::get_instance();
+    CountDownLatch paused(1);
+    CountDownLatch resume(1);
+    const auto waiter = std::this_thread::get_id();
+    DEFER({
+        sync->disable_processing();
+        sync->clear_call_back(before_lock);
+        sync->clear_call_back(before_merge);
+    });
+    sync->set_call_back(before_merge, [&](auto&&) {
+        if (std::this_thread::get_id() != waiter) {
+            paused.count_down();
+            EXPECT_TRUE(resume.wait_for(std::chrono::seconds(30)));
+        }
+    });
+    sync->set_call_back(before_lock, [&](auto&&) {
+        if (std::this_thread::get_id() == waiter) {
+            std::shared_lock probe(reader->_subcolumns_meta_mutex, std::try_to_lock);
+            EXPECT_FALSE(probe.owns_lock());
+            resume.count_down();
+        }
+    });
+    sync->enable_processing();
+
+    auto limited = std::async(std::launch::async, [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "limited");
+        auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+        tracker->set_enable_check_limit(true);
+        tracker->set_limit(512 << 10);
+        return reader->load_external_meta_once();
+    });
+    DEFER(resume.count_down());
+    ASSERT_TRUE(paused.wait_for(std::chrono::seconds(10)));
+    // The waiting query releases the limited loader only after observing lock contention.
+    auto retry = reader->load_external_meta_once();
+    auto status = limited.get();
+    ASSERT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    ASSERT_TRUE(retry.ok()) << retry;
+    EXPECT_TRUE(reader->healthy_status().ok());
+    EXPECT_EQ(reader->get_stats()->subcolumns_non_null_size.size(), 4);
+}
+
+TEST_F(VariantExternalMetaBatchTest, LimitAfterFirstBatchQuarantinesReader) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 1 << 20}));
+    ASSERT_NO_FATAL_FAILURE(init_cache());
+    auto reader = std::static_pointer_cast<VariantColumnReader>(cached);
+    Status status;
+    {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "partial");
+        auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+        tracker->set_enable_check_limit(true);
+        tracker->set_limit(512 << 10);
+        status = reader->load_external_meta_once();
+    }
+    ASSERT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    ASSERT_NE(reader->get_subcolumn_meta_by_path(PathInData("k0")), nullptr);
+    EXPECT_EQ(reader->get_subcolumn_meta_by_path(PathInData("k1")), nullptr);
+    EXPECT_EQ(reader->healthy_status().to_string(), status.to_string());
+    EXPECT_EQ(reader->load_external_meta_once().to_string(), status.to_string());
+}
+
+TEST_F(VariantExternalMetaBatchTest, RepeatLoadBypassesWriterLock) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({1024}));
+    ASSERT_NO_FATAL_FAILURE(init_cache());
+    auto reader = std::static_pointer_cast<VariantColumnReader>(cached);
+    ASSERT_TRUE(reader->load_external_meta_once().ok());
+    std::future<Status> repeat;
+    {
+        std::shared_lock lock(reader->_subcolumns_meta_mutex);
+        repeat = std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            return reader->load_external_meta_once();
+        });
+        EXPECT_EQ(repeat.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    }
+    EXPECT_TRUE(repeat.get().ok());
+}
+
+TEST_F(VariantExternalMetaBatchTest, BoundedBatchScratch) {
+    // Two increasing ordinary batches, an oversized entry, then another ordinary batch.
+    ASSERT_NO_FATAL_FAILURE(write_batches({1047900, 1047976, 1100000, 1024}));
+    auto recording = std::make_shared<RecordingFileReader>(fr);
+    VariantExternalMetaReader reader;
+    ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
+    recording->clear_records();
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "BoundedBatchScratch");
+    auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+    tracker->set_enable_check_limit(true);
+    tracker->set_limit(1280 << 10);
+    SubcolumnColumnMetaInfo tree;
+    VariantStatistics stats;
+    auto status = reader.load_all(&tree, &stats);
+    EXPECT_TRUE(status.ok()) << status;
+    ASSERT_EQ(recording->records().size(), 4);
+    EXPECT_GE(recording->records()[2].tracked_bytes, 1100000);
+    EXPECT_LT(recording->records()[3].tracked_bytes, 512 << 10);
+    EXPECT_EQ(stats.subcolumns_non_null_size.size(), 4);
+}
+
+TEST_F(VariantExternalMetaBatchTest, LoadExternalMetaAcrossBatchBoundaries) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
+    auto recording = std::make_shared<RecordingFileReader>(fr);
+    VariantExternalMetaReader reader;
+    ASSERT_TRUE(reader.init_from_footer(footer, recording, 1).ok());
+    recording->clear_records();
+    {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "VariantExternalMetadataBatch");
+        auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
+        tracker->set_enable_check_limit(true);
+        tracker->set_limit(512 << 10);
+        SubcolumnColumnMetaInfo limited_tree;
+        VariantStatistics limited_stats;
+        auto status = reader.load_all(&limited_tree, &limited_stats);
+        EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+        EXPECT_TRUE(limited_tree.empty());
+        EXPECT_TRUE(recording->records().empty());
+    }
+    recording->clear_records();
+    SubcolumnColumnMetaInfo tree;
+    VariantStatistics stats;
+    ASSERT_TRUE(reader.load_all(&tree, &stats).ok());
+    EXPECT_EQ(recording->records().size(), 3);
+    for (int i = 0; i < 4; ++i) {
+        auto key = "k" + std::to_string(i);
+        EXPECT_NE(tree.find_leaf(PathInData(key)), nullptr);
+        EXPECT_EQ(stats.subcolumns_non_null_size.at(key), i + 1);
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest assertions inflate it.
+TEST_F(VariantExternalMetaBatchTest, ConcurrentSecondBatchFailureReplacesCachedReader) {
+    ASSERT_NO_FATAL_FAILURE(write_batches({300 << 10, 300 << 10, 1 << 20, 0}));
+    ASSERT_NO_FATAL_FAILURE(init_cache());
     auto failed = std::static_pointer_cast<VariantColumnReader>(cached);
 
-    reset_recording("#load_external_meta_once");
-    const PathInData key_path("key0");
-    recording_fr->fail_next_read_with_allocation_error();
-    st = failed->load_external_meta_once(&reader_stats, &io_ctx);
-    ASSERT_TRUE(st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << st;
-    EXPECT_FALSE(failed->healthy_status().ok());
-    expect_recorded_reads_with_limiter("failed load_external_meta_once");
-    EXPECT_EQ(failed->get_subcolumn_meta_by_path(key_path), nullptr);
-    EXPECT_FALSE(failed->load_external_meta_once(&reader_stats, &io_ctx).ok());
-    EXPECT_TRUE(recording_fr->records().empty());
+    const auto injected = Status::IOError("injected failure reading second V3 metadata batch");
+    {
+        constexpr auto read_point = "ExternalColMetaUtil::read_col_meta:read_status";
+        auto* sync = SyncPoint::get_instance();
+        std::atomic<int> reads {0};
+        std::promise<bool> contended;
+        std::promise<void> second_read;
+        std::promise<void> resume_read;
+        auto resume = resume_read.get_future();
+        DEFER({
+            sync->disable_processing();
+            sync->clear_call_back(read_point);
+        });
+        sync->set_call_back(read_point, [&](auto&& args) {
+            if (++reads == 2) {
+                second_read.set_value();
+                if (resume.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+                    *try_any_cast<Status*>(args[0]) =
+                            Status::IOError("timed out waiting to resume");
+                    return;
+                }
+                *try_any_cast<Status*>(args[0]) = injected;
+            }
+        });
+        sync->enable_processing();
 
-    ASSERT_TRUE(cache.get_column_reader(root_uid, &cached, &reader_stats, &io_ctx).ok());
+        std::promise<void> second_started;
+        std::future<Status> first;
+        std::future<Status> second;
+        std::future<bool> lookup;
+        {
+            // Release the callback before either future can join during unwinding.
+            DEFER(resume_read.set_value());
+            first = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                return failed->load_external_meta_once();
+            });
+            ASSERT_EQ(second_read.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+
+            second = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                second_started.set_value();
+                return failed->load_external_meta_once();
+            });
+            ASSERT_EQ(second_started.get_future().wait_for(std::chrono::seconds(10)),
+                      std::future_status::ready);
+            // Check the reader lock directly while the merge is paused.
+            lookup = std::async(std::launch::async, [&] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                auto& mutex = failed->_subcolumns_meta_mutex;
+                const bool acquired = mutex.try_lock_shared();
+                if (acquired) {
+                    mutex.unlock_shared();
+                }
+                contended.set_value(!acquired);
+                return failed->get_subcolumn_meta_by_path(PathInData("k0")) != nullptr;
+            });
+            auto result = contended.get_future();
+            ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+            EXPECT_TRUE(result.get());
+            EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+        }
+
+        EXPECT_TRUE(lookup.get());
+        EXPECT_EQ(first.get().to_string(), injected.to_string());
+        EXPECT_EQ(second.get().to_string(), injected.to_string());
+        EXPECT_EQ(reads.load(), 2);
+    }
+    EXPECT_EQ(failed->healthy_status().to_string(), injected.to_string());
+    EXPECT_NE(failed->get_subcolumn_meta_by_path(PathInData("k0")), nullptr);
+    EXPECT_NE(failed->get_subcolumn_meta_by_path(PathInData("k1")), nullptr);
+    EXPECT_EQ(failed->get_subcolumn_meta_by_path(PathInData("k2")), nullptr);
+
+    ASSERT_TRUE(cache->get_column_reader(1, &cached, &reader_stats).ok());
     auto replacement = std::static_pointer_cast<VariantColumnReader>(cached);
     ASSERT_NE(failed, replacement);
-    ASSERT_TRUE(replacement->healthy_status().ok());
-    st = replacement->load_external_meta_once(&reader_stats, &io_ctx);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-    expect_recorded_reads_with_limiter("load_external_meta_once");
-    EXPECT_NE(replacement->get_subcolumn_meta_by_path(key_path), nullptr);
-    EXPECT_EQ(replacement->get_stats()->subcolumns_non_null_size.at("key0"), 123);
-
-    ASSERT_TRUE(replacement->load_external_meta_once(&reader_stats, &io_ctx).ok());
-    EXPECT_TRUE(recording_fr->records().empty());
-    EXPECT_FALSE(failed->healthy_status().ok());
-
-    bool has = false;
-    reset_recording("#has_prefix");
-    st = reader.has_prefix("key", &has, &reader_stats, &io_ctx);
-    ASSERT_TRUE(st.ok()) << st.to_json();
-    expect_recorded_reads_with_limiter("has_prefix");
-    EXPECT_TRUE(has);
+    ASSERT_TRUE(replacement->load_external_meta_once().ok());
+    EXPECT_TRUE(replacement->healthy_status().ok());
+    const auto& counts = replacement->get_stats()->subcolumns_non_null_size;
+    ASSERT_EQ(counts.size(), 4);
+    for (int i = 0; i < 4; ++i) {
+        const auto key = "k" + std::to_string(i);
+        EXPECT_NE(replacement->get_subcolumn_meta_by_path(PathInData(key)), nullptr);
+        EXPECT_EQ(counts.at(key), i + 1);
+    }
 }
 
 // End-to-end test: use ExternalColMetaUtil to write external ColumnMeta region + CMO

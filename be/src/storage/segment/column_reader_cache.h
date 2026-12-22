@@ -70,7 +70,7 @@ public:
                              OlapReaderStatistics* stats, const io::IOContext* io_ctx = nullptr);
 
     // A planner holding the root metadata lock passes the resolved footer ordinal
-    // (-1 for no inline leaf). Only callers without a lookup pass nullopt.
+    // (-1 for external lookup, -2 for nested groups only). Callers without a lookup pass nullopt.
     // Ordinals belong to this cache's segment footer and remain valid across root eviction.
     virtual Status get_path_column_reader(int32_t col_uid, PathInData relative_path,
                                           std::shared_ptr<ColumnReader>* column_reader,

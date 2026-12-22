@@ -247,7 +247,7 @@ Status SchemaScanOperatorX::get_block_impl(RuntimeState* state, Block* block, bo
         while (true) {
             RETURN_IF_CANCELLED(state);
 
-            if (local_state._data_dependency->is_blocked_by()) {
+            if (!local_state._data_dependency->ready()) {
                 break;
             }
             // get all slots from schema table.

@@ -2384,6 +2384,25 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     return Status::OK();
 }
 
+static bool contains_empty_struct(const DataTypePtr& type) {
+    const auto nested = remove_nullable(type);
+    switch (nested->get_primitive_type()) {
+    case TYPE_STRUCT: {
+        const auto& children = assert_cast<const DataTypeStruct&>(*nested).get_elements();
+        return children.empty() || std::ranges::any_of(children, contains_empty_struct);
+    }
+    case TYPE_ARRAY:
+        return contains_empty_struct(assert_cast<const DataTypeArray&>(*nested).get_nested_type());
+    case TYPE_MAP: {
+        const auto& map = assert_cast<const DataTypeMap&>(*nested);
+        return contains_empty_struct(map.get_key_type()) ||
+               contains_empty_struct(map.get_value_type());
+    }
+    default:
+        return false;
+    }
+}
+
 Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
     _data_reader.file_block_layout.clear();
     _data_reader.block_template.clear();
@@ -2401,6 +2420,16 @@ Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
 
         ColumnDefinition projected_field;
         RETURN_IF_ERROR(project_column_definition(*field, projection, &projected_field));
+        if (_format == FileFormat::ORC) {
+            // Block construction precedes reader open. ColumnStruct requires at least one child,
+            // while a pure COUNT(*) slot only needs to carry the surviving row count.
+            if (request.is_unused_count_star_placeholder(file_column_id)) {
+                projected_field.type = std::make_shared<DataTypeUInt8>();
+            } else if (contains_empty_struct(projected_field.type)) {
+                return Status::NotSupported("Cannot materialize empty ORC STRUCT in column {}",
+                                            field->name);
+            }
+        }
         _data_reader.file_block_layout[block_position.value()] = {
                 .file_column_id = file_column_id,
                 .name = projected_field.name,
@@ -2960,7 +2989,8 @@ bool NativeTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) 
     // must be enough for the upper MIN/MAX aggregate without evaluating default expressions or
     // virtual columns.
     return std::ranges::all_of(_data_reader.column_mapper->mappings(), [&](const auto& mapping) {
-        return mapping.file_local_id.has_value() &&
+        // BLOB mappings contain physical descriptors, so their MIN/MAX is not the FILE result.
+        return mapping.file_local_id.has_value() && !mapping.requires_blob_materialization &&
                mapping.virtual_column_type == TableVirtualColumnType::INVALID &&
                mapping.default_expr == nullptr && mapping.file_type != nullptr &&
                mapping.table_type != nullptr && _can_push_down_minmax_for_mapping(mapping);
@@ -3287,6 +3317,13 @@ Status NativeTableReader::_materialize_mapping_column(const ColumnMapping& mappi
                                                       Block* current_block, const size_t rows,
                                                       ColumnPtr* column,
                                                       bool take_projection_result) {
+    if (mapping.requires_blob_materialization) {
+        // Preserve the physical source until fill_virtual_columns(). The placeholder
+        // already has the public table type, so physical binary values never escape upstream.
+        *column = mapping.table_type->create_column_const_with_default_value(rows)
+                          ->convert_to_full_column_if_const();
+        return Status::OK();
+    }
     if (!mapping.is_trivial && mapping.file_local_id.has_value() &&
         !mapping.child_mappings.empty()) {
         DCHECK(mapping.projection != nullptr);
@@ -3917,11 +3954,11 @@ Status NativeTableReader::build_aggregate_projection(const ColumnMapping& mappin
     DORIS_CHECK(mapping.file_local_id.has_value());
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
     projection->children.clear();
-    projection->project_all_children = true;
+    projection->mode = ProjectionMode::FULL;
     if (mapping.child_mappings.empty()) {
         return Status::OK();
     }
-    projection->project_all_children = false;
+    projection->mode = ProjectionMode::PARTIAL;
     for (const auto& child_mapping : mapping.child_mappings) {
         if (!child_mapping.file_local_id.has_value()) {
             continue;
@@ -3943,7 +3980,7 @@ Status NativeTableReader::_insert_aggregate_projection_value(const LocalColumnIn
         nullable_column->get_null_map_data().push_back(0);
         return Status::OK();
     }
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         column->insert(value);
         return Status::OK();
     }

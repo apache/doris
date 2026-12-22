@@ -643,30 +643,19 @@ struct SubtractSecondMicrosecondImpl
 
 DECLARE_DATE_FUNCTIONS(DateDiffImpl, datediff, TYPE_INT, (ts0.daynr() - ts1.daynr()));
 
-// DECLARE_DATE_FUNCTIONS(TimeDiffImpl, timediff, DataTypeTime, ts0.datetime_diff_in_seconds(ts1));
-// Expands to below here because it use Time type which need some special deal.
 template <PrimitiveType DateType>
 struct TimeDiffImpl {
     static constexpr PrimitiveType ArgPType = DateType;
     static constexpr PrimitiveType IntervalPType = DateType;
     using ValueType = typename PrimitiveTypeTraits<DateType>::CppType;
     using ArgType = typename PrimitiveTypeTraits<DateType>::DataType::FieldType;
-    //TODO: remove V1 since FE already removed it.
-    static constexpr bool UsingTimev2 = is_date_v2_or_datetime_v2(DateType) ||
-                                        DateType == TYPE_TIMESTAMP_NS ||
-                                        DateType == TYPE_TIMESTAMPTZ;
     static constexpr PrimitiveType ReturnType = TYPE_TIMEV2;
 
     static constexpr auto name = "timediff";
     static inline DataTypeTimeV2::FieldType execute(const ArgType& t0, const ArgType& t1) {
         const auto& ts0 = reinterpret_cast<const ValueType&>(t0);
         const auto& ts1 = reinterpret_cast<const ValueType&>(t1);
-        if constexpr (UsingTimev2) {
-            int64_t diff_m = ts0.datetime_diff_in_microseconds(ts1);
-            return TimeValue::limit_with_bound(diff_m);
-        } else {
-            return TimeValue::from_seconds_with_limit(ts0.datetime_diff_in_seconds(ts1));
-        }
+        return TimeValue::limit_with_bound(ts0.datetime_diff_in_microseconds(ts1));
     }
 
     /// both non-virtual function. for compile-time function resolution for base template FunctionTimeDiff.

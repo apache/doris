@@ -20,7 +20,6 @@
 #include <brpc/controller.h>
 #include <bvar/latency_recorder.h>
 #include <fmt/format.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/HeartbeatService_types.h>
@@ -28,7 +27,6 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Planner_types.h>
-#include <gen_cpp/QueryPlanExtra_types.h>
 #include <gen_cpp/RuntimeProfile_types.h>
 #include <gen_cpp/Status_types.h>
 #include <gen_cpp/Types_types.h>
@@ -555,6 +553,10 @@ Status FragmentMgr::_get_or_create_query_ctx(const TPipelineFragmentParams& para
                         if (params.__isset.ai_resources) {
                             query_ctx->set_ai_resources(params.ai_resources);
                         }
+                        if (params.__isset.blob_read_resources) {
+                            RETURN_IF_ERROR(query_ctx->init_blob_read_resources(
+                                    params.blob_read_resources));
+                        }
 
                         RETURN_IF_ERROR(query_ctx->set_workload_group(workload_group_ptr));
 
@@ -1021,123 +1023,6 @@ void FragmentMgr::_check_brpc_available(const std::shared_ptr<PBackendService_St
 
 void FragmentMgr::debug(std::stringstream& ss) {}
 
-Status FragmentMgr::_build_external_scan_selected_columns(
-        const TPlanFragment& plan_fragment, const DescriptorTbl& desc_tbl,
-        std::vector<TScanColumnDesc>* selected_columns) {
-    // The memory scratch sink emits Arrow columns in output expression order, so the returned
-    // schema must use the same order to prevent positional column misbinding.
-    for (const auto& expr : plan_fragment.output_exprs) {
-        if (expr.nodes.empty() || expr.nodes[0].node_type != TExprNodeType::SLOT_REF) {
-            LOG(WARNING) << "output expr is not slot ref";
-            return Status::InvalidArgument("output expr is not slot ref");
-        }
-
-        const auto& slot_ref = expr.nodes[0].slot_ref;
-        if (desc_tbl.get_tuple_descriptor(slot_ref.tuple_id) == nullptr) {
-            LOG(WARNING) << "tuple descriptor is null. id: " << slot_ref.tuple_id;
-            return Status::InvalidArgument("tuple descriptor is null");
-        }
-        const auto* slot_desc = desc_tbl.get_slot_descriptor(slot_ref.slot_id);
-        if (slot_desc == nullptr) {
-            LOG(WARNING) << "slot descriptor is null. id: " << slot_ref.slot_id;
-            return Status::InvalidArgument("slot descriptor is null");
-        }
-
-        TScanColumnDesc column;
-        column.__set_name(slot_desc->col_name());
-        column.__set_type(to_thrift(slot_desc->type()->get_primitive_type()));
-        selected_columns->emplace_back(std::move(column));
-    }
-    return Status::OK();
-}
-
-/*
- * 1. resolve opaqued_query_plan to thrift structure
- * 2. build TPipelineFragmentParams
- */
-Status FragmentMgr::exec_external_plan_fragment(const TScanOpenParams& params,
-                                                const TQueryPlanInfo& t_query_plan_info,
-                                                const TUniqueId& query_id,
-                                                const TUniqueId& fragment_instance_id,
-                                                std::vector<TScanColumnDesc>* selected_columns) {
-    // set up desc tbl
-    DescriptorTbl* desc_tbl = nullptr;
-    ObjectPool obj_pool;
-    Status st = DescriptorTbl::create(&obj_pool, t_query_plan_info.desc_tbl, &desc_tbl);
-    if (!st.ok()) {
-        LOG(WARNING) << "open context error: extract DescriptorTbl failure";
-        std::stringstream msg;
-        msg << " create DescriptorTbl error, should not be modified after returned Doris FE "
-               "processed";
-        return Status::InvalidArgument(msg.str());
-    }
-    RETURN_IF_ERROR(_build_external_scan_selected_columns(t_query_plan_info.plan_fragment,
-                                                          *desc_tbl, selected_columns));
-
-    VLOG_QUERY << "BackendService execute open() query_id=" << print_id(query_id)
-               << ", fragment_instance_id=" << print_id(fragment_instance_id);
-    // assign the param used to execute PlanFragment
-    TPipelineFragmentParams exec_fragment_params;
-    exec_fragment_params.protocol_version = (PaloInternalServiceVersion::type)0;
-    exec_fragment_params.__set_is_simplified_param(false);
-    exec_fragment_params.__set_fragment(t_query_plan_info.plan_fragment);
-    exec_fragment_params.__set_desc_tbl(t_query_plan_info.desc_tbl);
-
-    // assign the param used for executing of PlanFragment-self
-    TPipelineInstanceParams fragment_exec_params;
-    exec_fragment_params.query_id = query_id;
-    fragment_exec_params.fragment_instance_id = fragment_instance_id;
-    exec_fragment_params.coord.hostname = "external";
-    std::map<::doris::TPlanNodeId, std::vector<TScanRangeParams>> per_node_scan_ranges;
-    std::vector<TScanRangeParams> scan_ranges;
-    std::vector<int64_t> tablet_ids = params.tablet_ids;
-    TNetworkAddress address;
-    address.hostname = BackendOptions::get_localhost();
-    address.port = doris::config::be_port;
-    std::map<int64_t, TTabletVersionInfo> tablet_info = t_query_plan_info.tablet_info;
-    for (auto tablet_id : params.tablet_ids) {
-        TPaloScanRange scan_range;
-        scan_range.db_name = params.database;
-        scan_range.table_name = params.table;
-        auto iter = tablet_info.find(tablet_id);
-        if (iter != tablet_info.end()) {
-            TTabletVersionInfo info = iter->second;
-            scan_range.tablet_id = tablet_id;
-            scan_range.version = std::to_string(info.version);
-            // Useless but it is required field in TPaloScanRange
-            scan_range.version_hash = "0";
-            scan_range.schema_hash = std::to_string(info.schema_hash);
-            scan_range.hosts.push_back(address);
-        } else {
-            std::stringstream msg;
-            msg << "tablet_id: " << tablet_id << " not found";
-            LOG(WARNING) << "tablet_id [ " << tablet_id << " ] not found";
-            return Status::NotFound(msg.str());
-        }
-        TScanRange doris_scan_range;
-        doris_scan_range.__set_palo_scan_range(scan_range);
-        TScanRangeParams scan_range_params;
-        scan_range_params.scan_range = doris_scan_range;
-        scan_ranges.push_back(scan_range_params);
-    }
-    per_node_scan_ranges.insert(std::make_pair((::doris::TPlanNodeId)0, scan_ranges));
-    fragment_exec_params.per_node_scan_ranges = per_node_scan_ranges;
-    exec_fragment_params.local_params.push_back(fragment_exec_params);
-    TQueryOptions query_options;
-    query_options.batch_size = params.batch_size;
-    query_options.execution_timeout = params.execution_timeout;
-    query_options.mem_limit = params.mem_limit;
-    query_options.__isset.mem_limit = params.__isset.mem_limit;
-    query_options.query_type = TQueryType::EXTERNAL;
-    query_options.be_exec_version = BeExecVersionManager::get_newest_version();
-    exec_fragment_params.__set_query_options(query_options);
-    VLOG_ROW << "external exec_plan_fragment "
-             << print_fragment_params_summary(exec_fragment_params);
-
-    TPipelineFragmentParamsList mocked;
-    return exec_plan_fragment(exec_fragment_params, QuerySource::EXTERNAL_CONNECTOR, mocked);
-}
-
 Status FragmentMgr::apply_filterv2(const PPublishFilterRequestV2* request,
                                    butil::IOBufAsZeroCopyInputStream* attach_data) {
     UniqueId queryid = request->query_id();
@@ -1365,6 +1250,15 @@ Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& gu
                 q_ctx->runtime_filter_mgr()->remove_filter(filter_id);
             }
             info = it->second;
+        }
+
+        // WAIT_FOR_DESTROY has drained the old recursive tasks. A rebuilt TopN has an empty
+        // heap, so a bound such as abs(k) < 1 from the previous round no longer has candidates
+        // to support it. Clear this source's bounds before preparing its new fragment.
+        for (const auto& node : info.params.fragment.plan.nodes) {
+            if (q_ctx->has_runtime_predicate(node.node_id)) {
+                q_ctx->get_runtime_predicate(node.node_id).reset_bounds();
+            }
         }
 
         auto context = std::make_shared<PipelineFragmentContext>(

@@ -54,6 +54,16 @@ log_error() {
     exit 1
 }
 
+# MySQL reads the credentials from the option file without putting them on the command line.
+MYSQL_CLIENT_OPTIONS=(-uroot)
+if [[ -n "${DORIS_MYSQL_DEFAULTS_FILE:-}" ]]; then
+    if [[ ! -f "$DORIS_MYSQL_DEFAULTS_FILE" || ! -r "$DORIS_MYSQL_DEFAULTS_FILE" ]]; then
+        log_error "DORIS_MYSQL_DEFAULTS_FILE must name a readable MySQL option file"
+    fi
+    MYSQL_CLIENT_OPTIONS=("--defaults-file=$DORIS_MYSQL_DEFAULTS_FILE")
+fi
+readonly -a MYSQL_CLIENT_OPTIONS
+
 # Check if the parameter is empty
 check_required_param() {
     local param_name="$1"
@@ -413,7 +423,7 @@ find_live_fe() {
         if [ "${fe_hosts[$i]}" = "$current_fe_ip" ] && [ "${fe_edit_log_ports[$i]}" = "$current_fe_port" ]; then
             continue
         fi
-        if mysql -uroot -P"${MYSQL_PORT}" -h"${fe_hosts[$i]}" --connect-timeout=2 \
+        if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${fe_hosts[$i]}" --connect-timeout=2 \
             -e "SHOW FRONTENDS" >/dev/null 2>&1; then
             live_fe_ip="${fe_hosts[$i]}"
             live_fe_port="${fe_edit_log_ports[$i]}"
@@ -449,7 +459,7 @@ node_alive() {
         frontends) port_column="EditLogPort" ;;
         backends) port_column="HeartbeatPort" ;;
     esac
-    output=$(mysql -uroot -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
+    output=$(mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"$1" --batch --connect-timeout=2 -e "SHOW $2" 2>/dev/null) || return 1
     awk -F'\t' -v host="$3" -v port="$4" -v port_column="$port_column" '
         NR == 1 { for (i = 1; i <= NF; i++) column[$i] = i; next }
         $column["Host"] == host && $column[port_column] == port { print $column["Alive"]; exit }' <<< "$output"
@@ -486,7 +496,7 @@ register_fe() {
                 helper_fe_port="$live_fe_port"
                 return
             fi
-            if mysql -uroot -P"${MYSQL_PORT}" -h"${live_fe_ip}" \
+            if mysql "${MYSQL_CLIENT_OPTIONS[@]}" -P"${MYSQL_PORT}" -h"${live_fe_ip}" \
                 -e "ALTER SYSTEM ADD FOLLOWER '${current_fe_ip}:${current_fe_port}'" 2>/dev/null; then
                 log_info "Successfully registered FE node"
                 helper_fe_ip="$live_fe_ip"
