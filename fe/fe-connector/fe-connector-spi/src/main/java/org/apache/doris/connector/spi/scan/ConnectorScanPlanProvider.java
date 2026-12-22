@@ -312,6 +312,11 @@ public interface ConnectorScanPlanProvider {
         return false;
     }
 
+    /** Opt into {@link ConnectorScanRange#getPartitionEnforcedConjuncts}. */
+    default boolean supportsPartitionEnforcedFilters() {
+        return false;
+    }
+
     /**
      * The number of DISTINCT native partitions among the just-planned scan ranges — the count the
      * connector's SDK actually resolved after ITS full manifest/residual/transform/bucket pruning.
