@@ -396,6 +396,10 @@ protected:
                  int filter_id = 0) {
         ASSERT_NO_FATAL_FAILURE(prepare_op(1, merging, remote, TPartitionType::UNPARTITIONED,
                                            offset, limit, projection, filter_type, filter_id));
+        init_mock_receiver(merging);
+    }
+
+    void init_mock_receiver(bool merging) {
         auto* state = _runtime_states[0].get();
         auto local_state = std::make_unique<MockExchangeSourceLocalState>(state, _op.get());
         _local_state = local_state.get();
@@ -825,6 +829,7 @@ TEST_P(ExchangeRuntimeFilterTypeTest, SkipsBlocksWithMatchingBitByDefault) {
     ASSERT_EQ(block.rows(), 1);
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
     ASSERT_TRUE(block.applied_runtime_filters().test(0));
+    EXPECT_GT(VExprContext::get_memory_usage(_local_state->_runtime_filter_conjuncts), 0);
 
     // Another node can bind this filter ID to a different probe. Exchange can skip once
     // the upstream target has evaluated it, even if the receiver would reject a row.
@@ -835,6 +840,7 @@ TEST_P(ExchangeRuntimeFilterTypeTest, SkipsBlocksWithMatchingBitByDefault) {
     ASSERT_EQ(block.rows(), 3);
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 1);
     EXPECT_EQ(block.get_by_position(1).column->get_int(2), 3);
+    EXPECT_EQ(VExprContext::get_memory_usage(_local_state->_runtime_filter_conjuncts), 0);
 
     ASSERT_TRUE(_local_state->close(state).ok());
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
@@ -1035,6 +1041,60 @@ TEST_F(ExchangeRuntimeFilterTest, PartitionTopNKeepsOnlyCommonFilters) {
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
     ASSERT_NE(skipped, nullptr);
     EXPECT_EQ(skipped->value(), 6);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, OnlyFullyCoveredFiltersSkipRowMask) {
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    auto second = _desc;
+    second.__set_filter_id(1);
+    second.__set_type(TRuntimeFilterType::MIN_MAX);
+    _op->_runtime_filter_descs.push_back(second);
+    ASSERT_NO_FATAL_FAILURE(init_mock_receiver(false));
+    auto* state = _runtime_states[0].get();
+    ASSERT_TRUE(_local_state->open(state).ok());
+    ASSERT_NO_FATAL_FAILURE(publish_filter({1}));
+    ASSERT_TRUE(
+            publish_exchange_filter(state, second, {2}, RuntimeFilterWrapper::State::READY).ok());
+
+    Block block;
+    bool eos = false;
+    feed({1, 2, 3});
+    _recvr->_block.set_applied_runtime_filters({3});
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    EXPECT_EQ(block.rows(), 3);
+    const auto& filters = _local_state->_runtime_filter_conjuncts;
+    ASSERT_EQ(filters.size(), 3); // IN, MAX and MIN
+    // The normal filter pass charges the row mask to the first context.
+    EXPECT_EQ(VExprContext::get_memory_usage(filters), 0);
+
+    block.clear_column_data();
+    feed({1, 2, 3});
+    _recvr->_block.set_applied_runtime_filters({1});
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
+    EXPECT_EQ(block.applied_runtime_filters().bits, 3);
+    EXPECT_GT(VExprContext::get_memory_usage(filters), 0);
+
+    ASSERT_TRUE(_local_state->close(state).ok());
+    check_already_applied_rows(*_local_state, 6);
+    auto* skipped = _local_state->custom_profile()->get_counter("RF1 AlreadyAppliedRows");
+    ASSERT_NE(skipped, nullptr);
+    EXPECT_EQ(skipped->value(), 3);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, MatchingBitDoesNotBypassUntrackedLocalFilter) {
+    ASSERT_NO_FATAL_FAILURE(init_op());
+    auto* state = _runtime_states[0].get();
+    ASSERT_TRUE(_local_state->open(state).ok());
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
+    feed({1, 2, 3});
+    _recvr->_block.set_applied_runtime_filters({1});
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, BitForFilterZeroDoesNotSkipFilterOne) {

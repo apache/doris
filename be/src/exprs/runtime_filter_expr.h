@@ -115,6 +115,9 @@ public:
         _dedup_component = component;
     }
 
+    bool is_already_applied(const Block& block) const;
+    void update_already_applied_rows(size_t rows) const;
+
     bool is_rf_wrapper() const override { return true; }
 
     ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override;

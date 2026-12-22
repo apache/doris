@@ -326,6 +326,10 @@ public:
     [[nodiscard]] static Status filter_block(const VExprContextSPtrs& expr_contexts, Block* block,
                                              size_t column_to_keep);
 
+    // All roots must be RuntimeFilterExpr. Keep static conjuncts in a separate pass.
+    [[nodiscard]] static Status filter_block_by_runtime_filters(const VExprContextSPtrs& filters,
+                                                                Block* block);
+
     [[nodiscard]] static Status execute_conjuncts(const VExprContextSPtrs& ctxs,
                                                   const std::vector<IColumn::Filter*>* filters,
                                                   bool accept_null, const Block* block,

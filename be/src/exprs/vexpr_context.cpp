@@ -27,6 +27,7 @@
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
@@ -36,6 +37,7 @@
 #include "exec/common/util.hpp"
 #include "exprs/function_context.h"
 #include "exprs/lambda_function/lambda_execution_context.h"
+#include "exprs/runtime_filter_expr.h"
 #include "exprs/vexpr.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
@@ -308,6 +310,25 @@ ZoneMapFilterResult VExprContext::evaluate_bloom_filter(const VExprContextSPtrs&
 
 bool VExprContext::all_expr_inverted_index_evaluated() {
     return _index_context->has_index_result_for_expr(_root.get());
+}
+
+Status VExprContext::filter_block_by_runtime_filters(const VExprContextSPtrs& filters,
+                                                     Block* block) {
+    const auto as_rf = [](const VExprContextSPtr& ctx) {
+        return assert_cast<const RuntimeFilterExpr*>(ctx->_root.get());
+    };
+    if (block->applied_runtime_filters().bits != 0 &&
+        std::ranges::all_of(
+                filters, [&](const auto& ctx) { return as_rf(ctx)->is_already_applied(*block); })) {
+        // Only account after checking every filter. A partial match is counted by execute_filter.
+        const auto rows = block->rows();
+        for (const auto& ctx : filters) {
+            ctx->_memory_usage = 0;
+            as_rf(ctx)->update_already_applied_rows(rows);
+        }
+        return Status::OK();
+    }
+    return filter_block(filters, block, block->columns());
 }
 
 Status VExprContext::filter_block(VExprContext* vexpr_ctx, Block* block) {
