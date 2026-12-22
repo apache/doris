@@ -123,6 +123,10 @@ suite("test_datasketches_quantiles_doubles_union_agg") {
     [updatable + body64, updatable + metadata512 + zero * 256 + ten * 192 + thousand * 64].each { value ->
         expectFailure("SELECT ds_quantiles_doubles_estimate(unhex('${value}'), 0.5)", "requires a Compact sketch")
     }
+    // Exact sketches retain every sample. A fabricated minimum must fail even at rank zero.
+    def wrongMin = header + n4 + zero + four + one + two + three + four
+    expectFailure("SELECT ds_quantiles_doubles_estimate(unhex('${wrongMin}'), 0)",
+                  "inconsistent exact sketch extrema")
     ["", "010308", exact + "00", exact.substring(0, 80), exact.replaceFirst("020308", "020307"),
      exact.replaceFirst("020308", "020208"), exact.replaceFirst("081A", "081B"),
      exact.replaceFirst("8000", "0300"), header + n4 + nan + four + one + two + three + four,

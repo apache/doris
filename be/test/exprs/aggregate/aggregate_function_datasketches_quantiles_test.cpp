@@ -20,8 +20,10 @@
 #include <limits>
 #include <optional>
 #include <quantiles_sketch.hpp>
+#include <string_view>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/config.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -31,6 +33,10 @@
 #include "exec/common/hash_table/hash.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/unaligned.h"
 
 namespace doris::quantiles_agg_test {
@@ -57,13 +63,13 @@ protected:
     }
 
     void add(AggregateDataPtr place, const std::string& bytes, double rank = 0.5,
-             bool inclusive = true) {
+             std::string_view criterion = "INCLUSIVE") {
         auto input = ColumnString::create();
         input->insert_data(bytes.data(), bytes.size());
         auto ranks = ColumnFloat64::create();
         ranks->insert_value(rank);
         auto criteria = ColumnString::create();
-        criteria->insert_data(inclusive ? "INCLUSIVE" : "EXCLUSIVE", 9);
+        criteria->insert_data(criterion.data(), criterion.size());
         const IColumn* columns[] = {input.get(), ranks.get(), criteria.get()};
         fn->add(place, columns, 0, arena);
     }
@@ -108,7 +114,7 @@ TEST_F(DataSketchesQuantilesTest, EmptyAndReset) {
     add(place, image(2, 0));
     EXPECT_FALSE(result(place));
     EXPECT_EQ(serialize(place), std::string("\x01\x00", 2));
-    add(place, image(128, 4), 0.5, false);
+    add(place, image(128, 4), 0.5, "EXCLUSIVE");
     fn->merge(place, empty.data(), arena);
     EXPECT_EQ(payload(serialize(place)).get_k(), 128);
     EXPECT_EQ(result(place), 3);
@@ -149,10 +155,10 @@ TEST_F(DataSketchesQuantilesTest, MixedPrecisionAcrossExchange) {
 
 TEST_F(DataSketchesQuantilesTest, EndpointsAndNativeRounding) {
     AggregateFunctionGuard state(fn.get());
-    for (bool inclusive : {true, false}) {
+    for (const auto* criterion : {"INCLUSIVE", "EXCLUSIVE"}) {
         for (double rank : {0.0, 1.0}) {
             fn->reset(state.data());
-            add(state.data(), image(2, 4), rank, inclusive);
+            add(state.data(), image(2, 4), rank, criterion);
             EXPECT_EQ(result(state.data()), rank == 0 ? 1 : 4);
         }
     }
@@ -180,6 +186,10 @@ TEST_F(DataSketchesQuantilesTest, RejectInvalidSketch) {
     auto invalid = good;
     invalid[3] |= 1;
     expect_invalid(invalid);
+    auto truncated = good.substr(0, 32);
+    unaligned_store<uint16_t>(truncated.data() + 4, 32768);
+    unaligned_store<uint64_t>(truncated.data() + 8, std::numeric_limits<uint64_t>::max());
+    expect_invalid(truncated);
     expect_invalid(good + "x");
     expect_invalid(image(2, 0) + "x");
     for (size_t offset : {16, 24, 32, 56}) {
@@ -196,7 +206,12 @@ TEST_F(DataSketchesQuantilesTest, RejectInvalidExchange) {
     add(place, image(128, 4));
     const auto good = serialize(place);
     const auto expect_invalid = [&](const std::string& bytes) {
-        EXPECT_THROW(restore(place, bytes), Exception);
+        try {
+            restore(place, bytes);
+            FAIL() << "expected corrupt aggregate state";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::CORRUPTION);
+        }
     };
     for (size_t i = 0; i < good.size(); ++i) {
         expect_invalid(good.substr(0, i));
@@ -218,6 +233,10 @@ TEST_F(DataSketchesQuantilesTest, RejectInvalidExchange) {
     invalid = good.substr(0, 2 + sizeof(double) + sizeof(uint32_t)) + image(128, 0);
     unaligned_store<uint32_t>(invalid.data() + 2 + sizeof(double), 8);
     expect_invalid(invalid);
+    invalid = good;
+    // Corrupt the recorded minimum inside an otherwise valid state envelope.
+    unaligned_store<double>(invalid.data() + 2 + sizeof(double) + sizeof(uint32_t) + 16, 0.0);
+    expect_invalid(invalid);
 }
 
 TEST_F(DataSketchesQuantilesTest, RejectMismatchedParameters) {
@@ -225,11 +244,122 @@ TEST_F(DataSketchesQuantilesTest, RejectMismatchedParameters) {
     AggregateFunctionGuard partial(fn.get());
     auto* place = state.data();
     add(place, image(128, 4));
-    add(partial.data(), image(2, 1), 0.5, false);
+    add(partial.data(), image(2, 1), 0.5, "EXCLUSIVE");
     EXPECT_THROW(fn->merge(place, partial.data(), arena), Exception);
     fn->reset(partial.data());
     add(partial.data(), image(2, 1), 0.9);
     EXPECT_THROW(fn->merge(place, partial.data(), arena), Exception);
+}
+
+TEST_F(DataSketchesQuantilesTest, ValidateExtremaAndOrdering) {
+    AggregateFunctionGuard state(fn.get());
+    auto* place = state.data();
+    const auto expect_invalid = [&](const std::string& bytes) {
+        EXPECT_THROW(add(place, bytes), Exception);
+    };
+    auto exact = image(128, 4);
+    for (size_t offset : {16, 24}) {
+        auto invalid = exact;
+        unaligned_store<double>(invalid.data() + offset, offset == 16 ? 0.0 : 100.0);
+        expect_invalid(invalid);
+    }
+    // Swap the two middle items. Only an unsorted base buffer may contain this order.
+    unaligned_store<double>(exact.data() + 40, 3.0);
+    unaligned_store<double>(exact.data() + 48, 2.0);
+    expect_invalid(exact);
+    exact[3] &= ~0x10;
+    add(place, exact);
+    EXPECT_EQ(result(place), 2);
+
+    // The two weight-2 samples need not include either recorded endpoint.
+    auto level = image(2, 4);
+    level[3] &= ~0x10;
+    unaligned_store<double>(level.data() + 32, 3.0);
+    unaligned_store<double>(level.data() + 40, 2.0);
+    expect_invalid(level);
+    unaligned_store<double>(level.data() + 32, 2.0);
+    unaligned_store<double>(level.data() + 40, 3.0);
+    add(place, level);
+    EXPECT_EQ(payload(serialize(place)).get_n(), 8);
+}
+
+TEST_F(DataSketchesQuantilesTest, SparseStateAndTemporaryView) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                    "QuantilesSparseState");
+    auto switch_tracker = SwitchThreadMemTrackerLimiter(tracker);
+    auto consumed = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    AggregateFunctionGuard state(fn.get());
+    auto* place = state.data();
+    const auto small = image(32768, 4);
+    const auto baseline = consumed();
+    add(place, small);
+    // A native reader reserves 512 KiB for this 4-item input.
+    EXPECT_LT(consumed() - baseline, 4096);
+    const auto saved = serialize(place);
+    fn->reset(place);
+    const auto before_restore = consumed();
+    restore(place, saved);
+    EXPECT_LT(consumed() - before_restore, 4096);
+    add(place, small);
+    EXPECT_EQ(payload(serialize(place)).get_n(), 8);
+    const auto before_result = consumed();
+    EXPECT_EQ(result(place), 2);
+    EXPECT_EQ(consumed(), before_result);
+    EXPECT_EQ(result(place), 2);
+}
+
+TEST_F(DataSketchesQuantilesTest, RejectInvalidParameters) {
+    AggregateFunctionGuard state(fn.get());
+    const auto bytes = image(128, 4);
+    EXPECT_THROW(add(state.data(), bytes, 1.5), Exception);
+    EXPECT_THROW(add(state.data(), bytes, std::numeric_limits<double>::quiet_NaN()), Exception);
+    EXPECT_THROW(add(state.data(), bytes, 0.5, "other"), Exception);
+    EXPECT_FALSE(result(state.data()));
+    EXPECT_THROW(AggregateFunctionSimpleFactory::instance().get(
+                         fn->get_name(), fn->get_argument_types(), nullptr, false,
+                         BeExecVersionManager::get_newest_version()),
+                 Exception);
+}
+
+TEST_F(DataSketchesQuantilesTest, RejectSampleCountOverflow) {
+    AggregateFunctionGuard state(fn.get());
+    auto bytes = image(2, 4);
+    // A single occupied level still contains two items at n = 2^63.
+    unaligned_store<uint64_t>(bytes.data() + 8, uint64_t {1} << 63);
+    add(state.data(), bytes);
+    EXPECT_THROW(add(state.data(), bytes), Exception);
+    EXPECT_EQ(payload(serialize(state.data())).get_n(), uint64_t {1} << 63);
+}
+
+TEST_F(DataSketchesQuantilesTest, PreserveAllocationFailure) {
+    AggregateFunctionGuard state(fn.get());
+    AggregateFunctionGuard empty(fn.get());
+    add(state.data(), image(128, 4));
+    const auto saved = serialize(state.data());
+    auto output = fn->get_return_type()->create_column();
+    output->reserve(1);
+    auto expect_failure = [&](auto operation) {
+        const auto old_probability = config::mem_alloc_fault_probability;
+        test::set_config(config::mem_alloc_fault_probability, 1.0);
+        ++enable_thread_catch_bad_alloc;
+        DEFER({
+            --enable_thread_catch_bad_alloc;
+            test::set_config(config::mem_alloc_fault_probability, old_probability);
+        });
+        try {
+            operation();
+            FAIL() << "expected allocation failure";
+        } catch (const Exception& e) {
+            EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
+        }
+    };
+    expect_failure([&] { restore(empty.data(), saved); });
+    expect_failure([&] { fn->merge(empty.data(), state.data(), arena); });
+    expect_failure([&] { fn->insert_result_into(state.data(), *output); });
+    EXPECT_EQ(result(state.data()), 2);
 }
 
 } // namespace doris::quantiles_agg_test

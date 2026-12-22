@@ -22,6 +22,7 @@
 #include <quantiles_sketch.hpp>
 
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
@@ -39,7 +40,41 @@ namespace {
 constexpr auto NAME = "datasketches_quantiles_doubles_union_agg";
 using Sketch = datasketches::quantiles_sketch<double, std::less<>, CustomStdAllocator<double>>;
 
-Sketch read_sketch(StringRef bytes) {
+void validate_items(const Sketch& sketch, bool base_sorted, int error_code) {
+    const double min = sketch.get_min_item();
+    const double max = sketch.get_max_item();
+    if (std::isnan(min) || std::isnan(max) || min > max) {
+        throw Exception(error_code, "{}: invalid sketch extrema", NAME);
+    }
+    // Exact inputs are replayed item by item on merge. A recorded endpoint
+    // absent from the items would be lost, e.g. [10, 20] claiming a minimum of 0.
+    // Compaction, on the other hand, can legitimately discard either endpoint.
+    const bool exact = !sketch.is_estimation_mode();
+    bool seen_min = false;
+    bool seen_max = false;
+    uint64_t previous_weight = 0;
+    double previous = 0;
+    // Use the raw iterator to reject NaNs before any sort.
+    for (const auto& [value, weight] : sketch) {
+        if (std::isnan(value) || value < min || value > max) {
+            throw Exception(error_code, "{}: invalid retained item", NAME);
+        }
+        if ((weight > 1 || base_sorted) && weight == previous_weight && value < previous) {
+            throw Exception(error_code, "{}: unsorted sketch level", NAME);
+        }
+        if (exact) {
+            seen_min |= value == min;
+            seen_max |= value == max;
+        }
+        previous = value;
+        previous_weight = weight;
+    }
+    if (exact && (!seen_min || !seen_max)) {
+        throw Exception(error_code, "{}: inconsistent exact sketch extrema", NAME);
+    }
+}
+
+Sketch read_sketch(StringRef bytes, int error_code) {
     constexpr uint8_t BIG_ENDIAN_FLAG = 1;
     constexpr uint8_t EMPTY = 4;
     constexpr uint8_t COMPACT = 8;
@@ -48,66 +83,47 @@ Sketch read_sketch(StringRef bytes) {
     constexpr size_t METADATA_SIZE = 32; // header, n, min, max
 
     if (bytes.size < HEADER_SIZE) {
-        throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: truncated sketch header", NAME);
+        throw Exception(error_code, "{}: truncated sketch header", NAME);
     }
     const auto* header = reinterpret_cast<const uint8_t*>(bytes.data);
     const uint8_t flags = header[3];
     if (header[0] > 2 || header[1] != 3 || (flags & BIG_ENDIAN_FLAG) || (flags & 0xe0)) {
-        throw Exception(ErrorCode::INVALID_ARGUMENT, "{} requires a little-endian SerVer 3 sketch",
-                        NAME);
+        throw Exception(error_code, "{} requires a little-endian SerVer 3 sketch", NAME);
     }
     if (!(flags & EMPTY)) {
         // The native reader also accepts Updatable images, but can read unused slots as samples.
         if (!(flags & COMPACT)) {
-            throw Exception(ErrorCode::INVALID_ARGUMENT, "{} requires a Compact sketch", NAME);
+            throw Exception(error_code, "{} requires a Compact sketch", NAME);
         }
         if (bytes.size < METADATA_SIZE) {
-            throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: truncated sketch metadata", NAME);
+            throw Exception(error_code, "{}: truncated sketch metadata", NAME);
         }
         // The reader reserves level buffers before checking all item bytes. Each occupied
         // level holds k doubles and the base buffer holds the remainder modulo 2k.
         const auto k = unaligned_load<uint16_t>(header + 4);
         const auto n = unaligned_load<uint64_t>(header + HEADER_SIZE);
         if (k == 0 || n == 0) {
-            throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid k or sample count", NAME);
+            throw Exception(error_code, "{}: invalid k or sample count", NAME);
         }
         const auto retained = n % (2 * k) + k * std::popcount(n / (2 * k));
         if (bytes.size != METADATA_SIZE + retained * sizeof(double)) {
-            throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: inconsistent sketch size", NAME);
+            throw Exception(error_code, "{}: inconsistent sketch size", NAME);
         }
     }
 
     try {
         auto sketch = Sketch::deserialize(bytes.data, bytes.size);
         if (bytes.size != sketch.get_serialized_size_bytes()) {
-            throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: inconsistent sketch size", NAME);
+            throw Exception(error_code, "{}: inconsistent sketch size", NAME);
         }
         if (!sketch.is_empty()) {
-            const double min = sketch.get_min_item();
-            const double max = sketch.get_max_item();
-            if (std::isnan(min) || std::isnan(max) || min > max) {
-                throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid sketch extrema", NAME);
-            }
-            // Iterate without creating a sorted view. Sorting NaNs violates strict weak ordering.
-            uint64_t previous_weight = 0;
-            double previous = 0;
-            for (const auto& [value, weight] : sketch) {
-                if (std::isnan(value) || value < min || value > max) {
-                    throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid retained item", NAME);
-                }
-                if ((weight > 1 || (flags & SORTED)) && weight == previous_weight &&
-                    value < previous) {
-                    throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: unsorted sketch level", NAME);
-                }
-                previous = value;
-                previous_weight = weight;
-            }
+            validate_items(sketch, flags & SORTED, error_code);
         }
         return sketch;
     } catch (const Exception&) {
         throw;
     } catch (const std::exception& e) {
-        throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid sketch: {}", NAME, e.what());
+        throw Exception(error_code, "{}: invalid sketch: {}", NAME, e.what());
     }
 }
 
@@ -117,10 +133,25 @@ struct QuantilesState {
     bool inclusive = true;
 
     template <typename Input>
+    void adopt(Input&& input) {
+        // deserialize() reserves 2*k doubles even for four samples at k=4096 (64 KiB).
+        // Copy a less-than-half-full base buffer to keep only the live items. All
+        // estimation-mode inputs have n >= 2*k and can keep their allocated levels.
+        if (input.get_n() < input.get_k()) {
+            sketch.emplace(input);
+        } else {
+            sketch.emplace(std::forward<Input>(input));
+        }
+    }
+
+    template <typename Input>
     void merge(Input&& input, double input_rank, bool input_inclusive) {
         if (!sketch) {
-            // Inherit k and all sample weights from the first non-empty input at this stage.
-            sketch.emplace(std::forward<Input>(input));
+            // The temporary sorted view used for output assumes a valid rank.
+            if (!std::isfinite(input_rank) || input_rank < 0 || input_rank > 1) {
+                throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid rank", NAME);
+            }
+            adopt(std::forward<Input>(input));
             rank = input_rank;
             inclusive = input_inclusive;
             return;
@@ -142,14 +173,15 @@ struct QuantilesState {
         if (rank == 1) {
             return sketch->get_max_item();
         }
-        return sketch->get_quantile(rank, inclusive);
+        // Keep the weighted view only for this lookup. get_quantile() on the sketch
+        // caches it until teardown and allocates the view before construction can throw.
+        return sketch->get_sorted_view().get_quantile(rank, inclusive);
     }
 };
 
 class AggregateFunctionQuantiles final
         : public IAggregateFunctionDataHelper<QuantilesState, AggregateFunctionQuantiles>,
-          public MultiExpression,
-          public NullableAggregateFunction {
+          public MultiExpression {
     static constexpr uint8_t VERSION = 1;
     static constexpr uint8_t HAS_SKETCH = 1;
     static constexpr uint8_t INCLUSIVE = 2;
@@ -160,6 +192,14 @@ public:
     String get_name() const override { return NAME; }
     DataTypePtr get_return_type() const override {
         return make_nullable(std::make_shared<DataTypeFloat64>());
+    }
+
+    void check_input_columns_type(const IColumn** columns) const override {
+        IAggregateFunction::check_input_columns_type(columns);
+        check_argument_column_type<ColumnFloat64>(columns[1]);
+        if (argument_types.size() == 3) {
+            check_argument_column_type<ColumnString>(columns[2]);
+        }
     }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
@@ -173,7 +213,7 @@ public:
             }
             column = &nullable->get_nested_column();
         }
-        auto input = read_sketch(column->get_data_at(row_num));
+        auto input = read_sketch(column->get_data_at(row_num), ErrorCode::INVALID_ARGUMENT);
         if (input.is_empty()) {
             return;
         }
@@ -181,8 +221,15 @@ public:
         const auto rank =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[1])
                         .get_element(row_num);
-        const bool inclusive = argument_types.size() == 2 ||
-                               columns[2]->get_data_at(row_num).to_string_view() == "INCLUSIVE";
+        bool inclusive = true;
+        if (argument_types.size() == 3) {
+            const auto criterion = columns[2]->get_data_at(row_num).to_string_view();
+            inclusive = criterion == "INCLUSIVE";
+            // An unknown criterion must not silently select exclusive search.
+            if (!inclusive && criterion != "EXCLUSIVE") {
+                throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid search criterion", NAME);
+            }
+        }
         data(place).merge(std::move(input), rank, inclusive);
     }
 
@@ -239,12 +286,12 @@ public:
         if (!std::isfinite(rank) || rank < 0 || rank > 1 || size != buf.remaining()) {
             throw Exception(ErrorCode::CORRUPTION, "{}: invalid rank or state size", NAME);
         }
-        auto sketch = read_sketch(buf.read(size));
+        auto sketch = read_sketch(buf.read(size), ErrorCode::CORRUPTION);
         if (sketch.is_empty()) {
             throw Exception(ErrorCode::CORRUPTION, "{}: expected non-empty sketch in state", NAME);
         }
         auto& state = data(place);
-        state.sketch.emplace(std::move(sketch));
+        state.adopt(std::move(sketch));
         state.rank = rank;
         state.inclusive = flags & INCLUSIVE;
     }
@@ -268,6 +315,10 @@ void register_aggregate_function_datasketches_quantiles_doubles_union_agg(
             NAME, [](const std::string& name, const DataTypes& argument_types, const DataTypePtr&,
                      bool result_is_nullable, const AggregateFunctionAttr& attr) {
                 assert_arity_range(name, argument_types, 2, 3);
+                if (!result_is_nullable) {
+                    throw Exception(ErrorCode::INTERNAL_ERROR, "{} requires a nullable result",
+                                    name);
+                }
                 return creator_without_type::create_ignore_nullable<AggregateFunctionQuantiles>(
                         argument_types, result_is_nullable, attr);
             });
