@@ -3753,15 +3753,16 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (!reader->has_zone_map()) {
+        if (!reader->has_page_zone_map()) {
             continue;
         }
-        const std::vector<ZoneMapPB>* page_zone_maps = nullptr;
+        const std::vector<ZoneMap>* page_zone_maps = nullptr;
         RETURN_IF_ERROR(reader->get_page_zone_maps(iter_opts, &page_zone_maps));
-        if (page_zone_maps == nullptr || page_zone_maps->empty()) {
+        if (page_zone_maps->empty()) {
             continue;
         }
-        auto data_type = _segment->get_data_type_of(*tablet_column, _schema->data_type(cid), _opts);
+        const auto data_type =
+                _segment->get_data_type_of(*tablet_column, _schema->data_type(cid), _opts);
 
         RowRanges column_ranges;
         ZoneMapEvalStats page_stats;
@@ -3774,10 +3775,8 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
             ZoneMapEvalContext ctx;
             ZoneMapEvalContext::SlotZoneMap slot_zone_map;
             slot_zone_map.data_type = data_type;
-            ZoneMap zone_map;
-            RETURN_IF_ERROR(
-                    ZoneMap::from_proto((*page_zone_maps)[page_index], data_type, zone_map));
-            slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
+            slot_zone_map.zone_map =
+                    std::shared_ptr<const ZoneMap>(reader, &(*page_zone_maps)[page_index]);
             ctx.slots.emplace(slot_index, std::move(slot_zone_map));
             const auto result = VExprContext::evaluate_zonemap_filter(slot_conjuncts, ctx);
             page_stats.merge_page_eval_stats(ctx.stats);

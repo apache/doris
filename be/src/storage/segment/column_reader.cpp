@@ -585,7 +585,8 @@ Status ColumnReader::healthy_status() const {
 }
 
 int64_t ColumnReader::get_metadata_size() const {
-    return sizeof(ColumnReader) + (_segment_zone_map ? _segment_zone_map->ByteSizeLong() : 0);
+    return sizeof(ColumnReader) +
+           (_segment_zone_map ? sizeof(ZoneMap) + _segment_zone_map->string_bytes() : 0);
 }
 
 #ifdef BE_TEST
@@ -593,7 +594,7 @@ int64_t ColumnReader::get_metadata_size() const {
 /// See UT case 'SegCompactionMoWTest.SegCompactionInterleaveWithBig_ooooOOoOooooooooO'
 /// be/test/olap/segcompaction_mow_test.cpp
 void ColumnReader::check_data_by_zone_map_for_test(const MutableColumnPtr& dst) const {
-    if (!_segment_zone_map) {
+    if (!has_segment_zone_map()) {
         return;
     }
 
@@ -618,8 +619,7 @@ void ColumnReader::check_data_by_zone_map_for_test(const MutableColumnPtr& dst) 
         return;
     }
 
-    ZoneMap zone_map;
-    THROW_IF_ERROR(ZoneMap::from_proto(*_segment_zone_map, _data_type, zone_map));
+    const auto& zone_map = get_segment_zone_map();
 
     // pass_all leaves min/max unset, so there is nothing to check the data against.
     if (zone_map.has_null || zone_map.pass_all) {
@@ -648,6 +648,15 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
         return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
     }
     RETURN_IF_ERROR(EncodingInfo::get(_type, meta->encoding(), &_encoding_info));
+    if (meta->has_segment_zone_map()) {
+        _segment_zone_map = std::make_unique<ZoneMap>();
+        RETURN_IF_ERROR(
+                ZoneMap::from_proto(meta->segment_zone_map(), _data_type, *_segment_zone_map));
+    }
+    if (meta->has_page_zone_map()) {
+        _zone_map_index = std::make_unique<ZoneMapIndexReader>(_file_reader, meta->page_zone_map(),
+                                                               _data_type);
+    }
 
     for (int i = 0; i < meta->indexes_size(); i++) {
         const auto& index_meta = meta->indexes(i);
@@ -659,10 +668,11 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
                     new OrdinalIndexReader(_file_reader, _num_rows, index_meta.ordinal_index()));
             break;
         case ZONE_MAP_INDEX:
-            _segment_zone_map =
-                    std::make_unique<ZoneMapPB>(index_meta.zone_map_index().segment_zone_map());
-            _zone_map_index.reset(new ZoneMapIndexReader(
-                    _file_reader, index_meta.zone_map_index().page_zone_maps()));
+            _segment_zone_map = std::make_unique<ZoneMap>();
+            RETURN_IF_ERROR(ZoneMap::from_proto(index_meta.zone_map_index().segment_zone_map(),
+                                                _data_type, *_segment_zone_map));
+            _zone_map_index = std::make_unique<ZoneMapIndexReader>(
+                    _file_reader, index_meta.zone_map_index().page_zone_maps(), _data_type);
             break;
         case BLOOM_FILTER_INDEX:
             _bloom_filter_index.reset(
@@ -766,12 +776,10 @@ Status ColumnReader::get_row_ranges_by_zone_map(
 }
 
 Status ColumnReader::next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) const {
-    if (_segment_zone_map == nullptr) {
+    if (!has_segment_zone_map()) {
         return Status::InternalError("segment zonemap not exist");
     }
-    // TODO: this work to get min/max value seems should only do once
-    ZoneMap zone_map;
-    RETURN_IF_ERROR(ZoneMap::from_proto(*_segment_zone_map, _data_type, zone_map));
+    const auto& zone_map = get_segment_zone_map();
 
     dst->reserve(*n);
     if (!zone_map.has_not_null) {
@@ -785,44 +793,20 @@ Status ColumnReader::next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) co
     return Status::OK();
 }
 
-Status ColumnReader::match_condition(const AndBlockColumnPredicate* col_predicates,
-                                     bool* matched) const {
-    *matched = true;
-    if (_zone_map_index == nullptr) {
-        return Status::OK();
-    }
-    ZoneMap zone_map;
-    RETURN_IF_ERROR(ZoneMap::from_proto(*_segment_zone_map, _data_type, zone_map));
-
-    *matched = _zone_map_match_condition(zone_map, col_predicates);
-    return Status::OK();
-}
-
-Status ConstantColumnReader::match_condition(const AndBlockColumnPredicate* col_predicates,
-                                             bool* matched) const {
-    ZoneMap zone_map;
-    zone_map.min_value = _value;
-    zone_map.max_value = _value;
-    // For example, a nullable column added after an old segment was written is all NULL in that
-    // segment. Marking both flags false means "no rows" and would incorrectly prune `IS NULL`.
-    zone_map.has_null = _value.is_null();
-    zone_map.has_not_null = !_value.is_null();
-    // evaluate_and returns false iff no value in [min, max] (i.e. the real constant) can satisfy
-    // the predicates; predicates that don't support zonemap conservatively return true.
-    *matched = col_predicates->evaluate_and(zone_map);
-    return Status::OK();
+bool ColumnReader::match_condition(const AndBlockColumnPredicate* col_predicates) const {
+    return !has_segment_zone_map() || _segment_zone_map->pass_all ||
+           col_predicates->evaluate_and(*_segment_zone_map);
 }
 
 Status ColumnReader::prune_predicates_by_zone_map(
         std::vector<std::shared_ptr<ColumnPredicate>>& predicates, const int column_id,
         bool* pruned) const {
     *pruned = false;
-    if (_zone_map_index == nullptr) {
+    if (!has_segment_zone_map()) {
         return Status::OK();
     }
 
-    ZoneMap zone_map;
-    RETURN_IF_ERROR(ZoneMap::from_proto(*_segment_zone_map, _data_type, zone_map));
+    const auto& zone_map = get_segment_zone_map();
     if (zone_map.pass_all) {
         return Status::OK();
     }
@@ -839,33 +823,21 @@ Status ColumnReader::prune_predicates_by_zone_map(
     return Status::OK();
 }
 
-bool ColumnReader::_zone_map_match_condition(const ZoneMap& zone_map,
-                                             const AndBlockColumnPredicate* col_predicates) const {
-    if (zone_map.pass_all) {
-        return true;
-    }
-
-    return col_predicates->evaluate_and(zone_map);
-}
-
 Status ColumnReader::_get_filtered_pages(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
         std::vector<uint32_t>* page_indexes, const ColumnIteratorOptions& iter_opts) {
     RETURN_IF_ERROR(_load_zone_map_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
 
-    const std::vector<ZoneMapPB>& zone_maps = _zone_map_index->page_zone_maps();
     size_t page_size = _zone_map_index->num_pages();
     for (size_t i = 0; i < page_size; ++i) {
-        segment_v2::ZoneMap zone_map;
-        RETURN_IF_ERROR(ZoneMap::from_proto(zone_maps[i], _data_type, zone_map));
-        // from_proto also sets pass_all when the zone map it parsed is invalid.
+        const auto& zone_map = _zone_map_index->get_zone_map(i);
         if (zone_map.pass_all) {
             page_indexes->push_back(cast_set<uint32_t>(i));
-        } else if (_zone_map_match_condition(zone_map, col_predicates)) {
+        } else if (col_predicates->evaluate_and(zone_map)) {
             bool should_read = true;
             if (delete_predicates != nullptr) {
-                for (auto del_pred : *delete_predicates) {
+                for (const auto& del_pred : *delete_predicates) {
                     // TODO: Both `min_value` and `max_value` should be 0 or neither should be 0.
                     //  So nullable only need to judge once.
                     if (del_pred->evaluate_del(zone_map)) {
@@ -958,24 +930,8 @@ Status ColumnReader::_load_zone_map_index(bool use_page_cache, bool kept_in_memo
     return Status::OK();
 }
 
-Status ColumnReader::get_segment_zone_map(segment_v2::ZoneMap* zone_map) const {
-    DORIS_CHECK(zone_map != nullptr);
-    DORIS_CHECK(_segment_zone_map != nullptr);
-    return ZoneMap::from_proto(*_segment_zone_map, _data_type, *zone_map);
-}
-
-Status ConstantColumnReader::get_segment_zone_map(segment_v2::ZoneMap* zone_map) const {
-    zone_map->min_value = _value;
-    zone_map->max_value = _value;
-    // Keep the same all-NULL semantics as match_condition; for example, expression zonemap
-    // evaluation of `added_nullable_col IS NULL` must retain every row in an old segment.
-    zone_map->has_null = _value.is_null();
-    zone_map->has_not_null = !_value.is_null();
-    return Status::OK();
-}
-
 Status ColumnReader::get_page_zone_maps(const ColumnIteratorOptions& iter_opts,
-                                        const std::vector<ZoneMapPB>** zone_maps) {
+                                        const std::vector<ZoneMap>** zone_maps) {
     DORIS_CHECK(zone_maps != nullptr);
     if (_zone_map_index == nullptr) {
         *zone_maps = nullptr;
@@ -3447,7 +3403,7 @@ Status FileColumnIterator::get_row_ranges_by_zone_map(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
         RowRanges* row_ranges) {
-    if (_reader->has_zone_map()) {
+    if (_reader->has_page_zone_map()) {
         RETURN_IF_ERROR(_reader->get_row_ranges_by_zone_map(col_predicates, delete_predicates,
                                                             row_ranges, _opts));
     }

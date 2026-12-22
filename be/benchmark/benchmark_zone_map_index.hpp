@@ -116,7 +116,7 @@ std::unique_ptr<ZoneMapIndexWriter> make_writer() {
         dtype = DataTypeFactory::instance().create_data_type(TYPE_VARCHAR, false, 0, 0, 64);
     }
     std::unique_ptr<ZoneMapIndexWriter> w;
-    (void)ZoneMapIndexWriter::create(dtype, col.get(), w);
+    (void)ZoneMapIndexWriter::create(dtype, col.get(), w, ZoneMapFormat::LEGACY);
     return w;
 }
 

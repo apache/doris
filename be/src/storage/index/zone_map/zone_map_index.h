@@ -45,6 +45,13 @@ struct IOContext;
 
 namespace segment_v2 {
 
+enum class ZoneMapFormat {
+    // V2 and V3 segments serialize min/max as strings in each ZoneMapPB.
+    LEGACY,
+    // V4 segments store min/max in the column's binary storage representation.
+    V4,
+};
+
 struct ZoneMap {
     // min value of zone
     doris::Field min_value;
@@ -68,6 +75,8 @@ struct ZoneMap {
 
     bool has_nan = false;
 
+    size_t string_bytes() const;
+
     void to_proto(ZoneMapPB* dst, const DataTypePtr& data_type) const {
         if (pass_all || !has_not_null) {
             dst->set_min("");
@@ -86,12 +95,14 @@ struct ZoneMap {
 
     static Status from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_type,
                              ZoneMap& zone_map_info);
+    static Status from_proto(const SegmentZoneMapPB& zone_map, const DataTypePtr& data_type,
+                             ZoneMap& zone_map_info);
 };
 
 class ZoneMapIndexWriter {
 public:
     static Status create(DataTypePtr data_type, const TabletColumn* column,
-                         std::unique_ptr<ZoneMapIndexWriter>& res);
+                         std::unique_ptr<ZoneMapIndexWriter>& res, ZoneMapFormat format);
 
     ZoneMapIndexWriter() = default;
 
@@ -104,7 +115,8 @@ public:
     // mark the end of one data page so that we can finalize the corresponding zone map
     virtual Status flush() = 0;
 
-    virtual Status finish(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) = 0;
+    virtual Status finish_legacy(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) = 0;
+    virtual Status finish(io::FileWriter* file_writer, ColumnMetaPB* meta) = 0;
 
     virtual void modify_index_before_flush(ZoneMap& zone_map) = 0;
 
@@ -113,17 +125,15 @@ public:
     virtual void invalid_page_zone_map() = 0;
 };
 
-// Zone map index is represented by an IndexedColumn with ordinal index.
-// The IndexedColumn stores serialized ZoneMapPB for each data page.
-// It also create and store the segment-level zone map in the index meta so that
-// reader can prune an entire segment without reading pages.
+// Legacy writers use an indexed column of ZoneMapPBs. V4 writes one PageZoneMapPB
+// per column and stores the segment bounds inline in ColumnMetaPB.
 template <PrimitiveType Type>
 class TypedZoneMapIndexWriter final : public ZoneMapIndexWriter {
 public:
     using ValType = std::conditional_t<
             is_string_type(Type), StringRef,
             typename StorageTypeTraits<primitive_type_to_storage_field_type(Type)>::StorageType>;
-    explicit TypedZoneMapIndexWriter(DataTypePtr&& data_type);
+    explicit TypedZoneMapIndexWriter(DataTypePtr&& data_type, ZoneMapFormat format);
 
     void add_values(const uint8_t* values, size_t count) override;
 
@@ -132,7 +142,8 @@ public:
     // mark the end of one data page so that we can finalize the corresponding zone map
     Status flush() override;
 
-    Status finish(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) override;
+    Status finish_legacy(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) override;
+    Status finish(io::FileWriter* file_writer, ColumnMetaPB* meta) override;
 
     void modify_index_before_flush(ZoneMap& zone_map) override;
 
@@ -170,17 +181,25 @@ private:
     std::string _page_max_storage;
 
     // serialized ZoneMapPB for each data page
-    std::vector<std::string> _values;
+    std::vector<std::string> _legacy_values;
+    const ZoneMapFormat _format;
+    PageZoneMapPB _page_zone_maps;
     uint64_t _estimated_size = 0;
 };
 
 class ZoneMapIndexReader : public MetadataAdder<ZoneMapIndexReader> {
 public:
-    explicit ZoneMapIndexReader(io::FileReaderSPtr file_reader,
-                                const IndexedColumnMetaPB& page_zone_maps)
-            : _file_reader(std::move(file_reader)) {
-        _page_zone_maps_meta.reset(new IndexedColumnMetaPB(page_zone_maps));
-    }
+    ZoneMapIndexReader(io::FileReaderSPtr file_reader, const IndexedColumnMetaPB& page_zone_maps,
+                       DataTypePtr data_type)
+            : _file_reader(std::move(file_reader)),
+              _legacy_page_zone_maps_meta(std::make_unique<IndexedColumnMetaPB>(page_zone_maps)),
+              _data_type(std::move(data_type)) {}
+
+    ZoneMapIndexReader(io::FileReaderSPtr file_reader, const PagePointerPB& page_zone_map,
+                       DataTypePtr data_type)
+            : _file_reader(std::move(file_reader)),
+              _page_zone_map_pointer(std::make_unique<PagePointerPB>(page_zone_map)),
+              _data_type(std::move(data_type)) {}
 
     virtual ~ZoneMapIndexReader();
 
@@ -189,23 +208,31 @@ public:
                 OlapReaderStatistics* index_load_stats = nullptr,
                 const io::IOContext* io_ctx = nullptr);
 
-    const std::vector<ZoneMapPB>& page_zone_maps() const { return _page_zone_maps; }
-
+    const std::vector<ZoneMap>& page_zone_maps() const { return _page_zone_maps; }
     size_t num_pages() const { return _page_zone_maps.size(); }
+    const ZoneMap& get_zone_map(size_t page_id) const {
+        DCHECK_LT(page_id, _page_zone_maps.size());
+        return _page_zone_maps[page_id];
+    }
 
 private:
-    Status _load(bool use_page_cache, bool kept_in_memory, std::unique_ptr<IndexedColumnMetaPB>,
-                 OlapReaderStatistics* index_load_stats, const io::IOContext* io_ctx);
+    Status _load_legacy(bool use_page_cache, bool kept_in_memory,
+                        std::unique_ptr<IndexedColumnMetaPB>,
+                        OlapReaderStatistics* index_load_stats, const io::IOContext* io_ctx);
 
+    Status _load(bool use_page_cache, bool kept_in_memory, OlapReaderStatistics* stats,
+                 const io::IOContext* io_ctx);
     int64_t get_metadata_size() const override;
 
 private:
     DorisCallOnce<Status> _load_once;
     // TODO: yyq, we shoud remove file_reader from here.
     io::FileReaderSPtr _file_reader;
-    std::unique_ptr<IndexedColumnMetaPB> _page_zone_maps_meta;
-    std::vector<ZoneMapPB> _page_zone_maps;
-    int64_t _pb_meta_size {0};
+    std::unique_ptr<IndexedColumnMetaPB> _legacy_page_zone_maps_meta;
+    std::unique_ptr<PagePointerPB> _page_zone_map_pointer;
+    DataTypePtr _data_type;
+    std::vector<ZoneMap> _page_zone_maps;
+    int64_t _page_zone_maps_size {0};
 };
 
 } // namespace segment_v2
