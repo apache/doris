@@ -29,6 +29,7 @@ header:
     - "be/src/env/env_posix.cpp"
     - "**/clucene/**"
     - "**/apache-orc/**"
+    - "contrib/ipnsort/**"
     - "**/glibc-compatibility/**"
     - "**/gutil/**"
     - "**/go.sum"
