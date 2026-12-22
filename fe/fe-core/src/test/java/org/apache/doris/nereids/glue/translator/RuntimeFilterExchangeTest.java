@@ -23,6 +23,7 @@ import org.apache.doris.nereids.processor.post.PlanPostProcessor;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
 import org.apache.doris.nereids.processor.post.RuntimeFilterGenerator;
+import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -148,6 +149,42 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
                 .anyMatch(filter -> !(filter.getTargetExpression() instanceof Slot)
                         && filter.getExchangeTargets().values().stream().anyMatch(Slot.class::isInstance)));
         plan.checkExchangeBindings();
+    }
+
+    @Test
+    void testNotInOptionBindsExchangeInputBelowAggregate() {
+        SessionVariable session = connectContext.getSessionVariable();
+        int phase = session.aggPhase;
+        boolean bucketed = session.enableBucketedHashAgg;
+        int rule = ExpressionRuleType.IN_PREDICATE_EXTRACT_NON_CONSTANT.type();
+        boolean disabled = session.getDisableNereidsExpressionRules().get(rule);
+        try {
+            session.aggPhase = 1;
+            // Keep the shuffle below the one-phase aggregate.
+            session.enableBucketedHashAgg = false;
+            // Keep y inside NOT IN so the option is translated by visitNot.
+            session.getDisableNereidsExpressionRules().set(rule);
+            TranslatedPlan plan = translate("select y, g from (select y, g from"
+                    + " (select lo_custkey + 1 as y, lo_partkey as g from lineorder) t group by y, g) u"
+                    + " join [shuffle] customer on c_custkey = cast(2 not in (y, 5) as int)");
+            ExchangeTarget lower = plan.exchangeTargets().stream()
+                    .filter(target -> target.exchange.getChild(0) instanceof ScanNode)
+                    .findFirst().orElseThrow();
+            // The aggregate reuses y's ExprId but assigns it a different output slot.
+            SlotDescriptor input = lower.exchange.getTupleIds().stream()
+                    .flatMap(tuple -> plan.context.getTupleDesc(tuple).getSlots().stream())
+                    .filter(slot -> "y".equals(slot.getLabel())).findFirst().orElseThrow();
+            List<TExprNode> nodes = lower.filter.planId_to_target_expr.get(lower.exchange.getId().asInt()).nodes;
+            Assertions.assertTrue(nodes.stream().anyMatch(node -> node.isSetInPredicate()
+                    && node.in_predicate.is_not_in));
+            TExprNode option = nodes.stream().filter(TExprNode::isSetSlotRef).findFirst().orElseThrow();
+            Assertions.assertEquals(input.getId().asInt(), option.slot_ref.slot_id);
+            plan.checkExchangeBindings();
+        } finally {
+            session.getDisableNereidsExpressionRules().set(rule, disabled);
+            session.enableBucketedHashAgg = bucketed;
+            session.aggPhase = phase;
+        }
     }
 
     @Test
