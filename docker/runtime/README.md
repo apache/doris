@@ -21,16 +21,14 @@ under the License.
 
 The default base uses Ubuntu 26.04 LTS. A second build entry point uses Red Hat
 Universal Base Image (UBI) 9 Minimal. Both bases contain the packages needed by
-the FE, BE, MS and Broker entry points, one maintained JDK, and rebuilt
-`doris-debug` / `dorisctl` binaries.
+the FE, BE and MS entry points, one maintained JDK, and rebuilt `doris-debug` / `dorisctl` binaries.
 Development packages, kernel headers, Python 2 and general profiling tools are
-not included. The `doris-compose/` build path uses the same Ubuntu package-update
-policy with its own runtime tools. The legacy all-in-one build is described by
-[`all-in-one/Dockerfile`](all-in-one/Dockerfile).
+not included. The `all-in-one/` and `doris-compose/` build paths use the same package-update
+policy with their own runtime tools.
 
 ## Build from a release archive
 
-Run from the checkout root, or invoke the scripts by absolute path:
+Run from any directory in the checkout:
 
 ```bash
 # Ubuntu 26.04
@@ -41,17 +39,20 @@ bash docker/runtime/docker-build-ubi9.sh -v 4.1.5
 
 The script downloads the archive and its SHA512 checksum over HTTPS, verifies
 the archive before extracting it, builds the base, and passes that same base
-image to each component build. A checksum failure stops the build. The host
+image to each component build. A checksum failure stops the build. A download
+that stays below 1 KiB/s for 60 seconds is retried and continues the partial
+`.part` file, also in a later run. The host
 needs Docker with BuildKit, Bash, curl, tar, and either sha512sum or shasum.
 
 The default working directories are `output/runtime-images/ubuntu26.04/` and
-`output/runtime-images/ubi9/`. Each build removes its temporary context on
-exit and retains the downloaded archive and image inspection JSON in its
-working directory. Ubuntu output tags use `doris.fe:<version>`,
-`doris.be:<version>`, `doris.ms:<version>` and `doris.broker:<version>`. MS
-and Broker are built independently when the archive contains `ms/` and
-`extensions/apache_hdfs_broker/`, respectively. UBI tags append `-ubi9`, for
-example `doris.be:4.1.5-ubi9`, so both image families can coexist.
+`output/runtime-images/ubi9/`. Extracted build
+contexts are temporary and are removed on exit; source resource directories
+are not modified. The downloaded archive and component image inspection JSON
+are retained there; each inspection record is named after its image, for
+example `doris.be-4.1.5-arm64.image.json`. Output tags remain `doris.fe:<version>`,
+`doris.be:<version>` and `doris.ms:<version>`. Releases without MS build only
+FE and BE. UBI tags append `-ubi9`, for example `doris.be:4.1.5-ubi9`, so
+building both distributions does not overwrite either image family.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -83,8 +84,8 @@ The build script keeps the previous Java selection: Doris 3.x and newer use
 Java 17; older releases use Java 8. The base tags are
 `apache/doris:base-8.0-ubuntu26.04-jdk17` and
 `apache/doris:base-8.0-ubuntu26.04-jdk8`; the UBI equivalents replace
-`ubuntu26.04` with `ubi9`. Each image contains only the selected JDK, at
-`/usr/lib/jvm/java`, with a compatibility
+`ubuntu26.04` with `ubi9`. Each image
+contains only the selected JDK, at `/usr/lib/jvm/java`, with a compatibility
 link at `/usr/lib/jvm/jdk-17` or `/usr/lib/jvm/jdk-8`.
 
 Build a base independently:
@@ -119,7 +120,6 @@ docker build --build-arg BASE_IMAGE=apache/doris:base-8.0-ubuntu26.04-jdk17 \
 
 For manual component builds, extract the release under
 `<role>/resource/<arch>/apache-doris-<version>-bin-<release-arch>/<role>`.
-For Broker, use `extensions/apache_hdfs_broker` in place of the final `<role>`.
 For example:
 
 ```bash
@@ -131,6 +131,49 @@ docker build --build-arg DORIS_VERSION=4.1.5 \
 Manual builds default to Java 17. For an older release, build the Java 8 base
 and pass `JAVA_VERSION=8` or its explicit `BASE_IMAGE` to the component build.
 Do not use `--pull` on a component build that consumes a locally built base.
+
+## Credentials for standalone FE and BE registration
+
+When starting a fresh cluster with secure initialization, set
+`initial_root_password` in the leader's `fe.conf` to the MySQL native password hash
+of the provisioned root password. Mount a read-only MySQL option file into the
+standalone FE and BE containers and set `DORIS_MYSQL_DEFAULTS_FILE` to its path
+inside each container. The runtime user must be able to read the file.
+
+```ini
+[client]
+user=root
+password=<provisioned password>
+```
+
+The standalone entry points use this file for SQL readiness checks, follower
+and BE registration, and BE initialization SQL. Leave the option unset to
+retain passwordless root for clusters that already permit it.
+
+## Credentials for Kubernetes node registration
+
+For a new cluster, supply the same management login to the Operator and to
+all FE and BE Pods. For example, set `spec.authSecret` to the name of a
+Kubernetes basic-auth Secret with `username` set to `root` and a nonempty
+`password`. The entrypoints read the files in `/etc/basic_auth` before
+starting. These files take precedence over `USER` and `PASSWD`.
+
+When FE-0 starts without metadata and finds no existing cluster, it uses
+that root password to prepare the MySQL native hash in its private copy of
+`fe.conf`. An explicit `initial_root_password` takes precedence. Supply the
+matching login password in the Secret. Joining and restarting FEs leave
+stored passwords unchanged. Updating the Secret alone does not rotate them.
+
+Without a root password, a new FE still restricts empty-password root to
+local initialization. Connect over MySQL TCP to `127.0.0.1` inside FE-0,
+set a nonempty root password and update the management login before retrying
+registration. To use a dedicated account, create it and grant `NODE_PRIV`
+before switching credentials. Its password never initializes root.
+
+Pods can still join older clusters that permit passwordless root. A rejected
+management login stops registration. The MySQL retry reads regular option
+files and skips the implicit `.mylogin.cnf`. Keep required connection options
+in `.my.cnf` or a system option file.
 
 ## Runtime changes
 
@@ -144,9 +187,102 @@ Do not use `--pull` on a component build that consumes a locally built base.
 - The runtime does not contain gdb, perf, BCC, iperf3, patchelf, vim, development
   headers or Python 2. Use a separate diagnostic container when needed.
 - FE images omit Arthas and its bundled dependencies.
-- Both operator tools remain at `/opt/apache-doris/`. They are compiled from
-  the pinned doris-operator source with the updated Go toolchain, x/net and edwards25519;
-  Operator debug mode and compute-group discovery retain their commands.
+- Both operator tools remain at `/opt/apache-doris/`. The runtime base builds
+  them from the pinned doris-operator source. For `dorisctl preflight`, use the
+  standalone CLI from the Operator release that matches the target CRDs and
+  controller.
+
+## Running FE and BE with docker run or docker compose
+
+Without Kubernetes, the FE and BE images start through `init_fe.sh` and
+`entry_point.sh`, which register the node from `FE_SERVERS`, `FE_ID` and
+`BE_ADDR`. When these addresses are host names, such as compose service names,
+the cluster runs in FQDN mode, and no container IP has to be pinned.
+`FE_CONFIG_EXTRA`, `BE_CONFIG_EXTRA` and `FE_HEAP` set configuration from the
+environment. For a three-FE, three-BE compose file and its details, see
+[docker-compose-demo/build-cluster](docker-compose-demo/build-cluster/README.md).
+
+## Running FE, BE and Meta Service without root
+
+The standalone FE, BE and MS images run as `doris` (`10001:10001`) by default.
+The MS image also runs Recycler under this identity. Build arguments
+`DORIS_UID` and `DORIS_GID` accept unused decimal IDs in the base image
+from 1 through 4294967294. The build scripts validate them before downloading
+the archive. An omitted argument uses 10001. Image-owned configuration,
+logs, metadata and storage directories are writable by this user. The SQL
+administrator account is independent of the operating-system user. The image
+provides `/etc/krb5.conf` as a link into the writable Doris configuration
+directory, so Operator-mounted Kerberos configuration does not require writes
+to `/etc` at startup.
+
+Both `docker-build.sh` and `docker-build-ubi9.sh` forward `DORIS_UID` and `DORIS_GID` environment
+variables to all three image builds. Use the same IDs in the image and the
+Kubernetes configuration, and keep them stable across releases.
+
+For Kubernetes, configure each component's Pod security context, for example:
+
+```yaml
+runAsNonRoot: true
+runAsUser: 10001
+runAsGroup: 10001
+fsGroup: 10001
+seccompProfile:
+  type: RuntimeDefault
+```
+
+Use the container security context to set `privileged: false`,
+`allowPrivilegeEscalation: false` and drop all capabilities. With Doris Operator,
+set BE `enableWorkloadGroup`
+to `false` and `skipDefaultSystemInit` to `true` to avoid privileged cgroup
+setup and the default system init container. Check the generated Pod to
+confirm these settings; custom init containers must also be omitted.
+
+With Operator 26.0.1, these settings are available without changing the
+Operator. For a `DorisCluster`, set `feSpec.securityContext` and
+`beSpec.securityContext`, and the corresponding `containerSecurityContext`
+fields. For a `DorisDisaggregatedCluster`, configure `metaService`, `feSpec`
+and every `computeGroups` entry. Set `skipDefaultSystemInit: true` and
+`enableWorkloadGroup: false` on each BE/compute group when using Operator
+26.0.1. With an Operator release that supports `systemInitMode`, prepare
+the nodes and choose `NodePrepared` to retain the BE startup checks. The
+Workload Group switch controls OS-level CPU setup. Query admission and
+memory controls remain available.
+
+The disaggregated FE and BE entrypoints copy their projected primary
+configuration before applying cloud settings. FE preserves an explicitly
+configured FQDN mode and defaults to enabling it when the projected file
+omits it. On restart, the entrypoints replace their cloud assignments in
+the writable working copy.
+
+For MS, `doris_cloud.conf` from a ConfigMap is copied into a writable file
+before applying `FDB_ENDPOINT`. Without that environment variable, the
+configured `fdb_cluster` is preserved. The same entrypoint supports the
+packaged default (Meta Service and Recycler) or explicit `--meta-service`
+and `--recycler` arguments. FoundationDB and object storage are external
+dependencies with their own container-user and storage requirements.
+
+New volumes still need to be writable: image ownership does not override a
+mounted volume's permissions. Validate the actual StorageClass with a fresh
+PVC. A successful deployment with local-path storage is not proof that every
+CSI driver supports the same permissions. The non-root configuration can be
+validated in a namespace enforcing the Kubernetes `restricted` Pod Security
+Standard; a storage provisioner's infrastructure is managed separately.
+
+Skipping system initialization does not tune the host. Doris recommends
+`vm.max_map_count >= 2000000`, disabled swap and a sufficient file-descriptor
+limit. A non-root image cannot change these host settings. Operator versions
+that set `SKIP_CHECK_ULIMIT=true` bypass startup checks, but this does not
+remove the underlying kernel limits or their effects under load. Persistent
+volumes must be writable by the configured UID/GID; `fsGroup` requires volume
+driver support. Existing root-owned data needs its permissions prepared
+separately. Custom log, cache, Kerberos and keytab paths must also be readable
+or writable as required by Doris. A read-only container root filesystem is
+not implied by running without root.
+
+Without a writable, delegated CPU cgroup, Workload Group CPU weights and CPU
+hard limits are unavailable. Leave `doris_cgroup_cpu_path` unset in this mode.
+Other Workload Group controls, including query admission and memory limits,
+remain available; Kubernetes container CPU limits continue to apply.
 
 ## MySQL TLS certificates
 
@@ -183,12 +319,13 @@ APT uses HTTPS and package signature verification. The base build upgrades APT
 first, upgrades all retained packages, and checks the minimum APT and OpenSSL
 patch versions for each supported Ubuntu release. The installer supports an
 explicit Ubuntu 22.04/Jammy override as well as the 26.04 default. When using
-Jammy, override the Ubuntu and JDK inputs together; for compose, override
-`JDK_IMAGE`. UBI uses a separate `microdnf` installer, updates
+Jammy, override the Ubuntu and JDK inputs together; for all-in-one or compose,
+override its Temurin input. UBI uses a separate `microdnf` installer, updates
 retained RPMs, and enables only the public UBI BaseOS and AppStream repositories.
 The UBI installer restores the zoneinfo files removed from the minimal image,
 which BE needs at startup. Its inventory records RPM epoch, version, release
-and architecture.
+and architecture. Cache
+cleanup alone does not apply security patches.
 
 Refresh the pinned inputs regularly and rebuild the base with
 `--pull --no-cache`; then rebuild every component against it. Rebuilding a
