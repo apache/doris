@@ -36,6 +36,19 @@ suite("test_agg_state_merge_empty_input") {
         """)
     }
 
+    // DISTINCT adds keyed deduplication stages before the final scalar MERGE.
+    order_qt_distinct """
+        SELECT /*+ SET_VAR(agg_phase=4) */
+            count(distinct number % 2), sum_merge(sum_state(number))
+        FROM numbers("number" = "4")
+    """
+    order_qt_distinct_empty """
+        SELECT /*+ SET_VAR(agg_phase=4) */
+            count(distinct number % 2), sum_merge(sum_state(number))
+        FROM numbers("number" = "4")
+        WHERE number * number = 2
+    """
+
     order_qt_grouped """
         SELECT number % 2, sum_merge(sum_state(number)), count_merge(count_state(number))
         FROM numbers("number" = "4")

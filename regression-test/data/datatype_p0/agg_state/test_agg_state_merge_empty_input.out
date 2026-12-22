@@ -11,6 +11,12 @@
 -- !zero_2 --
 0	1
 
+-- !distinct --
+2	6
+
+-- !distinct_empty --
+0	\N
+
 -- !grouped --
 0	2	2
 1	4	2
