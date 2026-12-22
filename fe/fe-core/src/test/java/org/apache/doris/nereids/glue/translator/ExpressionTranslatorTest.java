@@ -55,6 +55,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TypeOf;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -306,6 +307,23 @@ public class ExpressionTranslatorTest {
                 && node.getStringLiteral().getValue().equals("varchar(10)")));
         Assertions.assertFalse(thriftNodes.stream().anyMatch(node -> node.isSetFn()
                 && node.getFn().getName().getFunctionName().equalsIgnoreCase("typeof")));
+
+        Substring wideSubstring = new Substring(
+                new VarcharLiteral("abc"), new IntegerLiteral(1), new IntegerLiteral(40000));
+        ShortCircuitIf guardedWideTypeOf = new ShortCircuitIf(
+                guard, new TypeOf(wideSubstring), new StringLiteral("fallback"));
+        ShortCircuitIf normalizedWide = (ShortCircuitIf) new ExpressionNormalization()
+                .rewrite(guardedWideTypeOf, rewriteContext);
+        Assertions.assertInstanceOf(TypeOf.class, normalizedWide.child(1));
+        FunctionCallExpr translatedWide = (FunctionCallExpr) ExpressionTranslator.translate(
+                normalizedWide, translatorContext);
+        Assertions.assertEquals("varchar(40000)",
+                ((org.apache.doris.analysis.StringLiteral) translatedWide.getChild(1)).getValue());
+
+        ShortCircuitIf unwrappedWide = new ShortCircuitIf(
+                BooleanLiteral.TRUE, new TypeOf(wideSubstring), new StringLiteral("fallback"));
+        Assertions.assertEquals(new StringLiteral("varchar(40000)"),
+                new ExpressionNormalization().rewrite(unwrappedWide, rewriteContext));
     }
 
     @Test

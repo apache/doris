@@ -848,8 +848,12 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         return new StringLiteral(GlobalVariable.version);
     }
 
+    @Override
     public Expression visitTypeOf(TypeOf typeOf, ExpressionRewriteContext context) {
-        return new StringLiteral(TypeOf.typeName(typeOf.child().getDataType()));
+        if (!RewriteTypeOf.canRewrite(typeOf)) {
+            return typeOf;
+        }
+        return RewriteTypeOf.rewrite(typeOf);
     }
 
     @Override

@@ -17,12 +17,24 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.generator.TableGeneratingFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TypeOf;
+import org.apache.doris.nereids.trees.expressions.functions.window.WindowFunction;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.typecoercion.TypeCheckResult;
+import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
 
@@ -35,9 +47,54 @@ public class RewriteTypeOf implements ExpressionPatternRuleFactory {
     @Override
     public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
         return ImmutableList.of(
-                matchesType(TypeOf.class).then(typeOf ->
-                        new StringLiteral(TypeOf.typeName(typeOf.child().getDataType())))
+                matchesType(TypeOf.class)
+                        .when(RewriteTypeOf::canRewrite)
+                        .then(RewriteTypeOf::rewrite)
                         .toRule(ExpressionRuleType.REWRITE_TYPE_OF)
         );
+    }
+
+    /** Return true when lowering typeof cannot hide unresolved or plan-level expressions. */
+    public static boolean canRewrite(TypeOf typeOf) {
+        Expression child = typeOf.child();
+        return !child.hasUnbound() && !child.containsType(
+                AggregateFunction.class,
+                WindowExpression.class,
+                WindowFunction.class,
+                TableGeneratingFunction.class,
+                GroupingScalarFunction.class,
+                SubqueryExpr.class);
+    }
+
+    /** Validate nested casts within a typeof argument before erasing the subtree. */
+    public static void validateCasts(Expression expression) {
+        if (expression instanceof Cast) {
+            Cast cast = (Cast) expression;
+            Cast converted = cast;
+            if (cast.child().getDataType() instanceof AggStateType
+                    && cast.getDataType() instanceof AggStateType
+                    && CheckCast.checkWithLooseAggState(
+                            cast.child().getDataType(), cast.getDataType(),
+                            SessionVariable.enableStrictCast())) {
+                converted = ConvertAggStateCast.convert(cast);
+            }
+            CheckCast.validate(converted);
+            validateCasts(converted.child());
+            return;
+        }
+        for (Expression child : expression.children()) {
+            validateCasts(child);
+        }
+    }
+
+    /** Validate a typeof call and lower it to its static type-name literal. */
+    public static StringLiteral rewrite(TypeOf typeOf) {
+        Expression child = typeOf.child();
+        TypeCheckResult typeCheckResult = child.checkInputDataTypes();
+        if (typeCheckResult.failed()) {
+            throw new AnalysisException(typeCheckResult.getMessage());
+        }
+        validateCasts(child);
+        return new StringLiteral(TypeOf.typeName(child.getDataType()));
     }
 }

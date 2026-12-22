@@ -679,10 +679,12 @@ public class InsertUtils {
     public static ExpressionAnalyzer buildExprAnalyzer(Plan plan, CascadesContext analyzeContext) {
         return new ExpressionAnalyzer(plan, new Scope(ImmutableList.of()),
             analyzeContext, false, false) {
+            private int typeOfDepth = 0;
+
             @Override
             public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
                 Expression expr = super.visitCast(cast, context);
-                if (expr instanceof Cast) {
+                if (typeOfDepth == 0 && expr instanceof Cast) {
                     if (expr.child(0).getDataType() instanceof AggStateType) {
                         expr = ConvertAggStateCast.convert((Cast) expr);
                     } else {
@@ -694,7 +696,19 @@ public class InsertUtils {
 
             @Override
             public Expression visitUnboundFunction(UnboundFunction unboundFunction, ExpressionRewriteContext context) {
-                Expression expr = super.visitUnboundFunction(unboundFunction, context);
+                boolean isTypeOf = Strings.isNullOrEmpty(unboundFunction.getDbName())
+                        && "typeof".equalsIgnoreCase(unboundFunction.getName());
+                if (isTypeOf) {
+                    typeOfDepth++;
+                }
+                Expression expr;
+                try {
+                    expr = super.visitUnboundFunction(unboundFunction, context);
+                } finally {
+                    if (isTypeOf) {
+                        typeOfDepth--;
+                    }
+                }
                 if (expr instanceof UnboundFunction) {
                     throw new IllegalStateException("Can not analyze function " + unboundFunction.getName());
                 }

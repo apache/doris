@@ -151,7 +151,7 @@ public class VariantLoadParseInjectionTest extends TestWithFeService {
             }
         }
         Assertions.assertTrue(typeOfFunctions.isEmpty(), fixture.evidence());
-        Assertions.assertTrue(stringLiterals.stream().anyMatch(literal -> literal.getValue().equals("varchar(65533)")),
+        Assertions.assertTrue(stringLiterals.stream().anyMatch(literal -> literal.getValue().equals("varchar")),
                 fixture.evidence());
         assertParseInjection(fixture, InputShape.TYPEOF_MAPPING, true);
     }

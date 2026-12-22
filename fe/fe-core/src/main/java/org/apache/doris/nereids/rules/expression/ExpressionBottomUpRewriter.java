@@ -23,6 +23,7 @@ import org.apache.doris.nereids.pattern.ExpressionPatternTraverseListeners.Combi
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.functions.RequiresShortCircuitEvaluation;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.TypeOf;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -76,10 +77,11 @@ public class ExpressionBottomUpRewriter implements ExpressionRewriteRule<Express
             Expression afterRewrite = expression;
             try {
                 Expression beforeRewrite;
-                if (expression instanceof RequiresShortCircuitEvaluation) {
+                if (expression instanceof RequiresShortCircuitEvaluation || expression instanceof TypeOf) {
                     // A bottom-up walk evaluates constant children before the control-flow expression can
-                    // select its branch. Keep guarded branches opaque here; the matching rule may replace
-                    // the control-flow expression with its selected branch, which is then rewritten below.
+                    // select its branch or before typeof reads its analyzed argument type. Keep those
+                    // children opaque here; the matching rule may replace the node with its selected
+                    // branch or result below.
                     afterRewrite = expression;
                 } else if (expression instanceof SessionVarGuardExpr) {
                     try (AutoCloseSessionVariable auto = new AutoCloseSessionVariable(
@@ -102,9 +104,11 @@ public class ExpressionBottomUpRewriter implements ExpressionRewriteRule<Express
                     changed = applied.isPresent();
                     if (changed) {
                         afterRewrite = applied.get();
-                        // ensure children are rewritten
-                        afterRewrite = rewriteChildren(
-                                afterRewrite, context, currentBatch, rules, listeners);
+                        if (!(afterRewrite instanceof TypeOf)) {
+                            // ensure children are rewritten
+                            afterRewrite = rewriteChildren(
+                                    afterRewrite, context, currentBatch, rules, listeners);
+                        }
                     }
                     rewriteTimes++;
                 } while (changed && rewriteTimes < 100 && rules.hasCurrentAndChildrenRules(beforeRewrite));
