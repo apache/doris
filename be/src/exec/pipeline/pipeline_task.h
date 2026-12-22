@@ -70,7 +70,8 @@ public:
     virtual std::weak_ptr<PipelineFragmentContext>& fragment_context() { return _fragment_context; }
 
     int get_thread_id(int num_threads) const {
-        return _thread_id == -1 ? _thread_id : _thread_id % num_threads;
+        const int thread_id = _thread_id.load();
+        return thread_id == -1 ? thread_id : thread_id % num_threads;
     }
 
     virtual PipelineTask& set_thread_id(int thread_id) {
@@ -91,10 +92,7 @@ public:
                        : nullptr;
     }
 
-    /**
-     * Pipeline task is blockable means it will be blocked in the next run. So we should put it into
-     * the blocking task scheduler.
-     */
+    // Reads operator state. Only the worker holding the execution right may call this.
     virtual bool is_blockable() const;
 
     /**
@@ -126,6 +124,12 @@ public:
     int task_id() const { return _index; };
     virtual bool is_finalized() const { return _exec_state == State::FINALIZED; }
 
+    // Called once per submission or dequeue. Returning true consumes this queue entry.
+    virtual bool skip_if_terminal() {
+        const auto state = _exec_state.load();
+        return state == State::FINISHED || state == State::FINALIZED;
+    }
+
     void set_wake_up_early(PipelineId wake_by = -1) {
         _wake_up_early = true;
         _wake_by = wake_by;
@@ -152,12 +156,18 @@ public:
     }
     int get_queue_level() const { return _queue_level.load(std::memory_order_relaxed); }
 
-    void put_in_runnable_queue() {
-        _schedule_time++;
-        _wait_worker_watcher.start();
-    }
+    void put_in_runnable_queue() { _wait_worker_watcher.start(); }
 
-    void pop_out_runnable_queue() { _wait_worker_watcher.stop(); }
+    void pop_out_runnable_queue() {
+        _wait_worker_watcher.stop();
+        // A late wake can overlap close(). Only the queue touches the stopwatch.
+        // RevokableTask has no profile of its own.
+        if (_task_profile) {
+            ++_schedule_time;
+            COUNTER_SET(_schedule_counts, _schedule_time);
+            COUNTER_SET(_wait_worker_timer, _wait_worker_watcher.elapsed_time());
+        }
+    }
 
     bool is_running() { return _running.load(); }
     virtual bool set_running(bool running) {
@@ -189,7 +199,7 @@ public:
 
 protected:
     // Only used for RevokableTask
-    PipelineTask() : _index(0) {}
+    explicit PipelineTask(bool blockable_hint) : _index(0), _blockable_hint(blockable_hint) {}
 
 private:
     friend class HybridTaskScheduler;
@@ -197,8 +207,6 @@ private:
 
     bool _is_blocked_by(Dependency* dep);
     void wake_up();
-
-    void _stop_accepting_submit();
 
     // Whether this task is blocked before execution (FE 2-phase commit trigger, runtime filters)
     bool _wait_to_start();
@@ -209,7 +217,6 @@ private:
 
     Status _extract_dependencies();
     void _init_profile();
-    void _fresh_profile_counter();
     Status _open();
     Status _prepare();
 
@@ -224,8 +231,8 @@ private:
     PipelinePtr _pipeline;
     bool _opened;
     RuntimeState* _state = nullptr;
-    int _thread_id = -1;
-    uint32_t _schedule_time = 0;
+    // A dependency can enqueue the task while a revocation worker changes its affinity.
+    std::atomic<int> _thread_id {-1};
     std::unique_ptr<Block> _block;
 
     std::weak_ptr<PipelineFragmentContext> _fragment_context;
@@ -245,6 +252,7 @@ private:
     RuntimeProfile::Counter* _sink_timer = nullptr;
     RuntimeProfile::Counter* _close_timer = nullptr;
     RuntimeProfile::Counter* _schedule_counts = nullptr;
+    int64_t _schedule_time = 0;
     MonotonicStopWatch _wait_worker_watcher;
     RuntimeProfile::Counter* _wait_worker_timer = nullptr;
     // TODO we should calculate the time between when really runnable and runnable
@@ -288,10 +296,8 @@ private:
     // A notification may run synchronously inside unblock_all_dependencies().
     // wake_up() must not take this lock.
     std::mutex _dependency_lifecycle_lock;
-    // Serialize operator access during normal submission with terminal close/finalize.
-    // Dependency callbacks only need the atomic gate to request scheduling.
-    std::mutex _blockable_check_lock;
-    std::atomic<bool> _accept_submit {true};
+    // Submitters can race with execution. Use the last worker's answer only for routing.
+    std::atomic<bool> _blockable_hint {false};
 
     std::atomic<bool> _running {false};
     std::atomic<bool> _eos {false};

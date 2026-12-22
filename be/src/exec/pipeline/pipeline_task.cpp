@@ -265,11 +265,6 @@ void PipelineTask::_init_profile() {
             ADD_COUNTER(_task_profile, profile::MEMORY_RESERVE_FAILED_TIMES, TUnit::UNIT);
 }
 
-void PipelineTask::_fresh_profile_counter() {
-    COUNTER_SET(_schedule_counts, (int64_t)_schedule_time);
-    COUNTER_SET(_wait_worker_timer, (int64_t)_wait_worker_watcher.elapsed_time());
-}
-
 Status PipelineTask::_open() {
     SCOPED_TIMER(_task_profile->total_time_counter());
     SCOPED_CPU_TIMER(_task_cpu_timer);
@@ -326,11 +321,6 @@ bool PipelineTask::_is_pending_finish() {
 }
 
 bool PipelineTask::is_blockable() const {
-    // Before task starting, we should make sure
-    // 1. Execution dependency is ready (which is controlled by FE 2-phase commit)
-    // 2. Runtime filter dependencies are ready
-    // 3. All tablets are loaded into local storage
-
     if (_state->enable_fuzzy_blockable_task()) {
         if ((_schedule_time + _task_idx) % 2 == 0) {
             return true;
@@ -340,11 +330,6 @@ bool PipelineTask::is_blockable() const {
     return std::ranges::any_of(_operators,
                                [&](OperatorPtr op) -> bool { return op->is_blockable(_state); }) ||
            _sink->is_blockable(_state);
-}
-
-void PipelineTask::_stop_accepting_submit() {
-    std::unique_lock<std::mutex> lock(_blockable_check_lock);
-    _accept_submit = false;
 }
 
 bool PipelineTask::_is_blocked() {
@@ -928,7 +913,6 @@ Status PipelineTask::finalize() {
         return Status::OK();
     }
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(fragment->get_query_ctx()->query_mem_tracker());
-    _stop_accepting_submit();
     // Serialize teardown with forced unblocking.
     std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
     RETURN_IF_ERROR(_state_transition(State::FINALIZED));
@@ -943,9 +927,6 @@ Status PipelineTask::finalize() {
 }
 
 Status PipelineTask::close(Status exec_status, bool close_sink) {
-    if (close_sink) {
-        _stop_accepting_submit();
-    }
     int64_t close_ns = 0;
     Status s;
     {
@@ -967,7 +948,6 @@ Status PipelineTask::close(Status exec_status, bool close_sink) {
 
     if (close_sink && _opened) {
         _task_profile->add_info_string("WakeUpEarly", std::to_string(_wake_up_early.load()));
-        _fresh_profile_counter();
     }
 
     if (close_sink) {
@@ -1104,12 +1084,9 @@ Status PipelineTask::revoke_memory(const std::shared_ptr<SpillContext>& spill_co
 }
 
 void PipelineTask::wake_up() {
-    if (!_accept_submit) {
-        return;
-    }
     if (auto fragment = _fragment_context.lock()) {
         auto* query = fragment->get_query_ctx();
-        auto status = query->get_pipe_exec_scheduler()->submit_woken(shared_from_this());
+        auto status = query->get_pipe_exec_scheduler()->submit(shared_from_this());
         if (!status.ok()) {
             query->cancel(status);
         }

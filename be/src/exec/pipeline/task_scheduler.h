@@ -48,9 +48,6 @@ public:
 
     virtual Status submit(PipelineTaskSPtr task);
 
-    // Called by dependency producers, which do not own the task's operator state.
-    virtual Status submit_woken(PipelineTaskSPtr task) { return submit(std::move(task)); }
-
     virtual Status start();
 
     virtual void stop();
@@ -68,19 +65,23 @@ protected:
 private:
     friend class HybridTaskScheduler;
 
-    TaskScheduler(int core_num, std::string name, std::shared_ptr<CgroupCpuCtl> cgroup_cpu_ctl)
+    enum class Type { SIMPLE, BLOCKING, HYBRID };
+
+    TaskScheduler(Type type, int core_num, std::string name,
+                  std::shared_ptr<CgroupCpuCtl> cgroup_cpu_ctl)
             : _name(std::move(name)),
               _num_threads(core_num),
+              _type(type),
               _task_queue(core_num),
               _cgroup_cpu_ctl(cgroup_cpu_ctl) {
         LOG(INFO) << "TaskScheduler " << _name << " created with " << core_num << " threads.";
     }
-    TaskScheduler() : _num_threads(0), _task_queue(0) {}
+    TaskScheduler() : _num_threads(0), _type(Type::HYBRID), _task_queue(0) {}
+
+    const Type _type;
     std::unique_ptr<ThreadPool> _fix_thread_pool;
 
     MultiCoreTaskQueue _task_queue;
-    // Only the simple worker pool in HybridTaskScheduler forwards blocking work.
-    TaskScheduler* _blocking_target = nullptr;
     std::weak_ptr<CgroupCpuCtl> _cgroup_cpu_ctl;
 
     void _do_work(int index);
@@ -90,11 +91,10 @@ class HybridTaskScheduler MOCK_REMOVE(final) : public TaskScheduler {
 public:
     HybridTaskScheduler(int exec_thread_num, int blocking_exec_thread_num, std::string name,
                         std::shared_ptr<CgroupCpuCtl> cgroup_cpu_ctl)
-            : _blocking_scheduler(blocking_exec_thread_num, name + "_blocking_scheduler",
-                                  cgroup_cpu_ctl),
-              _simple_scheduler(exec_thread_num, name + "_simple_scheduler", cgroup_cpu_ctl) {
-        _simple_scheduler._blocking_target = &_blocking_scheduler;
-    }
+            : _blocking_scheduler(Type::BLOCKING, blocking_exec_thread_num,
+                                  name + "_blocking_scheduler", cgroup_cpu_ctl),
+              _simple_scheduler(Type::SIMPLE, exec_thread_num, name + "_simple_scheduler",
+                                cgroup_cpu_ctl) {}
     ~HybridTaskScheduler() override {
         DCHECK(_blocking_scheduler._shutdown)
                 << _blocking_scheduler._name << ": " << _blocking_scheduler._shutdown << " "
@@ -105,10 +105,6 @@ public:
     }
 
     Status submit(PipelineTaskSPtr task) override;
-
-    Status submit_woken(PipelineTaskSPtr task) override {
-        return _simple_scheduler.submit(std::move(task));
-    }
 
     Status start() override;
 

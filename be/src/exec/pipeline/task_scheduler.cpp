@@ -29,7 +29,6 @@
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -111,7 +110,8 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        if (task->is_finalized()) {
+        // A queued wake-up can outlive close() on the previous worker.
+        if (task->skip_if_terminal()) {
             task->set_running(false);
             continue;
         }
@@ -154,11 +154,12 @@ void TaskScheduler::_do_work(int index) {
 
         // Main logics of execution
         try {
-            // A dependency notification only enqueues. Check dynamic operator state
-            // (e.g. a spill during the wait) here, after acquiring the execution right.
-            if (_blocking_target && task->_exec_state == PipelineTask::State::BLOCKED &&
-                task->is_blockable()) {
-                status = _blocking_target->submit(task);
+            // Only the running worker can inspect operators. A spill may have changed
+            // the answer since submission. The blocking pool can run either kind of task.
+            const bool blockable = task->is_blockable();
+            task->_blockable_hint = blockable;
+            if (_type == Type::SIMPLE && blockable) {
+                status = fragment_context->get_query_ctx()->get_pipe_exec_scheduler()->submit(task);
                 continue;
             }
             ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = task->execute(&done), status);
@@ -186,19 +187,11 @@ void TaskScheduler::stop() {
 }
 
 Status HybridTaskScheduler::submit(PipelineTaskSPtr task) {
-    bool blockable = false;
-    {
-        std::unique_lock<std::mutex> blockable_check_lock(task->_blockable_check_lock);
-        if (!task->_accept_submit) {
-            return Status::OK();
-        }
-        blockable = task->is_blockable();
+    if (task->skip_if_terminal()) {
+        return Status::OK();
     }
-    if (blockable) {
-        return _blocking_scheduler.submit(task);
-    } else {
-        return _simple_scheduler.submit(task);
-    }
+    auto& scheduler = task->_blockable_hint ? _blocking_scheduler : _simple_scheduler;
+    return scheduler.submit(std::move(task));
 }
 
 Status HybridTaskScheduler::start() {

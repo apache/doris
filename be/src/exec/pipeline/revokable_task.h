@@ -35,7 +35,9 @@ class PipelineFragmentContext;
 class RevokableTask : public PipelineTask {
 public:
     RevokableTask(PipelineTaskSPtr task, std::shared_ptr<SpillContext> spill_context)
-            : _task(std::move(task)), _spill_context(std::move(spill_context)) {}
+            : PipelineTask(/*blockable_hint=*/true),
+              _task(std::move(task)),
+              _spill_context(std::move(spill_context)) {}
 
     ~RevokableTask() override = default;
 
@@ -51,6 +53,16 @@ public:
 
     bool is_finalized() const override { return _task->is_finalized(); }
 
+    bool skip_if_terminal() override {
+        if (!_task->skip_if_terminal()) {
+            return false;
+        }
+        // The underlying task finished before we could run do_revoke_memory().
+        // Its share of the spill must still complete so the query can resume.
+        _spill_context->on_task_finished();
+        return true;
+    }
+
     std::weak_ptr<PipelineFragmentContext>& fragment_context() override {
         return _task->fragment_context();
     }
@@ -63,7 +75,6 @@ public:
 
     Status execute(bool* done) override { return _task->do_revoke_memory(_spill_context); }
 
-    // Use blockable to make sure the task will be submiited to the blockable task queue and can be revoked when necessary.
     bool is_blockable() const override { return true; }
 
 private:

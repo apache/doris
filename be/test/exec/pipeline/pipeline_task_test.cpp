@@ -158,6 +158,12 @@ public:
         thread_context()->thread_mem_tracker_mgr = std::move(_thread_mem_tracker_mgr);
     }
 
+    static void expect_empty_queues(const HybridTaskScheduler& scheduler) {
+        for (const auto* pool : {&scheduler._simple_scheduler, &scheduler._blocking_scheduler}) {
+            EXPECT_EQ(pool->_task_queue._prio_task_queues.front()._total_task_size.load(), 0);
+        }
+    }
+
 private:
     void _build_fragment_context() {
         int fragment_id = 0;
@@ -186,13 +192,12 @@ private:
 template class OperatorX<DummyOperatorLocalState>;
 template class DataSinkOperatorX<DummySinkLocalState>;
 
-class BlockableSubmitTaskScheduler : public MockTaskScheduler {
+class PausingSubmitTaskScheduler : public MockTaskScheduler {
 public:
     Status submit(PipelineTaskSPtr task) override {
         if (on_submit) {
             on_submit(task);
         }
-        static_cast<void>(task->is_blockable());
         return MockTaskScheduler::submit(task);
     }
 
@@ -232,7 +237,15 @@ public:
                            std::move(shared_state_map), task_idx),
               _close_status(close_status) {}
 
+    bool is_blockable() const override {
+        EXPECT_TRUE(_running.load());
+        ++_checks;
+        return true;
+    }
+
     Status execute(bool* /*done*/) override {
+        // Even a first submission must be checked on both workers before execution.
+        EXPECT_EQ(_checks, 2);
         throw std::out_of_range("pipeline task std exception");
     }
 
@@ -244,6 +257,7 @@ public:
     Status finalize() override { return Status::OK(); }
 
 private:
+    mutable int _checks = 0;
     std::promise<std::string>* _close_status;
 };
 
@@ -696,6 +710,12 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     }
 
     // Cancellation can close a waiting task without executing it again.
+    HybridTaskScheduler scheduler(1, 1, "test_late_wake", nullptr);
+    _query_ctx->_task_scheduler = &scheduler;
+    Defer cleanup {[&] {
+        scheduler.stop();
+        _query_ctx->_task_scheduler = _task_scheduler.get();
+    }};
     task->_exec_state = PipelineTask::State::RUNNABLE;
     auto dep = _query_ctx->get_execution_dependency();
     ASSERT_TRUE(task->_is_blocked_by(dep.get()));
@@ -705,19 +725,19 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     task->_wake_up_early = true;
     dep->set_ready();
-    EXPECT_EQ(_task_scheduler->submit_count(), 0);
+    expect_empty_queues(scheduler);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     EXPECT_FALSE(task->_state_transition(PipelineTask::State::RUNNABLE).ok());
 
     ASSERT_TRUE(task->finalize().ok());
     task->wake_up();
-    EXPECT_EQ(_task_scheduler->submit_count(), 0);
+    expect_empty_queues(scheduler);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
     EXPECT_FALSE(task->_state_transition(PipelineTask::State::RUNNABLE).ok());
 }
 
 TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
-    auto scheduler = std::make_unique<BlockableSubmitTaskScheduler>();
+    auto scheduler = std::make_unique<PausingSubmitTaskScheduler>();
     auto* scheduler_ptr = scheduler.get();
     _query_ctx->_task_scheduler = scheduler_ptr;
     Defer restore_scheduler {[&]() { _query_ctx->_task_scheduler = _task_scheduler.get(); }};
@@ -762,7 +782,7 @@ TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
     auto release_wake_up = release_wake_up_promise.get_future();
     scheduler_ptr->on_submit = [&](PipelineTaskSPtr submitted_task) {
         wake_up_reached_promise.set_value();
-        release_wake_up.wait();
+        EXPECT_EQ(release_wake_up.wait_for(std::chrono::seconds(30)), std::future_status::ready);
         EXPECT_EQ(submitted_task.get(), task.get());
         EXPECT_NE(task->_sink, nullptr);
         EXPECT_FALSE(task->_operators.empty());
@@ -902,10 +922,10 @@ TEST_F(PipelineTaskTest, TEST_CLOSED_TASK_REJECTS_HYBRID_SUBMIT_BEFORE_FINALIZE)
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINISHED);
     EXPECT_NE(task->_sink, nullptr);
     EXPECT_FALSE(task->_operators.empty());
-    EXPECT_FALSE(task->_accept_submit);
 
     HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
     EXPECT_TRUE(scheduler.submit(task).ok());
+    expect_empty_queues(scheduler);
     EXPECT_EQ(blockable_checks.load(std::memory_order_relaxed), 0);
     scheduler.stop();
     EXPECT_TRUE(task->finalize().ok());
@@ -916,10 +936,22 @@ TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
     public:
         using PipelineTask::PipelineTask;
         bool is_blockable() const override {
-            checked.set_value(_running.load());
-            return true;
+            EXPECT_TRUE(_running.load());
+            if (++checks == 1) {
+                checked.set_value();
+            }
+            return blockable;
         }
-        mutable std::promise<bool> checked;
+
+        Status execute(bool* /*done*/) override {
+            executed.set_value();
+            return Status::OK();
+        }
+
+        bool blockable = true;
+        mutable std::atomic<int> checks {0};
+        mutable std::promise<void> checked;
+        std::promise<void> executed;
     };
 
     auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
@@ -942,16 +974,33 @@ TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
     auto checked = task->checked.get_future();
     ASSERT_TRUE(task->_wait_to_start());
     _query_ctx->get_execution_dependency()->set_ready();
-    ASSERT_EQ(checked.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    EXPECT_EQ(task->checks.load(), 0);
 
     // Only start the simple pool, so we can inspect the handoff to the blocking pool.
     ASSERT_TRUE(scheduler._simple_scheduler.start().ok());
     ASSERT_EQ(checked.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_TRUE(checked.get());
     scheduler._simple_scheduler.stop();
-    auto& queue = scheduler._blocking_scheduler._task_queue._prio_task_queues.front();
-    EXPECT_EQ(queue._total_task_size.load(), 1);
+    auto& queue = scheduler._blocking_scheduler._task_queue;
+    ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+    ASSERT_EQ(queue.take(0), task);
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
+    EXPECT_EQ(task->checks.load(), 1);
+    EXPECT_FALSE(task->is_running());
+
+    // Resubmit with a stale hint. The simple queue is closed, so this can only
+    // succeed if submit uses the cached decision without consulting operators.
+    task->blockable = false;
+    ASSERT_TRUE(scheduler.submit(task).ok());
+    EXPECT_EQ(task->checks.load(), 1);
+    ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+
+    // The blocking worker can execute simple work and correct the next submission.
+    auto executed = task->executed.get_future();
+    ASSERT_TRUE(scheduler._blocking_scheduler.start().ok());
+    ASSERT_EQ(executed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    scheduler._blocking_scheduler.stop();
+    EXPECT_EQ(task->checks.load(), 2);
+    EXPECT_FALSE(task->_blockable_hint.load());
 }
 
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
@@ -1003,7 +1052,11 @@ TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
     }};
 
     HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
-    Defer stop_scheduler {[&]() { scheduler.stop(); }};
+    _query_ctx->_task_scheduler = &scheduler;
+    Defer stop_scheduler {[&]() {
+        scheduler.stop();
+        _query_ctx->_task_scheduler = _task_scheduler.get();
+    }};
     ASSERT_TRUE(scheduler.start().ok());
     ASSERT_TRUE(scheduler.submit(task).ok());
     ASSERT_EQ(close_status_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -1050,6 +1103,7 @@ TEST_F(PipelineTaskTest, TEST_FINALIZED_TASK_REJECTS_HYBRID_SUBMIT) {
 
     HybridTaskScheduler scheduler(1, 1, "test_hybrid_task_scheduler", nullptr);
     EXPECT_TRUE(scheduler.submit(task).ok());
+    expect_empty_queues(scheduler);
     scheduler.stop();
 }
 
@@ -2105,20 +2159,45 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
         bool callback_fired = false;
         auto spill_ctx = std::make_shared<SpillContext>(
                 1, _query_id, [&callback_fired](SpillContext*) { callback_fired = true; });
-        EXPECT_TRUE(task->revoke_memory(spill_ctx).ok());
+        std::promise<void> skipped;
+        HybridTaskScheduler scheduler(1, 1, "test_revoke_routing", nullptr);
+        _query_ctx->_task_scheduler = &scheduler;
+        Defer cleanup {[&] {
+            scheduler.stop();
+            _query_ctx->_task_scheduler = _task_scheduler.get();
+        }};
+        ASSERT_TRUE(task->revoke_memory(spill_ctx).ok());
         // RevokableTask submitted but not yet executed, callback not fired
         EXPECT_FALSE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 1);
 
-        // Take the submitted RevokableTask from the scheduler queue and run it
-        auto revokable_task =
-                ((MockTaskScheduler*)_query_ctx->_task_scheduler)->_task_queue->take(0);
-        EXPECT_NE(revokable_task, nullptr);
+        // Revocation must reach the blocking queue without needing a simple worker.
+        auto& queue = scheduler._blocking_scheduler._task_queue;
+        ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+        auto revokable_task = queue.take(0);
+        ASSERT_NE(revokable_task, nullptr);
         bool done = false;
         EXPECT_TRUE(revokable_task->execute(&done).ok());
         // After execution, spill_context->on_task_finished() was called inside do_revoke_memory
         EXPECT_TRUE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
+
+        // The original task may finish while another revocation is queued.
+        task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =
+                SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
+        auto finished = skipped.get_future();
+        auto pending = std::make_shared<SpillContext>(
+                1, _query_id, [&skipped](SpillContext*) { skipped.set_value(); });
+        ASSERT_TRUE(task->revoke_memory(pending).ok());
+        ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+        ASSERT_TRUE(task->close(Status::OK()).ok());
+        ASSERT_TRUE(task->finalize().ok());
+        ASSERT_TRUE(scheduler._blocking_scheduler.start().ok());
+        ASSERT_EQ(finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        scheduler._blocking_scheduler.stop();
+        EXPECT_EQ(pending->running_tasks_count.load(), 0);
+        EXPECT_FALSE(task->is_running());
+        EXPECT_TRUE(task->is_finalized());
     }
 }
 
