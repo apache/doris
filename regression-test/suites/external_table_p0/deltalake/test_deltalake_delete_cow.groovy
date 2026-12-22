@@ -89,6 +89,28 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
             assertTrue(batch.findAll { it.add }.every { !it.add.deletionVector })
         }
 
+        // Prior DV holes shift the in-memory row indices. Split by physical position across
+        // batches, including the last row, and preserve the original identities of survivors.
+        sql "drop table if exists split_events"
+        String splitPath = "${warehouse}/m4_cow/split_events"
+        String splitTable = "delta.`${splitPath}`"
+        reference("""create table ${splitTable} (id bigint, payload string) using delta tblproperties
+                     ('delta.enableRowTracking'='true', 'delta.enableDeletionVectors'='true',
+                      'delta.enableChangeDataFeed'='true')""")
+        reference("""insert into ${splitTable} select /*+ coalesce(1) */ id, if(id%7=0,null,concat('v',id))
+                     from range(8193)""")
+        reference("delete from ${splitTable} where id in (0,4096)")
+        assertTrue(actions("split_events", 2).any { it.add?.deletionVector })
+        reference("alter table ${splitTable} set tblproperties ('delta.enableDeletionVectors'='false')")
+        sql "refresh catalog delta_delete_cow"
+        String tracked = "select id,payload,_metadata.row_id,_metadata.row_commit_version from ${splitTable}"
+        def beforeSplit = reference("${tracked} order by id")
+        sql "delete from split_events where id % 5 = 0 or id = 8192"
+        def removed = beforeSplit.findAll { it[0] % 5 == 0 || it[0] == 8192 }
+        assertEquals(beforeSplit.findAll { it[0] % 5 != 0 && it[0] != 8192 }, reference("${tracked} order by id"))
+        assertEquals(removed.collect { it.take(2) }, reference("""select id,payload
+                from table_changes_by_path('${splitPath}',4,4) where _change_type='delete' order by id"""))
+
         // The default range advances to [200,294]. All 95 surviving identities still refer to the old file.
         sql "drop table if exists numbered"
         String numbered = "delta.`${warehouse}/m4_cow/numbered`"

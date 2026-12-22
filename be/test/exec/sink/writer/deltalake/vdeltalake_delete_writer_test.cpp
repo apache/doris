@@ -514,6 +514,11 @@ TEST_F(VDeltaLakeCowWriterTest, ExplicitChangeFilesIncludeEveryNewDeleteEvenWhen
     ASSERT_TRUE(writer.write_prepared_block(block).ok());
     auto status = writer.close(Status::OK());
     ASSERT_TRUE(status.ok()) << status;
+    // One partial source with a prior DV and one CDC-only source.
+    auto* scan = profile.get_child("DeltaRewriteScan");
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->get_counter("FileNum"));
+    EXPECT_EQ(2, scan->get_counter("FileNum")->value());
     auto data = reports();
     ASSERT_EQ(5, data.size());
     int64_t deletes = 0;
@@ -561,6 +566,85 @@ TEST_F(VDeltaLakeCowWriterTest, ExplicitChangeFilesIncludeEveryNewDeleteEvenWhen
         EXPECT_TRUE(entry.is_directory() || entry.path() == foreign) << entry.path();
     }
     EXPECT_EQ("prior", read(foreign));
+}
+
+TEST_F(VDeltaLakeCowWriterTest, OneScanRollsBothStreamsAndSplitsTheFinalBatch) {
+    sink->__set_change_data_feed_enabled(true);
+    target("source");
+    // Eight rows per batch. Delete the entire first batch, keep the second, then
+    // alternate through the final two rows. The one-byte target forces both streams to roll.
+    std::vector<std::pair<std::string, int64_t>> hits;
+    std::vector<int64_t> kept;
+    std::vector<int64_t> deleted;
+    for (int64_t i = 0; i < 50; ++i) {
+        if (i < 8 || (i >= 16 && i % 2 == 0)) {
+            hits.emplace_back("source", i);
+            deleted.push_back(i);
+        } else {
+            kept.push_back(i);
+        }
+    }
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input(hits);
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto* scan = profile.get_child("DeltaRewriteScan");
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->get_counter("FileNum"));
+    EXPECT_EQ(1, scan->get_counter("FileNum")->value());
+    int data_files = 0;
+    int change_files = 0;
+    std::vector<int64_t> actual_kept;
+    std::vector<int64_t> actual_deleted;
+    for (const auto& entry : reports()) {
+        if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
+            ++change_files;
+            check_ids(entry, &actual_deleted);
+        } else if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_DATA_FILE) {
+            ++data_files;
+            check_ids(entry, &actual_kept);
+        } else {
+            EXPECT_EQ(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE, entry.entry_type);
+            EXPECT_EQ(deleted.size(), entry.affected_rows);
+        }
+    }
+    EXPECT_GT(data_files, 1);
+    EXPECT_GT(change_files, 1);
+    EXPECT_EQ(kept, actual_kept);
+    EXPECT_EQ(deleted, actual_deleted);
+}
+
+TEST_F(VDeltaLakeCowWriterTest, RejectsChangeEventsOverlappingPreviousDeletes) {
+    sink->__set_change_data_feed_enabled(true);
+    target("source").__set_existing_deletion_vector(old());
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"source", 0}, {"source", 8}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    const auto status = writer.close(Status::OK());
+    EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("overlaps the existing vector"), std::string::npos);
+    EXPECT_TRUE(reports().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+}
+
+TEST_F(VDeltaLakeCowWriterTest, CountMismatchDiscardsBothRolledStreams) {
+    sink->__set_change_data_feed_enabled(true);
+    // The file has 50 rows. The wrong count is only detected after closing both writers.
+    target("source", 51).__set_existing_deletion_vector(old());
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"source", 1}, {"source", 17}, {"source", 49}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_TRUE(reports().empty());
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        EXPECT_TRUE(entry.is_directory()) << entry.path();
+    }
+    EXPECT_TRUE(std::filesystem::exists(parquet));
 }
 
 TEST_F(VDeltaLakeCowWriterTest, RepeatedRewritesPreferOldMaterializedIdsToNewDefaultRanges) {
@@ -643,6 +727,11 @@ TEST_F(VDeltaLakeCowWriterTest, ReopensAllRowsWithoutRevivingPriorDeletesAndRoll
     ASSERT_TRUE(writer.write_prepared_block(block).ok());
     auto status = writer.close(Status::OK());
     ASSERT_TRUE(status.ok()) << status;
+    // Without CDF, the fully deleted source needs no scan and the partial one needs one.
+    auto* scan = profile.get_child("DeltaRewriteScan");
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->get_counter("FileNum"));
+    EXPECT_EQ(1, scan->get_counter("FileNum")->value());
     std::vector<int64_t> ids;
     std::map<std::string, int64_t> removed;
     int outputs = 0;

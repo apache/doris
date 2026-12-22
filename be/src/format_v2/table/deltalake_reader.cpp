@@ -99,6 +99,7 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
         _rewrite_tracking.reset();
+        _append_rewrite_positions = false;
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
@@ -166,13 +167,14 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
 
 Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
                                     std::shared_ptr<DeletionVector> positions, bool keep_only,
-                                    std::optional<RowTracking> tracking) {
+                                    std::optional<RowTracking> tracking, bool append_positions) {
     // The new split resets the previous predicate. get_block() opens the Parquet reader
     // lazily, so install this private union before it builds the position predicate.
     RETURN_IF_ERROR(prepare_split(options));
     _deletion_vector = std::move(positions);
     _deletion_vector_keep_only = keep_only;
     _rewrite_tracking = std::move(tracking);
+    _append_rewrite_positions = append_positions;
     return Status::OK();
 }
 
@@ -313,6 +315,8 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
         };
         RETURN_IF_ERROR(bind(_rewrite_tracking->id_name, &_materialized_id));
         RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
+    }
+    if (_rewrite_tracking || _append_rewrite_positions) {
         const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
         _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
         _position_in_file_block = file_request->local_positions.at(position).value();
@@ -349,6 +353,10 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
 
 Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
     RETURN_IF_ERROR(TableReader::finalize_chunk(block, rows));
+    if (_append_rewrite_positions) {
+        // Keep the physical offsets with the batch even if get_block closes the reader.
+        block->insert(_data_reader.block_template.get_by_position(_position_in_file_block));
+    }
     if (!_rewrite_tracking) {
         return Status::OK();
     }

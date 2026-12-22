@@ -359,22 +359,25 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         }
         COUNTER_UPDATE(_bitmap_bytes, hits.getSizeInBytes());
         auto affected = static_cast<int64_t>(hits.cardinality());
-        std::shared_ptr<DeletionVector> new_deletes;
+        const bool cdf = cow && _sink->change_data_feed_enabled;
+        DeletionVector previous;
+        int64_t old_count = 0;
         if (source.__isset.existing_deletion_vector) {
-            if (cow && _sink->change_data_feed_enabled) {
-                // Never send already deleted rows to the change feed.
-                new_deletes = std::make_shared<DeletionVector>(hits);
-            }
-            DeletionVector previous;
             RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
                                               _profile, &context.io_ctx, &previous));
             if (!previous.isEmpty() && previous.maximum() >= static_cast<uint64_t>(count)) {
                 return Status::DataQualityError(
                         "Delta DELETE existing vector outside {} rows in {}", count, path);
             }
-            auto old_count = previous.cardinality();
-            hits |= previous;
-            if (hits.cardinality() != old_count + affected) {
+            old_count = static_cast<int64_t>(previous.cardinality());
+            if (cdf) {
+                // Keep the old mask separate for the reader. Losing a new hit here proves overlap.
+                hits -= previous;
+            } else {
+                hits |= previous;
+                previous.clear();
+            }
+            if (static_cast<int64_t>(hits.cardinality()) != affected + (cdf ? 0 : old_count)) {
                 return Status::DataQualityError("Delta DELETE overlaps the existing vector in {}",
                                                 path);
             }
@@ -383,20 +386,22 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         report.__set_referenced_data_file_path(path);
         report.__set_source_num_records(count);
         report.__set_affected_rows(affected);
-        const auto merged_count = static_cast<int64_t>(hits.cardinality());
+        const auto merged_count = affected + old_count;
         const int64_t survivors = count - merged_count;
         if (cow || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
-            if (cow && (survivors > 0 || _sink->change_data_feed_enabled)) {
-                auto merged = std::make_shared<DeletionVector>(std::move(hits));
-                if (survivors > 0) {
-                    RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, false));
+            if (cow && (survivors > 0 || cdf)) {
+                VDeltaLakeCowWriter::Rows rows {
+                        .survivors = survivors, .excluded = nullptr, .changes = nullptr};
+                if (cdf) {
+                    // Full removals also need explicit events when a commit contains CDC files.
+                    rows.changes = std::make_shared<DeletionVector>(std::move(hits));
                 }
-                if (_sink->change_data_feed_enabled) {
-                    // Explicit CDC suppresses inference for the entire commit, including full removals.
-                    RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged,
-                                                 affected, true));
+                if (survivors > 0 && (!cdf || old_count > 0)) {
+                    rows.excluded =
+                            std::make_shared<DeletionVector>(std::move(cdf ? previous : hits));
                 }
+                RETURN_IF_ERROR(cow->rewrite(source, rows));
             }
         } else {
             hits.runOptimize();

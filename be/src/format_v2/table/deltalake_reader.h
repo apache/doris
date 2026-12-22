@@ -37,7 +37,7 @@ public:
     Status prepare_split(const SplitReadOptions& options) override;
     Status prepare_rewrite(const SplitReadOptions& options,
                            std::shared_ptr<DeletionVector> positions, bool keep_only,
-                           std::optional<RowTracking> tracking);
+                           std::optional<RowTracking> tracking, bool append_positions = false);
     static Status describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
                                            DeleteFileDesc* desc);
 
@@ -57,6 +57,7 @@ private:
     int64_t _split_schema_id = -1;
     std::optional<size_t> _row_id_output;
     std::optional<RowTracking> _rewrite_tracking;
+    bool _append_rewrite_positions = false;
     std::optional<size_t> _materialized_id;
     std::optional<size_t> _materialized_version;
     size_t _position_in_file_block = 0;

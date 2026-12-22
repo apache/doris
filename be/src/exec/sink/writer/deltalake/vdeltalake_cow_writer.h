@@ -45,9 +45,15 @@ struct VDeltaLakeCowWriter {
     DorisVector<TDeltaLakeCommitData>& reports;
     DorisVector<std::function<void()>>& cleanups;
 
-    // Read an entire source with a private mask. CDC keeps the new hits only.
-    Status rewrite(const TDeltaLakeDeleteTargetFile& source,
-                   std::shared_ptr<DeletionVector> positions, int64_t expected_rows, bool cdc);
+    struct Rows {
+        int64_t survivors;
+        // With CDC, exclude only prior deletions and route the new hits to the change file.
+        // Without CDC, exclude both sets in the reader.
+        std::shared_ptr<DeletionVector> excluded;
+        std::shared_ptr<DeletionVector> changes;
+    };
+
+    Status rewrite(const TDeltaLakeDeleteTargetFile& source, const Rows& rows);
 };
 
 } // namespace doris
