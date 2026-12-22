@@ -97,7 +97,7 @@ suite("test_cloud_follower_show_data","p2, nonConcurrent") {
         for (int i = 0; i < result.size(); i++) {
             if (result[i][8] == "false" && result[i][11] == "true") {
                 def follower_ip = result[i][1]
-                //jdbc:mysql://127.0.0.1:9030/?useLocalSessionState=true&allowLoadLocalInfile=true&zeroDateTimeBehavior=round
+                //jdbc:mysql://127.0.0.1:9030/?useLocalSessionState=true&zeroDateTimeBehavior=round
                 def old_url = context.config.jdbcUrl
                 def new_jdbc_url = old_url.replaceAll("://[^:]+:", "://${follower_ip}:")
                 logger.info("new_jdbc_url: " + new_jdbc_url)

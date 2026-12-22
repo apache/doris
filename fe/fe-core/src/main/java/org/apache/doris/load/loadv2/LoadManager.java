@@ -95,15 +95,9 @@ public class LoadManager implements Writable {
     protected LoadJobScheduler loadJobScheduler;
 
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-    private MysqlLoadManager mysqlLoadManager;
 
     public LoadManager(LoadJobScheduler loadJobScheduler) {
         this.loadJobScheduler = loadJobScheduler;
-        this.mysqlLoadManager = new MysqlLoadManager();
-    }
-
-    public void start() {
-        mysqlLoadManager.start();
     }
 
     public long createLoadJobFromCommand(LoadCommand command, StmtExecutor executor, ConnectContext ctx)
@@ -161,10 +155,6 @@ public class LoadManager implements Writable {
                 .filter(j -> (j.getJobType() != EtlJobType.INSERT
                                 && j.getState() != JobState.FINISHED
                                 && j.getState() != JobState.CANCELLED)).count();
-    }
-
-    public MysqlLoadManager getMysqlLoadManager() {
-        return mysqlLoadManager;
     }
 
     public void replayCreateLoadJob(LoadJob loadJob) {

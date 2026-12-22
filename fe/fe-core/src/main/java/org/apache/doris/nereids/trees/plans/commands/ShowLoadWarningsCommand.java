@@ -292,20 +292,6 @@ public class ShowLoadWarningsCommand extends ShowCommand {
         }
 
         Env env = Env.getCurrentEnv();
-        // try to fetch load id from mysql load first and mysql load only support find by label.
-        if (label != null) {
-            String urlString = env.getLoadManager().getMysqlLoadManager().getErrorUrlByLoadId(label);
-            if (urlString != null && !urlString.isEmpty()) {
-                URL url;
-                try {
-                    url = new URL(urlString);
-                } catch (MalformedURLException e) {
-                    throw new AnalysisException("Invalid url: " + e.getMessage());
-                }
-                return handleShowLoadWarningsFromURL(url);
-            }
-        }
-
         Database db = env.getInternalCatalog().getDbOrAnalysisException(dbName);
         return handleShowLoadWarningV2(db);
     }

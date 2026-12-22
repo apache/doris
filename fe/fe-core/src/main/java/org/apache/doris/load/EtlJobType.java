@@ -23,7 +23,6 @@ public enum EtlJobType {
     DELETE,
     @Deprecated
     SPARK,
-    LOCAL_FILE,
     // create by job scheduler,inner use
     @Deprecated
     INSERT_JOB,

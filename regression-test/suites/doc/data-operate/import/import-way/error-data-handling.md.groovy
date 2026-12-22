@@ -217,47 +217,4 @@ suite("test_error_data_handling", "p0") {
         }
     }
     qt_select "SELECT * FROM ${tableName} ORDER BY id"
-
-    sql """ DROP TABLE IF EXISTS ${tableName} """
-    sql """
-        CREATE TABLE ${tableName} (
-            id TINYINT NULL,
-            name VARCHAR(10) NULL,
-            age DECIMAL(1,0) NULL,
-            score INT NULL
-        ) 
-        DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES("replication_num" = "1")
-    """
-    sql """
-        LOAD DATA LOCAL
-        INFILE '${context.dataPath}/error_data_handling.csv'
-        INTO TABLE ${tableName}
-        COLUMNS TERMINATED BY ","
-    """
-    test {
-        sql """
-            LOAD DATA LOCAL
-            INFILE '${context.dataPath}/error_data_handling.csv'
-            INTO TABLE ${tableName}
-            COLUMNS TERMINATED BY ","
-            PROPERTIES (
-                "strict_mode" = "true"
-            );
-        """
-        exception "too many filtered rows"
-    }
-
-    sql """
-        LOAD DATA LOCAL
-        INFILE '${context.dataPath}/error_data_handling.csv'
-        INTO TABLE ${tableName}
-        COLUMNS TERMINATED BY ","
-        PROPERTIES (
-            "max_filter_ratio" = "0.8",
-            "strict_mode" = "true"
-        );
-    """
-    qt_select "SELECT * FROM ${tableName} ORDER BY id"
-
 }
