@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -74,6 +75,33 @@ public class ExportCommandTest extends TestWithFeService {
         Assertions.assertEquals(region, backendProperties.get("AWS_REGION"));
         Assertions.assertEquals("test-ak", backendProperties.get("AWS_ACCESS_KEY"));
         Assertions.assertEquals("test-sk", backendProperties.get("AWS_SECRET_KEY"));
+    }
+
+    @Test
+    public void testRejectInternalBucketBeforeExportRegistration() throws Exception {
+        String cloudId = Config.cloud_unique_id;
+        boolean delete = Config.enable_delete_existing_files;
+        var buckets = connectContext.getEnv().getStorageVaultMgr().getInternalBuckets();
+        try {
+            Config.cloud_unique_id = "test";
+            Config.enable_delete_existing_files = true;
+            buckets.beginRefresh().accept(Cloud.InstanceInfoPB.newBuilder()
+                    .addObjInfo(Cloud.ObjectStoreInfoPB.newBuilder()
+                        .setEndpoint("store.example.invalid").setBucket("protected-bucket")).build());
+            String sql = "EXPORT TABLE T1 TO 's3://protected-bucket/output/x' "
+                    + "PROPERTIES ('delete_existing_files'='true') WITH S3 ("
+                    + "'s3.endpoint'='store.example.invalid', 's3.region'='us-east-1', "
+                    + "'s3.access_key'='test-ak', 's3.secret_key'='test-sk')";
+            ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> command.run(connectContext, null));
+            Assertions.assertTrue(error.getMessage().contains("Direct access to an internal storage bucket"),
+                    error.getMessage());
+        } finally {
+            buckets.beginRefresh().accept(Cloud.InstanceInfoPB.getDefaultInstance());
+            Config.cloud_unique_id = cloudId;
+            Config.enable_delete_existing_files = delete;
+        }
     }
 
     @Test

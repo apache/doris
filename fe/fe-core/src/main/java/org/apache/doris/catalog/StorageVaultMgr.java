@@ -53,6 +53,7 @@ public class StorageVaultMgr {
     private static final Logger LOG = LogManager.getLogger(StorageVaultMgr.class);
     private static final ExecutorService ALTER_BE_SYNC_THREAD_POOL = Executors.newFixedThreadPool(1);
     private final SystemInfoService systemInfoService;
+    private final InternalBucketProtection internalBuckets = new InternalBucketProtection();
     // <VaultName, VaultId>
     private Pair<String, String> defaultVaultInfo;
     private Map<String, String> vaultNameToVaultId = new HashMap<>();
@@ -60,6 +61,10 @@ public class StorageVaultMgr {
 
     public StorageVaultMgr(SystemInfoService systemInfoService) {
         this.systemInfoService = systemInfoService;
+    }
+
+    public InternalBucketProtection getInternalBuckets() {
+        return internalBuckets;
     }
 
     public void createStorageVaultResource(CreateStorageVaultCommand command) throws Exception {
@@ -425,6 +430,7 @@ public class StorageVaultMgr {
                 throw new DdlException(response.getStatus().getMsg());
             }
 
+            internalBuckets.onCreate(response.getStorageVaultId(), s3StorageVaultBuilder.getObjInfo());
             LOG.info("Succeed to create s3 vault {}, id {}, origin default vault replaced {}",
                     vault.getName(), response.getStorageVaultId(), response.getDefaultStorageVaultReplaced());
             addStorageVaultToCache(vault.getName(), response.getStorageVaultId(), vault.setAsDefault());
