@@ -524,7 +524,6 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
             connector.getScanPlanProvider(handle).planScan(session, ConnectorScanRequest.builder(handle,
                     List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build());
             var plan = writes.planWrite(session, request).getDataSink();
-            Assertions.assertEquals("deltalake-delete", plan.getRequiredWorkerCapability());
             var sink = plan.getDeltalakeTableSink();
             Assertions.assertFalse(sink.isSetWriteSchema());
             Assertions.assertEquals(TDeltaLakeWriteMode.DELETE_DV, sink.getWriteMode());

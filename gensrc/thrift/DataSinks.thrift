@@ -820,6 +820,4 @@ struct TDataSink {
   20: optional TIcebergMergeSink iceberg_merge_sink
   21: optional TPaimonTableSink paimon_table_sink
   22: optional TDeltaLakeTableSink deltalake_table_sink
-  // Checked before dispatch. Includes workers running scans independently of the sink.
-  1000: optional string required_worker_capability
 }

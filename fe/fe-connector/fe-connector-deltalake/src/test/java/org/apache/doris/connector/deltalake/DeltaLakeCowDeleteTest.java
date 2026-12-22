@@ -338,7 +338,6 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
             String identity = writes.getWriteMetadataIdentity(session, handle);
             var request = new DeltaLakeDeleteCommitTest.Request(handle, identity);
             var plan = writes.planWrite(session, request).getDataSink();
-            Assertions.assertEquals("deltalake-delete", plan.getRequiredWorkerCapability());
             var sink = plan.getDeltalakeTableSink();
             Assertions.assertEquals(TDeltaLakeWriteMode.DELETE_COW, sink.getWriteMode());
             Assertions.assertEquals(cdf, sink.isChangeDataFeedEnabled());

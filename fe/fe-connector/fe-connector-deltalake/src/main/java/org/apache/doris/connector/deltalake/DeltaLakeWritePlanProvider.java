@@ -301,7 +301,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 }
             }
             rewrite = configureFiles(base, sink);
-            // A legacy worker cannot interpret the row locator as an append, even with stale capabilities.
+            // Leave the append schema unset so an append writer rejects the row locator.
             sink.setCowWriteSchema(sink.getWriteSchema());
             sink.unsetWriteSchema();
             var params = new TFileScanRangeParams();
@@ -322,7 +322,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                         sink.getDvRandomPrefixLength(), rewrite, sink.isChangeDataFeedEnabled()),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
-                .setRequiredWorkerCapability("deltalake-delete").setDeltalakeTableSink(sink));
+                .setDeltalakeTableSink(sink));
     }
 
     static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,

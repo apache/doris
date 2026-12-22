@@ -41,7 +41,6 @@ import org.apache.doris.thrift.TStorageMedium;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -54,6 +53,7 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,7 +66,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Backend implements Writable {
     private static final Logger LOG = LogManager.getLogger(Backend.class);
-    private static final Set<String> PAIMON_RUST_ONLY = Set.of("paimon-rust-reader");
 
     // Represent a meaningless IP
     public static final String DUMMY_IP = "0.0.0.0";
@@ -153,9 +152,6 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
-    // Keep the raw heartbeat for change detection. Scan planners only read the immutable snapshot.
-    private transient Set<String> advertisedConnectorCapabilities = Set.of();
-    private transient volatile Set<String> connectorCapabilities = Set.of();
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -274,9 +270,8 @@ public class Backend implements Writable {
 
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
-        // After image restore only the legacy Paimon flag survives until the first heartbeat.
-        Set<String> snapshot = connectorCapabilities;
-        return snapshot.isEmpty() && supportsPaimonRustReader ? PAIMON_RUST_ONLY : snapshot;
+        return supportsPaimonRustReader
+                ? Collections.singleton("paimon-rust-reader") : Collections.emptySet();
     }
 
     public int getBePort() {
@@ -893,16 +888,10 @@ public class Backend implements Writable {
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
-            // Rebuild only when either input changes. A legacy heartbeat clears advertised capabilities.
-            if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()
-                    || !advertisedConnectorCapabilities.equals(hbResponse.getConnectorCapabilities())) {
-                supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
-                advertisedConnectorCapabilities = Set.copyOf(hbResponse.getConnectorCapabilities());
-                connectorCapabilities = supportsPaimonRustReader && !advertisedConnectorCapabilities.isEmpty()
-                        ? ImmutableSet.<String>builder().addAll(advertisedConnectorCapabilities)
-                                .addAll(PAIMON_RUST_ONLY).build()
-                        : advertisedConnectorCapabilities;
+            // An absent capability also clears support after a downgrade or legacy heartbeat replay.
+            if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
+                supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
             }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;
@@ -986,8 +975,6 @@ public class Backend implements Writable {
             }
         } else {
             // for a bad BackendHbResponse, its hbTime is last succ hbTime, not this hbTime
-            advertisedConnectorCapabilities = Set.of();
-            connectorCapabilities = Set.of();
             if (hbResponse.getHbTime() > 0) {
                 this.lastUpdateMs = hbResponse.getHbTime();
             }

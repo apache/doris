@@ -455,9 +455,6 @@ public class HeartbeatMgr extends MasterDaemon {
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
-                    if (tBackendInfo.isSetConnectorCapabilities()) {
-                        response.setConnectorCapabilities(tBackendInfo.getConnectorCapabilities());
-                    }
                     ok = true;
                     return response;
                 } else {
