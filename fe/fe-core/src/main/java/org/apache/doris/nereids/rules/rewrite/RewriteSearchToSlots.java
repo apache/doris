@@ -187,9 +187,11 @@ public class RewriteSearchToSlots extends OneRewriteRuleFactory {
 
             normalizePlanFields(qsPlan.getRoot(), normalizedFields);
 
-            // Create SearchExpression with slot children
-            return new SearchExpression(search.getDslString(), Optional.ofNullable(search.getOptionsJson()),
-                    qsPlan, slotChildren);
+            // The parsed plan identifies the predicate. Keep the options text only to render analyzer options,
+            // so equivalent option strings still compare equal for materialized view matching.
+            Optional<String> optionsJson = qsPlan.hasAnalyzerOptions()
+                    ? Optional.ofNullable(search.getOptionsJson()) : Optional.empty();
+            return new SearchExpression(search.getDslString(), optionsJson, qsPlan, slotChildren);
 
         } catch (Exception e) {
             throw new AnalysisException("Failed to rewrite search expression: " + e.getMessage(), e);

@@ -271,6 +271,24 @@ public class RewriteSearchToSlotsTest {
     }
 
     @Test
+    public void testEquivalentLegacyOptionsBindToEqualExpressions() throws Exception {
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(),
+                buildStudentWithInvertedIndexOnName(100L), ImmutableList.of("db"));
+        Method rewriteMethod = RewriteSearchToSlots.class.getDeclaredMethod(
+                "rewriteSearch", Search.class, LogicalOlapScan.class);
+        rewriteMethod.setAccessible(true);
+
+        // Materialized view matching compares bound predicates, so equivalent option text must not split them.
+        Object plain = rewriteMethod.invoke(rewriteRule, new Search(new StringLiteral("name:alice")), scan);
+        for (String options : Arrays.asList("{}", "{\"mode\":\"standard\"}")) {
+            Object configured = rewriteMethod.invoke(rewriteRule,
+                    new Search(new StringLiteral("name:alice"), new StringLiteral(options)), scan);
+            Assertions.assertEquals(plain, configured, options);
+            Assertions.assertEquals(plain.hashCode(), configured.hashCode(), options);
+        }
+    }
+
+    @Test
     public void testRewriteSearchHandlesCaseInsensitiveVariantParentField() throws Exception {
         LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(),
                 buildVariantTableWithInvertedIndex(102L), ImmutableList.of("db"));

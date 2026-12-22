@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.rules.exploration.mv;
 
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.MatchPredicate;
 import org.apache.doris.analysis.SearchDslParser;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
@@ -729,6 +731,12 @@ public class MaterializedViewUtils {
             }
             rejectAnalyzerOptions(anyChoiceHasAnalyzerOptions(options, fold));
         }
+    }
+
+    /** Reject a stored legacy filter whose MATCH carries analyzer options. */
+    public static void checkStoredMatchOptions(Expr filter) {
+        rejectAnalyzerOptions(filter.anyMatch(node ->
+                node instanceof MatchPredicate && ((MatchPredicate) node).getOptions() != null));
     }
 
     private static void rejectAnalyzerOptions(boolean hasOptions) {

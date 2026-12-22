@@ -245,6 +245,39 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     }
 
     @Test
+    void loadChecksRecoveredRollupFilterBeforeTheWriterDatabaseRebindsIt() throws Exception {
+        createTable("CREATE TABLE rollup_writer_docs (id INT, body STRING, "
+                + "INDEX idx_body (body) USING INVERTED PROPERTIES('parser' = 'standard')) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        String signature = "match_any(STRING, STRING, STRING)";
+        String alias = " WITH PARAMETER(x, y, z) AS starts_with(concat(x, y, z), 'app')";
+        createFunction("CREATE ALIAS FUNCTION " + signature + alias);
+        try {
+            createMv("CREATE MATERIALIZED VIEW rollup_writer_alias AS SELECT id AS doc_id FROM rollup_writer_docs "
+                    + "WHERE match_any(body, 'app', '{\"search_analyzer\":\"standard\"}')");
+        } finally {
+            executeSql("DROP FUNCTION IF EXISTS " + signature);
+        }
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer")
+                .getTableOrMetaException("rollup_writer_docs");
+        table.getIndexMetaByIndexId(table.getIndexIdByName("rollup_writer_alias")).parseStmt();
+
+        // The writer's own alias must not replace the recovered MATCH options and hide them from the check.
+        createDatabase("mv_analyzer_writer");
+        useDatabase("mv_analyzer_writer");
+        String writerSignature = "mv_analyzer_writer." + signature;
+        createFunction("CREATE ALIAS FUNCTION " + writerSignature + alias);
+        try {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> planInsert("INSERT INTO mv_analyzer.rollup_writer_docs VALUES (1, 'app')"));
+            Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+        } finally {
+            executeSql("DROP FUNCTION IF EXISTS " + writerSignature);
+            useDatabase("mv_analyzer");
+        }
+    }
+
+    @Test
     void pendingRollupReplayCancelsFilterThatRebindsToMatchOptions() throws Exception {
         long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer").getId();
         String sql = "CREATE MATERIALIZED VIEW pending_alias AS SELECT id AS doc_id FROM docs WHERE " + MATCH;

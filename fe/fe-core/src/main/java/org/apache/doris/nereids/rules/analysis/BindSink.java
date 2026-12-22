@@ -1424,6 +1424,9 @@ public class BindSink implements AnalysisRuleFactory {
                     if (entry.getKey() == baseIndexId || entry.getValue().getWhereClause() == null) {
                         continue;
                     }
+                    // The SQL below renders MATCH options as an unqualified call, which the writer's database
+                    // could bind to its own alias. Check the stored predicate before that round trip.
+                    MaterializedViewUtils.checkStoredMatchOptions(entry.getValue().getWhereClause());
                     StatementContext statementContext = new StatementContext();
                     Expression predicate = analyze(entry.getValue().getWhereClause().accept(
                             ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE), statementContext);
