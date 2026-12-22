@@ -62,6 +62,7 @@ namespace doris {
 
 class ScoreRuntime;
 class LambdaExecutionContext;
+class VirtualColumnCache;
 using ScoreRuntimeSPtr = std::shared_ptr<ScoreRuntime>;
 
 class IndexExecContext {
@@ -264,6 +265,8 @@ public:
 
     std::shared_ptr<IndexExecContext> get_index_context() const { return _index_context; }
 
+    VirtualColumnCache* virtual_column_cache() const { return _virtual_column_cache; }
+
     LambdaExecutionContext& lambda_execution_context();
 
     /// Creates a FunctionContext, and returns the index that's passed to fn_context() to
@@ -402,6 +405,10 @@ private:
     static void _reset_memory_usage(const VExprContextSPtrs& contexts);
 
     friend class VExpr;
+    friend class VirtualColumnCache;
+
+    // Borrowed only during one scan predicate call. Clones start unbound.
+    VirtualColumnCache* _virtual_column_cache = nullptr;
 
     /// The expr tree this context is for.
     VExprSPtr _root;

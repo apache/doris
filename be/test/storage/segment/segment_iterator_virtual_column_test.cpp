@@ -18,12 +18,21 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "core/block/block.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/virtual_column_cache.h"
+#include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
+#include "runtime/descriptors.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
@@ -47,7 +56,244 @@ TabletSchemaSPtr make_tablet_schema() {
     return tablet_schema;
 }
 
+class CountingVirtualColumn final : public VExpr {
+public:
+    CountingVirtualColumn()
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL) {}
+
+    const std::string& expr_name() const override {
+        static const std::string name = "counting_virtual_column";
+        return name;
+    }
+
+    Status execute_column_impl(VExprContext*, const Block*, const Selector* selector, size_t count,
+                               ColumnPtr& result) const override {
+        ++calls;
+        if (fail) {
+            return Status::InternalError("virtual column test failure");
+        }
+        auto values = ColumnUInt8::create();
+        for (size_t i = 0; i < count; ++i) {
+            values->insert_value((selector ? (*selector)[i] : i) % 2 == 0);
+        }
+        result = std::move(values);
+        return Status::OK();
+    }
+
+    bool is_deterministic() const override { return deterministic; }
+
+    mutable size_t calls = 0;
+    bool deterministic = true;
+    bool fail = false;
+};
+
+VExprContextSPtr make_counting_virtual_ref(const VExprSPtr& definition, int cid = 0) {
+    SlotDescriptor desc;
+    desc._id = SlotId(10 + cid);
+    desc._type = definition->data_type();
+    auto slot = std::make_shared<VirtualSlotRef>(&desc);
+    slot->set_column_id(cid);
+    slot->set_column_name(&definition->expr_name());
+    slot->set_column_data_type(desc._type);
+    slot->set_virtual_column_expr(definition);
+    slot->_init_column_reuse();
+    return std::make_shared<VExprContext>(slot);
+}
+
+void check_projected_column(SegmentIterator& iter, Block& block,
+                            const std::shared_ptr<CountingVirtualColumn>& output) {
+    ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+    EXPECT_EQ(output->calls, 0);
+    ColumnPtr result;
+    auto project = make_counting_virtual_ref(output);
+    ASSERT_TRUE(project->root()->execute_column(project.get(), &block, nullptr, 2, result).ok());
+    EXPECT_TRUE(result->get_bool(0));
+    EXPECT_TRUE(result->get_bool(1));
+    EXPECT_EQ(output->calls, 0);
+    EXPECT_EQ(iter._common_expr_ctxs_push_down.front()->virtual_column_cache(), nullptr);
+}
+
 } // namespace
+
+TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOneBatch) {
+    auto schema = make_tablet_schema();
+    auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
+    auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    SegmentIterator iter(segment, read_schema, options);
+    auto first = std::make_shared<CountingVirtualColumn>();
+    auto second = std::make_shared<CountingVirtualColumn>();
+    auto output = std::make_shared<CountingVirtualColumn>();
+    iter._common_expr_ctxs_push_down = {make_counting_virtual_ref(first),
+                                        make_counting_virtual_ref(second)};
+    iter._virtual_column_exprs[0] = std::make_shared<VExprContext>(output);
+    Block block;
+    block.insert({ColumnNothing::create(0), first->data_type(), "virtual_column"});
+    for (size_t batch = 1; batch <= 2; ++batch) {
+        iter._init_virtual_columns(&block);
+        // The first column is a placeholder. Input positions 0 and 2 correspond to 3 and 11.
+        ASSERT_EQ(block.rows(), 0);
+        uint16_t rowids[] = {3, 7, 11, 12};
+        iter._selected_size = 4;
+        ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
+        EXPECT_EQ(iter._selected_size, 2);
+        EXPECT_EQ(rowids[0], 3);
+        EXPECT_EQ(rowids[1], 11);
+        EXPECT_EQ(first->calls, batch);
+        EXPECT_EQ(second->calls, 0);
+        check_projected_column(iter, block, output);
+    }
+}
+
+TEST(SegmentIteratorVirtualColumnTest, SelectorOrderAndContent) {
+    auto expr = std::make_shared<CountingVirtualColumn>();
+    auto ctx = make_counting_virtual_ref(expr);
+    Block block;
+    block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
+    VirtualColumnCache cache(&block, 4);
+    ColumnPtr result;
+    auto evaluate = [&](const Selector& selector) {
+        VirtualColumnCache::Scope scope(*ctx, cache);
+        return ctx->root()->execute_column(ctx.get(), &block, &selector, selector.size(), result);
+    };
+    Selector selector = {0, 3};
+    ASSERT_TRUE(evaluate(selector).ok());
+    ASSERT_TRUE(evaluate(Selector {0, 3}).ok());
+    EXPECT_EQ(expr->calls, 1);
+    selector[0] = 3;
+    selector[1] = 0;
+    ASSERT_TRUE(evaluate(selector).ok());
+    EXPECT_EQ(expr->calls, 2);
+    EXPECT_FALSE(result->get_bool(0));
+    EXPECT_TRUE(result->get_bool(1));
+    ASSERT_TRUE(evaluate(Selector {1, 1}).ok());
+    EXPECT_EQ(expr->calls, 3);
+    EXPECT_FALSE(result->get_bool(0));
+    EXPECT_FALSE(result->get_bool(1));
+    // The first two selectors already occupy a full batch of retained rows.
+    Selector repeated = {1, 1};
+    EXPECT_FALSE(cache.lookup(0, &repeated, 2, result));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, SubsetHandoffRequiresExactSurvivors) {
+    auto expr = std::make_shared<CountingVirtualColumn>();
+    auto ctx = make_counting_virtual_ref(expr);
+    Block block;
+    block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
+    VirtualColumnCache cache(&block, 4);
+    ColumnPtr result;
+    {
+        VirtualColumnCache::Scope scope(*ctx, cache);
+        Selector selector = {0, 3};
+        ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, &selector, 2, result).ok());
+    }
+    EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
+    std::vector<uint32_t> ordinals;
+    cache.publish_full_columns(block, ordinals);
+    EXPECT_TRUE(ordinals.empty());
+    cache.publish_subsets(block, {0, 1, 0, 1}, 2);
+    EXPECT_EQ(block.rows(), 0);
+    cache.publish_subsets(block, {1, 0, 0, 1}, 2);
+    ASSERT_EQ(block.rows(), 2);
+    EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
+    EXPECT_FALSE(block.get_by_position(0).column->get_bool(1));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, NestedSlotsAndFailedEvaluation) {
+    auto expr = std::make_shared<CountingVirtualColumn>();
+    auto inner = make_counting_virtual_ref(expr);
+    auto outer = make_counting_virtual_ref(inner->root(), 1);
+    Block block;
+    block.insert({ColumnNothing::create(0), expr->data_type(), "inner"});
+    block.insert({ColumnNothing::create(0), expr->data_type(), "outer"});
+    VirtualColumnCache cache(&block, 4);
+    ColumnPtr result;
+    auto evaluate = [&]() {
+        VirtualColumnCache::Scope scope(*outer, cache);
+        return outer->root()->execute_column(outer.get(), &block, nullptr, 4, result);
+    };
+    expr->fail = true;
+    EXPECT_FALSE(evaluate().ok());
+    EXPECT_EQ(outer->virtual_column_cache(), nullptr);
+    EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
+    EXPECT_FALSE(cache.lookup(1, nullptr, 4, result));
+    expr->fail = false;
+    ASSERT_TRUE(evaluate().ok());
+    EXPECT_EQ(expr->calls, 2);
+    Selector subset = {3, 2, 2};
+    ASSERT_TRUE(cache.lookup(0, &subset, 3, result));
+    EXPECT_FALSE(result->get_bool(0));
+    EXPECT_TRUE(result->get_bool(1));
+    EXPECT_TRUE(result->get_bool(2));
+    ASSERT_TRUE(evaluate().ok());
+    EXPECT_EQ(expr->calls, 2);
+}
+
+TEST(SegmentIteratorVirtualColumnTest, DifferentBlockOrInputSizeBypassesCache) {
+    auto expr = std::make_shared<CountingVirtualColumn>();
+    auto ctx = make_counting_virtual_ref(expr);
+    Block block;
+    Block other;
+    block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
+    other.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
+    VirtualColumnCache cache(&block, 4);
+    VirtualColumnCache::Scope scope(*ctx, cache);
+    ColumnPtr result;
+    ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, nullptr, 4, result).ok());
+    ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &other, nullptr, 4, result).ok());
+    ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, nullptr, 2, result).ok());
+    EXPECT_EQ(result->size(), 2);
+    EXPECT_EQ(expr->calls, 3);
+    ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, nullptr, 4, result).ok());
+    EXPECT_EQ(result->size(), 4);
+    EXPECT_EQ(expr->calls, 3);
+}
+
+TEST(SegmentIteratorVirtualColumnTest, VolatileDefinitionIsNotSharedThroughNestedSlot) {
+    auto expr = std::make_shared<CountingVirtualColumn>();
+    expr->deterministic = false;
+    auto inner = make_counting_virtual_ref(expr);
+    auto outer = make_counting_virtual_ref(inner->root(), 1);
+    Block block;
+    block.insert({ColumnNothing::create(0), expr->data_type(), "inner"});
+    block.insert({ColumnNothing::create(0), expr->data_type(), "outer"});
+    VirtualColumnCache cache(&block, 4);
+    VirtualColumnCache::Scope scope(*outer, cache);
+    ColumnPtr result;
+    for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(outer->root()->execute_column(outer.get(), &block, nullptr, 4, result).ok());
+    }
+    EXPECT_EQ(expr->calls, 2);
+    EXPECT_FALSE(cache.lookup(0, nullptr, 4, result));
+    EXPECT_FALSE(cache.lookup(1, nullptr, 4, result));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, PublishedConstantIsConcreteAndFilteredOnce) {
+    auto type = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>());
+    auto ctx = make_counting_virtual_ref(std::make_shared<VLiteral>(type, Field()));
+    Block block;
+    block.insert({ColumnNothing::create(0), type, "virtual_column"});
+    VirtualColumnCache cache(&block, 4);
+    {
+        VirtualColumnCache::Scope scope(*ctx, cache);
+        ColumnPtr result;
+        ASSERT_TRUE(ctx->root()->execute_column(ctx.get(), &block, nullptr, 4, result).ok());
+        EXPECT_TRUE(is_column_const(*result));
+        Selector selected = {2, 0};
+        ASSERT_TRUE(cache.lookup(0, &selected, 2, result));
+        EXPECT_EQ(result->size(), 2);
+    }
+    std::vector<uint32_t> ordinals {0};
+    cache.publish_full_columns(block, ordinals);
+    ASSERT_EQ(ordinals.size(), 1);
+    Block::filter_block_internal(&block, ordinals, {1, 0, 1, 0});
+    const auto* column =
+            check_and_get_column<ColumnNullable>(block.get_by_position(0).column.get());
+    ASSERT_NE(column, nullptr);
+    EXPECT_EQ(column->size(), 2);
+    EXPECT_TRUE(column->only_null());
+}
 
 TEST(SegmentIteratorVirtualColumnTest, MaterializationExpandsConstNullableResult) {
     auto tablet_schema = make_tablet_schema();

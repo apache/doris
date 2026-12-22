@@ -66,6 +66,7 @@
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/virtual_column_cache.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
 #include "exprs/vmatch_predicate.h"
@@ -3531,7 +3532,16 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
+    // Score and ANN may supply their own result columns through VirtualColumnIterator.
+    std::optional<VirtualColumnCache> cache;
+    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
+        cache.emplace(block, selected_size);
+    }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        std::optional<VirtualColumnCache::Scope> scope;
+        if (cache) {
+            scope.emplace(*expr_ctx, *cache);
+        }
         RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
                                                  &can_filter_all));
         if (can_filter_all) {
@@ -3548,10 +3558,16 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    if (cache && !can_filter_all) {
+        cache->publish_full_columns(*block, materialized_block_ordinals);
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
 
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    if (cache) {
+        cache->publish_subsets(*block, filter, selected_size);
+    }
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
 }

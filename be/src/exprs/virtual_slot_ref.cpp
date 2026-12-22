@@ -21,12 +21,14 @@
 #include <glog/logging.h>
 #include <thrift/protocol/TDebugProtocol.h>
 
+#include <algorithm>
 #include <ostream>
 #include <vector>
 
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
@@ -34,9 +36,33 @@
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
+#include "exprs/virtual_column_cache.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 namespace doris {
+namespace {
+// A virtual slot can also wrap an index expression or a UDF. Functions that
+// opt out of constant evaluation (e.g. sleep) can have observable per-call effects.
+bool supports_virtual_column_reuse(const VExpr& expr) {
+    if (expr.is_virtual_slot_ref()) {
+        return assert_cast<const VirtualSlotRef&>(expr).can_reuse_column();
+    }
+    if (expr.node_type() == TExprNodeType::MATCH_PRED ||
+        expr.node_type() == TExprNodeType::SEARCH_EXPR) {
+        return false;
+    }
+    if (const auto* call = dynamic_cast<const VectorizedFnCall*>(&expr)) {
+        if (call->fn().binary_type != TFunctionBinaryType::BUILTIN ||
+            !call->uses_default_constant_evaluation()) {
+            return false;
+        }
+    }
+    return std::ranges::all_of(expr.children(), [](const auto& child) {
+        return supports_virtual_column_reuse(*child);
+    });
+}
+} // namespace
+
 VirtualSlotRef::VirtualSlotRef(const doris::TExprNode& node)
         : VExpr(node),
           _column_id(-1),
@@ -49,6 +75,12 @@ VirtualSlotRef::VirtualSlotRef(const SlotDescriptor* desc)
           _column_id(-1),
           _slot_id(desc->id()),
           _column_name(nullptr) {}
+
+void VirtualSlotRef::_init_column_reuse() {
+    _can_reuse_column = _virtual_column_expr->is_deterministic() &&
+                        !_virtual_column_expr->is_blockable() &&
+                        supports_virtual_column_reuse(*_virtual_column_expr);
+}
 
 Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor& desc,
                                VExprContext* context) {
@@ -92,6 +124,7 @@ Status VirtualSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescr
     _virtual_column_expr = temp_ctx->root();
     // Virtual column expr should do prepare with original context.
     RETURN_IF_ERROR(_virtual_column_expr->prepare(state, desc, context));
+    _init_column_reuse();
     _prepare_finished = true;
     return Status::OK();
 }
@@ -125,6 +158,12 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
     bool column_from_virtual_column_expr = false;
     if (this->_virtual_column_expr != nullptr) {
         if (col_nothing != nullptr) {
+            auto* cache = context ? context->virtual_column_cache() : nullptr;
+            const bool reuse = _can_reuse_column && cache && cache->matches(block, selector, count);
+            if (reuse && cache->lookup(_column_id, selector, count, result_column)) {
+                DCHECK_EQ(result_column->size(), count);
+                return Status::OK();
+            }
             // Virtual column is not materialized, so we need to materialize it.
             // Note: After executing 'execute', we cannot use the column from line 120 in subsequent code,
             // because the vector might be resized during execution, causing previous references to become invalid.
@@ -132,6 +171,9 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
             RETURN_IF_ERROR(_virtual_column_expr->execute_column(context, block, selector, count,
                                                                  tmp_column));
             result_column = std::move(tmp_column);
+            if (reuse) {
+                cache->store(_column_id, selector, result_column);
+            }
             column_from_virtual_column_expr = true;
 
             VLOG_DEBUG << fmt::format(
