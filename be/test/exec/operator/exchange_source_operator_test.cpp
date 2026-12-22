@@ -47,6 +47,7 @@
 #include "exec/sort/sorter.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
+#include "exprs/runtime_filter_expr.h"
 #include "testutil/column_helper.h"
 #include "testutil/creators.h"
 #include "testutil/mock/mock_descriptors.h"
@@ -1140,6 +1141,41 @@ TEST_F(ExchangeRuntimeFilterTest, RemoteQueueOnlySkipsFramesWithAppliedFilter) {
     EXPECT_EQ(output.get_by_position(1).column->get_int(0), 2);
     ASSERT_TRUE(_local_state->close(state).ok());
     check_already_applied_rows(*_local_state, 2);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, SkippedMaxBoundDoesNotMarkMinMaxComplete) {
+    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true, TRuntimeFilterType::MIN_MAX));
+    auto* state = _runtime_states[0].get();
+    RuntimeFilterConsumerHelper downstream({_desc});
+    ASSERT_TRUE(downstream.register_consumers(state, false, 17).ok());
+    ASSERT_NO_FATAL_FAILURE(publish_filter({100, 200}));
+    ASSERT_TRUE(_local_state->open(state).ok());
+    const auto& filters = _local_state->_runtime_filter_conjuncts;
+    ASSERT_EQ(filters.size(), 2);
+    // The MAX (<= 200) predicate has been unselective. MIN (>= 100) is still active.
+    auto& max_selectivity = filters[0]->get_runtime_filter_selectivity();
+    max_selectivity.set_sampling_frequency(10);
+    max_selectivity.update_judge_selectivity(0, 0, 50000, get_comparison_ignore_thredhold());
+    ASSERT_TRUE(max_selectivity.maybe_always_true_can_ignore());
+    ASSERT_FALSE(filters[1]->get_runtime_filter_selectivity().maybe_always_true_can_ignore());
+    feed({50, 150, 250});
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(
+            block, ColumnHelper::create_block<DataTypeInt64>({1500, 2500}, {150, 250})));
+    EXPECT_FALSE(block.applied_runtime_filters().test(0));
+
+    VExprContextSPtrs fresh;
+    ASSERT_TRUE(downstream
+                        .acquire_runtime_filter(state, fresh,
+                                                _op->operator_row_desc_before_projection())
+                        .ok());
+    ASSERT_EQ(fresh.size(), 2);
+    ASSERT_TRUE(VExprContext::filter_block_by_runtime_filters(fresh, &block).ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 150);
+    EXPECT_TRUE(block.applied_runtime_filters().test(0));
 }
 
 TEST_F(ExchangeRuntimeFilterTest, BitForFilterZeroDoesNotSkipFilterOne) {
