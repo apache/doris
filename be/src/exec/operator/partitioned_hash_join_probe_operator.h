@@ -229,9 +229,10 @@ public:
 
     bool need_more_input_data(RuntimeState* state) const override;
     bool is_blockable(RuntimeState* state) const override {
-        // Before spilling, the inner probe still evaluates remote FILE reads synchronously.
+        // The inner probe has its own RuntimeState. Its prepared expressions can
+        // require synchronous FILE reads even before that state exists.
         return JoinProbeOperatorX::is_blockable(state) ||
-               _inner_probe_operator->is_blockable(state);
+               _inner_probe_operator->has_blockable_expressions();
     }
     DataDistribution required_data_distribution(RuntimeState* state) const override {
         return _inner_probe_operator->required_data_distribution(state);

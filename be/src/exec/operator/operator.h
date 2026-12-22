@@ -888,8 +888,9 @@ public:
     virtual const ParsedPartitionBoundaries* parsed_partition_boundaries() const { return nullptr; }
     [[nodiscard]] std::string get_name() const override { return _op_name; }
     [[nodiscard]] virtual bool need_more_input_data(RuntimeState* state) const { return true; }
+    [[nodiscard]] bool has_blockable_expressions() const { return _blockable; }
     bool is_blockable(RuntimeState* state) const override {
-        return state->get_local_state(operator_id())->is_blockable() || _blockable;
+        return state->get_local_state(operator_id())->is_blockable() || has_blockable_expressions();
     }
 
     Status prepare(RuntimeState* state) override;
