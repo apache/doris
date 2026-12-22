@@ -185,7 +185,6 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gen_cpp/Data_types.h>
 #include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>

@@ -1222,7 +1222,7 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveAsofIndexForRecoveredPartiti
         merged_vals[1] = 1 << 25;
         Block merged = ColumnHelper::create_block<DataTypeInt32>(merged_vals);
         ColumnRawPtrs raw_ptrs {merged.get_by_position(0).column.get()};
-        ASSERT_TRUE(inner_sink._hash_table_init(state, raw_ptrs, nullptr).ok());
+        ASSERT_TRUE(inner_sink._hash_table_init(raw_ptrs, nullptr, false).ok());
         ASSERT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt32>>(
                 inner_shared->hash_table_variant_vector.front()->method_variant));
         const auto& direct = std::get<DirectPrimaryTypeHashTableContext<UInt32>>(
@@ -1311,6 +1311,22 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, ReserveRecoveredAsofBuildAllocation
     EXPECT_EQ(probe->get_reserve_mem_size(state),
               base + heads + (rows + 1) * sizeof(StringRef) +
                       estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows + 1));
+
+    // Recovery has no mock row. Row 0 needs eight bytes and a hidden 32-byte
+    // NULL payload must not force the inner build to use StringRef.
+    auto nullable_string = make_nullable(string_type);
+    sink->_build_expr_ctxs[0] =
+            std::make_shared<VExprContext>(VSlotRef::create_shared(0, 0, -1, nullable_string, "s"));
+    std::vector<std::string> values(rows, "a");
+    values[0] = "12345678";
+    values[1] = std::string(32, 'x');
+    std::vector<uint8_t> nulls(rows, 0);
+    nulls[1] = 1;
+    auto masked = ColumnHelper::create_nullable_column<DataTypeString>(values, nulls);
+    base = recover(Block {{masked, nullable_string, "s"}});
+    EXPECT_EQ(probe->get_reserve_mem_size(state),
+              base + heads + (rows + 1) * sizeof(UInt64) +
+                      estimate_asof_index_bytes<uint64_t>(rows, 3, false, rows + 1));
 
     auto nullable_time = make_nullable(time_type);
     // Retained composite keys are built for every slot, even with no index entries.

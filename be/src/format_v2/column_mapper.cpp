@@ -538,6 +538,7 @@ std::string ColumnMapping::debug_string() const {
                               [](const ColumnMapping& child) { return child.debug_string(); })
         << ", is_trivial=" << is_trivial << ", is_constant=" << constant_index.has_value()
         << ", filter_conversion=" << filter_conversion_type_to_string(filter_conversion)
+        << ", requires_blob_materialization=" << requires_blob_materialization
         << ", virtual_column_type=" << virtual_column_type_to_string(virtual_column_type)
         << ", has_default_expr=" << (default_expr != nullptr) << "}";
     return out.str();
@@ -2281,6 +2282,10 @@ static Status build_scan_projection(ColumnMapping* mapping, bool enable_variant_
     const auto file_column_id = LocalColumnId(mapping->file_local_id.value());
     *projection = LocalColumnIndex::top_level(file_column_id);
     projection->timestamp_is_adjusted_to_utc = mapping->timestamp_is_adjusted_to_utc;
+    // BLOB readers materialize the physical descriptor tree instead of an ordinary FILE projection.
+    if (mapping->requires_blob_materialization) {
+        return Status::OK();
+    }
     if (enable_variant_leaf_projection && build_variant_projection(*mapping, projection)) {
         // The per-file Parquet reader will validate residual-value statistics before honoring this
         // physical leaf projection; unsafe files atomically fall back to the complete Variant.
@@ -2507,6 +2512,30 @@ Status TableColumnMapper::_create_mapping_for_column(const ColumnDefinition& tab
         }
         return TableVirtualColumnType::INVALID;
     }();
+    if (const auto blob_materialization_it =
+                _options.table_reader_materialized_blob_columns.find(global_index);
+        blob_materialization_it != _options.table_reader_materialized_blob_columns.end()) {
+        const auto* file_field =
+                blob_materialization_it->second == BlobMaterializationInput::PHYSICAL_COLUMN
+                        ? _find_file_field(table_column, _file_schema)
+                        : nullptr;
+        if (file_field != nullptr) {
+            // Read the complete physical tree. The owning TableReader converts its leaves;
+            // FILE's logical struct children must never be matched against binary descriptors.
+            DORIS_CHECK(file_field->local_id >= 0 ||
+                        file_field->local_id == GLOBAL_ROWID_COLUMN_ID);
+            mapping->file_local_id = file_field->local_id;
+            mapping->file_column_name = file_field->name;
+            mapping->original_file_type = file_field->type;
+            mapping->original_file_children = file_field->children;
+            mapping->projected_file_children = file_field->children;
+            mapping->file_type = file_field->type;
+        }
+        mapping->requires_blob_materialization = true;
+        mapping->is_trivial = false;
+        mapping->filter_conversion = FilterConversionType::FINALIZE_ONLY;
+        return Status::OK();
+    }
     // Row-lineage names are Iceberg metadata contracts, not reserved names in generic Hive,
     // Hudi, or Paimon schemas. Only the Iceberg reader may opt into virtual synthesis.
     const auto row_lineage_type =
@@ -2864,7 +2893,7 @@ Status TableColumnMapper::create_scan_request(
     // already applied the final scan projection to mapping.file_type/projected_file_children before
     // rewriting filter expressions.
     for (auto& mapping : _mappings) {
-        if (!mapping.file_local_id.has_value()) {
+        if (!mapping.file_local_id.has_value() || mapping.requires_blob_materialization) {
             continue;
         }
         const auto local_id = LocalColumnId(*mapping.file_local_id);
@@ -2884,7 +2913,9 @@ Status TableColumnMapper::reconcile_scan_request_after_customization(
     for (auto* mappings : {&_mappings, &_predicate_mappings, &_hidden_mappings}) {
         const bool is_output = mappings == &_mappings;
         for (auto& mapping : *mappings) {
-            if (!mapping.file_local_id.has_value()) {
+            // BLOB descriptors retain their physical tree for TableReader materialization.
+            // Rebuilding an ordinary projection here would cast raw STRING inputs to FILE.
+            if (mapping.requires_blob_materialization || !mapping.file_local_id.has_value()) {
                 continue;
             }
             const auto id = LocalColumnId(*mapping.file_local_id);

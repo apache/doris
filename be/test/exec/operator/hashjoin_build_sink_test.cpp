@@ -219,7 +219,7 @@ TEST_F(HashJoinBuildSinkTest, ReuseCachedBuildKeyBoundsAcrossReserveAndDirectMap
                 local._build_side_mutable_block.merge_ignore_overflow(std::move(final_block)).ok());
         Block merged = local._build_side_mutable_block.to_block();
         ColumnRawPtrs raw_ptrs {merged.get_by_position(0).column.get()};
-        ASSERT_TRUE(local._hash_table_init(state, raw_ptrs, nullptr).ok());
+        ASSERT_TRUE(local._hash_table_init(raw_ptrs, nullptr, false).ok());
 
         const auto& extended = std::get<PrimaryKeyBounds<UInt32>>(local._build_key_bounds);
         EXPECT_EQ(extended.scanned_rows, 7U);
@@ -262,7 +262,7 @@ TEST_F(HashJoinBuildSinkTest, ReuseCachedBuildKeyBoundsAcrossReserveAndDirectMap
                 local._build_side_mutable_block.merge_ignore_overflow(std::move(final_block)).ok());
         Block merged = local._build_side_mutable_block.to_block();
         ColumnRawPtrs raw_ptrs {merged.get_by_position(0).column.get()};
-        ASSERT_TRUE(local._hash_table_init(state, raw_ptrs, nullptr).ok());
+        ASSERT_TRUE(local._hash_table_init(raw_ptrs, nullptr, false).ok());
 
         EXPECT_TRUE(std::holds_alternative<PrimaryTypeHashTableContext<UInt32>>(
                 shared->hash_table_variant_vector.front()->method_variant));
@@ -289,7 +289,7 @@ TEST_F(HashJoinBuildSinkTest, ReuseCachedBuildKeyBoundsAcrossReserveAndDirectMap
 
         Block merged = ColumnHelper::create_block<DataTypeInt64>({0, -5, -1});
         ColumnRawPtrs raw_ptrs {merged.get_by_position(0).column.get()};
-        ASSERT_TRUE(local._hash_table_init(state, raw_ptrs, nullptr).ok());
+        ASSERT_TRUE(local._hash_table_init(raw_ptrs, nullptr, false).ok());
 
         ASSERT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt64>>(
                 shared->hash_table_variant_vector.front()->method_variant));
@@ -334,7 +334,6 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         EXPECT_EQ(b.max_key, 1000000000U);
         EXPECT_EQ(b.non_null_rows, rows - 2);
         EXPECT_EQ(b.capped_range(), 1U);
-        EXPECT_TRUE(b.allow_direct_mapping());
 
         // Direct mapping with external null_map (matching _extract_join_column) agrees.
         auto variant = std::make_shared<JoinDataVariants>();
@@ -344,8 +343,8 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         ColumnRawPtrs raw_ptrs {&nullable->get_nested_column()};
         std::vector<std::shared_ptr<JoinDataVariants>> variants {variant};
         PrimaryKeyBoundsVariant uncached;
-        primary_to_direct_mapping(&ctx, raw_ptrs, variants, nullable->get_null_map_data().data(),
-                                  &uncached);
+        try_convert_to_direct_mapping(&ctx, raw_ptrs, nullable->get_null_map_data().data(),
+                                      variants, &uncached);
         ASSERT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt32>>(
                 variant->method_variant));
         const auto& direct =
@@ -356,7 +355,7 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
 
     // All-NULL column: ordinary equality excludes observed NULL keys from entry/search
     // budgets (charging only bucket scratch plus any pending EOS rows), while null-safe
-    // equality (<=>) still reserves full non-dense group/entry/search storage.
+    // equality (<=>) reserves the dense NULL group and its entry/search storage.
     {
         auto node = _helper.create_test_plan_node(TJoinOp::ASOF_LEFT_OUTER_JOIN,
                                                   {TPrimitiveType::INT}, {true}, {true});
@@ -386,18 +385,14 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         EXPECT_EQ(b.capped_range(), 0U);
         EXPECT_EQ(b.non_null_rows, 0U);
         EXPECT_TRUE(b.empty());
-        EXPECT_FALSE(b.allow_direct_mapping());
-        // Two or more unknown keys can still select the widest direct table.
-        const size_t extra_heads =
-                (1U << 23) + 2 - (hash_join_table_calc_bucket_size(rows + pending + 1) + 2);
-        EXPECT_EQ(eos_reserved, extra_heads * sizeof(uint32_t) +
-                                        estimate_asof_index_bytes<uint64_t>(pending, pending, false,
-                                                                            rows + pending));
+        // A real NULL in the prefix caps even an unseen batch at the hashed directory size.
+        EXPECT_EQ(eos_reserved,
+                  estimate_asof_index_bytes<uint64_t>(pending, pending, false, rows + pending));
 
         // Null-safe equal (<=>): observed NULL rows enter the NULL group and keep full budget.
         sink->_is_null_safe_eq_join = {true};
         EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows, std::array {0}, &bounds),
-                  estimate_asof_index_bytes<uint64_t>(rows, 1, false, rows));
+                  estimate_asof_index_bytes<uint64_t>(rows, 1, true, rows));
     }
 
     // Full-width signed BIGINT ({-1, 0}) caps span without overflow; compact negative
@@ -411,7 +406,7 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         ASSERT_TRUE(wide_stats.has_value());
         EXPECT_EQ(wide_stats->range, static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1);
         EXPECT_EQ(wide_stats->non_null_rows, 2U);
-        EXPECT_FALSE(std::get<PrimaryKeyBounds<UInt64>>(wide_bounds).allow_direct_mapping());
+        EXPECT_GT(wide_stats->range, direct_mapping_range_limit(sizeof(UInt64), 3, false));
 
         auto neg_col = ColumnHelper::create_column<DataTypeInt64>({0, -5, -1});
         PrimaryKeyBoundsVariant neg_bounds;
@@ -420,27 +415,28 @@ TEST_F(HashJoinBuildSinkTest, PrimaryKeyBoundsNullUnsignedWidthAndConst) {
         ASSERT_TRUE(neg_stats.has_value());
         EXPECT_EQ(neg_stats->range, 5U);
         EXPECT_EQ(neg_stats->non_null_rows, 2U);
-        EXPECT_TRUE(std::get<PrimaryKeyBounds<UInt64>>(neg_bounds).allow_direct_mapping());
+        EXPECT_LE(neg_stats->range, direct_mapping_range_limit(sizeof(UInt64), 3, false));
     }
 
-    // Narrow (UInt8/UInt16) and 128-bit widths avoid truncation in capped_range/allow_direct_mapping.
+    // Narrow (UInt8/UInt16) and 128-bit widths avoid truncation in capped_range().
     {
         PrimaryKeyBounds<UInt8> b8 {0, 255, 3, 2};
         EXPECT_EQ(b8.capped_range(), 256U);
-        EXPECT_TRUE(b8.allow_direct_mapping());
+        EXPECT_EQ(b8.capped_range(), direct_mapping_range_limit(sizeof(UInt8), 3, true));
 
         PrimaryKeyBounds<UInt16> b16 {0, 65535, 3, 2};
         EXPECT_EQ(b16.capped_range(), 65536U);
-        EXPECT_TRUE(b16.allow_direct_mapping());
+        EXPECT_EQ(b16.capped_range(), direct_mapping_range_limit(sizeof(UInt16), 3, true));
 
         PrimaryKeyBounds<UInt128> b128_compact {UInt128(100), UInt128(110), 3, 2};
         EXPECT_EQ(b128_compact.capped_range(), 11U);
-        EXPECT_TRUE(b128_compact.allow_direct_mapping());
+        EXPECT_LE(b128_compact.capped_range(),
+                  direct_mapping_range_limit(sizeof(UInt128), 3, false));
 
         PrimaryKeyBounds<UInt128> b128_wide {UInt128(0), std::numeric_limits<UInt128>::max(), 3, 2};
         EXPECT_EQ(b128_wide.capped_range(),
                   static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1);
-        EXPECT_FALSE(b128_wide.allow_direct_mapping());
+        EXPECT_GT(b128_wide.capped_range(), direct_mapping_range_limit(sizeof(UInt128), 3, false));
     }
 
     // ColumnConst (possible in recovered spill blocks) handles both non-NULL and NULL in O(1).
@@ -509,11 +505,11 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexCountsRecoveryMockRowAtDenseThresh
               estimate_asof_index_bytes<uint64_t>(cutoff_minus_one, 1, false, cutoff_minus_one));
 }
 
-TEST_F(HashJoinBuildSinkTest, NullSkippingDirectMappingBoundsScopedToAsofJoin) {
+TEST_F(HashJoinBuildSinkTest, NullSkippingDirectMappingCachesOnlyAsofBounds) {
     auto* state = _helper.runtime_state.get();
     auto key_type = make_nullable(std::make_shared<DataTypeInt32>());
 
-    auto run_build = [&](TJoinOp::type op) {
+    auto run_build = [&](TJoinOp::type op, int32_t last_key) {
         auto node = _helper.create_test_plan_node(op, {TPrimitiveType::INT}, {true}, {true});
         auto [probe, sink] = _helper.create_operators(node);
         sink->_build_expr_ctxs.push_back(
@@ -546,33 +542,40 @@ TEST_F(HashJoinBuildSinkTest, NullSkippingDirectMappingBoundsScopedToAsofJoin) {
         local._memory_used_counter = &used_mem;
 
         // Row 0 is the mock row (NULL, 0); row 1 is a real NULL with payload 0; rows 2-3 are
-        // compact high keys [100000000, 100001000].
-        auto col = ColumnHelper::create_nullable_column<DataTypeInt32>({0, 0, 100000000, 100001000},
+        // high keys whose span determines whether the masked directory fits.
+        auto col = ColumnHelper::create_nullable_column<DataTypeInt32>({0, 0, 100000000, last_key},
                                                                        {1, 1, 0, 0});
         Block block {{std::move(col), key_type, "k"}};
         Status st = local.process_build_block(state, block);
         return std::tuple {st, shared, local._build_key_bounds};
     };
 
-    // Ordinary join retains prior behavior: NULL payload 0 widens the span and keeps it hashed.
-    {
-        auto [st, shared, bounds] = run_build(TJoinOp::FULL_OUTER_JOIN);
+    // Both joins ignore hidden zeroes and reject a sparse masked directory.
+    for (auto op : {TJoinOp::FULL_OUTER_JOIN, TJoinOp::ASOF_LEFT_OUTER_JOIN}) {
+        auto [st, shared, bounds] = run_build(op, 100001000);
+        EXPECT_EQ(std::holds_alternative<PrimaryKeyBounds<UInt32>>(bounds), is_asof_join(op));
         ASSERT_TRUE(st.ok()) << st;
         EXPECT_TRUE(std::holds_alternative<PrimaryTypeHashTableContext<UInt32>>(
+                shared->hash_table_variant_vector.front()->method_variant));
+    }
+    {
+        auto [st, shared, bounds] = run_build(TJoinOp::FULL_OUTER_JOIN, 100000001);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt32>>(
                 shared->hash_table_variant_vector.front()->method_variant));
         EXPECT_TRUE(std::holds_alternative<std::monostate>(bounds));
     }
 
     // ASOF join skips NULL rows consistently with reservation and uses direct mapping.
     {
-        auto [st, shared, bounds] = run_build(TJoinOp::ASOF_LEFT_OUTER_JOIN);
+        auto [st, shared, bounds] = run_build(TJoinOp::ASOF_LEFT_OUTER_JOIN, 100000001);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_TRUE(std::holds_alternative<DirectPrimaryTypeHashTableContext<UInt32>>(
                 shared->hash_table_variant_vector.front()->method_variant));
         const auto& direct = std::get<DirectPrimaryTypeHashTableContext<UInt32>>(
                 shared->hash_table_variant_vector.front()->method_variant);
         EXPECT_EQ(direct._min_key, 100000000U);
-        EXPECT_EQ(direct._max_key, 100001000U);
+        EXPECT_EQ(direct._max_key, 100000001U);
         ASSERT_TRUE(std::holds_alternative<PrimaryKeyBounds<UInt32>>(bounds));
         EXPECT_EQ(std::get<PrimaryKeyBounds<UInt32>>(bounds).scanned_rows, 4U);
     }
@@ -592,7 +595,7 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
             VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
 
     // 40,000 nullable rows: 39,998 NULLs with payload 0 and 2 real keys spanning 8,000,000.
-    // Skipping NULLs selects direct mapping with ~8M head slots (~30.5 MiB).
+    // The masked range exceeds the ordinary hash directory, so no extra heads are needed.
     constexpr size_t rows = 40000;
     std::vector<int32_t> vals(rows, 0);
     std::vector<uint8_t> nulls(rows, 1);
@@ -603,13 +606,21 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
     auto col = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
     MutableBlock block(Block {{col, key_type, "k"}});
 
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows),
+              estimate_asof_index_bytes<uint64_t>(2, 2, false, rows + 1));
+
+    // Without a real NULL, the same sparse range can still use direct mapping.
+    std::fill(nulls.begin(), nulls.end(), 0);
+    std::fill(vals.begin(), vals.end(), 100000000);
+    vals[2] = 108000000;
     constexpr size_t direct_slots = 8000001U + 3U;
     const size_t hashed_slots = hash_join_table_calc_bucket_size(rows + 2) + 2;
     const size_t expected_extra = (direct_slots - hashed_slots) * sizeof(uint32_t);
-    EXPECT_EQ(sink->get_asof_reserve_mem_size(block, rows),
-              expected_extra + estimate_asof_index_bytes<uint64_t>(2, 2, false, rows + 1));
+    auto unmasked = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
+    MutableBlock unmasked_block(Block {{unmasked, key_type, "k"}});
+    EXPECT_EQ(sink->get_asof_reserve_mem_size(unmasked_block, rows),
+              expected_extra + estimate_asof_index_bytes<uint64_t>(rows, rows, false, rows + 1));
 
-    // EOS reservation combines hashed heads + direct-mapping excess to cover direct_slots * 4.
     auto shared = HashJoinSharedState::create_shared();
     shared->hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
     shared->build_exprs_size = 1;
@@ -623,8 +634,7 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
     const size_t eos_reserved = local.get_reserve_mem_size(state, true);
     EXPECT_GE(eos_reserved,
               direct_slots * sizeof(uint32_t) +
-                      estimate_asof_index_bytes<uint64_t>(
-                              2 + state->batch_size(), 2 + state->batch_size(), false, eos_rows));
+                      estimate_asof_index_bytes<uint64_t>(eos_rows, eos_rows, false, eos_rows));
 
     // Adding a wide key disables direct mapping, so no direct-mapping head excess is added.
     vals.push_back(100000000 + (1 << 23));
@@ -632,7 +642,7 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofIndexAccountsForSparseDirectMappingHead
     auto wide_col = ColumnHelper::create_nullable_column<DataTypeInt32>(vals, nulls);
     MutableBlock wide_block(Block {{wide_col, key_type, "k"}});
     EXPECT_EQ(sink->get_asof_reserve_mem_size(wide_block, rows + 1),
-              estimate_asof_index_bytes<uint64_t>(3, 3, false, rows + 2));
+              estimate_asof_index_bytes<uint64_t>(rows + 1, rows + 1, false, rows + 2));
 }
 
 TEST_F(HashJoinBuildSinkTest, TinyAsofBuildReleasesBucketScratchBeforeProbe) {

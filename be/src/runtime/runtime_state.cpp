@@ -45,6 +45,7 @@
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "io/fs/obj_storage_file_system.h"
+#include "io/io_common.h"
 #include "load/load_path_mgr.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
@@ -58,6 +59,20 @@
 #include "util/uid_util.h"
 
 namespace doris {
+
+void RuntimeState::init_file_read_io_context(io::IOContext* io_ctx) const {
+    io_ctx->query_id = &query_id();
+    if (query_options().query_type == TQueryType::SELECT) {
+        io_ctx->reader_type = ReaderType::READER_QUERY;
+        // Missing options from an older FE must not enable a new remote-read policy.
+        io_ctx->enable_file_cache_io_adaptor =
+                query_options().__isset.enable_file_cache_io_adaptor &&
+                query_options().enable_file_cache_io_adaptor;
+        if (auto* query_ctx = get_query_ctx(); query_ctx != nullptr) {
+            io_ctx->remote_scan_cache_write_limiter = query_ctx->remote_scan_cache_write_limiter();
+        }
+    }
+}
 
 segment_v2::CompressionTypePB RuntimeState::fragement_transmission_compression_type() const {
     if (_query_options.__isset.fragment_transmission_compression_codec) {

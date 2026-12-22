@@ -894,7 +894,9 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     // append key_bounds to current rowset
     RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
     rowset->get_num_segment_rows(&_segment_num_rows);
-    _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    _segments_key_bounds_truncated = _segments_key_bounds_truncated.value_or(false) ||
+                                     rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    _segments_key_bounds_aggregated |= rowset->rowset_meta()->is_segments_key_bounds_aggregated();
 
     // TODO update zonemap
     if (rowset->rowset_meta()->has_delete_predicate()) {
@@ -1123,15 +1125,29 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         rowset_meta->set_segments_key_bounds_truncated(segments_key_bounds_truncated.value());
     }
     rowset_meta->set_num_segment_rows(segment_rows);
+    auto segment_num = _num_seg();
     // segment key bounds are empty in old version(before version 1.2.x). So we should not modify
     // the overlap property when key bounds are empty.
     // for mow table with cluster keys, the overlap is used for cluster keys,
-    // the key_bounds is primary keys
-    if (!segments_encoded_key_bounds.empty() &&
+    // the key_bounds is primary keys.
+    // Re-inferring segments_overlap from key bounds requires complete per-segment bounds.
+    // When a multi-segment OVERLAPPING rowset with aggregated key bounds is linked via
+    // add_rowset() (e.g. clone/convert_rowset_ids, storage migration, snapshot restore, or
+    // linked schema change), segments_encoded_key_bounds holds only a single global [min, max]
+    // entry for N > 1 segments (e.g. 3 overlapping segments collapsed into 1 entry). Passing
+    // that single entry to is_segment_overlapping() always returns false and would overwrite
+    // OVERLAPPING with NONOVERLAPPING, causing subsequent compaction to concatenate overlapping
+    // segments sequentially without multi-way merge. Also require size == segment_num (when not
+    // building a partial tmp rowset) so legacy inconsistent metadata cannot downgrade overlap.
+    const auto bounds_count = cast_set<int64_t>(segments_encoded_key_bounds.size());
+    const bool has_complete_per_segment_key_bounds =
+            !_segments_key_bounds_aggregated && !segments_encoded_key_bounds.empty() &&
+            (completed_segment_ids != nullptr || bounds_count == segment_num);
+    if (has_complete_per_segment_key_bounds &&
         !is_segment_overlapping(segments_encoded_key_bounds) &&
         _context.tablet_schema->cluster_key_uids().empty()) {
         rowset_meta->set_segments_overlap(NONOVERLAPPING);
-    } else if (!segments_encoded_key_bounds.empty() &&
+    } else if (has_complete_per_segment_key_bounds &&
                is_segment_overlapping(segments_encoded_key_bounds) &&
                _rowset_meta->is_changelog()) {
         // A changelog horizontal merge output can hold the same user key in more than
@@ -1144,17 +1160,19 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         rowset_meta->set_segments_overlap(OVERLAPPING);
     }
 
-    auto segment_num = _num_seg();
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
-        auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
-        if (segments_encoded_key_bounds_size != segment_num) {
+        // Aggregated key bounds store a single global [min, max] entry for all segments
+        // (olap_file.proto), whereas unaggregated rowsets store one entry per segment.
+        // Reject mismatched counts (e.g. 2 bounds for 3 segments) instead of silently
+        // re-aggregating corrupted metadata.
+        const int64_t expected_bounds = _segments_key_bounds_aggregated ? 1 : segment_num;
+        if (bounds_count != expected_bounds) {
             return Status::InternalError(
-                    "segments_encoded_key_bounds_size should  equal to _num_seg, "
-                    "segments_encoded_key_bounds_size "
-                    "is: {}, _num_seg is: {}",
-                    segments_encoded_key_bounds_size, segment_num);
+                    "expected {} key bounds, got {} for {} segments, tablet={}, rowset={}",
+                    expected_bounds, bounds_count, segment_num, _context.tablet_id,
+                    _context.rowset_id.to_string());
         }
-        if (segment_rows.size() != segment_num) {
+        if (cast_set<int64_t>(segment_rows.size()) != segment_num) {
             return Status::InternalError(
                     "segment_rows size should equal to _num_seg, segment_rows size is: {}, "
                     "_num_seg is {}, tablet={}, rowset={}, txn={}",
@@ -1178,9 +1196,15 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
                                      _total_index_size);
     rowset_meta->set_data_disk_size(total_data_size + _total_data_size);
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
-    bool aggregate_key_bounds = config::enable_aggregate_non_mow_key_bounds &&
-                                !_context.enable_unique_key_merge_on_write &&
-                                !_rowset_meta->is_changelog();
+    // If any linked input rowset already carried aggregated key bounds, we cannot recover
+    // per-segment bounds even when enable_aggregate_non_mow_key_bounds is false on this BE
+    // (e.g. cross-config clone from an aggregated source BE to a non-aggregated target BE).
+    // Keep the output aggregated so segments_key_bounds_aggregated stays consistent with the
+    // single-entry bounds layout.
+    bool aggregate_key_bounds =
+            _segments_key_bounds_aggregated ||
+            (config::enable_aggregate_non_mow_key_bounds &&
+             !_context.enable_unique_key_merge_on_write && !_rowset_meta->is_changelog());
     rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);

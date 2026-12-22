@@ -213,6 +213,27 @@ struct JoinDataVariants {
 // Maximum inclusive key range for direct mapping of keys wider than UInt16.
 inline constexpr size_t MAX_DIRECT_MAPPING_RANGE = (1U << 23) - 1;
 
+// The direct directory has one out-of-range slot in addition to the key range.
+// With a real NULL, hiding a zero payload can make [100000000, 108000000, NULL]
+// look compact. Keep wide masked keys within the ordinary hash directory.
+inline size_t direct_mapping_range_limit(size_t width, size_t build_slots, bool has_null_key) {
+    switch (width) {
+    case sizeof(UInt8):
+        return 1U << 8;
+    case sizeof(UInt16):
+        return 1U << 16;
+    case sizeof(UInt32):
+    case sizeof(UInt64):
+    case sizeof(UInt128):
+        return has_null_key
+                       ? std::min<size_t>(MAX_DIRECT_MAPPING_RANGE,
+                                          hash_join_table_calc_bucket_size(build_slots + 1) - 1)
+                       : MAX_DIRECT_MAPPING_RANGE;
+    default:
+        return 0;
+    }
+}
+
 template <typename FieldType>
 struct PrimaryKeyBounds {
     FieldType min_key = std::numeric_limits<FieldType>::max();
@@ -241,17 +262,6 @@ struct PrimaryKeyBounds {
             constexpr FieldType max_span =
                     static_cast<FieldType>(std::numeric_limits<uint32_t>::max());
             return static_cast<size_t>(span < max_span ? span : max_span) + 1;
-        }
-    }
-
-    bool allow_direct_mapping() const {
-        if (empty()) {
-            return false;
-        }
-        if constexpr (sizeof(FieldType) <= sizeof(UInt16)) {
-            return true;
-        } else {
-            return max_key - min_key < static_cast<FieldType>(MAX_DIRECT_MAPPING_RANGE);
         }
     }
 };
@@ -360,7 +370,6 @@ void update_primary_key_bounds(const IColumn& column, size_t first_row, const ui
 struct PrimaryKeyRangeStats {
     size_t range = 0;
     size_t non_null_rows = 0;
-    bool allow_direct_mapping = false;
 };
 
 // Both the observed-key scan and the upper bound for unseen keys must
@@ -385,7 +394,7 @@ inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
             bounds = &cached_bounds.emplace<PrimaryKeyBounds<FieldType>>();
         }
         update_primary_key_bounds(column, first_row, nullptr, *bounds);
-        return {bounds->capped_range(), bounds->non_null_rows, bounds->allow_direct_mapping()};
+        return {bounds->capped_range(), bounds->non_null_rows};
     };
     switch (primary_key_width(data_type)) {
     case sizeof(UInt8):
@@ -404,11 +413,22 @@ inline std::optional<PrimaryKeyRangeStats> update_primary_key_bounds_for_type(
 }
 
 template <typename Method>
-void primary_to_direct_mapping(Method* context, const ColumnRawPtrs& key_columns,
-                               const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-                               const uint8_t* null_map = nullptr,
-                               PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    using FieldType = typename Method::Base::Key;
+void try_convert_to_direct_mapping(Method*, const ColumnRawPtrs&, const uint8_t*,
+                                   const std::vector<std::shared_ptr<JoinDataVariants>>&,
+                                   PrimaryKeyBoundsVariant*) {}
+
+template <typename FieldType>
+    requires(sizeof(FieldType) <= sizeof(UInt128))
+void try_convert_to_direct_mapping(
+        PrimaryTypeHashTableContext<FieldType>*, const ColumnRawPtrs& key_columns,
+        const uint8_t* null_map, const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
+        PrimaryKeyBoundsVariant* cached_bounds) {
+    DCHECK_EQ(key_columns.size(), 1);
+    DCHECK(!is_column_nullable(*key_columns[0]));
+    const size_t num_rows = key_columns[0]->size();
+    if (num_rows <= 1) {
+        return; // No real build rows, only the mock row.
+    }
     PrimaryKeyBounds<FieldType> local_bounds;
     auto* bounds = &local_bounds;
     if (cached_bounds != nullptr) {
@@ -418,56 +438,20 @@ void primary_to_direct_mapping(Method* context, const ColumnRawPtrs& key_columns
             bounds = &cached_bounds->emplace<PrimaryKeyBounds<FieldType>>();
         }
     }
-    // Skip first mocked row.
     update_primary_key_bounds(*key_columns[0], 1, null_map, *bounds);
-
-    if (bounds->allow_direct_mapping()) {
-        for (const auto& variant_ptr : variant_ptrs) {
-            variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(
-                    bounds->max_key, bounds->min_key);
-        }
+    const size_t limit =
+            direct_mapping_range_limit(sizeof(FieldType), num_rows, null_map != nullptr);
+    if (bounds->capped_range() > limit) {
+        return;
     }
-}
-
-template <typename Method>
-void try_convert_to_direct_mapping(
-        Method* method, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt8>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs, null_map, cached_bounds);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt16>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs, null_map, cached_bounds);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt32>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs, null_map, cached_bounds);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt64>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs, null_map, cached_bounds);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt128>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs,
-        const uint8_t* null_map = nullptr, PrimaryKeyBoundsVariant* cached_bounds = nullptr) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs, null_map, cached_bounds);
+    // All-NULL builds map [0, 0] with a separate NULL bucket. Leave the
+    // cached bounds empty so they still describe the observed non-NULL keys.
+    const FieldType min_key = bounds->empty() ? FieldType {} : bounds->min_key;
+    const FieldType max_key = bounds->empty() ? FieldType {} : bounds->max_key;
+    for (const auto& variant_ptr : variant_ptrs) {
+        variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(max_key,
+                                                                                          min_key);
+    }
 }
 
 } // namespace doris
