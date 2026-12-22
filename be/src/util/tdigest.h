@@ -532,6 +532,19 @@ public:
             return;
         }
 
+        // For a bounded first run, sort the pending samples in place. Allocate both
+        // outputs before changing the shared digest so either failure is retryable.
+        if (_processed.empty() && n <= _max_processed) {
+            DorisVector<Centroid> processed;
+            DorisVector<Weight> cumulative;
+            processed.reserve(n);
+            cumulative.reserve(n + 1);
+            _processed.swap(processed);
+            _cumulative.swap(cumulative);
+            _process();
+            return;
+        }
+
         // Reserve for the next window row in proportion to the existing run.
         const auto growth = 2 * _processed.size();
         TDigest next(_compression, _max_unprocessed, _max_processed);

@@ -911,10 +911,34 @@ TEST(QuantileStateTest, FailedCompressionLeavesSharedDigestReadable) {
     std::vector<uint8_t> expected(reference.get_serialized_size());
     ASSERT_EQ(expected.size(), reference.serialize(expected.data()));
 
-    // Three centroids leave too little room for growing the output from one to two.
-    // Five fit the working copy and output, but leave no space for the index.
+    // Fail the output allocation, then allow the output but fail the cumulative index.
+    check_quantile_compression_retry(pending, expected, 1);
     check_quantile_compression_retry(pending, expected, 3);
-    check_quantile_compression_retry(pending, expected, 5);
+}
+
+DORIS_TEST_CONFIG(QuantileStateTest, FirstReadReusesPendingBuffer) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(QuantileStateTest, FirstReadReusesPendingBuffer) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "first-read");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    QuantileState state(10000);
+    for (int i = 0; i < 4096; ++i) {
+        state.add_value(i);
+    }
+    const auto& digest = state._mutable_tdigest();
+    ASSERT_EQ(4096, digest.unprocessed().size());
+    const auto* pending = digest.unprocessed().data();
+    // Room for the output and index, but not another copy of the pending run.
+    owner->set_limit(owner->consumption() + 64 * 1024);
+    Status st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(state.get_serialized_size(), st);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(digest.unprocessed().empty());
+    EXPECT_EQ(pending, digest.unprocessed().data());
+    EXPECT_EQ(0, state.get_value_by_percentile(0));
+    EXPECT_EQ(4095, state.get_value_by_percentile(1));
 }
 
 DORIS_TEST_CONFIG(QuantileStateTest, SharedDigestReleasedAfterLoad) {
