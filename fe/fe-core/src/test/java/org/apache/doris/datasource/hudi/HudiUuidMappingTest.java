@@ -18,12 +18,14 @@
 package org.apache.doris.datasource.hudi;
 
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
+import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.internal.schema.convert.AvroInternalSchemaConverter;
 import org.junit.Assert;
 import org.junit.Test;
@@ -47,6 +49,23 @@ public class HudiUuidMappingTest {
             Assert.assertEquals(Type.UUID, mapped.getFields().get(0).getType());
             Assert.assertEquals(ArrayType.create(Type.UUID, true), mapped.getFields().get(1).getType());
             Assert.assertEquals(new MapType(Type.STRING, Type.UUID), mapped.getFields().get(2).getType());
+        }
+    }
+
+    @Test
+    public void testHmsRootColumnFlags() {
+        Schema uuid = LogicalTypes.uuid().addToSchema(Schema.create(Schema.Type.STRING));
+        Schema record = Schema.createRecord("uuid_record", null, null, false);
+        record.setFields(Arrays.asList(new Schema.Field("_hoodie_record_key", Schema.create(Schema.Type.STRING)),
+                new Schema.Field("id", Schema.create(Schema.Type.INT)), new Schema.Field("required_uuid", uuid),
+                new Schema.Field("optional_uuid", Schema.createUnion(Schema.create(Schema.Type.NULL), uuid))));
+        InternalSchema internal = AvroInternalSchemaConverter.convert(record);
+        Schema normalized = AvroInternalSchemaConverter.convert(internal, "uuid_record");
+        for (Schema.Field field : normalized.getFields()) {
+            Column column = HudiUtils.createHudiColumn(field, internal.getRecord().fields().get(field.pos()));
+            Assert.assertTrue(column.isKey());
+            Assert.assertEquals(field.name(), field.name().equals("_hoodie_record_key")
+                    || field.name().equals("optional_uuid"), column.isAllowNull());
         }
     }
 

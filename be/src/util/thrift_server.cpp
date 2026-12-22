@@ -511,8 +511,10 @@ void ThriftServer::stop() {
 }
 
 void ThriftServer::join() {
-    DCHECK(_server_thread != nullptr);
-    _server_thread->join();
+    // stop_for_testing() may already have joined the serve thread before destruction.
+    if (_server_thread != nullptr && _server_thread->joinable()) {
+        _server_thread->join();
+    }
 }
 
 void ThriftServer::stop_for_testing() {

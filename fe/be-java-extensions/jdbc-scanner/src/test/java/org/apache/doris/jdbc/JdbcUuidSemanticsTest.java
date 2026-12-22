@@ -25,6 +25,7 @@ import org.mockito.Mockito;
 
 import java.sql.ResultSet;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.UUID;
 
 class JdbcUuidSemanticsTest {
@@ -55,6 +56,17 @@ class JdbcUuidSemanticsTest {
                     .convert(new Object[] {Arrays.asList(value.toString(), null)});
             Assertions.assertEquals(Arrays.asList(value, null), result[0]);
         }
+    }
+
+    @Test
+    void mysqlPreservesNullSubarraysAtEveryLevel() throws Exception {
+        MySQLJdbcExecutor executor = Mockito.mock(MySQLJdbcExecutor.class, Mockito.CALLS_REAL_METHODS);
+        UUID value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+        ColumnType type = ColumnType.parseType("ids", "array<array<array<uuid>>>");
+        Object[] result = executor.getOutputConverter(type, "")
+                .convert(new Object[] {"[[[\"" + value + "\",null],null,[]],null,[]]"});
+        Assertions.assertEquals(Arrays.asList(Arrays.asList(Arrays.asList(value, null), null, Collections.emptyList()),
+                null, Collections.emptyList()), result[0]);
     }
 
     @Test

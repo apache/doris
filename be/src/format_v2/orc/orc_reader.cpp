@@ -2736,6 +2736,11 @@ Status OrcReader::get_aggregate_result(const format::FileAggregateRequest& reque
         const auto* count_type =
                 _state->root_type->getSubtype(static_cast<uint64_t>(count_projection.local_id()));
         DORIS_CHECK(count_type != nullptr);
+        // Stripe statistics cannot verify the 16-byte width of a mapped UUID or nested UUID.
+        const auto uuid = _uuid_column_ids.lower_bound(count_type->getColumnId());
+        if (uuid != _uuid_column_ids.end() && *uuid <= count_type->getMaximumColumnId()) {
+            return Status::NotSupported("ORC UUID COUNT requires value validation");
+        }
         // ORC timestamps can exceed signed nanos, including nested leaves. Millisecond
         // statistics cannot replace the range validation performed during materialization.
         if (orc_serde_utils::has_nanosecond_timestamp(*count_type)) {

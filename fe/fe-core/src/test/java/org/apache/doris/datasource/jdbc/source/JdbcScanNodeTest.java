@@ -172,11 +172,22 @@ public class JdbcScanNodeTest {
         Expr cast = new CastExpr(text, values, null);
         Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
                 new BinaryPredicate(Operator.NE, cast, cast)));
+        SlotRef other = new SlotRef(null, "v");
+        other.setType(Type.UUID);
+        Expr range = new BinaryPredicate(Operator.GT, slot, other);
+        range.setType(Type.BOOLEAN);
+        Expr comparison = new BinaryPredicate(Operator.GT, new IntLiteral(2), new IntLiteral(1));
+        comparison.setType(Type.BOOLEAN);
         Expr rejected = new org.apache.doris.analysis.UuidLiteral("00000000-0000-8000-0100-000000000000");
         Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
                 new BinaryPredicate(Operator.NE, slot, rejected)));
         for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.SQLSERVER, TOdbcTableType.CLICKHOUSE,
                 TOdbcTableType.MYSQL)) {
+            for (Operator operator : Arrays.asList(Operator.EQ, Operator.NE)) {
+                Assert.assertEquals(false, method.invoke(null, dialect,
+                        new BinaryPredicate(operator, range, comparison)));
+                Assert.assertEquals(true, method.invoke(null, dialect, new BinaryPredicate(operator, slot, other)));
+            }
             for (Operator operator : Arrays.asList(Operator.LT, Operator.LE, Operator.GT, Operator.GE)) {
                 Assert.assertEquals(false, method.invoke(null, dialect,
                         new BinaryPredicate(operator, slot, literal)));

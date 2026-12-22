@@ -32,6 +32,7 @@ import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.UuidLiteral;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.JdbcTable;
@@ -556,6 +557,10 @@ public class JdbcScanNode extends ExternalScanNode {
         }
     }
 
+    private static boolean isDirectUuidOperand(Expr expr) {
+        return expr.getType().isUuid() && (expr instanceof SlotRef || expr instanceof UuidLiteral);
+    }
+
     private static boolean shouldPushDownConjunct(TOdbcTableType tableType, Expr expr) {
         // Check the original tree before dialect rewrites can erase a UDF's identity.
         if (expr.contains((Expr child) -> child instanceof FunctionCallExpr
@@ -569,18 +574,19 @@ public class JdbcScanNode extends ExternalScanNode {
         }
         // MariaDB can reject otherwise valid UUID literals, even in inequality predicates.
         if (tableType == TOdbcTableType.MYSQL && expr.contains((Expr child) ->
-                child instanceof org.apache.doris.analysis.UuidLiteral && !isMariaDbUuid(child.getStringValue()))) {
+                child instanceof UuidLiteral && !isMariaDbUuid(child.getStringValue()))) {
             return false;
         }
         // Remote UUID order can differ from Doris unsigned order.
         if ((tableType == TOdbcTableType.CLICKHOUSE || tableType == TOdbcTableType.SQLSERVER
                 || tableType == TOdbcTableType.MYSQL) && hasUuid) {
-            if (expr instanceof BinaryPredicate) {
-                BinaryPredicate.Operator op = ((BinaryPredicate) expr).getOp();
-                if (op != BinaryPredicate.Operator.EQ && op != BinaryPredicate.Operator.NE) {
-                    return false;
-                }
-            } else {
+            // Boolean equality can hide a UUID range comparison in either operand.
+            if (!(expr instanceof BinaryPredicate) || !isDirectUuidOperand(expr.getChild(0))
+                    || !isDirectUuidOperand(expr.getChild(1))) {
+                return false;
+            }
+            BinaryPredicate.Operator op = ((BinaryPredicate) expr).getOp();
+            if (op != BinaryPredicate.Operator.EQ && op != BinaryPredicate.Operator.NE) {
                 return false;
             }
         }

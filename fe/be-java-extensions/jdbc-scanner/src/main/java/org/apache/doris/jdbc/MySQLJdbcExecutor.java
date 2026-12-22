@@ -336,6 +336,10 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             List<?> rawList = gson.fromJson((String) input, List.class);
             return rawList.stream()
                     .map(element -> {
+                        // JSON "null" would bypass the null input check in the recursive call.
+                        if (element == null) {
+                            return null;
+                        }
                         String elementJson = gson.toJson(element);
                         return convertArray(elementJson, childType);
                     })

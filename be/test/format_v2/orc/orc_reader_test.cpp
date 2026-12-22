@@ -12713,6 +12713,40 @@ TEST_F(NewOrcReaderTest, DateInteriorLeapDayDisablesAggregateAndSarg) {
                         .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 }
 
+TEST_F(NewOrcReaderTest, CountMappedUuidRequiresWidthValidation) {
+    const auto path = (_test_dir / "count_uuid.orc").string();
+    write_multi_stripe_orc_binary_file(path);
+    auto reader = create_reader_for_path(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    schema[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    ASSERT_TRUE(reader->apply_uuid_types(&schema[0]).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    format::FileAggregateRequest aggregate;
+    aggregate.agg_type = TPushAggOp::type::COUNT;
+    format::FileAggregateResult result;
+    ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+    EXPECT_EQ(result.count, 400);
+    aggregate.columns.push_back({.projection = field_projection(1)});
+    ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+    EXPECT_EQ(result.count, 400);
+    aggregate.columns[0].projection = field_projection(0);
+    const auto status = reader->get_aggregate_result(aggregate, &result);
+    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    const auto scan_status = reader->get_block(&block, &rows, &eof);
+    EXPECT_NE(scan_status.to_string().find("invalid ORC UUID binary length"), std::string::npos)
+            << scan_status;
+}
+
 TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
     const std::vector<std::vector<std::optional<int64_t>>> cases = {
             {-719528, -719469, -719468},

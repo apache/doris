@@ -396,7 +396,8 @@ public class BitmapValue {
     }
 
     private boolean isLongValue32bitEnough(long value) {
-        return value <= UNSIGNED_32BIT_INT_MAX_VALUE;
+        // A negative Java long represents an unsigned identifier with bit 63 set.
+        return Long.compareUnsigned(value, UNSIGNED_32BIT_INT_MAX_VALUE) <= 0;
     }
 
     // just for ut
