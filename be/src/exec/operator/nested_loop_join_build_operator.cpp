@@ -110,7 +110,7 @@ Status NestedLoopJoinBuildSinkOperatorX::sink_impl(doris::RuntimeState* state, B
 
     if (rows != 0) {
         COUNTER_UPDATE(local_state._memory_used_counter, mem_usage);
-        local_state._shared_state->build_blocks.emplace_back(std::move(*block));
+        local_state._shared_state->append_build_block(std::move(*block));
         if (_match_all_build || _is_right_semi_anti) {
             local_state._shared_state->build_side_visited_flags.emplace_back(
                     ColumnUInt8::create(rows, 0));

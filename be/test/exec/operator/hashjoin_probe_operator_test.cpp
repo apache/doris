@@ -437,7 +437,7 @@ TEST_F(HashJoinProbeOperatorTest, InnerJoinPreservesProbeFilterOnDuplicateMatche
     ASSERT_NO_FATAL_FAILURE(run_test({TJoinOp::INNER_JOIN}, {TPrimitiveType::BIGINT}, {false},
                                      {false}, build, probe, output));
     ASSERT_EQ(output.rows(), 3);
-    EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 7);
 
     const std::vector<int64_t> upper_keys {1, 2, 3};
     std::vector<Block> upper_probe(1);
@@ -452,6 +452,35 @@ TEST_F(HashJoinProbeOperatorTest, InnerJoinPreservesProbeFilterOnDuplicateMatche
     EXPECT_TRUE(ColumnHelper::block_equal_with_sort(
             result, ColumnHelper::create_block<DataTypeInt64>({1, 1, 2}, {1, 1, 2})));
     upper.TearDown();
+}
+
+TEST_F(HashJoinProbeOperatorTest, BroadcastInnerJoinKeepsCommonBuildFiltersOnDuplicateMatches) {
+    std::vector<Block> build {Block {}, ColumnHelper::create_block<DataTypeInt64>({1, 1}),
+                              ColumnHelper::create_block<DataTypeInt64>({2})};
+    build[1].set_applied_runtime_filters({3});
+    build[2].set_applied_runtime_filters({5});
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 1, 2})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({.join_op_type = TJoinOp::INNER_JOIN, .is_broadcast_join = true},
+                     {TPrimitiveType::BIGINT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 5);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 1);
+    OperatorHelper::check_exchange_filter(output, 1, {1, 2}, 5, 5);
+}
+
+TEST_F(HashJoinProbeOperatorTest, InnerJoinChecksBuildFilterAfterMixedInputs) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1}),
+                              ColumnHelper::create_block<DataTypeInt64>({2})};
+    build.front().set_applied_runtime_filters({1});
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 2})};
+    probe.front().set_applied_runtime_filters({2});
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({TJoinOp::INNER_JOIN}, {TPrimitiveType::BIGINT}, {false},
+                                     {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 2);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 2);
+    OperatorHelper::check_exchange_filter(output, 1, {1}, 1, 0);
 }
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoin) {

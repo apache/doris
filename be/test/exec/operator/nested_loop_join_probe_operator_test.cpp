@@ -132,7 +132,7 @@ static void check_expanded_probe_batches(NestedLoopJoinProbeOperatorX& op, Runti
         ASSERT_FALSE(eos);
         ASSERT_TRUE(op.pull(&state, &output, &eos).ok());
         ASSERT_EQ(output.rows(), rows);
-        EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+        EXPECT_EQ(output.applied_runtime_filters().bits, 7);
         OperatorHelper::check_exchange_filter(output, 0, {7}, rows, rows);
         output.clear_column_data();
     }
@@ -140,7 +140,7 @@ static void check_expanded_probe_batches(NestedLoopJoinProbeOperatorX& op, Runti
 }
 
 template <TJoinOp::type JoinOp>
-static void check_probe_batches(size_t build_rows, auto check_output) {
+static void check_probe_batches(size_t build_rows, auto check_output, uint64_t build_mask = 2) {
     constexpr int operator_id = -1;
     constexpr int batch_size = 8;
     const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
@@ -171,9 +171,9 @@ static void check_probe_batches(size_t build_rows, auto check_output) {
     NestedLoopJoinSharedState shared;
     shared.join_op_variants = std::integral_constant<TJoinOp::type, JoinOp> {};
     if (build_rows > 0) {
-        shared.build_blocks.emplace_back(
-                Block {{ColumnInt32::create(build_rows, 29), int_type, "build"}});
-        shared.build_blocks.front().set_applied_runtime_filters({2});
+        Block build {{ColumnInt32::create(build_rows, 29), int_type, "build"}};
+        build.set_applied_runtime_filters({build_mask});
+        shared.append_build_block(std::move(build));
         if constexpr (JoinOp == TJoinOp::RIGHT_OUTER_JOIN) {
             shared.build_side_visited_flags.emplace_back(ColumnUInt8::create(build_rows, 0));
         }
@@ -235,11 +235,16 @@ static void check_single_output_per_probe(NestedLoopJoinProbeOperatorX& op, Runt
         const size_t rows = final_batch ? 3 : state.batch_size();
         auto& probe = *local_state._child_block;
         probe = Block {{ColumnInt32::create(rows, batch + 1), int_type, "probe"}};
-        const uint64_t mask = batch == 1 ? 0 : 5;
+        const uint64_t mask = batch == 1 ? 0 : 6;
         probe.set_applied_runtime_filters({mask});
         ASSERT_NO_FATAL_FAILURE(run_probe_batch(op, state, final_batch, output));
         ASSERT_EQ(output.rows(), rows);
-        EXPECT_EQ(output.applied_runtime_filters().bits, mask);
+        if (op._join_op == TJoinOp::CROSS_JOIN) {
+            EXPECT_EQ(output.applied_runtime_filters().bits, mask | 1);
+            OperatorHelper::check_exchange_filter(output, 1, {29}, rows, rows);
+        } else {
+            EXPECT_EQ(output.applied_runtime_filters().bits, mask);
+        }
         check_probe_values(op._join_op, probe, output, batch + 1);
         output.clear_column_data();
     }
@@ -247,7 +252,7 @@ static void check_single_output_per_probe(NestedLoopJoinProbeOperatorX& op, Runt
 }
 
 TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
-    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe);
+    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe, 1);
 }
 
 TEST(NestedLoopJoinProbeTest, CrossJoinPreservesProbeFilterAcrossBatches) {

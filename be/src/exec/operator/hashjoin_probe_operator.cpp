@@ -319,6 +319,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
     // finish_probing() emits build rows that never passed the probe's filters.
     if (probing && !temp_block.empty()) {
         temp_block.set_applied_runtime_filters(local_state._probe_block.applied_runtime_filters());
+        // Only matched rows can inherit proof from both sides.
+        if (_join_op == TJoinOp::INNER_JOIN) {
+            temp_block.add_applied_runtime_filters(local_state._shared_state->build_filters);
+        }
     }
     local_state._estimate_memory_usage += temp_block.allocated_bytes();
     // if left_semi_direct_return is true,

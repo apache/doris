@@ -470,16 +470,24 @@ TEST_F(ExchangeRuntimeFilterTest, MultiCastProjectionKeepsAppliedFilters) {
     ASSERT_TRUE(local.open(state).ok());
     Block marked = ColumnHelper::create_block<DataTypeInt64>({10, 20}, {1, 2});
     marked.set_applied_runtime_filters({5});
-    {
-        LockGuard lock(shared.multi_cast_data_streamer->_mutex);
-        shared.multi_cast_data_streamer->_cached_blocks[0].push_back(std::move(marked));
-    }
+    auto writer = Dependency::create_shared(1, 17, "writer", true);
+    shared.multi_cast_data_streamer->set_write_dependency(writer.get());
+    ASSERT_TRUE(shared.multi_cast_data_streamer->push(state, &marked, false).ok());
+    Block unmarked = ColumnHelper::create_block<DataTypeInt64>({30}, {3});
+    ASSERT_TRUE(shared.multi_cast_data_streamer->push(state, &unmarked, true).ok());
     Block output;
     bool eos = false;
     ASSERT_TRUE(source.get_block_impl(state, &output, &eos).ok());
     ASSERT_EQ(output.columns(), 1);
     EXPECT_EQ(output.get_by_position(0).column->get_int(0), 1);
     EXPECT_EQ(output.applied_runtime_filters().bits, 5);
+    EXPECT_FALSE(eos);
+    output.clear_column_data();
+    ASSERT_TRUE(source.get_block_impl(state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ(output.get_by_position(0).column->get_int(0), 3);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 0);
+    EXPECT_TRUE(eos);
     ASSERT_TRUE(local.close(state).ok());
     state->_op_id_to_local_state.clear();
 }

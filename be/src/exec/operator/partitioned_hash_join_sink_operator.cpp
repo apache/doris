@@ -223,6 +223,7 @@ Status PartitionedHashJoinSinkLocalState::_revoke_unpartitioned_block(RuntimeSta
             sub_block.get_by_position(c).column =
                     build_block.get_by_position(c).column->cut(offset, this_run);
         }
+        sub_block.set_applied_runtime_filters(_shared_state->_inner_shared_state->build_filters);
         offset += this_run;
         RETURN_IF_ERROR(_partition_block(state, &sub_block, 0, sub_block.rows()));
         RETURN_IF_ERROR(_execute_spill_partitioned_blocks(state, true /*force_spill*/));
