@@ -1198,6 +1198,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     });
 
     private final Map<Integer, ParserRuleContext> selectHintMap;
+    private int statementChildIndex;
 
     // recursive cte is in form of union[all], and in visitSetOperation method, we try to reduceToLogicalPlanTree
     // for UNION. We should not do it for recursive cte, so this flag is to indicate if we meet recursive cte
@@ -1928,7 +1929,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (selectHintMap == null || selectHintMap.isEmpty()) {
             return ImmutableMap.of();
         }
-        Pair<Integer, Integer> statementBounds = getStatementHintBounds(stmtCtx);
+        Pair<Integer, Integer> statementBounds = getStatementBounds(stmtCtx);
         int stmtLowerBound = statementBounds.first;
         int stmtUpperBound = statementBounds.second;
         int refreshStopIndex = refreshToken.getSymbol().getStopIndex();
@@ -2047,7 +2048,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return new SelectHintSetVar(hintName, parameters);
     }
 
-    private Pair<Integer, Integer> getStatementHintBounds(ParserRuleContext ctx) {
+    private Pair<Integer, Integer> getStatementBounds(ParserRuleContext ctx) {
         ParserRuleContext current = ctx;
         while (current != null && !(current instanceof DorisParser.StatementContext)) {
             current = current.getParent();
@@ -2060,31 +2061,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             return Pair.of(Integer.MIN_VALUE, Integer.MAX_VALUE);
         }
         if (parent instanceof MultiStatementsContext) {
-            int lowerBound = Integer.MIN_VALUE;
-            int upperBound = Integer.MAX_VALUE;
-            int selfIdx = -1;
-            for (int i = 0; i < parent.getChildCount(); i++) {
-                if (parent.getChild(i) == current) {
-                    selfIdx = i;
-                    break;
-                }
-            }
-            if (selfIdx >= 0) {
-                for (int i = selfIdx - 1; i >= 0; i--) {
-                    ParseTree sibling = parent.getChild(i);
-                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
-                        lowerBound = ((TerminalNode) sibling).getSymbol().getStopIndex();
-                        break;
-                    }
-                }
-                for (int i = selfIdx + 1; i < parent.getChildCount(); i++) {
-                    ParseTree sibling = parent.getChild(i);
-                    if (sibling instanceof TerminalNode && ";".equals(sibling.getText())) {
-                        upperBound = ((TerminalNode) sibling).getSymbol().getStartIndex();
-                        break;
-                    }
-                }
-            }
+            // The adjacent children are delimiters (or EOF). visitMultiStatements already found this statement.
+            int lowerBound = statementChildIndex == 0 ? Integer.MIN_VALUE
+                    : ((TerminalNode) parent.getChild(statementChildIndex - 1)).getSymbol().getStopIndex();
+            int upperBound = ((TerminalNode) parent.getChild(statementChildIndex + 1)).getSymbol().getStartIndex();
             return Pair.of(lowerBound, upperBound);
         }
         return Pair.of(current.getStart().getStartIndex() - 1, current.getStop().getStopIndex() + 1);
@@ -2501,7 +2481,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public List<Pair<LogicalPlan, StatementContext>> visitMultiStatements(MultiStatementsContext ctx) {
         List<Pair<LogicalPlan, StatementContext>> logicalPlans = Lists.newArrayList();
-        for (DorisParser.StatementContext statement : ctx.statement()) {
+        for (int i = 0; i < ctx.getChildCount(); i++) {
+            if (!(ctx.getChild(i) instanceof DorisParser.StatementContext statement)) {
+                continue;
+            }
+            statementChildIndex = i;
             StatementContext statementContext = new StatementContext();
             ConnectContext connectContext = ConnectContext.get();
             if (connectContext != null) {
@@ -6121,7 +6105,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 setVarOpList.add(typedVisit((RuleNode) child));
             }
         }
-        return new SetOptionsCommand(setVarOpList);
+        // Keep comments and whitespace within this SET, even when the batch splitter disagrees with the parser.
+        Pair<Integer, Integer> bounds = getStatementBounds(ctx);
+        int start = Math.max(0, bounds.first + 1);
+        int end = Math.min(ctx.start.getInputStream().size(), bounds.second);
+        String sql = ctx.start.getInputStream().getText(org.antlr.v4.runtime.misc.Interval.of(start, end - 1));
+        return new SetOptionsCommand(setVarOpList, sql);
     }
 
     @Override

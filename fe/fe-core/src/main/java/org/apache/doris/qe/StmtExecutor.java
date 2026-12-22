@@ -97,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.commands.Redirect;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.commands.SupportProfile;
 import org.apache.doris.nereids.trees.plans.commands.TransactionCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
@@ -927,6 +928,23 @@ public class StmtExecutor {
         checkBlockRulesByScan(planner);
     }
 
+    private boolean isSetBlocked(LogicalPlan plan) {
+        if (!(plan instanceof SetOptionsCommand set)) {
+            return false;
+        }
+        // EXECUTE can inherit an unrelated connection hash. Use the SET text for both checks.
+        String sql = set.getRuleSql() != null ? set.getRuleSql() : getOriginStmtInString();
+        String hash = set.getRuleSqlHash() != null ? set.getRuleSqlHash() : DigestUtils.md5Hex(sql);
+        try {
+            Env.getCurrentEnv().getSqlBlockRuleMgr().matchSql(sql, hash, context.getQualifiedUser());
+            return false;
+        } catch (AnalysisException e) {
+            context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+            context.getState().setErrType(QueryState.ErrType.SET_BLOCK_RULE_ERR);
+            return true;
+        }
+    }
+
     public void checkBlockRulesByRegex(OriginStatement originStmt) throws AnalysisException {
         if (originStmt == null) {
             return;
@@ -1041,6 +1059,9 @@ public class StmtExecutor {
                                 + Env.getCurrentEnv().getSelfNode().getHost() + ") and failed to execute"
                                 + " because Master FE is not ready. You may need to check FE's status"));
                     }
+                    if (isSetBlocked(logicalPlan)) {
+                        return;
+                    }
                     forwardToMaster();
                     if (masterOpExecutor != null && masterOpExecutor.getQueryId() != null) {
                         context.setQueryId(masterOpExecutor.getQueryId());
@@ -1055,6 +1076,9 @@ public class StmtExecutor {
             // t2: client issues query sql to observer fe, the query would fail due to not exist table in plan phase.
             // t3: observer fe receive editlog creating the table from the master fe
             syncJournalIfNeeded(context);
+            if (isSetBlocked(logicalPlan)) {
+                return;
+            }
             try {
                 ((Command) logicalPlan).verifyCommandSupported(context);
                 ((Command) logicalPlan).run(context, this);

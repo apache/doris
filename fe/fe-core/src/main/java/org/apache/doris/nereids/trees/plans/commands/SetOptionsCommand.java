@@ -29,6 +29,8 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 
+import org.apache.commons.codec.digest.DigestUtils;
+
 import java.util.List;
 
 /**
@@ -36,10 +38,26 @@ import java.util.List;
  */
 public class SetOptionsCommand extends Command implements Forward, NeedAuditEncryption {
     private final List<SetVarOp> setVarOpList;
+    private final String ruleSql;
+    private final String ruleSqlHash;
 
     public SetOptionsCommand(List<SetVarOp> setVarOpList) {
+        this(setVarOpList, null);
+    }
+
+    public SetOptionsCommand(List<SetVarOp> setVarOpList, String ruleSql) {
         super(PlanType.SET_OPTIONS_COMMAND);
         this.setVarOpList = setVarOpList;
+        this.ruleSql = ruleSql;
+        this.ruleSqlHash = ruleSql == null ? null : DigestUtils.md5Hex(ruleSql);
+    }
+
+    public String getRuleSql() {
+        return ruleSql;
+    }
+
+    public String getRuleSqlHash() {
+        return ruleSqlHash;
     }
 
     @Override

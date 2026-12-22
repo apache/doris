@@ -70,6 +70,7 @@ import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.proto.Data;
@@ -91,6 +92,7 @@ import com.google.common.collect.Maps;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TApplicationException;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
@@ -197,6 +199,10 @@ public abstract class ConnectProcessor {
             boolean printFuzzyVariables, String sqlHash, UnaryOperator<String> auditSqlRedactor) {
         if (Config.enable_bdbje_debug_mode) {
             return;
+        }
+        if (parsedStmt instanceof LogicalPlanAdapter adapter
+                && adapter.getLogicalPlan() instanceof SetOptionsCommand set && set.getRuleSqlHash() != null) {
+            sqlHash = set.getRuleSqlHash();
         }
         if (sqlHash == null && auditSqlRedactor == null) {
             AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
@@ -404,6 +410,10 @@ public abstract class ConnectProcessor {
                     throw throwable;
                 }
             } finally {
+                // A subsequent COM_STMT_EXECUTE must not inherit the rejected SET or batch hash.
+                if (ctx.getState().getErrType() == QueryState.ErrType.SET_BLOCK_RULE_ERR) {
+                    ctx.setSqlHash(null);
+                }
                 StatementContext statementContext = ctx.getStatementContext();
                 if (statementContext != null) {
                     statementContext.close();
@@ -555,6 +565,11 @@ public abstract class ConnectProcessor {
             Throwable e = new AnalysisException(throwable.getMessage(), throwable);
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
             ctx.getState().setErrType(QueryState.ErrType.SYNTAX_PARSE_ERR);
+        } else if (throwable instanceof TApplicationException e && e.getType() == LegacySetBlockRuleException.TYPE
+                && parsedStmt instanceof LogicalPlanAdapter adapter
+                && adapter.getLogicalPlan() instanceof SetOptionsCommand) {
+            ctx.getState().setError(e.getMessage());
+            ctx.getState().setErrType(QueryState.ErrType.SET_BLOCK_RULE_ERR);
         } else if (throwable instanceof ConnectionException) {
             // Throw this exception to close the connection outside.
             throw (ConnectionException) throwable;
@@ -582,6 +597,16 @@ public abstract class ConnectProcessor {
             auditAfterExec(origStmt, null, statistics, true, null, NeedAuditEncryption::maskSqlForAudit);
         } else {
             auditAfterExec(origStmt, parsedStmt, statistics, true);
+        }
+    }
+
+    // Only this application error should cross the reflective FE service proxy with its message.
+    public static final class LegacySetBlockRuleException extends TApplicationException {
+        // Thrift preserves the numeric type, not the Java subclass. Built-in application errors are nonnegative.
+        private static final int TYPE = -1;
+
+        private LegacySetBlockRuleException(String message) {
+            super(TYPE, message);
         }
     }
 
@@ -716,6 +741,10 @@ public abstract class ConnectProcessor {
             if (forwardedStatementContext != null) {
                 forwardedStatementContext.close();
             }
+        }
+        // 4.0 followers run afterForwardToMaster even for a normal ERR reply, applying the denied SET locally.
+        if (ctx.getState().getErrType() == QueryState.ErrType.SET_BLOCK_RULE_ERR) {
+            throw new LegacySetBlockRuleException(ctx.getState().getErrorMessage());
         }
         // no matter the master execute success or fail, the master must transfer the result to follower
         // and tell the follower the current journalID.

@@ -37,6 +37,7 @@ public class QueryState {
     public enum ErrType {
         ANALYSIS_ERR,
         SYNTAX_PARSE_ERR,
+        SET_BLOCK_RULE_ERR,
         OTHER_ERR
     }
 
