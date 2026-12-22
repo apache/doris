@@ -113,8 +113,9 @@ final class IcebergPuffinStatistics {
             try {
                 long ndv = Long.parseLong(value);
                 if (ndv > 0) {
-                    // A partial rewrite file supersedes only the fields for which it has valid sketches.
-                    ndvs.putIfAbsent(blob.fields().get(0), new ColumnNdv(ndv, timestamp));
+                    // A newer descriptor can carry a copy of an older sketch. Compare the measured snapshots.
+                    ndvs.merge(blob.fields().get(0), new ColumnNdv(ndv, timestamp),
+                            (old, next) -> next.sourceTimestampMillis() > old.sourceTimestampMillis() ? next : old);
                 }
             } catch (NumberFormatException ignored) {
                 // A malformed optional property must not mask a valid inherited estimate.

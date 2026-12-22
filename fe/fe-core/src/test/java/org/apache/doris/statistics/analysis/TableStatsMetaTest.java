@@ -53,7 +53,7 @@ class TableStatsMetaTest {
         String local = "2025-01-01 10:00:00";
         long nineUtc = Instant.parse("2025-01-01T09:00:00Z").toEpochMilli();
         AnalysisInfo job = analyzeJob();
-        job.recordCollectionTime("col1", local, ZoneOffset.UTC);
+        job.recordCollectionTime("col1", local, ZoneOffset.UTC, 7);
         TableStatsMeta meta = new TableStatsMeta();
         meta.update(job, null);
         job.clearCollectionTimes();
@@ -64,10 +64,13 @@ class TableStatsMetaTest {
         Assertions.assertTrue(column.collectedBefore(local, nineUtc + 3_601_000));
         Assertions.assertFalse(column.collectedBefore("2025-01-01 01:00:00", nineUtc + 3_601_000));
 
-        job.recordCollectionTime("col1", local, ZoneOffset.ofHours(8));
+        Assertions.assertTrue(column.matchesField(local, 7));
+        Assertions.assertFalse(column.matchesField(local, 8));
+        job = analyzeJob();
+        job.recordCollectionTime("col1", local, ZoneOffset.ofHours(8), 7);
         replayed.update(job, null);
         Assertions.assertTrue(column.collectedBefore(local, nineUtc));
-        job.recordCollectionTime("col1", "2025-11-02 01:30:00", ZoneId.of("America/New_York"));
+        job.recordCollectionTime("col1", "2025-11-02 01:30:00", ZoneId.of("America/New_York"), 7);
         replayed.update(job, null);
         Assertions.assertFalse(column.collectedBefore("2025-11-02 01:30:00", Long.MAX_VALUE));
     }

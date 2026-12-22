@@ -702,7 +702,8 @@ public abstract class BaseAnalysisTask {
                 // NOW() in the result has no zone. Resolve it in the session that collected it,
                 // before a later change to the global time zone can reverse NDV precedence.
                 job.getJobInfo().recordCollectionTime(info.colName, colStatsData.updateTime,
-                        TimeUtils.getOrSystemTimeZone(a.connectContext.getSessionVariable().getTimeZone()).toZoneId());
+                        TimeUtils.getOrSystemTimeZone(a.connectContext.getSessionVariable().getTimeZone()).toZoneId(),
+                        col == null ? -1 : col.getUniqueId());
             }
             Env.getCurrentEnv().getStatisticsCache().syncColStats(colStatsData);
             queryId = DebugUtil.printId(stmtExecutor.getContext().queryId());

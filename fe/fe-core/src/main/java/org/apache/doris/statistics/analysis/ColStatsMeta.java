@@ -54,13 +54,16 @@ public class ColStatsMeta {
         private final String local;
         @SerializedName("millis")
         private final long millis;
+        @SerializedName("fieldId")
+        private final int fieldId;
 
-        private CollectionTime(String local, long millis) {
+        private CollectionTime(String local, long millis, int fieldId) {
+            this.fieldId = fieldId;
             this.local = local;
             this.millis = millis;
         }
 
-        static CollectionTime from(String value, ZoneId zone) {
+        static CollectionTime from(String value, ZoneId zone, int fieldId) {
             if (value == null) {
                 return null;
             }
@@ -69,11 +72,16 @@ public class ColStatsMeta {
                 List<ZoneOffset> offsets = zone.getRules().getValidOffsets(local);
                 // A local time in a DST gap or overlap cannot identify a unique instant.
                 return offsets.size() == 1
-                        ? new CollectionTime(value, local.toInstant(offsets.get(0)).toEpochMilli()) : null;
+                        ? new CollectionTime(value, local.toInstant(offsets.get(0)).toEpochMilli(), fieldId) : null;
             } catch (DateTimeParseException e) {
                 return null;
             }
         }
+    }
+
+    public boolean matchesField(String cachedTime, int fieldId) {
+        CollectionTime time = collectionTime;
+        return time != null && time.local.equals(cachedTime) && fieldId > 0 && time.fieldId == fieldId;
     }
 
     /** Cache refresh and metadata replay are independent. Only compare matching results. */

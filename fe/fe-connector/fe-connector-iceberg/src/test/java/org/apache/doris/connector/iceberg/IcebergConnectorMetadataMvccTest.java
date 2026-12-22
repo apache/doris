@@ -287,6 +287,20 @@ public class IcebergConnectorMetadataMvccTest {
     }
 
     @Test
+    public void copiedSketchCannotMaskANewerSourceOnTheRewriteChain() {
+        Fixture f = fixture();
+        f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                .addFile(dataFile("first.parquet")).commit();
+        long first = f.table.currentSnapshot().snapshotId();
+        long time = f.table.currentSnapshot().timestampMillis();
+        setStatistics(f.table, first, theta(f.table, first, "2", 1));
+        f.table.newRewrite().deleteFile(dataFile("first.parquet")).addFile(dataFile("second.parquet")).commit();
+        setStatistics(f.table, f.table.currentSnapshot().snapshotId(), theta(f.table, f.s2, "2", 1));
+        Assertions.assertEquals(new ColumnNdv(2, time),
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs().get(1));
+    }
+
+    @Test
     public void rewriteInheritsMissingAndMalformedFieldsOnly() {
         Fixture f = fixture();
         setStatistics(f.table, f.s2, theta(f.table, f.s2, "1", 1), theta(f.table, f.s2, "2", 2));

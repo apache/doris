@@ -87,6 +87,12 @@ record FileScanStats(long rowCount, boolean useColumnCache, ConnectorSnapshotSta
         if (rowCount <= 0 || snapshot.columnNdvs().isEmpty()) {
             return column.build();
         }
+        // A later ANALYZE can finish while the statement still holds a smaller population.
+        // This also affects columns with no sketch of their own.
+        if (!cached.isUnKnown && (cached.count > rows || cached.numNulls > rows)) {
+            cached = ColumnStatistic.UNKNOWN;
+            column = new ColumnStatisticBuilder(cached, rows);
+        }
         Column source = slot.getOriginalColumn().orElse(null);
         if (source == null || StatisticsUtil.isUnsupportedType(source.getType())) {
             return column.build();
@@ -95,23 +101,27 @@ record FileScanStats(long rowCount, boolean useColumnCache, ConnectorSnapshotSta
         if (estimate == null) {
             return column.build();
         }
+        if (!cached.isUnKnown) {
+            ColStatsMeta analyzed = meta == null ? null : meta.findColumnStatsMeta(tableName, slot.getName());
+            if (analyzed == null || !analyzed.collectedBefore(cached.updatedTime, estimate.sourceTimestampMillis())) {
+                return column.build();
+            }
+            // ANALYZE is keyed by name. A rename can give an unrelated field the same name.
+            if (!analyzed.matchesField(cached.updatedTime, source.getUniqueId())) {
+                cached = ColumnStatistic.UNKNOWN;
+            }
+        }
         if (cached.isUnKnown) {
             column = new ColumnStatisticBuilder(rows);
             column.normalizeAvgSizeByte(slot.getDataType());
             if (slot.nullable()) {
                 column.setNullCountUnknown();
             }
-        } else {
-            ColStatsMeta analyzed = meta == null ? null : meta.findColumnStatsMeta(tableName, slot.getName());
-            if (analyzed == null || !analyzed.collectedBefore(cached.updatedTime, estimate.sourceTimestampMillis())) {
-                return column.build();
-            }
+        } else if (cached.count != rows && slot.nullable()) {
             // Only replacing this column's estimate can invalidate its measured null count.
-            if (cached.count != rows && slot.nullable()) {
-                column.setNullCountUnknown();
-            }
+            column.setNullCountUnknown();
         }
-        // Selectivity uses the original NDV too. Rebuild it without mutating the cache.
-        return column.setNdv(Math.min(estimate.ndv(), rows)).setOriginal(null).build();
+        // Old hot keys can outnumber the new NDV. Rebuild the original without stale frequencies.
+        return column.setHotValues(null).setNdv(Math.min(estimate.ndv(), rows)).setOriginal(null).build();
     }
 }

@@ -101,15 +101,17 @@ public class AnalysisInfo implements Writable {
     // use different session time zones. Persist the result on ColStatsMeta at completion.
     private transient Map<String, ColStatsMeta.CollectionTime> collectionTimes;
 
-    public synchronized void recordCollectionTime(String column, String updateTime, ZoneId zone) {
+    private transient boolean collectionClosed;
+
+    public synchronized void recordCollectionTime(String column, String updateTime, ZoneId zone, int fieldId) {
         // A cancelled job can still have an in-flight task returning its final row.
-        if (state == AnalysisState.FAILED || state == AnalysisState.FINISHED) {
+        if (collectionClosed || state == AnalysisState.FAILED || state == AnalysisState.FINISHED) {
             return;
         }
         if (collectionTimes == null) {
             collectionTimes = new HashMap<>();
         }
-        collectionTimes.put(column, ColStatsMeta.CollectionTime.from(updateTime, zone));
+        collectionTimes.put(column, ColStatsMeta.CollectionTime.from(updateTime, zone, fieldId));
     }
 
     synchronized ColStatsMeta.CollectionTime collectionTime(String column) {
@@ -117,6 +119,7 @@ public class AnalysisInfo implements Writable {
     }
 
     synchronized void clearCollectionTimes() {
+        collectionClosed = true;
         collectionTimes = null;
     }
 

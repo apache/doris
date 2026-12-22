@@ -325,8 +325,10 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         double leftNullCount = leftColStats.numNulls;
         double rightNullCount = rightColStats.numNulls;
         double rowCount = context.getRowCount();
-        double numNulls = context.getRowCount()
-                * (1 - (1 - (leftNullCount / rowCount) * (1 - rightNullCount / rowCount)));
+        // Strict arithmetic is null when either input is null, even if only one count is known.
+        double numNulls = leftColStats.nullCountUnknown || rightColStats.nullCountUnknown
+                ? Math.max(leftNullCount, rightNullCount)
+                : context.getRowCount() * (1 - (1 - (leftNullCount / rowCount) * (1 - rightNullCount / rowCount)));
         ColumnStatisticBuilder result = new ColumnStatisticBuilder().setNdv(ndv)
                 .setDerivedNullCount(numNulls, leftColStats.nullCountUnknown || rightColStats.nullCountUnknown);
         double leftMax = leftColStats.maxValue;

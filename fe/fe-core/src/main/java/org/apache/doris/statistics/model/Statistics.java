@@ -49,6 +49,15 @@ public class Statistics {
 
     private long actualRowCount = -1L;
     private boolean isFromHbo = false;
+    private boolean unknownSnapshotRowCount;
+
+    public boolean hasUnknownSnapshotRowCount() {
+        return unknownSnapshotRowCount;
+    }
+
+    public void markUnknownSnapshotRowCount() {
+        unknownSnapshotRowCount = true;
+    }
 
     public Statistics(Statistics another) {
         this.rowCount = another.rowCount;
@@ -57,6 +66,7 @@ public class Statistics {
         this.tupleSize = another.tupleSize;
         this.deltaRowCount = another.getDeltaRowCount();
         this.isFromHbo = another.isFromHbo;
+        this.unknownSnapshotRowCount = another.unknownSnapshotRowCount;
     }
 
     public Statistics(double rowCount, int widthInJoinCluster,

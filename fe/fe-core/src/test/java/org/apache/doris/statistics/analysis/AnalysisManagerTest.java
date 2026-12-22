@@ -51,6 +51,7 @@ import org.apache.doris.nereids.trees.plans.commands.AnalyzeTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MoreFieldsThread;
+import org.apache.doris.persist.AnalyzeDeletionLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.qe.ConnectContext;
@@ -397,7 +398,7 @@ public class AnalysisManagerTest {
                 .setAnalysisType(AnalysisType.FUNDAMENTALS).build();
         // Tasks share the job's partitionUpdateRows map.
         Assertions.assertSame(job.partitionUpdateRows, taskInfo.partitionUpdateRows);
-        job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC);
+        job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
         Assertions.assertNotNull(job.collectionTime("k"));
 
         BaseAnalysisTask task = Mockito.mock(BaseAnalysisTask.class);
@@ -430,7 +431,7 @@ public class AnalysisManagerTest {
         MoreFieldsThread.removeConnectContext();
         Assertions.assertEquals(AnalysisState.FAILED, job.state);
         Assertions.assertNull(job.collectionTime("k"));
-        job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC);
+        job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
         Assertions.assertNull(job.collectionTime("late"));
         Assertions.assertTrue(partitionRows.isEmpty(),
                 "shared map must be cleared when a running job is killed");
@@ -1274,5 +1275,34 @@ public class AnalysisManagerTest {
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(2L)));
         // A report which counts rows of a removed partition is stale as a whole.
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(1L, 2L)));
+    }
+
+    @Test
+    public void deregistrationReleasesOrphanedAsyncCollectionTimesOnly() {
+        AnalysisManager manager = new AnalysisManager();
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            for (boolean async : List.of(true, false)) {
+                AnalysisInfo job = new AnalysisInfoBuilder().setJobId(1).setState(AnalysisState.RUNNING)
+                        .setAnalysisType(AnalysisType.FUNDAMENTALS).setJobType(JobType.SYSTEM).build();
+                BaseAnalysisTask task = Mockito.mock(ExternalAnalysisTask.class);
+                task.info = new AnalysisInfoBuilder(job).setTaskId(2).build();
+                manager.constructJob(job, List.of(task));
+                if (async) {
+                    manager.replayCreateAnalysisJob(job);
+                    manager.analysisJobIdToTaskMap.put(job.jobId, Map.of(2L, task));
+                    manager.replayDeleteAnalysisJob(new AnalyzeDeletionLog(job.jobId));
+                }
+                job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+                Assertions.assertNotNull(job.collectionTime("k"));
+                task.job.taskDoneWithoutData(task);
+                job.recordCollectionTime("late", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+                Assertions.assertEquals(async, job.collectionTime("k") == null);
+                Assertions.assertEquals(async, job.collectionTime("late") == null);
+                Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(job.jobId));
+            }
+        }
     }
 }

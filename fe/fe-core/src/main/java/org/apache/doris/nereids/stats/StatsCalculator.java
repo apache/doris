@@ -1338,7 +1338,12 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      * computeFilter
      */
     public Statistics computeFilter(Filter filter, Statistics inputStats) {
-        return new FilterEstimation().estimate(filter.getPredicate(), inputStats);
+        Statistics result = new FilterEstimation().estimate(filter.getPredicate(), inputStats);
+        // A filter cannot turn the planner minimum into a measured population.
+        if (inputStats.hasUnknownSnapshotRowCount()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     private ColumnStatistic getColumnStatistic(TableIf table, String colName, long idxId) {
@@ -1450,7 +1455,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             }
         }
         Set<SlotReference> slotSet = slotSetBuilder.build();
-        if (tableRowCount <= 0 && scan.useColumnCache()) {
+        // Disabling column estimates still permits row-count recovery for ordinary table scans.
+        if (tableRowCount <= 0 && scan.snapshot().columnNdvs().isEmpty()) {
             for (SlotReference slot : slotSet) {
                 tableRowCount = Math.max(getColumnStatsFromTableCache(catalogRelation, slot).count, tableRowCount);
             }
@@ -1462,7 +1468,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             builder.putColumnStatistics(slot, scan.column(slot, cache, tableRowCount));
         }
         checkIfUnknownStatsUsedAsKey(builder);
-        return builder.setRowCount(tableRowCount).build();
+        Statistics result = builder.setRowCount(tableRowCount).build();
+        if (scan.rowCount() < 0 && !scan.snapshot().columnNdvs().isEmpty()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     /**
@@ -1622,7 +1632,12 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             ColumnStatistic columnStatistic = ExpressionEstimation.estimate(projection, childStats);
             projectionStats.putIfAbsent(projection.toSlot(), columnStatistic);
         }
-        return new Statistics(childStats.getRowCount(), childStats.getWidthInJoinCluster(), projectionStats);
+        Statistics result = new Statistics(childStats.getRowCount(),
+                childStats.getWidthInJoinCluster(), projectionStats);
+        if (childStats.hasUnknownSnapshotRowCount()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     /**
@@ -1951,17 +1966,25 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         StatisticRange rightRange = StatisticRange.from(rightStats, dataType);
         StatisticRange newRange = leftRange.union(rightRange);
         double newRowCount = leftRowCount + rightRowCount;
-        double leftSize = (leftRowCount - leftStatsBuilder.getNumNulls()) * leftStatsBuilder.getAvgSizeByte();
-        double rightSize = (rightRowCount - rightStats.numNulls) * rightStats.avgSizeByte;
-        double newNullFraction = (leftStatsBuilder.getNumNulls() + rightStats.numNulls)
-                / StatsMathUtil.maxNonNaN(1, newRowCount);
+        // UNION inputs are disjoint. Apply the fallback only to the side without a null estimate.
+        double leftNulls = leftStatsBuilder.getNumNulls();
+        double rightNulls = rightStats.numNulls;
+        if (leftStatsBuilder.isNullCountUnknown() && leftNulls == 0) {
+            leftNulls = leftRowCount * FilterEstimation.DEFAULT_ISNULL_SELECTIVITY;
+        }
+        if (rightStats.nullCountUnknown && rightNulls == 0) {
+            rightNulls = rightRowCount * FilterEstimation.DEFAULT_ISNULL_SELECTIVITY;
+        }
+        double leftSize = (leftRowCount - leftNulls) * leftStatsBuilder.getAvgSizeByte();
+        double rightSize = (rightRowCount - rightNulls) * rightStats.avgSizeByte;
+        double newNullFraction = (leftNulls + rightNulls) / StatsMathUtil.maxNonNaN(1, newRowCount);
         double newNonNullRowCount = newRowCount * (1 - newNullFraction);
 
         double newAverageRowSize = newNonNullRowCount == 0 ? 0 : (leftSize + rightSize) / newNonNullRowCount;
         columnStatisticBuilder.setMinValue(newRange.getLow())
                 .setMaxValue(newRange.getHigh())
                 .setNdv(newRange.getDistinctValues())
-                .setDerivedNullCount(leftStatsBuilder.getNumNulls() + rightStats.numNulls,
+                .setDerivedNullCount(leftNulls + rightNulls,
                         leftStatsBuilder.isNullCountUnknown() || rightStats.nullCountUnknown)
                 .setAvgSizeByte(newAverageRowSize);
         return columnStatisticBuilder;

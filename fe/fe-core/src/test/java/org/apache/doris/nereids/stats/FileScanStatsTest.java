@@ -33,12 +33,28 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.memo.Group;
+import org.apache.doris.nereids.memo.GroupExpression;
+import org.apache.doris.nereids.properties.LogicalProperties;
+import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.RequestPropertyDeriver;
+import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.plans.DistributeType;
+import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.algebra.Union;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.statistics.analysis.AnalysisInfo;
@@ -59,6 +75,8 @@ import org.mockito.Mockito;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -131,15 +149,19 @@ class FileScanStatsTest {
     private void analyze(String name, String time) {
         AnalysisInfo job = new AnalysisInfoBuilder().setJobType(AnalysisInfo.JobType.MANUAL)
                 .setJobColumns(Set.of(Pair.of("t", name))).build();
-        job.recordCollectionTime(name, time, ZoneOffset.UTC);
+        job.recordCollectionTime(name, time, ZoneOffset.UTC, 7);
         meta.update(job, table);
         // A queued job can be created before the snapshot even when the result is newer.
         meta.findColumnStatsMeta("t", name).updatedTime = PUBLISHED - 2000;
     }
 
     private void pinLatest() {
-        ConnectorSnapshotStatistics stats = new ConnectorSnapshotStatistics(100,
-                Map.of(7, new ColumnNdv(40, PUBLISHED), 8, new ColumnNdv(90, PUBLISHED)));
+        pin(100, 40);
+    }
+
+    private void pin(long rows, long ndv) {
+        ConnectorSnapshotStatistics stats = new ConnectorSnapshotStatistics(rows,
+                Map.of(7, new ColumnNdv(ndv, PUBLISHED), 8, new ColumnNdv(90, PUBLISHED)));
         ctx.getStatementContext().setSnapshot(new MvccTableInfo(table), PluginDrivenMvccSnapshot.deferred(
                 ConnectorMvccSnapshot.builder().snapshotId(1).statistics(stats).build()));
     }
@@ -269,5 +291,120 @@ class FileScanStatsTest {
         Assertions.assertTrue(unknown.findColumnStatistics(key).isUnKnown);
         Assertions.assertEquals(1, unknown.getRowCount());
         Mockito.verify(table, Mockito.never()).getRowCount();
+    }
+
+    @Test
+    void disabledStatisticsStillRecoverMissingRowCount() {
+        ctx.getSessionVariable().enableStats = false;
+        Mockito.when(table.getRowCount()).thenReturn(-1L);
+        Statistics stats = calculator.computeCatalogRelation(scan);
+        Assertions.assertEquals(100, stats.getRowCount());
+        Assertions.assertTrue(stats.findColumnStatistics(key).isUnKnown);
+    }
+
+    @Test
+    void replacementDropsHotKeysOnlyOnTheScan() {
+        analyze("k", COLLECTED);
+        Map<Literal, Float> hot = new HashMap<>();
+        hot.put(new IntegerLiteral(1), 0.1f);
+        hot.put(new IntegerLiteral(2), 0.1f);
+        ColumnStatistic cached = new ColumnStatisticBuilder(analyzed).setHotValues(hot).build();
+        cache("k", cached);
+        pin(100, 1);
+        Statistics stats = calculator.computeCatalogRelation(scan);
+        Assertions.assertNull(stats.findColumnStatistics(key).getHotValues());
+        Assertions.assertTrue(filter.estimate(new InPredicate(key, List.of(new IntegerLiteral(1),
+                new IntegerLiteral(3))), stats).getRowCount() > 0);
+        Assertions.assertEquals(2, cached.getHotValues().size());
+    }
+
+    @Test
+    void pinnedScanRejectsLargerPopulationEvenForUncoveredColumns() {
+        pinLatest();
+        SlotReference other = column("v", 9);
+        Mockito.when(scan.getOutput()).thenReturn(List.of(key, other));
+        cache("v", new ColumnStatisticBuilder(1000).setNumNulls(900).setNdv(5).build());
+        Statistics stats = calculator.computeCatalogRelation(scan);
+        Assertions.assertTrue(stats.findColumnStatistics(other).isUnKnown);
+        Assertions.assertEquals(100, filter.estimate(new Not(new IsNull(other)), stats).getRowCount());
+    }
+
+    @Test
+    void reusedNameCannotSupplyAnotherFieldsBounds() {
+        analyze("k", COLLECTED);
+        SlotReference renamed = column("k", 8);
+        Mockito.when(scan.getOutput()).thenReturn(List.of(renamed));
+        pinLatest();
+        ColumnStatistic result = calculator.computeCatalogRelation(scan).findColumnStatistics(renamed);
+        Assertions.assertEquals(90, result.ndv);
+        Assertions.assertTrue(Double.isInfinite(result.maxValue));
+        Assertions.assertTrue(result.nullCountUnknown);
+    }
+
+    @Test
+    void mixedNullEstimatesKeepMeasuredContributions() {
+        pinLatest();
+        cache("k", ColumnStatistic.UNKNOWN);
+        SlotReference other = column("v", 9);
+        Mockito.when(scan.getOutput()).thenReturn(List.of(key, other));
+        cache("v", new ColumnStatisticBuilder(100).setNumNulls(90).setNdv(2).build());
+        Statistics scanStats = calculator.computeCatalogRelation(scan);
+        Union union = Mockito.mock(Union.class);
+        Mockito.when(union.getOutputs()).thenReturn(List.of(other));
+        for (List<SlotReference> order : List.of(List.of(other, key), List.of(key, other))) {
+            Mockito.when(union.getRegularChildrenOutputs()).thenReturn(
+                    List.of(List.of(order.get(0)), List.of(order.get(1))));
+            Statistics result = calculator.computeUnion(union, List.of(scanStats, scanStats));
+            Assertions.assertEquals(90.5, filter.estimate(new IsNull(other), result).getRowCount());
+        }
+        for (Add sum : List.of(new Add(key, other), new Add(other, key))) {
+            Assertions.assertEquals(90, ExpressionEstimation.estimate(sum, scanStats).numNulls, 0.001);
+        }
+    }
+
+    @Test
+    void negatedComparisonsRespectMissingBoundsAndNulls() {
+        cache("k", ColumnStatistic.UNKNOWN);
+        pin(100, 1);
+        Statistics singleton = calculator.computeCatalogRelation(scan).withRowCountAndEnforceValid(99);
+        IntegerLiteral value = new IntegerLiteral(42);
+        Assertions.assertTrue(filter.estimate(new Not(new EqualTo(key, value)), singleton).getRowCount() > 1);
+        pin(100, 2);
+        Statistics two = calculator.computeCatalogRelation(scan).withRowCountAndEnforceValid(99);
+        Statistics filtered = filter.estimate(new Not(new NullSafeEqual(key, value)), two);
+        Assertions.assertTrue(filtered.findColumnStatistics(key).nullCountUnknown);
+        Assertions.assertTrue(filter.estimate(new IsNull(key), filtered.withRowCountAndEnforceValid(49))
+                .getRowCount() > 0);
+        Assertions.assertFalse(filter.estimate(new Not(new EqualTo(key, value)), two)
+                .findColumnStatistics(key).nullCountUnknown);
+    }
+
+    @Test
+    void missingHistoricalPopulationCannotAuthorizeAutomaticBroadcast() {
+        SlotReference left = column("l", 10);
+        SlotReference projected = column("v", 9);
+        PhysicalFileScan probe = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(probe.getAllChildrenTypes()).thenReturn(new BitSet());
+        Mockito.when(probe.getOutputExprIdSet()).thenReturn(Set.of(left.getExprId()));
+        PhysicalFileScan build = historicalScan(-1);
+        Mockito.when(build.getAllChildrenTypes()).thenReturn(new BitSet());
+        // Only the unprojected field has a sketch.
+        Mockito.when(build.getOutput()).thenReturn(List.of(projected));
+        Mockito.when(build.getOutputExprIdSet()).thenReturn(Set.of(projected.getExprId()));
+        PhysicalHashJoin<PhysicalFileScan, PhysicalFileScan> join = new PhysicalHashJoin<>(JoinType.LEFT_OUTER_JOIN,
+                List.of(new EqualTo(left, projected)), List.of(), new DistributeHint(DistributeType.NONE),
+                Optional.empty(), Mockito.mock(LogicalProperties.class), probe, build);
+        Group right = Mockito.mock(Group.class);
+        GroupExpression expression = new GroupExpression(join, List.of(Mockito.mock(Group.class), right));
+        new Group(null, expression, null);
+        RequestPropertyDeriver deriver = new RequestPropertyDeriver(ctx, PhysicalProperties.ANY);
+        Statistics unknown = calculator.computeCatalogRelation(build);
+        Mockito.when(right.getStatistics()).thenReturn(unknown);
+        Assertions.assertEquals(1, deriver.getRequestChildrenPropertyList(expression).size());
+        PhysicalFileScan known = historicalScan(1);
+        Mockito.when(known.getOutput()).thenReturn(List.of(projected));
+        Statistics small = calculator.computeCatalogRelation(known);
+        Mockito.when(right.getStatistics()).thenReturn(small);
+        Assertions.assertEquals(2, deriver.getRequestChildrenPropertyList(expression).size());
     }
 }
