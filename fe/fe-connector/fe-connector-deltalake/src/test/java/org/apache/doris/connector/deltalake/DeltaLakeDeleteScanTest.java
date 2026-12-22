@@ -151,6 +151,9 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             Assertions.assertThrows(DorisConnectorException.class, () -> scan.streamSplits(session, scanRequest.build()));
             Assertions.assertThrows(DorisConnectorException.class,
                     () -> scan.planScan(session, scanRequest.countPushdown(true).build()));
+            Assertions.assertTrue(scan.ignorePartitionPruneShortCircuit());
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeStatementScope.deleteScan(session, table, runtime).candidates());
             Assertions.assertTrue(scan.planScan(session, scanRequest.countPushdown(false)
                     .partitionsPrunedToEmpty(true).build()).isEmpty());
             var target = DeltaLakeStatementScope.deleteScan(session, table, runtime);

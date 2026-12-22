@@ -100,7 +100,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public boolean ignorePartitionPruneShortCircuit() {
-        return kind == DeltaLakeTableKind.CHANGES;
+        // Even a pruned DELETE must complete its target scan with an empty candidate set.
+        // Both data scan paths honor isPartitionsPrunedToEmpty before enumerating files.
+        return kind == DeltaLakeTableKind.DATA || kind == DeltaLakeTableKind.CHANGES;
     }
 
     @Override

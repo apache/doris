@@ -17,7 +17,7 @@
 
 import groovy.json.JsonSlurper
 
-suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker") {
+suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker,nonConcurrent") {
     def cfg = context.config.otherConfigs
     if (!"true".equalsIgnoreCase(cfg.get("enableDeltaLakeTest"))) {
         return
@@ -47,6 +47,20 @@ suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker")
         test {
             sql 'delete from `by_part$history`'
             exception "system table"
+        }
+        // An unassigned partition rule forces eager FE pruning instead of native planning.
+        sql "drop table if exists empty_target"
+        sql "create table empty_target (id int, p string) partition by list(p) ()"
+        sql "drop sql_block_rule if exists delta_delete_prune_empty"
+        sql """create sql_block_rule delta_delete_prune_empty properties ("partition_num"="100", "global"="false")"""
+        try {
+            qt_pruned "delete from by_part where p='missing' and id % 2 = 0"
+            qt_pruned_scalar """delete from by_part where p='missing'
+                                 and id=(select id from by_part where id=1)"""
+            qt_empty_target "delete from empty_target where id % 2 = 0"
+            qt_empty_version 'select max(version) from `empty_target$history`'
+        } finally {
+            sql "drop sql_block_rule if exists delta_delete_prune_empty"
         }
         qt_empty_literal "delete from by_part where p=''"
         qt_none "delete from by_part where id>100"
