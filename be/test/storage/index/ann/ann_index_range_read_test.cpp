@@ -383,8 +383,10 @@ TEST_F(AnnIndexRangeReadTest, LoadAndSearchIssueTheRecordedReads) {
             CaseReads actual;
             {
                 auto reader = std::make_shared<AnnIndexReader>(
-                        &meta, std::make_shared<IndexFileReader>(io::global_local_filesystem(),
-                                                                 prefix, format.format));
+                        &meta,
+                        std::make_shared<IndexFileReader>(io::global_local_filesystem(), prefix,
+                                                          format.format),
+                        "", 0, kRows);
                 io::FileCacheStatistics load_stats;
                 io::IOContext load_ctx;
                 load_ctx.file_cache_stats = &load_stats;
@@ -454,8 +456,10 @@ TEST_F(AnnIndexRangeReadTest, ACutShortIndexFileFailsTheLoadWithAStatus) {
         std::filesystem::resize_file(path, size - 4096);
 
         auto reader = std::make_shared<AnnIndexReader>(
-                &meta, std::make_shared<IndexFileReader>(io::global_local_filesystem(), prefix,
-                                                         format.format));
+                &meta,
+                std::make_shared<IndexFileReader>(io::global_local_filesystem(), prefix,
+                                                  format.format),
+                "", 0, kRows);
         io::IOContext io_ctx;
         Status status;
         {

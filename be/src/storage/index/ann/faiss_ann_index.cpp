@@ -592,7 +592,6 @@ Int64 FaissVectorIndex::get_min_train_rows() const {
 
 void FaissVectorIndex::build(const FaissBuildParameter& params) {
     _reset_row_metadata();
-    _segment_rows = 0;
     _params = params;
     _dimension = params.dim;
     switch (params.metric_type) {
@@ -1173,16 +1172,15 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
     return Status::OK();
 }
 
-doris::Status FaissVectorIndex::save(AnnIndexSink* sink) {
+doris::Status FaissVectorIndex::save(AnnIndexSink* sink, size_t rows_of_segment) {
     auto start_time = std::chrono::high_resolution_clock::now();
 
-    // Only the segment writer knows the physical row count. For [v, [], []] both
-    // ntotal and max(label) + 1 are 1. Without a count, readers use the list IDs.
+    // For [v, [], []] the map needs three entries even though ntotal is one.
     // Write the map before the on-disk writer replaces the lists with metadata.
     const auto* index = dynamic_cast<const faiss::IndexIVF*>(_index.get());
-    if (index != nullptr && index->ntotal > 0 && _segment_rows > 0) {
+    if (index != nullptr && index->ntotal > 0) {
         RETURN_IF_CATCH_EXCEPTION(
-                { RETURN_IF_ERROR(IvfRowIdMap::write(sink, *index, _segment_rows)); });
+                { RETURN_IF_ERROR(IvfRowIdMap::write(sink, *index, rows_of_segment)); });
     }
 
     if (_index_type == AnnIndexType::IVF_ON_DISK) {
@@ -1271,7 +1269,6 @@ doris::Status FaissVectorIndex::load(AnnIndexSource* source, const io::IOContext
     std::unique_ptr<faiss::Index> idx;
 
     _reset_row_metadata();
-    _segment_rows = 0;
 
     if (_index_type == AnnIndexType::IVF_ON_DISK) {
         // IVF_ON_DISK load:

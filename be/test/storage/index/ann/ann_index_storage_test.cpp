@@ -69,7 +69,7 @@ TEST(AnnIndexStorageTest, LoadReportsAMissingFileAsACluceneError) {
     // An IVF_ON_DISK index whose ann.ivfdata is gone: the metadata loads, the lists cannot, and
     // nothing of the half-loaded index survives (ASAN reports it if it leaks).
     auto ivf = built_index(FaissBuildParameter::IndexType::IVF_ON_DISK, 200, 8);
-    ASSERT_TRUE(vector_search_utils::save_to_directory(ivf.get(), dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(ivf.get(), dir, 200).ok());
     ASSERT_TRUE(dir->deleteFile(faiss_ivfdata_file_name));
     FaissVectorIndex loaded;
     loaded.set_type(AnnIndexType::IVF_ON_DISK);
@@ -83,7 +83,7 @@ TEST(AnnIndexStorageTest, SaveReportsTheCodesItAlwaysDid) {
         auto dir = std::make_shared<ScriptedLuceneDirectory>();
         dir->fail_create = true;
         auto hnsw = built_index(FaissBuildParameter::IndexType::HNSW, 100, 8);
-        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir),
+        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir, 100),
                      ErrorCode::INVERTED_INDEX_CLUCENE_ERROR, "injected create failure");
     }
     // Bytes faiss cannot write: 2000 vectors of 32 floats overflow the output's 64 KiB buffer while
@@ -92,8 +92,8 @@ TEST(AnnIndexStorageTest, SaveReportsTheCodesItAlwaysDid) {
         auto dir = std::make_shared<ScriptedLuceneDirectory>();
         dir->broken_outputs.insert(faiss_index_fila_name);
         auto hnsw = built_index(FaissBuildParameter::IndexType::HNSW, 2000, 32);
-        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir), ErrorCode::IO_ERROR,
-                     "Failed to write vector index");
+        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir, 2000),
+                     ErrorCode::IO_ERROR, "Failed to write vector index");
     }
     // A close that fails: a small index fits the buffer, so its bytes fail only when close()
     // flushes them. The error names the part of the index, as the SNII staging tests expect.
@@ -101,7 +101,7 @@ TEST(AnnIndexStorageTest, SaveReportsTheCodesItAlwaysDid) {
         auto dir = std::make_shared<ScriptedLuceneDirectory>();
         dir->broken_outputs.insert(faiss_index_fila_name);
         auto hnsw = built_index(FaissBuildParameter::IndexType::HNSW, 100, 8);
-        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir),
+        expect_error(vector_search_utils::save_to_directory(hnsw.get(), dir, 100),
                      ErrorCode::INVERTED_INDEX_CLUCENE_ERROR,
                      "Failed to close vector index output");
     }
@@ -109,7 +109,7 @@ TEST(AnnIndexStorageTest, SaveReportsTheCodesItAlwaysDid) {
         auto dir = std::make_shared<ScriptedLuceneDirectory>();
         dir->broken_outputs.insert(faiss_ivfdata_file_name);
         auto ivf = built_index(FaissBuildParameter::IndexType::IVF_ON_DISK, 200, 8);
-        expect_error(vector_search_utils::save_to_directory(ivf.get(), dir),
+        expect_error(vector_search_utils::save_to_directory(ivf.get(), dir, 200),
                      ErrorCode::INVERTED_INDEX_CLUCENE_ERROR, "Failed to close IVF data output");
     }
 }

@@ -350,7 +350,7 @@ TEST_F(SniiAnnContainerTest, FaissLoadsTheIndexBackOutOfTheContainer) {
                                                     InvertedIndexStorageFormatPB::SNII);
     assert_ok(reader->init());
 
-    auto ann_reader = std::make_shared<AnnIndexReader>(&_meta, reader);
+    auto ann_reader = std::make_shared<AnnIndexReader>(&_meta, reader, "", 0, kRows);
     io::FileCacheStatistics stats;
     io::IOContext io_ctx;
     io_ctx.file_cache_stats = &stats;
@@ -389,7 +389,7 @@ TEST_F(SniiAnnContainerTest, IvfOnDiskAnswersAQueryThroughTheProductionReader) {
     auto reader = std::make_shared<IndexFileReader>(io::global_local_filesystem(), prefix,
                                                     InvertedIndexStorageFormatPB::SNII);
     assert_ok(reader->init());
-    auto ann_reader = std::make_shared<AnnIndexReader>(&_ivf_on_disk_meta, reader);
+    auto ann_reader = std::make_shared<AnnIndexReader>(&_ivf_on_disk_meta, reader, "", 0, kRows);
     io::IOContext io_ctx;
     assert_ok(ann_reader->load_index(&io_ctx));
 

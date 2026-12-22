@@ -54,8 +54,8 @@ protected:
         _mock_index_file_reader = std::make_shared<MockIndexFileReader>();
 
         // Create ann index reader
-        _ann_reader =
-                std::make_shared<AnnIndexReader>(_tablet_index.get(), _mock_index_file_reader);
+        _ann_reader = std::make_shared<AnnIndexReader>(_tablet_index.get(), _mock_index_file_reader,
+                                                       "", 0, 4);
     }
 
     void TearDown() override { doris::VectorSearchTest::TearDown(); }
@@ -258,7 +258,8 @@ TEST_F(AnnIndexIteratorTest, TestWithInnerProductMetric) {
     tablet_index->_properties = properties;
     tablet_index->_index_id = 1;
 
-    auto ann_reader = std::make_shared<AnnIndexReader>(tablet_index.get(), _mock_index_file_reader);
+    auto ann_reader =
+            std::make_shared<AnnIndexReader>(tablet_index.get(), _mock_index_file_reader, "", 0, 3);
     auto iterator = std::make_unique<AnnIndexIterator>(ann_reader);
 
     // Set up the reader's _vector_index with IP metric

@@ -43,13 +43,16 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "exec/scan/vector_search_user_params.h"
 #include "faiss/impl/FaissException.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_files.h"
+#include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/ivf_row_id_map.h"
@@ -95,10 +98,9 @@ TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
             }
             ASSERT_TRUE(writer.train(64, vectors.data()).ok());
             ASSERT_TRUE(writer.add_with_ids(64, vectors.data(), labels.data()).ok());
-            writer.set_segment_rows(rows);
             std::shared_ptr<lucene::store::Directory> dir =
                     std::make_shared<lucene::store::RAMDirectory>();
-            ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+            ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, rows).ok());
             EXPECT_TRUE(dir->fileExists(faiss_index_fila_name));
             EXPECT_FALSE(dir->fileExists("ann.sparse.v1.faiss"));
 
@@ -243,7 +245,6 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
             vectors[i * build.dim + i % 4] = 1.0f + (i / 4) * 0.001f;
         }
         ASSERT_TRUE(writer.train(n, vectors.data()).ok());
-        writer.set_segment_rows(n);
         ASSERT_TRUE(writer.add(n, vectors.data()).ok());
 
         // Use three lists for full-probe scoring and one candidate per list for nprobe=1.
@@ -312,7 +313,7 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
         ASSERT_NO_FATAL_FAILURE(check_topn(writer));
 
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
-        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, n).ok());
         ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
         FaissVectorIndex reader;
         reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
@@ -384,8 +385,9 @@ TEST_F(VectorSearchTest, FilteredIvfTopNRespectsNprobe) {
     }
 }
 
-TEST_F(VectorSearchTest, IvfWithoutSegmentRowCountPreservesTrailingEmptyRowsOnReload) {
+TEST_F(VectorSearchTest, IvfMapPreservesTrailingEmptyRowsOnReload) {
     ScopedStoragePageCache cache;
+    constexpr size_t rows = 193;
     using Type = FaissBuildParameter::IndexType;
     for (auto type : {Type::IVF, Type::IVF_ON_DISK}) {
         SCOPED_TRACE(static_cast<int>(type));
@@ -399,26 +401,47 @@ TEST_F(VectorSearchTest, IvfWithoutSegmentRowCountPreservesTrailingEmptyRowsOnRe
         const Int64 ids[] = {1, 4, 190};
         ASSERT_TRUE(writer.train(3, vectors).ok());
         ASSERT_TRUE(writer.add_with_ids(3, vectors, ids).ok());
-        // The caller hasn't supplied the segment size. Rows 191 and 192 are empty.
+        // The last label is 190, but the map must also cover empty rows 191 and 192.
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
-        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
-        ASSERT_FALSE(dir->fileExists(ivf_map_file_name));
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, rows).ok());
+        ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
 
-        FaissVectorIndex reader;
-        reader.set_type(type == Type::IVF ? AnnIndexType::IVF : AnnIndexType::IVF_ON_DISK);
-        reader.set_ivfdata_cache_key_prefix("ivf_unknown_segment_rows");
-        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
-        roaring::Roaring candidates;
-        candidates.addRange(0, 193);
-        IVFSearchParameters params;
-        params.rows_of_segment = 193;
-        params.roaring = &candidates;
-        params.nprobe = 1;
-        params.is_le_or_lt = false;
-        const float query[] = {0, 0};
-        IndexSearchResult result;
-        ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
-        EXPECT_EQ(*result.roaring, roaring::Roaring::bitmapOf(2, 4, 190));
+        for (bool legacy : {false, true}) {
+            SCOPED_TRACE(legacy);
+            if (legacy) {
+                ASSERT_TRUE(dir->deleteFile(ivf_map_file_name));
+            }
+            auto [meta, reader] = vector_search_utils::create_tmp_ann_index_reader(
+                    {{"index_type", type == Type::IVF ? "ivf" : "ivf_on_disk"},
+                     {"metric_type", "l2_distance"},
+                     {"dim", "2"}},
+                    rows);
+            auto index = std::make_unique<FaissVectorIndex>();
+            index->set_type(type == Type::IVF ? AnnIndexType::IVF : AnnIndexType::IVF_ON_DISK);
+            index->set_ivfdata_cache_key_prefix(legacy ? "ivf_trailing_legacy"
+                                                       : "ivf_trailing_map");
+            ASSERT_TRUE(vector_search_utils::load_from_directory(index.get(), dir).ok());
+            reader->_vector_index = std::move(index);
+
+            // Only the reader knows the segment size when it computes the complement.
+            roaring::Roaring candidates;
+            candidates.addRange(0, rows);
+            const float query[] = {0, 0};
+            AnnRangeSearchParams params;
+            params.roaring = &candidates;
+            params.is_le_or_lt = false;
+            params.query_value = query;
+            params.radius = 1.5f;
+            params.enable_result_cache = false;
+            VectorSearchUserParams user_params;
+            user_params.ivf_nprobe = 1;
+            AnnRangeSearchResult result;
+            AnnIndexStats stats;
+            auto status = reader->range_search(params, user_params, &result, &stats);
+            ASSERT_TRUE(status.ok()) << status.to_string();
+            ASSERT_NE(result.roaring, nullptr);
+            EXPECT_EQ(*result.roaring, roaring::Roaring::bitmapOf(2, 4, 190));
+        }
     }
 }
 
@@ -433,9 +456,8 @@ TEST_F(VectorSearchTest, IvfMapSparseComplementAndLegacyFile) {
     const Int64 ids[] = {1, 3, 8};
     ASSERT_TRUE(writer.train(3, vectors).ok());
     ASSERT_TRUE(writer.add_with_ids(3, vectors, ids).ok());
-    writer.set_segment_rows(10);
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, 10).ok());
     for (bool legacy : {false, true}) {
         if (legacy) {
             ASSERT_TRUE(dir->deleteFile(ivf_map_file_name));
@@ -654,7 +676,7 @@ TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
     const float vectors[] = {0, 0, 1, 0, 2, 0, 3, 0};
     ASSERT_TRUE(writer.add(4, vectors).ok());
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, 4).ok());
     FaissVectorIndex reader;
     reader.set_type(AnnIndexType::HNSW);
     reader.set_metric(AnnIndexMetric::L2);
@@ -693,10 +715,9 @@ TEST_F(VectorSearchTest, DenseIvfComplementsDoNotCollectAllListIds) {
             vectors.insert(vectors.end(), {static_cast<float>(i), 0.0f});
         }
         ASSERT_TRUE(writer.train(64, vectors.data()).ok());
-        writer.set_segment_rows(64);
         ASSERT_TRUE(writer.add(64, vectors.data()).ok());
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
-        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, 64).ok());
         ASSERT_TRUE(dir->fileExists(ivf_map_file_name));
         FaissVectorIndex reader;
         reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
@@ -732,10 +753,9 @@ TEST_F(VectorSearchTest, AllEmptySparseIndexNeedsNoTraining) {
         writer.build(build);
         roaring::Roaring empty_rows;
         empty_rows.addRange(0, 3);
-        writer.set_segment_rows(3);
         ASSERT_TRUE(writer.add_with_ids(0, nullptr, nullptr).ok());
         auto dir = std::make_shared<lucene::store::RAMDirectory>();
-        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir, 3).ok());
         EXPECT_FALSE(dir->fileExists(ivf_map_file_name));
         FaissVectorIndex reader;
         reader.set_type(type == FaissBuildParameter::IndexType::HNSW  ? AnnIndexType::HNSW
@@ -826,7 +846,6 @@ TEST_P(AnnIndexRoundTripTest, TopNAndRangeWithAndWithoutFilter) {
     auto status = writer.train(training_rows, vectors.data());
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_TRUE(writer._index->is_trained);
-    writer.set_segment_rows(rows);
     status = writer.add(rows, vectors.data());
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_EQ(writer._index->ntotal, rows);
@@ -864,7 +883,7 @@ TEST_P(AnnIndexRoundTripTest, TopNAndRangeWithAndWithoutFilter) {
     }
 
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    status = vector_search_utils::save_to_directory(&writer, dir);
+    status = vector_search_utils::save_to_directory(&writer, dir, rows);
     ASSERT_TRUE(status.ok()) << status.to_string();
     FaissVectorIndex reader;
     reader.set_type(string_to_ann_index_type(type));
@@ -1366,7 +1385,7 @@ TEST_F(VectorSearchTest, SearchAllVectors) {
         ASSERT_EQ(index1->add(500, vectors.data()).ok(), true);
 
         // Save index
-        ASSERT_TRUE(vector_search_utils::save_to_directory(index1.get(), _ram_dir).ok());
+        ASSERT_TRUE(vector_search_utils::save_to_directory(index1.get(), _ram_dir, 500).ok());
 
         // Step 2: Load index
         auto index2 = std::make_unique<FaissVectorIndex>();
@@ -1672,7 +1691,8 @@ TEST_F(VectorSearchTest, RangeSearchAllRowsAsCandidates) {
 
         float radius = distances[num_vectors / 4].second;
         // Save index
-        ASSERT_TRUE(vector_search_utils::save_to_directory(index1.get(), _ram_dir).ok());
+        ASSERT_TRUE(
+                vector_search_utils::save_to_directory(index1.get(), _ram_dir, num_vectors).ok());
 
         // Step 2: Load index
         auto index2 = std::make_unique<FaissVectorIndex>();
@@ -2364,7 +2384,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
     ASSERT_TRUE(index1->add(num_vectors, vectors.data()).ok());
 
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    ASSERT_TRUE(vector_search_utils::save_to_directory(index1.get(), dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index1.get(), dir, num_vectors).ok());
 
     auto index2 = std::make_unique<FaissVectorIndex>();
     index2->set_type(AnnIndexType::IVF_ON_DISK);
@@ -2440,7 +2460,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutPageCacheStillReads) {
     ASSERT_TRUE(builder->add(num_vectors, vectors.data()).ok());
 
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    ASSERT_TRUE(vector_search_utils::save_to_directory(builder.get(), dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(builder.get(), dir, num_vectors).ok());
 
     auto index = std::make_shared<FaissVectorIndex>();
     index->set_type(AnnIndexType::IVF_ON_DISK);
@@ -2501,7 +2521,7 @@ TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
     ASSERT_TRUE(index_builder->add(num_vectors, vectors.data()).ok());
 
     auto dir = std::make_shared<lucene::store::RAMDirectory>();
-    ASSERT_TRUE(vector_search_utils::save_to_directory(index_builder.get(), dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index_builder.get(), dir, num_vectors).ok());
 
     auto shared_index = std::make_shared<FaissVectorIndex>();
     shared_index->set_type(AnnIndexType::IVF_ON_DISK);
@@ -2580,7 +2600,7 @@ TEST_F(VectorSearchTest, NprobeClampedToNlist) {
     ASSERT_TRUE(index->train(num_vectors, vecs.data()).ok());
     ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
 
-    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir, num_vectors).ok());
     auto loaded = std::make_unique<FaissVectorIndex>();
     loaded->set_type(AnnIndexType::IVF);
     ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());
@@ -2632,7 +2652,7 @@ TEST_F(VectorSearchTest, EfSearchLinkedToK) {
     // HNSW does not need explicit train
     ASSERT_TRUE(index->add(num_vectors, vecs.data()).ok());
 
-    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir).ok());
+    ASSERT_TRUE(vector_search_utils::save_to_directory(index.get(), _ram_dir, num_vectors).ok());
     auto loaded = std::make_unique<FaissVectorIndex>();
     loaded->set_type(AnnIndexType::HNSW);
     ASSERT_TRUE(vector_search_utils::load_from_directory(loaded.get(), _ram_dir).ok());

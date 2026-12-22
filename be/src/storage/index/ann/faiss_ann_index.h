@@ -290,9 +290,10 @@ public:
      * for later loading. This enables index persistence across restarts.
      *
      * @param sink Storage the index files are written to
+     * @param rows_of_segment Physical row count including empty arrays
      * @return Status indicating success or failure
      */
-    doris::Status save(AnnIndexSink* sink) override;
+    doris::Status save(AnnIndexSink* sink, size_t rows_of_segment) override;
 
     /**
      * @brief Loads the index from persistent storage.

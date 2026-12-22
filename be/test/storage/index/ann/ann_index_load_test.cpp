@@ -51,7 +51,7 @@ protected:
         _meta._index_id = 1;
         _meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "4"}};
         _file_reader = std::make_shared<MockIndexFileReader>();
-        _reader = std::make_shared<AnnIndexReader>(&_meta, _file_reader);
+        _reader = std::make_shared<AnnIndexReader>(&_meta, _file_reader, "", 0, 10);
     }
 
     void expect_open_failure() {
@@ -208,13 +208,13 @@ TEST_F(AnnIndexLoadTest, EmptyV2ContainerFallsBackToScan) {
     ASSERT_EQ(size, 0);
 
     _reader = std::make_shared<AnnIndexReader>(
-            &_meta,
-            std::make_shared<IndexFileReader>(fs, prefix, InvertedIndexStorageFormatPB::V2));
+            &_meta, std::make_shared<IndexFileReader>(fs, prefix, InvertedIndexStorageFormatPB::V2),
+            "", 0, 10);
     check_range_load_status(ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND);
     EXPECT_TRUE(_reader->healthy_status().ok());
     _reader = std::make_shared<AnnIndexReader>(
-            &_meta,
-            std::make_shared<IndexFileReader>(fs, prefix, InvertedIndexStorageFormatPB::V2));
+            &_meta, std::make_shared<IndexFileReader>(fs, prefix, InvertedIndexStorageFormatPB::V2),
+            "", 0, 10);
     check_topn_load_status(ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND);
     EXPECT_TRUE(_reader->healthy_status().ok());
     ASSERT_TRUE(fs->delete_directory(directory).ok());
@@ -229,7 +229,7 @@ TEST_F(AnnIndexLoadTest, MissingInternalFaissFileIsNotMissingIndex) {
     for (const auto* type : {"hnsw", "ivf", "ivf_on_disk"}) {
         SCOPED_TRACE(type);
         _meta._properties["index_type"] = type;
-        auto reader = std::make_shared<AnnIndexReader>(&_meta, _file_reader);
+        auto reader = std::make_shared<AnnIndexReader>(&_meta, _file_reader, "", 0, 0);
         EXPECT_CALL(*_file_reader, init(testing::_, testing::_))
                 .WillOnce(testing::Return(Status::OK()));
         EXPECT_CALL(*_file_reader, open_ann_source(testing::_, testing::_))
@@ -284,7 +284,7 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                 }
                 ASSERT_TRUE(writer.add_with_ids(labels.size(), vectors.data(), labels.data()).ok());
                 auto directory = std::make_shared<lucene::store::RAMDirectory>();
-                ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, directory).ok());
+                ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, directory, 193).ok());
                 auto file_reader = std::make_shared<MockIndexFileReader>();
                 EXPECT_CALL(*file_reader, init(testing::_, testing::_))
                         .WillOnce(testing::Return(Status::OK()));
@@ -293,7 +293,7 @@ TEST_F(AnnIndexLoadTest, SparseTopNRanksOnlyIndexedCandidates) {
                                           -> Result<std::unique_ptr<AnnIndexSource>> {
                             return std::make_unique<LuceneAnnSource>(directory);
                         });
-                auto reader = std::make_shared<AnnIndexReader>(&_meta, file_reader);
+                auto reader = std::make_shared<AnnIndexReader>(&_meta, file_reader, "", 0, 193);
                 // Keep empty rows, delete only empty placeholders, or delete an indexed row too.
                 // ANN ranks only indexed vectors below the candidate count. At or above that
                 // count, scalar fallback must retain every surviving row, including empty ones.

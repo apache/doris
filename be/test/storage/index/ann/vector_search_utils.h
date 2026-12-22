@@ -120,7 +120,7 @@ std::unique_ptr<doris::segment_v2::IndexSearchResult> perform_doris_index_range_
 // Lucene input reads the directory itself, and the caller keeps the directory alive for as long as
 // the index (IVF_ON_DISK keeps reading ann.ivfdata through such an input).
 Status save_to_directory(segment_v2::VectorIndex* index,
-                         std::shared_ptr<lucene::store::Directory> dir);
+                         std::shared_ptr<lucene::store::Directory> dir, size_t rows_of_segment);
 Status load_from_directory(segment_v2::VectorIndex* index,
                            std::shared_ptr<lucene::store::Directory> dir);
 
@@ -185,7 +185,7 @@ private:
 class MockAnnIndexReader : public doris::segment_v2::AnnIndexReader {};
 
 std::pair<std::unique_ptr<MockTabletIndex>, std::shared_ptr<segment_v2::AnnIndexReader>>
-create_tmp_ann_index_reader(std::map<std::string, std::string> properties);
+create_tmp_ann_index_reader(std::map<std::string, std::string> properties, size_t rows_of_segment);
 
 } // namespace doris::vector_search_utils
 

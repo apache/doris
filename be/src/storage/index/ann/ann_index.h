@@ -128,7 +128,8 @@ public:
                                        const segment_v2::IndexSearchParameters& params,
                                        segment_v2::IndexSearchResult& result) = 0;
 
-    virtual doris::Status save(AnnIndexSink* sink) = 0;
+    // The physical row count includes trailing empty arrays omitted from the index.
+    virtual doris::Status save(AnnIndexSink* sink, size_t rows_of_segment) = 0;
 
     // io_ctx is charged with every read the load makes. An index that keeps reading after the load
     // (IVF_ON_DISK) takes each search's context from that search instead, so this one is not kept.
@@ -136,16 +137,11 @@ public:
 
     size_t get_dimension() const { return _dimension; }
 
-    // Includes trailing empty arrays, which have no entry in the inverted lists.
-    // Without an explicit count, save() omits the optional IVF map.
-    void set_segment_rows(size_t rows) { _segment_rows = rows; }
-
     void set_metric(AnnIndexMetric metric) { _metric = metric; }
 
     void set_type(AnnIndexType type) { _index_type = type; }
 
 protected:
-    size_t _segment_rows = 0;
     // When adding vectors to the index, use this variable to check the dimension of the vectors.
     size_t _dimension = 0;
     AnnIndexMetric _metric = AnnIndexMetric::L2;   // Default metric is L2 distance

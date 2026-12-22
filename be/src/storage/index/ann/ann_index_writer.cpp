@@ -287,7 +287,6 @@ Status AnnIndexColumnWriter::_build_and_save(Int64 min_train_rows, Int64 effecti
     if (min_train_rows > 0 && num_buffered_vectors != 0) {
         RETURN_IF_ERROR(_vector_index->train(num_buffered_vectors, _buffered_vectors.data()));
     }
-    _vector_index->set_segment_rows(cast_set<size_t>(_num_rows_in_data_file));
     // Index entries retain their row IDs in the data file across empty arrays and batches.
     if (!_has_empty_arrays) {
         RETURN_IF_ERROR(_vector_index->add(num_buffered_vectors, _buffered_vectors.data()));
@@ -304,7 +303,7 @@ Status AnnIndexColumnWriter::_build_and_save(Int64 min_train_rows, Int64 effecti
         PODArray<float> empty_buffered_vectors;
         _buffered_vectors.swap(empty_buffered_vectors);
     }
-    Status status = _vector_index->save(_sink.get());
+    Status status = _vector_index->save(_sink.get(), cast_set<size_t>(_num_rows_in_data_file));
     if (!status.ok()) {
         // A failed save keeps whatever it managed to write, and under SNII that is
         // an ANN-sized staging file plus its descriptor. Nothing downstream
