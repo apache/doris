@@ -1998,6 +1998,22 @@ suite("doc_date_functions_test") {
     qt_maketime_test_1 """SELECT MAKETIME(hour,minute,sec) FROM maketime_test ORDER BY id;"""
     qt_maketime_test_2 """SELECT MAKETIME(hour, minute, 25) FROM maketime_test ORDER BY id;"""
 
+    sql """DROP TABLE IF EXISTS maketime_bigint_hour"""
+    sql """CREATE TABLE maketime_bigint_hour (
+            `id` INT,
+            `hour` BIGINT NOT NULL
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ( 'replication_num' = '1' );"""
+    sql """ INSERT INTO maketime_bigint_hour VALUES
+                (1, -9223372036854775808),
+                (2, -839),
+                (3, -838),
+                (4, 838),
+                (5, 839),
+                (6, 9223372036854775807);"""
+    qt_maketime_bigint_hour_1 """SELECT id, MAKETIME(hour, 0, 0), MAKETIME(hour, 0, CAST(0 AS DOUBLE)) FROM maketime_bigint_hour ORDER BY id;"""
+    qt_maketime_bigint_hour_2 """SELECT id, MAKETIME(hour, 60, 0), MAKETIME(hour, 0, 60) FROM maketime_bigint_hour WHERE id = 1;"""
+
     //102. TIMESTAMP with two args Function test
     sql """DROP TABLE IF EXISTS test_timestamp"""
     sql """CREATE TABLE test_timestamp (
