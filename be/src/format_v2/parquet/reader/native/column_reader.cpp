@@ -1130,11 +1130,14 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     DORIS_CHECK(_serde != nullptr);
     // Keep selected-row cardinality stable: non-strict conversion failures append a nested
     // default and mark this matching nullable output row instead of shortening the column.
-    IColumn::Filter compatibility_scratch;
-    _materialization_state.conversion_failure_null_map =
-            conversion_failure_map(*_field_schema, type, _materialization_state.enable_strict_mode,
-                                   map_data_column, &compatibility_scratch);
     const size_t materialization_start_row = data_column->size();
+    IColumn::Filter compatibility_scratch;
+    // An empty window still validates dictionary IDs but cannot report conversion failures.
+    if (map_data_column && map_data_column->size() > materialization_start_row) {
+        _materialization_state.conversion_failure_null_map = conversion_failure_map(
+                *_field_schema, type, _materialization_state.enable_strict_mode, map_data_column,
+                &compatibility_scratch);
+    }
     BaseDictDecoder::RowWindow window(
             filter_map.has_filter() &&
                             _chunk_reader->current_encoding() == tparquet::Encoding::RLE_DICTIONARY

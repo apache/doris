@@ -802,17 +802,18 @@ TEST(ParquetV2NativeDecoderTest, LargeDictionaryInt32Projection) {
 
 std::shared_ptr<NativeDecoderMemoryFileReader> make_test_dictionary_chunk(
         std::initializer_list<std::vector<uint8_t>> pages, size_t page_rows,
-        tparquet::ColumnChunk* chunk) {
+        tparquet::ColumnChunk* chunk, const std::vector<int32_t>& values = {0}) {
+    std::vector<uint8_t> raw(values.size() * sizeof(int32_t));
+    memcpy(raw.data(), values.data(), raw.size());
     tparquet::DictionaryPageHeader dictionary;
-    dictionary.__set_num_values(1);
+    dictionary.__set_num_values(cast_set<int32_t>(values.size()));
     dictionary.__set_encoding(tparquet::Encoding::PLAIN);
     tparquet::PageHeader dictionary_header;
     dictionary_header.__set_type(tparquet::PageType::DICTIONARY_PAGE);
-    dictionary_header.__set_compressed_page_size(sizeof(int32_t));
-    dictionary_header.__set_uncompressed_page_size(sizeof(int32_t));
+    dictionary_header.__set_compressed_page_size(cast_set<int32_t>(raw.size()));
+    dictionary_header.__set_uncompressed_page_size(cast_set<int32_t>(raw.size()));
     dictionary_header.__set_dictionary_page_header(dictionary);
-    const auto dictionary_page =
-            serialize_page(dictionary_header, std::vector<uint8_t>(sizeof(int32_t)));
+    const auto dictionary_page = serialize_page(dictionary_header, raw);
     std::vector<uint8_t> bytes {0};
     bytes.insert(bytes.end(), dictionary_page.begin(), dictionary_page.end());
     const auto data_offset = bytes.size();
@@ -893,23 +894,42 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
     for (bool filtered_tail : {false, true}) {
         SCOPED_TRACE(filtered_tail);
         const size_t total_rows = filtered_tail ? page_rows : 2 * page_rows;
-        const size_t expected = filtered_tail ? 1 : 7;
+        const std::array<size_t, 8> positions {0, 8191, 8192, 24576, 32767, 32768, 65534, 65535};
+        const size_t expected = filtered_tail ? 1 : positions.size() - 1;
+        std::vector<int32_t> values {0};
+        std::vector<uint32_t> ids(total_rows, 0);
+        if (!filtered_tail) {
+            // Keep literal runs in complete groups of eight and mark each boundary distinctly.
+            values.push_back(1);
+            for (size_t i = 0; i < total_rows; ++i) {
+                ids[i] = i % 2;
+            }
+            for (size_t i = 0; i < positions.size(); ++i) {
+                ids[positions[i]] = cast_set<uint32_t>(values.size());
+                values.push_back(cast_set<int32_t>(10 + i));
+            }
+        }
         for (bool predicate : {false, true}) {
             for (bool corrupt : {false, true}) {
                 SCOPED_TRACE(predicate);
                 SCOPED_TRACE(corrupt);
-                faststring encoded;
-                RleEncoder<uint32_t> encoder(&encoded, 1);
-                for (size_t i = 0; i < page_rows; ++i) {
-                    encoder.Put(corrupt && i == 8209 ? 1 : 0);
-                }
-                encoder.Flush();
-                std::vector<uint8_t> payload(encoded.size() + 1, 1);
-                memcpy(payload.data() + 1, encoded.data(), encoded.size());
+                auto page = [&](size_t offset) {
+                    faststring encoded;
+                    RleEncoder<uint32_t> encoder(&encoded, 4);
+                    for (size_t i = offset; i < offset + page_rows; ++i) {
+                        encoder.Put(corrupt && i == 8209 ? cast_set<uint32_t>(values.size())
+                                                         : ids[i]);
+                    }
+                    encoder.Flush();
+                    std::vector<uint8_t> payload(encoded.size() + 1, 4);
+                    memcpy(payload.data() + 1, encoded.data(), encoded.size());
+                    return payload;
+                };
                 tparquet::ColumnChunk chunk;
-                auto file = filtered_tail ? make_test_dictionary_chunk({payload}, page_rows, &chunk)
-                                          : make_test_dictionary_chunk({payload, payload},
-                                                                       page_rows, &chunk);
+                auto file = filtered_tail ? make_test_dictionary_chunk({page(0)}, page_rows, &chunk,
+                                                                       values)
+                                          : make_test_dictionary_chunk({page(0), page(page_rows)},
+                                                                       page_rows, &chunk, values);
                 NativeFieldSchema field;
                 field.physical_type = tparquet::Type::INT32;
                 field.data_type = std::make_shared<DataTypeInt32>();
@@ -960,16 +980,13 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                     continue;
                 }
                 auto dict = ColumnInt32::create();
-                dict->insert_value(0);
+                for (int32_t v : values) {
+                    dict->insert_value(v);
+                }
                 MutableColumnPtr output = ColumnInt32::create();
                 std::vector<uint8_t> mask(filtered_tail ? total_rows : total_rows - 1, 0);
-                if (filtered_tail) {
-                    // The skipped invalid ID must be checked even if the rest of this page is filtered.
-                    mask[0] = 1;
-                } else {
-                    for (size_t i : {0, 8191, 8192, 24576, 32767, 32768, 65534}) {
-                        mask[i] = 1;
-                    }
+                for (size_t i = 0; i < expected; ++i) {
+                    mask[positions[i]] = 1;
                 }
                 int64_t rows = 0;
                 auto read = [&]() {
@@ -982,8 +999,9 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                     bool direct = false;
                     bool used = false;
                     auto st = reader.read_with_dictionary_filter(
-                            mask.size(), mask.data(), false, IColumn::Filter {1}, dict.get(),
-                            output.get(), nullptr, &matches, &survivors, &rows, &direct, &used);
+                            mask.size(), mask.data(), false, IColumn::Filter(values.size(), 1),
+                            dict.get(), output.get(), nullptr, &matches, &survivors, &rows, &direct,
+                            &used);
                     if (st.ok()) {
                         EXPECT_TRUE(used && direct);
                         EXPECT_EQ(survivors, expected);
@@ -1003,11 +1021,16 @@ TEST(ParquetV2NativeDecoderTest, WideSparseDictionaryKeepsCursorAndChecksSkipped
                 if (filtered_tail) {
                     continue;
                 }
+                for (size_t i = 0; i < expected; ++i) {
+                    EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_element(i),
+                              values[ids[positions[i]]]);
+                }
                 ASSERT_TRUE(reader.read_with_filter(1, nullptr, false, output, schema.type, false,
                                                     &rows)
                                     .ok());
                 EXPECT_EQ(rows, 1);
-                EXPECT_EQ(output->size(), 8);
+                ASSERT_EQ(output->size(), 8);
+                EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_element(7), values.back());
             }
         }
     }

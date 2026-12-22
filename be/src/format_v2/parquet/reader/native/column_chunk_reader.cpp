@@ -2558,6 +2558,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                 num_values - num_nulls);
     }
     if (num_nulls == 0) {
+        SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
         if (num_selected == 0) {
             // A fully filtered window still validates skipped IDs at their page offsets.
             const ParquetSelection skipped {
@@ -2568,7 +2569,6 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                    num_values > BaseDictDecoder::MAX_SPARSE_BATCH_VALUES) {
             // A short survivor run should not require a full-page ID allocation. The range
             // decoder still validates the IDs in the skipped gaps.
-            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             const auto selection = select_vector.consume_filtered_non_null_selection();
             _selected_dictionary_indices.resize(num_selected);
             const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
@@ -2576,7 +2576,6 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                     selection, _selected_dictionary_indices, row_offset));
         } else {
             // Decode and validate every ID before compacting dense or fragmented selections.
-            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             _selected_dictionary_indices.resize(num_values);
             const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
             RETURN_IF_ERROR(
@@ -2631,10 +2630,10 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                        select_vector.num_values() - select_vector.num_nulls());
         DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
                        select_vector.num_values() - select_vector.num_filtered());
+        SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
         if (selection.selected_values == 0) {
             RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
         } else {
-            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
             _selected_dictionary_indices.resize(selection.selected_values);
             RETURN_IF_ERROR(dict.decode_selected_dictionary_indices_into(
                     selection, _selected_dictionary_indices));
