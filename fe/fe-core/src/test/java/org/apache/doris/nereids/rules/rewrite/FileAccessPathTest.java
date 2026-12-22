@@ -51,7 +51,6 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -216,7 +215,7 @@ public class FileAccessPathTest {
     private static AccessPathInfo prune(SlotReference slot, List<CollectAccessPathResult> paths) {
         Map<Slot, List<CollectAccessPathResult>> inputs = ImmutableMap.of(slot, paths);
         Map<Integer, AccessPathInfo> result = Deencapsulation.invoke(
-                NestedColumnPruning.class, "pruneDataType", inputs, Collections.emptySet());
+                NestedColumnPruning.class, "pruneDataType", inputs);
         return result.get(slot.getExprId().asInt());
     }
 

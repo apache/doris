@@ -17,6 +17,8 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
+import com.google.common.net.HostAndPort
+
 suite("test_explode_array_offsets", "unnest") {
     sql "DROP TABLE IF EXISTS tf_array_offsets"
     sql """
@@ -38,6 +40,8 @@ suite("test_explode_array_offsets", "unnest") {
     // Disable result caches so each query reaches the scanner.
     sql "set enable_sql_cache = false"
     sql "set enable_query_cache = false"
+    // The counts finish quickly. Retain both profiles regardless of the inherited threshold.
+    sql "set auto_profile_threshold_ms = -1"
     sql "set enable_profile = true"
     sql "set profile_level = 2"
     // Profiles are local to the FE serving this JDBC connection. The configured
@@ -46,8 +50,10 @@ suite("test_explode_array_offsets", "unnest") {
         it.CurrentConnected?.toString()?.equalsIgnoreCase("Yes")
     }
     assertNotNull(queryFrontend, "Cannot locate the FE running the count queries")
+    // ProfileAction uses hostString in both URLs. Keep IPv6 brackets during address construction.
+    def host = HostAndPort.fromString(queryFrontend.Host.toString()).toString()
     def profiles = new ProfileAction(context,
-            new InetSocketAddress(queryFrontend.Host.toString(), queryFrontend.HttpPort.toString().toInteger()))
+            InetSocketAddress.createUnresolved(host, queryFrontend.HttpPort.toString().toInteger()))
     def scanBytes = { String token ->
         def profile = profiles.getProfileBySql(token, ["UncompressedBytesRead"])
         // A merged profile can repeat per-instance counters. This table has one tablet.
@@ -91,7 +97,9 @@ suite("test_explode_array_offsets", "unnest") {
         CROSS JOIN UNNEST(t.a) v(x)
     """
 
-    // Both branches must read from the same producer. The second returns a unchanged.
+    // Both references must read one producer, even when the session permits inlining.
+    sql "set enable_cte_materialize = true"
+    sql "set inline_cte_referenced_threshold = 0"
     def sharedCte = """
         WITH c AS (SELECT a FROM tf_array_offsets)
         SELECT CAST([0] AS ARRAY<INT>) AS a FROM c CROSS JOIN UNNEST(c.a) u(x)

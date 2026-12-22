@@ -162,7 +162,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             context.accessPathBuilder.addPrefix(slotReference.getName().toLowerCase(Locale.ROOT));
             ImmutableList<String> path = Utils.fastToImmutableList(context.accessPathBuilder.accessPath);
             int slotId = slotReference.getExprId().asInt();
-            slotToAccessPaths.put(slotId, new CollectAccessPathResult(path, context.bottomFilter, context.type));
+            slotToAccessPaths.put(slotId, new CollectAccessPathResult(
+                    path, context.bottomFilter, context.type, context.preserveType));
             return null;
         }
         if (dataType.isStringLikeType()) {
@@ -343,9 +344,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
             List<String> replacePath = new ArrayList<>(context.accessPathBuilder.getPathList());
             if (originTree.replacePathByAnotherTree(castTree, replacePath, 0, context.type)) {
-                CollectorContext castContext = new CollectorContext(context.statementContext, context.bottomFilter);
+                CollectorContext castContext = new CollectorContext(context);
                 castContext.accessPathBuilder.accessPath.addAll(replacePath);
-                castContext.setType(context.type);
                 return continueCollectAccessPath(cast.child(), castContext);
             }
         }
@@ -443,11 +443,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             return continueCollectAccessPath(mapKeys.getArgument(0), context);
         }
         if (!suffixPath.isEmpty() && suffixPath.get(0).equals(AccessPathInfo.ACCESS_ALL)) {
-            CollectorContext removeStarContext
-                    = new CollectorContext(context.statementContext, context.bottomFilter);
+            CollectorContext removeStarContext = new CollectorContext(context);
             removeStarContext.accessPathBuilder.accessPath.addAll(suffixPath.subList(1, suffixPath.size()));
             removeStarContext.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_KEYS);
-            removeStarContext.setType(context.type);
             return continueCollectAccessPath(mapKeys.getArgument(0), removeStarContext);
         }
         context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_KEYS);
@@ -463,11 +461,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             return continueCollectAccessPath(mapValues.getArgument(0), context);
         }
         if (!suffixPath.isEmpty() && suffixPath.get(0).equals(AccessPathInfo.ACCESS_ALL)) {
-            CollectorContext removeStarContext
-                    = new CollectorContext(context.statementContext, context.bottomFilter);
+            CollectorContext removeStarContext = new CollectorContext(context);
             removeStarContext.accessPathBuilder.accessPath.addAll(suffixPath.subList(1, suffixPath.size()));
             removeStarContext.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_VALUES);
-            removeStarContext.setType(context.type);
             return continueCollectAccessPath(mapValues.getArgument(0), removeStarContext);
         }
         context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_VALUES);
@@ -480,12 +476,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         if (path.size() >= 2 && AccessPathInfo.ACCESS_ALL.equals(path.get(0))) {
             String entryField = path.get(1);
             if ("key".equalsIgnoreCase(entryField) || "value".equalsIgnoreCase(entryField)) {
-                CollectorContext mapContext = new CollectorContext(
-                        context.statementContext, context.bottomFilter);
+                CollectorContext mapContext = new CollectorContext(context);
                 mapContext.accessPathBuilder.accessPath.addAll(path.subList(2, path.size()));
                 mapContext.accessPathBuilder.addPrefix("key".equalsIgnoreCase(entryField)
                         ? AccessPathInfo.ACCESS_MAP_KEYS : AccessPathInfo.ACCESS_MAP_VALUES);
-                mapContext.setType(context.type);
                 return continueCollectAccessPath(mapEntries.getArgument(0), mapContext);
             }
         }
@@ -832,9 +826,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     private static CollectorContext copyContext(CollectorContext context) {
-        CollectorContext copy = new CollectorContext(context.statementContext, context.bottomFilter);
+        CollectorContext copy = new CollectorContext(context);
         copy.accessPathBuilder.addSuffix(context.accessPathBuilder.getPathList());
-        copy.type = context.type;
         return copy;
     }
 
@@ -914,12 +907,29 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         private AccessPathBuilder accessPathBuilder;
         private boolean bottomFilter;
         private ColumnAccessPathType type;
+        private boolean preserveType;
 
         public CollectorContext(StatementContext statementContext, boolean bottomFilter) {
             this.statementContext = statementContext;
             this.accessPathBuilder = new AccessPathBuilder();
             this.bottomFilter = bottomFilter;
             this.type = ColumnAccessPathType.DATA;
+        }
+
+        // A cast or a map accessor rewrites the path but keeps its access requirements.
+        private CollectorContext(CollectorContext source) {
+            this(source.statementContext, source.bottomFilter);
+            this.type = source.type;
+            this.preserveType = source.preserveType;
+        }
+
+        void inheritAccess(CollectAccessPathResult path) {
+            this.type = path.type;
+            this.preserveType = path.preserveType;
+        }
+
+        void preserveType() {
+            this.preserveType = true;
         }
 
         public ColumnAccessPathType getType() {
@@ -982,11 +992,27 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         private final List<String> path;
         private final boolean isPredicate;
         private final ColumnAccessPathType type;
+        // This metadata path supplies a UNION ALL input whose type must stay unchanged.
+        private final boolean preserveType;
 
         public CollectAccessPathResult(List<String> path, boolean isPredicate, ColumnAccessPathType type) {
+            this(path, isPredicate, type, false);
+        }
+
+        private CollectAccessPathResult(List<String> path, boolean isPredicate, ColumnAccessPathType type,
+                boolean preserveType) {
             this.path = path;
             this.isPredicate = isPredicate;
             this.type = type;
+            this.preserveType = preserveType;
+        }
+
+        CollectAccessPathResult withPath(List<String> newPath) {
+            return new CollectAccessPathResult(newPath, isPredicate, type, preserveType);
+        }
+
+        boolean shouldPreserveType() {
+            return preserveType;
         }
 
         public ColumnAccessPathType getType() {
@@ -1013,13 +1039,14 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             }
             CollectAccessPathResult that = (CollectAccessPathResult) o;
             return isPredicate == that.isPredicate
+                    && preserveType == that.preserveType
                     && type == that.type
                     && Objects.equals(path, that.path);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(path, isPredicate, type);
+            return Objects.hash(path, isPredicate, type, preserveType);
         }
     }
 

@@ -26,9 +26,20 @@ suite("test_explode_nested_array_pruning", "unnest") {
     // only integer determines whether the nonempty array sorts before NULL.
     sql "INSERT INTO tf_explode_nested VALUES (1, NAMED_STRUCT('a', [NULL, [-1]]))"
 
+    // A second consumer that reads the entire struct would hide a missing null path.
+    explain {
+        sql """verbose SELECT x IS NULL
+               FROM tf_explode_nested LATERAL VIEW explode(element_at(s, 'a')) u AS x"""
+        contains("all access paths: [s.a.*.NULL]")
+    }
+
+    // Both references must read one producer, even when the session permits inlining.
+    sql "set enable_cte_materialize = true"
+    sql "set inline_cte_referenced_threshold = 0"
+
     // The first branch needs only the inner null flags. The second branch
     // returns the original struct and must still see [-1] instead of [].
-    order_qt_shared_struct_null """
+    def sharedStructNull = """
         WITH c AS (SELECT s FROM tf_explode_nested)
         SELECT CAST(NULL AS STRUCT<a:ARRAY<ARRAY<INT>>>) AS s
         FROM c LATERAL VIEW explode(element_at(s, 'a')) u AS x
@@ -36,10 +47,15 @@ suite("test_explode_nested_array_pruning", "unnest") {
         UNION ALL
         SELECT s FROM c
     """
+    explain {
+        sql "verbose ${sharedStructNull}"
+        contains("MultiCastDataSinks")
+    }
+    order_qt_shared_struct_null sharedStructNull
 
     // Only [-1] contributes a row to the second expansion. Reading its length
     // alone would replace -1 with a placeholder in the other CTE consumer.
-    order_qt_shared_struct_offset """
+    def sharedStructOffset = """
         WITH c AS (SELECT s FROM tf_explode_nested)
         SELECT CAST(NULL AS STRUCT<a:ARRAY<ARRAY<INT>>>) AS s
         FROM c LATERAL VIEW explode(element_at(s, 'a')) u AS x
@@ -47,6 +63,11 @@ suite("test_explode_nested_array_pruning", "unnest") {
         UNION ALL
         SELECT s FROM c
     """
+    explain {
+        sql "verbose ${sharedStructOffset}"
+        contains("MultiCastDataSinks")
+    }
+    order_qt_shared_struct_offset sharedStructOffset
 
     // The comparator reads -1 to move [-1] ahead of NULL. Keep only the
     // first sorted item and replace the second with NULL. If the comparator

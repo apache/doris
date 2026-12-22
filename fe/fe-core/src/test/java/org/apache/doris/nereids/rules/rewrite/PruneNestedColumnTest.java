@@ -137,6 +137,7 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "  id int,\n"
                 + "  a array<array<int>>,\n"
                 + "  indexes array<bigint>,\n"
+                + "  s struct<a:array<array<int>>,payload:string>,\n"
                 + "  items array<struct<k: int, v: int>>\n"
                 + ") properties ('replication_num'='1')");
 
@@ -1203,6 +1204,28 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         // still has both fields, so the producer must keep the original item type.
         assertColumn(query + "element_at(c.items[1], 'k') from c",
                 "array<struct<k:int,v:int>>", ImmutableList.of(path("items")), ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllKeepsGeneratedArrayOffsets() throws Exception {
+        // The UNION input is x, not the enclosing struct. Dropping payload leaves
+        // x as ARRAY<INT>, so both CTE consumers can use the inner array offsets.
+        assertColumn("with c as (select x from nested_array_tbl"
+                        + " lateral view explode(element_at(s, 'a')) e as x)"
+                        + " select cardinality(u.x) from (select x from c union all"
+                        + " select cast([0] as array<int>)) u union all select cardinality(x) from c",
+                "struct<a:array<array<int>>>", ImmutableList.of(metaPath("s", "a", "*", "OFFSET")),
+                ImmutableList.of());
+    }
+
+    @Test
+    public void testUnionAllPreservesSharedMapOffsets() throws Exception {
+        // Two bare consumers feed the inner UNION. A whole-map request from
+        // either one would override the third consumer's offset-only read.
+        assertColumn("with c as (select map_col from str_tbl)"
+                        + " select cardinality(u.map_col) from (select map_col from c union all"
+                        + " select map_col from c) u union all select cardinality(map_col) from c",
+                "map<text,text>", ImmutableList.of(metaPath("map_col", "OFFSET")), ImmutableList.of());
     }
 
     @Test

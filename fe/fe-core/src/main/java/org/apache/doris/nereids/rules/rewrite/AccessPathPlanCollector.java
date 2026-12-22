@@ -57,7 +57,6 @@ import com.google.common.collect.Multimap;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,14 +68,7 @@ import java.util.TreeSet;
 public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementContext> {
     private Multimap<Integer, CollectAccessPathResult> allSlotToAccessPaths = LinkedHashMultimap.create();
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
-    // UNION ALL forwards array metadata, but all branches must keep the same item type.
-    // Follow slot renames and shared CTEs until the scan has all consumers' paths.
-    private final Set<Integer> unionArrayInputs = new HashSet<>();
     private boolean skipMetaPath;
-
-    Set<Integer> getUnionArrayInputs() {
-        return unionArrayInputs;
-    }
 
     public void setSkipMetaPath(boolean skipMetaPath) {
         this.skipMetaPath = skipMetaPath;
@@ -104,11 +96,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
-            if (unionArrayInputs.contains(generatorOutput.getExprId().asInt())) {
-                for (Slot input : function.getInputSlots()) {
-                    unionArrayInputs.add(input.getExprId().asInt());
-                }
-            }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(
                     generatorOutput.getExprId().asInt());
             if (function instanceof Explode || function instanceof ExplodeOuter) {
@@ -141,7 +128,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                         if (function.arity() == 1) {
                             // $c$1.VALUES.b
                             CollectorContext argumentContext = new CollectorContext(context, false);
-                            argumentContext.setType(accessPath.getType());
+                            argumentContext.inheritAccess(accessPath);
                             if (!isNestedGroupVariant(function.child(0))) {
                                 argumentContext.getAccessPathBuilder().addSuffix(AccessPathInfo.ACCESS_ALL);
                             }
@@ -154,7 +141,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             // extract '1' in 'col1'
                             int colIndex = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
                             CollectorContext argumentContext = new CollectorContext(context, false);
-                            argumentContext.setType(accessPath.getType());
+                            argumentContext.inheritAccess(accessPath);
                             if (function.child(colIndex).getDataType().isVariantType()
                                     && !isNestedGroupVariant(function.child(colIndex))) {
                                 // Its whole container is collected above, so an output-field path
@@ -190,7 +177,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 // key
                                 for (Expression child : function.children()) {
                                     CollectorContext argumentContext = new CollectorContext(context, false);
-                                    argumentContext.setType(accessPath.getType());
+                                    argumentContext.inheritAccess(accessPath);
                                     argumentContext.getAccessPathBuilder()
                                             .addSuffix(AccessPathInfo.ACCESS_MAP_KEYS)
                                             .addSuffix(path.subList(2, path.size()));
@@ -201,7 +188,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 // value
                                 for (Expression child : function.children()) {
                                     CollectorContext argumentContext = new CollectorContext(context, false);
-                                    argumentContext.setType(accessPath.getType());
+                                    argumentContext.inheritAccess(accessPath);
                                     argumentContext.getAccessPathBuilder()
                                             .addSuffix(AccessPathInfo.ACCESS_MAP_VALUES)
                                             .addSuffix(path.subList(2, path.size()));
@@ -234,7 +221,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 int colIndex
                                         = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
                                 CollectorContext argumentContext = new CollectorContext(context, false);
-                                argumentContext.setType(accessPath.getType());
+                                argumentContext.inheritAccess(accessPath);
                                 argumentContext.getAccessPathBuilder()
                                         .addSuffix(AccessPathInfo.ACCESS_ALL)
                                         .addSuffix(path.subList(2, path.size()));
@@ -289,9 +276,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             } else if (output instanceof Alias && output.child(0) instanceof Slot
                     && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
                 Slot innerSlot = (Slot) output.child(0);
-                if (unionArrayInputs.contains(output.getExprId().asInt())) {
-                    unionArrayInputs.add(innerSlot.getExprId().asInt());
-                }
                 Collection<CollectAccessPathResult> outerSlotAccessPaths = allSlotToAccessPaths.get(
                         output.getExprId().asInt());
                 for (CollectAccessPathResult outerSlotAccessPath : outerSlotAccessPaths) {
@@ -307,12 +291,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     replaceSlotNamePath.addAll(outerPath.subList(1, outerPath.size()));
                     allSlotToAccessPaths.put(
                             innerSlot.getExprId().asInt(),
-                            new CollectAccessPathResult(
-                                    replaceSlotNamePath,
-                                    outerSlotAccessPath.isPredicate(),
-                                    outerSlotAccessPath.getType()
-                            )
-                    );
+                            outerSlotAccessPath.withPath(replaceSlotNamePath));
                 }
             } else {
                 exprCollector.collect(output);
@@ -385,9 +364,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 int outerSlotId = outerSlot.getExprId().asInt();
                 int innerSlotId = slots.getValue().getExprId().asInt();
                 allSlotToAccessPaths.putAll(innerSlotId, allSlotToAccessPaths.get(outerSlotId));
-                if (unionArrayInputs.contains(outerSlotId)) {
-                    unionArrayInputs.add(innerSlotId);
-                }
             }
         }
         return null;
@@ -410,20 +386,24 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 continue;
             }
             Collection<CollectAccessPathResult> paths = allSlotToAccessPaths.get(output.getExprId().asInt());
-            // Only forward root array metadata. DISTINCT compares the actual values.
-            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && output.getDataType().isArrayType()
-                    && !paths.isEmpty() && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
-                            && path.getPath().size() == 2);
+            // ARRAY and MAP cardinality use the same root offsets. DISTINCT compares values.
+            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && !paths.isEmpty()
+                    && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
+                            && path.getPath().size() == 2
+                            && (output.getDataType().isArrayType()
+                                    || (output.getDataType().isMapType()
+                                            && AccessPathInfo.ACCESS_OFFSET.equals(path.getPath().get(1)))));
             for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
                 SlotReference input = inputs.get(i);
                 if (!metadataOnly || !input.getDataType().equals(output.getDataType())) {
                     exprCollector.collect(input);
                     continue;
                 }
-                unionArrayInputs.add(input.getExprId().asInt());
                 for (CollectAccessPathResult path : paths) {
                     CollectorContext metadata = new CollectorContext(context, false);
                     metadata.setType(ColumnAccessPathType.META);
+                    // Keep the branch type aligned with the other inputs, including literals.
+                    metadata.preserveType();
                     metadata.getAccessPathBuilder().addSuffix(path.getPath().get(1));
                     input.accept(exprCollector, metadata);
                 }
