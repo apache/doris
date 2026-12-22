@@ -275,9 +275,11 @@ private:
     bool _dry_run = false;
     MOCK_REMOVE(const)
     unsigned long long _exec_time_slice = config::pipeline_task_exec_time_slice * NANOS_PER_MILLIS;
-    // Identifies the current wait. The task owns the dependency in one of the lists or
-    // _memory_sufficient_dependency for the lifetime of the task.
-    // Only the executing worker writes this pointer. Diagnostics can read it concurrently.
+
+    // This raw pointer borrows from the dependency lists above or _memory_sufficient_dependency.
+    // Their shared_ptrs survive finalize() and keep the dependency alive until ~PipelineTask(),
+    // so each wait needs no extra reference. The pointer is atomic because debug_string()
+    // can read it concurrently with worker updates.
     std::atomic<Dependency*> _blocked_dep {nullptr};
     Dependency::Callback _wake_up_callback;
 
