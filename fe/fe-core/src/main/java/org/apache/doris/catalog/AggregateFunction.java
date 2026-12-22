@@ -639,6 +639,8 @@ public class AggregateFunction extends Function {
                 fn.setFunctionCode(functionCode);
             }
             fn.setRuntimeVersion(runtimeVersion);
+            fn.setPoolSize(poolSize);
+            fn.setAutoSuspend(autoSuspend);
         }
 
         return fn;

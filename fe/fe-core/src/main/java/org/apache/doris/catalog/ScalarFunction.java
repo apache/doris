@@ -252,6 +252,8 @@ public class ScalarFunction extends Function {
             boolean isReturnNull = this.getNullableMode() == NullableMode.ALWAYS_NULLABLE;
             sb.append(",\n  \"ALWAYS_NULLABLE\"=").append("\"" + isReturnNull + "\"");
             sb.append(",\n  \"RUNTIME_VERSION\"=").append("\"" + Strings.nullToEmpty(getRuntimeVersion()) + "\"");
+            sb.append(",\n  \"POOL_SIZE\"=\"").append(getPoolSize()).append("\"");
+            sb.append(",\n  \"AUTO_SUSPEND\"=\"").append(getAutoSuspend()).append("\"");
             if (getExpirationTime() != DEFAULT_EXPIRATION_TIME) {
                 sb.append(",\n  \"EXPIRATION_TIME\"=").append("\"" + getExpirationTime() + "\"");
             }
@@ -287,6 +289,8 @@ public class ScalarFunction extends Function {
                 fn.setFunctionCode(functionCode);
             }
             fn.setRuntimeVersion(runtimeVersion);
+            fn.setPoolSize(poolSize);
+            fn.setAutoSuspend(autoSuspend);
         }
         if (dictFunction != null) {
             fn.setDictFunction(dictFunction);
