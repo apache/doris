@@ -96,7 +96,7 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
     // both the OVERLAPPING flag and num_segments > 1, so assert both.
     for (def tbl : [dictTable, intTable]) {
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+        def (code, out, err) = opsGet(tablets[0].MetaUrl)
         assertEquals(0, code)
         def jsonMeta = parseJson(out.trim())
         def hasMergeLayout = jsonMeta.rs_metas.any { meta ->

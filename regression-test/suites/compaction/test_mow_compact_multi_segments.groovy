@@ -16,7 +16,6 @@
 // under the License.
 
 // when compaction for one rowsets with multiple segments, the delete bitmap can be deleted
-import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.util.NodeType
 
 suite("test_mow_compact_multi_segments", "nonConcurrent") {
@@ -25,42 +24,12 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     def tableName = "test_mow_compact_multi_segments"
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort)
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
 
     def getTabletStatus = { tablet, rowsetIndex, lastRowsetSegmentNum, enableAssert = false ->
         String compactionUrl = tablet["CompactionStatus"]
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -84,7 +53,7 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        return Http.GET("http://${be_host}:${be_http_port}/api/delete_bitmap/count_local?verbose=true&tablet_id=${tablet_id}", true, false)
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "local", true)
     }
 
     def waitForCompaction = { tablet ->
@@ -95,23 +64,7 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
         def running = true
         do {
             Thread.sleep(1000)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -124,15 +77,15 @@ suite("test_mow_compact_multi_segments", "nonConcurrent") {
     // _batch_size is 8192 in vtablet_writer.cpp
     onFinish {
         GetDebugPoint().clearDebugPointsForAllBEs()
-        reset_be_param("doris_scanner_row_bytes")
-        reset_be_param("tablet_rowset_stale_sweep_time_sec")
+        set_original_be_param("doris_scanner_row_bytes", originalParams["doris_scanner_row_bytes"])
+        set_original_be_param("tablet_rowset_stale_sweep_time_sec", originalParams["tablet_rowset_stale_sweep_time_sec"])
     }
     GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
     GetDebugPoint().enableDebugPointForAllBEs("CumulativeCompaction.modify_rowsets.delete_expired_stale_rowset")
     GetDebugPoint().enableDebugPointForAllBEs("Tablet.delete_expired_stale_rowset.start_delete_unused_rowset")
-    get_be_param("doris_scanner_row_bytes")
+    originalParams["doris_scanner_row_bytes"] = get_be_param("doris_scanner_row_bytes")
     set_be_param("doris_scanner_row_bytes", "1")
-    get_be_param("tablet_rowset_stale_sweep_time_sec")
+    originalParams["tablet_rowset_stale_sweep_time_sec"] = get_be_param("tablet_rowset_stale_sweep_time_sec")
     set_be_param("tablet_rowset_stale_sweep_time_sec", "0")
 
     tableName = "test_compact_multi_segments_"

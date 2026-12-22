@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import groovy.json.JsonSlurper
 
 import java.util.concurrent.CountDownLatch
@@ -129,10 +130,7 @@ suite("test_s3_rate_limiter", "p0,nonConcurrent") {
     def clearFileCacheOnAllBackends = {
         backendIdToIp.each { id, ip ->
             String httpPort = backendIdToHttpPort[id]
-            String response = new URL(
-                    "http://${ip}:${httpPort}/api/file_cache?op=clear&sync=true").text
-            def json = new JsonSlurper().parseText(response)
-            assertEquals("OK", json.status, "failed to clear file cache on BE ${id}: ${response}")
+            WarmupMetricsUtils.clearFileCache(ip, httpPort.toString())
         }
         sleep(5000)
     }

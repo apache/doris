@@ -104,7 +104,7 @@ suite("test_warm_up_partition", "nonConcurrent") {
                             // Fetch metadata only; a target data query could populate the cache itself.
                             httpTest {
                                 endpoint "${be.ip}:${be.httpPort}"
-                                uri "/api/meta/header/${id}"
+                                opsUri "/api/meta/header/${id}"
                                 op "get"
                                 check { code, body ->
                                     if ((code as int) == 200) {

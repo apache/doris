@@ -108,7 +108,7 @@ suite('test_sc_compaction_optimization_with_load', 'docker') {
             awaitUntil(90, 1) {
                 for (def tablet : newTablets) {
                     def tabletId = tablet.TabletId.toString()
-                    def (code, out, err) = curl("GET", tablet.CompactionStatus)
+                    def (code, out, err) = opsGet(tablet.CompactionStatus)
                     if (code == 0) {
                         def status = parseJson(out.trim())
                         if (status.rowsets instanceof List) {
