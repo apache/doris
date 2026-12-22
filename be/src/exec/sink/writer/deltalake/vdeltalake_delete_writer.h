@@ -26,6 +26,8 @@
 namespace doris {
 class TDeltaLakeTableSink;
 
+Status calculate_delta_deletion_vector_frame_size(size_t bitmap_size, size_t* bytes);
+
 class VDeltaLakeDeleteWriter final : public VDeltaLakeWriter {
 public:
     VDeltaLakeDeleteWriter(std::shared_ptr<const TDeltaLakeTableSink> sink,
@@ -37,7 +39,6 @@ private:
     Status _write(Block block) override;
     Status _finish_writes() override;
     void _reset() override { _positions.clear(); }
-    static Status _frame_size(size_t bitmap_size, size_t* bytes);
 
     const std::shared_ptr<const TDeltaLakeTableSink> _sink;
     DorisMap<std::string, DeletionVector, std::less<>> _positions;

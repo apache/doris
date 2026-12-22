@@ -261,6 +261,36 @@ TEST_F(VDeltaLakeDeleteWriterTest, RollsBeforeCrossingTheFileTargetAndPreservesW
     EXPECT_TRUE(std::filesystem::exists(output(data[2])));
 }
 
+TEST_F(VDeltaLakeDeleteWriterTest, ReusedInputKeepsIndependentPortableFramesAndChecksums) {
+    constexpr int64_t high = (1LL << 32) + 7;
+    target("a", high + 2);
+    target("b");
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto rows = input({{"a", 12}, {"a", high}});
+    ASSERT_TRUE(writer.write_prepared_block(rows).ok());
+    rows = input({{"b", 42}});
+    ASSERT_TRUE(writer.write_prepared_block(rows).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+
+    const auto data = reports();
+    ASSERT_EQ(2, data.size());
+    ASSERT_EQ(data[0].file_path, data[1].file_path);
+    EXPECT_EQ(data[0].dv_offset + data[0].dv_size_in_bytes + 8, data[1].dv_offset);
+    verify(data[0], {12, high});
+    verify(data[1], {42});
+
+    auto bytes = read(output(data[0]));
+    const size_t size = data[0].dv_size_in_bytes + 8;
+    ASSERT_LE(data[0].dv_offset + size, bytes.size());
+    char* frame = bytes.data() + data[0].dv_offset;
+    frame[size - 1] ^= 1;
+    DeletionVector decoded;
+    auto status = decode_iceberg_deletion_vector_buffer(frame, size, &decoded);
+    EXPECT_NE(status.to_string().find("CRC32 mismatch"), std::string::npos) << status;
+    state.finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+}
+
 TEST_F(VDeltaLakeDeleteWriterTest, MergesNonzeroSharedFrameOffsetAndRetainsFilesAfterLostAck) {
     std::string raw = read(first) + read(second).substr(1);
     auto existing = root / "existing.bin";
@@ -394,11 +424,12 @@ TEST_F(VDeltaLakeDeleteWriterTest, OutputOwnershipStaysLocalThroughOuterCloseAnd
 TEST_F(VDeltaLakeDeleteWriterTest,
        RejectsLegacyCoordinatorOrMalformedDeletePlanAndSkipsEmptyInput) {
     size_t bytes = 0;
-    EXPECT_TRUE(VDeltaLakeDeleteWriter::_frame_size((1ULL << 30) - 12, &bytes).ok());
+    EXPECT_TRUE(calculate_delta_deletion_vector_frame_size((1ULL << 30) - 12, &bytes).ok());
     EXPECT_EQ(1ULL << 30, bytes);
-    EXPECT_FALSE(VDeltaLakeDeleteWriter::_frame_size((1ULL << 30) - 11, &bytes).ok());
+    EXPECT_FALSE(calculate_delta_deletion_vector_frame_size((1ULL << 30) - 11, &bytes).ok());
     EXPECT_FALSE(
-            VDeltaLakeDeleteWriter::_frame_size(std::numeric_limits<size_t>::max(), &bytes).ok());
+            calculate_delta_deletion_vector_frame_size(std::numeric_limits<size_t>::max(), &bytes)
+                    .ok());
     VDeltaLakeDeleteWriter writer(sink, exprs);
     ASSERT_TRUE(writer.open(&state, &profile).ok());
     ASSERT_TRUE(writer.close(Status::OK()).ok());

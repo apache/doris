@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
+#include <zlib.h>
 
 #include "common/logging.h"
 #include "core/block/column_with_type_and_name.h"
@@ -32,7 +33,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
-#include "exec/sink/writer/deletion_vector_writer.h"
+#include "exec/common/endian.h"
 #include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exprs/vexpr.h"
 #include "format/table/deletion_vector.h"
@@ -660,15 +661,26 @@ Status VIcebergDeleteSink::_write_deletion_vector_files(
             merged_rows |= previous_rows;
         }
 
+        size_t bitmap_size = merged_rows.getSizeInBytes();
         blob.referenced_data_file = data_file_path;
         blob.partition_spec_id = deletion.partition_spec_id;
         blob.partition_data_json = deletion.partition_data_json;
         blob.merged_count = static_cast<int64_t>(merged_rows.cardinality());
-        const PortableDeletionVectorEncoder encoder(std::move(merged_rows));
         RETURN_IF_ERROR(calculate_iceberg_deletion_vector_content_size(
-                encoder.bitmap_size(), &blob.content_size_in_bytes));
+                bitmap_size, &blob.content_size_in_bytes));
         blob.blob_data.resize(static_cast<size_t>(blob.content_size_in_bytes));
-        encoder.encode(blob.blob_data);
+        merged_rows.write(blob.blob_data.data() + 8);
+
+        uint32_t total_length = static_cast<uint32_t>(4 + bitmap_size);
+        BigEndian::Store32(blob.blob_data.data(), total_length);
+
+        constexpr char DV_MAGIC[] = {'\xD1', '\xD3', '\x39', '\x64'};
+        memcpy(blob.blob_data.data() + 4, DV_MAGIC, 4);
+
+        uint32_t crc = static_cast<uint32_t>(
+                ::crc32(0, reinterpret_cast<const Bytef*>(blob.blob_data.data() + 4),
+                        static_cast<uInt>(4 + bitmap_size)));
+        BigEndian::Store32(blob.blob_data.data() + 8 + bitmap_size, crc);
         blobs.emplace_back(std::move(blob));
     }
 

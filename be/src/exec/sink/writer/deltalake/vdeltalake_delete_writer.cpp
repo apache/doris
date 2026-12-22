@@ -19,17 +19,19 @@
 
 #include <gen_cpp/DataSinks_types.h>
 #include <openssl/sha.h>
+#include <zlib.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
+#include "common/check.h"
 #include "core/block/materialize_block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "exec/common/endian.h"
-#include "exec/sink/writer/deletion_vector_writer.h"
 #include "exec/sink/writer/deltalake/vdeltalake_cow_writer.h"
 #include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
 #include "format/parquet/parquet_thrift_util.h"
@@ -150,8 +152,11 @@ public:
         }
     }
 
-    Status append(const PortableDeletionVectorEncoder& encoder, size_t frame_size,
-                  TDeltaLakeCommitData* report) {
+    Status append(const DeletionVector& rows, TDeltaLakeCommitData* report) {
+        // Measure and serialize the same final bitmap synchronously, before the caller releases it.
+        const size_t bitmap_size = rows.getSizeInBytes(true);
+        size_t frame_size = 0;
+        RETURN_IF_ERROR(calculate_delta_deletion_vector_frame_size(bitmap_size, &frame_size));
         // The target size is soft for a single frame. Neither offsets nor lengths may wrap i32.
         if (_output && _offset + static_cast<int64_t>(frame_size) > _target_size) {
             RETURN_IF_ERROR(finish());
@@ -170,13 +175,21 @@ public:
             _first = _reports.size();
         }
         std::vector<char> frame(frame_size);
-        encoder.encode(frame);
+        // The descriptor length covers the magic and portable bitmap, excluding length and CRC.
+        const auto length = static_cast<uint32_t>(frame_size - 8);
+        BigEndian::Store32(frame.data(), length);
+        constexpr char magic[] = {'\xD1', '\xD3', '\x39', '\x64'};
+        memcpy(frame.data() + 4, magic, sizeof(magic));
+        const auto written = rows.write(frame.data() + 8, true);
+        DORIS_CHECK_EQ(written, bitmap_size);
+        const auto crc = ::crc32(0, reinterpret_cast<const Bytef*>(frame.data() + 4), length);
+        BigEndian::Store32(frame.data() + 4 + length, static_cast<uint32_t>(crc));
         RETURN_IF_ERROR(_output->writer()->append(Slice(frame.data(), frame.size())));
         report->__set_entry_type(TDeltaLakeCommitEntryType::UPDATE_DELETION_VECTOR);
         report->__set_file_path(_output->commit_path());
         report->__set_dv_uuid_encoded(_encoded);
         report->__set_dv_offset(static_cast<int32_t>(_offset));
-        report->__set_dv_size_in_bytes(static_cast<int32_t>(frame_size - 8));
+        report->__set_dv_size_in_bytes(static_cast<int32_t>(length));
         _offset += static_cast<int64_t>(frame.size());
         return Status::OK();
     }
@@ -299,7 +312,7 @@ Status VDeltaLakeDeleteWriter::_write(Block block) {
     return Status::OK();
 }
 
-Status VDeltaLakeDeleteWriter::_frame_size(size_t bitmap_size, size_t* bytes) {
+Status calculate_delta_deletion_vector_frame_size(size_t bitmap_size, size_t* bytes) {
     if (bitmap_size > std::numeric_limits<int32_t>::max() - 4) {
         return Status::NotSupported("Delta deletion vector size exceeds the signed 32-bit range");
     }
@@ -387,10 +400,7 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
             }
         } else {
             hits.runOptimize();
-            const PortableDeletionVectorEncoder encoder(std::move(hits));
-            size_t frame_size = 0;
-            RETURN_IF_ERROR(_frame_size(encoder.bitmap_size(), &frame_size));
-            RETURN_IF_ERROR(pack.append(encoder, frame_size, &report));
+            RETURN_IF_ERROR(pack.append(hits, &report));
             report.__set_dv_cardinality(merged_count);
         }
         reports.emplace_back(std::move(report));
