@@ -19,7 +19,6 @@ package org.apache.doris.cdcclient.source.reader.mysql;
 
 import org.apache.doris.cdcclient.common.CdcResourceManager.SnapshotQuota;
 import org.apache.doris.cdcclient.common.ManagedReader;
-import org.apache.doris.cdcclient.common.ReaderBatch;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
 import org.apache.doris.cdcclient.source.deserialize.MySqlDebeziumJsonDeserializer;
 import org.apache.doris.cdcclient.source.factory.DataSource;
@@ -74,6 +73,7 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.TableDiscoveryUtils;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.IOUtils;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
@@ -85,16 +85,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Properties;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 
 import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT;
 import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.VECTOR_METADATA_USES_TAG_12;
@@ -130,9 +127,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                     SnapshotReaderContext<
                             MySqlSnapshotSplit, SnapshotSplitReader, MySqlSnapshotSplitState>>
             snapshotReaderContexts = new ArrayList<>();
-    private final Set<String> completedSplitIds = new HashSet<>();
-    private int nextSnapshotSplit;
-    private int nextPollReader;
 
     // Binlog reader (single reader for binlog split)
     private BinlogSplitReader binlogReader;
@@ -267,7 +261,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     @Override
-    public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+    public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq, String ownerTaskId)
+            throws Exception {
         // Load tableSchemas from FE if available (avoids re-discover on restart).
         tryLoadTableSchemasFromRequest(baseReq);
         Map<String, Object> offsetMeta = baseReq.getMeta();
@@ -279,7 +274,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         } else {
             // Extract snapshot split list
             List<MySqlSnapshotSplit> snapshotSplits = extractSnapshotSplits(offsetMeta, baseReq);
-            return prepareSnapshotSplits(snapshotSplits, baseReq);
+            return prepareSnapshotSplits(snapshotSplits, baseReq, ownerTaskId);
         }
     }
 
@@ -322,10 +317,12 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
 
     /** Prepare snapshot splits (unified handling for single or multiple splits). */
     private SplitReadResult prepareSnapshotSplits(
-            List<MySqlSnapshotSplit> splits, JobBaseRecordRequest baseReq) throws Exception {
+            List<MySqlSnapshotSplit> splits, JobBaseRecordRequest baseReq, String ownerTaskId)
+            throws Exception {
         SplitReadResult result;
         SnapshotQuota quota;
         synchronized (this) {
+            checkSnapshotOwner(baseReq.getJobId(), ownerTaskId);
             LOG.info(
                     "Preparing {} snapshot split(s) for reading, jobId={}",
                     splits.size(),
@@ -345,8 +342,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             quota = newSnapshotQuota(baseReq.getJobId());
         }
         try {
-            prepareSnapshotReaders(quota, baseReq, splits.size());
-            startSnapshotReaders(quota);
+            prepareSnapshotReaders(quota, baseReq, splits.size(), ownerTaskId);
+            startPendingSnapshotReaders(quota);
             LOG.info(
                     "Success prepared {} snapshot splits for reading, jobId={}",
                     splits.size(),
@@ -354,7 +351,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             return result;
         } catch (RuntimeException failure) {
             synchronized (this) {
-                if (snapshotQuota == quota) {
+                if (isCurrentSnapshot(quota)) {
                     finishSplitRecords();
                 }
             }
@@ -436,7 +433,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     @Override
-    public ReaderBatch<SourceRecord> pollRecords() throws Exception {
+    public Iterator<SourceRecord> pollRecords() throws Exception {
         SnapshotQuota quota = snapshotQuota;
         if (quota != null) {
             // Snapshot split mode
@@ -450,34 +447,29 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     /** Poll active snapshot readers in parallel and start pending splits as slots are released. */
-    private ReaderBatch<SourceRecord> pollRecordsFromSnapshotReaders(SnapshotQuota quota)
+    private Iterator<SourceRecord> pollRecordsFromSnapshotReaders(SnapshotQuota quota)
             throws Exception {
         refreshCompletedSplits(quota);
-        startSnapshotReaders(quota);
+        startPendingSnapshotReaders(quota);
         synchronized (this) {
-            if (snapshotQuota != quota) {
-                return ReaderBatch.wrap(Collections.emptyIterator());
+            if (!isCurrentSnapshot(quota)) {
+                return Collections.emptyIterator();
             }
             startParallelPolling();
-            ReaderBatch<SourceRecord> result = pollReadyBatch();
-            if (result == null && completedSplitIds.size() < snapshotReaderContexts.size()) {
-                // Return periodically so the task can check cancellation and ownership.
-                wait(100);
-                if (snapshotQuota == quota) {
-                    result = pollReadyBatch();
-                }
-            }
-            return result == null ? ReaderBatch.wrap(Collections.emptyIterator()) : result;
+            return waitForAnyCompletion(quota, snapshotReaderContexts);
         }
     }
 
-    private void startSnapshotReaders(SnapshotQuota quota) {
+    private void startPendingSnapshotReaders(SnapshotQuota quota) {
         JobBaseRecordRequest request;
         int firstSplit;
         int splitCount;
         synchronized (this) {
-            firstSplit = nextSnapshotSplit;
             splitCount = snapshotReaderContexts.size();
+            if (nextSnapshotSplit == splitCount) {
+                return;
+            }
+            firstSplit = nextSnapshotSplit;
             request = snapshotRequest;
         }
 
@@ -487,21 +479,18 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             ManagedReader<SnapshotSplitReader> reader =
                     quota.createSnapshotReader(
                             () -> getSnapshotSplitReader(request, index),
-                            r -> {
-                                r.close();
-                                return r.getExecutorService();
-                            });
+                            MySqlSourceReader::closeSnapshotReader);
             if (reader == null) {
                 return;
             }
 
             boolean cancelled;
             synchronized (this) {
-                cancelled = snapshotQuota != quota;
+                cancelled = !isCurrentSnapshot(quota);
                 if (!cancelled) {
                     var context = snapshotReaderContexts.get(index);
                     var split = context.getSplit();
-                    context.submit(
+                    context.submitSplitAsync(
                             reader,
                             () -> {
                                 // Submit split (triggers async reading, data goes into reader's
@@ -533,104 +522,22 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         for (int i = 0; i < nextSnapshotSplit; i++) {
             var context = snapshotReaderContexts.get(i);
             if (completedSplitIds.contains(context.getSplit().splitId())
-                    || context.getPollFuture() != null
-                    || context.getBatch() != null) {
+                    || context.getPollFuture() != null) {
                 continue;
             }
-            CompletableFuture<ReaderBatch<SourceRecord>> future =
-                    context.getSubmitFuture()
-                            .thenApplyAsync(
-                                    ignored -> {
-                                        try {
-                                            return context.getManagedReader()
-                                                    .pollBatch(
-                                                            reader ->
-                                                                    filteredRecords(
-                                                                            reader
-                                                                                    .pollSplitRecords(),
-                                                                            context.getSplit()
-                                                                                    .splitId(),
-                                                                            context
-                                                                                    .getSplitState()));
-                                        } catch (Exception failure) {
-                                            throw new CompletionException(failure);
-                                        }
-                                    },
-                                    snapshotPollExecutor);
-            context.setPollFuture(future);
-            future.whenComplete(
-                    (batch, failure) -> {
-                        synchronized (this) {
-                            notifyAll();
-                        }
-                    });
+            startSnapshotPoll(
+                    context,
+                    reader ->
+                            createFilteredRecordIterator(
+                                    reader.pollSplitRecords(),
+                                    context.getSplit().splitId(),
+                                    context.getSplitState()));
         }
-    }
-
-    /** Return the next nonempty ready batch, rotating to avoid starving siblings. */
-    private ReaderBatch<SourceRecord> pollReadyBatch() throws Exception {
-        for (int i = 0; i < nextSnapshotSplit; i++) {
-            int index = (nextPollReader + i) % nextSnapshotSplit;
-            var context = snapshotReaderContexts.get(index);
-            CompletableFuture<ReaderBatch<SourceRecord>> future = context.getPollFuture();
-            if (future != null && future.isDone()) {
-                ReaderBatch<SourceRecord> batch = future.get();
-                // Keep the future until filtering succeeds so cleanup can close a failed batch.
-                boolean hasRecords = batch.hasNext();
-                context.setPollFuture(null);
-                context.setBatch(batch);
-                if (hasRecords) {
-                    nextPollReader = (index + 1) % nextSnapshotSplit;
-                    return batch;
-                }
-                // Keep the closed batch in context for high-watermark completion checks.
-                batch.close();
-            }
-        }
-        return null;
     }
 
     private void refreshCompletedSplits(SnapshotQuota quota) {
-        List<ManagedReader<SnapshotSplitReader>> completed = new ArrayList<>();
-        synchronized (this) {
-            if (snapshotQuota != quota) {
-                return;
-            }
-            for (var context : snapshotReaderContexts) {
-                ReaderBatch<SourceRecord> batch = context.getBatch();
-                if (batch != null && batch.isClosed()) {
-                    context.setBatch(null);
-                    // A split is finished only after its high-watermark event has been consumed.
-                    if (context.getSplitState().getHighWatermark() != null) {
-                        completedSplitIds.add(context.getSplit().splitId());
-                        completed.add(context.getManagedReader());
-                        LOG.info(
-                                "Finished consuming snapshot split, jobId={}, splitId={}, "
-                                        + "completedSplits={}, totalSplits={}",
-                                snapshotRequest.getJobId(),
-                                context.getSplit().splitId(),
-                                completedSplitIds.size(),
-                                snapshotReaderContexts.size());
-                    }
-                }
-            }
-        }
-        // Closing a connector may wait for its worker; keep cancellation free to take the lock.
-        RuntimeException closeFailure = null;
-        for (var reader : completed) {
-            try {
-                reader.close();
-            } catch (RuntimeException failure) {
-                if (closeFailure == null) {
-                    closeFailure = failure;
-                } else {
-                    closeFailure.addSuppressed(failure);
-                }
-            }
-        }
-        if (closeFailure != null) {
-            throw closeFailure;
-        }
+        refreshCompletedSplits(
+                quota, snapshotReaderContexts, state -> state.getHighWatermark() != null);
     }
 
     @Override
@@ -642,19 +549,19 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     /** Poll records from binlog reader */
-    private ReaderBatch<SourceRecord> pollRecordsFromBinlogReader() throws InterruptedException {
+    private Iterator<SourceRecord> pollRecordsFromBinlogReader() throws InterruptedException {
         BinlogSplitReader reader = binlogReader;
         MySqlBinlogSplit split = binlogSplit;
         MySqlBinlogSplitState state = binlogSplitState;
         if (reader == null || split == null || state == null) {
             LOG.info("Binlog reader is null at poll start, returning empty");
-            return ReaderBatch.wrap(Collections.emptyIterator());
+            return Collections.emptyIterator();
         }
 
-        return ReaderBatch.wrap(filteredRecords(reader.pollSplitRecords(), split.splitId(), state));
+        return createFilteredRecordIterator(reader.pollSplitRecords(), split.splitId(), state);
     }
 
-    private static Iterator<SourceRecord> filteredRecords(
+    private static Iterator<SourceRecord> createFilteredRecordIterator(
             Iterator<SourceRecords> polled, String splitId, MySqlSplitState state) {
         if (polled == null || !polled.hasNext()) {
             return Collections.emptyIterator();
@@ -835,6 +742,19 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         return Tuple2.of(binlogSplitFinal, pureBinlogPhase);
     }
 
+    private static ExecutorService closeSnapshotReader(SnapshotSplitReader reader) {
+        ExecutorService worker = reader.getExecutorService();
+        try {
+            reader.close();
+        } finally {
+            // The connector can swallow a context close failure before shutting down the worker.
+            if (!worker.isShutdown()) {
+                worker.shutdownNow();
+            }
+        }
+        return worker;
+    }
+
     protected SnapshotSplitReader getSnapshotSplitReader(JobBaseConfig config, int subtaskId) {
         MySqlSourceConfig sourceConfig = getSourceConfig(config, subtaskId);
         LOG.info(
@@ -846,7 +766,23 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         final BinaryLogClient binaryLogClient =
                 DebeziumUtils.createBinaryClient(sourceConfig.getDbzConfiguration());
         final StatefulTaskContext statefulTaskContext =
-                new StatefulTaskContext(sourceConfig, binaryLogClient, jdbcConnection);
+                new StatefulTaskContext(sourceConfig, binaryLogClient, jdbcConnection) {
+                    @Override
+                    public void close() throws Exception {
+                        try {
+                            super.close();
+                        } catch (Exception failure) {
+                            // A failed backfill queue poll skips the connector's remaining cleanup.
+                            IOUtils.cleanup(
+                                    LOG,
+                                    jdbcConnection,
+                                    binaryLogClient::disconnect,
+                                    getDatabaseSchema(),
+                                    getDispatcher());
+                            throw failure;
+                        }
+                    }
+                };
         return new SnapshotSplitReader(statefulTaskContext, subtaskId);
     }
 
@@ -1129,27 +1065,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
 
     @Override
     public synchronized void finishSplitRecords() {
-        shutdownSnapshotPollExecutor();
-        // Clean up snapshot readers
-        if (nextSnapshotSplit > 0) {
-            LOG.info("Closing {} snapshot readers", nextSnapshotSplit);
-        }
-        RuntimeException closeFailure = null;
-        for (var context : snapshotReaderContexts) {
-            try {
-                context.close();
-            } catch (RuntimeException failure) {
-                if (closeFailure == null) {
-                    closeFailure = failure;
-                } else {
-                    closeFailure.addSuppressed(failure);
-                }
-            }
-        }
-        snapshotReaderContexts.clear();
-        completedSplitIds.clear();
-        nextSnapshotSplit = 0;
-        nextPollReader = 0;
+        RuntimeException closeFailure = closeSnapshotReaders(snapshotReaderContexts);
 
         // Clean up binlog reader
         if (binlogReader != null) {

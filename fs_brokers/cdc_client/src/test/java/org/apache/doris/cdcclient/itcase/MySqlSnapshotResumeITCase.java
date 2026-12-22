@@ -173,7 +173,7 @@ class MySqlSnapshotResumeITCase {
                                 .withSnapshotParallelism(8)) {
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             assertThat(splits).hasSizeGreaterThan(2);
-            assertThat(occupied.tryReserveSlots(totalSlots - 2)).isEqualTo(totalSlots - 2);
+            assertThat(occupied.tryAcquireReaderSlots(totalSlots - 2)).isEqualTo(totalSlots - 2);
 
             harness.writeSnapshotAsync(splits);
 

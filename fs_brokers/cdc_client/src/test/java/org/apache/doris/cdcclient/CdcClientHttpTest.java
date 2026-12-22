@@ -139,27 +139,11 @@ class CdcClientHttpTest {
     }
 
     @Test
-    void jobTvfReachesSchedulerWhileMvcWorkerIsBusy() throws Exception {
+    void jobTvfStreamsWithBusyMvcWorkerAndRejectsDuplicateRequest() throws Exception {
         var mvc = context.getBean("applicationTaskExecutor", ThreadPoolTaskExecutor.class);
-        CountDownLatch release = new CountDownLatch(1);
-        var busy = mvc.submit(() -> release.await(20, TimeUnit.SECONDS));
-        try {
-            var response = post("/api/fetchRecordStream", """
-                    {"jobId":"68168003","taskId":"blocked-mvc","dataSource":"POSTGRES",
-                     "config":{},"meta":{"splits":[]}}
-                    """);
-            assertThat(response.statusCode()).isEqualTo(500);
-            assertThat(response.body()).contains("Invalid meta format: 'splits' array is empty");
-            assertThat(busy.isDone()).isFalse();
-        } finally {
-            release.countDown();
-        }
-    }
-
-    @Test
-    void jobTvfStreamsBeforeCompletionAndRejectsDuplicateRequest() throws Exception {
-        var coordinator = context.getBean(StreamCoordinator.class);
         CountDownLatch resume = new CountDownLatch(1);
+        var busy = mvc.submit(() -> resume.await(20, TimeUnit.SECONDS));
+        var coordinator = context.getBean(StreamCoordinator.class);
         coordinator.streams.put("active", output -> writeTwoRows(output, resume));
         var request = jobRequest("active");
         try {
@@ -168,6 +152,7 @@ class CdcClientHttpTest {
             try (var lines = response.body()) {
                 var rows = lines.iterator();
                 assertThat(rows.next()).isEqualTo("{\"id\":1}");
+                assertThat(busy.isDone()).isFalse();
                 var duplicate = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
                 assertThat(duplicate.statusCode()).isEqualTo(500);
                 assertThat(duplicate.body()).contains("CDC task already active");
@@ -181,14 +166,24 @@ class CdcClientHttpTest {
     }
 
     @Test
+    void jobTvfReportsPreparationFailure() throws Exception {
+        var response = post("/api/fetchRecordStream", """
+                {"jobId":"68168003","taskId":"invalid-meta","dataSource":"POSTGRES",
+                 "config":{},"meta":{"splits":[]}}
+                """);
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertThat(response.body()).contains("Invalid meta format: 'splits' array is empty");
+    }
+
+    @Test
     void jobTvfTimeoutRemovesWaitingTask() throws Exception {
         var coordinator = context.getBean(StreamCoordinator.class);
         var resources = Env.getCurrentEnv().getCdcResourceManager();
         try (var holder = resources.newSnapshotQuota("holder")) {
-            assertThat(holder.tryReserveSlots(Integer.MAX_VALUE)).isPositive();
+            assertThat(holder.tryAcquireReaderSlots(Integer.MAX_VALUE)).isPositive();
             coordinator.streams.put("waiting", output -> {
                 try (var quota = resources.newSnapshotQuota("68168004")) {
-                    quota.reserveSlots(1, "waiting");
+                    quota.acquireReaderSlots(1, "waiting");
                 }
             });
             var response = CLIENT.sendAsync(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());

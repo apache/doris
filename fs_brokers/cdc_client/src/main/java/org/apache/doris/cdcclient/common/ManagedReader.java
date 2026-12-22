@@ -25,13 +25,13 @@ import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Owns the reservation until the connector exits and its polled batches are released. */
+/** Keeps a snapshot slot until the connector and any active poll have exited. */
 public final class ManagedReader<R> implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ManagedReader.class);
 
     @FunctionalInterface
     public interface ReaderPoll<R, T> {
-        T poll(R reader) throws InterruptedException;
+        Iterator<T> poll(R reader) throws InterruptedException;
     }
 
     private final CdcResourceManager resources;
@@ -40,10 +40,10 @@ public final class ManagedReader<R> implements AutoCloseable {
     private final Runnable returnSlot;
     private R reader;
     private String snapshotSplitId;
+    // Closing stops new polls permanently. A failed close can still be retried.
     private boolean closing;
     private boolean closeInProgress;
-    // Counts each poll from its start until the returned batch is closed.
-    private int pendingBatches;
+    // The poll and the connector worker must both exit before the slot can be reused.
     private Thread pollThread;
     private ExecutorService worker;
 
@@ -68,45 +68,37 @@ public final class ManagedReader<R> implements AutoCloseable {
         snapshotSplitId = splitId;
     }
 
-    public <T> ReaderBatch<T> pollBatch(ReaderPoll<R, Iterator<T>> operation)
-            throws InterruptedException {
+    public <T> Iterator<T> poll(ReaderPoll<R, T> operation) throws InterruptedException {
         R pollingReader;
         synchronized (this) {
             if (closing) {
-                return ReaderBatch.wrap(Collections.emptyIterator());
+                return Collections.emptyIterator();
             }
             pollingReader = reader;
-            pendingBatches++;
             pollThread = Thread.currentThread();
         }
-        boolean handedOff = false;
         try {
-            ReaderBatch<T> batch =
-                    new ReaderBatch<>(operation.poll(pollingReader), this::releaseBatch);
-            handedOff = true;
-            return batch;
+            return operation.poll(pollingReader);
         } finally {
             synchronized (this) {
                 pollThread = null;
-                if (!handedOff) {
-                    releaseBatch();
+                if (closing) {
+                    releaseIfTerminated();
                 }
             }
         }
     }
 
-    private synchronized void releaseBatch() {
-        pendingBatches--;
-        if (closing) {
-            releaseIfTerminated();
-        }
+    private boolean isReleased() {
+        return reader == null && worker == null;
     }
 
     @Override
     public void close() {
         R closingReader;
+        ExecutorService closingWorker;
         synchronized (this) {
-            if ((reader == null && worker == null) || closeInProgress) {
+            if (isReleased() || closeInProgress) {
                 return;
             }
             closing = true;
@@ -117,36 +109,36 @@ public final class ManagedReader<R> implements AutoCloseable {
             }
             closeInProgress = true;
             closingReader = reader;
+            closingWorker = worker;
         }
         try {
             if (closingReader != null) {
-                ExecutorService closingWorker = closeReader.apply(closingReader);
-                synchronized (this) {
-                    worker = closingWorker;
-                    if (worker.isShutdown()) {
-                        reader = null;
-                    }
+                closingWorker = closeReader.apply(closingReader);
+                if (closingWorker.isShutdown()) {
+                    closingReader = null;
                 }
             }
         } finally {
             synchronized (this) {
+                reader = closingReader;
+                worker = closingWorker;
                 closeInProgress = false;
                 releaseIfTerminated();
-                if ((reader != null || worker != null) && resources.registerClosingReader(this)) {
+                if (!isReleased() && resources.registerClosingReader(this)) {
                     LOG.warn(
                             "CDC snapshot reader close pending, jobId={}, snapshotSplitId={}, "
-                                    + "bytesPerSnapshotReader={}, pendingBatches={}",
+                                    + "bytesPerSnapshotReader={}, polling={}",
                             jobId,
                             snapshotSplitId,
                             resources.getBytesPerSnapshotReader(),
-                            pendingBatches);
+                            pollThread != null);
                 }
             }
         }
     }
 
     synchronized void releaseIfTerminated() {
-        if (!closeInProgress && pendingBatches == 0 && worker != null && worker.isTerminated()) {
+        if (!closeInProgress && pollThread == null && worker != null && worker.isTerminated()) {
             resources.unregisterClosingReader(this);
             returnSlot.run();
             reader = null;

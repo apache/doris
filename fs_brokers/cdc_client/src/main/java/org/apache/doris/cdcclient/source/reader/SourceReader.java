@@ -17,7 +17,6 @@
 
 package org.apache.doris.cdcclient.source.reader;
 
-import org.apache.doris.cdcclient.common.ReaderBatch;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
 import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
@@ -33,6 +32,7 @@ import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -63,11 +63,17 @@ public interface SourceReader {
     /** Divide the data to be read. For example: split mysql to chunks */
     List<AbstractSourceSplit> getSourceSplits(FetchTableSplitsRequest config);
 
-    /** Construct a split and submit a split reading task. */
-    SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception;
+    /** Synchronous requests do not claim a reader or wait for snapshot slots. */
+    default SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+        return prepareAndSubmitSplit(baseReq, null);
+    }
 
-    /** Retrieve data from the current split(s); the caller must close the returned batch. */
-    ReaderBatch<SourceRecord> pollRecords() throws Exception;
+    /** Scheduled tasks pass the task ID used to claim the reader. */
+    SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq, String ownerTaskId)
+            throws Exception;
+
+    /** Consume the returned iterator before polling the next batch. */
+    Iterator<SourceRecord> pollRecords() throws Exception;
 
     /** Extract offset information from snapshot split state. */
     Map<String, String> extractSnapshotStateOffset(Object splitState);

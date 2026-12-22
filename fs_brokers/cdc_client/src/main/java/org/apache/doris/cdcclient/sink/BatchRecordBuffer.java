@@ -83,7 +83,10 @@ public class BatchRecordBuffer implements AutoCloseable {
 
     public void clear() {
         long bytes = bufferSizeBytes;
-        clearRecords();
+        buffer.clear();
+        numOfRecords = 0;
+        bufferSizeBytes = 0;
+        labelName = null;
         if (bytes != 0) {
             onBytesChanged.accept(-bytes);
         }
@@ -92,32 +95,6 @@ public class BatchRecordBuffer implements AutoCloseable {
     @Override
     public void close() {
         clear();
-    }
-
-    /** Transfer a batch from the same memory account without releasing its charge. */
-    void mergeFrom(BatchRecordBuffer source) {
-        if (source.isEmpty()) {
-            return;
-        }
-        int separatorBytes = 0;
-        if (!isEmpty() && lineDelimiter != null) {
-            buffer.add(lineDelimiter);
-            separatorBytes = lineDelimiter.length;
-        }
-        buffer.addAll(source.buffer);
-        numOfRecords += source.numOfRecords;
-        bufferSizeBytes += source.bufferSizeBytes + separatorBytes;
-        source.clearRecords();
-        if (separatorBytes != 0) {
-            onBytesChanged.accept(separatorBytes);
-        }
-    }
-
-    private void clearRecords() {
-        this.buffer.clear();
-        this.numOfRecords = 0;
-        this.bufferSizeBytes = 0;
-        this.labelName = null;
     }
 
     public LinkedList<byte[]> getBuffer() {

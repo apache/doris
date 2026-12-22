@@ -20,7 +20,7 @@ package org.apache.doris.cdcclient.service;
 import org.apache.doris.cdcclient.common.CdcResourceManager;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -45,7 +45,7 @@ public final class CdcTaskScheduler implements AutoCloseable {
     private final CdcResourceManager resources;
     private final ThreadPoolExecutor snapshotExecutor;
     private final ThreadPoolExecutor incrementalExecutor;
-    private final Map<String, Task> tasks = new LinkedHashMap<>();
+    private final Map<String, Task> tasks = new HashMap<>();
     private volatile boolean closed;
 
     private final class Task implements Runnable {
@@ -97,27 +97,13 @@ public final class CdcTaskScheduler implements AutoCloseable {
         if (previous != null) {
             return previous.result;
         }
-        Task superseded = null;
-        for (Task active : tasks.values()) {
-            if (!active.jobId.equals(jobId) || active.result.isDone()) {
-                continue;
-            }
-            // FE allocates increasing task IDs, but requests can arrive out of order.
-            Long activeId = Longs.tryParse(active.taskId);
-            Long incomingId = Longs.tryParse(taskId);
-            if (activeId != null && incomingId != null && incomingId < activeId) {
-                throw new RejectedExecutionException(
-                        "Stale CDC task " + taskId + ", newer task " + activeId + " is active");
-            }
-            // A prepared task may still be returning from its commit RPC.
-            if (active.phase == TaskPhase.JOB_SNAPSHOT && !active.readerPrepared) {
-                superseded = active;
-            }
-        }
+
+        Task taskToCancel = findTaskToCancel(jobId, taskId);
         Task task = new Task(jobId, taskId, phase, action);
+        ThreadPoolExecutor executor = getTaskExecutor(phase);
         // runTask takes this lock before starting. A rejected submission leaves no registration.
         try {
-            executorFor(phase).execute(task);
+            executor.execute(task);
         } catch (RejectedExecutionException full) {
             LOG.info(
                     "Rejected CDC task, jobId={}, taskId={}, phase={}, closed={}",
@@ -128,11 +114,32 @@ public final class CdcTaskScheduler implements AutoCloseable {
             throw new RejectedExecutionException("CDC task queue is full or closed", full);
         }
         tasks.put(taskId, task);
-        // Only an accepted successor can invalidate a queued or waiting snapshot.
-        if (superseded != null) {
-            cancel(superseded);
+        // Keep the previous task running if the executor rejects the new one.
+        if (taskToCancel != null) {
+            cancel(taskToCancel);
         }
         return task.result;
+    }
+
+    private Task findTaskToCancel(String jobId, String taskId) {
+        Long incomingId = Longs.tryParse(taskId);
+        Task taskToCancel = null;
+        for (Task active : tasks.values()) {
+            if (!active.jobId.equals(jobId) || active.result.isDone()) {
+                continue;
+            }
+            // FE allocates increasing task IDs, but requests can arrive out of order.
+            Long activeId = Longs.tryParse(active.taskId);
+            if (activeId != null && incomingId != null && incomingId < activeId) {
+                throw new RejectedExecutionException(
+                        "Stale CDC task " + taskId + ", newer task " + activeId + " is active");
+            }
+            // The next round can start before a prepared task's commit RPC returns.
+            if (!active.readerPrepared) {
+                taskToCancel = active;
+            }
+        }
+        return taskToCancel;
     }
 
     synchronized CompletableFuture<Void> submitStream(
@@ -151,7 +158,7 @@ public final class CdcTaskScheduler implements AutoCloseable {
         }
     }
 
-    private ThreadPoolExecutor executorFor(TaskPhase phase) {
+    private ThreadPoolExecutor getTaskExecutor(TaskPhase phase) {
         return phase == TaskPhase.JOB_INCREMENTAL ? incrementalExecutor : snapshotExecutor;
     }
 
@@ -196,6 +203,10 @@ public final class CdcTaskScheduler implements AutoCloseable {
         return "";
     }
 
+    boolean isCancelled(String taskId) {
+        return getCancellationSignal(taskId).getAsBoolean();
+    }
+
     public synchronized BooleanSupplier getCancellationSignal(String taskId) {
         Task task = tasks.get(taskId);
         return task == null ? () -> closed : task.result::isCancelled;
@@ -222,7 +233,7 @@ public final class CdcTaskScheduler implements AutoCloseable {
         task.result.cancel(false);
         if (task.executionThread != null) {
             task.executionThread.interrupt();
-        } else if (executorFor(task.phase).remove(task)) {
+        } else if (getTaskExecutor(task.phase).remove(task)) {
             tasks.remove(task.taskId, task);
         }
         // A worker that already dequeued the task will observe cancellation and remove its

@@ -160,8 +160,8 @@ class PostgresSnapshotResumeITCase {
                         resources.newSnapshotQuota("last-slot")) {
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             assertThat(splits).hasSizeGreaterThan(1);
-            assertThat(occupied.tryReserveSlots(totalSlots - 1)).isEqualTo(totalSlots - 1);
-            assertThat(lastSlot.tryReserveSlots(1)).isEqualTo(1);
+            assertThat(occupied.tryAcquireReaderSlots(totalSlots - 1)).isEqualTo(totalSlots - 1);
+            assertThat(lastSlot.tryAcquireReaderSlots(1)).isEqualTo(1);
             FutureTask<CdcClientReadHarness.SnapshotResult> read =
                     new FutureTask<>(() -> harness.readSnapshot(splits, taskId));
             Thread request = new Thread(read, "job-tvf-test-request");

@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -283,7 +284,7 @@ public final class CdcClientReadHarness implements AutoCloseable {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         var task = coordinator.submitJobTvf(req, out);
         try {
-            task.get();
+            task.get(90, TimeUnit.SECONDS);
         } finally {
             coordinator.cancelJobTvf(taskId, task);
         }

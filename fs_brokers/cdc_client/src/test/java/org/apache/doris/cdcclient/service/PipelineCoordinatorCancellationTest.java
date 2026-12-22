@@ -25,7 +25,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.doris.cdcclient.common.Env;
-import org.apache.doris.cdcclient.common.ReaderBatch;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
 import org.apache.doris.cdcclient.source.reader.SplitReadResult;
 import org.apache.doris.job.cdc.request.WriteRecordRequest;
@@ -101,6 +100,34 @@ class PipelineCoordinatorCancellationTest {
     }
 
     @Test
+    void cancelledTaskLeavesReusedReaderWithItsNewOwner() throws Exception {
+        Env env = Env.getCurrentEnv();
+        PipelineCoordinator coordinator = new PipelineCoordinator(1);
+        WriteRecordRequest request = new WriteRecordRequest();
+        request.setJobId("reader-takeover");
+        request.setTaskId("first");
+        request.setDataSource("POSTGRES");
+        request.setConfig(Map.of());
+        request.setDorisUser("test_user");
+        try {
+            installReader(env, request, (proxy, method, args) -> {
+                if ("prepareAndSubmitSplit".equals(method.getName())) {
+                    assertSame(proxy, env.getReaderAndClaim(request, "next", () -> false));
+                    coordinator.closeTaskScheduler();
+                    return new SplitReadResult();
+                }
+                throw new AssertionError("Unexpected call on the new owner's reader: " + method.getName());
+            });
+            coordinator.writeRecords(request);
+            assertTrue(env.isOwner(request.getJobId(), "next"));
+            assertNull(getWriter(coordinator, request.getJobId()));
+        } finally {
+            coordinator.closeTaskScheduler();
+            env.close(request.getJobId());
+        }
+    }
+
+    @Test
     void failureAfterFirstSnapshotSplitDoesNotCommitOffset() throws Exception {
         Env env = Env.getCurrentEnv();
         PipelineCoordinator coordinator = new PipelineCoordinator(1);
@@ -153,7 +180,7 @@ class PipelineCoordinatorCancellationTest {
                                         // The first split is empty but has a high watermark.
                                         result.setSplitStates(
                                                 Map.of(first.splitId(), Map.of("lsn", "100")));
-                                        yield ReaderBatch.wrap(Collections.emptyIterator());
+                                        yield Collections.emptyIterator();
                                     }
                                     throw failure;
                                 }
@@ -171,7 +198,10 @@ class PipelineCoordinatorCancellationTest {
             assertEquals(2, polls.get());
             assertTrue(finished.get());
             assertEquals(0, commits.get());
-            assertNoWriter(coordinator, request.getJobId());
+            Object writer = getWriter(coordinator, request.getJobId());
+            Field task = writer.getClass().getDeclaredField("currentTask");
+            task.setAccessible(true);
+            assertNull(task.get(writer));
         } finally {
             coordinator.closeTaskScheduler();
             coordinator.closeJobStreamLoad(request.getJobId());
@@ -180,10 +210,10 @@ class PipelineCoordinatorCancellationTest {
         }
     }
 
-    private static void assertNoWriter(PipelineCoordinator coordinator, String jobId) throws Exception {
+    private static Object getWriter(PipelineCoordinator coordinator, String jobId) throws Exception {
         Field field = PipelineCoordinator.class.getDeclaredField("batchStreamLoadMap");
         field.setAccessible(true);
-        assertNull(((Map<?, ?>) field.get(coordinator)).get(jobId));
+        return ((Map<?, ?>) field.get(coordinator)).get(jobId);
     }
 
     private static void installReader(

@@ -143,7 +143,7 @@ public class DebeziumJsonDeserializer
     }
 
     private List<String> deserializeDataChangeRecord(SourceRecord record) throws IOException {
-        List<String> rows = new ArrayList<>(1);
+        List<String> rows = new ArrayList<>(2);
         String tableName = extractTableName(record);
         Set<String> excludeColumns =
                 excludeColumnsCache.getOrDefault(tableName, Collections.emptySet());

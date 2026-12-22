@@ -19,8 +19,6 @@ package org.apache.doris.cdcclient.service;
 
 import org.apache.doris.cdcclient.common.Constants;
 import org.apache.doris.cdcclient.common.Env;
-import org.apache.doris.cdcclient.common.ReaderBatch;
-import org.apache.doris.cdcclient.common.ReaderQuotaUnavailableException;
 import org.apache.doris.cdcclient.exception.CommonException;
 import org.apache.doris.cdcclient.exception.StreamException;
 import org.apache.doris.cdcclient.model.response.RecordWithMeta;
@@ -54,6 +52,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -123,12 +122,7 @@ public class PipelineCoordinator {
             throw new CommonException(ex);
         }
 
-        SplitReadResult readResult;
-        try {
-            readResult = prepareTvfReader(fetchReq, sourceReader, () -> false);
-        } catch (ReaderQuotaUnavailableException ex) {
-            throw new CommonException(ex.getMessage(), ex);
-        }
+        SplitReadResult readResult = prepareTvfReader(fetchReq, sourceReader, null, () -> false);
 
         return outputStream ->
                 streamTvfRecords(sourceReader, fetchReq, readResult, outputStream, () -> false);
@@ -159,7 +153,7 @@ public class PipelineCoordinator {
         String taskId = request.getTaskId();
         BooleanSupplier cancelled = taskScheduler.getCancellationSignal(taskId);
         SourceReader reader = Env.getCurrentEnv().getReaderAndClaim(request, taskId, cancelled);
-        SplitReadResult readResult = prepareTvfReader(request, reader, cancelled);
+        SplitReadResult readResult = prepareTvfReader(request, reader, taskId, cancelled);
         taskScheduler.onReaderPrepared(taskId);
         streamTvfRecords(reader, request, readResult, outputStream, cancelled);
     }
@@ -169,19 +163,18 @@ public class PipelineCoordinator {
     }
 
     private SplitReadResult prepareTvfReader(
-            FetchRecordRequest request, SourceReader sourceReader, BooleanSupplier cancelled) {
+            FetchRecordRequest request,
+            SourceReader sourceReader,
+            String ownerTaskId,
+            BooleanSupplier cancelled) {
         try {
             checkTvfReadActive(request, cancelled);
-            return sourceReader.prepareAndSubmitSplit(request);
+            return sourceReader.prepareAndSubmitSplit(request, ownerTaskId);
         } catch (Exception ex) {
             try {
                 closeTvfReader(request, sourceReader);
             } catch (Exception cleanupEx) {
                 ex.addSuppressed(cleanupEx);
-                throw new CommonException(ex);
-            }
-            if (ex instanceof ReaderQuotaUnavailableException unavailable) {
-                throw unavailable;
             }
             throw new CommonException(ex);
         }
@@ -246,52 +239,50 @@ public class PipelineCoordinator {
                     isSnapshotSplit);
             while (!shouldStop) {
                 checkTvfReadActive(fetchRecord, cancelled);
-                try (ReaderBatch<SourceRecord> recordIterator = sourceReader.pollRecords()) {
-                    if (!recordIterator.hasNext()) {
-                        Thread.sleep(100);
+                Iterator<SourceRecord> recordIterator = sourceReader.pollRecords();
+                if (!recordIterator.hasNext()) {
+                    Thread.sleep(100);
+                    long elapsedTime = System.currentTimeMillis() - startTime;
+                    boolean timeoutReached = elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
+                    if (shouldStop(
+                            sourceReader,
+                            isSnapshotSplit,
+                            hasReceivedData,
+                            lastMessageIsHeartbeat,
+                            elapsedTime,
+                            Constants.POLL_SPLIT_RECORDS_TIMEOUTS,
+                            timeoutReached)) {
+                        break;
+                    }
+                    continue;
+                }
+                while (recordIterator.hasNext()) {
+                    SourceRecord element = recordIterator.next();
+                    if (isHeartbeatEvent(element)) {
+                        heartbeatCount++;
+                        if (!isSnapshotSplit) {
+                            lastMessageIsHeartbeat = true;
+                        }
                         long elapsedTime = System.currentTimeMillis() - startTime;
                         boolean timeoutReached =
                                 elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
-                        if (shouldStop(
-                                sourceReader,
-                                isSnapshotSplit,
-                                hasReceivedData,
-                                lastMessageIsHeartbeat,
-                                elapsedTime,
-                                Constants.POLL_SPLIT_RECORDS_TIMEOUTS,
-                                timeoutReached)) {
+                        if (!isSnapshotSplit && timeoutReached) {
+                            shouldStop = true;
                             break;
                         }
+                        // Heartbeat before timeout: skip and keep reading.
                         continue;
                     }
-                    while (recordIterator.hasNext()) {
-                        SourceRecord element = recordIterator.next();
-                        if (isHeartbeatEvent(element)) {
-                            heartbeatCount++;
-                            if (!isSnapshotSplit) {
-                                lastMessageIsHeartbeat = true;
-                            }
-                            long elapsedTime = System.currentTimeMillis() - startTime;
-                            boolean timeoutReached =
-                                    elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
-                            if (!isSnapshotSplit && timeoutReached) {
-                                shouldStop = true;
-                                break;
-                            }
-                            // Heartbeat before timeout: skip and keep reading.
-                            continue;
+                    DeserializeResult result =
+                            sourceReader.deserialize(fetchRecord.getConfig(), element);
+                    if (!CollectionUtils.isEmpty(result.getRecords())) {
+                        for (String record : result.getRecords()) {
+                            bos.write(record.getBytes(StandardCharsets.UTF_8));
+                            bos.write(LINE_DELIMITER);
                         }
-                        DeserializeResult result =
-                                sourceReader.deserialize(fetchRecord.getConfig(), element);
-                        if (!CollectionUtils.isEmpty(result.getRecords())) {
-                            for (String record : result.getRecords()) {
-                                bos.write(record.getBytes(StandardCharsets.UTF_8));
-                                bos.write(LINE_DELIMITER);
-                            }
-                            rowCount += result.getRecords().size();
-                            hasReceivedData = true;
-                            lastMessageIsHeartbeat = false;
-                        }
+                        rowCount += result.getRecords().size();
+                        hasReceivedData = true;
+                        lastMessageIsHeartbeat = false;
                     }
                 }
             }
@@ -400,67 +391,65 @@ public class PipelineCoordinator {
                     fetchRecord.getJobId(),
                     isSnapshotSplit);
             while (!shouldStop) {
-                try (ReaderBatch<SourceRecord> recordIterator = sourceReader.pollRecords()) {
+                Iterator<SourceRecord> recordIterator = sourceReader.pollRecords();
 
-                    if (!recordIterator.hasNext()) {
-                        Thread.sleep(100);
+                if (!recordIterator.hasNext()) {
+                    Thread.sleep(100);
 
-                        // Check if should stop
+                    // Check if should stop
+                    long elapsedTime = System.currentTimeMillis() - startTime;
+                    boolean timeoutReached = elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
+
+                    if (shouldStop(
+                            sourceReader,
+                            isSnapshotSplit,
+                            hasReceivedData,
+                            lastMessageIsHeartbeat,
+                            elapsedTime,
+                            Constants.POLL_SPLIT_RECORDS_TIMEOUTS,
+                            timeoutReached)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                while (recordIterator.hasNext()) {
+                    SourceRecord element = recordIterator.next();
+
+                    // Check if this is a heartbeat message
+                    if (isHeartbeatEvent(element)) {
+                        heartbeatCount++;
+
+                        // Mark last message as heartbeat
+                        if (!isSnapshotSplit) {
+                            lastMessageIsHeartbeat = true;
+                        }
+
+                        // If already have data or timeout, stop when heartbeat received
                         long elapsedTime = System.currentTimeMillis() - startTime;
                         boolean timeoutReached =
                                 elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
 
-                        if (shouldStop(
-                                sourceReader,
-                                isSnapshotSplit,
-                                hasReceivedData,
-                                lastMessageIsHeartbeat,
-                                elapsedTime,
-                                Constants.POLL_SPLIT_RECORDS_TIMEOUTS,
-                                timeoutReached)) {
+                        if (hasReceivedData || timeoutReached) {
+                            LOG.info(
+                                    "Heartbeat received after {} data records, stopping",
+                                    recordResponse.getRecords().size());
+                            shouldStop = true;
                             break;
                         }
+                        // Skip heartbeat messages if we haven't received data yet
                         continue;
                     }
 
-                    while (recordIterator.hasNext()) {
-                        SourceRecord element = recordIterator.next();
-
-                        // Check if this is a heartbeat message
-                        if (isHeartbeatEvent(element)) {
-                            heartbeatCount++;
-
-                            // Mark last message as heartbeat
-                            if (!isSnapshotSplit) {
-                                lastMessageIsHeartbeat = true;
-                            }
-
-                            // If already have data or timeout, stop when heartbeat received
-                            long elapsedTime = System.currentTimeMillis() - startTime;
-                            boolean timeoutReached =
-                                    elapsedTime > Constants.POLL_SPLIT_RECORDS_TIMEOUTS;
-
-                            if (hasReceivedData || timeoutReached) {
-                                LOG.info(
-                                        "Heartbeat received after {} data records, stopping",
-                                        recordResponse.getRecords().size());
-                                shouldStop = true;
-                                break;
-                            }
-                            // Skip heartbeat messages if we haven't received data yet
-                            continue;
-                        }
-
-                        // Process data messages
-                        DeserializeResult result =
-                                sourceReader.deserialize(fetchRecord.getConfig(), element);
-                        if (result.getType() == DeserializeResult.Type.DML
-                                && !CollectionUtils.isEmpty(result.getRecords())) {
-                            recordCount++;
-                            recordResponse.getRecords().addAll(result.getRecords());
-                            hasReceivedData = true;
-                            lastMessageIsHeartbeat = false;
-                        }
+                    // Process data messages
+                    DeserializeResult result =
+                            sourceReader.deserialize(fetchRecord.getConfig(), element);
+                    if (result.getType() == DeserializeResult.Type.DML
+                            && !CollectionUtils.isEmpty(result.getRecords())) {
+                        recordCount++;
+                        recordResponse.getRecords().addAll(result.getRecords());
+                        hasReceivedData = true;
+                        lastMessageIsHeartbeat = false;
                     }
                 }
             }
@@ -483,42 +472,43 @@ public class PipelineCoordinator {
     }
 
     public CompletableFuture<Void> writeRecordsAsync(WriteRecordRequest writeRecordRequest) {
+        String jobId = writeRecordRequest.getJobId();
+        String taskId = writeRecordRequest.getTaskId();
         Preconditions.checkNotNull(writeRecordRequest.getToken(), "token must not be null");
-        Preconditions.checkNotNull(writeRecordRequest.getTaskId(), "taskId must not be null");
+        Preconditions.checkNotNull(taskId, "taskId must not be null");
         Preconditions.checkNotNull(writeRecordRequest.getTargetDb(), "targetDb must not be null");
+
         return taskScheduler.submit(
-                writeRecordRequest.getJobId(),
-                writeRecordRequest.getTaskId(),
+                jobId,
+                taskId,
                 resolveTaskPhase(writeRecordRequest.getMeta()),
                 () -> {
                     try {
                         LOG.info(
                                 "Start processing async write record, jobId={} taskId={}",
-                                writeRecordRequest.getJobId(),
-                                writeRecordRequest.getTaskId());
+                                jobId,
+                                taskId);
                         writeRecords(writeRecordRequest);
                         LOG.info(
                                 "Successfully processed async write record, jobId={} taskId={}",
-                                writeRecordRequest.getJobId(),
-                                writeRecordRequest.getTaskId());
+                                jobId,
+                                taskId);
                     } catch (Exception ex) {
-                        if (taskScheduler
-                                .getCancellationSignal(writeRecordRequest.getTaskId())
-                                .getAsBoolean()) {
+                        if (taskScheduler.isCancelled(taskId)) {
                             return;
                         }
                         String rootCauseMessage = ExceptionUtils.getRootCauseMessage(ex);
-                        taskErrorMaps.put(writeRecordRequest.getTaskId(), rootCauseMessage);
+                        taskErrorMaps.put(taskId, rootCauseMessage);
                         DorisBatchStreamLoad.reportTaskFailure(
                                 writeRecordRequest.getFrontendAddress(),
                                 writeRecordRequest.getToken(),
-                                writeRecordRequest.getJobId(),
-                                writeRecordRequest.getTaskId(),
+                                jobId,
+                                taskId,
                                 rootCauseMessage);
                         LOG.error(
                                 "Failed to process async write record, jobId={} taskId={}",
-                                writeRecordRequest.getJobId(),
-                                writeRecordRequest.getTaskId(),
+                                jobId,
+                                taskId,
                                 ex);
                     }
                 });
@@ -576,10 +566,10 @@ public class PipelineCoordinator {
             Env.getCurrentEnv()
                     .detachReaderIfOwner(
                             writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
-            sourceReader.release(writeRecordRequest);
+            releaseDetachedReader(writeRecordRequest, sourceReader);
             return;
         }
-        DorisBatchStreamLoad batchStreamLoad = null;
+        DorisBatchStreamLoad.TaskWriter batchStreamLoad = null;
         long scannedRows = 0L;
         int heartbeatCount = 0;
         int ddlCount = 0;
@@ -589,21 +579,13 @@ public class PipelineCoordinator {
         boolean stillOwner = false;
         try {
             // 1. submit split async
-            readResult = sourceReader.prepareAndSubmitSplit(writeRecordRequest);
+            readResult =
+                    sourceReader.prepareAndSubmitSplit(
+                            writeRecordRequest, writeRecordRequest.getTaskId());
             taskScheduler.onReaderPrepared(writeRecordRequest.getTaskId());
-            synchronized (this) {
-                if (cancelled.getAsBoolean()
-                        || !Env.getCurrentEnv()
-                                .isOwner(
-                                        writeRecordRequest.getJobId(),
-                                        writeRecordRequest.getTaskId())) {
-                    LOG.info(
-                            "Skip writer acquisition for job {} task {}: reader released or taken over",
-                            writeRecordRequest.getJobId(),
-                            writeRecordRequest.getTaskId());
-                    return;
-                }
-                batchStreamLoad = createBatchStreamLoad(writeRecordRequest);
+            batchStreamLoad = getOrCreateBatchStreamLoad(writeRecordRequest, cancelled);
+            if (batchStreamLoad == null) {
+                return;
             }
 
             isSnapshotSplit = sourceReader.isSnapshotSplit(readResult.getSplit());
@@ -637,142 +619,139 @@ public class PipelineCoordinator {
                 }
                 // Active poll keeps the reader alive so the reaper won't reclaim it mid-task.
                 Env.getCurrentEnv().keepAlive(writeRecordRequest.getJobId());
-                try (ReaderBatch<SourceRecord> recordIterator = sourceReader.pollRecords()) {
+                Iterator<SourceRecord> recordIterator = sourceReader.pollRecords();
 
-                    if (!recordIterator.hasNext()) {
-                        Thread.sleep(100);
+                if (!recordIterator.hasNext()) {
+                    Thread.sleep(100);
 
-                        // Stream-split setup stuck (WAL search / idle): bail out;
-                        // snapshot has its own completion logic.
-                        if (!isSnapshotSplit
-                                && streamingStartTime < 0
-                                && searchTimeoutMs > 0
-                                && System.currentTimeMillis() - startTime > searchTimeoutMs) {
-                            LOG.warn(
-                                    "Streaming not started within {} ms for jobId={} taskId={}, "
-                                            + "stopping to commit offset",
-                                    searchTimeoutMs,
-                                    writeRecordRequest.getJobId(),
-                                    writeRecordRequest.getTaskId());
-                            break;
+                    // Stream-split setup stuck (WAL search / idle): bail out;
+                    // snapshot has its own completion logic.
+                    if (!isSnapshotSplit
+                            && streamingStartTime < 0
+                            && searchTimeoutMs > 0
+                            && System.currentTimeMillis() - startTime > searchTimeoutMs) {
+                        LOG.warn(
+                                "Streaming not started within {} ms for jobId={} taskId={}, "
+                                        + "stopping to commit offset",
+                                searchTimeoutMs,
+                                writeRecordRequest.getJobId(),
+                                writeRecordRequest.getTaskId());
+                        break;
+                    }
+
+                    // Check if should stop
+                    long elapsedTime =
+                            streamingStartTime > 0
+                                    ? System.currentTimeMillis() - streamingStartTime
+                                    : 0;
+                    boolean timeoutReached =
+                            streamingStartTime > 0
+                                    && maxIntervalMillis > 0
+                                    && elapsedTime >= maxIntervalMillis;
+
+                    if (shouldStop(
+                            sourceReader,
+                            isSnapshotSplit,
+                            scannedRows > 0,
+                            lastMessageIsHeartbeat,
+                            elapsedTime,
+                            maxIntervalMillis,
+                            timeoutReached)) {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (streamingStartTime < 0) {
+                    streamingStartTime = System.currentTimeMillis();
+                    LOG.info(
+                            "Streaming phase started after {} ms setup for jobId={} taskId={}",
+                            streamingStartTime - startTime,
+                            writeRecordRequest.getJobId(),
+                            writeRecordRequest.getTaskId());
+                }
+
+                while (recordIterator.hasNext()) {
+                    // streamload backpressure can stall this loop past the reaper timeout
+                    Env.getCurrentEnv().keepAlive(writeRecordRequest.getJobId());
+                    // Stop draining this batch if a successor has taken over.
+                    if (cancelled.getAsBoolean()
+                            || !Env.getCurrentEnv()
+                                    .isOwner(
+                                            writeRecordRequest.getJobId(),
+                                            writeRecordRequest.getTaskId())) {
+                        LOG.info(
+                                "Task {} displaced mid-write for job {} after {} rows, stop writing",
+                                writeRecordRequest.getTaskId(),
+                                writeRecordRequest.getJobId(),
+                                scannedRows);
+                        shouldStop = true;
+                        break;
+                    }
+                    SourceRecord element = recordIterator.next();
+
+                    // Check if this is a heartbeat message
+                    if (isHeartbeatEvent(element)) {
+                        heartbeatCount++;
+
+                        // Mark last message as heartbeat (only for binlog split)
+                        if (!isSnapshotSplit) {
+                            lastMessageIsHeartbeat = true;
                         }
 
-                        // Check if should stop
-                        long elapsedTime =
-                                streamingStartTime > 0
-                                        ? System.currentTimeMillis() - streamingStartTime
-                                        : 0;
+                        // If already timeout, stop immediately when heartbeat received
+                        long elapsedTime = System.currentTimeMillis() - streamingStartTime;
                         boolean timeoutReached =
                                 streamingStartTime > 0
                                         && maxIntervalMillis > 0
                                         && elapsedTime >= maxIntervalMillis;
 
-                        if (shouldStop(
-                                sourceReader,
-                                isSnapshotSplit,
-                                scannedRows > 0,
-                                lastMessageIsHeartbeat,
-                                elapsedTime,
-                                maxIntervalMillis,
-                                timeoutReached)) {
-                            break;
+                        if (!isSnapshotSplit && timeoutReached && !shouldStop) {
+                            LOG.info(
+                                    "Binlog split max interval reached; draining current batch before stopping");
+                            shouldStop = true;
                         }
+                        // Drain the rest of this batch instead of breaking: records after the
+                        // heartbeat are already dequeued and the reused reader won't re-read
+                        // them.
                         continue;
                     }
 
-                    if (streamingStartTime < 0) {
-                        streamingStartTime = System.currentTimeMillis();
-                        LOG.info(
-                                "Streaming phase started after {} ms setup for jobId={} taskId={}",
-                                streamingStartTime - startTime,
+                    // Process data messages
+                    DeserializeResult result =
+                            sourceReader.deserialize(deserializeContext, element);
+
+                    if (result.getType() == DeserializeResult.Type.SCHEMA_CHANGE) {
+                        // Flush pending data before DDL
+                        batchStreamLoad.forceFlush();
+                        validateUnsupportedSchemaChange(writeRecordRequest, result);
+                        if (!CollectionUtils.isEmpty(result.getSchemaChanges())) {
+                            ddlCount += result.getSchemaChanges().size();
+                        }
+                        SchemaChangeManager.executeChanges(
+                                feAddr,
+                                targetDb,
+                                token,
                                 writeRecordRequest.getJobId(),
-                                writeRecordRequest.getTaskId());
+                                result.getSchemaChanges());
+                        hasSchemaChanges = true;
+                        sourceReader.applySchemaChange(result.getUpdatedSchemas());
+                        lastMessageIsHeartbeat = false;
                     }
-
-                    while (recordIterator.hasNext()) {
-                        // streamload backpressure can stall this loop past the reaper timeout
-                        Env.getCurrentEnv().keepAlive(writeRecordRequest.getJobId());
-                        // Stop draining this batch if a successor has taken over.
-                        if (cancelled.getAsBoolean()
-                                || !Env.getCurrentEnv()
-                                        .isOwner(
-                                                writeRecordRequest.getJobId(),
-                                                writeRecordRequest.getTaskId())) {
-                            LOG.info(
-                                    "Task {} displaced mid-write for job {} after {} rows, stop writing",
-                                    writeRecordRequest.getTaskId(),
-                                    writeRecordRequest.getJobId(),
-                                    scannedRows);
-                            shouldStop = true;
-                            break;
+                    if (!CollectionUtils.isEmpty(result.getRecords())) {
+                        String table = extractTable(element);
+                        String dorisTable = targetTableMappings.getOrDefault(table, table);
+                        for (String record : result.getRecords()) {
+                            scannedRows++;
+                            batchStreamLoad.writeRecord(
+                                    targetDb, dorisTable, record.getBytes(StandardCharsets.UTF_8));
                         }
-                        SourceRecord element = recordIterator.next();
-
-                        // Check if this is a heartbeat message
-                        if (isHeartbeatEvent(element)) {
-                            heartbeatCount++;
-
-                            // Mark last message as heartbeat (only for binlog split)
-                            if (!isSnapshotSplit) {
-                                lastMessageIsHeartbeat = true;
-                            }
-
-                            // If already timeout, stop immediately when heartbeat received
-                            long elapsedTime = System.currentTimeMillis() - streamingStartTime;
-                            boolean timeoutReached =
-                                    streamingStartTime > 0
-                                            && maxIntervalMillis > 0
-                                            && elapsedTime >= maxIntervalMillis;
-
-                            if (!isSnapshotSplit && timeoutReached && !shouldStop) {
-                                LOG.info(
-                                        "Binlog split max interval reached; draining current batch before stopping");
-                                shouldStop = true;
-                            }
-                            // Drain the rest of this batch instead of breaking: records after the
-                            // heartbeat are already dequeued and the reused reader won't re-read
-                            // them.
-                            continue;
-                        }
-
-                        // Process data messages
-                        DeserializeResult result =
-                                sourceReader.deserialize(deserializeContext, element);
-
-                        if (result.getType() == DeserializeResult.Type.SCHEMA_CHANGE) {
-                            // Flush pending data before DDL
-                            batchStreamLoad.forceFlush();
-                            validateUnsupportedSchemaChange(writeRecordRequest, result);
-                            if (!CollectionUtils.isEmpty(result.getSchemaChanges())) {
-                                ddlCount += result.getSchemaChanges().size();
-                            }
-                            SchemaChangeManager.executeChanges(
-                                    feAddr,
-                                    targetDb,
-                                    token,
-                                    writeRecordRequest.getJobId(),
-                                    result.getSchemaChanges());
-                            hasSchemaChanges = true;
-                            sourceReader.applySchemaChange(result.getUpdatedSchemas());
-                            lastMessageIsHeartbeat = false;
-                        }
-                        if (!CollectionUtils.isEmpty(result.getRecords())) {
-                            String table = extractTable(element);
-                            String dorisTable = targetTableMappings.getOrDefault(table, table);
-                            for (String record : result.getRecords()) {
-                                scannedRows++;
-                                batchStreamLoad.writeRecord(
-                                        targetDb,
-                                        dorisTable,
-                                        record.getBytes(StandardCharsets.UTF_8));
-                            }
-                            // Mark last message as data (not heartbeat)
-                            lastMessageIsHeartbeat = false;
-                            taskProgressMap
-                                    .computeIfAbsent(
-                                            writeRecordRequest.getTaskId(), k -> new AtomicLong())
-                                    .set(scannedRows);
-                        }
+                        // Mark last message as data (not heartbeat)
+                        lastMessageIsHeartbeat = false;
+                        taskProgressMap
+                                .computeIfAbsent(
+                                        writeRecordRequest.getTaskId(), k -> new AtomicLong())
+                                .set(scannedRows);
                     }
                 }
             }
@@ -799,7 +778,7 @@ public class PipelineCoordinator {
                         writeRecordRequest.isReuseReader());
             } else if (cancelled.getAsBoolean()) {
                 // Cancellation may detach the source just before prepare opens its reader.
-                sourceReader.release(writeRecordRequest);
+                releaseDetachedReader(writeRecordRequest, sourceReader);
             }
         }
         if (!stillOwner) {
@@ -831,12 +810,14 @@ public class PipelineCoordinator {
         if (hasSchemaChanges || (!isSnapshotSplit && sourceReader.isSchemaReportRequired())) {
             tableSchemas = sourceReader.serializeTableSchemas();
         }
-        batchStreamLoad.commitOffset(
-                writeRecordRequest.getTaskId(),
-                metaResponse,
-                scannedRows,
-                batchStreamLoad.getLoadStatistic(),
-                tableSchemas);
+        batchStreamLoad.commitOffset(metaResponse, scannedRows, tableSchemas);
+    }
+
+    private void releaseDetachedReader(WriteRecordRequest request, SourceReader reader) {
+        // A successor may have claimed the same reader while the cancelled task was preparing.
+        if (Env.getCurrentEnv().getReaderIfPresent(request.getJobId()) != reader) {
+            reader.release(request);
+        }
     }
 
     private void validateUnsupportedSchemaChange(
@@ -952,34 +933,37 @@ public class PipelineCoordinator {
         return false;
     }
 
-    private DorisBatchStreamLoad createBatchStreamLoad(WriteRecordRequest writeRecordRequest) {
-        String jobId = writeRecordRequest.getJobId();
-        // Isolate in-flight loads from a displaced task.
-        closeJobStreamLoad(jobId);
-        DorisBatchStreamLoad batchStreamLoad =
-                new DorisBatchStreamLoad(jobId, writeRecordRequest.getTargetDb());
-        batchStreamLoad.setCurrentTaskId(writeRecordRequest.getTaskId());
-        batchStreamLoad.setFrontendAddress(writeRecordRequest.getFrontendAddress());
-        batchStreamLoad.setToken(writeRecordRequest.getToken());
-        batchStreamLoad.setDorisUser(writeRecordRequest.getDorisUser());
-        batchStreamLoad.setLoadProps(writeRecordRequest.getStreamLoadProps());
-        batchStreamLoadMap.put(jobId, batchStreamLoad);
-        return batchStreamLoad;
+    private synchronized DorisBatchStreamLoad.TaskWriter getOrCreateBatchStreamLoad(
+            WriteRecordRequest request, BooleanSupplier cancelled) {
+        String jobId = request.getJobId();
+        String taskId = request.getTaskId();
+        if (cancelled.getAsBoolean() || !Env.getCurrentEnv().isOwner(jobId, taskId)) {
+            LOG.info("Skip writer acquisition for displaced job {} task {}", jobId, taskId);
+            return null;
+        }
+        DorisBatchStreamLoad writer =
+                batchStreamLoadMap.computeIfAbsent(jobId, DorisBatchStreamLoad::new);
+        DorisBatchStreamLoad.TaskWriter task =
+                writer.prepareTaskWriter(taskId, request.getTargetDb());
+        task.setFrontendAddress(request.getFrontendAddress());
+        task.setToken(request.getToken());
+        task.setDorisUser(request.getDorisUser());
+        task.setLoadProps(request.getStreamLoadProps());
+        return task;
     }
 
     private synchronized void closeTaskStreamLoad(String jobId, String taskId) {
-        // Reader ownership may already have changed (or been detached on cancellation).
         DorisBatchStreamLoad writer = batchStreamLoadMap.get(jobId);
-        if (writer != null && taskId.equals(writer.getCurrentTaskId())) {
-            closeJobStreamLoad(jobId);
+        if (writer != null) {
+            writer.closeTask(taskId);
         }
     }
 
     public synchronized void closeJobStreamLoad(String jobId) {
-        DorisBatchStreamLoad batchStreamLoad = batchStreamLoadMap.remove(jobId);
-        if (batchStreamLoad != null) {
+        DorisBatchStreamLoad writer = batchStreamLoadMap.remove(jobId);
+        if (writer != null) {
             LOG.info("Close DorisBatchStreamLoad for jobId={}", jobId);
-            batchStreamLoad.close();
+            writer.close();
         }
     }
 
