@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.paimon;
 
 import com.sun.net.httpserver.HttpServer;
+import org.apache.commons.io.IOUtils;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -58,6 +59,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.Arrays;
@@ -137,7 +139,7 @@ class PaimonOrcLtzDefaultTest {
         AtomicReference<String> requestBody = new AtomicReference<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
-            requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            requestBody.set(IOUtils.toString(exchange.getRequestBody(), StandardCharsets.UTF_8));
             byte[] response = "{}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, response.length);
             try (java.io.OutputStream output = exchange.getResponseBody()) {
@@ -221,6 +223,7 @@ class PaimonOrcLtzDefaultTest {
 
     @Test
     void schemaProbeFollowsTheEffectiveTableType(@TempDir Path warehouse) throws Exception {
+        byte[] marker = "unrelated format table sidecar".getBytes(StandardCharsets.UTF_8);
         try (RestProbe probe = new RestProbe()) {
             int index = 0;
             for (String catalogType : Arrays.asList("table", "format-table")) {
@@ -230,7 +233,7 @@ class PaimonOrcLtzDefaultTest {
                     Path sidecar = location.resolve("schema/schema-0");
                     if (effectiveType.equals("format-table")) {
                         Files.createDirectories(sidecar.getParent());
-                        Files.writeString(sidecar, "unrelated format table sidecar");
+                        Files.write(sidecar, marker);
                     } else {
                         FileSystemSchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(),
                                 new org.apache.paimon.fs.Path(location.toUri()));
@@ -247,7 +250,7 @@ class PaimonOrcLtzDefaultTest {
                         PaimonMetadataOps.createTableWithOrcDefaults(catalog, TABLE, schema.build(), false);
                         Assertions.assertEquals(1, probe.posts.get());
                         if (effectiveType.equals("format-table")) {
-                            Assertions.assertEquals("unrelated format table sidecar", Files.readString(sidecar));
+                            Assertions.assertArrayEquals(marker, Files.readAllBytes(sidecar));
                         }
                         Assertions.assertFalse(probe.body.get().contains(LEGACY));
                     }
@@ -265,7 +268,7 @@ class PaimonOrcLtzDefaultTest {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/", exchange -> {
                 if (exchange.getRequestMethod().equals("POST")) {
-                    body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                    body.set(IOUtils.toString(exchange.getRequestBody(), StandardCharsets.UTF_8));
                     posts.incrementAndGet();
                 }
                 byte[] response = "{}".getBytes(StandardCharsets.UTF_8);
@@ -355,21 +358,22 @@ class PaimonOrcLtzDefaultTest {
 
     static void runJvm(Path warehouse, String zone, String action) throws Exception {
         Path log = warehouse.resolve(action + ".log");
-        Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        Process process = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Duser.timezone=" + zone, "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
                 PaimonOrcLtzDefaultTest.class.getName(), action, warehouse.toString())
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             Assertions.assertTrue(process.waitFor(60, TimeUnit.SECONDS), "ORC " + action + " timed out");
-            Assertions.assertEquals(0, process.exitValue(), Files.readString(log));
+            Assertions.assertEquals(0, process.exitValue(),
+                    new String(Files.readAllBytes(log), StandardCharsets.UTF_8));
         } finally {
             process.destroyForcibly();
         }
     }
 
     public static void main(String[] args) throws Exception {
-        Path warehouse = Path.of(args[1]);
+        Path warehouse = Paths.get(args[1]);
         if ("register-legacy".equals(args[0])) {
             verifyLegacyRegistration(warehouse);
             return;

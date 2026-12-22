@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.paimon;
 
+import com.google.common.collect.ImmutableMap;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.Database;
@@ -41,11 +42,11 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -56,9 +57,9 @@ class PaimonHmsOrcLtzDefaultTest {
     @Test
     void existingHmsStorageRetainsItsEncodingAndSchema(@TempDir Path warehouse) throws Exception {
         int index = 0;
-        for (String format : List.of("orc", "parquet")) {
+        for (String format : Arrays.asList("orc", "parquet")) {
             for (String legacy : Arrays.asList(null, "true", "false")) {
-                for (String locationMode : List.of("statement", "inherited", "default")) {
+                for (String locationMode : Arrays.asList("statement", "inherited", "default")) {
                     Path database = warehouse.resolve("db_" + index++);
                     Path location = locationMode.equals("default") ? database.resolve("events")
                             : database.resolve("existing");
@@ -106,7 +107,8 @@ class PaimonHmsOrcLtzDefaultTest {
                 if (catalogPolicy != null) {
                     options.put("table-default." + LEGACY, catalogPolicy);
                 }
-                Map<String, String> statement = new HashMap<>(Map.of("file.format", "orc"));
+                Map<String, String> statement = new HashMap<>();
+                statement.put("file.format", "orc");
                 if (tablePolicy != null) {
                     statement.put(LEGACY, tablePolicy);
                 }
@@ -128,9 +130,10 @@ class PaimonHmsOrcLtzDefaultTest {
         long schemaId = manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
                 .option("type", "materialized-table").build()).id();
         AtomicReference<Table> created = new AtomicReference<>();
-        try (HiveCatalog catalog = catalog(warehouse.resolve("db"), Map.of(), created)) {
+        try (HiveCatalog catalog = catalog(warehouse.resolve("db"), ImmutableMap.of(), created)) {
             PaimonMetadataOps.createTableWithOrcDefaults(catalog, TABLE,
-                    schema(Map.of("type", "materialized-table", "path", location.toUri().toString())), false);
+                    schema(ImmutableMap.of("type", "materialized-table",
+                            "path", location.toUri().toString())), false);
             Assertions.assertNotNull(created.get());
             Assertions.assertEquals(schemaId, manager.latest().get().id());
             Assertions.assertFalse(manager.latest().get().options().containsKey(LEGACY));
@@ -142,14 +145,17 @@ class PaimonHmsOrcLtzDefaultTest {
         Path location = warehouse.resolve("format_table");
         Path sidecar = location.resolve("schema/schema-0");
         Files.createDirectories(sidecar.getParent());
-        Files.writeString(sidecar, "unrelated format table sidecar");
+        // Registration must preserve unrelated storage byte for byte, including line endings.
+        byte[] marker = "unrelated format table sidecar".getBytes(StandardCharsets.UTF_8);
+        Files.write(sidecar, marker);
         AtomicReference<Table> created = new AtomicReference<>();
-        try (HiveCatalog catalog = catalog(warehouse.resolve("db"), Map.of("format-table.enabled", "true"), created)) {
+        try (HiveCatalog catalog = catalog(warehouse.resolve("db"),
+                ImmutableMap.of("format-table.enabled", "true"), created)) {
             PaimonMetadataOps.createTableWithOrcDefaults(catalog, TABLE,
-                    schema(Map.of("type", "format-table", "file.format", "parquet", "path", location.toUri().toString())),
-                    false);
+                    schema(ImmutableMap.of("type", "format-table", "file.format", "parquet",
+                            "path", location.toUri().toString())), false);
             Assertions.assertNotNull(created.get());
-            Assertions.assertEquals("unrelated format table sidecar", Files.readString(sidecar));
+            Assertions.assertArrayEquals(marker, Files.readAllBytes(sidecar));
         }
     }
 
@@ -164,12 +170,15 @@ class PaimonHmsOrcLtzDefaultTest {
         for (String catalogPolicy : Arrays.asList(null, "true")) {
             for (String tablePolicy : Arrays.asList(null, "false")) {
                 AtomicReference<Table> created = new AtomicReference<>();
-                Map<String, String> defaults = new HashMap<>(Map.of("format-table.enabled", "true"));
+                Map<String, String> defaults = new HashMap<>();
+                defaults.put("format-table.enabled", "true");
                 if (catalogPolicy != null) {
                     defaults.put("table-default." + LEGACY, catalogPolicy);
                 }
-                Map<String, String> properties = new HashMap<>(Map.of("type", "format-table",
-                        "file.format", "orc", "path", location.toUri().toString()));
+                Map<String, String> properties = new HashMap<>();
+                properties.put("type", "format-table");
+                properties.put("file.format", "orc");
+                properties.put("path", location.toUri().toString());
                 if (tablePolicy != null) {
                     properties.put(LEGACY, tablePolicy);
                 }
@@ -216,7 +225,7 @@ class PaimonHmsOrcLtzDefaultTest {
                 (proxy, method, args) -> {
                     switch (method.getName()) {
                         case "getDatabase":
-                            return new Database("db", null, database.toUri().toString(), Map.of());
+                            return new Database("db", null, database.toUri().toString(), ImmutableMap.of());
                         case "getTable":
                             Table registered = created.get();
                             if (registered == null) {
