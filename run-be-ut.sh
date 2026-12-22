@@ -46,11 +46,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 export ROOT
 export DORIS_HOME="${ROOT}"
-if [[ -z "${DORIS_THIRDPARTY}" ]]; then
-    export DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
-fi
-export TP_INCLUDE_DIR="${DORIS_THIRDPARTY}/installed/include"
-export TP_LIB_DIR="${DORIS_THIRDPARTY}/installed/lib"
+USER_SET_ENABLE_PCH="${ENABLE_PCH:-}"
 . "${DORIS_HOME}/env.sh"
 
 trim_whitespace() {
@@ -122,6 +118,13 @@ Usage: $0 <options>
   Optional options:
      --clean            clean and build ut
      --run              build and run all ut
+     --release          build UT with Release mode
+     --debug            build UT with Debug mode
+     --asan             build UT with ASAN_UT mode (default)
+     --lsan             build UT with LSAN mode
+     --ubsan            build UT with UBSAN mode
+     --tsan             build UT with TSAN mode (+ instrumented libc++)
+     --msan             build UT with MSAN mode (+ instrumented libc++)
      --jemalloc-hook    build standalone Linux jemalloc hook tests without sanitizers
      --run --filter=xx  build and run specified ut
      --run --gen_out    generate expected check data for test
@@ -162,7 +165,7 @@ Usage: $0 <options>
     exit 1
 }
 
-if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,jemalloc-hook,compile-bench,filter: -- "$@")"; then
+if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,release,debug,asan,lsan,ubsan,tsan,msan,jemalloc-hook,compile-bench,filter: -- "$@")"; then
     usage
 fi
 
@@ -186,6 +189,34 @@ if [[ "$#" != 1 ]]; then
             CLEAN=1
             shift
             ;;
+        --release)
+            BUILD_TYPE_UT='RELEASE'
+            shift
+            ;;
+        --debug)
+            BUILD_TYPE_UT='DEBUG'
+            shift
+            ;;
+        --asan)
+            BUILD_TYPE_UT='ASAN'
+            shift
+            ;;
+        --lsan)
+            BUILD_TYPE_UT='LSAN'
+            shift
+            ;;
+        --ubsan)
+            BUILD_TYPE_UT='UBSAN'
+            shift
+            ;;
+        --tsan)
+            BUILD_TYPE_UT='TSAN'
+            shift
+            ;;
+        --msan)
+            BUILD_TYPE_UT='MSAN'
+            shift
+            ;;
         --run)
             RUN=1
             shift
@@ -204,6 +235,8 @@ if [[ "$#" != 1 ]]; then
             ;;
         --coverage)
             DENABLE_CLANG_COVERAGE='ON'
+            unset CCACHE_NOHASHDIR
+            export CCACHE_HASHDIR=true
             shift
             ;;
         --gen_out)
@@ -238,6 +271,11 @@ if [[ -z "${PARALLEL}" ]]; then
     PARALLEL="$(($(nproc) / 5 + 1))"
 fi
 
+if [[ -f "${DORIS_HOME}/thirdparty/download-thirdparty.sh" ]]; then
+    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure
+    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" -j "${PARALLEL}" >/dev/null
+fi
+
 # The regular BE UT uses ASAN and disables jemalloc. Exercise allocator
 # interposition in a separate native executable, before initializing BE's
 # unrelated submodules or configuring the sanitizer build.
@@ -263,6 +301,14 @@ fi
 
 CMAKE_BUILD_TYPE="${BUILD_TYPE_UT:-ASAN}"
 CMAKE_BUILD_TYPE="$(echo "${CMAKE_BUILD_TYPE}" | awk '{ print(toupper($0)) }')"
+case "${CMAKE_BUILD_TYPE}" in
+ASAN | ASAN_UT | LSAN | UBSAN | TSAN | MSAN)
+    if [[ -z "${USER_SET_ENABLE_PCH}" ]]; then
+        ENABLE_PCH='OFF'
+        export CCACHE_NOPCH_EXTSUM=true
+    fi
+    ;;
+esac
 
 # The UT build is a compile-and-run loop, not a debugger session: line tables
 # keep stack traces, perf and addr2line working, and drop the variable-level
@@ -369,10 +415,6 @@ elif [[ -z ${CMAKE_BUILD_DIR} ]]; then
     CMAKE_BUILD_DIR="${DORIS_HOME}/be/ut_build_${CMAKE_BUILD_TYPE}"
 fi
 if [[ "${CLEAN}" -eq 1 ]]; then
-    pushd "${DORIS_HOME}/gensrc"
-    make clean
-    popd
-
     rm -rf "${CMAKE_BUILD_DIR}"
     rm -rf "${DORIS_HOME}/be/output"
 fi
@@ -390,7 +432,7 @@ if [[ -z "${GLIBC_COMPATIBILITY}" ]]; then
 fi
 
 if [[ -z "${USE_LIBCPP}" ]]; then
-    if [[ "$(uname -s)" != 'Darwin' ]]; then
+    if [[ "${DORIS_TOOLCHAIN:-clang}" == 'gcc' ]]; then
         USE_LIBCPP='OFF'
     else
         USE_LIBCPP='ON'
@@ -438,6 +480,7 @@ cmake_args=(
     -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}"
     ${CMAKE_USE_CCACHE_CXX:+"${CMAKE_USE_CCACHE_CXX}"}
     ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"}
+    -DUBSAN_IGNORELIST="${UBSAN_IGNORELIST}"
     -DENABLE_PCH="${ENABLE_PCH}"
     -DENABLE_BE_UT_PCH="${ENABLE_BE_UT_PCH:-OFF}"
     -DENABLE_BE_UT_UNITY="${ENABLE_BE_UT_UNITY:-ON}"
@@ -445,6 +488,8 @@ cmake_args=(
     -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}"
     -DDORIS_JAVA_HOME="${JAVA_HOME}"
     -DBUILD_AZURE="${BUILD_AZURE}"
+    ${ENABLE_SPLIT_DWARF:+"-DENABLE_SPLIT_DWARF=${ENABLE_SPLIT_DWARF}"}
+    ${DORIS_LINKER:+"-DDORIS_LINKER=${DORIS_LINKER}"}
     "${BE_EXTRA_CMAKE_ARGS[@]}"
     "${COMPILE_BENCH_CMAKE_ARGS[@]}"
     "${DORIS_HOME}/be"
@@ -481,11 +526,6 @@ if [[ "${COMPILE_BENCH}" -eq 0 && -s "${configure_stamp}" ]] &&
     [[ "$(configure_fingerprint)" == "$(<"${configure_stamp}")" ]]; then
     echo "Reusing BE UT CMake configuration"
     bash "${DORIS_HOME}/build-support/check-build-hygiene.sh"
-    # The CMake configure step runs this Makefile before collecting generated
-    # sources. Keep it up to date when schema inputs change between invocations.
-    if ! make -C "${DORIS_HOME}/gensrc" && [[ "${TARGET_SYSTEM}" != Darwin ]]; then
-        exit 1
-    fi
 else
     rm -f "${configure_stamp}"
     if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
@@ -619,8 +659,17 @@ touch "${UT_TMP_DIR}/tmp_file"
 LIB_DIR="${DORIS_TEST_BINARY_DIR}/lib/"
 rm -rf "${LIB_DIR}"
 mkdir "${LIB_DIR}"
-if [[ -d "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" ]]; then
+if [[ -d "${DORIS_HOME}/output/be/lib/hadoop_hdfs" ]]; then
+    cp -r "${DORIS_HOME}/output/be/lib/hadoop_hdfs" "${LIB_DIR}/hadoop_hdfs"
+elif [[ -d "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" ]]; then
     cp -r "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" "${LIB_DIR}/hadoop_hdfs"
+else
+    for hdfs_src_dist in "${DORIS_THIRDPARTY}/src"/doris-thirdparty-hadoop-*/hadoop-dist/target/hadoop-libhdfs-*; do
+        if [[ -d "${hdfs_src_dist}" ]]; then
+            cp -r "${hdfs_src_dist}" "${LIB_DIR}/hadoop_hdfs"
+            break
+        fi
+    done
 fi
 if [[ -f "${DORIS_HOME}/output/be/lib/java-udf-jar-with-dependencies.jar" ]]; then
     cp "${DORIS_HOME}/output/be/lib/java-udf-jar-with-dependencies.jar" "${LIB_DIR}/"
@@ -723,10 +772,16 @@ export LIBHDFS_OPTS="${final_java_opt}"
 export ORC_EXAMPLE_DIR="${DORIS_HOME}/contrib/apache-orc/examples"
 
 # set asan and ubsan env to generate core file
+TSAN_SUPPR_OPT=""
+if [[ -f "${DORIS_HOME}/conf/tsan_suppr.conf" ]]; then
+    TSAN_SUPPR_OPT=":suppressions=${DORIS_HOME}/conf/tsan_suppr.conf"
+fi
 export DORIS_HOME="${DORIS_TEST_BINARY_DIR}/"
 ## detect_container_overflow=0, https://github.com/google/sanitizers/issues/193
 export ASAN_OPTIONS=symbolize=1:abort_on_error=1:disable_coredump=0:unmap_shadow_on_exit=1:detect_container_overflow=0:check_malloc_usable_size=0
 export UBSAN_OPTIONS=print_stacktrace=1
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=1:poison_in_dtor=1}"
+export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
 export JAVA_OPTS="-Xmx1024m -DlogPath=${DORIS_HOME}/log/jni.log -Xloggc:${DORIS_HOME}/log/be.gc.log.${CUR_DATE} -Dsun.java.command=DorisBE -XX:-CriticalJNINatives -DJDBC_MIN_POOL=1 -DJDBC_MAX_POOL=100 -DJDBC_MAX_IDLE_TIME=300000"
 
 # A saved reference binary keeps benchmark comparisons independent of relinking.

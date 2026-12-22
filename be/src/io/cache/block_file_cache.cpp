@@ -3393,6 +3393,11 @@ template void BlockFileCache::remove(FileBlockSPtr file_block,
                                      std::lock_guard<std::mutex>& cache_lock,
                                      std::lock_guard<std::mutex>& block_lock, bool sync);
 
+// The unit tests call it. An optimized build may inline every call in this file, and without this
+// there would be no copy to link with. A TSAN build with coverage does so.
+template FileBlockCell* BlockFileCache::get_cell(const UInt128Wrapper& hash, size_t offset,
+                                                 std::lock_guard<std::mutex>& cache_lock);
+
 Status BlockFileCache::report_file_cache_inconsistency(std::vector<std::string>& results) {
     InconsistencyContext inconsistency_context;
     RETURN_IF_ERROR(check_file_cache_consistency(inconsistency_context));

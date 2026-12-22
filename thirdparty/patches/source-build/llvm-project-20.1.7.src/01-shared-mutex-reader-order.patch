@@ -1,0 +1,45 @@
+--- a/libcxx/include/shared_mutex
++++ b/libcxx/include/shared_mutex
+@@ -292,11 +292,12 @@
+ template <class _Clock, class _Duration>
+ bool shared_timed_mutex::try_lock_shared_until(const chrono::time_point<_Clock, _Duration>& __abs_time) {
+   unique_lock<mutex> __lk(__base_.__mut_);
+-  if ((__base_.__state_ & __base_.__write_entered_) ||
++  // Doris: only a writer that owns the lock makes a reader wait, as in src/shared_mutex.cpp.
++  if (__base_.__state_ == __base_.__write_entered_ ||
+       (__base_.__state_ & __base_.__n_readers_) == __base_.__n_readers_) {
+     while (true) {
+       cv_status __status = __base_.__gate1_.wait_until(__lk, __abs_time);
+-      if ((__base_.__state_ & __base_.__write_entered_) == 0 &&
++      if (__base_.__state_ != __base_.__write_entered_ &&
+           (__base_.__state_ & __base_.__n_readers_) < __base_.__n_readers_)
+         break;
+       if (__status == cv_status::timeout)
+--- a/libcxx/src/shared_mutex.cpp
++++ b/libcxx/src/shared_mutex.cpp
+@@ -47,9 +47,15 @@
+ 
+ // Shared ownership
+ 
++// Doris: a reader waits only while a writer owns the lock (__state_ == __write_entered_), not while a
++// writer waits for other readers to leave. glibc's pthread_rwlock_t, and so libstdc++'s
++// std::shared_mutex, lets readers in like this, and Doris relies on it: some code takes a shared lock
++// twice in one thread, which with the upstream order deadlocks when a writer arrives in between.
++// shared_timed_mutex::try_lock_shared_until() in <shared_mutex> has the same change.
++
+ void __shared_mutex_base::lock_shared() {
+   unique_lock<mutex> lk(__mut_);
+-  while ((__state_ & __write_entered_) || (__state_ & __n_readers_) == __n_readers_)
++  while (__state_ == __write_entered_ || (__state_ & __n_readers_) == __n_readers_)
+     __gate1_.wait(lk);
+   unsigned num_readers = (__state_ & __n_readers_) + 1;
+   __state_ &= ~__n_readers_;
+@@ -59,7 +65,7 @@
+ bool __shared_mutex_base::try_lock_shared() {
+   unique_lock<mutex> lk(__mut_);
+   unsigned num_readers = __state_ & __n_readers_;
+-  if (!(__state_ & __write_entered_) && num_readers != __n_readers_) {
++  if (__state_ != __write_entered_ && num_readers != __n_readers_) {
+     ++num_readers;
+     __state_ &= ~__n_readers_;
+     __state_ |= num_readers;

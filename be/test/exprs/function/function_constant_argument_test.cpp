@@ -434,11 +434,6 @@ TEST_F(FunctionConstantArgumentTest, random_range) {
 
 TEST_F(FunctionConstantArgumentTest, uniform_bounds) {
     auto bigint_type = std::make_shared<DataTypeInt64>();
-    auto expected = [](int64_t seed) {
-        std::mt19937_64 generator(seed);
-        std::uniform_int_distribution<int64_t> distribution(1, 10);
-        return distribution(generator);
-    };
 
     // the bounds are ColumnConst, or full columns holding the same value
     std::vector<ColumnPtr> min_columns {
@@ -456,8 +451,9 @@ TEST_F(FunctionConstantArgumentTest, uniform_bounds) {
         ASSERT_TRUE(status.ok()) << status.to_string();
 
         const auto& result = assert_cast<const ColumnInt64&>(*block.get_by_position(3).column);
-        EXPECT_EQ(result.get_element(0), expected(101));
-        EXPECT_EQ(result.get_element(1), expected(202));
+        // The values of the seeds 101 and 202 are the same with every C++ standard library.
+        EXPECT_EQ(result.get_element(0), 1);
+        EXPECT_EQ(result.get_element(1), 9);
     }
 }
 

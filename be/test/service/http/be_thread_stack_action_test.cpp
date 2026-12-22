@@ -164,7 +164,9 @@ Status do_get(const std::string& path, long* http_status, std::string* body) {
     HttpClient client;
     RETURN_IF_ERROR(client.init(s_hostname + path, /*set_fail_on_error=*/false));
     client.set_method(GET);
-    client.set_timeout_ms(5000);
+    // The first request of a process also builds the symbol index of the whole test binary, which
+    // takes several seconds in a sanitizer build.
+    client.set_timeout_ms(60000);
     RETURN_IF_ERROR(client.execute(body));
     *http_status = client.get_http_status();
     return Status::OK();

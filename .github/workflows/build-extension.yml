@@ -40,22 +40,12 @@ jobs:
           distribution: adopt
           java-version: '17'
 
-      - name: Setup thrift
+      - name: Setup host codegen tools from source
         run: |
-          pushd thirdparty
-          branch="${{ github.base_ref }}"
-          if [[ -z "${branch}" ]] || [[ "${branch}" == 'master' || "${branch}" == 'branch-4.1'|| "${branch}" == 'branch-4.0' || "${branch}" == 'branch-3.0' || "${branch}" == 'branch-2.1' ]]; then
-            curl -L https://github.com/apache/doris-thirdparty/releases/download/automation/doris-thirdparty-prebuilt-linux-x86_64.tar.xz \
-              -o doris-thirdparty-prebuilt-linux-x86_64.tar.xz
-          else
-            curl -L "https://github.com/apache/doris-thirdparty/releases/download/automation-${branch/branch-/}/doris-thirdparty-prebuilt-linux-x86_64.tar.xz" \
-              -o doris-thirdparty-prebuilt-linux-x86_64.tar.xz
-          fi
-          tar -xvf doris-thirdparty-prebuilt-linux-x86_64.tar.xz
-          popd
-          export PATH="${DEFAULT_DIR}/ldb-toolchain/bin/:$(pwd)/thirdparty/installed/bin/:${PATH}"
-          
-          thrift --version
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          bash thirdparty/download-thirdparty.sh --ensure-host-tools
+          bash thirdparty/build-host-tools.sh -j "$(nproc)"
+          "$(pwd)/thirdparty/build_host/bin/thrift" --version
 
       - name: Build cdc client
         run: |
@@ -73,6 +63,12 @@ jobs:
         with:
           distribution: adopt
           java-version: '17'
+
+      - name: Setup host codegen tools from source
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          bash thirdparty/download-thirdparty.sh --ensure-host-tools
+          bash thirdparty/build-host-tools.sh -j "$(nproc)"
 
       - name: Run cdc client integration tests
         run: |

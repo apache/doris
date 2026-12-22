@@ -46,13 +46,11 @@ the unit-test tree.
 To regenerate manually:
 
 ```bash
-# 1. thirdparty fetches + stages the UTF-8 IPADIC source into
-#    ${DORIS_THIRDPARTY}/installed/share/mecab-ipadic-2.7.0-20250920
-sh thirdparty/build-thirdparty.sh mecab_ipadic
-
-# 2. run the target in a real (non-test) build tree, e.g. the one sh build.sh
-#    creates under be/build_<BUILD_TYPE> (build_Release by default)
-ninja -C be/build_Release kuromoji_dict
+# Run the target in a real (non-test) build tree, e.g. the one sh build.sh
+# creates under build_<BUILD_TYPE> (build_Release by default). Its configure step
+# stages the UTF-8 IPADIC source from thirdparty/src into
+# build_Release/thirdparty/installed/share/mecab-ipadic-2.7.0-20250920
+ninja -C build_Release kuromoji_dict
 ```
 
 Override the source dir with `-DKUROMOJI_IPADIC_SRC=<path>` at CMake configure

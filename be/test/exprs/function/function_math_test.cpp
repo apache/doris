@@ -805,15 +805,10 @@ TEST(MathFunctionTest, uniform_mixed_const_probe_test) {
     ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
 
     const auto& result_column = assert_cast<const ColumnInt64&>(*block.get_by_position(3).column);
-    auto expected_uniform = [](int64_t seed) {
-        std::mt19937_64 generator(seed);
-        std::uniform_int_distribution<int64_t> distribution(1, 10);
-        return distribution(generator);
-    };
-
-    EXPECT_EQ(result_column.get_element(0), expected_uniform(101));
-    EXPECT_EQ(result_column.get_element(1), expected_uniform(202));
-    EXPECT_EQ(result_column.get_element(2), expected_uniform(303));
+    // The same seed gives the same result with every C++ standard library.
+    EXPECT_EQ(result_column.get_element(0), 1);
+    EXPECT_EQ(result_column.get_element(1), 9);
+    EXPECT_EQ(result_column.get_element(2), 2);
 }
 
 TEST(MathFunctionTest, conv_test) {
@@ -1668,21 +1663,17 @@ TEST(MathFunctionTest, uniform_nullable_seed_and_bounds_test) {
         Status st = run_uniform(block, nullable_int64_type);
         ASSERT_TRUE(st.ok()) << st.to_string();
 
-        auto expected = [](int64_t seed) {
-            std::mt19937_64 generator(seed);
-            std::uniform_int_distribution<int64_t> distribution(1, 10);
-            return distribution(generator);
-        };
         const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
         EXPECT_EQ(res.get_null_map_column_ptr().get(),
                   block.get_by_position(2).get_nullable_null_map_column().get());
         const auto& res_data = assert_cast<const ColumnInt64&>(res.get_nested_column()).get_data();
         EXPECT_FALSE(res.is_null_at(0));
-        EXPECT_EQ(res_data[0], expected(101));
+        // Fixed values: a seed must give the same result with every C++ standard library.
+        EXPECT_EQ(res_data[0], 1);
         EXPECT_TRUE(res.is_null_at(1));
         EXPECT_EQ(res_data[1], 0);
         EXPECT_FALSE(res.is_null_at(2));
-        EXPECT_EQ(res_data[2], expected(303));
+        EXPECT_EQ(res_data[2], 2);
         EXPECT_EQ(assert_cast<const ColumnInt64&>(*seed_nested).get_data()[1], 999999);
     }
 

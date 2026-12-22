@@ -80,14 +80,14 @@ def main():
                     for cpu in cpus}
         if len(cpus) != 8 or len(topology) != 8:
             raise ValueError("Select exactly eight distinct physical cores")
-        cache = (repo / "be/build_RELEASE/CMakeCache.txt").read_text()
+        cache = (repo / "build_RELEASE/CMakeCache.txt").read_text()
         if "CMAKE_BUILD_TYPE:STRING=RELEASE" not in cache.upper():
             raise RuntimeError("A Release build is required for performance measurements")
         binary = repo / "output/be/lib/doris_be"
         running = Path(f"/proc/{processes['be']}/exe")
         if not os.path.samefile(binary, running):
             raise RuntimeError("Running BE differs from the worktree output binary")
-        release_binary = repo / "be/build_RELEASE/src/service/doris_be"
+        release_binary = repo / "build_RELEASE/be/src/service/doris_be"
         with release_binary.open("rb") as built, binary.open("rb") as installed:
             if hashlib.file_digest(built, "sha256").digest() != hashlib.file_digest(installed, "sha256").digest():
                 raise RuntimeError("Installed BE does not match the Release build")

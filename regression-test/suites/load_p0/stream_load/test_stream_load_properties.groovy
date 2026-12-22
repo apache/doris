@@ -1089,7 +1089,7 @@ suite("test_stream_load_properties", "p0") {
                     log.info("Stream load result: ${result}".toString())
                     def json = parseJson(result)
                     assertEquals("fail", json.Status.toLowerCase())
-                    assertEquals("[INVALID_ARGUMENT]Invalid mem limit format, stoll", json.Message)
+                    assertTrue(json.Message.startsWith("[INVALID_ARGUMENT]Invalid mem limit format, stoll"), json.Message)
                 }
             }
             i++

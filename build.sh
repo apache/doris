@@ -30,11 +30,7 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 export DORIS_HOME="${ROOT}"
-if [[ -z "${DORIS_THIRDPARTY}" ]]; then
-    export DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
-fi
-export TP_INCLUDE_DIR="${DORIS_THIRDPARTY}/installed/include"
-export TP_LIB_DIR="${DORIS_THIRDPARTY}/installed/lib"
+USER_SET_ENABLE_PCH="${ENABLE_PCH:-}"
 HADOOP_DEPS_NAME="hadoop-deps"
 . "${DORIS_HOME}/env.sh"
 
@@ -73,14 +69,27 @@ Usage: $0 <options>
      --exclude-cos-dependencies exclude all Tencent Cloud COS dependencies and the fe-filesystem-cos
                                 module; nothing from Tencent COS is resolved, compiled, or bundled.
      --clean                    clean and build target
+     --release                  set BUILD_TYPE=Release (Doris -O3, thirdparty -O3). Default.
+     --debug                    set BUILD_TYPE=Debug (Doris -O0/-Og, thirdparty -O2 -g).
+     --asan                     set BUILD_TYPE=ASAN (AddressSanitizer + UBSan on Doris, ASan on thirdparty).
+     --lsan                     set BUILD_TYPE=LSAN (LeakSanitizer on Doris and thirdparty).
+     --ubsan                    set BUILD_TYPE=UBSAN (UndefinedBehaviorSanitizer on Doris).
+     --tsan                     set BUILD_TYPE=TSAN (ThreadSanitizer + instrumented libc++).
+     --msan                     set BUILD_TYPE=MSAN (MemorySanitizer + instrumented libc++).
      --compile-bench            BE compile-speed benchmark: cold, cache-free BE-only build
                                 (fresh dedicated build dir, ccache disabled) with a per-phase
                                 and per-file timing report. Implies --be; FE/cloud/java
                                 extensions/packaging are skipped. For build speed analysis only.
+     --target                   cross-compile C++ targets (BE/Cloud): linux-aarch64 or darwin-arm64.
      --output                   specify the output directory
      -j                         build Backend parallel
 
   Environment variables:
+    BUILD_TYPE                  Build mode: Release (default), Debug, ASAN, LSAN, UBSAN, TSAN, MSAN.
+    DORIS_CROSS_TARGET          Cross-compilation target (linux-aarch64 or darwin-arm64). Same as --target.
+    DORIS_LINUX_AARCH64_SYSROOT Target sysroot path when cross-compiling with --target linux-aarch64.
+    DORIS_MACOS_SDK_PATH        Target MacOSX.sdk path when cross-compiling with --target darwin-arm64.
+    THIRDPARTY_OPT_LEVEL        Override optimization flag for third-party libraries (e.g. -O0, -O1, -O2, -O3).
     USE_AVX2                    If the CPU does not support AVX2 instruction set, please set USE_AVX2=0. Default is ON.
     ENABLE_DYNAMIC_ARCH         If set ENABLE_DYNAMIC_ARCH=ON, it will enable dynamic CPU detection in OpenBLAS. Default is ON. Can also use --enable-dynamic-arch flag.
     ARM_MARCH                   Specify the ARM architecture instruction set. Default is armv8-a+crc.
@@ -135,16 +144,33 @@ clean_gensrc() {
     popd
 }
 
+resolve_cmake_build_dir() {
+    local mode="${BUILD_TYPE:-Release}"
+    if [[ "${CROSS_COMPILE:-0}" -eq 1 && -n "${CROSS_TARGET:-}" ]]; then
+        echo "${DORIS_HOME}/build_${CROSS_TARGET//-/_}_${mode}"
+    else
+        echo "${DORIS_HOME}/build_${mode}"
+    fi
+}
+
 clean_be() {
     pushd "${DORIS_HOME}"
 
     # "build.sh --clean" just cleans and exits, however CMAKE_BUILD_DIR is set
     # while building be.
     CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
-    CMAKE_BUILD_DIR="${DORIS_HOME}/be/build_${CMAKE_BUILD_TYPE}"
-
-    rm -rf "${CMAKE_BUILD_DIR}"
+    rm -rf "$(resolve_cmake_build_dir)"
+    rm -rf "${DORIS_HOME}/be/build_${CMAKE_BUILD_TYPE}"
     rm -rf "${DORIS_HOME}/be/output"
+    popd
+}
+
+clean_cloud() {
+    pushd "${DORIS_HOME}"
+    CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
+    rm -rf "$(resolve_cmake_build_dir)"
+    rm -rf "${DORIS_HOME}/cloud/build_${CMAKE_BUILD_TYPE}"
+    rm -rf "${DORIS_HOME}/cloud/output"
     popd
 }
 
@@ -278,9 +304,17 @@ if ! OPTS="$(getopt \
     -l 'exclude-obs-dependencies' \
     -l 'exclude-cos-dependencies' \
     -l 'clean' \
+    -l 'release' \
+    -l 'debug' \
+    -l 'asan' \
+    -l 'lsan' \
+    -l 'ubsan' \
+    -l 'tsan' \
+    -l 'msan' \
     -l 'compile-bench' \
     -l 'coverage' \
     -l 'help' \
+    -l 'target:' \
     -l 'output:' \
     -o 'hj:' \
     -- "$@")"; then
@@ -312,6 +346,9 @@ PARAMETER_FLAG=0
 DENABLE_CLANG_COVERAGE='OFF'
 BUILD_AZURE='ON'
 BUILD_UI=1
+CROSS_TARGET="${DORIS_CROSS_TARGET:-}"
+CROSS_COMPILE=0
+CROSS_TOOLCHAIN_FILE=''
 if [[ "$#" == 1 ]]; then
     # default
     BUILD_FE=1
@@ -413,12 +450,42 @@ else
             CLEAN=1
             shift
             ;;
+        --release)
+            BUILD_TYPE='Release'
+            shift
+            ;;
+        --debug)
+            BUILD_TYPE='Debug'
+            shift
+            ;;
+        --asan)
+            BUILD_TYPE='ASAN'
+            shift
+            ;;
+        --lsan)
+            BUILD_TYPE='LSAN'
+            shift
+            ;;
+        --ubsan)
+            BUILD_TYPE='UBSAN'
+            shift
+            ;;
+        --tsan)
+            BUILD_TYPE='TSAN'
+            shift
+            ;;
+        --msan)
+            BUILD_TYPE='MSAN'
+            shift
+            ;;
         --compile-bench)
             COMPILE_BENCH=1
             shift
             ;;
         --coverage)
             DENABLE_CLANG_COVERAGE='ON'
+            unset CCACHE_NOHASHDIR
+            export CCACHE_HASHDIR=true
             shift
             ;;
         -h)
@@ -436,6 +503,10 @@ else
             ;;
         --output)
             DORIS_OUTPUT="$2"
+            shift 2
+            ;;
+        --target)
+            CROSS_TARGET="$2"
             shift 2
             ;;
         --be-extension-ignore)
@@ -472,50 +543,65 @@ if [[ "${HELP}" -eq 1 ]]; then
     usage
 fi
 
+if [[ -n "${CROSS_TARGET}" ]]; then
+    case "${CROSS_TARGET}" in
+    linux-aarch64 | linux-arm64 | aarch64-linux-gnu | aarch64-unknown-linux-gnu)
+        CROSS_TARGET='linux-aarch64'
+        TARGET_SYSTEM='Linux'
+        TARGET_ARCH='aarch64'
+        CROSS_TOOLCHAIN_FILE="${DORIS_HOME}/cmake/toolchains/linux-aarch64.cmake"
+        ;;
+    darwin-arm64 | macos-arm64 | darwin-aarch64 | arm64-apple-darwin* | aarch64-apple-darwin)
+        CROSS_TARGET='darwin-arm64'
+        TARGET_SYSTEM='Darwin'
+        TARGET_ARCH='arm64'
+        CROSS_TOOLCHAIN_FILE="${DORIS_HOME}/cmake/toolchains/darwin-arm64.cmake"
+        ;;
+    *)
+        echo "Error: Unsupported --target '${CROSS_TARGET}'. Supported targets: linux-aarch64, darwin-arm64."
+        exit 1
+        ;;
+    esac
+    host_arch_norm="$(uname -m)"
+    if [[ "${host_arch_norm}" == 'arm64' && "${TARGET_SYSTEM}" == 'Linux' ]]; then
+        host_arch_norm='aarch64'
+    fi
+    if [[ "$(uname -s)" != "${TARGET_SYSTEM}" || "${host_arch_norm}" != "${TARGET_ARCH}" ]]; then
+        CROSS_COMPILE=1
+    fi
+    export DORIS_TARGET_OS="${TARGET_SYSTEM}"
+    export DORIS_TARGET_ARCH="${TARGET_ARCH}"
+    echo "Cross-compilation target: ${CROSS_TARGET} (OS=${TARGET_SYSTEM}, ARCH=${TARGET_ARCH}, CROSS_COMPILE=${CROSS_COMPILE})"
+fi
+
 if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then
     clean_gensrc
     clean_be
+    clean_cloud
     clean_fe
     exit 0
 fi
 
-# build thirdparty libraries if necessary. check last thirdparty lib installation
-if [[ "${TARGET_SYSTEM}" == 'Darwin' ]]; then
-    LAST_THIRDPARTY_LIB='libbrotlienc.a'
-else
-    LAST_THIRDPARTY_LIB='hadoop_hdfs_3_4/native/libhdfs.a'
-fi
+# Pure-source thirdparty build preparation:
+# 1. Ensure thirdparty/src is unpacked and patched via download-thirdparty.sh.
+# 2. Build uninstrumented host codegen tools (protoc, thrift, grpc_cpp_plugin,
+#    ragel, and optional libadbc_driver_jni) into thirdparty/build_host.
+# All target C/C++ thirdparty libraries are compiled from source directly inside
+# the unified CMake + Ninja graph for BE/Cloud/UT.
+DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure
+echo "Ensuring host codegen tools in ${DORIS_THIRDPARTY}/build_host ..."
+bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" -j "${PARALLEL}" >/dev/null
 
-# Old installs can contain the sentinel but predate Paimon or Avro. Rebuild the whole
-# dependency set so Lance and Paimon also use the same selected Rust toolchain.
-# An interrupted header/archive publication must be repaired before either file is reused.
-# Only native BE/benchmark targets link Avro; an FE-only build can reuse a pre-Avro install.
-if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
-      ! -f "${DORIS_THIRDPARTY}/installed/lib64/liblance_c.a" ||
-      ( ( "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ) &&
-        ( ! -s "${DORIS_THIRDPARTY}/installed/lib/libavrocpp_s.a" ||
-          ! -s "${DORIS_THIRDPARTY}/installed/include/avro/Generic.hh" ) ) ||
-      ! -f "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
-      ! -f "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
-      ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
-      ! -s "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
-      -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]]; then
-    # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
-    if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
-        echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
-        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree." >&2
-        exit 1
-    fi
-    echo "Thirdparty libraries need to be build ..."
-    # need remove all installed pkgs because some lib like lz4 will throw error if its lib alreay exists
-    rm -rf "${DORIS_THIRDPARTY}/installed"
-
-    if [[ "${CLEAN}" -eq 0 ]]; then
-        bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}"
-    else
-        bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" --clean
-    fi
-fi
+stage_webroot() {
+    local dest_dir="$1"
+    local tp_src="${DORIS_THIRDPARTY}/src"
+    mkdir -p "${dest_dir}"
+    cp -r -p "${tp_src}/DataTables-1.12.1" "${dest_dir}/"
+    cp -r -p "${tp_src}/Bootstrap-3.3.7" "${dest_dir}/"
+    cp -r -p "${tp_src}/jQuery-3.6.0" "${dest_dir}/"
+    cp -p "${tp_src}/bootstrap-table.min.js" "${dest_dir}/Bootstrap-3.3.7/js/"
+    cp -p "${tp_src}/bootstrap-table.min.css" "${dest_dir}/Bootstrap-3.3.7/css/"
+}
 
 update_submodule() {
     local submodule_path=$1
@@ -556,16 +642,9 @@ update_submodule() {
 if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_CLOUD} -eq 0 ]]; then
     clean_gensrc
     clean_be
+    clean_cloud
     clean_fe
     exit 0
-fi
-
-if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]]; then
-    MECAB_IPADIC_DIR="${DORIS_THIRDPARTY}/installed/share/mecab-ipadic-2.7.0-20250920"
-    if [[ ! -d "${MECAB_IPADIC_DIR}" ]]; then
-        echo "Staging mecab-ipadic (kuromoji dictionary source) into thirdparty ..."
-        bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" mecab_ipadic
-    fi
 fi
 
 if [[ -z "${GLIBC_COMPATIBILITY}" ]]; then
@@ -582,7 +661,7 @@ if [[ -z "${ARM_MARCH}" ]]; then
     ARM_MARCH='armv8-a+crc'
 fi
 if [[ -z "${USE_LIBCPP}" ]]; then
-    if [[ "${TARGET_SYSTEM}" != 'Darwin' ]]; then
+    if [[ "${DORIS_TOOLCHAIN:-clang}" == 'gcc' ]]; then
         USE_LIBCPP='OFF'
     else
         USE_LIBCPP='ON'
@@ -592,15 +671,33 @@ if [[ -z "${STRIP_DEBUG_INFO}" ]]; then
     STRIP_DEBUG_INFO='OFF'
 fi
 BUILD_TYPE_LOWWER=$(echo "${BUILD_TYPE}" | tr '[:upper:]' '[:lower:]')
-if [[ "${BUILD_TYPE_LOWWER}" == "asan" ]]; then
+case "${BUILD_TYPE_LOWWER}" in
+tsan | msan)
+    DENABLE_CLANG_COVERAGE='OFF'
+    ;;
+esac
+case "${BUILD_TYPE_LOWWER}" in
+asan | asan_ut | lsan | tsan | msan)
     USE_JEMALLOC='OFF'
-elif [[ -z "${USE_JEMALLOC}" ]]; then
-    if [[ "${TARGET_SYSTEM}" != 'Darwin' ]]; then
-        USE_JEMALLOC='ON'
-    else
-        USE_JEMALLOC='OFF'
+    ;;
+*)
+    if [[ -z "${USE_JEMALLOC}" ]]; then
+        if [[ "${TARGET_SYSTEM}" != 'Darwin' ]]; then
+            USE_JEMALLOC='ON'
+        else
+            USE_JEMALLOC='OFF'
+        fi
     fi
-fi
+    ;;
+esac
+case "${BUILD_TYPE_LOWWER}" in
+asan | asan_ut | lsan | ubsan | tsan | msan)
+    if [[ -z "${USER_SET_ENABLE_PCH}" ]]; then
+        ENABLE_PCH='OFF'
+        export CCACHE_NOPCH_EXTSUM=true
+    fi
+    ;;
+esac
 
 if [[ -z "${USE_BTHREAD_SCANNER}" ]]; then
     USE_BTHREAD_SCANNER='OFF'
@@ -690,7 +787,7 @@ fi
 # that cannot start one has no HDFS either; and the C++ build never survived the missing JDK in
 # the first place, so what the fallback produced was a warning followed by an unrelated-looking
 # compile or link error some minutes later. Checked up front and fatal instead.
-if [[ "${BUILD_BE}" -eq 1 && "${TARGET_SYSTEM}" == 'Darwin' ]]; then
+if [[ "${CROSS_COMPILE}" -eq 0 && "${BUILD_BE}" -eq 1 && "${TARGET_SYSTEM}" == 'Darwin' ]]; then
     if [[ -z "${JAVA_HOME}" ]]; then
         CAUSE='the environment variable JAVA_HOME is not set'
     else
@@ -750,6 +847,9 @@ if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
 fi
 
 echo "Get params:
+    BUILD_TYPE                          -- ${BUILD_TYPE:-Release}
+    CROSS_TARGET                        -- ${CROSS_TARGET:-native}
+    THIRDPARTY_OPT_LEVEL                -- ${THIRDPARTY_OPT_LEVEL:-default}
     BUILD_FE                            -- ${BUILD_FE}
     BUILD_BE                            -- ${BUILD_BE}
     BUILD_CLOUD                         -- ${BUILD_CLOUD}
@@ -795,16 +895,11 @@ FEAT+=($([[ ${BUILD_BE_JAVA_EXTENSIONS} -eq 1 ]] && echo "+BE_JAVA_EXTENSIONS" |
 export DORIS_FEATURE_LIST=$(IFS=','; echo "${FEAT[*]}")
 echo "Feature List: ${DORIS_FEATURE_LIST}"
 
-# Clean and build generated code
+# Clean any stale generated code when --clean is requested. C++ gensrc targets
+# now live inside each CMake build tree's gensrc/ subdirectory and run in Ninja;
+# FE Maven modules invoke host thrift/protoc and gen_build_version.sh directly.
 if [[ "${CLEAN}" -eq 1 ]]; then
     clean_gensrc
-fi
-if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-    compile_bench_phase_begin "gensrc"
-fi
-bash "${DORIS_HOME}"/generated-source.sh noclean
-if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-    compile_bench_phase_end
 fi
 
 # Assesmble FE modules
@@ -951,63 +1046,30 @@ FE_MODULES="$(
     echo "${modules[*]}"
 )"
 
-# Clean and build Backend
-if [[ "${BUILD_BE}" -eq 1 ]]; then
-
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_begin "contrib_submodules"
-    fi
+# Clean and build Backend and/or Cloud in one shared root CMake + Ninja graph
+# (except --compile-bench, which keeps its dedicated cold standalone BE build dir).
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_begin "contrib_submodules"
     update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
     update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
     update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
     update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
     update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
     update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_end
-    fi
-    if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/version.h" ]]; then
-        rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/version.h"
-    fi
+    compile_bench_phase_end
+
     CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
-    echo "Build Backend: ${CMAKE_BUILD_TYPE}"
-    CMAKE_BUILD_DIR="${DORIS_HOME}/be/build_${CMAKE_BUILD_TYPE}"
-    if [[ "${CLEAN}" -eq 1 ]]; then
-        clean_be
-    fi
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        # Dedicated always-cold build dir: no reused objects, no reused CMake
-        # cache, and the developer's normal build dir stays untouched.
-        CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
-        echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
-        rm -rf "${CMAKE_BUILD_DIR}"
-    fi
+    CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
+    echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
+    rm -rf "${CMAKE_BUILD_DIR}"
     MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
-
-    if [[ -z "${BUILD_FS_BENCHMARK}" ]]; then
-        BUILD_FS_BENCHMARK=OFF
-    fi
-
-    if [[ -z "${BUILD_TASK_EXECUTOR_SIMULATOR}" ]]; then
-        BUILD_TASK_EXECUTOR_SIMULATOR=OFF
-    fi
-
-    if [[ -z "${BUILD_FILE_CACHE_LRU_TOOL}" ]]; then
-        BUILD_FILE_CACHE_LRU_TOOL=OFF
-    fi
-
-    echo "-- Make program: ${MAKE_PROGRAM}"
-    echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
-    echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
-    echo "-- Build fs benchmark tool: ${BUILD_FS_BENCHMARK}"
-    echo "-- Build task executor simulator: ${BUILD_TASK_EXECUTOR_SIMULATOR}"
-    echo "-- Build file cache lru tool: ${BUILD_FILE_CACHE_LRU_TOOL}"
+    BUILD_FS_BENCHMARK="${BUILD_FS_BENCHMARK:-OFF}"
+    BUILD_TASK_EXECUTOR_SIMULATOR="${BUILD_TASK_EXECUTOR_SIMULATOR:-OFF}"
+    BUILD_FILE_CACHE_LRU_TOOL="${BUILD_FILE_CACHE_LRU_TOOL:-OFF}"
 
     mkdir -p "${CMAKE_BUILD_DIR}"
     cd "${CMAKE_BUILD_DIR}"
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_begin "cmake_configure"
-    fi
+    compile_bench_phase_begin "cmake_configure"
     "${CMAKE_CMD}" -G "${GENERATOR}" \
         -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -1036,76 +1098,155 @@ if [[ "${BUILD_BE}" -eq 1 ]]; then
         -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}" \
         -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
         -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}" \
-        -DDORIS_JAVA_HOME="${JAVA_HOME}" \
         -DBUILD_AZURE="${BUILD_AZURE}" \
         -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
         -DFAISS_ENABLE_GPU="${FAISS_ENABLE_GPU:-OFF}" \
         "${BE_EXTRA_CMAKE_ARGS[@]}" \
         "${COMPILE_BENCH_CMAKE_ARGS[@]}" \
         "${DORIS_HOME}/be"
+    compile_bench_phase_end
 
-    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
-        compile_bench_phase_end
+    compile_bench_phase_begin "build"
+    set +e
+    "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    compile_bench_build_rc=$?
+    set -e
+    compile_bench_phase_end
 
-        compile_bench_phase_begin "build"
-        set +e
-        "${BUILD_SYSTEM}" -j "${PARALLEL}"
-        compile_bench_build_rc=$?
-        set -e
-        compile_bench_phase_end
-
-        # Generate the timing report even for a failed build, then stop:
-        # install/packaging is out of scope for a compile benchmark.
-        compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
-        exit "${compile_bench_build_rc}"
+    # Generate the timing report even for a failed build, then stop:
+    # install/packaging is out of scope for a compile benchmark.
+    compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
+    exit "${compile_bench_build_rc}"
+elif [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
+    if [[ "${BUILD_BE}" -eq 1 ]]; then
+        update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
+        update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
+        update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
+        update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
+        update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
+        update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
     fi
 
-    if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
-        "${BUILD_SYSTEM}" -j "${PARALLEL}"
-        "${BUILD_SYSTEM}" install
-    fi
-
-    cd "${DORIS_HOME}"
-fi
-
-# Clean and build cloud
-if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
-    if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h" ]]; then
-        rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h"
-    fi
     CMAKE_BUILD_TYPE="${BUILD_TYPE:-Release}"
-    echo "Build Cloud: ${CMAKE_BUILD_TYPE}"
-    CMAKE_BUILD_DIR="${DORIS_HOME}/cloud/build_${CMAKE_BUILD_TYPE}"
+    CMAKE_BUILD_DIR="$(resolve_cmake_build_dir)"
     if [[ "${CLEAN}" -eq 1 ]]; then
-        rm -rf "${CMAKE_BUILD_DIR}"
-        echo "clean cloud"
+        if [[ "${BUILD_BE}" -eq 1 ]]; then
+            clean_be
+        fi
+        if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
+            clean_cloud
+        fi
     fi
+
+    DORIS_CMAKE_BUILD_BE=$([[ "${BUILD_BE}" -eq 1 ]] && echo "ON" || echo "OFF")
+    DORIS_CMAKE_BUILD_CLOUD=$([[ "${BUILD_CLOUD}" -eq 1 ]] && echo "ON" || echo "OFF")
+    echo "Build C++ workspace (${CMAKE_BUILD_TYPE}): BE=${DORIS_CMAKE_BUILD_BE}, CLOUD=${DORIS_CMAKE_BUILD_CLOUD}"
+
     MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
+    if [[ -z "${BUILD_FS_BENCHMARK}" ]]; then
+        BUILD_FS_BENCHMARK=OFF
+    fi
+    if [[ -z "${BUILD_TASK_EXECUTOR_SIMULATOR}" ]]; then
+        BUILD_TASK_EXECUTOR_SIMULATOR=OFF
+    fi
+    if [[ -z "${BUILD_FILE_CACHE_LRU_TOOL}" ]]; then
+        BUILD_FILE_CACHE_LRU_TOOL=OFF
+    fi
+
+    ROOT_EXTRA_CMAKE_ARGS=()
+    if [[ "${CROSS_COMPILE}" -eq 1 ]]; then
+        ROOT_EXTRA_CMAKE_ARGS+=("-DCMAKE_TOOLCHAIN_FILE=${CROSS_TOOLCHAIN_FILE}")
+        if [[ -n "${DORIS_TARGET_JAVA_HOME:-}" ]]; then
+            ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_JAVA_HOME=${DORIS_TARGET_JAVA_HOME}")
+        fi
+        if [[ "${BUILD_BE}" -eq 1 && ! -f "${DORIS_HOME}/be/dict/kuromoji/system.bin" && -z "${DORIS_HOST_KUROMOJI_BUILD_DICT:-}" ]]; then
+            for _host_kuromoji_candidate in \
+                "${DORIS_HOME}/build_Release/be/src/tools/kuromoji_build_dict" \
+                "${DORIS_THIRDPARTY}/build_host/bin/kuromoji_build_dict"; do
+                if [[ -x "${_host_kuromoji_candidate}" ]]; then
+                    ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_HOST_KUROMOJI_BUILD_DICT=${_host_kuromoji_candidate}")
+                    break
+                fi
+            done
+        fi
+    else
+        ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_JAVA_HOME=${JAVA_HOME}")
+    fi
+    for ((i = 0; i < ${#BE_EXTRA_FEATURE_KEYS[@]}; i++)); do
+        feature_name="$(feature_to_cmake_name "${BE_EXTRA_FEATURE_KEYS[i]}")"
+        ROOT_EXTRA_CMAKE_ARGS+=("-DBE_ENABLE_${feature_name}=ON")
+        ROOT_EXTRA_CMAKE_ARGS+=("-DBE_${feature_name}_MODULE_DIR=${BE_EXTRA_MODULE_PATHS[i]}")
+    done
+    for ((i = 0; i < ${#CLOUD_EXTRA_FEATURE_KEYS[@]}; i++)); do
+        feature_name="$(feature_to_cmake_name "${CLOUD_EXTRA_FEATURE_KEYS[i]}")"
+        ROOT_EXTRA_CMAKE_ARGS+=("-DCLOUD_ENABLE_${feature_name}=ON")
+        ROOT_EXTRA_CMAKE_ARGS+=("-DCLOUD_${feature_name}_MODULE_DIR=${CLOUD_EXTRA_MODULE_PATHS[i]}")
+    done
+    if [[ -n "${ENABLE_SPLIT_DWARF:-}" ]]; then
+        ROOT_EXTRA_CMAKE_ARGS+=("-DENABLE_SPLIT_DWARF=${ENABLE_SPLIT_DWARF}")
+    fi
+    if [[ -n "${DORIS_LINKER:-}" ]]; then
+        ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_LINKER=${DORIS_LINKER}")
+    fi
+    if [[ -n "${DORIS_REPRODUCIBLE_BUILD:-}" ]]; then
+        ROOT_EXTRA_CMAKE_ARGS+=("-DDORIS_REPRODUCIBLE_BUILD=${DORIS_REPRODUCIBLE_BUILD}")
+    fi
+
     echo "-- Make program: ${MAKE_PROGRAM}"
+    echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
     echo "-- Extra cxx flags: ${EXTRA_CXX_FLAGS:-}"
+    if [[ "${BUILD_BE}" -eq 1 ]]; then
+        echo "-- Build fs benchmark tool: ${BUILD_FS_BENCHMARK}"
+        echo "-- Build task executor simulator: ${BUILD_TASK_EXECUTOR_SIMULATOR}"
+        echo "-- Build file cache lru tool: ${BUILD_FILE_CACHE_LRU_TOOL}"
+    fi
+
     mkdir -p "${CMAKE_BUILD_DIR}"
     cd "${CMAKE_BUILD_DIR}"
     "${CMAKE_CMD}" -G "${GENERATOR}" \
         -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
         -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
         -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+        -DDORIS_BUILD_BE="${DORIS_CMAKE_BUILD_BE}" \
+        -DDORIS_BUILD_CLOUD="${DORIS_CMAKE_BUILD_CLOUD}" \
         -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
         -DMAKE_TEST=OFF \
-        "${CMAKE_USE_CCACHE}" \
+        -DBUILD_BENCHMARK="${BUILD_BENCHMARK}" \
+        -DBUILD_FS_BENCHMARK="${BUILD_FS_BENCHMARK}" \
+        -DBUILD_TASK_EXECUTOR_SIMULATOR="${BUILD_TASK_EXECUTOR_SIMULATOR}" \
+        -DBUILD_FILE_CACHE_LRU_TOOL="${BUILD_FILE_CACHE_LRU_TOOL}" \
+        ${CMAKE_USE_CCACHE_CXX:+${CMAKE_USE_CCACHE_CXX}} \
+        ${CMAKE_USE_CCACHE_C:+${CMAKE_USE_CCACHE_C}} \
+        -DUBSAN_IGNORELIST="${UBSAN_IGNORELIST}" \
         -DUSE_LIBCPP="${USE_LIBCPP}" \
+        -DBUILD_META_TOOL="${BUILD_META_TOOL}" \
+        -DBUILD_FILE_CACHE_MICROBENCH_TOOL="${BUILD_FILE_CACHE_MICROBENCH_TOOL}" \
+        -DBUILD_INDEX_TOOL="${BUILD_INDEX_TOOL}" \
         -DENABLE_HDFS_STORAGE_VAULT=${ENABLE_HDFS_STORAGE_VAULT:-ON} \
         -DSTRIP_DEBUG_INFO="${STRIP_DEBUG_INFO}" \
+        -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}" \
+        -DDISPLAY_BUILD_TIME="${DISPLAY_BUILD_TIME}" \
+        -DENABLE_PCH="${ENABLE_PCH}" \
+        -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}" \
         -DUSE_JEMALLOC="${USE_JEMALLOC}" \
+        -DUSE_AVX2="${USE_AVX2}" \
+        -DARM_MARCH="${ARM_MARCH}" \
+        -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}" \
         -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
+        -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}" \
         -DBUILD_AZURE="${BUILD_AZURE}" \
         -DBUILD_CHECK_META="${BUILD_CHECK_META:-OFF}" \
         -DENABLE_DYNAMIC_ARCH="${ENABLE_DYNAMIC_ARCH}" \
-        "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
-        "${DORIS_HOME}/cloud/"
-    "${BUILD_SYSTEM}" -j "${PARALLEL}"
-    "${BUILD_SYSTEM}" install
+        -DFAISS_ENABLE_GPU="${FAISS_ENABLE_GPU:-OFF}" \
+        "${ROOT_EXTRA_CMAKE_ARGS[@]}" \
+        "${DORIS_HOME}"
+
+    if [[ "${OUTPUT_BE_BINARY}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
+        "${BUILD_SYSTEM}" -j "${PARALLEL}"
+        "${BUILD_SYSTEM}" install
+    fi
+
     cd "${DORIS_HOME}"
-    echo "Build cloud done"
 fi
 
 function build_ui() {
@@ -1202,7 +1343,7 @@ function stamp_fe_build_version() {
     # Stamp only the deployed jar so volatile build metadata does not invalidate the FE cache.
     # Cached outputs can restore Version.java too, so regenerate after restoration.
     rm -f "${version_java}"
-    bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
+    DORIS_GEN_JAVA_ONLY=1 bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
     mkdir -p "${version_classes}"
     # env.sh also accepts Java 17 from PATH with JAVA_HOME unset; use the same selection here.
     "${JAVA_HOME:+${JAVA_HOME}/bin/}javac" --release 17 -encoding UTF-8 -d "${version_classes}" "${version_java}"
@@ -1221,6 +1362,9 @@ fi
 # Clean and build Frontend
 if [[ "${FE_MODULES}" != '' ]]; then
     echo "Build Frontend Modules: ${FE_MODULES}"
+    rm -rf "${DORIS_HOME}/fe/fe-thrift/src/main/java/org/apache/doris/thrift" "${DORIS_HOME}/fe/fe-thrift/src/main/java/org/apache/parquet"
+    rm -rf "${DORIS_HOME}/fe/fe-common/src/main/java/org/apache/doris/thrift" "${DORIS_HOME}/fe/fe-common/src/main/java/org/apache/parquet"
+    rm -rf "${DORIS_HOME}/fe/fe-core/src/main/java/org/apache/doris/thrift" "${DORIS_HOME}/fe/fe-core/src/main/java/org/apache/parquet"
     cd "${DORIS_HOME}/fe"
     if [[ "${CLEAN}" -eq 1 ]]; then
         clean_fe
@@ -1228,7 +1372,7 @@ if [[ "${FE_MODULES}" != '' ]]; then
     if [[ "${BUILD_FE}" -eq 1 ]]; then
         # Consumers must compile against nonconstant fields before their bytecode is cached.
         rm -f "${DORIS_HOME}/fe/fe-common/target/generated-sources/build/org/apache/doris/common/Version.java"
-        bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
+        DORIS_GEN_JAVA_ONLY=1 bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
     fi
     build_fe_modules
     cd "${DORIS_HOME}"
@@ -1292,7 +1436,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
 
     cp -r -p "${DORIS_HOME}/webroot/static" "${DORIS_OUTPUT}/fe/webroot"/
 
-    cp -r -p "${DORIS_THIRDPARTY}/installed/webroot"/* "${DORIS_OUTPUT}/fe/webroot/static"/
+    stage_webroot "${DORIS_OUTPUT}/fe/webroot/static"
     copy_common_files "${DORIS_OUTPUT}/fe/"
     mkdir -p "${DORIS_OUTPUT}/fe/log"
     mkdir -p "${DORIS_OUTPUT}/fe/doris-meta"
@@ -1305,9 +1449,18 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     # The ADBC JNI shim, built by thirdparty. NOT the copy inside the adbc-driver-jni jar: the
     # released one needs GLIBC 2.34 / GLIBCXX 3.4.31, which the supported build hosts do not have.
     # conf/fe.conf points arrow.adbc.driver.jni.library.path at this directory.
-    if [[ -f "${DORIS_THIRDPARTY}/installed/lib64/libadbc_driver_jni.so" ]]; then
-        cp -p "${DORIS_THIRDPARTY}/installed/lib64/libadbc_driver_jni.so" "${DORIS_OUTPUT}/fe/lib/"
-    fi
+    for adbc_jni_candidate in \
+        "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.so" \
+        "${DORIS_THIRDPARTY}/build_host/lib64/libadbc_driver_jni.dylib" \
+        "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.so" \
+        "$(resolve_cmake_build_dir)/thirdparty/installed/lib64/libadbc_driver_jni.dylib" \
+        "${DORIS_HOME}/be/build_${BUILD_TYPE:-Release}/thirdparty/installed/lib64/libadbc_driver_jni.so" \
+        "${DORIS_HOME}/be/build_${BUILD_TYPE:-Release}/thirdparty/installed/lib64/libadbc_driver_jni.dylib"; do
+        if [[ -f "${adbc_jni_candidate}" ]]; then
+            cp -p "${adbc_jni_candidate}" "${DORIS_OUTPUT}/fe/lib/"
+            break
+        fi
+    done
     mkdir -p "${DORIS_OUTPUT}/fe/plugins/java_udf/"
     # Drop point for the trino-connector's own Trino plugins. Deliberately NOT the legacy
     # plugins/connectors/: that name is still read as a fallback for deployments upgrading from
@@ -1453,10 +1606,6 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     cp -r -p "${DORIS_HOME}/be/output/bin"/* "${DORIS_OUTPUT}/be/bin"/
     cp -r -p "${DORIS_HOME}/be/output/conf"/* "${DORIS_OUTPUT}/be/conf"/
     cp -r -p "${DORIS_HOME}/be/output/dict" "${DORIS_OUTPUT}/be/"
-
-    if [[ -f "${DORIS_THIRDPARTY}/installed/lib/libz.so" ]]; then
-        cp -r -p "${DORIS_THIRDPARTY}/installed/lib/libz.so"* "${DORIS_OUTPUT}/be/lib/"
-    fi
 
     # Fix Killed: 9 error on MacOS (arm64).
     # See: https://stackoverflow.com/questions/67378106/mac-m1-cping-binary-over-another-results-in-crash
@@ -1748,7 +1897,7 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
         echo "WARN: python3 not found, skipping the Java plugin layout check"
     fi
 
-    cp -r -p "${DORIS_THIRDPARTY}/installed/webroot"/* "${DORIS_OUTPUT}/be/www"/
+    stage_webroot "${DORIS_OUTPUT}/be/www"
     copy_common_files "${DORIS_OUTPUT}/be/"
     mkdir -p "${DORIS_OUTPUT}/be/log"
     mkdir -p "${DORIS_OUTPUT}/be/storage"
@@ -1774,7 +1923,7 @@ if [[ "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
 fi
 
 if [[ ${BUILD_CLOUD} -eq 1 ]]; then
-    rm -rf "${DORIS_HOME}/output/ms"
+    rm -rf "${DORIS_OUTPUT}/ms"
     rm -rf "${DORIS_HOME}/cloud/output/lib/hadoop_hdfs"
     # If hadoop dependencies are required, building cloud module must be done after building be-java-extensions first
     # so when running ./build.sh --cloud,we also build be-java-extensions automatically.
@@ -1792,11 +1941,11 @@ if [[ ${BUILD_CLOUD} -eq 1 ]]; then
         mkdir -p "${DORIS_HOME}/cloud/output/lib/hadoop_hdfs"
         cp "${HADOOP_DEPS_JAR_DIR}/${HADOOP_DEPS_NAME}.jar" "${DORIS_HOME}/cloud/output/lib/hadoop_hdfs/"
     fi
-    cp -r -p "${DORIS_HOME}/cloud/output" "${DORIS_HOME}/output/ms"
+    cp -r -p "${DORIS_HOME}/cloud/output" "${DORIS_OUTPUT}/ms"
 fi
 
-mkdir -p "${DORIS_HOME}/output/tools"
-cp -r -p tools/fdb "${DORIS_HOME}/output/tools"
+mkdir -p "${DORIS_OUTPUT}/tools"
+cp -r -p tools/fdb "${DORIS_OUTPUT}/tools"
 
 echo "***************************************"
 echo "Successfully build Doris"

@@ -23,11 +23,18 @@
 
 namespace doris {
 
+// The FE identifies the disks of a BE by this hash, so it has to stay the same when the BE is
+// upgraded to a build with another C++ standard library. std::hash<std::string> differs between
+// them. This is the one of libstdc++, which Linux builds used before they changed to libc++.
+static size_t hash_of_path_part(const std::string& part) {
+    return HashUtil::murmur_hash64A(part.data(), part.size(), 0xc70f6907);
+}
+
 size_t hash_of_path(const std::string& identifier, const std::string& path) {
-    size_t hash = std::hash<std::string>()(identifier);
+    size_t hash = hash_of_path_part(identifier);
     std::vector<std::string> path_parts = absl::StrSplit(path, "/", absl::SkipWhitespace());
     for (auto& part : path_parts) {
-        HashUtil::hash_combine<std::string>(hash, part);
+        hash ^= hash_of_path_part(part) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
     }
     return hash;
 }

@@ -179,6 +179,7 @@ EOF
 
 extra_libs=()
 [[ -f "${TP_INSTALL_DIR}/lib/libgflags.a" ]] && extra_libs+=("${TP_INSTALL_DIR}/lib/libgflags.a")
+[[ -f "${TP_INSTALL_DIR}/lib/libcctz.a" ]] && extra_libs+=("${TP_INSTALL_DIR}/lib/libcctz.a")
 
 "${CXX:-c++}" -std=c++11 -O0 -g -Wall -Wextra -Werror \
     -I"${TP_INSTALL_DIR}/include" "${tmpdir}/test.cc" \

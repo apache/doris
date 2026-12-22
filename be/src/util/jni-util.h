@@ -25,10 +25,17 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#endif
+#endif
 
 #include "common/status.h"
 #include "jni_md.h"
@@ -745,6 +752,21 @@ public:
         if (result->_buffer == nullptr) [[unlikely]] {
             return Status::JniError("GetStringUTFChars/GetByteArrayElements fail.");
         }
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+        if (isCopy != nullptr) {
+            __msan_unpoison(isCopy, sizeof(*isCopy));
+        }
+        if constexpr (bufferfType == BufferType::Chars) {
+            __msan_unpoison_string(result->_buffer);
+        } else if constexpr (bufferfType == BufferType::ByteArray) {
+            const jsize len = env->GetArrayLength((jbyteArray)result->_object._obj);
+            if (len > 0) {
+                __msan_unpoison(result->_buffer, static_cast<size_t>(len));
+            }
+        }
+#endif
+#endif
 
         return Status::OK();
     }
@@ -866,6 +888,13 @@ public:
         DCHECK(!this->uninitialized());
         env->GetByteArrayRegion((jbyteArray)this->_obj, start, len, buffer);
         RETURN_ERROR_IF_EXC(env);
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+        if (len > 0) {
+            __msan_unpoison(buffer, static_cast<size_t>(len));
+        }
+#endif
+#endif
         return Status::OK();
     }
 

@@ -54,7 +54,7 @@ suite("test_stream_load_illegal_timeout", "p0") {
             def json = parseJson(result)
 
             assertEquals("fail", json.Status.toLowerCase())
-            assertEquals("[INVALID_ARGUMENT]Invalid format of 'timeout': 'abc', stoi", json.Message)
+            assertTrue(json.Message.startsWith("[INVALID_ARGUMENT]Invalid format of 'timeout': 'abc', stoi"), json.Message)
         }
     }
 
