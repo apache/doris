@@ -19,6 +19,7 @@ package org.apache.doris.datasource.jdbc.source;
 
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
@@ -34,8 +35,11 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.JdbcTable;
+import org.apache.doris.catalog.MapType;
+import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalFunctionRules;
 import org.apache.doris.datasource.ExternalScanNode;
@@ -521,15 +525,56 @@ public class JdbcScanNode extends ExternalScanNode {
         return context.getSessionVariable().getParallelExecInstanceNum(scanContext.getClusterName());
     }
 
+    private static boolean containsUuidType(Type type) {
+        // ARRAY<UUID> to ARRAY<STRING> changes element comparison just like a scalar UUID cast.
+        // The outer kind stays ARRAY, so the complex-kind guard alone cannot protect this conversion.
+        if (type.isUuid()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsUuidType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsUuidType(map.getKeyType()) || containsUuidType(map.getValueType());
+        }
+        if (type instanceof StructType) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsUuidType(field.getType()));
+        }
+        return false;
+    }
+
+    private static boolean isMariaDbUuid(String value) {
+        try {
+            java.util.UUID uuid = java.util.UUID.fromString(value);
+            int variantByte = (int) (uuid.getLeastSignificantBits() >>> 56);
+            // MariaDB rejects version >= 8 with byte 8 in [1, 0x80]. Its comparator returns SQL NULL
+            // on conversion failure, so even inequality/NOT IN can discard valid Doris UUID rows.
+            return uuid.version() < 8 || variantByte == 0 || variantByte > 0x80;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private static boolean shouldPushDownConjunct(TOdbcTableType tableType, Expr expr) {
         // Check the original tree before dialect rewrites can erase a UDF's identity.
         if (expr.contains((Expr child) -> child instanceof FunctionCallExpr
                 && ((FunctionCallExpr) child).isNonBuiltinFunction())) {
             return false;
         }
-        // SQL Server GUID ordering, like ClickHouse UUID ordering, differs from Doris unsigned order.
-        if ((tableType == TOdbcTableType.CLICKHOUSE || tableType == TOdbcTableType.SQLSERVER)
-                && expr.contains((Expr child) -> child.getType().isUuid())) {
+        // Cast removal can turn a textual UUID comparison into a native comparison.
+        boolean hasUuid = expr.contains((Expr child) -> containsUuidType(child.getType()));
+        if (hasUuid && (containsCastExpr(expr) || containsFunctionCallExpr(expr) || expr.contains(CaseExpr.class))) {
+            return false;
+        }
+        // MariaDB can reject otherwise valid UUID literals, even in inequality predicates.
+        if (tableType == TOdbcTableType.MYSQL && expr.contains((Expr child) ->
+                child instanceof org.apache.doris.analysis.UuidLiteral && !isMariaDbUuid(child.getStringValue()))) {
+            return false;
+        }
+        // Remote UUID order can differ from Doris unsigned order.
+        if ((tableType == TOdbcTableType.CLICKHOUSE || tableType == TOdbcTableType.SQLSERVER
+                || tableType == TOdbcTableType.MYSQL) && hasUuid) {
             if (expr instanceof BinaryPredicate) {
                 BinaryPredicate.Operator op = ((BinaryPredicate) expr).getOp();
                 if (op != BinaryPredicate.Operator.EQ && op != BinaryPredicate.Operator.NE) {

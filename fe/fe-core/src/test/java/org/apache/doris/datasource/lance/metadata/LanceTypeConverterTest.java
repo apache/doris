@@ -75,6 +75,18 @@ public class LanceTypeConverterTest {
     }
 
     @Test
+    public void testUuidRequiresLogicalAnnotationAndFixed16Storage() {
+        Field field = LanceTypeConverter.toArrowSchema(Collections.singletonList(
+                new Column("u", Type.UUID))).findField("u");
+        Assertions.assertEquals("arrow.uuid", field.getMetadata().get("ARROW:extension:name"));
+        Assertions.assertTrue(LanceTypeConverter.requiresCurrentBeReader(field));
+        Assertions.assertEquals(Type.UUID, LanceTypeConverter.toDorisType(field));
+        Assertions.assertEquals(Type.UNSUPPORTED, LanceTypeConverter.toDorisType(
+                extensionField("u", new ArrowType.FixedSizeBinary(15), "arrow.uuid")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> LanceTypeConverter.toAlterColumnType(Type.UUID));
+    }
+
+    @Test
     public void testTime32AndTime64MapToTimeV2() {
         Assertions.assertEquals("time(0)", LanceTypeConverter.toDorisType(
                 Field.nullable("time32_s_col", new ArrowType.Time(TimeUnit.SECOND, 32))).toSql());

@@ -151,6 +151,9 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             case DATETIME:
             case DATETIMEV2:
                 return resultSet.getObject(columnIndex + 1, LocalDateTime.class);
+            case UUID:
+                String uuid = resultSet.getString(columnIndex + 1);
+                return uuid == null ? null : java.util.UUID.fromString(uuid);
             case CHAR:
             case VARCHAR:
             case ARRAY:
@@ -203,6 +206,17 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     private static boolean usesMySqlTimestampProtocol(JdbcDataSourceConfig config) {
         // OceanBase's MySQL mode shares both the TIMESTAMP mapping and session-local wire format.
         return config.getTableType() == TOdbcTableType.MYSQL || config.getTableType() == TOdbcTableType.OCEANBASE;
+    }
+
+    @Override
+    protected void setUuid(int parameterIndex, java.util.UUID value) throws SQLException {
+        // MySQL drivers have no common UUID bind type. Both MariaDB and Doris accept canonical text.
+        preparedStatement.setString(parameterIndex, value.toString());
+    }
+
+    @Override
+    protected void setUuidNull(int parameterIndex) throws SQLException {
+        preparedStatement.setNull(parameterIndex, Types.VARCHAR);
     }
 
     @Override
@@ -370,6 +384,9 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             case DATETIME:
             case DATETIMEV2:
                 return new TypeToken<List<LocalDateTime>>() {
+                }.getType();
+            case UUID:
+                return new TypeToken<List<java.util.UUID>>() {
                 }.getType();
             case CHAR:
             case VARCHAR:

@@ -33,6 +33,7 @@ class JdbcUuidSemanticsTest {
         UUID value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
         for (BaseJdbcExecutor executor : Arrays.asList(
                 Mockito.mock(PostgreSQLJdbcExecutor.class, Mockito.CALLS_REAL_METHODS),
+                Mockito.mock(MySQLJdbcExecutor.class, Mockito.CALLS_REAL_METHODS),
                 Mockito.mock(SQLServerJdbcExecutor.class, Mockito.CALLS_REAL_METHODS),
                 Mockito.mock(TrinoJdbcExecutor.class, Mockito.CALLS_REAL_METHODS))) {
             executor.resultSet = Mockito.mock(ResultSet.class);
@@ -60,6 +61,7 @@ class JdbcUuidSemanticsTest {
     void driversBindUuidTextAndNull() throws Exception {
         UUID value = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
         for (BaseJdbcExecutor executor : Arrays.asList(
+                Mockito.mock(MySQLJdbcExecutor.class, Mockito.CALLS_REAL_METHODS),
                 Mockito.mock(SQLServerJdbcExecutor.class, Mockito.CALLS_REAL_METHODS),
                 Mockito.mock(TrinoJdbcExecutor.class, Mockito.CALLS_REAL_METHODS))) {
             executor.preparedStatement = Mockito.mock(java.sql.PreparedStatement.class);
