@@ -3325,6 +3325,13 @@ public class Config extends ConfigBase {
     @ConfField(description = "Whether to enable proxy protocol")
     public static boolean enable_proxy_protocol = false;
 
+    @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery. IPv4-mapped IPv6 addresses are treated as IPv4, and their CIDR "
+            + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
+    public static String proxy_protocol_networks = "";
+
     @ConfField(description = "Profile async collect expire time. After the query is completed, if the profile is not "
             + "collected within the time specified by this parameter, the uncompleted profile will be " + "abandoned.")
     public static int profile_async_collect_expire_time_secs = 5;
