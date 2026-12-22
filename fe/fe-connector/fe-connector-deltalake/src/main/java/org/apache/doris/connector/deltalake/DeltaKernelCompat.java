@@ -1011,8 +1011,8 @@ final class DeltaKernelCompat {
             result.outputs.add(outputKey(new Path(file.getFilePath()).toUri()));
         });
         changeFiles.values().forEach(file -> result.outputs.add(outputKey(new Path(file.getFilePath()).toUri())));
-        boolean trackedDv = reports.rewriteSchema() == null && supportsRowTracking(base);
-        long watermark = trackedDv ? DeltaLakeDeleteConflictChecker.highWatermark(base) : -1;
+        boolean validateRowIds = reports.rewriteSchema() == null ? supportsRowTracking(base) : rowTrackingEnabled(base);
+        long watermark = validateRowIds ? DeltaLakeDeleteConflictChecker.highWatermark(base) : -1;
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
             result.checkCancelled();
@@ -1035,19 +1035,20 @@ final class DeltaKernelCompat {
                     || add.getNumRecords().orElse(change.getSourceNumRecords()) != change.getSourceNumRecords()) {
                 throw new DorisConnectorException("Delta DELETE source differs from its scan: " + path);
             }
+            // Both DV and CoW survivors can retain the last physical row ID, even with an old DV.
+            long live = change.getSourceNumRecords() - (old == null ? 0 : old.getCardinality());
+            if (validateRowIds && change.getAffectedRows() < live) {
+                long first = add.getBaseRowId().orElse(-1L);
+                if (first < 0 || add.getDefaultRowCommitVersion().orElse(-1L) < 0
+                        || change.getSourceNumRecords() - 1 > watermark - first) {
+                    throw new DorisConnectorException("Invalid Delta row identity for DELETE: " + path);
+                }
+            }
             result.remove(add);
             if (reports.rewriteSchema() != null) {
                 result.sourcePartitions.put(path, stringMap(add.getPartitionValues()));
             }
             if (change.isSetDvUuidEncoded()) {
-                if (trackedDv) {
-                    // DV updates retain the source's entire physical row ID range, including deleted rows.
-                    long first = add.getBaseRowId().orElse(-1L);
-                    if (first < 0 || add.getDefaultRowCommitVersion().orElse(-1L) < 0
-                            || change.getSourceNumRecords() - 1 > watermark - first) {
-                        throw new DorisConnectorException("Invalid Delta row identity for DV update: " + path);
-                    }
-                }
                 try {
                     result.updateVector(add, change);
                 } catch (IOException e) {

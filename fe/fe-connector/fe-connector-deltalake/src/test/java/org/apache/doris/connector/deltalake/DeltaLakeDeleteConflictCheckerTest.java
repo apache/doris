@@ -93,7 +93,7 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
                 "partitionValues", Map.of("p", partition), "stats", "{\"numRecords\":2}", "dataChange", dataChange));
     }
 
-    private static Map<String, Object> tracked(String path, String partition, int first, long version) {
+    private static Map<String, Object> tracked(String path, String partition, long first, long version) {
         return Map.of("add", Map.of("path", path, "size", 46, "modificationTime", 12, "dataChange", true,
                 "partitionValues", Map.of("p", partition), "stats", "{\"numRecords\":2}",
                 "baseRowId", first, "defaultRowCommitVersion", version));
@@ -123,11 +123,15 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
     }
 
     private void seed(boolean tracking) throws Exception {
+        seed(tracking, 0, 3);
+    }
+
+    private void seed(boolean tracking, long first, long watermark) throws Exception {
         DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
                 DataLayoutSpec.partitioned(List.of(new Column("p"))),
                 tracking ? Map.of("delta.enableRowTracking", "true") : Map.of(), null);
         if (tracking) {
-            log(1, tracked(A, "a", 0, 1), tracked(B, "b", 2, 1), domain(3));
+            log(1, tracked(A, "a", first, 1), tracked(B, "b", 2, 1), domain(watermark));
         } else {
             log(1, add(A, "a", true), add(B, "b", true));
         }
@@ -334,6 +338,38 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(2, calls.get());
         Assertions.assertTrue(Files.exists(table.resolve("p=a/" + name(QUERY, 1))));
         Assertions.assertFalse(Files.exists(version(3)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {4, Long.MAX_VALUE})
+    void rejectsRewriteWhenTheSourceRangeExceedsTheBaseWatermark(long first) throws Exception {
+        // A owns two physical positions. Even a single survivor can retain the second ID.
+        seed(true, first, first);
+        var txn = rewrite(base);
+        var failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertTrue(failure.getMessage().contains("row identity"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(version(2)));
+        Assertions.assertFalse(Files.exists(table.resolve("p=a/" + name(QUERY, 1))));
+    }
+
+    @Test
+    void fullRemovalDoesNotRetainTheSourceRange() throws Exception {
+        seed(true, 4, 4);
+        var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, scan.candidates(), 0,
+                DeltaLakeWriteSchema.from(base), false);
+        reports.add(new TDeltaLakeCommitData().setReferencedDataFilePath(A)
+                .setEntryType(TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE).setSourceNumRecords(2).setAffectedRows(2));
+        reports.validateComplete();
+        var deletion = DeltaKernelCompat.rowDelete(runtime.engine, base, reports, Map.of(), Map.of(),
+                path -> path, () -> false);
+        Assertions.assertEquals(2, deletion.affectedRows());
+    }
+
+    @Test
+    void acceptsRewriteWhenTheSourceEndsAtTheWatermark() throws Exception {
+        seed(true, 4, 5);
+        rewrite(base).commit();
+        Assertions.assertEquals(6, actions(2, "add").get(0).get("baseRowId").asLong());
     }
 
     @Test
