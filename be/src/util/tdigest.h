@@ -519,8 +519,7 @@ public:
 
     void compress() { _process(); }
 
-    // A reader can fail its memory check while building the cumulative index, after
-    // _process() has cleared the pending samples. Keep the shared digest retryable.
+    // Keep the shared digest retryable if building the output or its index fails.
     void compress_for_read() {
         // At most n centroids survive, and the cumulative index has one extra entry.
         // A growing window usually adds just one sample and can reuse all three buffers
@@ -532,22 +531,22 @@ public:
             return;
         }
 
-        // For a bounded first run, sort the pending samples in place. Allocate both
-        // outputs before changing the shared digest so either failure is retryable.
-        if (_processed.empty() && n <= _max_processed) {
-            DorisVector<Centroid> processed;
-            DorisVector<Weight> cumulative;
-            processed.reserve(n);
-            cumulative.reserve(n + 1);
-            _processed.swap(processed);
-            _cumulative.swap(cumulative);
-            _process();
+        TDigest next(_compression, _max_unprocessed, _max_processed);
+        if (_processed.empty()) {
+            // A first read needs no merge workspace. Sorting preserves all samples
+            // if the output grows past its reservation or the index allocation fails.
+            next._processed.reserve(std::min(n, _max_processed));
+            pdqsort(_unprocessed.begin(), _unprocessed.end(), CentroidComparator {});
+            next._compress_sorted(*this, _unprocessed);
+            next._update_cumulative();
+            _unprocessed.clear();
+            next._unprocessed.swap(_unprocessed);
+            _take_samples(std::move(next));
             return;
         }
 
         // Reserve for the next window row in proportion to the existing run.
         const auto growth = 2 * _processed.size();
-        TDigest next(_compression, _max_unprocessed, _max_processed);
         next._unprocessed.reserve(std::max(n, growth));
         next._unprocessed.assign(_unprocessed.begin(), _unprocessed.end());
         next._processed.reserve(growth);
@@ -819,16 +818,22 @@ private:
         std::inplace_merge(_unprocessed.begin(), _unprocessed.begin() + count, _unprocessed.end(),
                            cc);
 
+        _compress_sorted(source, _unprocessed);
+        _unprocessed.clear();
+        _update_cumulative();
+    }
+
+    void _compress_sorted(const TDigest& source, const DorisVector<Centroid>& sorted) {
         _processed_weight = source._processed_weight + source._unprocessed_weight;
         _unprocessed_weight = 0;
         _processed.clear();
 
-        _processed.push_back(_unprocessed[0]);
-        Weight w_so_far = _unprocessed[0].weight();
+        _processed.push_back(sorted[0]);
+        Weight w_so_far = sorted[0].weight();
         Weight w_limit = _processed_weight * _integrated_q(1.0);
 
-        auto end = _unprocessed.end();
-        for (auto iter = _unprocessed.cbegin() + 1; iter < end; iter++) {
+        auto end = sorted.cend();
+        for (auto iter = sorted.cbegin() + 1; iter < end; iter++) {
             const auto& centroid = *iter;
             Weight projected_w = w_so_far + centroid.weight();
             if (projected_w <= w_limit) {
@@ -841,12 +846,10 @@ private:
                 _processed.emplace_back(centroid);
             }
         }
-        _unprocessed.clear();
         _min = std::min(source._min, _processed[0].mean());
         VLOG_CRITICAL << "new _min " << _min;
         _max = std::max(source._max, (_processed.cend() - 1)->mean());
         VLOG_CRITICAL << "new _max " << _max;
-        _update_cumulative();
     }
 
     size_t _check_weights(const DorisVector<Centroid>& sorted, Value total) {

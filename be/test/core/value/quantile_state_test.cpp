@@ -914,21 +914,31 @@ TEST(QuantileStateTest, FailedCompressionLeavesSharedDigestReadable) {
     // Fail the output allocation, then allow the output but fail the cumulative index.
     check_quantile_compression_retry(pending, expected, 1);
     check_quantile_compression_retry(pending, expected, 3);
+
+    // A serialized digest may have a smaller processed limit than its output.
+    // Allow the initial reserve, then fail growth after sorting the samples.
+    TDigest small_limit(2048, 0, 1);
+    small_limit.add(3);
+    small_limit.add(1);
+    auto small_reference = state_from_digest(small_limit);
+    expected.resize(small_reference.get_serialized_size());
+    ASSERT_EQ(expected.size(), small_reference.serialize(expected.data()));
+    check_quantile_compression_retry(small_limit, expected, 2);
 }
 
 DORIS_TEST_CONFIG(QuantileStateTest, FirstReadReusesPendingBuffer) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
-TEST(QuantileStateTest, FirstReadReusesPendingBuffer) {
+static void check_first_quantile_read(float compression, int samples) {
     auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "first-read");
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
-    QuantileState state(10000);
-    for (int i = 0; i < 4096; ++i) {
-        state.add_value(i);
+    QuantileState state(compression);
+    for (int i = 0; i < samples; ++i) {
+        state.add_value(samples - 1 - i);
     }
     const auto& digest = state._mutable_tdigest();
-    ASSERT_EQ(4096, digest.unprocessed().size());
+    ASSERT_EQ(samples, digest.unprocessed().size());
     const auto* pending = digest.unprocessed().data();
     // Room for the output and index, but not another copy of the pending run.
     owner->set_limit(owner->consumption() + 64 * 1024);
@@ -938,7 +948,16 @@ TEST(QuantileStateTest, FirstReadReusesPendingBuffer) {
     EXPECT_TRUE(digest.unprocessed().empty());
     EXPECT_EQ(pending, digest.unprocessed().data());
     EXPECT_EQ(0, state.get_value_by_percentile(0));
-    EXPECT_EQ(4095, state.get_value_by_percentile(1));
+    EXPECT_EQ(samples - 1, state.get_value_by_percentile(1));
+}
+
+TEST(QuantileStateTest, FirstReadReusesPendingBuffer) {
+    check_first_quantile_read(10000, 4096);
+    // At compression 2048 the processed limit is 4096, the pending limit 16384.
+    for (int samples : {4096, 4097, 8192, 16384}) {
+        SCOPED_TRACE(samples);
+        check_first_quantile_read(2048, samples);
+    }
 }
 
 DORIS_TEST_CONFIG(QuantileStateTest, SharedDigestReleasedAfterLoad) {
