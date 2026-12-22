@@ -39,6 +39,15 @@ suite("test_mod") {
         FROM test_mod WHERE k1 = 1 ORDER BY 1;
     """
 
+    qt_nullable_double_mod """
+        SELECT k1, mod(x, 2.0), pmod(x, -2.0), mod(x, y), pmod(x, y)
+        FROM (
+            SELECT k1, CAST(IF(k1 = 1, NULL, IF(k1 < 0, -5.5, 5.5)) AS DOUBLE) AS x,
+                   CAST(IF(k1 = 5, 0, -2 * k3) AS DOUBLE) AS y
+            FROM test_mod
+        ) t ORDER BY k1;
+    """
+
     test {
         sql "select mod(-9223372036854775808,-1); "
         exception "Division of minimal signed number by minus one is an undefined"

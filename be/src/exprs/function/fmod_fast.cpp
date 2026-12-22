@@ -132,6 +132,20 @@ float scalar(float a, float b) {
     return fmod_float(a, b);
 }
 
+void vector_constant_masked(const double* lhs, double rhs, double* result, const uint8_t* null_map,
+                            size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        result[i] = null_map[i] ? 0.0 : fmod_double(lhs[i], rhs);
+    }
+}
+
+void vector_vector_masked(const double* lhs, const double* rhs, double* result,
+                          const uint8_t* null_map, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        result[i] = null_map[i] ? 0.0 : fmod_double(lhs[i], rhs[i]);
+    }
+}
+
 void vector_vector(const double* lhs, const double* rhs, double* result, uint8_t* null_map,
                    size_t size) {
     vector_vector_impl(lhs, rhs, result, null_map, size);

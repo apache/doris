@@ -158,26 +158,48 @@ BENCHMARK_CAPTURE(BM_integer_div_mod, div_vector, "int_divide", false)
         ->Arg(1)
         ->Arg(50);
 
+ColumnPtr make_double_bench_column(uint64_t seed) {
+    auto data = ColumnFloat64::create(kBinaryArithmeticRows);
+    std::mt19937_64 rng(seed);
+    std::uniform_real_distribution<double> dist(2.0, 1000.0);
+    for (auto& x : data->get_data()) {
+        x = dist(rng);
+    }
+    return data;
+}
+
+void BM_double_mod(benchmark::State& state, const char* name, bool const_divisor) {
+    auto type = std::make_shared<DataTypeFloat64>();
+    auto nullable = make_nullable(type);
+    const auto values = make_double_bench_column(0x6004);
+    const auto left = nullable_bench_input(values, state.range(0));
+    ColumnPtr right = const_divisor ? ColumnConst::create(ColumnFloat64::create(1, 7.0),
+                                                          kBinaryArithmeticRows)
+                                    : make_double_bench_column(0x6005);
+    BinaryArithmeticRunner runner(name, left, state.range(0) >= 0 ? nullable : type,
+                                  std::move(right), type, nullable);
+    for ([[maybe_unused]] auto _ : state) {
+        runner.run_once(kBinaryArithmeticRows);
+    }
+    state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
+}
+
+BENCHMARK_CAPTURE(BM_double_mod, mod_const, "mod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_double_mod, mod_vector, "mod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_double_mod, pmod_const, "pmod", true)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+BENCHMARK_CAPTURE(BM_double_mod, pmod_vector, "pmod", false)->Arg(-1)->Arg(0)->Arg(1)->Arg(50);
+
 void BM_nullable_math(benchmark::State& state, const std::string& name, bool const_base = false) {
     const size_t size = kBinaryArithmeticRows;
     auto type = std::make_shared<DataTypeFloat64>();
     auto nullable = make_nullable(type);
-    auto make_values = [](uint64_t seed) -> ColumnPtr {
-        auto data = ColumnFloat64::create(kBinaryArithmeticRows);
-        std::mt19937_64 rng(seed);
-        std::uniform_real_distribution<double> dist(2.0, 1000.0);
-        for (auto& x : data->get_data()) {
-            x = dist(rng);
-        }
-        return data;
-    };
-    const auto values = make_values(0x6004);
+    const auto values = make_double_bench_column(0x6004);
     Block block;
     ColumnNumbers args;
     if (name == "log" || name == "atan2") {
         // Use independent buffers and values for the two vector operands.
         ColumnPtr first = const_base ? ColumnConst::create(ColumnFloat64::create(1, 10.0), size)
-                                     : make_values(0x6005);
+                                     : make_double_bench_column(0x6005);
         args.push_back(0);
         block.insert({std::move(first), type, "a"});
     }

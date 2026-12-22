@@ -7,3 +7,8 @@
 -- !pmod_bigint_bounds --
 1	-1
 
+-- !nullable_double_mod --
+-2147483648	-1.5	-1.5	-1.5	0.5
+1	\N	\N	\N	\N
+5	1.5	-0.5	\N	\N
+

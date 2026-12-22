@@ -57,7 +57,8 @@ inline void throw_if_division_leads_to_FPE(A a, B b) {
 template <typename Impl>
 class FunctionMod : public IFunction {
     static constexpr bool result_is_decimal = Impl::result_is_decimal;
-    static constexpr bool integer_mod = is_int(Impl::DataTypeA::PType);
+    static constexpr bool handles_nulls =
+            is_int(Impl::DataTypeA::PType) || Impl::DataTypeA::PType == TYPE_DOUBLE;
 
 public:
     static constexpr auto name = Impl::name;
@@ -68,10 +69,10 @@ public:
 
     String get_name() const override { return name; }
 
-    bool use_default_implementation_for_nulls() const override { return !integer_mod; }
+    bool use_default_implementation_for_nulls() const override { return !handles_nulls; }
 
-    // Floating-point and decimal kernels still require sanitized input.
-    bool need_replace_null_data_to_default() const override { return !integer_mod; }
+    // FLOAT and decimal kernels still require sanitized input.
+    bool need_replace_null_data_to_default() const override { return !handles_nulls; }
 
     size_t get_number_of_arguments() const override { return 2; }
 
@@ -89,7 +90,7 @@ public:
                         uint32_t result, size_t input_rows_count) const override {
         const auto& left = block.get_by_position(arguments[0]);
         const auto& right = block.get_by_position(arguments[1]);
-        if constexpr (integer_mod) {
+        if constexpr (handles_nulls) {
             if (left.type->is_nullable() || right.type->is_nullable()) {
                 const auto lhs = left.type->is_nullable() ? left.get_nullable_column_info()
                                                           : NullableColumnInfo {};
@@ -412,17 +413,32 @@ struct ModNumericImpl {
                 std::fill(out.begin(), out.end(), ArgA {});
                 return ColumnNullable::create(std::move(result), ColumnUInt8::create(size, 1));
             }
-            // A nonzero constant cannot introduce NULLs. Share the existing map
-            // and substitute zero before the signed overflow check.
+            // A nonzero constant preserves the input map. Skip expensive fmod
+            // calls on NULLs, but keep integer masking before the overflow check.
             const auto& mask = *a.null_map;
-            for (size_t i = 0; i < size; ++i) {
-                out[i] = Impl::apply_nonzero(mask[i] ? ArgA {} : a.data[i], divisor);
+            if constexpr (DataTypeA::PType == TYPE_DOUBLE) {
+                Impl::apply_masked(a.data.get_data(), divisor, out.data(), mask.data(), size);
+            } else {
+                for (size_t i = 0; i < size; ++i) {
+                    out[i] = Impl::apply_nonzero(mask[i] ? ArgA {} : a.data[i], divisor);
+                }
             }
             return ColumnNullable::create(std::move(result), left.get_nullable_null_map_column());
         }
 
         auto null_map = ColumnUInt8::create(size);
         auto& nulls = null_map->get_data();
+        if constexpr (DataTypeA::PType == TYPE_DOUBLE) {
+            if (!a.is_const) {
+                // Keep the arithmetic loop independent of the input column wrappers.
+                for (size_t i = 0; i < size; ++i) {
+                    nulls[i] = a.is_null_at(i) || b.is_null_at(i) || b.data[i] == 0;
+                }
+                Impl::apply_masked(a.data.get_data(), b.data.get_data(), out.data(), nulls.data(),
+                                   size);
+                return ColumnNullable::create(std::move(result), std::move(null_map));
+            }
+        }
         for (size_t i = 0; i < size; ++i) {
             if (a.is_null_at(i) || b.is_null_at(i) || b.data[i] == 0) {
                 nulls[i] = 1;
@@ -514,9 +530,23 @@ struct ModuloNumericImpl {
                 std::make_shared<typename PrimitiveTypeTraits<Type>::DataType>()};
     }
 
+    static void apply_masked(const double* a, double b, double* out, const UInt8* nulls,
+                             size_t size) {
+        fmod_fast::vector_constant_masked(a, b, out, nulls, size);
+    }
+
+    static void apply_masked(const double* a, const double* b, double* out, const UInt8* nulls,
+                             size_t size) {
+        fmod_fast::vector_vector_masked(a, b, out, nulls, size);
+    }
+
     static ArgA apply_nonzero(ArgA a, ArgB b) {
-        throw_if_division_leads_to_FPE(a, b);
-        return a % b;
+        if constexpr (is_float_or_double(Type)) {
+            return fmod_fast::scalar(a, b);
+        } else {
+            throw_if_division_leads_to_FPE(a, b);
+            return a % b;
+        }
     }
 
     static void apply(const typename ColumnType::Container& a, ArgB b,
@@ -567,12 +597,7 @@ struct ModuloNumericImpl {
                                                                     UInt8& is_null) {
         is_null = b == 0;
         b += is_null;
-
-        if constexpr (is_float_or_double(Type)) {
-            return fmod_fast::scalar(a, b);
-        } else {
-            return apply_nonzero(a, b);
-        }
+        return apply_nonzero(a, b);
     }
 };
 
@@ -590,12 +615,30 @@ struct PModuloNumericImpl {
                 std::make_shared<typename PrimitiveTypeTraits<Type>::DataType>()};
     }
 
+    static void apply_masked(const double* a, double b, double* out, const UInt8* nulls,
+                             size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            out[i] = nulls[i] ? 0.0 : apply_nonzero(a[i], b);
+        }
+    }
+
+    static void apply_masked(const double* a, const double* b, double* out, const UInt8* nulls,
+                             size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            out[i] = nulls[i] ? 0.0 : apply_nonzero(a[i], b[i]);
+        }
+    }
+
     static ArgA apply_nonzero(ArgA a, ArgB b) {
-        throw_if_division_leads_to_FPE(a, b);
-        const auto remainder = a % b;
-        // The result follows the divisor's sign. Adding only for opposite signs
-        // avoids overflow even when b is the smallest or largest BIGINT.
-        return remainder != 0 && ((remainder < 0) != (b < 0)) ? remainder + b : remainder;
+        if constexpr (is_float_or_double(Type)) {
+            return std::fmod(std::fmod(a, b) + b, b);
+        } else {
+            throw_if_division_leads_to_FPE(a, b);
+            const auto remainder = a % b;
+            // The result follows the divisor's sign. Adding only for opposite signs
+            // avoids overflow even when b is the smallest or largest BIGINT.
+            return remainder != 0 && ((remainder < 0) != (b < 0)) ? remainder + b : remainder;
+        }
     }
 
     static void apply(const typename ColumnType::Container& a, ArgB b,
@@ -607,11 +650,7 @@ struct PModuloNumericImpl {
 
         if (!is_null) {
             for (size_t i = 0; i < size; i++) {
-                if constexpr (is_float_or_double(Type)) {
-                    c[i] = std::fmod(std::fmod((double)a[i], (double)b) + (double)b, double(b));
-                } else {
-                    c[i] = apply_nonzero(a[i], b);
-                }
+                c[i] = apply_nonzero(a[i], b);
             }
         } else {
             // Keep output slots initialized when constant divisor 0 produces an all-NULL result.
@@ -623,12 +662,7 @@ struct PModuloNumericImpl {
                                                                     UInt8& is_null) {
         is_null = b == 0;
         b += is_null;
-
-        if constexpr (is_float_or_double(Type)) {
-            return std::fmod(std::fmod((double)a, (double)b) + (double)b, (double)b);
-        } else {
-            return apply_nonzero(a, b);
-        }
+        return apply_nonzero(a, b);
     }
 
     template <PrimitiveType Result = TYPE_DECIMALV2>

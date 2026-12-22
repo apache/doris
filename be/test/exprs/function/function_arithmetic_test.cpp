@@ -430,12 +430,59 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
             }
         }
 
+        // A nonzero constant can reuse the dividend's map even with a hidden NaN.
+        {
+            auto left = ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                    {5.5, std::numeric_limits<double>::quiet_NaN(), -4.0}, {0, 1, 0});
+            ColumnPtr right = ColumnConst::create(
+                    ColumnHelper::create_nullable_column<DataTypeFloat64>({-2.0}, {0}), 3);
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, nullable_double_type, right,
+                                   nullable_double_type, nullable_double_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                      block.get_by_position(0).get_nullable_null_map_column().get());
+            const auto& data =
+                    assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+            EXPECT_DOUBLE_EQ(data[0], func_name == "mod" ? 1.5 : -0.5);
+            EXPECT_TRUE(res.is_null_at(1));
+            EXPECT_DOUBLE_EQ(data[1], 0.0);
+            EXPECT_DOUBLE_EQ(data[2], 0.0);
+            EXPECT_TRUE(std::signbit(data[2]));
+        }
+
+        // A masked divisor and a visible negative zero both yield NULL. The large
+        // quotient distinguishes fmod from subtracting a rounded quotient product.
+        {
+            ColumnPtr left =
+                    ColumnConst::create(ColumnHelper::create_column<DataTypeFloat64>({1e20}), 3);
+            auto right = ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                    {3.0, std::numeric_limits<double>::quiet_NaN(), -0.0}, {0, 1, 0});
+            Block block;
+            ASSERT_TRUE(run_binary(func_name, left, double_type, right, nullable_double_type,
+                                   nullable_double_type, block)
+                                .ok());
+            const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+            const auto& data =
+                    assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+            EXPECT_FALSE(res.is_null_at(0));
+            EXPECT_DOUBLE_EQ(data[0], 1.0);
+            EXPECT_TRUE(res.is_null_at(1));
+            EXPECT_TRUE(res.is_null_at(2));
+            EXPECT_DOUBLE_EQ(data[1], 0.0);
+            EXPECT_DOUBLE_EQ(data[2], 0.0);
+            EXPECT_FALSE(right->is_null_at(2));
+        }
+
         // Floating-point nullable batch with masked NaN/0 payloads and constant 0.0 divisor.
         {
             auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
-                    {5.5, std::numeric_limits<double>::quiet_NaN(), -3.5}, {0, 1, 0});
-            auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>({2.0, 2.0, 0.0},
-                                                                                   {0, 0, 1});
+                    {5.5, std::numeric_limits<double>::quiet_NaN(), -3.5, 7.5, 1.0},
+                    {0, 1, 0, 0, 0});
+            auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
+                    {2.0, 2.0, 0.0, -0.0, std::numeric_limits<double>::quiet_NaN()},
+                    {0, 0, 1, 0, 1});
 
             Block block;
             Status st = run_binary(func_name, left_col, nullable_double_type, right_col,
@@ -448,9 +495,16 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
             EXPECT_FALSE(res.is_null_at(0));
             EXPECT_DOUBLE_EQ(res_data[0], 1.5);
             EXPECT_TRUE(res.is_null_at(1));
-            // A hidden NaN must be replaced before taking the remainder.
+            // A hidden NaN must not propagate to the result payload.
             EXPECT_DOUBLE_EQ(res_data[1], 0.0);
             EXPECT_TRUE(res.is_null_at(2));
+            EXPECT_DOUBLE_EQ(res_data[2], 0.0);
+            EXPECT_TRUE(res.is_null_at(3));
+            EXPECT_DOUBLE_EQ(res_data[3], 0.0);
+            EXPECT_FALSE(left_col->is_null_at(3));
+            EXPECT_FALSE(right_col->is_null_at(3));
+            EXPECT_TRUE(res.is_null_at(4));
+            EXPECT_DOUBLE_EQ(res_data[4], 0.0);
         }
 
         {
