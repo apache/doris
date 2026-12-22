@@ -42,9 +42,8 @@ bool Dependency::is_blocked(const Callback& callback) {
 }
 
 void Dependency::set_ready() {
-    if (!_ready) {
-        _set_ready(std::unique_lock(_lock));
-    }
+    std::unique_lock lock(_lock);
+    _set_ready(std::move(lock));
 }
 
 void Dependency::set_always_ready() {
