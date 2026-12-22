@@ -19,10 +19,14 @@ package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 
+import org.apache.hadoop.fs.viewfs.ViewFileSystem;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -34,6 +38,49 @@ class HdfsPropertiesTest {
         HdfsProperties props = new HdfsProperties(raw);
         props.initNormalizeAndCheckProps();
         return props.getBackendConfigProperties();
+    }
+
+    @Test
+    void resolvesSiteSelectorAgainstResourceOverrides(@TempDir Path tmp) throws Exception {
+        String selector = "fs.viewfs.mounttable.default.name.key";
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        Path site = tmp.resolve("core-site.xml");
+        Files.writeString(site, "<configuration><property><name>dfs.nameservices</name><value>team</value></property>"
+                + "<property><name>" + selector + "</name><value>${dfs.nameservices}</value></property></configuration>");
+        Map<String, String> resolved = resolve(Map.of(
+                "hadoop.config.resources", site.toString(), "fs.defaultFS", "viewfs:///",
+                "dfs.nameservices", "team.reporting", "dfs.ha.namenodes.team.reporting", "nn1,nn2",
+                "dfs.namenode.rpc-address.team.reporting.nn1", "host1:8020",
+                "dfs.namenode.rpc-address.team.reporting.nn2", "host2:8020",
+                "dfs.client.failover.proxy.provider.team.reporting",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                mount, "hdfs://nn/reports"));
+        Assertions.assertEquals("${dfs.nameservices}", resolved.get(selector));
+        Assertions.assertEquals("team.reporting", HdfsConfigBuilder.build(resolved).get(selector));
+        Assertions.assertEquals("hdfs://nn/reports", resolved.get(mount));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "viewfs://team%2Freporting/, team/reporting",
+            "viewfs://team.linkNfly.prod%2Farchive/, team.linkNfly.prod/archive",
+            "viewfs://team.linkNfly.prod/, team.linkNfly.prod",
+            "viewfs://team%2ElinkRegex.prod/, team.linkRegex.prod",
+            "viewfs:///, team"
+    })
+    void selectsSameMountAsHadoop(String path, String table) throws Exception {
+        String mount = "fs.viewfs.mounttable." + table + ".link./warehouse";
+        String target = "hdfs://nn/reports,2026";
+        Map<String, String> props = resolve(Map.of(
+                "uri", path + "warehouse/file", "fs.defaultFS", "viewfs://other",
+                "fs.viewfs.mounttable.default.name.key", "team", mount, target));
+        try (ViewFileSystem fs = new ViewFileSystem()) {
+            fs.initialize(URI.create(path), HdfsConfigBuilder.build(props));
+            ViewFileSystem.MountPoint[] points = fs.getMountPoints();
+            Assertions.assertEquals(1, points.length);
+            Assertions.assertEquals("/warehouse", points[0].getMountedOnPath().toString());
+            Assertions.assertArrayEquals(new URI[] {URI.create(target)}, points[0].getTargetFileSystemURIs());
+        }
     }
 
     @Test

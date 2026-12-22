@@ -23,6 +23,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.List;
 import java.util.Map;
 
 class HadoopClientOptionsTest {
@@ -117,10 +118,22 @@ class HadoopClientOptionsTest {
     @Test
     void rejectsInvalidListEvenWhenTheTableNameLooksLikeARegexLink() {
         String key = "fs.viewfs.mounttable.team.linkRegex.prod.linkMerge./warehouse";
-        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.forStatement(Map.of(
-                "Fs.DefaultFS", "viewfs://team.linkRegex.prod/", key, "hdfs://one/data,relative")));
+        Map<String, String> options = HadoopClientOptions.forStatement(Map.of(
+                "Fs.DefaultFS", "viewfs://team.linkRegex.prod/", key, "hdfs://one/data,relative"));
+        Assertions.assertEquals("hdfs://one/data,relative", options.get(key));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.isHdfsOption(
+                key, options.get(key), HadoopClientOptions.viewFsTable(options)));
         Assertions.assertThrows(IllegalArgumentException.class, () -> HadoopClientOptions.forStatement(Map.of(
                 "fs.defaultFS", "viewfs://reporting/", key, "relative")));
+    }
+
+    @Test
+    void multiRootLoadDoesNotReplaceTheSharedDefault() {
+        Map<String, String> options = HadoopClientOptions.forStatement(Map.of("fs.defaultFS", "viewfs://shared"));
+        HadoopClientOptions.bindViewFsRoot(options, List.of("viewfs://Team/one", "viewfs://team/two"));
+        Assertions.assertEquals("viewfs://shared", options.get("fs.defaultFS"));
+        HadoopClientOptions.bindViewFsRoot(options, List.of("viewfs://Team/one", "/two"));
+        Assertions.assertEquals("viewfs://shared", options.get("fs.defaultFS"));
     }
 
     @Test

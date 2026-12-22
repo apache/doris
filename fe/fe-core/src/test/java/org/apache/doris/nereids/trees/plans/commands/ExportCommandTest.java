@@ -77,6 +77,16 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     @Test
+    void testViewFsMountUsesExportDestination() throws Exception {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        String sql = "export table T1 to 'viewfs://team.reporting/warehouse/out_' with hdfs "
+                + "('fs.defaultFS'='viewfs://team', '" + mount + "'='hdfs://nn/reports')";
+        ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+        ExportJob job = generateExportJob(command);
+        Assertions.assertEquals("hdfs://nn/reports", job.getBrokerDesc().getBackendConfigProperties().get(mount));
+    }
+
+    @Test
     public void testGcsExportNormalizesPathAndPreservesCredentials() throws Exception {
         for (String scheme : new String[] {"gs", "s3"}) {
             for (String provider : new String[] {"DEFAULT", "COMPUTE_ENGINE"}) {

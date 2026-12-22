@@ -85,6 +85,27 @@ public class LoadCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testViewFsMountUsesLoadSource() {
+        String mount = "fs.viewfs.mounttable.team.reporting.link./warehouse";
+        String sql = "load label viewfs_load (data infile ('viewfs://team.reporting/warehouse/in') "
+                + "into table customer) with hdfs ('fs.defaultFS'='viewfs://team', '" + mount
+                + "'='hdfs://nn/reports')";
+        LoadCommand command = (LoadCommand) new NereidsParser().parseSingle(sql);
+        Assertions.assertEquals("hdfs://nn/reports", command.getBrokerDesc().getBackendConfigProperties().get(mount));
+    }
+
+    @Test
+    public void testViewFsLoadValidatesActualMountType() {
+        String mount = "fs.viewfs.mounttable.team.linkRegex.prod.linkMerge./warehouse";
+        String sql = "load label viewfs_load (data infile ('viewfs://team.linkRegex.prod/warehouse/a', "
+                + "'viewfs://team.linkRegex.prod/warehouse/b') into table customer) with hdfs "
+                + "('fs.defaultFS'='viewfs://team', '" + mount + "'='hdfs://nn/reports,relative')";
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new NereidsParser().parseSingle(sql));
+        Assertions.assertTrue(error.getMessage().contains(mount), error::getMessage);
+    }
+
+    @Test
     public void testGcpNativeCredentialForS3Load() {
         String loadSql = "LOAD LABEL gcp_native_load("
                 + " DATA INFILE(\"gs://load-bucket/customer\")"

@@ -122,6 +122,36 @@ class TVFTableSinkTest {
         Assertions.assertEquals(root + "/data/", FileSystemUtil.extractParentDirectory(resolved));
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "team%2Freporting, team/reporting",
+            "team%2FlinkNfly.prod, team/linkNfly.prod",
+            "team%2ElinkNfly.prod, team.linkNfly.prod",
+            "team.linkNfly.prod%2Farchive, team.linkNfly.prod/archive"
+    })
+    void selectsDecodedViewFsTableForRelativeWrites(String encoded, String table) throws AnalysisException {
+        String root = "viewfs://" + encoded;
+        String mount = "fs.viewfs.mounttable." + table + ".link./warehouse";
+        String target = "hdfs://nn/reports,2026";
+        String path = "warehouse/child/out_";
+        Map<String, String> props = HadoopClientOptions.forStatement(Map.of(
+                "fs.defaultFS", root + "/base", "file_path", path, "format", "csv", mount, target));
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs", props, List.of());
+        sink.bindDataSink();
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(root, thrift.getHadoopConfig().get("fs.defaultFS"));
+        Assertions.assertEquals(root + "/" + path, thrift.getFilePath());
+        Assertions.assertEquals(target, thrift.getHadoopConfig().get(mount));
+        String cleanup = TVFTableSink.normalizeSinkPath(
+                TVFTableSink.bindRemoteStorage("hdfs", new HashMap<>(props), path), path);
+        URI parent = new org.apache.hadoop.fs.Path(FileSystemUtil.extractParentDirectory(cleanup)).toUri();
+        Assertions.assertEquals("/warehouse/child", parent.getPath());
+        Assertions.assertEquals(table, URI.create(root).resolve(parent).getAuthority());
+        String qualified = thrift.getFilePath();
+        Assertions.assertEquals(cleanup, TVFTableSink.normalizeSinkPath(
+                TVFTableSink.bindRemoteStorage("hdfs", new HashMap<>(props), qualified), qualified));
+    }
+
     @Test
     void preservesColonInRelativeJfsDirectory() throws AnalysisException {
         TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs",
@@ -145,6 +175,21 @@ class TVFTableSinkTest {
                 Map.of("fs.defaultFS", "jfs://volume", "file_path", path, "format", "csv"), List.of());
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, sink::bindDataSink);
         Assertions.assertTrue(error.getMessage().contains(expectedError), error::getMessage);
+    }
+
+    @Test
+    void qualifiedViewFsWriteUsesDestinationForBothWriters() throws AnalysisException {
+        String root = "viewfs://team.linkNfly.prod";
+        String mount = "fs.viewfs.mounttable.team.linkNfly.prod.link./warehouse";
+        Map<String, String> props = HadoopClientOptions.forStatement(Map.of(
+                "fs.defaultFS", "viewfs://team", "file_path", root + "/warehouse/out_", "format", "csv",
+                mount, "hdfs://nn/reports,2026"));
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(0), "hdfs", props, List.of());
+        sink.bindDataSink();
+        TTVFTableSink thrift = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(root, thrift.getHadoopConfig().get("fs.defaultFS"));
+        Assertions.assertEquals(root, thrift.getProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(props.get(mount), thrift.getHadoopConfig().get(mount));
     }
 
     @Test

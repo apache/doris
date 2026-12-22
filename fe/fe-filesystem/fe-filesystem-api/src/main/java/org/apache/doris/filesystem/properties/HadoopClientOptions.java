@@ -34,7 +34,7 @@ public final class HadoopClientOptions {
     private static final Set<String> HDFS_SCHEMES = Set.of("hdfs", "viewfs", "jfs");
     private static final Set<String> REMOTE_SCHEMES = Set.of("hdfs", "viewfs", "jfs", "oss");
     private static final String VIEWFS_MOUNT_PREFIX = "fs.viewfs.mounttable.";
-    private static final Pattern VIEWFS_AUTHORITY = Pattern.compile("(?i)^viewfs://([^/]+)");
+    private static final Pattern HADOOP_ROOT = Pattern.compile("(?i)^(?:viewfs|hdfs):/(?:/[^/?#]+)?");
     // A table name may contain dots. Match the entry before inspecting its source path.
     private static final Pattern VIEWFS_ENTRY = Pattern.compile(
             "\\.(link(?:Merge)?(?=\\./)|link(?:Nfly|Regex)(?=\\.)|homedir$|linkFallback$|linkMergeSlash$)");
@@ -132,50 +132,89 @@ public final class HadoopClientOptions {
         return HDFS_SCHEMES.stream().anyMatch(scheme -> key.equals("fs." + scheme + ".impl.disable.cache"));
     }
 
-    /** Typed SQL aliases are case-insensitive. The table name and mount source are not. */
-    public static String viewFsTable(Map<String, String> options) {
-        String defaultTable = options.get("fs.viewfs.mounttable.default.name.key");
-        for (Map.Entry<String, String> option : options.entrySet()) {
-            String name = option.getKey();
-            boolean path = "uri".equalsIgnoreCase(name) || "file_path".equalsIgnoreCase(name);
-            if (!path && !"fs.defaultFS".equalsIgnoreCase(name) && !"broker.fs.defaultFS".equalsIgnoreCase(name)) {
-                continue;
+    public static boolean isViewFsMountKey(String key) {
+        return key.startsWith(VIEWFS_MOUNT_PREFIX) && !key.equals("fs.viewfs.mounttable.default.name.key");
+    }
+
+    /** Parse only the filesystem part. A path may contain literal spaces, glob patterns or percent signs. */
+    public static URI fileSystemRoot(String path) {
+        Matcher root = HADOOP_ROOT.matcher(path);
+        return root.find() ? URI.create(root.group()) : null;
+    }
+
+    /** Bind direct file statements before BrokerDesc constructs the provider. */
+    public static void bindViewFsRoot(Map<String, String> properties, List<String> paths) {
+        String root = null;
+        for (String path : paths) {
+            URI uri = fileSystemRoot(path);
+            if (uri == null || !"viewfs".equalsIgnoreCase(uri.getScheme())) {
+                return;
             }
-            Matcher authority = VIEWFS_AUTHORITY.matcher(path ? option.getValue() : option.getValue().trim());
-            if (authority.find()) {
-                if (path) {
-                    return authority.group(1);
+            // A LOAD can span filesystems. Table names are case-sensitive, unlike URI hosts.
+            String current = defaultFsFromUri(uri);
+            if (root != null && !root.equals(current)) {
+                return;
+            }
+            root = current;
+        }
+        if (root != null) {
+            properties.put("fs.defaultFS", root);
+        }
+    }
+
+    /** A qualified path takes precedence over the default, including an unnamed viewfs:/// path. */
+    public static URI fileSystemUri(Map<String, String> options, String defaultFs) {
+        for (Map.Entry<String, String> option : options.entrySet()) {
+            if ("uri".equalsIgnoreCase(option.getKey()) || "file_path".equalsIgnoreCase(option.getKey())) {
+                URI root = fileSystemRoot(option.getValue());
+                if (root != null) {
+                    return root;
                 }
-                defaultTable = authority.group(1);
             }
         }
-        return defaultTable;
+        return defaultFs == null ? null : fileSystemRoot(defaultFs.trim());
+    }
+
+    public static String viewFsTable(Map<String, String> options) {
+        String defaultFs = options.entrySet().stream()
+                .filter(e -> "fs.defaultFS".equalsIgnoreCase(e.getKey())
+                        || "broker.fs.defaultFS".equalsIgnoreCase(e.getKey()))
+                .map(Map.Entry::getValue).findFirst().orElse(null);
+        URI uri = fileSystemUri(options, defaultFs);
+        if (uri != null && "viewfs".equalsIgnoreCase(uri.getScheme()) && uri.getAuthority() != null) {
+            return uri.getAuthority();
+        }
+        return options.get("fs.viewfs.mounttable.default.name.key");
     }
 
     private static boolean isViewFsMountOption(String key, String value, String table) {
+        if (table == null || !key.startsWith(VIEWFS_MOUNT_PREFIX + table + ".")) {
+            return isMountCandidate(key, value, false);
+        }
+        // Hadoop strips the whole selected table name before reading the entry type.
+        Matcher entry = VIEWFS_ENTRY.matcher(key).region(VIEWFS_MOUNT_PREFIX.length() + table.length(), key.length());
+        if (!entry.lookingAt()) {
+            return false;
+        }
+        if (!validMountValue(entry.group(1), value)) {
+            throw new IllegalArgumentException("Unsupported mount target for property: " + key);
+        }
+        return true;
+    }
+
+    private static boolean isMountCandidate(String key, String value, boolean unboundStatement) {
         Matcher entry = VIEWFS_ENTRY.matcher(key);
-        if (table != null && key.startsWith(VIEWFS_MOUNT_PREFIX + table + ".")) {
-            // Hadoop strips the whole selected table name before reading the entry type.
-            if (!entry.region(VIEWFS_MOUNT_PREFIX.length() + table.length(), key.length()).lookingAt()) {
-                return false;
-            }
+        if (!entry.find(VIEWFS_MOUNT_PREFIX.length())) {
+            return false;
+        }
+        // Before binding, even a slash can be part of the decoded table name. For other
+        // tables in a shared configuration, don't reinterpret tokens in a mount source.
+        int slash = unboundStatement ? -1 : key.indexOf('/', entry.end());
+        do {
             if (validMountValue(entry.group(1), value)) {
                 return true;
             }
-        } else {
-            // Shared configurations also contain other tables. A dotted table name and the source
-            // can both contain link tokens. Preserve a valid interpretation until the table is
-            // selected, but never treat a token inside a source path as an entry.
-            int slash = key.indexOf('/');
-            if (!entry.find(VIEWFS_MOUNT_PREFIX.length()) || (slash >= 0 && entry.start() >= slash)) {
-                return false;
-            }
-            do {
-                if (validMountValue(entry.group(1), value)) {
-                    return true;
-                }
-            } while (entry.find() && (slash < 0 || entry.start() < slash));
-        }
+        } while (entry.find() && (slash < 0 || entry.start() < slash));
         throw new IllegalArgumentException("Unsupported mount target for property: " + key);
     }
 
@@ -212,7 +251,8 @@ public final class HadoopClientOptions {
     }
 
     public static Map<String, String> forStatement(Map<String, String> properties) {
-        String table = viewFsTable(properties);
+        // SQL options precede path binding and resource resolution. Check that a mount has
+        // a valid interpretation here. The provider validates its exact type after binding.
         Map<String, String> result = new LinkedHashMap<>();
         properties.forEach((name, value) -> {
             boolean broker = name.regionMatches(true, 0, "broker.", 0, 7);
@@ -239,14 +279,12 @@ public final class HadoopClientOptions {
                     || (lower.startsWith("fs.") && lower.endsWith(".support"))) {
                 throw new IllegalArgumentException("Storage property is not allowed in this statement: " + name);
             } else if (key.startsWith(VIEWFS_MOUNT_PREFIX)) {
-                // OUTFILE and resource-backed statements can bind the actual table later.
-                // If the entry belongs to a longer table, validate it as a shared mount.
-                if (!isViewFsMountOption(key, value, table) && !isViewFsMountOption(key, value, null)) {
+                if (!isMountCandidate(key, value, true)) {
                     return;
                 }
             } else if (lower.startsWith("fs.") || lower.startsWith("dfs.") || lower.startsWith("hadoop.")
                     || lower.startsWith("juicefs.")) {
-                if (!isHdfsOption(key, value, table) && !isOssClientOption(key)) {
+                if (!isHdfsOption(key, value) && !isOssClientOption(key)) {
                     return;
                 }
             }
@@ -257,8 +295,8 @@ public final class HadoopClientOptions {
 
     /** An authority-less ViewFS path selects the default mount table. */
     public static String defaultFsFromUri(URI uri) {
-        if ("viewfs".equalsIgnoreCase(uri.getScheme()) && uri.getAuthority() == null) {
-            return "viewfs:///";
+        if ("viewfs".equalsIgnoreCase(uri.getScheme())) {
+            return uri.getRawAuthority() == null ? "viewfs:///" : uri.getScheme() + "://" + uri.getRawAuthority();
         }
         return uri.getScheme() + "://" + uri.getAuthority();
     }

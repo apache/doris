@@ -678,6 +678,9 @@ public class OutFileClause {
      */
     private void analyzeBrokerDesc(Map<String, String> copiedProps) throws UserException {
         String brokerName = copiedProps.get(PROP_BROKER_NAME);
+        if (brokerName == null) {
+            HadoopClientOptions.bindViewFsRoot(copiedProps, List.of(filePath));
+        }
         brokerDesc = new BrokerDesc(brokerName, copiedProps);
         try {
             filePath = brokerDesc.getFileLocationForExport(filePath);
@@ -687,9 +690,11 @@ public class OutFileClause {
         // The BE writer needs the filesystem root even when the user only specifies the output path.
         if (brokerDesc.getStorageType() == StorageBackend.StorageType.HDFS
                 || brokerDesc.getStorageType() == StorageBackend.StorageType.JFS) {
-            // Rebind the source properties because getBackendConfigProperties() returns a copy.
-            copiedProps.put("fs.defaultFS", HadoopClientOptions.defaultFsFromUri(URI.create(filePath)));
-            brokerDesc = new BrokerDesc(brokerName, copiedProps);
+            String root = HadoopClientOptions.defaultFsFromUri(URI.create(filePath));
+            if (!root.equals(copiedProps.get("fs.defaultFS"))) {
+                copiedProps.put("fs.defaultFS", root);
+                brokerDesc = new BrokerDesc(brokerName, copiedProps);
+            }
         }
     }
 

@@ -2429,7 +2429,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         Optional<BrokerDesc> brokerDesc = Optional.empty();
         if (ctx.withRemoteStorageSystem() != null) {
-            brokerDesc = Optional.ofNullable(visitWithRemoteStorageSystem(ctx.withRemoteStorageSystem()));
+            brokerDesc = Optional.ofNullable(buildBrokerDesc(ctx.withRemoteStorageSystem(), List.of(path)));
         }
         return new ExportCommand(tableName, partitions, expr, path, filePropertiesMap, brokerDesc);
     }
@@ -2467,6 +2467,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public BrokerDesc visitWithRemoteStorageSystem(WithRemoteStorageSystemContext ctx) {
+        return buildBrokerDesc(ctx, List.of());
+    }
+
+    protected BrokerDesc buildBrokerDesc(WithRemoteStorageSystemContext ctx, List<String> paths) {
         BrokerDesc brokerDesc = null;
 
         Map<String, String> brokerPropertiesMap =
@@ -2475,6 +2479,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.S3() != null) {
             brokerDesc = new BrokerDesc("S3", StorageBackend.StorageType.S3, brokerPropertiesMap);
         } else if (ctx.HDFS() != null) {
+            HadoopClientOptions.bindViewFsRoot(brokerPropertiesMap, paths);
             brokerDesc = new BrokerDesc("HDFS", StorageBackend.StorageType.HDFS, brokerPropertiesMap);
         } else if (ctx.LOCAL() != null) {
             brokerDesc = new BrokerDesc("HDFS", StorageBackend.StorageType.LOCAL, brokerPropertiesMap);
@@ -2523,11 +2528,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
      */
     @Override
     public LogicalPlan visitLoad(DorisParser.LoadContext ctx) {
-        BrokerDesc brokerDesc = null;
-        if (ctx.withRemoteStorageSystem() != null) {
-            brokerDesc = visitWithRemoteStorageSystem(ctx.withRemoteStorageSystem());
-        }
-
         ResourceDesc resourceDesc = null;
         if (ctx.withRemoteStorageSystem() != null && ctx.withRemoteStorageSystem().resourceDesc() != null) {
             resourceDesc = visitResourceDesc(ctx.withRemoteStorageSystem().resourceDesc());
@@ -2628,6 +2628,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ddc.deleteOn == null ? null : getExpression(ddc.deleteOn.expression()),
                     ddc.sequenceColumn == null ? null : ddc.sequenceColumn.identifier().getText(),
                     dataProperties));
+        }
+        BrokerDesc brokerDesc = null;
+        if (ctx.withRemoteStorageSystem() != null) {
+            List<String> paths = dataDescriptions.stream().map(NereidsDataDescription::getFilePaths)
+                    .filter(files -> files != null).flatMap(List::stream).collect(Collectors.toList());
+            brokerDesc = buildBrokerDesc(ctx.withRemoteStorageSystem(), paths);
         }
         Map<String, String> properties = Collections.emptyMap();
         if (ctx.propertyClause() != null) {

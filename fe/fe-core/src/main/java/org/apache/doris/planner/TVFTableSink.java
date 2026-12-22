@@ -135,7 +135,7 @@ public class TVFTableSink extends DataSink {
                 StorageAdapter storageAdapter = bindRemoteStorage(tvfName, propsCopy, filePath);
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
                 if (fileType == TFileType.FILE_HDFS) {
-                    filePath = normalizeSinkPath(storageAdapter, filePath, backendConnectProps, true);
+                    filePath = normalizeSinkPath(storageAdapter, filePath, backendConnectProps);
                     // OSS-HDFS expands the bucket authority. The native writer strips this exact prefix.
                     if (storageAdapter.getType() == StorageTypeId.OSS_HDFS) {
                         backendConnectProps.put("fs.defaultFS", ossHdfsRoot(filePath));
@@ -221,8 +221,11 @@ public class TVFTableSink extends DataSink {
     }
 
     public static StorageAdapter bindRemoteStorage(String tvfName, Map<String, String> properties, String filePath) {
-        if ("hdfs".equals(tvfName) && HadoopClientOptions.isRemoteHadoopUri(filePath)) {
-            properties.put("uri", filePath);
+        if ("hdfs".equals(tvfName)) {
+            if (HadoopClientOptions.isRemoteHadoopUri(filePath)) {
+                properties.put("uri", filePath);
+            }
+            HadoopClientOptions.bindViewFsRoot(properties, List.of(filePath));
         }
         StorageAdapter adapter = StorageAdapter.of(properties);
         adapter.checkStorageKind("hdfs".equals(tvfName) ? StorageKind.HDFS_COMPATIBLE : StorageKind.OBJECT_STORAGE);
@@ -231,11 +234,23 @@ public class TVFTableSink extends DataSink {
 
     /** Resolve unqualified paths against the bound provider before both cleanup and writing. */
     public static String normalizeSinkPath(StorageAdapter adapter, String filePath) {
-        return normalizeSinkPath(adapter, filePath, adapter.getBackendConfigProperties(), false);
+        String location = normalizeSinkPath(adapter, filePath, adapter.getBackendConfigProperties());
+        if (!StringUtils.startsWithIgnoreCase(location, "viewfs://")) {
+            return location;
+        }
+        // The writer consumes a URI, while cleanup uses Hadoop Path(String) with a literal
+        // authority. If the decoded name contains '/', let Hadoop qualify the absolute path
+        // with the bound default URI instead of treating part of the name as a directory.
+        URI root = HadoopClientOptions.fileSystemRoot(location);
+        if (root.getRawAuthority() == null || root.getRawAuthority().equals(root.getAuthority())) {
+            return location;
+        }
+        String path = location.substring(root.toString().length());
+        return root.getAuthority().contains("/") ? path : root.getScheme() + "://" + root.getAuthority() + path;
     }
 
     private static String normalizeSinkPath(StorageAdapter adapter, String filePath,
-            Map<String, String> backendConnectProps, boolean forWriter) {
+            Map<String, String> backendConnectProps) {
         // Match scheme:/ and scheme:// without parsing the filename. A relative directory can
         // contain a literal colon, as in snapshot:2026-12-18/out_.
         if (adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE
@@ -253,11 +268,7 @@ public class TVFTableSink extends DataSink {
                 // HDFS and ViewFS ignore directories in their default URI. Use the same root
                 // for cleanup and both writer configurations. ViewFS also has an unnamed table.
                 if ((viewFs || uri.getRawAuthority() != null) && uri.getPath().length() > 1) {
-                    // Hadoop Path(String) takes a literal authority for cleanup. The native
-                    // writer parses its connection URI and strips that exact prefix from the path.
-                    defaultFs = forWriter && viewFs && uri.getRawAuthority() != null
-                            ? uri.getScheme() + "://" + uri.getRawAuthority()
-                            : HadoopClientOptions.defaultFsFromUri(uri);
+                    defaultFs = HadoopClientOptions.defaultFsFromUri(uri);
                     backendConnectProps.put("fs.defaultFS", defaultFs);
                 }
                 // Whole-URI encoding would turn the IPv6 brackets into path characters.
