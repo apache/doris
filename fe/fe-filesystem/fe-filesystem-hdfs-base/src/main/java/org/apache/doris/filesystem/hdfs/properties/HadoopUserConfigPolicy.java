@@ -17,6 +17,8 @@
 
 package org.apache.doris.filesystem.hdfs.properties;
 
+import org.apache.doris.kerberos.AuthType;
+
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.Failover;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.HedgedRead;
@@ -97,7 +99,8 @@ final class HadoopUserConfigPolicy {
             }
             if (!hadoopKey && !"ipc.client.fallback-to-simple-auth-allowed".equals(key)) {
                 // Typed aliases are translated by their provider.
-                if (("hdfs.authentication.type".equals(key) && !validAuthentication(value))
+                if (("hdfs.authentication.type".equals(key)
+                        && !AuthType.isSupportedAuthType(value.toLowerCase(Locale.ROOT)))
                         || ("oss.hdfs.fs.defaultFS".equals(key) && !validDefaultFs(value, schemes))) {
                     throw unsupported(key);
                 }
@@ -136,7 +139,7 @@ final class HadoopUserConfigPolicy {
             case "fs.AbstractFileSystem.jfs.impl":
                 return schemes.contains("jfs") && "io.juicefs.JuiceFS".equals(value);
             case "hadoop.security.authentication":
-                return validAuthentication(value);
+                return AuthType.isSupportedAuthType(value.toLowerCase(Locale.ROOT));
             case HdfsClientConfigKeys.DFS_DATA_TRANSFER_PROTECTION_KEY:
             case "hadoop.rpc.protection":
                 return Arrays.stream(value.split(",", -1))
@@ -166,10 +169,6 @@ final class HadoopUserConfigPolicy {
             return OSS_OPTIONS.contains(key);
         }
         return schemes.contains("jfs") && JFS_META.matcher(key).matches();
-    }
-
-    private static boolean validAuthentication(String value) {
-        return "simple".equalsIgnoreCase(value) || "kerberos".equalsIgnoreCase(value);
     }
 
     private static boolean validDefaultFs(String value, Set<String> schemes) {

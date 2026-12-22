@@ -62,16 +62,22 @@ class HdfsPropertiesTest {
         return props.getBackendConfigProperties();
     }
 
-    @Test
-    void kerberosAuthParamsAreTranslatedToHadoopKeys() {
+    @ParameterizedTest
+    @CsvSource({
+            "hdfs.authentication.type, kerberos",
+            "hdfs.authentication.type, KeRbErOs",
+            "hadoop.security.authentication, KERBEROS"
+    })
+    void kerberosAuthParamsAreTranslatedToHadoopKeys(String key, String value) {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
-        raw.put("hdfs.authentication.type", "kerberos");
+        raw.put(key, value);
         raw.put("hdfs.authentication.kerberos.principal", "doris/host@REALM");
         raw.put("hdfs.authentication.kerberos.keytab", "/etc/security/doris.keytab");
 
         Map<String, String> resolved = resolve(raw);
 
+        Assertions.assertEquals(value, resolved.get("hdfs.security.authentication"));
         Assertions.assertEquals("kerberos", resolved.get("hadoop.security.authentication"));
         Assertions.assertEquals("doris/host@REALM", resolved.get("hadoop.kerberos.principal"));
         Assertions.assertEquals("/etc/security/doris.keytab", resolved.get("hadoop.kerberos.keytab"));
@@ -148,6 +154,7 @@ class HdfsPropertiesTest {
     @ParameterizedTest
     @CsvSource({
             "hadoop.security.authentication, simple, unsupported",
+            "hadoop.security.authentication, SiMpLe, TOKEN",
             "hadoop.rpc.protection, privacy, unknown",
             "dfs.data.transfer.protection, 'integrity, privacy', 'privacy,'",
             "ipc.client.fallback-to-simple-auth-allowed, false, maybe",
