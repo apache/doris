@@ -56,4 +56,15 @@ suite("test_mod") {
         sql "select pmod(-9223372036854775808,-1); "
         exception "Division of minimal signed number by minus one is an undefined"
     }
+
+    // Opening the fragment must not evaluate width_bucket before IF selects rows.
+    sql "set short_circuit_evaluation = true"
+    qt_div_short_circuit """
+        SELECT IF(k1 = 0, width_bucket(1, 0, 4, 1 DIV 2), 7)
+        FROM test_mod ORDER BY k1
+    """
+    test {
+        sql "SELECT IF(k1 = 1, width_bucket(1, 0, 4, 1 DIV 2), 7) FROM test_mod"
+        exception "The desired number(0) of buckets must be a positive integer value."
+    }
 }

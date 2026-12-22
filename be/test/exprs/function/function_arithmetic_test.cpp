@@ -287,7 +287,7 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
         // A non-NULL nullable constant has only one mask byte. The result must share
         // the full left mask even when the divisor's type is nullable.
         {
-            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({-7, 15, 7}, {0, 1, 0});
+            auto left = ColumnHelper::create_nullable_column<DataTypeInt64>({-7, 16, 7}, {0, 1, 0});
             ColumnPtr right = ColumnConst::create(
                     ColumnHelper::create_nullable_column<DataTypeInt64>({3}, {0}), 3);
             Block block;
@@ -607,7 +607,7 @@ TEST(function_arithmetic_test, int_divide_null_payload_and_zero_divisor_test) {
         ColumnPtr left_col = ColumnNullable::create(
                 left_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 1}));
         auto right_col =
-                ColumnHelper::create_nullable_column<DataTypeInt64>({3, -1, 0, -1}, {0, 0, 1, 0});
+                ColumnHelper::create_nullable_column<DataTypeInt64>({3, -1, 2, -1}, {0, 0, 1, 0});
 
         Block block;
         Status st =
@@ -620,6 +620,7 @@ TEST(function_arithmetic_test, int_divide_null_payload_and_zero_divisor_test) {
         EXPECT_EQ(res_data[0], 3);
         EXPECT_TRUE(res.is_null_at(1));
         EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_EQ(res_data[2], 0);
         EXPECT_TRUE(res.is_null_at(3));
         EXPECT_EQ(res_data[3], 0);
         EXPECT_EQ(assert_cast<const ColumnInt64&>(*left_nested).get_data()[1], min_int64);

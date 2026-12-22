@@ -56,6 +56,10 @@ public:
 
     bool use_default_implementation_for_nulls() const override { return false; }
 
+    // Keep DIV and its parents out of fragment-open evaluation in unused IF branches.
+    // The execution wrapper can still evaluate two constant arguments on one row.
+    bool is_use_default_implementation_for_constants() const override { return false; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         const auto& left = block.get_by_position(arguments[0]);

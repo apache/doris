@@ -1445,11 +1445,11 @@ TEST(MathFunctionTest, binary_math_null_payload_test) {
     }
 
     {
-        // The masked positive base would pass the domain check and yield 2 if evaluated.
+        // Ignoring either mask on the last two rows would yield log(10, 100) = 2.
         auto left_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
                 {10.0, -5.0, 10.0, 10.0}, {0, 1, 0, 1});
         auto right_col = ColumnHelper::create_nullable_column<DataTypeFloat64>(
-                {100.0, 100.0, -1.0, 100.0}, {0, 0, 1, 0});
+                {100.0, 100.0, 100.0, 100.0}, {0, 0, 1, 0});
 
         Block block;
         Status st = run_binary("log", left_col, nullable_double_type, right_col,
