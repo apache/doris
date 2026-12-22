@@ -111,17 +111,6 @@ bool StoragePageCache::lookup(const CacheKey& key, PageCacheHandle* handle,
     return true;
 }
 
-bool StoragePageCache::probe(const CacheKey& key, PageCacheHandle* handle,
-                             segment_v2::PageTypePB page_type) {
-    auto* cache = _get_page_cache(page_type);
-    auto* entry = cache->probe(key.encode());
-    if (entry == nullptr) {
-        return false;
-    }
-    *handle = PageCacheHandle(cache, entry);
-    return true;
-}
-
 void StoragePageCache::insert(const CacheKey& key, DataPage* data, PageCacheHandle* handle,
                               segment_v2::PageTypePB page_type, bool in_memory) {
     CachePriority priority = CachePriority::NORMAL;

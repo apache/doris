@@ -22,6 +22,7 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -49,6 +50,58 @@
 
 namespace doris::format::parquet::native {
 namespace {
+
+// The default stream may read a full column buffer on a small miss. Bound
+// each refill at the next pinned page so a 64 KiB hole cannot pull another
+// MiB of already resident data into FileCache on the foreground thread.
+class ParquetRangeStream final : public io::BufferedStreamReader {
+public:
+    ParquetRangeStream(io::FileReaderSPtr file, uint64_t start, uint64_t length, size_t buffer_size,
+                       const ParquetPagePins& pins)
+            : _file(std::move(file)),
+              _start(start),
+              _end(start + length),
+              _buffer_size(buffer_size),
+              _pins(pins) {}
+
+    Status read_bytes(const uint8_t** buf, uint64_t offset, size_t length,
+                      const io::IOContext* ctx) override {
+        if (offset < _start || offset >= _end || length > _end - offset) {
+            return Status::IOError("Parquet read outside column chunk at {} for {} bytes", offset,
+                                   length);
+        }
+        if (!_window || offset < _window_start || offset >= _window_end ||
+            length > _window_end - offset) {
+            _window_start = offset;
+            // The header parser can request a lookahead that crosses a boundary.
+            // Restrict only optional buffering, never truncate a required read.
+            _window_end = std::max(offset + length, _pins.next_pinned_offset(_end, offset));
+            const auto span = _window_end - offset;
+            _window.emplace(_file, offset, span, std::min<size_t>(span, _buffer_size));
+        }
+        return _window->read_bytes(buf, offset, length, ctx);
+    }
+
+    Status read_bytes(Slice& slice, uint64_t offset, const io::IOContext* ctx) override {
+        const uint8_t* data = nullptr;
+        RETURN_IF_ERROR(read_bytes(&data, offset, slice.size, ctx));
+        slice = Slice(data, slice.size);
+        return Status::OK();
+    }
+
+    std::string path() override { return _file->path(); }
+    int64_t mtime() const override { return _file->mtime(); }
+
+private:
+    io::FileReaderSPtr _file;
+    uint64_t _start;
+    uint64_t _end;
+    size_t _buffer_size;
+    const ParquetPagePins& _pins;
+    uint64_t _window_start = 0;
+    uint64_t _window_end = 0;
+    std::optional<io::BufferedFileStreamReader> _window;
+};
 
 ParquetTimeUnit parquet_time_unit(const tparquet::TimeUnit& unit) {
     if (unit.__isset.MILLIS) {
@@ -796,8 +849,14 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
                 std::min({prefetch_buffer_size, budget->max_per_column, budget->remaining});
         budget->remaining -= prefetch_buffer_size;
     }
-    _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
-                                                                    prefetch_buffer_size);
+    if (options.page_pins && _offset_index) {
+        // Only indexed plans can leave a cold gap followed by more pinned pages.
+        _stream_reader = std::make_unique<ParquetRangeStream>(
+                file, chunk_start, chunk_len, prefetch_buffer_size, *options.page_pins);
+    } else {
+        _stream_reader = std::make_unique<io::BufferedFileStreamReader>(
+                file, chunk_start, chunk_len, prefetch_buffer_size);
+    }
     ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,
                                options.compat.data_page_v2_always_compressed, std::move(crypto));
 

@@ -24,14 +24,18 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <utility>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/config.h"
+#include "format_v2/parquet/selection_vector.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "storage/cache/page_cache.h"
 #include "util/coding.h"
+#include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/thrift_util.h"
 
@@ -44,66 +48,148 @@ struct IOContext;
 namespace doris::format::parquet::native {
 static constexpr size_t INIT_PAGE_HEADER_SIZE = 128;
 
-bool ParquetPagePins::try_pin_chunk(StoragePageCache& cache, const std::string& file_key,
-                                    int64_t offset, int64_t end) {
-    if (offset < 0 || end <= offset) {
-        return false;
+void ParquetPagePins::Plan::add(int64_t start, int64_t end) {
+    if (count > 0) {
+        auto& last = ranges[count - 1];
+        // FileCache downloads aligned blocks. Splitting two misses inside one
+        // block would enqueue two tasks for the same bytes.
+        const auto block = config::file_cache_each_block_size;
+        if (count == ranges.size() || last.end == start ||
+            (last.end - 1) / block == start / block) {
+            last.end = end;
+            return;
+        }
     }
-    Pages pending;
-    if (!_probe_chunk(cache, file_key, offset, end, pending)) {
-        _stats.abandoned_pages += pending.size();
-        ++_stats.fallback_chunks;
-        return false;
-    }
-    _stats.skipped_bytes += end - offset;
-    _pages.merge(pending);
-    return true;
+    ranges[count++] = {.start = start, .end = end};
 }
 
-bool ParquetPagePins::_probe_chunk(StoragePageCache& cache, const std::string& file_key,
-                                   int64_t offset, int64_t end, Pages& pending) {
-    // A hot first page says nothing about the tail. Roll back all tentative handles
-    // on a missing dictionary, a hole, or trailing compatibility padding.
-    size_t remaining = _budget.remaining_bytes;
-    while (offset < end) {
-        if (_budget.remaining_probes == 0 || remaining == 0 || config::disable_storage_page_cache) {
-            return false;
+ParquetPagePins::Plan ParquetPagePins::plan_chunk(
+        StoragePageCache& cache, const std::string& file_key, int64_t start, int64_t end,
+        const tparquet::OffsetIndex* index,
+        std::span<const doris::format::parquet::RowRange> selected) {
+    Plan plan;
+    if (index && !index->page_locations.empty()) {
+        // Locations have already been validated against the chunk by the index loader.
+        // A dictionary prefix and the first data header are needed even for a late seek.
+        const auto& pages = index->page_locations;
+        const int64_t first = pages.front().offset;
+        if (pages.size() + (first > start) > _budget.remaining_probes ||
+            _budget.remaining_bytes == 0) {
+            plan.add(start, end);
+        } else {
+            auto visit = [&](int64_t offset, int64_t size) {
+                if (!_pin_page(cache, file_key, offset, end, size)) {
+                    plan.add(offset, offset + size);
+                }
+            };
+            if (first > start) {
+                visit(start, first - start);
+            }
+            size_t row = 0;
+            for (size_t i = 0; i < pages.size(); ++i) {
+                const auto& page = pages[i];
+                if (i > 0 && !selected.empty()) {
+                    while (row < selected.size() &&
+                           selected[row].start + selected[row].length <= page.first_row_index) {
+                        ++row;
+                    }
+                    if (row == selected.size()) {
+                        break;
+                    }
+                    if (i + 1 < pages.size() &&
+                        selected[row].start >= pages[i + 1].first_row_index) {
+                        continue;
+                    }
+                }
+                visit(page.offset, page.compressed_page_size);
+            }
         }
-        --_budget.remaining_probes;
-        ++_stats.probes;
-        PageCacheHandle handle;
-        if (!cache.probe({file_key, cast_set<size_t>(end), offset}, &handle,
-                         segment_v2::DATA_PAGE)) {
-            return false;
+    } else {
+        // Without an index only the resident prefix is traversable. At the
+        // first hole, retain the prefix and schedule the entire unknown suffix.
+        for (int64_t pos = start; pos < end;) {
+            const int64_t span = _pin_page(cache, file_key, pos, end, 0);
+            if (span == 0) {
+                plan.add(pos, end);
+                break;
+            }
+            pos += span;
+        }
+    }
+    _stats.skipped_bytes += end - start;
+    for (size_t i = 0; i < plan.count; ++i) {
+        _stats.skipped_bytes -= plan.ranges[i].end - plan.ranges[i].start;
+    }
+    _stats.fallback_chunks += plan.count != 0;
+    return plan;
+}
+
+int64_t ParquetPagePins::_pin_page(StoragePageCache& cache, const std::string& file_key,
+                                   int64_t offset, int64_t end, int64_t span) {
+    if (_budget.remaining_probes == 0 || _budget.remaining_bytes == 0 ||
+        config::disable_storage_page_cache) {
+        return 0;
+    }
+    --_budget.remaining_probes;
+    ++_stats.probes;
+    // Retaining the ordinary lookup handle pins the exact object. This counts
+    // as a cache access even if the scan later skips the page or stops early.
+    PageCacheHandle handle;
+    try {
+        // Optional read-ahead must leave the query's GC wait available to the
+        // decoder if its tracked map allocation hits the memory limit.
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        memory.disable_wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            }
+        });
+        if (!cache.lookup({file_key, cast_set<size_t>(end), offset}, &handle,
+                          segment_v2::DATA_PAGE)) {
+            return 0;
         }
         const Slice data = handle.data();
-        if (data.size > remaining) {
-            return false;
+        if (data.size > _budget.remaining_bytes) {
+            ++_stats.abandoned_pages;
+            return 0;
         }
-        remaining -= data.size;
-        // Cached payloads may be decompressed. Use the serialized size to locate
-        // the next key, then discard variable-length min/max statistics immediately.
-        int64_t span;
-        {
+        if (span == 0) {
+            // Cached payloads can be decompressed. Only the serialized size
+            // from the header locates the next key without an OffsetIndex.
             SCOPED_RAW_TIMER(&_stats.header_decode_ns);
             tparquet::PageHeader header;
             auto header_size = cast_set<uint32_t>(data.size);
             if (!deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(data.data), &header_size,
                                         true, &header)
                          .ok() ||
-                header_size == 0 || header.compressed_page_size < 0) {
-                return false;
+                header_size == 0 || header.compressed_page_size < 0 ||
+                static_cast<int64_t>(header_size) + header.compressed_page_size > end - offset) {
+                ++_stats.abandoned_pages;
+                return 0;
             }
             span = static_cast<int64_t>(header_size) + header.compressed_page_size;
         }
-        if (span > end - offset) {
-            return false;
+        _pages.try_emplace(std::make_pair(end, offset), std::move(handle));
+        _budget.remaining_bytes -= data.size;
+        return span;
+    } catch (const Exception& e) {
+        if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+            throw;
         }
-        pending.emplace(std::make_pair(end, offset), std::move(handle));
-        offset += span;
+    } catch (const std::bad_alloc&) {
     }
-    _budget.remaining_bytes = remaining;
-    return true;
+    _stats.abandoned_pages += handle.cache() != nullptr;
+    _budget.remaining_probes = 0;
+    return 0;
+}
+
+uint64_t ParquetPagePins::next_pinned_offset(uint64_t end, uint64_t offset) const {
+    auto it = _pages.upper_bound({end, offset});
+    return it != _pages.end() && it->first.first == end ? it->first.second : end;
 }
 
 void ParquetPagePins::release_before(uint64_t end, uint64_t offset) {
@@ -114,7 +200,7 @@ void ParquetPagePins::release_before(uint64_t end, uint64_t offset) {
 }
 
 bool ParquetPagePins::take(uint64_t end, uint64_t offset, PageCacheHandle* handle) {
-    // A dictionary may already have been read before prefetch was scheduled.
+    // Indexed navigation can advance past pages without parsing their headers.
     release_before(end, offset);
     auto it = _pages.find({end, offset});
     if (it == _pages.end()) {
@@ -122,7 +208,6 @@ bool ParquetPagePins::take(uint64_t end, uint64_t offset, PageCacheHandle* handl
     }
     *handle = std::move(it->second);
     _pages.erase(it);
-    handle->promote();
     return true;
 }
 

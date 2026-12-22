@@ -624,7 +624,8 @@ Status build_native_prefetch_ranges(
             // PARQUET-816 compatibility padding, so warm-up cannot target different bytes.
             ranges->push_back(
                     ParquetPageCacheRange {.offset = static_cast<int64_t>(chunk_range.offset),
-                                           .size = static_cast<int64_t>(chunk_range.length)});
+                                           .size = static_cast<int64_t>(chunk_range.length),
+                                           .leaf_column_id = leaf_column_id});
         }
     }
     return Status::OK();
@@ -1744,11 +1745,6 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_predicate_columns.clear();
     _current_non_predicate_columns.clear();
     _current_dictionary_filters.clear();
-    _current_page_pins = file_context.native_page_cache_enabled && _condition_cache_ctx &&
-                                         _condition_cache_ctx->is_hit &&
-                                         !request.row_ids.has_value()
-                                 ? std::make_shared<native::RowGroupPagePins>()
-                                 : nullptr;
     const auto& thrift_metadata = file_context.native_metadata->to_thrift();
     const auto compat = native::parquet_reader_compat(
             thrift_metadata.__isset.created_by ? thrift_metadata.created_by : std::string {});
@@ -1768,14 +1764,24 @@ Status ParquetScanScheduler::open_next_row_group(
     }
     auto* local_read_ahead = local_budget ? &*local_budget : nullptr;
     TEST_SYNC_POINT_CALLBACK("ParquetReader::local_read_ahead_budget", local_read_ahead);
-    // Probed predicate readers execute with the same budget as the other leaves. Their cursor
-    // stays on the base reader because the merge cache assumes sequential reads within a range.
-    RETURN_IF_ERROR(prepare_current_dictionary_filters(
-            file_context, file_schema, request, row_group_request.predicate_columns, row_group_idx,
-            row_group_metadata, local_read_ahead));
     _current_merge_range_active = file_context.set_native_random_access_ranges(
             native_ranges, detail::average_prefetch_range_size(native_ranges), _profile,
             _merge_read_slice_size);
+    if (!_current_merge_range_active && !request.row_ids.has_value()) {
+        // Page residency is independent of the condition cache. Schedule before
+        // dictionary filtering, which may already consume the first data header.
+        if (file_context.native_page_cache_enabled && !file_context.is_local_file() &&
+            !config::disable_storage_page_cache) {
+            _current_page_pins = std::make_shared<native::RowGroupPagePins>();
+        }
+        const auto prefetch_columns =
+                adaptive_predicate_prefetch_columns(request, row_group_request.predicate_columns);
+        RETURN_IF_ERROR(prefetch_current_row_group_columns(
+                file_context, file_schema, request, prefetch_columns, PrefetchStage::PREDICATE));
+    }
+    RETURN_IF_ERROR(prepare_current_dictionary_filters(
+            file_context, file_schema, request, row_group_request.predicate_columns, row_group_idx,
+            row_group_metadata, local_read_ahead));
 
     for (const auto& col : row_group_request.predicate_columns) {
         const auto local_id = col.column_id();
@@ -1809,15 +1815,6 @@ Status ParquetScanScheduler::open_next_row_group(
                 &column_reader, local_read_ahead,
                 _current_page_pins ? &_current_page_pins->predicate : nullptr));
         _current_predicate_columns[local_id] = std::move(column_reader);
-    }
-    // Start warming filter-column chunks as soon as their row group is selected. The native
-    // BufferedFileStreamReader later consumes the same Doris file-cache blocks; prefetch never
-    // changes row/column materialization order.
-    if (!_current_merge_range_active) {
-        const auto prefetch_columns =
-                adaptive_predicate_prefetch_columns(request, row_group_request.predicate_columns);
-        RETURN_IF_ERROR(prefetch_current_row_group_columns(
-                file_context, file_schema, request, prefetch_columns, PrefetchStage::PREDICATE));
     }
     for (const auto& col : row_group_request.non_predicate_columns) {
         const auto local_id = col.column_id();
@@ -3070,7 +3067,29 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     if (_current_page_pins) {
         pins = predicate ? &_current_page_pins->predicate : &_current_page_pins->output;
     }
-    file_context.prefetch_ranges(ranges, nullptr, pins);
+    std::unordered_set<int64_t> deferred_blocks;
+    const auto& physical = _current_row_group_request ? *_current_row_group_request : request;
+    if (pins && predicate && scan_columns.size() < physical.predicate_columns.size()) {
+        // Adaptive filtering can schedule a strict subset of the predicate leaves.
+        // Preserve shared boundary blocks without warming entire deferred columns.
+        std::vector<ParquetPageCacheRange> all;
+        RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
+                metadata, file_schema, physical.predicate_columns, _current_row_group_id,
+                file_context.native_file->size(), compat.parquet_816_padding, &all));
+        std::unordered_set<int> scheduled;
+        for (const auto& range : ranges) {
+            scheduled.insert(range.leaf_column_id);
+        }
+        const int64_t block = config::file_cache_each_block_size;
+        for (const auto& range : all) {
+            if (!scheduled.contains(range.leaf_column_id)) {
+                deferred_blocks.insert(range.offset / block);
+                deferred_blocks.insert((range.end_offset() - 1) / block);
+            }
+        }
+    }
+    file_context.prefetch_ranges(ranges, _current_row_group_id, _current_offset_indexes,
+                                 _current_selected_ranges, pins, std::move(deferred_blocks));
     if (pins) {
         const auto& stats = pins->statistics();
         const auto& counters = _scan_profile.page_cache_probe;
@@ -3344,8 +3363,18 @@ Status ParquetScanScheduler::read_next_batch(
         size_t* rows, bool* eof) {
     DORIS_CHECK(_active_request != nullptr);
     *rows = 0;
+    // The downstream operator can pause after the final nonempty batch. Release
+    // unused reservations now, once all deferred slices have been materialized.
+    auto release_finished_pins = [&] {
+        if (_current_page_pins && _current_range_idx == _current_selected_ranges.size() &&
+            _pending_predicate_selection.empty()) {
+            _current_page_pins->predicate.clear();
+            _current_page_pins->output.clear();
+        }
+    };
     if (!_pending_predicate_selection.empty()) {
         RETURN_IF_ERROR(materialize_pending_predicate_batch(*_active_request, file_block, rows));
+        release_finished_pins();
         *eof = false;
         return Status::OK();
     }
@@ -3423,6 +3452,7 @@ Status ParquetScanScheduler::read_next_batch(
             _publish_adaptive_state();
             continue;
         }
+        release_finished_pins();
         *eof = false;
         return Status::OK();
     }

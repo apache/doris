@@ -288,11 +288,9 @@ void LRUCache::_lru_remove(LRUHandle* e) {
 }
 
 void LRUCache::_lru_append(LRUHandle* list, LRUHandle* e) {
-    // Returning unused probes at the cold end avoids displacing hot pages after
-    // a failed chunk walk. Any overlapping demand access wins, even if released first.
-    auto* before = e->probe_only ? list->next : list;
-    e->next = before;
-    e->prev = before->prev;
+    // Make "e" newest entry by inserting just before *list
+    e->next = list;
+    e->prev = list->prev;
     e->prev->next = e;
     e->next->prev = e;
 
@@ -328,7 +326,6 @@ Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
         }
         e->refs++;
         ++_hit_count;
-        e->probe_only = false;
         e->last_visit_time = UnixMillis();
     } else {
         ++_miss_count;
@@ -345,36 +342,6 @@ Cache::Handle* LRUCache::lookup(const CacheKey& key, uint32_t hash) {
         }
     }
     return reinterpret_cast<Cache::Handle*>(e);
-}
-
-Cache::Handle* LRUCache::probe(const CacheKey& key, uint32_t hash) {
-    std::lock_guard l(_mutex);
-    auto* e = _table.lookup(key, hash);
-    if (e == nullptr) {
-        // A speculative miss must not refresh the LRU-K admission history.
-        return nullptr;
-    }
-    // refs == 1 means only the cache owns this entry. The first probe removes
-    // it from eviction. Later probes must preserve any overlapping real read,
-    // even if its handle is released before the last probe.
-    if (e->refs == 1) {
-        _lru_remove(e);
-        e->probe_only = true;
-    }
-    ++e->refs;
-    return reinterpret_cast<Cache::Handle*>(e);
-}
-
-void LRUCache::promote(Cache::Handle* handle) {
-    std::lock_guard l(_mutex);
-    // The key may now name a different value. Charge this read to the retained
-    // object without looking it up again or reinserting an erased entry.
-    // Each consuming probe counts as a hit, even when another reader used it first.
-    auto* e = reinterpret_cast<LRUHandle*>(handle);
-    e->probe_only = false;
-    e->last_visit_time = UnixMillis();
-    ++_lookup_count;
-    ++_hit_count;
 }
 
 void LRUCache::update_charge(Cache::Handle* handle, size_t charge) {
@@ -578,7 +545,6 @@ Cache::Handle* LRUCache::insert(const CacheKey& key, uint32_t hash, void* value,
     e->refs = 1; // only one for the returned handle.
     e->next = e->prev = nullptr;
     e->in_cache = false;
-    e->probe_only = false;
     e->priority = priority;
     e->type = _type;
     memcpy(e->key_data, key.data(), key.size());
@@ -694,7 +660,6 @@ PrunedInfo LRUCache::prune() {
 }
 
 PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
-    // Cold probe returns can precede older entries, so they cannot terminate a lazy scan.
     LRUHandle* to_remove_head = nullptr;
     {
         std::lock_guard l(_mutex);
@@ -705,7 +670,7 @@ PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
                 _evict_one_entry(p);
                 p->next = to_remove_head;
                 to_remove_head = p;
-            } else if (lazy_mode && !p->probe_only) {
+            } else if (lazy_mode) {
                 break;
             }
             p = next;
@@ -718,7 +683,7 @@ PrunedInfo LRUCache::prune_if(CachePrunePredicate pred, bool lazy_mode) {
                 _evict_one_entry(p);
                 p->next = to_remove_head;
                 to_remove_head = p;
-            } else if (lazy_mode && !p->probe_only) {
+            } else if (lazy_mode) {
                 break;
             }
             p = next;
@@ -858,17 +823,6 @@ Cache::Handle* ShardedLRUCache::insert(const CacheKey& key, void* value, size_t 
 Cache::Handle* ShardedLRUCache::lookup(const CacheKey& key) {
     const uint32_t hash = _hash_slice(key);
     return _shards[_shard(hash)]->lookup(key, hash);
-}
-
-Cache::Handle* ShardedLRUCache::probe(const CacheKey& key) {
-    const uint32_t hash = _hash_slice(key);
-    return _shards[_shard(hash)]->probe(key, hash);
-}
-
-void ShardedLRUCache::promote(Handle* handle) {
-    // The handle keeps the immutable hash alive until release, even after erase.
-    auto* h = reinterpret_cast<LRUHandle*>(handle);
-    _shards[_shard(h->hash)]->promote(handle);
 }
 
 void ShardedLRUCache::release(Handle* handle) {

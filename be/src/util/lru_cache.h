@@ -188,18 +188,7 @@ public:
     // longer needed.
     virtual Handle* lookup(const CacheKey& key) = 0;
 
-    // Pin a resident entry while deciding whether it will be read. Unlike lookup(),
-    // this leaves demand counters, last_visit_time and LRU-K miss history untouched.
-    // Unsupported caches report a miss. Release every successful probe, even on rollback.
-    virtual Handle* probe(const CacheKey& key) { return nullptr; }
-
-    // Record one demand hit for a live probe when its caller commits to using it.
-    // Call at most once per probe. This neither acquires nor consumes a reference.
-    virtual void promote(Handle* handle) {}
-
-    // Release a reference from insert(), lookup() or probe(). When the last user
-    // leaves, a resident entry touched only by probes returns to the cold end.
-    // Its original list position is not preserved.
+    // Release a mapping returned by a previous Lookup().
     // REQUIRES: handle must not have been released yet.
     // REQUIRES: handle must have been returned by a method on *this.
     virtual void release(Handle* handle) = 0;
@@ -208,7 +197,8 @@ public:
     // memory tracker. The caller must hold a live handle. Stale smaller charges are ignored.
     virtual void update_charge(Handle* handle, size_t charge) = 0;
 
-    // A live handle keeps its value readable even after erase or replacement.
+    // Return the value encapsulated in a handle returned by a
+    // successful lookup().
     // REQUIRES: handle must not have been released yet.
     // REQUIRES: handle must have been returned by a method on *this.
     virtual void* value(Handle* handle) = 0;
@@ -254,7 +244,7 @@ private:
 };
 
 // An entry is a variable length heap-allocated structure.  Entries
-// are kept in a circular doubly linked list in eviction order while idle.
+// are kept in a circular doubly linked list ordered by access time.
 // Note: member variables can only be POD types and raw pointer,
 // cannot be class objects or smart pointers, because LRUHandle will be created using malloc.
 struct LRUHandle {
@@ -265,8 +255,7 @@ struct LRUHandle {
     size_t charge;
     size_t key_length;
     size_t total_size; // Entry charge, used to limit cache capacity, LRUCacheType::SIZE including key length.
-    bool in_cache;   // Whether entry is in the cache.
-    bool probe_only; // No demand access since removal from the eviction list.
+    bool in_cache; // Whether entry is in the cache.
     uint32_t refs;
     uint32_t hash; // Hash of key(); used for fast sharding and comparisons
     CachePriority priority = CachePriority::NORMAL;
@@ -365,8 +354,6 @@ public:
     Cache::Handle* insert(const CacheKey& key, uint32_t hash, void* value, size_t charge,
                           CachePriority priority = CachePriority::NORMAL);
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
-    Cache::Handle* probe(const CacheKey& key, uint32_t hash);
-    void promote(Cache::Handle* handle);
     void release(Cache::Handle* handle);
     void update_charge(Cache::Handle* handle, size_t charge);
     void erase(const CacheKey& key, uint32_t hash);
@@ -441,8 +428,6 @@ public:
     Handle* insert(const CacheKey& key, void* value, size_t charge,
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override;
-    Handle* probe(const CacheKey& key) override;
-    void promote(Handle* handle) override;
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override;
     void erase(const CacheKey& key) override;

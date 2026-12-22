@@ -393,7 +393,7 @@ public:
 private:
     tparquet::ColumnChunk _chunk_meta;
     const tparquet::OffsetIndex* _offset_index = nullptr;
-    std::unique_ptr<io::BufferedFileStreamReader> _stream_reader;
+    std::unique_ptr<io::BufferedStreamReader> _stream_reader;
     std::unique_ptr<ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>> _chunk_reader;
 #ifdef BE_TEST
     size_t _dictionary_materialization_count = 0;

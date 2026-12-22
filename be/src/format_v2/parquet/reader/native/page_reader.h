@@ -20,7 +20,9 @@
 #include <gen_cpp/parquet_types.h>
 #include <stdint.h>
 
+#include <array>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -49,6 +51,10 @@ struct IOContext;
 struct Slice;
 } // namespace doris
 
+namespace doris::format::parquet {
+struct RowRange;
+}
+
 namespace doris::format::parquet::native {
 
 struct ParquetPagePinBudget {
@@ -60,12 +66,27 @@ struct ParquetPagePinBudget {
 class ParquetPagePins {
 public:
     explicit ParquetPagePins(ParquetPagePinBudget& budget) : _budget(budget) {}
-    bool try_pin_chunk(StoragePageCache& cache, const std::string& file_key, int64_t offset,
-                       int64_t end);
+    // The cold ranges are submitted to FileCache. Cap fragmentation on alternating
+    // hits and misses, merging the tail into the last request when the cap is reached.
+    struct Plan {
+        struct Range {
+            int64_t start;
+            int64_t end;
+        };
+        std::array<Range, 8> ranges {};
+        size_t count = 0;
+        void add(int64_t start, int64_t end);
+    };
+
+    Plan plan_chunk(StoragePageCache& cache, const std::string& file_key, int64_t start,
+                    int64_t end, const tparquet::OffsetIndex* index = nullptr,
+                    std::span<const doris::format::parquet::RowRange> selected = {});
+    void clear() { _pages.clear(); }
     bool take(uint64_t end, uint64_t offset, PageCacheHandle* handle);
     void release_before(uint64_t end, uint64_t offset);
+    uint64_t next_pinned_offset(uint64_t end, uint64_t offset) const;
 
-    // Each stage is scheduled once. Report speculative work separately from demand reads.
+    // Each stage contributes its scheduling counters once.
     struct Statistics {
         int64_t header_decode_ns = 0;
         int64_t probes = 0;
@@ -78,8 +99,8 @@ public:
 private:
     // Keep only tracked descriptors. Thrift statistics can be larger than the page body.
     using Pages = DorisMap<std::pair<uint64_t, uint64_t>, PageCacheHandle>;
-    bool _probe_chunk(StoragePageCache& cache, const std::string& file_key, int64_t offset,
-                      int64_t end, Pages& pending);
+    int64_t _pin_page(StoragePageCache& cache, const std::string& file_key, int64_t offset,
+                      int64_t end, int64_t span);
     Pages _pages;
     ParquetPagePinBudget& _budget;
     Statistics _stats;

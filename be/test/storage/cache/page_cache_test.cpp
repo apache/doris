@@ -20,10 +20,7 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
-#include <utility>
-
 #include "gtest/gtest_pred_impl.h"
-#include "testutil/scoped_storage_page_cache.h"
 
 namespace doris {
 
@@ -39,102 +36,6 @@ public:
 
     std::shared_ptr<MemTrackerLimiter> mem_tracker;
 };
-
-namespace {
-
-void insert_probe_test_page(StoragePageCache& cache, const StoragePageCache::CacheKey& key,
-                            char value) {
-    auto* page = new DataPage(1, true, segment_v2::DATA_PAGE);
-    page->data()[0] = value;
-    PageCacheHandle handle;
-    cache.insert(key, page, &handle, segment_v2::DATA_PAGE);
-}
-
-} // namespace
-
-TEST_F(StoragePageCacheTest, ProbeMissPreservesAnExistingHandle) {
-    ScopedStoragePageCache isolated;
-    auto& cache = *StoragePageCache::instance();
-    const StoragePageCache::CacheKey key("page", 100, 0);
-    insert_probe_test_page(cache, key, 'a');
-    PageCacheHandle handle;
-    ASSERT_TRUE(cache.probe(key, &handle, segment_v2::DATA_PAGE));
-    EXPECT_FALSE(cache.probe({"page", 100, 1}, &handle, segment_v2::DATA_PAGE));
-    EXPECT_FALSE(cache.probe({"page", 101, 0}, &handle, segment_v2::DATA_PAGE));
-    EXPECT_FALSE(cache.probe({"other", 100, 0}, &handle, segment_v2::DATA_PAGE));
-    ASSERT_NE(handle.cache(), nullptr);
-    EXPECT_EQ(handle.data().data[0], 'a');
-}
-
-TEST_F(StoragePageCacheTest, ProbeHonorsDisabledPageCaches) {
-    ScopedStoragePageCache isolated;
-    auto& cache = *StoragePageCache::instance();
-    const StoragePageCache::CacheKey key("page", 100, 0);
-    insert_probe_test_page(cache, key, 'a');
-    PageCacheHandle handle;
-    EXPECT_FALSE(cache.probe(key, &handle, segment_v2::INDEX_PAGE));
-    EXPECT_FALSE(cache.probe(key, &handle, segment_v2::PRIMARY_KEY_INDEX_PAGE));
-    EXPECT_EQ(handle.cache(), nullptr);
-    ASSERT_TRUE(cache.probe(key, &handle, segment_v2::DATA_PAGE));
-    EXPECT_EQ(handle.data().data[0], 'a');
-}
-
-TEST_F(StoragePageCacheTest, MovedProbeCanBeConsumedAfterErase) {
-    ScopedStoragePageCache isolated;
-    auto& cache = *StoragePageCache::instance();
-    const StoragePageCache::CacheKey key("page", 100, 0);
-    insert_probe_test_page(cache, key, 'a');
-    PageCacheHandle pending;
-    ASSERT_TRUE(cache.probe(key, &pending, segment_v2::DATA_PAGE));
-    PageCacheHandle reader(std::move(pending));
-    cache.erase(key, segment_v2::DATA_PAGE);
-    PageCacheHandle missing;
-    ASSERT_FALSE(cache.lookup(key, &missing, segment_v2::DATA_PAGE));
-    reader.promote();
-    EXPECT_EQ(reader.data().data[0], 'a');
-    EXPECT_FALSE(cache.probe(key, &missing, segment_v2::DATA_PAGE));
-}
-
-TEST_F(StoragePageCacheTest, ReplacingPageKeepsProbeAndNewReaderIndependent) {
-    ScopedStoragePageCache isolated;
-    auto& cache = *StoragePageCache::instance();
-    const StoragePageCache::CacheKey key("page", 100, 0);
-    insert_probe_test_page(cache, key, 'a');
-    PageCacheHandle original;
-    ASSERT_TRUE(cache.probe(key, &original, segment_v2::DATA_PAGE));
-    insert_probe_test_page(cache, key, 'b');
-    original.promote();
-    PageCacheHandle reader;
-    ASSERT_TRUE(cache.lookup(key, &reader, segment_v2::DATA_PAGE));
-    EXPECT_EQ(original.data().data[0], 'a');
-    EXPECT_EQ(reader.data().data[0], 'b');
-}
-
-TEST_F(StoragePageCacheTest, LastProbeDestructorReleasesPageAfterShrink) {
-    ScopedStoragePageCache isolated;
-    auto& cache = *StoragePageCache::instance();
-    const StoragePageCache::CacheKey key("page", 100, 0);
-    insert_probe_test_page(cache, key, 'a');
-    auto* policy = cache._get_page_cache(segment_v2::DATA_PAGE);
-    const auto initial = policy->get_usage();
-    ASSERT_GT(initial, 0);
-    {
-        PageCacheHandle reader;
-        {
-            PageCacheHandle pending;
-            ASSERT_TRUE(cache.probe(key, &pending, segment_v2::DATA_PAGE));
-            ASSERT_TRUE(cache.probe(key, &reader, segment_v2::DATA_PAGE));
-            policy->adjust_capacity_weighted(0);
-            EXPECT_EQ(policy->get_usage(), initial);
-        }
-        EXPECT_EQ(policy->get_usage(), initial);
-        reader.promote();
-        EXPECT_EQ(reader.data().data[0], 'a');
-    }
-    EXPECT_EQ(policy->get_usage(), 0);
-    PageCacheHandle missing;
-    EXPECT_FALSE(cache.probe(key, &missing, segment_v2::DATA_PAGE));
-}
 
 // All cache space is allocated to data pages
 TEST_F(StoragePageCacheTest, data_page_only) {
