@@ -32,6 +32,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
+#include "storage/iterators.h"
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/segment.h"
@@ -448,8 +449,8 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     EXPECT_TRUE(has);
 }
 
-TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailure) {
-    SegmentFooterPB footer;
+static void write_variant_external_meta(SegmentFooterPB& footer, io::FileReaderSPtr& fr,
+                                        const std::string& file_path) {
     footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
     const int32_t root_uid = 1;
     ColumnMetaPB* root = footer.add_columns();
@@ -464,6 +465,8 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
 
     ColumnMetaPB* non_sparse = footer.add_columns();
     non_sparse->set_unique_id(2);
+    non_sparse->set_encoding(PLAIN_ENCODING);
+    non_sparse->add_indexes()->set_type(ORDINAL_INDEX);
     non_sparse->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
     {
         PathInData full_path("v1.key0");
@@ -472,7 +475,6 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
         non_sparse->set_none_null_size(123);
     }
 
-    std::string file_path = make_test_file_path("variant_ext_meta_limiter.bin");
     io::FileWriterPtr fw;
     auto fs = io::global_local_filesystem();
     Status st = fs->create_file(file_path, &fw);
@@ -498,12 +500,85 @@ TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailu
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(fw->close().ok());
 
-    io::FileReaderSPtr fr;
     io::FileReaderOptions opts;
     st = fs->open_file(file_path, &fr, &opts);
     ASSERT_TRUE(st.ok()) << st.to_json();
-    auto recording_fr = std::make_shared<RecordingFileReader>(fr);
+}
 
+TEST(ExternalColMetaUtilTest, ColdVariantPathDoesNotRelockRootMetadata) {
+    // A second lookup would recursively lock the same shared_mutex. Detect it
+    // before locking so the test also fails on reader-preferring platforms.
+    class TrackingReader final : public VariantColumnReader {
+    public:
+        const SubcolumnColumnMetaInfo::Node* get_subcolumn_meta_by_path(
+                const PathInData& path) const override {
+            ADD_FAILURE() << "Repeated metadata lookup for " << path.get_path();
+            return nullptr;
+        }
+    };
+
+    auto footer = std::make_shared<SegmentFooterPB>();
+    io::FileReaderSPtr fr;
+    ASSERT_NO_FATAL_FAILURE(
+            write_variant_external_meta(*footer, fr, make_test_file_path("variant_cold_path.bin")));
+    constexpr int32_t root_uid = 1;
+    TabletColumn root;
+    root.set_name("v1");
+    root.set_unique_id(root_uid);
+    root.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ColumnReaderOptions opts;
+    opts.tablet_schema = std::make_shared<TabletSchema>();
+    opts.tablet_schema->append_column(root);
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(*footer, fr).ok());
+    OlapReaderStatistics stats;
+    StorageReadOptions read_opts(stats);
+    read_opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+    auto reader = std::make_shared<TrackingReader>();
+    ASSERT_TRUE(
+            reader->init(opts, &accessor, footer, root_uid, footer->num_rows(), fr, &stats).ok());
+    TabletColumn leaf;
+    leaf.set_name("v1.key0");
+    leaf.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    leaf.set_unique_id(-1);
+    leaf.set_parent_unique_id(root_uid);
+    leaf.set_path_info(PathInData("v1.key0"));
+
+    // Use a fresh path cache for each plan, including after the tree is populated.
+    for (auto mode : {ReaderType::READER_QUERY, ReaderType::READER_CHECKSUM}) {
+        if (mode == ReaderType::READER_CHECKSUM) {
+            read_opts.io_ctx.reader_type = mode;
+            read_opts.tablet_has_extracted_variant_columns = true;
+            ASSERT_TRUE(reader->load_external_meta_once(&stats).ok());
+        }
+        ColumnReaderCache cache(&accessor, opts.tablet_schema, fr, footer->num_rows(),
+                                [&](std::shared_ptr<SegmentFooterPB>& out, OlapReaderStatistics*,
+                                    const io::IOContext*) {
+                                    out = footer;
+                                    return Status::OK();
+                                });
+        cache._insert_direct({root_uid, {}}, reader);
+        DataTypePtr type;
+        auto st = reader->infer_data_type_for_path(&type, leaf, read_opts, &cache);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_NE(type, nullptr);
+        EXPECT_EQ(type->get_primitive_type(), TYPE_INT);
+        if (mode == ReaderType::READER_CHECKSUM) {
+            leaf.set_path_info(PathInData("v1.missing"));
+            ASSERT_TRUE(reader->infer_data_type_for_path(&type, leaf, read_opts, &cache).ok());
+            EXPECT_EQ(type->get_primitive_type(), TYPE_VARIANT);
+        }
+    }
+}
+
+TEST(ExternalColMetaUtilTest, VariantColumnReaderRebuiltAfterPageAllocationFailure) {
+    SegmentFooterPB footer;
+    const int32_t root_uid = 1;
+    io::FileReaderSPtr fr;
+    ASSERT_NO_FATAL_FAILURE(write_variant_external_meta(
+            footer, fr, make_test_file_path("variant_ext_meta_limiter.bin")));
+    auto recording_fr = std::make_shared<RecordingFileReader>(fr);
+    Status st;
     TUniqueId query_id;
     query_id.hi = 100;
     query_id.lo = 200;
