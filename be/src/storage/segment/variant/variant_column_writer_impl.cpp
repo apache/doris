@@ -2351,8 +2351,8 @@ Status VariantSubcolumnWriter::finalize() {
                 RETURN_IF_ERROR(chunk.builder->convert_to(flush_type));
                 non_null_value_size += chunk.builder->rowids().size();
                 if (!storage_type) {
-                    precision = std::max(
-                            precision, variant_decimal_precision(*chunk.builder->column()));
+                    precision = std::max(precision,
+                                         variant_decimal_precision(*chunk.builder->column()));
                 }
             }
             if (precision) {
