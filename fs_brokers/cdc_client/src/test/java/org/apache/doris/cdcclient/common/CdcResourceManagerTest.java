@@ -119,34 +119,29 @@ class CdcResourceManagerTest {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
         try (var first = resources.newSnapshotQuota("first");
                 var next = resources.newSnapshotQuota("next")) {
-            assertEquals(3, first.tryReserveSlots(16));
-            assertEquals(0, next.tryReserveSlots(1));
+            assertEquals(0, first.tryAcquireReaderSlots(0));
+            assertEquals(3, first.tryAcquireReaderSlots(16));
+            assertEquals(0, next.tryAcquireReaderSlots(1));
             first.close();
-            assertEquals(1, next.tryReserveSlots(1));
+            assertEquals(1, next.tryAcquireReaderSlots(1));
         }
         assertEquals(resources.getSnapshotQuotaBytes(), resources.getAvailableSnapshotBytes());
     }
 
     @Test
-    void taskReusesItsSlotOnlyAfterTheLastBatchCloses() throws Exception {
+    void taskCanReuseSlotAfterReaderExitEvenIfConsumerStillHasRecords() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(1024 * MIB, new Properties());
-        try (CdcResourceManager.SnapshotQuota quota = resources.newSnapshotQuota("snapshot")) {
-            assertEquals(1, quota.tryReserveSlots(1));
-            try (ManagedReader<Object> reader =
-                            quota.createSnapshotReader(Object::new, ignored -> terminatedWorker());
-                    ReaderBatch<String> batch =
-                            reader.pollBatch(ignored -> List.of("row").iterator())) {
-                reader.close();
-                assertNull(quota.createSnapshotReader(Object::new, ignored -> terminatedWorker()));
-                batch.close();
-                try (ManagedReader<Object> next =
-                        quota.createSnapshotReader(Object::new, ignored -> terminatedWorker())) {
-                    assertNotNull(next);
-                    quota.close();
-                    assertEquals(
-                            resources.getBytesPerSnapshotReader(),
-                            resources.getReservedSnapshotBytes());
-                }
+        try (var quota = resources.newSnapshotQuota("snapshot")) {
+            assertEquals(1, quota.tryAcquireReaderSlots(1));
+            var reader = quota.createSnapshotReader(Object::new, ignored -> terminatedWorker());
+            var records = reader.poll(ignored -> List.of("row").iterator());
+            assertNull(quota.createSnapshotReader(Object::new, ignored -> terminatedWorker()));
+            reader.close();
+            try (var next = quota.createSnapshotReader(Object::new, ignored -> terminatedWorker())) {
+                assertNotNull(next);
+                assertEquals("row", records.next());
+                quota.close();
+                assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             }
         }
         assertEquals(0, resources.getReservedSnapshotBytes());
@@ -158,7 +153,7 @@ class CdcResourceManagerTest {
         config.setProperty(ConfigUtil.MAX_QUEUE_BYTES_SYS_PROP, Long.toString(4096 * MIB));
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, config);
         try (var quota = resources.newSnapshotQuota("snapshot")) {
-            assertThrows(IllegalArgumentException.class, () -> quota.tryReserveSlots(1));
+            assertThrows(IllegalArgumentException.class, () -> quota.tryAcquireReaderSlots(1));
         }
         assertEquals(0, resources.getReservedSnapshotBytes());
     }
@@ -168,7 +163,7 @@ class CdcResourceManagerTest {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
         IllegalStateException failure = new IllegalStateException("creation failed");
         try (var quota = resources.newSnapshotQuota("snapshot")) {
-            assertEquals(1, quota.tryReserveSlots(1));
+            assertEquals(1, quota.tryAcquireReaderSlots(1));
             assertSame(
                     failure,
                     assertThrows(
@@ -211,22 +206,11 @@ class CdcResourceManagerTest {
                             }
                             return terminatedWorker();
                         });
-        FutureTask<Void> first =
-                new FutureTask<>(
-                        () -> {
-                            reader.close();
-                            return null;
-                        });
-        FutureTask<Void> second =
-                new FutureTask<>(
-                        () -> {
-                            reader.close();
-                            return null;
-                        });
+        FutureTask<Void> first = new FutureTask<>(reader::close, null);
         new Thread(first).start();
         try {
             assertTrue(closing.await(5, TimeUnit.SECONDS));
-            new Thread(second).start();
+            reader.close();
             assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             // Closing a different reader must not need the slow connector's lock.
             managedReader(resources, Object::new, ignored -> terminatedWorker()).close();
@@ -234,7 +218,6 @@ class CdcResourceManagerTest {
             finishClose.countDown();
         }
         first.get(5, TimeUnit.SECONDS);
-        second.get(5, TimeUnit.SECONDS);
         assertEquals(1, closes.get());
         assertEquals(0, resources.getReservedSnapshotBytes());
     }
@@ -296,28 +279,6 @@ class CdcResourceManagerTest {
     }
 
     @Test
-    void polledBatchRetainsReservationAfterReaderCloseUntilBatchClose() throws Exception {
-        CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
-        try (ManagedReader<Object> reader =
-                        managedReader(resources, Object::new, ignored -> terminatedWorker());
-                ReaderBatch<String> batch =
-                        reader.pollBatch(
-                                ignored -> Collections.singletonList("record").iterator())) {
-            reader.close();
-            resources.refreshClosingReaders();
-            assertNull(reader.getReader());
-            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
-            assertEquals("record", batch.next());
-            assertFalse(batch.hasNext());
-            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
-            batch.close();
-            batch.close();
-            resources.refreshClosingReaders();
-            assertEquals(0, resources.getReservedSnapshotBytes());
-        }
-    }
-
-    @Test
     void retainsReservationAcrossCloseTimeoutUntilWorkerAndPollExit() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
         ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -342,17 +303,14 @@ class CdcResourceManagerTest {
         FutureTask<Void> poll =
                 new FutureTask<>(
                         () -> {
-                            try (ReaderBatch<Object> ignored =
-                                    reader.pollBatch(
-                                            unused -> {
-                                                polling.countDown();
-                                                // The connector needs time to exit even after
-                                                // interruption.
-                                                Uninterruptibles.awaitUninterruptibly(finishPoll);
-                                                return Collections.emptyIterator();
-                                            })) {
-                                return null;
-                            }
+                            reader.poll(
+                                    unused -> {
+                                        polling.countDown();
+                                        // The poll can outlive the connector even after interruption.
+                                        Uninterruptibles.awaitUninterruptibly(finishPoll);
+                                        return Collections.emptyIterator();
+                                    });
+                            return null;
                         });
         new Thread(poll).start();
         try {
@@ -360,13 +318,11 @@ class CdcResourceManagerTest {
             reader.close();
             resources.retryClosingReaders();
             assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
-            try (ReaderBatch<Object> batch =
-                    reader.pollBatch(
-                            ignored -> {
-                                throw new AssertionError("poll after close");
-                            })) {
-                assertFalse(batch.hasNext());
-            }
+            var afterClose =
+                    reader.poll(ignored -> {
+                        throw new AssertionError("poll after close");
+                    });
+            assertFalse(afterClose.hasNext());
             finishWorker.countDown();
             assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
             resources.retryClosingReaders();
@@ -394,7 +350,7 @@ class CdcResourceManagerTest {
             Supplier<T> factory,
             Function<T, ExecutorService> closer) {
         try (var quota = resources.newSnapshotQuota("snapshot")) {
-            return quota.tryReserveSlots(1) == 0
+            return quota.tryAcquireReaderSlots(1) == 0
                     ? null
                     : quota.createSnapshotReader(factory, closer);
         }

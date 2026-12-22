@@ -94,27 +94,30 @@ class PostgresWriteResumeITCase {
 
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
-            assertWriterStopped();
+            List<Thread> writers = jobWriters();
+            assertThat(writers).hasSize(1);
             harness.enterBinlog(splits);
 
             insert(3, "carol");
             List<Integer> first = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
             assertThat(first).containsExactly(3);
-            assertWriterStopped();
+            assertThat(jobWriters()).isEqualTo(writers);
 
             insert(4, "dave");
             List<Integer> second = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
             // resumed from the committed offset: only the new row, no re-read of id=3
             assertThat(second).containsExactly(4);
             assertThat(second).doesNotContain(3);
+            assertThat(jobWriters()).isEqualTo(writers);
         }
+        await().atMost(Duration.ofSeconds(5)).until(() -> jobWriters().isEmpty());
     }
 
-    private void assertWriterStopped() {
+    private List<Thread> jobWriters() {
         String name = "-stream-load-executor-" + jobId + "-";
-        await().atMost(Duration.ofSeconds(5))
-                .until(() -> Thread.getAllStackTraces().keySet().stream()
-                        .noneMatch(thread -> thread.getName().contains(name)));
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().contains(name))
+                .toList();
     }
 
     private List<Integer> ids(List<String> records) throws Exception {

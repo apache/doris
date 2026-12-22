@@ -44,9 +44,9 @@ public class CdcResourceManager {
     private final long snapshotQuotaBytes;
     private final long bytesPerSnapshotReader;
     private final int maxSnapshotReaders;
-    private final Semaphore snapshotSlots;
+    private final Semaphore snapshotReaderSlots;
     // Only for task status. The semaphore owns the wait order.
-    private final Set<String> waitingSnapshotTasks = ConcurrentHashMap.newKeySet();
+    private final Set<String> waitingSnapshotTaskIds = ConcurrentHashMap.newKeySet();
     private final Set<ManagedReader<?>> closingReaders = ConcurrentHashMap.newKeySet();
 
     public CdcResourceManager() {
@@ -81,7 +81,7 @@ public class CdcResourceManager {
         bytesPerSnapshotReader = resolveBytesPerSnapshotReader(config, heapBytes);
         maxSnapshotReaders =
                 (int) Math.min(Integer.MAX_VALUE, snapshotQuotaBytes / bytesPerSnapshotReader);
-        snapshotSlots = new Semaphore(maxSnapshotReaders, true);
+        snapshotReaderSlots = new Semaphore(maxSnapshotReaders, true);
         LOG.info(
                 "CDC memory allocation initialized: maxHeapBytes={}, sinkSoftLimitBytes={}, "
                         + "sinkEarlyFlushMinBytes={}, snapshotQuotaBytes={}, bytesPerSnapshotReader={}, maxSnapshotReaders={}",
@@ -131,7 +131,7 @@ public class CdcResourceManager {
     }
 
     public boolean isWaitingForSnapshot(String taskId) {
-        return waitingSnapshotTasks.contains(taskId);
+        return waitingSnapshotTaskIds.contains(taskId);
     }
 
     public String getSnapshotQuotaWaitReason() {
@@ -143,12 +143,13 @@ public class CdcResourceManager {
                 + snapshotQuotaBytes;
     }
 
-    public void refreshClosingReaders() {
+    public void releaseTerminatedReaders() {
         closingReaders.forEach(ManagedReader::releaseIfTerminated);
     }
 
     public long getReservedSnapshotBytes() {
-        return (maxSnapshotReaders - snapshotSlots.availablePermits()) * bytesPerSnapshotReader;
+        return (maxSnapshotReaders - snapshotReaderSlots.availablePermits())
+                * bytesPerSnapshotReader;
     }
 
     public long getAvailableSnapshotBytes() {
@@ -156,7 +157,7 @@ public class CdcResourceManager {
     }
 
     private void checkSnapshotCapacity() {
-        if (bytesPerSnapshotReader > snapshotQuotaBytes) {
+        if (maxSnapshotReaders == 0) {
             throw new IllegalArgumentException(
                     "CDC snapshot reader reservation exceeds memory quota: requestedBytes="
                             + bytesPerSnapshotReader
@@ -189,9 +190,10 @@ public class CdcResourceManager {
         return new SnapshotQuota(jobId);
     }
 
-    /** A snapshot task keeps its admitted slots across split boundaries. */
+    /** One snapshot task reuses its slots until it has started all its splits. */
     public final class SnapshotQuota implements AutoCloseable {
         private final String jobId;
+        // Slots held by this task and ready for another split.
         private int availableSlots;
         private boolean closed;
         private Thread waitingThread;
@@ -200,40 +202,48 @@ public class CdcResourceManager {
             this.jobId = jobId;
         }
 
-        public int tryReserveSlots(int requestedReaders) {
-            return reserveSlots(requestedReaders, null);
+        public int tryAcquireReaderSlots(int requestedReaders) {
+            return acquireReaderSlots(requestedReaders, null);
         }
 
         /** Only a scheduled job waits for its first slot. Extra slots must never delay a split. */
-        public int reserveSlots(int requestedReaders, String taskId) {
+        public int acquireReaderSlots(int requestedReaders, String taskId) {
             checkSnapshotCapacity();
-            refreshClosingReaders();
-            int acquired = 0;
+            releaseTerminatedReaders();
+            if (requestedReaders <= 0) {
+                return 0;
+            }
+            int acquiredSlots = 0;
             try {
-                // Timed tryAcquire respects FIFO even at zero timeout. Plain tryAcquire can barge.
-                while (acquired < requestedReaders) {
-                    if (!snapshotSlots.tryAcquire(0, TimeUnit.SECONDS)) {
-                        if (acquired > 0 || taskId == null) {
-                            break;
-                        }
-                        awaitFirstSlot(taskId);
+                // A zero timeout respects queued waiters on a fair semaphore.
+                if (!snapshotReaderSlots.tryAcquire(0, TimeUnit.SECONDS)) {
+                    if (taskId == null) {
+                        return 0;
                     }
-                    acquired++;
+                    awaitFirstSlot(taskId);
                 }
+                acquiredSlots = 1;
+
+                // Start with whatever parallelism is available now.
+                while (acquiredSlots < requestedReaders
+                        && snapshotReaderSlots.tryAcquire(0, TimeUnit.SECONDS)) {
+                    acquiredSlots++;
+                }
+
                 synchronized (this) {
                     if (closed) {
                         throw new CancellationException("Snapshot closed for job " + jobId);
                     }
-                    availableSlots = acquired;
-                    acquired = 0; // Ownership passed to this quota.
+                    availableSlots = acquiredSlots;
+                    acquiredSlots = 0; // The quota now owns these slots.
                     return availableSlots;
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException("Snapshot admission interrupted for job " + jobId);
             } finally {
-                if (acquired > 0) {
-                    snapshotSlots.release(acquired);
+                if (acquiredSlots > 0) {
+                    snapshotReaderSlots.release(acquiredSlots);
                 }
             }
         }
@@ -251,10 +261,10 @@ public class CdcResourceManager {
                         jobId,
                         taskId,
                         getSnapshotQuotaWaitReason());
-                waitingSnapshotTasks.add(taskId);
-                snapshotSlots.acquire();
+                waitingSnapshotTaskIds.add(taskId);
+                snapshotReaderSlots.acquire();
             } finally {
-                waitingSnapshotTasks.remove(taskId);
+                waitingSnapshotTaskIds.remove(taskId);
                 synchronized (this) {
                     waitingThread = null;
                 }
@@ -264,7 +274,7 @@ public class CdcResourceManager {
         public <R> ManagedReader<R> createSnapshotReader(
                 Supplier<R> factory, Function<R, ExecutorService> closer) {
             // A connector may have terminated since the previous poll.
-            refreshClosingReaders();
+            releaseTerminatedReaders();
             synchronized (this) {
                 if (closed || availableSlots == 0) {
                     return null;
@@ -284,12 +294,13 @@ public class CdcResourceManager {
 
         private synchronized void returnSlot() {
             if (closed) {
-                snapshotSlots.release();
+                snapshotReaderSlots.release();
             } else {
                 availableSlots++;
             }
         }
 
+        /** Release unused slots now. Active readers return theirs to the process on exit. */
         @Override
         public synchronized void close() {
             if (!closed) {
@@ -298,7 +309,7 @@ public class CdcResourceManager {
                     waitingThread.interrupt();
                 }
                 if (availableSlots > 0) {
-                    snapshotSlots.release(availableSlots);
+                    snapshotReaderSlots.release(availableSlots);
                 }
                 availableSlots = 0;
             }

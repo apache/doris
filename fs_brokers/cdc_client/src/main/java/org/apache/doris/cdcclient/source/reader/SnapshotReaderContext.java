@@ -18,11 +18,11 @@
 package org.apache.doris.cdcclient.source.reader;
 
 import org.apache.doris.cdcclient.common.ManagedReader;
-import org.apache.doris.cdcclient.common.ReaderBatch;
 
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.kafka.connect.source.SourceRecord;
 
+import java.util.Iterator;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -36,8 +36,7 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
     private final ST splitState;
     private ManagedReader<R> managedReader;
     private CompletableFuture<Void> submitFuture;
-    @Setter private CompletableFuture<ReaderBatch<SourceRecord>> pollFuture;
-    @Setter private ReaderBatch<SourceRecord> batch;
+    @Setter private CompletableFuture<Iterator<SourceRecord>> pollFuture;
     private volatile boolean closed;
 
     public SnapshotReaderContext(S split, ST splitState) {
@@ -45,7 +44,7 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
         this.splitState = splitState;
     }
 
-    public void submit(ManagedReader<R> reader, Runnable submitSplit, Executor executor) {
+    public void submitSplitAsync(ManagedReader<R> reader, Runnable submitSplit, Executor executor) {
         reader.setSnapshotSplitId(split.splitId());
         managedReader = reader;
         submitFuture =
@@ -58,13 +57,18 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
                         executor);
     }
 
+    Iterator<SourceRecord> pollReadyRecords() throws Exception {
+        if (pollFuture == null || !pollFuture.isDone()) {
+            return null;
+        }
+        Iterator<SourceRecord> records = pollFuture.get();
+        pollFuture = null;
+        return records;
+    }
+
     @Override
     public void close() {
         closed = true;
-        if (pollFuture != null) {
-            // Claimed batches belong to the consumer; discard only unclaimed results.
-            pollFuture.thenAccept(ReaderBatch::close);
-        }
         if (submitFuture != null && !submitFuture.isDone()) {
             // An in-flight submit may still open a connection; close it after submit returns.
             submitFuture.whenComplete((ignored, failure) -> managedReader.close());

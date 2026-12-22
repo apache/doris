@@ -26,7 +26,6 @@ import org.apache.doris.job.cdc.request.TaskFailureRequest;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
@@ -42,29 +41,22 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingDeque;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.Getter;
 import lombok.Setter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** async stream load. */
+/** One Stream Load queue and worker per job. */
 public class DorisBatchStreamLoad implements Serializable {
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(DorisBatchStreamLoad.class);
@@ -81,62 +73,52 @@ public class DorisBatchStreamLoad implements Serializable {
             "http://%s/api/streaming/report_task_failure";
     // best-effort notification: short timeout so an unreachable FE can't pin the data-write thread
     private static final int REPORT_FAILURE_TIMEOUT_MS = 60 * 1000;
-    private String hostPort;
-    @Setter private String frontendAddress;
+    private final String hostPort = Env.getCurrentEnv().getBackendHostPort();
     private final Map<String, BatchRecordBuffer> bufferMap = new ConcurrentHashMap<>();
     // Guarded by bufferMap. Excludes queued batches and in-flight retries.
     private long pendingFlushBytes;
-    private ExecutorService loadExecutorService;
-    private LoadAsyncExecutor loadAsyncExecutor;
-    private BlockingQueue<BatchRecordBuffer> flushQueue;
-    private final AtomicBoolean started;
-    private final CountDownLatch loadThreadStarted = new CountDownLatch(1);
-    private AtomicReference<Throwable> exception = new AtomicReference<>(null);
-    private long maxBlockedBytes;
+    private final BlockingQueue<LoadBatch> flushQueue = new LinkedBlockingDeque<>(FLUSH_QUEUE_SIZE);
+    private volatile TaskWriter currentTask;
+    private Thread worker;
+    private final long maxBlockedBytes = STREAM_LOAD_MAX_BYTES * 2;
     private final AtomicLong currentCacheBytes = new AtomicLong(0L);
     private final Lock lock = new ReentrantLock();
     private final Condition block = lock.newCondition();
     private final CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
-    @Setter @Getter private volatile String currentTaskId;
-    private String targetDb;
-    private String jobId;
-    @Setter private String token;
-    @Setter private String dorisUser;
-    // stream load headers
-    @Setter private Map<String, String> loadProps = new HashMap<>();
-    @Getter private LoadStatistic loadStatistic;
+    private final String jobId;
 
-    public DorisBatchStreamLoad(String jobId, String targetDb) {
-        this.hostPort = Env.getCurrentEnv().getBackendHostPort();
-        this.loadStatistic = new LoadStatistic();
-        this.flushQueue = new LinkedBlockingDeque<>(1);
-        // maxBlockedBytes is two times of FLUSH_MAX_BYTE_SIZE
-        this.maxBlockedBytes = STREAM_LOAD_MAX_BYTES * 2;
-        this.loadAsyncExecutor = new LoadAsyncExecutor(FLUSH_QUEUE_SIZE, jobId);
-        this.loadExecutorService =
-                new ThreadPoolExecutor(
-                        1,
-                        1,
-                        0L,
-                        TimeUnit.MILLISECONDS,
-                        new LinkedBlockingQueue<>(1),
-                        new DefaultThreadFactory("stream-load-executor-" + jobId),
-                        new ThreadPoolExecutor.AbortPolicy());
-        this.started = new AtomicBoolean(true);
-        this.targetDb = targetDb;
+    private record LoadBatch(TaskWriter task, BatchRecordBuffer buffer) {}
+
+    public DorisBatchStreamLoad(String jobId) {
         this.jobId = jobId;
-        this.loadExecutorService.execute(loadAsyncExecutor);
-        // The coordinator cannot close a writer until construction succeeds.
-        try {
-            if (!loadThreadStarted.await(10, TimeUnit.SECONDS)) {
-                close();
-                throw new RuntimeException("LoadAsyncExecutor thread startup timed out");
+    }
+
+    public TaskWriter prepareTaskWriter(String taskId, String targetDb) {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new StreamLoadException(
+                    "Interrupted starting Stream Load for job " + jobId,
+                    new InterruptedException());
+        }
+        synchronized (bufferMap) {
+            if (worker == null) {
+                worker =
+                        new DefaultThreadFactory("stream-load-executor-" + jobId)
+                                .newThread(this::run);
+                worker.start();
             }
-        } catch (InterruptedException e) {
-            close();
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(
-                    "Thread interrupted while waiting for load thread to start", e);
+            currentTask = new TaskWriter(taskId, targetDb);
+            // Displace the old producer before draining the queue wakes a blocked put().
+            clearPendingBuffers();
+            return currentTask;
+        }
+    }
+
+    public void closeTask(String taskId) {
+        synchronized (bufferMap) {
+            if (currentTask != null && taskId.equals(currentTask.taskId)) {
+                currentTask = null;
+                clearPendingBuffers();
+            }
         }
     }
 
@@ -146,12 +128,12 @@ public class DorisBatchStreamLoad implements Serializable {
      * @param record
      * @throws IOException
      */
-    public void writeRecord(String database, String table, byte[] record) {
+    private void writeRecord(TaskWriter task, String database, String table, byte[] record) {
         String bufferKey = getTableIdentifier(database, table);
         long tableBytes;
         long pendingBytes;
         synchronized (bufferMap) {
-            checkFlushException();
+            checkFlushException(task);
             BatchRecordBuffer buffer =
                     bufferMap.computeIfAbsent(
                             bufferKey,
@@ -175,18 +157,18 @@ public class DorisBatchStreamLoad implements Serializable {
                     "Early Stream Load flush, jobId={}, taskId={}, jobBufferedBytes={}/{}, "
                             + "pendingFlushBytes={}, earlyFlushMinBytes={}, processSinkBufferedBytes={}/{}",
                     jobId,
-                    currentTaskId,
+                    task.taskId,
                     jobBufferedBytes,
                     maxBlockedBytes,
                     pendingBytes,
                     resources.getSinkEarlyFlushMinBytes(),
                     processSinkBufferedBytes,
                     resources.getSinkByteLimit());
-            cacheFullFlush();
+            cacheFullFlush(task);
             lock.lock();
             try {
                 while (currentCacheBytes.get() >= maxBlockedBytes) {
-                    checkFlushException();
+                    checkFlushException(task);
                     LOG.info(
                             "Cache full, waiting for flush, currentBytes: {}, maxBlockedBytes: {}",
                             currentCacheBytes.get(),
@@ -194,37 +176,23 @@ public class DorisBatchStreamLoad implements Serializable {
                     block.await(1, TimeUnit.SECONDS);
                 }
             } catch (InterruptedException e) {
-                this.exception.set(e);
+                task.exception = e;
                 throw new RuntimeException(e);
             } finally {
                 lock.unlock();
             }
         } else if (tableBytes >= STREAM_LOAD_MAX_BYTES) {
             // Single table flush according to the STREAM_LOAD_MAX_BYTES
-            bufferFullFlush(bufferKey);
+            task.bufferFullFlush(bufferKey);
         }
     }
 
-    public void bufferFullFlush(String bufferKey) {
-        doFlush(bufferKey, false, true);
+    void cacheFullFlush(TaskWriter task) {
+        task.forceFlush();
     }
 
-    public void forceFlush() {
-        doFlush(null, true, false);
-    }
-
-    public void cacheFullFlush() {
-        doFlush(null, true, true);
-    }
-
-    private synchronized void doFlush(String bufferKey, boolean waitUtilDone, boolean bufferFull) {
-        checkFlushException();
-        if (waitUtilDone || bufferFull) {
-            flush(bufferKey, waitUtilDone);
-        }
-    }
-
-    private synchronized void flush(String bufferKey, boolean waitUtilDone) {
+    private synchronized void flush(TaskWriter task, String bufferKey, boolean waitUtilDone) {
+        checkFlushException(task);
         if (!waitUtilDone && bufferMap.isEmpty()) {
             // bufferMap may have been flushed by other threads
             LOG.info("bufferMap is empty, no need to flush");
@@ -234,22 +202,23 @@ public class DorisBatchStreamLoad implements Serializable {
         if (null == bufferKey) {
             for (String key : bufferMap.keySet()) {
                 if (waitUtilDone) {
-                    flushBuffer(key);
+                    flushBuffer(task, key);
                 }
             }
         } else if (bufferMap.containsKey(bufferKey)) {
-            flushBuffer(bufferKey);
+            flushBuffer(task, bufferKey);
         } else {
             LOG.warn("buffer not found for key: {}, may be already flushed.", bufferKey);
         }
         if (waitUtilDone) {
-            waitAsyncLoadFinish();
+            waitAsyncLoadFinish(task);
         }
     }
 
-    private synchronized void flushBuffer(String bufferKey) {
+    private synchronized void flushBuffer(TaskWriter task, String bufferKey) {
         BatchRecordBuffer buffer;
         synchronized (bufferMap) {
+            checkFlushException(task);
             buffer = bufferMap.remove(bufferKey);
             if (buffer == null) {
                 LOG.info("buffer key is not exist {}, skipped", bufferKey);
@@ -259,18 +228,19 @@ public class DorisBatchStreamLoad implements Serializable {
         }
         buffer.setLabelName(UUID.randomUUID().toString().replace("-", ""));
         LOG.debug("flush buffer for key {} with label {}", bufferKey, buffer.getLabelName());
-        putRecordToFlushQueue(buffer);
+        putRecordToFlushQueue(task, buffer);
     }
 
-    private void putRecordToFlushQueue(BatchRecordBuffer buffer) {
+    private void putRecordToFlushQueue(TaskWriter task, BatchRecordBuffer buffer) {
+        LoadBatch batch = new LoadBatch(task, buffer);
         boolean queued = false;
         try {
-            checkFlushException();
-            flushQueue.put(buffer);
+            checkFlushException(task);
+            flushQueue.put(batch);
             queued = true;
             // When the load thread reports an error, the flushQueue will be cleared,
             // and need to force a check for the exception.
-            checkFlushException();
+            checkFlushException(task);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new StreamLoadException("Interrupted queuing Stream Load batch", e);
@@ -278,30 +248,29 @@ public class DorisBatchStreamLoad implements Serializable {
             if (!queued) {
                 buffer.close();
             } else {
-                boolean failedOrClosed = exception.get() != null || !started.get();
+                boolean failedOrClosed = task.exception != null || currentTask != task;
                 // Reclaim only queued batches; the worker releases batches it already took.
-                if (failedOrClosed && flushQueue.remove(buffer)) {
+                if (failedOrClosed && flushQueue.remove(batch)) {
                     buffer.close();
                 }
             }
         }
     }
 
-    private void checkFlushException() {
-        if (exception.get() != null) {
-            throw new StreamLoadException(exception.get());
+    private void checkFlushException(TaskWriter task) {
+        if (task.exception != null) {
+            throw new StreamLoadException(task.exception);
         }
-        if (!started.get()) {
+        if (currentTask != task) {
             throw new StreamLoadException("Stream Load closed for job " + jobId);
         }
     }
 
-    private void waitAsyncLoadFinish() {
-        // Because the queue will have a drainTo operation, it needs to be multiplied by 2
-        for (int i = 0; i < FLUSH_QUEUE_SIZE * 2 + 1; i++) {
-            // eof buffer
-            BatchRecordBuffer empty = new BatchRecordBuffer();
-            putRecordToFlushQueue(empty);
+    private void waitAsyncLoadFinish(TaskWriter task) {
+        // Enqueuing one more marker than the queue can hold ensures the worker has
+        // consumed the first marker and finished every preceding load.
+        for (int i = 0; i <= FLUSH_QUEUE_SIZE; i++) {
+            putRecordToFlushQueue(task, new BatchRecordBuffer());
         }
     }
 
@@ -310,25 +279,27 @@ public class DorisBatchStreamLoad implements Serializable {
     }
 
     public void close() {
-        // Wake up any blocked producer and stop the loader to avoid writer thread leak.
-        this.started.set(false);
-        clearPendingBuffers();
-        this.loadExecutorService.shutdownNow();
+        synchronized (bufferMap) {
+            currentTask = null;
+            clearPendingBuffers();
+        }
+        // Drain first to unblock put(), then exclude the producer before waking an idle loader.
+        synchronized (this) {
+            flushQueue.offer(new LoadBatch(null, new BatchRecordBuffer()));
+        }
     }
 
-    // In-flight batches are released by the worker after it finishes using them.
+    // Guarded by bufferMap. In-flight batches are released by the worker.
     private void clearPendingBuffers() {
-        synchronized (bufferMap) {
-            for (BatchRecordBuffer buffer : bufferMap.values()) {
-                buffer.close();
-            }
-            bufferMap.clear();
-            pendingFlushBytes = 0;
+        for (BatchRecordBuffer buffer : bufferMap.values()) {
+            buffer.close();
         }
+        bufferMap.clear();
+        pendingFlushBytes = 0;
         // Drain the queue to unblock writers in put() and release each batch's byte accounting.
-        BatchRecordBuffer pending;
+        LoadBatch pending;
         while ((pending = flushQueue.poll()) != null) {
-            pending.close();
+            pending.buffer.close();
         }
     }
 
@@ -350,104 +321,92 @@ public class DorisBatchStreamLoad implements Serializable {
         }
     }
 
-    @VisibleForTesting
-    public boolean mergeBuffer(List<BatchRecordBuffer> recordList, BatchRecordBuffer buffer) {
-        boolean merge = false;
-        if (recordList.size() > 1) {
-            boolean sameTable =
-                    recordList.stream()
-                                    .map(BatchRecordBuffer::getTableIdentifier)
-                                    .distinct()
-                                    .count()
-                            == 1;
-            // Buffers can be merged only if they belong to the same table.
-            if (sameTable) {
-                for (BatchRecordBuffer recordBuffer : recordList) {
-                    if (recordBuffer != null
-                            && recordBuffer.getLabelName() != null
-                            && !buffer.getLabelName().equals(recordBuffer.getLabelName())
-                            && !recordBuffer.getBuffer().isEmpty()) {
-                        buffer.mergeFrom(recordBuffer);
-                        merge = true;
+    private void run() {
+        LOG.info("LoadAsyncExecutor start for jobId {}", jobId);
+        while (true) {
+            LoadBatch batch;
+            try {
+                batch = flushQueue.poll(60, TimeUnit.SECONDS);
+                if (batch == null) {
+                    // A job can move to another backend without closing this writer.
+                    synchronized (bufferMap) {
+                        if (currentTask == null) {
+                            worker = null;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            TaskWriter task = batch.task;
+            if (task == null) {
+                break;
+            }
+            BatchRecordBuffer buffer = batch.buffer;
+            try {
+                // A buffer without a label is a flush marker.
+                if (buffer.getLabelName() != null && currentTask == task) {
+                    task.load(buffer.getLabelName(), buffer);
+                }
+            } catch (Exception e) {
+                synchronized (bufferMap) {
+                    if (currentTask == task) {
+                        LOG.error("worker running error", e);
+                        task.exception = e;
+                        clearPendingBuffers();
                     }
                 }
-                LOG.info(
-                        "merge {} buffer to one stream load, result bufferBytes {}",
-                        recordList.size(),
-                        buffer.getBufferSizeBytes());
+            } finally {
+                // Publish a load failure before releasing bytes and waking the writer.
+                buffer.close();
             }
         }
-        return merge;
+        LOG.info("LoadAsyncExecutor stop for jobId {}", jobId);
     }
 
-    class LoadAsyncExecutor implements Runnable {
+    /** A late PUT must use the original task's credentials, label and statistics. */
+    public final class TaskWriter {
+        private final String taskId;
+        private final String targetDb;
+        @Setter private String frontendAddress;
+        @Setter private String token;
+        @Setter private String dorisUser;
+        @Setter private Map<String, String> loadProps = new HashMap<>();
+        private final LoadStatistic loadStatistic = new LoadStatistic();
+        private volatile Throwable exception;
 
-        private int flushQueueSize;
-        private String jobId;
-
-        public LoadAsyncExecutor(int flushQueueSize, String jobId) {
-            this.flushQueueSize = flushQueueSize;
-            this.jobId = jobId;
+        private TaskWriter(String taskId, String targetDb) {
+            this.taskId = taskId;
+            this.targetDb = targetDb;
         }
 
-        @Override
-        public void run() {
-            LOG.info("LoadAsyncExecutor start for jobId {}", jobId);
-            loadThreadStarted.countDown();
-            List<BatchRecordBuffer> recordList = new ArrayList<>(flushQueueSize);
-            while (started.get()) {
-                try {
-                    BatchRecordBuffer buffer = flushQueue.poll(2000L, TimeUnit.MILLISECONDS);
-                    if (buffer == null) {
-                        continue;
-                    }
-                    if (buffer.getLabelName() == null) {
-                        // When the label is empty, it is the eof buffer for checkpoint flush.
-                        continue;
-                    }
+        public void writeRecord(String database, String table, byte[] record) {
+            DorisBatchStreamLoad.this.writeRecord(this, database, table, record);
+        }
 
-                    recordList.add(buffer);
-                    boolean merge = false;
-                    if (!flushQueue.isEmpty()) {
-                        flushQueue.drainTo(recordList, flushQueueSize - 1);
-                        if (mergeBuffer(recordList, buffer)) {
-                            load(buffer.getLabelName(), buffer);
-                            merge = true;
-                        }
-                    }
+        void bufferFullFlush(String key) {
+            flush(this, key, false);
+        }
 
-                    if (!merge) {
-                        for (BatchRecordBuffer bf : recordList) {
-                            if (bf == null || bf.getLabelName() == null) {
-                                // When the label is empty, it's eof buffer for checkpointFlush.
-                                continue;
-                            }
-                            load(bf.getLabelName(), bf);
-                        }
-                    }
-                } catch (Exception e) {
-                    if (!started.get() && e instanceof InterruptedException) {
-                        break;
-                    }
-                    LOG.error("worker running error", e);
-                    exception.set(e);
-                    clearPendingBuffers();
-                    break;
-                } finally {
-                    recordList.forEach(BatchRecordBuffer::close);
-                    recordList.clear();
-                }
-            }
-            LOG.info("LoadAsyncExecutor stop for jobId {}", jobId);
+        public void forceFlush() {
+            flush(this, null, true);
+        }
+
+        public void commitOffset(
+                List<Map<String, String>> meta, long scannedRows, String tableSchemas) {
+            DorisBatchStreamLoad.this.commitOffset(this, meta, scannedRows, tableSchemas);
         }
 
         /** execute stream load. */
-        public void load(String label, BatchRecordBuffer buffer) throws IOException {
+        private void load(String label, BatchRecordBuffer buffer) throws IOException {
             BatchBufferHttpEntity entity = new BatchBufferHttpEntity(buffer);
             HttpPutBuilder putBuilder = new HttpPutBuilder();
 
             String loadUrl = String.format(LOAD_URL_PATTERN, hostPort, targetDb, buffer.getTable());
-            String finalLabel = String.format("%s_%s_%s", jobId, currentTaskId, label);
+            String finalLabel = String.format("%s_%s_%s", jobId, taskId, label);
             putBuilder
                     .setUrl(loadUrl)
                     .addProperties(loadProps)
@@ -465,7 +424,7 @@ public class DorisBatchStreamLoad implements Serializable {
             while (retry <= RETRY) {
                 LOG.info("stream load started for {} on host {}", putBuilder.getLabel(), hostPort);
                 try (CloseableHttpClient httpClient = HttpUtil.getHttpClient()) {
-                    checkFlushException();
+                    checkFlushException(this);
                     try (CloseableHttpResponse response = httpClient.execute(putBuilder.build())) {
                         int statusCode = response.getStatusLine().getStatusCode();
                         String reason = response.getStatusLine().toString();
@@ -559,20 +518,21 @@ public class DorisBatchStreamLoad implements Serializable {
 
         public Thread newThread(Runnable r) {
             Thread t = new Thread(r, namePrefix + threadNumber.getAndIncrement());
-            t.setDaemon(false);
+            t.setDaemon(true);
             return t;
         }
     }
 
-    /** commit offfset to frontends. */
-    public void commitOffset(
-            String taskId,
+    /** Commit this task's offset and load statistics to the frontend. */
+    private void commitOffset(
+            TaskWriter task,
             List<Map<String, String>> meta,
             long scannedRows,
-            LoadStatistic loadStatistic,
             String tableSchemas) {
+        String taskId = task.taskId;
+        LoadStatistic loadStatistic = task.loadStatistic;
         try {
-            String url = String.format(COMMIT_URL_PATTERN, frontendAddress, targetDb);
+            String url = String.format(COMMIT_URL_PATTERN, task.frontendAddress);
             CommitOffsetRequest commitRequest =
                     CommitOffsetRequest.builder()
                             .offset(OBJECT_MAPPER.writeValueAsString(meta))
@@ -590,7 +550,7 @@ public class DorisBatchStreamLoad implements Serializable {
                     new HttpPutBuilder()
                             .addCommonHeader()
                             .addBodyContentType()
-                            .addTokenAuth(token)
+                            .addTokenAuth(task.token)
                             .setUrl(url)
                             .commit()
                             .setEntity(new StringEntity(param));

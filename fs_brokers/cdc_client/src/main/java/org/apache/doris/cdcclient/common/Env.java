@@ -72,7 +72,7 @@ public class Env {
         this.backgroundCleaner.scheduleWithFixedDelay(
                 () -> {
                     try {
-                        cdcResourceManager.refreshClosingReaders();
+                        cdcResourceManager.releaseTerminatedReaders();
                     } catch (RuntimeException failure) {
                         LOG.warn("Failed to check closing CDC snapshot readers", failure);
                     }
@@ -330,10 +330,10 @@ public class Env {
                                 (long) Constants.IDLE_READER_TIMEOUT_MULTIPLIER
                                         * context.maxIntervalMs,
                                 Constants.IDLE_READER_MIN_TIMEOUT_MS);
-                // A snapshot may wait for a permit before its first poll can refresh liveness.
+                // Allow time for admission and startup only until the first snapshot poll.
                 if (context.jobConfig instanceof WriteRecordRequest request
                         && context.reader instanceof AbstractCdcSourceReader reader
-                        && reader.getSnapshotQuota() != null) {
+                        && reader.isPreparingSnapshot()) {
                     timeout = Math.max(timeout, request.getTaskTimeoutMs());
                 }
                 if (now - context.lastAliveTime <= timeout) {

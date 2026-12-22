@@ -45,9 +45,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 
 @Isolated
@@ -59,10 +62,10 @@ class DorisBatchStreamLoadTest {
         String response =
                 "{\"Status\":\"Publish Timeout\",\"NumberLoadedRows\":1,"
                         + "\"NumberFilteredRows\":0,\"LoadBytes\":7}";
-        LoadStatistic stats = flushWithResponses(labels, response, response);
+        JsonNode stats = flushWithResponses(labels, response, response);
         assertEquals(1, labels.size());
-        assertEquals(1, stats.getLoadedRows());
-        assertEquals(7, stats.getLoadBytes());
+        assertEquals(1, stats.get("loadedRows").asLong());
+        assertEquals(7, stats.get("loadBytes").asLong());
     }
 
     @ParameterizedTest
@@ -112,9 +115,24 @@ class DorisBatchStreamLoadTest {
                 ExceptionUtils.getRootCauseMessage(failure));
     }
 
-    private LoadStatistic flushWithResponses(List<String> labels, String first, String next)
+    private CompletableFuture<JsonNode> captureCommit(HttpServer server) {
+        CompletableFuture<JsonNode> committed = new CompletableFuture<>();
+        server.createContext("/api/streaming/commit_offset", exchange -> {
+            try (exchange) {
+                var commit = new ObjectMapper().readTree(exchange.getRequestBody());
+                committed.complete(commit);
+                byte[] response = "{\"code\":0}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        return committed;
+    }
+
+    private JsonNode flushWithResponses(List<String> labels, String first, String next)
             throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var committed = captureCommit(server);
         server.createContext(
                 "/api/test_db/t/_stream_load",
                 exchange -> {
@@ -138,16 +156,18 @@ class DorisBatchStreamLoadTest {
         int previousPort = URI.create("http://" + env.getBackendHostPort()).getPort();
         try {
             env.setBackendHttpPort(server.getAddress().getPort());
-            DorisBatchStreamLoad streamLoad = new DorisBatchStreamLoad("1", "test_db");
+            DorisBatchStreamLoad job = new DorisBatchStreamLoad("1");
+            var streamLoad = job.prepareTaskWriter("2", "test_db");
             try {
                 streamLoad.setToken("test-token");
                 streamLoad.setDorisUser("test");
-                streamLoad.setCurrentTaskId("2");
+                streamLoad.setFrontendAddress("127.0.0.1:" + server.getAddress().getPort());
                 streamLoad.writeRecord("test_db", "t", "{\"k\":1}".getBytes(StandardCharsets.UTF_8));
                 streamLoad.forceFlush();
-                return streamLoad.getLoadStatistic();
+                streamLoad.commitOffset(Collections.emptyList(), 1, null);
+                return committed.get(5, SECONDS);
             } finally {
-                streamLoad.close();
+                job.close();
             }
         } finally {
             env.setBackendHttpPort(previousPort);
@@ -158,11 +178,11 @@ class DorisBatchStreamLoadTest {
     @Test
     void interruptedWriterStartupDoesNotLeaveALoadThread() throws Exception {
         String jobId = "cancel-during-start";
-        FutureTask<DorisBatchStreamLoad> start =
+        FutureTask<DorisBatchStreamLoad.TaskWriter> start =
                 new FutureTask<>(
                         () -> {
                             Thread.currentThread().interrupt();
-                            return new DorisBatchStreamLoad(jobId, "db");
+                            return new DorisBatchStreamLoad(jobId).prepareTaskWriter("11", "db");
                         });
         new Thread(start).start();
         ExecutionException failure =
@@ -178,12 +198,13 @@ class DorisBatchStreamLoadTest {
     void processPressureUsesPendingBytesAcrossTables() {
         CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
         AtomicInteger flushes = new AtomicInteger();
-        DorisBatchStreamLoad writer = new DorisBatchStreamLoad("many-tables", "db") {
+        DorisBatchStreamLoad job = new DorisBatchStreamLoad("many-tables") {
             @Override
-            public void cacheFullFlush() {
+            void cacheFullFlush(TaskWriter task) {
                 flushes.incrementAndGet();
             }
         };
+        var writer = job.prepareTaskWriter("12", "db");
         long limit = resources.getSinkByteLimit();
         resources.addSinkBufferedBytes(limit);
         try {
@@ -195,7 +216,7 @@ class DorisBatchStreamLoadTest {
             writer.writeRecord("db", "t10", row);
             assertEquals(1, flushes.get());
         } finally {
-            writer.close();
+            job.close();
             resources.addSinkBufferedBytes(-limit);
         }
         assertEquals(0, resources.getSinkBufferedBytes());
@@ -207,11 +228,13 @@ class DorisBatchStreamLoadTest {
         CdcResourceManager resources = env.getCdcResourceManager();
         long initialBytes = resources.getSinkByteLimit() - 5;
         List<String> bodies = new CopyOnWriteArrayList<>();
+        List<String> labels = new CopyOnWriteArrayList<>();
         CountDownLatch retry = new CountDownLatch(1);
         CountDownLatch respond = new CountDownLatch(1);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/db/b/_stream_load", exchange -> {
             try {
+                labels.add(exchange.getRequestHeaders().getFirst("label"));
                 bodies.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 if (bodies.size() == 1) {
                     exchange.sendResponseHeaders(503, -1);
@@ -234,8 +257,10 @@ class DorisBatchStreamLoadTest {
         server.start();
         int previousPort = URI.create("http://" + env.getBackendHostPort()).getPort();
         env.setBackendHttpPort(server.getAddress().getPort());
-        DorisBatchStreamLoad first = new DorisBatchStreamLoad("1", "db");
-        DorisBatchStreamLoad second = new DorisBatchStreamLoad("2", "db");
+        DorisBatchStreamLoad firstJob = new DorisBatchStreamLoad("1");
+        DorisBatchStreamLoad secondJob = new DorisBatchStreamLoad("2");
+        var first = firstJob.prepareTaskWriter("13", "db");
+        var second = secondJob.prepareTaskWriter("14", "db");
         resources.addSinkBufferedBytes(initialBytes);
         try {
             first.writeRecord("db", "a", new byte[2]);
@@ -257,6 +282,8 @@ class DorisBatchStreamLoadTest {
                     List.of(minimum, minimum), bodies.stream().map(String::length).toList());
             assertEquals("abc\n" + payload, bodies.get(0));
             assertEquals(bodies.get(0), bodies.get(1));
+            assertTrue(labels.get(0).startsWith("2_14_"));
+            assertEquals(labels.get(0), labels.get(1));
             assertEquals(initialBytes + 5 + minimum, resources.getSinkBufferedBytes());
             assertFalse(write.isDone());
             respond.countDown();
@@ -264,9 +291,9 @@ class DorisBatchStreamLoadTest {
             assertEquals(initialBytes + 5, resources.getSinkBufferedBytes());
         } finally {
             respond.countDown();
-            first.close();
-            first.close();
-            second.close();
+            firstJob.close();
+            firstJob.close();
+            secondJob.close();
             resources.addSinkBufferedBytes(-initialBytes);
             env.setBackendHttpPort(previousPort);
             server.stop(0);
@@ -302,7 +329,8 @@ class DorisBatchStreamLoadTest {
         server.start();
         int previousPort = URI.create("http://" + env.getBackendHostPort()).getPort();
         env.setBackendHttpPort(server.getAddress().getPort());
-        DorisBatchStreamLoad loader = new DorisBatchStreamLoad("3", "db");
+        DorisBatchStreamLoad job = new DorisBatchStreamLoad("3");
+        var loader = job.prepareTaskWriter("15", "db");
         try {
             loader.setToken("token");
             int inFlight = Math.toIntExact(resources.getSinkEarlyFlushMinBytes());
@@ -331,17 +359,93 @@ class DorisBatchStreamLoadTest {
                 assertThrows(ExecutionException.class, () -> flush.get(5, SECONDS));
                 assertEquals(inFlight + 4, resources.getSinkBufferedBytes());
             }
-            loader.close();
-            loader.close();
+            job.closeTask("15");
+            job.closeTask("15");
             assertThrows(ExecutionException.class, () -> flush.get(5, SECONDS));
             assertEquals(inFlight, resources.getSinkBufferedBytes());
             respond.countDown();
             await().atMost(5, SECONDS).until(() -> resources.getSinkBufferedBytes() == 0);
         } finally {
             respond.countDown();
-            loader.close();
+            job.close();
             env.setBackendHttpPort(previousPort);
             server.stop(0);
+        }
+    }
+
+    @Test
+    void successorWaitsForInFlightLoadAndDropsCancelledBuffers() throws Exception {
+        Env env = Env.getCurrentEnv();
+        int previousPort = URI.create("http://" + env.getBackendHostPort()).getPort();
+        List<String> requests = new CopyOnWriteArrayList<>();
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch respond = new CountDownLatch(1);
+        CountDownLatch successorSent = new CountDownLatch(1);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var committed = captureCommit(server);
+        // Separate handlers so the server itself cannot serialize overlapping PUTs.
+        var handlers = Executors.newCachedThreadPool();
+        server.setExecutor(handlers);
+        server.createContext("/", exchange -> {
+            try {
+                String label = exchange.getRequestHeaders().getFirst("label");
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                requests.add(label.substring(0, label.lastIndexOf('_')) + ":" + body);
+                if (body.equals("old")) {
+                    received.countDown();
+                    if (!respond.await(15, SECONDS)) {
+                        throw new IOException("Timed out waiting for response");
+                    }
+                } else {
+                    successorSent.countDown();
+                }
+                byte[] response = ("{\"Status\":\"Success\",\"NumberLoadedRows\":1,"
+                        + "\"NumberFilteredRows\":0,\"LoadBytes\":3}").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        env.setBackendHttpPort(server.getAddress().getPort());
+        DorisBatchStreamLoad job = new DorisBatchStreamLoad("23");
+        var first = job.prepareTaskWriter("1", "db");
+        try {
+            first.setToken("token");
+            first.writeRecord("db", "t", "old".getBytes(StandardCharsets.UTF_8));
+            first.bufferFullFlush("db.t");
+            assertTrue(received.await(5, SECONDS));
+            first.writeRecord("db", "t", "discard".getBytes(StandardCharsets.UTF_8));
+            first.bufferFullFlush("db.t");
+            // Take over during the first PUT, then cancel the second task before it can send.
+            var queued = job.prepareTaskWriter("2", "db");
+            queued.setToken("token");
+            queued.writeRecord("db", "t", "cancelled".getBytes(StandardCharsets.UTF_8));
+            queued.bufferFullFlush("db.t");
+            job.closeTask("2");
+            var next = job.prepareTaskWriter("3", "db");
+            next.setToken("token");
+            next.writeRecord("db", "t", "new".getBytes(StandardCharsets.UTF_8));
+            next.bufferFullFlush("db.t");
+            job.closeTask("1");
+            assertThrows(StreamLoadException.class, first::forceFlush);
+            assertFalse(successorSent.await(1, SECONDS));
+            respond.countDown();
+            CompletableFuture.runAsync(next::forceFlush).get(5, SECONDS);
+            assertEquals(List.of("23_1:old", "23_3:new"), requests);
+            next.setFrontendAddress("127.0.0.1:" + server.getAddress().getPort());
+            next.commitOffset(Collections.emptyList(), 1, null);
+            assertEquals(1L, committed.get(5, SECONDS).get("loadedRows").asLong());
+            assertEquals(0, env.getCdcResourceManager().getSinkBufferedBytes());
+        } finally {
+            respond.countDown();
+            job.close();
+            env.setBackendHttpPort(previousPort);
+            server.stop(0);
+            handlers.shutdownNow();
         }
     }
 
@@ -363,7 +467,8 @@ class DorisBatchStreamLoadTest {
         server.start();
         int previousPort = URI.create("http://" + env.getBackendHostPort()).getPort();
         env.setBackendHttpPort(server.getAddress().getPort());
-        DorisBatchStreamLoad loader = new DorisBatchStreamLoad("4", "db");
+        DorisBatchStreamLoad job = new DorisBatchStreamLoad("4");
+        var loader = job.prepareTaskWriter("16", "db");
         try {
             loader.setToken("token");
             loader.writeRecord("db", "a", new byte[2]);
@@ -372,7 +477,7 @@ class DorisBatchStreamLoadTest {
             assertEquals(4, requests.get());
             await().atMost(5, SECONDS).until(() -> resources.getSinkBufferedBytes() == 0);
         } finally {
-            loader.close();
+            job.close();
             env.setBackendHttpPort(previousPort);
             server.stop(0);
         }
@@ -389,13 +494,13 @@ class DorisBatchStreamLoadTest {
     void commitOffsetPreservesFailureReasonAfterRetries(String response, String expectedReason)
             throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        AtomicInteger requests = new AtomicInteger();
+        List<Long> taskIds = new CopyOnWriteArrayList<>();
         server.createContext(
                 "/api/streaming/commit_offset",
                 exchange -> {
                     try {
-                        exchange.getRequestBody().readAllBytes();
-                        requests.incrementAndGet();
+                        var commit = new ObjectMapper().readTree(exchange.getRequestBody());
+                        taskIds.add(commit.get("taskId").asLong());
                         byte[] body = response.getBytes(StandardCharsets.UTF_8);
                         exchange.sendResponseHeaders(200, body.length);
                         exchange.getResponseBody().write(body);
@@ -405,20 +510,20 @@ class DorisBatchStreamLoadTest {
                 });
         server.start();
         try {
-            DorisBatchStreamLoad streamLoad = new DorisBatchStreamLoad("1", "test_db");
+            DorisBatchStreamLoad job = new DorisBatchStreamLoad("1");
+            var streamLoad = job.prepareTaskWriter("2", "test_db");
             try {
                 streamLoad.setFrontendAddress("127.0.0.1:" + server.getAddress().getPort());
                 streamLoad.setToken("test-token");
                 StreamLoadException error = assertThrows(
                         StreamLoadException.class,
-                        () -> streamLoad.commitOffset(
-                                "2", Collections.emptyList(), 0, new LoadStatistic(), null));
+                        () -> streamLoad.commitOffset(Collections.emptyList(), 0, null));
                 assertEquals(
                         "StreamLoadException: commit offset failed with: " + expectedReason,
                         ExceptionUtils.getRootCauseMessage(error));
-                assertEquals(4, requests.get());
+                assertEquals(List.of(2L, 2L, 2L, 2L), taskIds);
             } finally {
-                streamLoad.close();
+                job.close();
             }
         } finally {
             server.stop(0);

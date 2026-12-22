@@ -49,49 +49,6 @@ class BatchRecordBufferTest {
     }
 
     @Test
-    void mergingTransfersTheChargeAndOnlyAddsTheJoiningDelimiter() throws Exception {
-        AtomicLong bytes = new AtomicLong();
-        BatchRecordBuffer target = new BatchRecordBuffer("db", "t", DELIM, bytes::addAndGet);
-        BatchRecordBuffer source = new BatchRecordBuffer("db", "t", DELIM, bytes::addAndGet);
-        target.insert("ab".getBytes(StandardCharsets.UTF_8));
-        source.insert("cd".getBytes(StandardCharsets.UTF_8));
-        source.insert("e".getBytes(StandardCharsets.UTF_8));
-        assertEquals(6, bytes.get());
-
-        target.mergeFrom(source);
-        source.close();
-        target.mergeFrom(source);
-
-        assertEquals(7, bytes.get());
-        assertEquals(7, target.getBufferSizeBytes());
-        assertEquals(3, target.getNumOfRecords());
-        assertTrue(source.isEmpty());
-        try (BatchBufferStream stream = new BatchBufferStream(target.getBuffer())) {
-            assertEquals("ab\ncd\ne", new String(stream.readAllBytes(), StandardCharsets.UTF_8));
-        }
-        target.close();
-        assertEquals(0, bytes.get());
-    }
-
-    @Test
-    void mergingIntoEmptyBufferTransfersChargeWithoutLeadingDelimiter() {
-        AtomicLong bytes = new AtomicLong();
-        BatchRecordBuffer target = new BatchRecordBuffer("db", "t", DELIM, bytes::addAndGet);
-        BatchRecordBuffer source = new BatchRecordBuffer("db", "t", DELIM, bytes::addAndGet);
-        source.insert("ab".getBytes(StandardCharsets.UTF_8));
-        target.mergeFrom(source);
-        source.close();
-        target.insert("c".getBytes(StandardCharsets.UTF_8));
-        assertEquals(4, bytes.get());
-        target.clear();
-        assertEquals(0, bytes.get());
-        target.insert("xy".getBytes(StandardCharsets.UTF_8));
-        assertEquals(2, bytes.get());
-        target.close();
-        assertEquals(0, bytes.get());
-    }
-
-    @Test
     void firstInsert_noDelimiterPrefix() {
         BatchRecordBuffer buffer = new BatchRecordBuffer("db", "t", DELIM);
         byte[] rec = "abc".getBytes(StandardCharsets.UTF_8);

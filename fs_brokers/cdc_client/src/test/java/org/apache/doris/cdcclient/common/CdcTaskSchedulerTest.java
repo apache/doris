@@ -43,45 +43,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 class CdcTaskSchedulerTest {
     @Test
-    void incrementalRunsWhileSnapshotWorkerIsOccupied() throws Exception {
-        CountDownLatch snapshotStarted = new CountDownLatch(1);
-        CountDownLatch releaseSnapshot = new CountDownLatch(1);
-        try (CdcTaskScheduler scheduler = new CdcTaskScheduler(resources(), 1, 1)) {
-            CompletableFuture<Void> snapshot =
-                    scheduler.submit(
-                            "snapshot-job",
-                            "snapshot",
-                            JOB_SNAPSHOT,
-                            () -> {
-                                snapshotStarted.countDown();
-                                await(releaseSnapshot);
-                            });
-            try {
-                await(snapshotStarted);
-                scheduler.submit("second", "queued", JOB_SNAPSHOT, () -> {});
-                assertTrue(scheduler.getResourceWaitReason("queued").contains(JOB_SNAPSHOT.name()));
-                assertThrows(
-                        RejectedExecutionException.class,
-                        () -> scheduler.submit("third", "full", JOB_SNAPSHOT, () -> {}));
-                scheduler
-                        .submit("incremental-job", "incremental", JOB_INCREMENTAL, () -> {})
-                        .get(5, TimeUnit.SECONDS);
-                assertFalse(snapshot.isDone());
-            } finally {
-                releaseSnapshot.countDown();
-            }
-            snapshot.get(5, TimeUnit.SECONDS);
-        }
-    }
-
-    @Test
     void waitingSnapshotsResumeInOrderWithoutResubmittingTasks() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(288L * 1024 * 1024, new Properties());
         List<String> order = new CopyOnWriteArrayList<>();
         AtomicInteger executions = new AtomicInteger();
         try (var holder = resources.newSnapshotQuota("holder");
                 var scheduler = new CdcTaskScheduler(resources, 3)) {
-            assertEquals(1, holder.tryReserveSlots(1));
+            assertEquals(1, holder.tryAcquireReaderSlots(1));
             var results = new ArrayList<CompletableFuture<Void>>();
             for (String taskId : List.of("a", "b", "c")) {
                 AtomicReference<Thread> worker = new AtomicReference<>();
@@ -89,7 +57,7 @@ class CdcTaskSchedulerTest {
                     worker.set(Thread.currentThread());
                     executions.incrementAndGet();
                     try (var quota = resources.newSnapshotQuota(taskId)) {
-                        assertEquals(1, quota.reserveSlots(16, taskId));
+                        assertEquals(1, quota.acquireReaderSlots(16, taskId));
                         assertEquals("", scheduler.getResourceWaitReason(taskId));
                         order.add(taskId);
                     }
@@ -111,10 +79,10 @@ class CdcTaskSchedulerTest {
         var resources = resources();
         try (var holder = resources.newSnapshotQuota("holder");
                 var scheduler = new CdcTaskScheduler(resources, 1)) {
-            assertEquals(3, holder.tryReserveSlots(16));
+            assertEquals(3, holder.tryAcquireReaderSlots(16));
             var waiting = scheduler.submit("job", "waiting", JOB_SNAPSHOT, () -> {
                 try (var quota = resources.newSnapshotQuota("job")) {
-                    assertEquals(3, quota.reserveSlots(16, "waiting"));
+                    assertEquals(3, quota.acquireReaderSlots(16, "waiting"));
                 }
             });
             Awaitility.await().atMost(Duration.ofSeconds(5))
@@ -130,10 +98,10 @@ class CdcTaskSchedulerTest {
         CdcResourceManager resources = new CdcResourceManager(288L * 1024 * 1024, new Properties());
         try (var occupying = resources.newSnapshotQuota("holder");
                 var scheduler = new CdcTaskScheduler(resources, 1, 1)) {
-            assertEquals(1, occupying.tryReserveSlots(1));
+            assertEquals(1, occupying.tryAcquireReaderSlots(1));
             var waiting = scheduler.submit("snapshot", "waiting", JOB_SNAPSHOT, () -> {
                 try (var quota = resources.newSnapshotQuota("snapshot")) {
-                    quota.reserveSlots(1, "waiting");
+                    quota.acquireReaderSlots(1, "waiting");
                 }
             });
             Awaitility.await().atMost(Duration.ofSeconds(5))
@@ -144,6 +112,7 @@ class CdcTaskSchedulerTest {
                     () -> scheduler.submit("snapshot", "full", JOB_SNAPSHOT, () -> {}));
             assertFalse(waiting.isDone());
             scheduler.submit("stream", "stream", JOB_INCREMENTAL, () -> {}).get(5, TimeUnit.SECONDS);
+            assertFalse(waiting.isDone());
             scheduler.cancel("snapshot", "waiting");
             next.get(5, TimeUnit.SECONDS);
             assertTrue(waiting.isCancelled());
@@ -154,20 +123,22 @@ class CdcTaskSchedulerTest {
     }
 
     @Test
-    void newTaskSupersedesOnlyUnpreparedSnapshotsOfTheSameJob() throws Exception {
+    void onlyNewerTasksCanSupersedeAnUnpreparedSnapshotOfTheSameJob() throws Exception {
         CdcResourceManager resources = resources();
         CountDownLatch prepared = new CountDownLatch(1);
         CountDownLatch finish = new CountDownLatch(1);
         try (var occupied = resources.newSnapshotQuota("holder");
                 var scheduler = new CdcTaskScheduler(resources, 2)) {
-            occupied.tryReserveSlots(Integer.MAX_VALUE);
+            occupied.tryAcquireReaderSlots(Integer.MAX_VALUE);
             var waiting = scheduler.submit("job", "10", JOB_SNAPSHOT, () -> {
                 try (var quota = resources.newSnapshotQuota("job")) {
-                    quota.reserveSlots(1, "10");
+                    quota.acquireReaderSlots(1, "10");
                 }
             });
             Awaitility.await().atMost(Duration.ofSeconds(5))
                     .until(() -> scheduler.getResourceWaitReason("10").contains("reader memory quota"));
+            assertThrows(RejectedExecutionException.class,
+                    () -> scheduler.submit("job", "9", JOB_SNAPSHOT, () -> {}));
             scheduler.submit("other", "11", JOB_SNAPSHOT, () -> {}).get(5, TimeUnit.SECONDS);
             assertFalse(waiting.isDone());
 
@@ -187,26 +158,6 @@ class CdcTaskSchedulerTest {
                 finish.countDown();
             }
             successor.get(5, TimeUnit.SECONDS);
-        }
-    }
-
-    @Test
-    void delayedOlderRequestCannotEvictNewerSnapshot() throws Exception {
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        try (var scheduler = new CdcTaskScheduler(resources(), 1)) {
-            var current = scheduler.submit("job", "10", JOB_SNAPSHOT, () -> {
-                started.countDown();
-                await(release);
-            });
-            try {
-                await(started);
-                assertThrows(RejectedExecutionException.class,
-                        () -> scheduler.submit("job", "9", JOB_SNAPSHOT, () -> {}));
-            } finally {
-                release.countDown();
-            }
-            current.get(5, TimeUnit.SECONDS);
         }
     }
 
