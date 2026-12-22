@@ -196,6 +196,7 @@ private:
     inline bool _inverted_index_not_support_pred_type(const PredicateType& type);
 
     void _init_column_states();
+    void _init_virtual_column_exprs();
     void _rebuild_scan_predicate_states();
     void _mark_common_expr_states(const VExprSPtr& expr, bool runtime_generated);
     void _mark_common_expr_column(ColumnId ordinal, bool runtime_generated);
@@ -269,7 +270,8 @@ private:
 
     bool _check_apply_by_inverted_index(std::shared_ptr<ColumnPredicate> pred);
 
-    void _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
+    // Returns true if at least one expression received an index result column.
+    bool _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
                                      uint16_t select_size);
 
     // False for MoR and AGG keys: the merge above this iterator needs the real values.
@@ -495,6 +497,7 @@ private:
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;
+    bool _has_nested_virtual_columns = false;
 
     IndexQueryContextPtr _index_query_context;
 

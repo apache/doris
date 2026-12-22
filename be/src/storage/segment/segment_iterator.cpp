@@ -64,6 +64,7 @@
 #include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
@@ -432,7 +433,7 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // Snapshot the row limit before the predictor adjusts it on the first batch.
     _initial_block_row_max = _opts.block_row_max;
 
-    _virtual_column_exprs = _opts.virtual_column_exprs;
+    _init_virtual_column_exprs();
     _score_runtime = _opts.score_runtime;
     _ann_topn_runtime = _opts.ann_topn_runtime;
 
@@ -486,6 +487,18 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
             _opts.virtual_column_exprs.size(), _common_expr_ctxs_push_down.size());
     _initialize_predicate_results();
     return Status::OK();
+}
+
+static bool contains_virtual_slot_ref(const VExprSPtr& expr) {
+    return expr->is_virtual_slot_ref() ||
+           std::ranges::any_of(expr->children(), contains_virtual_slot_ref);
+}
+
+void SegmentIterator::_init_virtual_column_exprs() {
+    _virtual_column_exprs = _opts.virtual_column_exprs;
+    _has_nested_virtual_columns = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
+        return contains_virtual_slot_ref(entry.second->root());
+    });
 }
 
 void SegmentIterator::_init_column_states() {
@@ -3521,7 +3534,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                              Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->expr_filter_ns);
     DCHECK(!_common_expr_ctxs_push_down.empty());
-    _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
+    const bool has_index_results =
+            _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
 
     uint16_t original_size = selected_size;
     _opts.stats->expr_cond_input_rows += original_size;
@@ -3531,7 +3545,20 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
+    // Index results belong to individual expressions. For example, ARRAY_CONTAINS
+    // can use an inverted index in one conjunct and scalar evaluation in another.
+    // An ANN range search also registers a bitmap. Its prepared distance must
+    // take precedence over a distance computed from the raw vector.
+    std::optional<ScanBatchVirtualColumns> virtual_columns;
+    if (!_virtual_column_exprs.empty() && !has_index_results && !_score_runtime &&
+        !_ann_topn_runtime) {
+        virtual_columns.emplace(block, selected_size);
+    }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        std::optional<ScanBatchVirtualColumns::Scope> scope;
+        if (virtual_columns) {
+            scope.emplace(*expr_ctx, *virtual_columns);
+        }
         RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
                                                  &can_filter_all));
         if (can_filter_all) {
@@ -3548,10 +3575,19 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    // A smaller batch can change constant folding, results and argument validation.
+    // Nested slots must be materialized in order. For example, TRIM(s, v) can see
+    // a constant v during filtering but an expanded column during projection.
+    if (_has_nested_virtual_columns || selected_size != original_size ||
+        (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
+        virtual_columns.reset();
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
-
-    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    if (virtual_columns) {
+        virtual_columns->publish_columns(*block);
+    }
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
 }
@@ -3598,18 +3634,20 @@ uint16_t SegmentIterator::_evaluate_common_expr_filter(uint16_t* sel_rowid_idx,
     }
 }
 
-void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
+bool SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
                                                   uint16_t* sel_rowid_idx, uint16_t select_size) {
     SCOPED_RAW_TIMER(&_opts.stats->output_index_result_column_timer);
     if (select_size == 0) {
-        return;
+        return false;
     }
+    bool has_index_results = false;
     for (const auto& expr_ctx : expr_ctxs) {
         auto index_ctx = expr_ctx->get_index_context();
         if (index_ctx == nullptr) {
             continue;
         }
         for (auto& inverted_index_result_bitmap_for_expr : index_ctx->get_index_result_bitmap()) {
+            has_index_results = true;
             const auto* expr = inverted_index_result_bitmap_for_expr.first;
             const auto& result_bitmap = inverted_index_result_bitmap_for_expr.second;
             const auto& index_result_bitmap = result_bitmap.get_data_bitmap();
@@ -3655,6 +3693,7 @@ void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
             }
         }
     }
+    return has_index_results;
 }
 
 // Dictionary codes are initially assigned in dictionary insertion order, so their numeric order
@@ -4018,11 +4057,12 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
             RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
                                                                 _selected_size, result_column));
 
-            // The materialized value is cached in the block and later consumed as the slot's
-            // concrete column type, so do not let a ColumnConst cross this boundary.
-            result_column = result_column->convert_to_full_column_if_const();
             block->replace_by_position(materialized_pos, std::move(result_column));
         }
+        // Both the scan filter and the expression can supply a constant. Expand it only
+        // after the filter and the read limit have determined the final number of rows.
+        // The output slot requires a concrete column.
+        block->replace_by_position_if_const(materialized_pos);
     }
     return Status::OK();
 }
