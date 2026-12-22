@@ -1085,9 +1085,17 @@ Status IcebergTableReader::_resolve_equality_key_type(int32_t field_id, DataType
                     type.__isset.scale ? type.scale : 0, type.__isset.len ? type.len : -1);
         }
     }
+    if (!data_type) {
+        *comparison_type = make_nullable(delete_type);
+        return Status::OK();
+    }
+    if (auto common = wider_equality_delete_type(delete_type, data_type)) {
+        *comparison_type = make_nullable(common);
+        return Status::OK();
+    }
     // INT96 has no zone annotation. Only the logical instant type permits the
     // same session-zone conversion as the legacy projection.
-    if (data_type && !path.empty() && path.back()->__isset.type &&
+    if (!path.empty() && path.back()->__isset.type &&
         path.back()->type.type == TPrimitiveType::TIMESTAMPTZ) {
         const auto data = remove_nullable(data_type);
         const auto tombstone = remove_nullable(delete_type);
@@ -1100,16 +1108,8 @@ Status IcebergTableReader::_resolve_equality_key_type(int32_t field_id, DataType
             return Status::OK();
         }
     }
-    // Narrowing a large data key to INT could turn it into NULL and match a NULL tombstone.
-    if (!data_type || is_equality_delete_widening(data_type, delete_type)) {
-        *comparison_type = make_nullable(delete_type);
-    } else if (is_equality_delete_widening(delete_type, data_type)) {
-        *comparison_type = make_nullable(data_type);
-    } else {
-        return Status::NotSupported("Incompatible Iceberg equality key {}: {} and {}", field_id,
-                                    data_type->get_name(), delete_type->get_name());
-    }
-    return Status::OK();
+    return Status::NotSupported("Incompatible Iceberg equality key {}: {} and {}", field_id,
+                                data_type->get_name(), delete_type->get_name());
 }
 
 std::string IcebergTableReader::_get_or_register_equality_delete_carrier(
@@ -1165,7 +1165,8 @@ Status IcebergTableReader::_prepare_nested_equality_delete_column(
     }
 
     auto slot_ref = VSlotRef::create_shared(0, 0, -1, source_type, nested_field->block_name);
-    if (!is_equality_delete_widening(source_type, target_type)) {
+    const auto common = wider_equality_delete_type(source_type, target_type);
+    if (!common || !common->equals(*target_type)) {
         // A name-mapped physical leaf may only become known after the carrier was chosen.
         const auto& path = _find_schema_field_path(nested_field->field_id);
         const auto data = remove_nullable(source_type);

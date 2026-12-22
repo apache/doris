@@ -52,6 +52,7 @@
 #include "format/format_common.h"
 #include "format/parquet/vparquet_column_chunk_reader.h"
 #include "format/parquet/vparquet_reader.h"
+#include "format/table/iceberg/iceberg_equality_key.h"
 #include "format/table/iceberg_default_value.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "io/fs/file_meta_cache.h"
@@ -1440,6 +1441,15 @@ TEST_F(IcebergReaderTest, LegacyOrcEqualityKeysRecognizeBothUuidAnnotations) {
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(common->get_primitive_type(), TYPE_UUID);
     ASSERT_TRUE(common->is_nullable());
+    // A 4.1 FE can carry the same UUID as bytes without changing the Iceberg field type.
+    const auto bytes = DataTypeFactory::instance().create_data_type(TYPE_VARBINARY, true);
+    EXPECT_FALSE(is_equality_delete_widening(deletion, bytes));
+    DataTypePtr legacy;
+    ASSERT_TRUE(reader._resolve_equality_key_type(7, bytes, deletion, &legacy).ok());
+    EXPECT_TRUE(legacy->equals(*bytes));
+    ASSERT_TRUE(reader._resolve_equality_key_type(7, data, bytes, &legacy).ok());
+    EXPECT_TRUE(legacy->equals(*bytes));
+
     Block tombstone;
     auto null_key = common->create_column();
     null_key->insert_default();

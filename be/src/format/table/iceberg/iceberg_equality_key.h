@@ -77,13 +77,31 @@ inline bool is_equality_delete_widening(const DataTypePtr& from, const DataTypeP
         return to_primitive == from_primitive && to_type->get_scale() >= from_type->get_scale();
     case TYPE_VARCHAR:
         return to_primitive == TYPE_STRING || to_primitive == TYPE_VARBINARY;
-    // Earlier FEs encoded UUID defaults as the same 16 big-endian bytes.
-    case TYPE_UUID:
     case TYPE_STRING:
         return to_primitive == TYPE_VARBINARY;
     default:
         return false;
     }
+}
+
+// Keep the chosen type intact. V1 needs a nullable column and V2 sets nullability per expression.
+inline DataTypePtr wider_equality_delete_type(const DataTypePtr& delete_type,
+                                              const DataTypePtr& data_type) {
+    if (is_equality_delete_widening(delete_type, data_type)) {
+        return data_type;
+    }
+    if (is_equality_delete_widening(data_type, delete_type)) {
+        return delete_type;
+    }
+    // A 4.1 FE encodes UUID defaults as 16 big-endian bytes. This is a legacy
+    // representation of the same key, independent of Iceberg type promotions.
+    const auto deletion = delete_type->get_primitive_type();
+    const auto data = data_type->get_primitive_type();
+    if ((deletion == TYPE_UUID && data == TYPE_VARBINARY) ||
+        (data == TYPE_UUID && deletion == TYPE_VARBINARY)) {
+        return deletion == TYPE_VARBINARY ? delete_type : data_type;
+    }
+    return nullptr;
 }
 
 } // namespace doris

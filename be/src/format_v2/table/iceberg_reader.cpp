@@ -1291,12 +1291,8 @@ static Status equality_delete_comparison_type(int field_id, const DataTypePtr& d
                 "and cannot be compared exactly at microsecond precision",
                 field_id, data_file_path);
     }
-    if (is_equality_delete_widening(delete_type, data_type)) {
-        *comparison_type = remove_nullable(data_type);
-        return Status::OK();
-    }
-    if (is_equality_delete_widening(data_type, delete_type)) {
-        *comparison_type = remove_nullable(delete_type);
+    if (auto common = wider_equality_delete_type(delete_type, data_type)) {
+        *comparison_type = remove_nullable(common);
         return Status::OK();
     }
     const auto delete_value_type = remove_nullable(delete_type);
