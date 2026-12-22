@@ -69,6 +69,8 @@ public:
 
     bool use_default_implementation_for_nulls() const override { return false; }
 
+    bool is_blockable() const override { return true; }
+
     // Sleep function should not be executed during open stage, this will makes fragment prepare
     // waiting too long, so we do not use default impl.
     bool use_default_implementation_for_constants() const override { return false; }

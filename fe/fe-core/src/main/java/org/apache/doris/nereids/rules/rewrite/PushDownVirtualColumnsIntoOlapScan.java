@@ -32,10 +32,14 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DecodeAsVarchar;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.EncodeString;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.InnerProductApproximate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpAddressInRange;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.L2DistanceApproximate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatchAny;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Sleep;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -285,6 +289,7 @@ public class PushDownVirtualColumnsIntoOlapScan implements RewriteRuleFactory {
         expressionCounts.entrySet().stream()
                 .filter(entry -> entry.getValue() >= MIN_OCCURRENCE_COUNT)
                 .filter(entry -> !replaceMap.containsKey(entry.getKey()))
+                .filter(entry -> !entry.getKey().anyMatch(e -> requiresIndependentEvaluation((Expression) e)))
                 .filter(entry -> isSupportedVirtualColumnType(entry.getKey())) // Check virtual column type support
                 .sorted((e1, e2) -> {
                     // Sort by benefit: (occurrence_count - 1) * expression_complexity
@@ -309,6 +314,17 @@ public class PushDownVirtualColumnsIntoOlapScan implements RewriteRuleFactory {
         if (LOG.isDebugEnabled()) {
             logger.debug("Extracted virtual columns: {}", virtualColumnsMap.values());
         }
+    }
+
+    private boolean requiresIndependentEvaluation(Expression expr) {
+        // The scan uses these slots to return index results. Removing the slot can
+        // replace a quantized distance with the distance computed from raw vectors.
+        if (expr instanceof L2DistanceApproximate || expr instanceof InnerProductApproximate
+                || expr instanceof Score) {
+            return false;
+        }
+        // A shared slot can suppress an independent AI request or a SLEEP call.
+        return !expr.isDeterministic() || expr instanceof Sleep;
     }
 
     /**
