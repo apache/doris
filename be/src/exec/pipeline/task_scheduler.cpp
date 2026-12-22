@@ -144,22 +144,17 @@ void TaskScheduler::_do_work(int index) {
                 task->set_running(false);
             }
         }};
-        bool canceled = fragment_context->is_canceled();
-
-        // Close task if canceled
-        if (canceled) {
-            status = fragment_context->get_query_ctx()->exec_status();
-            DCHECK(!status.ok());
-            continue;
-        }
-
-        // Main logics of execution
         try {
-            // Only the running worker can inspect operators. A spill may have changed
-            // the answer since submission. The blocking pool can run either kind of task.
+            // Route before handling cancellation. A spill can make the cached hint
+            // stale, and closing a spill writer can block even for a canceled task.
             const bool blockable = task->_refresh_blockable_hint();
             if (_type == Type::SIMPLE && blockable) {
                 status = fragment_context->get_query_ctx()->get_pipe_exec_scheduler()->submit(task);
+                continue;
+            }
+            if (fragment_context->is_canceled()) {
+                status = fragment_context->get_query_ctx()->exec_status();
+                DCHECK(!status.ok());
                 continue;
             }
             ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = task->execute(&done), status);

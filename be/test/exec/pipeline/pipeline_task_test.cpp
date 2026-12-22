@@ -1017,6 +1017,47 @@ TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
     EXPECT_FALSE(task->blockable_hint());
 }
 
+TEST_F(PipelineTaskTest, CancellationRoutesBlockingCloseToBlockingWorker) {
+    auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
+    OperatorPtr source(new DummyOperator());
+    ASSERT_TRUE(pipeline->add_operator(source, 1).ok());
+    DataSinkOperatorPtr sink(new DummySinkOperatorX(1, 2, 3));
+    ASSERT_TRUE(pipeline->set_sink(sink).ok());
+    RuntimeProfile profile("cancel routing");
+    _runtime_state->resize_op_id_to_local_state(-1);
+    decltype(PipelineTask::_shared_state_map) shared_state_map;
+    std::promise<std::string> close_status;
+    auto closed = close_status.get_future();
+    auto task =
+            std::make_shared<ThrowStdExceptionTask>(pipeline, 0, _runtime_state.get(), _context,
+                                                    &profile, shared_state_map, 0, &close_status);
+    ASSERT_TRUE(task->prepare({}, 0, TDataSink {}).ok());
+    pipeline->incr_created_tasks(0, task.get());
+    _context->_pip_id_to_pipeline[pipeline->id()] = pipeline.get();
+    _context->_total_tasks = 2;
+
+    HybridTaskScheduler scheduler(1, 1, "test_cancel_routing", nullptr);
+    _query_ctx->_task_scheduler = &scheduler;
+    Defer cleanup {[&] {
+        scheduler.stop();
+        _query_ctx->_task_scheduler = _task_scheduler.get();
+    }};
+    // A spill can leave a blockable task with a stale simple hint. Cancellation
+    // wakes it before the original task has had a chance to refresh the hint.
+    ASSERT_TRUE(task->_wait_to_start());
+    ASSERT_FALSE(task->blockable_hint());
+    const auto reason = Status::Cancelled("cancel after spill");
+    _query_ctx->cancel(reason);
+    auto& queue = scheduler._simple_scheduler._task_queue;
+    ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
+    ASSERT_TRUE(scheduler.start().ok());
+    ASSERT_EQ(closed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    // Both workers checked the task, and close received the cancellation status
+    // without calling execute(), which would have thrown.
+    EXPECT_EQ(task->_checks, 2);
+    EXPECT_EQ(closed.get(), reason.to_string());
+}
+
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
     auto num_instances = 1;
     auto pip_id = 0;
