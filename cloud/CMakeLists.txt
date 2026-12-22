@@ -15,9 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-cmake_minimum_required(VERSION 3.19.2)
+cmake_minimum_required(VERSION 3.25)
 
-project(doris_cloud CXX C)
+project(doris_cloud CXX C ASM)
 
 # Write compile_commands.json
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -48,10 +48,12 @@ endif ()
 
 if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     set (OS_LINUX 1)
-    add_definitions(-D OS_LINUX)
+    add_definitions(-DOS_LINUX)
 elseif (CMAKE_SYSTEM_NAME MATCHES "Darwin")
     set (OS_MACOSX 1)
-    add_definitions(-D OS_MACOSX)
+    add_definitions(-DOS_MACOSX -D_DARWIN_C_SOURCE -DBOOST_PROCESS_POSIX_NO_SIGTIMEDWAIT)
+    add_compile_options(-UBOOST_POSIX_HAS_SIGTIMEDWAIT
+                        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include float.h>")
 endif ()
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -70,45 +72,94 @@ message(STATUS "Build type is ${CMAKE_BUILD_TYPE}")
 
 # set CMAKE_BUILD_TARGET_ARCH
 # use `lscpu | grep 'Architecture' | awk '{print $2}'` only support system which language is en_US.UTF-8
-execute_process(COMMAND bash "-c" "uname -m"
-                OUTPUT_VARIABLE
-                CMAKE_BUILD_TARGET_ARCH
-                OUTPUT_STRIP_TRAILING_WHITESPACE)
+if (CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR)
+    set(CMAKE_BUILD_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+else()
+    execute_process(COMMAND bash "-c" "uname -m"
+                    OUTPUT_VARIABLE
+                    CMAKE_BUILD_TARGET_ARCH
+                    OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
 message(STATUS "Build target arch is ${CMAKE_BUILD_TARGET_ARCH}")
 
 # Set dirs
 set(BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-set(BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-if (NOT DEFINED ENV{DORIS_BRANCH})
-    set(THIRDPARTY_DIR "$ENV{DORIS_THIRDPARTY}/installed")
-else()
-    set(THIRDPARTY_DIR "$ENV{DORIS_THIRDPARTY}/installed-$ENV{DORIS_BRANCH}")
+get_filename_component(DORIS_REPO_DIR "${BASE_DIR}/.." ABSOLUTE)
+if (NOT DEFINED ENV{DORIS_HOME} OR "$ENV{DORIS_HOME}" STREQUAL "")
+    set(ENV{DORIS_HOME} "${DORIS_REPO_DIR}")
 endif()
-set(GENSRC_DIR "${BASE_DIR}/../gensrc/build/")
+set(BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+if (NOT DEFINED GENSRC_DIR)
+    set(GENSRC_DIR "${CMAKE_CURRENT_BINARY_DIR}/gensrc")
+endif()
 set(COMMON_SRC_DIR "${BASE_DIR}/../common")
 set(SRC_DIR "${BASE_DIR}/src/")
-set(TEST_DIR "${CMAKE_SOURCE_DIR}/test/")
+set(TEST_DIR "${BASE_DIR}/test/")
 set(OUTPUT_DIR "${BASE_DIR}/output")
+if (NOT DEFINED ENV{DORIS_THIRDPARTY})
+    set(ENV{DORIS_THIRDPARTY} "${DORIS_REPO_DIR}/thirdparty")
+endif()
 set(THIRDPARTY_SRC "$ENV{DORIS_THIRDPARTY}/src")
+if (NOT DEFINED UBSAN_IGNORELIST AND EXISTS "${DORIS_REPO_DIR}/conf/ubsan_ignorelist.txt")
+    set(UBSAN_IGNORELIST "${DORIS_REPO_DIR}/conf/ubsan_ignorelist.txt")
+endif()
 
 option(MAKE_TEST "ON for make unit test or OFF for not" OFF)
 message(STATUS "make test: ${MAKE_TEST}")
 
+if (COMPILER_CLANG)
+    option(USE_LIBCPP "Use libc++" ON)
+else()
+    option(USE_LIBCPP "Use libc++" OFF)
+endif()
 if (OS_MACOSX)
     set(USE_UNWIND OFF)
+    set(USE_LIBCPP ON)
 else()
     set(USE_UNWIND ON)
 endif()
+option(USE_JEMALLOC "Use jemalloc" ON)
+option(BUILD_AZURE "ON for building azure support for Cloud or OFF for not" OFF)
+message(STATUS "build azure: ${BUILD_AZURE}")
+if(BUILD_AZURE STREQUAL "ON")
+    add_definitions(-DUSE_AZURE)
+endif()
+
+if (NOT TARGET tp_headers)
+    set(BUILD_RUST_READERS OFF)
+endif()
+if (NOT DEFINED DORIS_ASAN_ENABLE_UBSAN)
+    set(DORIS_ASAN_ENABLE_UBSAN OFF)
+endif()
+include("${DORIS_REPO_DIR}/cmake/build_mode.cmake")
+include("${DORIS_REPO_DIR}/cmake/reproducible_build.cmake")
+include("${DORIS_REPO_DIR}/cmake/linker_and_debug.cmake")
 message(STATUS "USE_UNWIND is ${USE_UNWIND}")
+
+if (NOT DEFINED THIRDPARTY_DIR)
+    set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/installed")
+endif()
 
 option(ENABLE_TLS "Enable TLS feature module" OFF)
 set(TLS_MODULE_DIR "" CACHE STRING "TLS feature module directory under cloud/src")
+if (DEFINED CLOUD_ENABLE_TLS)
+    set(ENABLE_TLS "${CLOUD_ENABLE_TLS}")
+endif()
+if (DEFINED CLOUD_TLS_MODULE_DIR)
+    set(TLS_MODULE_DIR "${CLOUD_TLS_MODULE_DIR}")
+endif()
 if (ENABLE_TLS AND "${TLS_MODULE_DIR}" STREQUAL "")
     message(FATAL_ERROR "ENABLE_TLS requires TLS_MODULE_DIR")
 endif()
 
 option(ENABLE_SNAPSHOT "Enable Snapshot feature module" OFF)
 set(SNAPSHOT_MODULE_DIR "" CACHE STRING "Snapshot feature module directory under cloud/src")
+if (DEFINED CLOUD_ENABLE_SNAPSHOT)
+    set(ENABLE_SNAPSHOT "${CLOUD_ENABLE_SNAPSHOT}")
+endif()
+if (DEFINED CLOUD_SNAPSHOT_MODULE_DIR)
+    set(SNAPSHOT_MODULE_DIR "${CLOUD_SNAPSHOT_MODULE_DIR}")
+endif()
 if (ENABLE_SNAPSHOT AND "${SNAPSHOT_MODULE_DIR}" STREQUAL "")
     message(FATAL_ERROR "ENABLE_SNAPSHOT requires SNAPSHOT_MODULE_DIR")
 endif()
@@ -129,15 +180,28 @@ else()
     set(CMAKE_SKIP_RPATH TRUE)
 endif()
 
-# Compile generated source if necessary
-message(STATUS "build gensrc if necessary")
-execute_process(COMMAND make -C ${BASE_DIR}/../gensrc/
-                RESULT_VARIABLE MAKE_GENSRC_RESULT)
-if(NOT ${MAKE_GENSRC_RESULT} EQUAL 0 AND NOT APPLE)
-    message(FATAL_ERROR "Failed to build ${BASE_DIR}/../gensrc/")
+set(GPERFTOOLS_HOME "${THIRDPARTY_DIR}/gperftools")
+
+list(PREPEND CMAKE_MODULE_PATH "${DORIS_REPO_DIR}/thirdparty/cmake/shims")
+set(_cloud_symlink_boundary "${DORIS_REPO_DIR}")
+if ("${CMAKE_SOURCE_DIR}" STREQUAL "${BASE_DIR}")
+    set(_cloud_symlink_boundary "${BASE_DIR}")
+endif()
+if (NOT TARGET tp_headers)
+    add_subdirectory("${DORIS_REPO_DIR}/thirdparty" "${CMAKE_CURRENT_BINARY_DIR}/thirdparty" EXCLUDE_FROM_ALL)
+    set(TP_SUPPRESS_INSTALL OFF)
+    doris_relativize_staged_symlinks("${THIRDPARTY_DIR}" "${_cloud_symlink_boundary}")
+endif()
+if (NOT TARGET doris_gensrc)
+    add_subdirectory("${DORIS_REPO_DIR}/gensrc" "${GENSRC_DIR}")
 endif()
 
-set(GPERFTOOLS_HOME "${THIRDPARTY_DIR}/gperftools")
+if (DORIS_IN_TREE_LIBCXX)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:${DORIS_LIBCXX_CXX_FLAGS}>")
+    if (DORIS_SANITIZER_DYNAMIC_GLIBC)
+        add_link_options("LINKER:--no-as-needed,-l:libc.so.6,-l:libm.so.6")
+    endif()
+endif()
 
 # Set all libraries
 include(thirdparty)
@@ -145,7 +209,7 @@ include(thirdparty)
 set(absl_DIR ${THIRDPARTY_DIR}/lib/cmake/absl)
 find_package(absl CONFIG REQUIRED PATHS ${absl_DIR} NO_DEFAULT_PATH)
 
-find_program(THRIFT_COMPILER thrift ${CMAKE_SOURCE_DIR}/bin)
+set(THRIFT_COMPILER "${TP_THRIFT_EXECUTABLE}")
 
 # Check if functions are supported in this platform. All flags will generated
 # in gensrc/build/common/env_config.h.
@@ -169,28 +233,18 @@ set(CXX_COMMON_FLAGS "${CXX_COMMON_FLAGS} -DBOOST_SYSTEM_NO_DEPRECATED")
 # Enable the cpu and heap profile of brpc
 set(CXX_COMMON_FLAGS "${CXX_COMMON_FLAGS} -DBRPC_ENABLE_CPU_PROFILER")
 
-function(TRY_TO_CHANGE_LINKER LINKER_COMMAND LINKER_NAME)
-    if (CUSTUM_LINKER_COMMAND STREQUAL "ld")
-        execute_process(COMMAND ${CMAKE_C_COMPILER} -fuse-ld=${LINKER_COMMAND} -Wl,--version ERROR_QUIET OUTPUT_VARIABLE LD_VERSION)
-        if ("${LD_VERSION}" MATCHES ${LINKER_NAME})
-            message("Linker ${LINKER_NAME} is available, change linker to ${LINKER_NAME}")
-            set(CUSTUM_LINKER_COMMAND "${LINKER_COMMAND}" PARENT_SCOPE)
-        endif()
-    endif()
-endfunction()
-
-# In terms of performance, mold> lld> gold> ld
-set(CUSTUM_LINKER_COMMAND "ld")
-# TODO: mold will link fail on thirdparty brpc now, waiting for investigation.
-# TRY_TO_CHANGE_LINKER("mold" "mold")
-TRY_TO_CHANGE_LINKER("lld" "LLD")
-TRY_TO_CHANGE_LINKER("gold" "GNU gold")
-if (NOT CUSTUM_LINKER_COMMAND STREQUAL "ld")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${CUSTUM_LINKER_COMMAND}")
+add_compile_options(${DORIS_PATH_REMAP_FLAGS})
+if (OS_LINUX AND COMPILER_CLANG)
+    add_compile_options(-gdwarf-aranges)
+endif()
+if (DORIS_SPLIT_DWARF_COMPILE_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${DORIS_SPLIT_DWARF_COMPILE_FLAGS}>")
 endif()
 
 if (USE_LIBCPP AND COMPILER_CLANG)
-    set(CXX_COMMON_FLAGS "${CXX_COMMON_FLAGS} -stdlib=libc++")
+    if (NOT DORIS_IN_TREE_LIBCXX)
+        set(CXX_COMMON_FLAGS "${CXX_COMMON_FLAGS} -stdlib=libc++")
+    endif()
     add_definitions(-DUSE_LIBCPP)
 endif()
 
@@ -204,6 +258,9 @@ endif ()
 
 if (COMPILER_CLANG)
     add_compile_options (-fcolor-diagnostics)
+    if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "19.0")
+        add_compile_options(-Wno-c2y-extensions)
+    endif()
     if (NOT MAKE_TEST)
         add_compile_options(-Qunused-arguments)
     endif()
@@ -223,46 +280,18 @@ if(BUILD_CHECK_META STREQUAL "ON")
     set(CXX_COMMON_FLAGS "${CXX_COMMON_FLAGS} -DBUILD_CHECK_META")
 endif()
 
-# For any gcc builds:
-#   -g: Enable symbols for profiler tools. Produce debugging information in the operating system’s native formt
-#   -Wno-unused-local-typedefs: Do not warn for local typedefs that are unused.
+# For any gcc/clang builds:
 set(CXX_GCC_FLAGS "${CXX_GCC_FLAGS} -ggdb -Wno-unused-local-typedefs -gdwarf-5")
 
-# For CMAKE_BUILD_TYPE=Debug
-set(CXX_FLAGS_DEBUG "${CXX_GCC_FLAGS} -O0")
-
-# For CMAKE_BUILD_TYPE=Release
-#   -O3: Enable all compiler optimizations
-#   -DNDEBUG: Turn off dchecks/asserts/debug only code.
-set(CXX_FLAGS_RELEASE "${CXX_GCC_FLAGS} -O3 -DNDEBUG")
-SET(CXX_FLAGS_ASAN "${CXX_GCC_FLAGS} -O0 -fsanitize=address -DADDRESS_SANITIZER")
-SET(CXX_FLAGS_LSAN "${CXX_GCC_FLAGS} -O0 -fsanitize=leak -DLEAK_SANITIZER")
-
-# Set the flags to the undefined behavior sanitizer, also known as "ubsan"
-# Turn on sanitizer and debug symbols to get stack traces:
-SET(CXX_FLAGS_UBSAN "${CXX_GCC_FLAGS} -O0 -fno-wrapv -fsanitize=undefined")
-
-# Set the flags to the thread sanitizer, also known as "tsan"
-# Turn on sanitizer and debug symbols to get stack traces:
-# Use -Wno-builtin-declaration-mismatch to mute warnings like "new declaration ‘__tsan_atomic16 __tsan_atomic16_fetch_nand(..."
-# If use -O0 to compile, process may stack overflow when start. https://github.com/apache/doris/issues/8868
-SET(CXX_FLAGS_TSAN "${CXX_GCC_FLAGS} -O1 -fsanitize=thread -DTHREAD_SANITIZER -Wno-missing-declarations")
-
-# Set compile flags based on the build type.
-if ("${CMAKE_BUILD_TYPE}" STREQUAL "DEBUG")
-    SET(CMAKE_CXX_FLAGS ${CXX_FLAGS_DEBUG})
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "RELEASE")
-    SET(CMAKE_CXX_FLAGS ${CXX_FLAGS_RELEASE})
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "ASAN")
-    SET(CMAKE_CXX_FLAGS "${CXX_FLAGS_ASAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "LSAN")
-    SET(CMAKE_CXX_FLAGS "${CXX_FLAGS_LSAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "UBSAN")
-    SET(CMAKE_CXX_FLAGS "${CXX_FLAGS_UBSAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
-    SET(CMAKE_CXX_FLAGS "${CXX_FLAGS_TSAN}")
-else()
-    message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
+set(CMAKE_CXX_FLAGS "${CXX_GCC_FLAGS} ${DORIS_MODE_OPT_FLAGS} ${DORIS_MODE_SANITIZE_FLAGS} ${DORIS_MODE_DEFINES}")
+if (DORIS_MODE_SANITIZE_FLAGS MATCHES "-fsanitize=undefined")
+    # Cloud does not link Thrift *_types.cpp into CloudGen, while shared
+    # common/cpp headers reference Thrift struct declarations whose key-function
+    # typeinfo lives in BE's DorisGen; disable only the vptr RTTI check here.
+    string(APPEND CMAKE_CXX_FLAGS " -fno-sanitize=vptr")
+endif()
+if ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-declarations")
 endif()
 
 # Add flags that are common across build types
@@ -308,26 +337,11 @@ if (NOT OS_MACOSX)
 endif()
 
 # Set Doris libraries
-if ((ARCH_AMD64 OR ARCH_AARCH64) AND OS_LINUX)
-    add_library(hadoop_hdfs STATIC IMPORTED)
-    set_target_properties(hadoop_hdfs PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/hadoop_hdfs_3_4/native/libhdfs.a)
-
-    set(COMMON_THIRDPARTY
-        ${COMMON_THIRDPARTY}
-        hadoop_hdfs
-    )
-    add_definitions(-DUSE_HADOOP_HDFS)
-else()
-    add_library(hdfs3 STATIC IMPORTED)
-    set_target_properties(hdfs3 PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/libhdfs3.a)
-
-    # TODO: use arm hadoop hdfs to replace this
-    set(COMMON_THIRDPARTY
-        ${COMMON_THIRDPARTY}
-        hdfs3
-    )
-    add_definitions(-DUSE_LIBHDFS3)
-endif()
+set(COMMON_THIRDPARTY
+    ${COMMON_THIRDPARTY}
+    hadoop_hdfs
+)
+add_definitions(-DUSE_HADOOP_HDFS)
 
 # google-cloud-cpp is linked as static archives in thirdparty.cmake, so its
 # public Abseil dependencies must be present in the final link group as well.
@@ -353,12 +367,14 @@ message(STATUS "DORIS_DEPENDENCIES is ${DORIS_DEPENDENCIES}")
 
 # Add all external dependencies. They should come after the project's libs.
 set(DORIS_LINK_LIBS
-    CommonCPP
+    CloudCommonCPP
     ${DORIS_DEPENDENCIES}
     -lresolv
 )
 
-if (NOT OS_MACOSX)
+if (DORIS_IN_TREE_LIBCXX)
+    list(APPEND DORIS_LINK_LIBS ${DORIS_LIBCXX_LINK_LIBS})
+elseif (NOT OS_MACOSX)
     list(APPEND DORIS_LINK_LIBS -static-libstdc++ -static-libgcc)
     if (NOT (USE_LIBCPP AND COMPILER_CLANG))
         list(APPEND DORIS_LINK_LIBS -lstdc++fs)
@@ -381,25 +397,23 @@ else ()
     set(MALLOCLIB tcmalloc)
 endif()
 
-option(BUILD_AZURE "ON for building azure support for BE or OFF for not" OFF)
-message(STATUS "build azure: ${BUILD_AZURE}")
-if(BUILD_AZURE STREQUAL "ON")
-    add_definitions(-DUSE_AZURE)
-endif()
-
 if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
     set(ASAN_LIBS -static-libasan)
     set(LSAN_LIBS -static-liblsan)
     set(UBSAN_LIBS -static-libubsan ${MALLOCLIB})
     set(TSAN_LIBS -static-libtsan)
 else ()
-    set(UBSAN_LIBS -rtlib=compiler-rt ${MALLOCLIB})
+    if (OS_LINUX)
+        set(UBSAN_LIBS -rtlib=compiler-rt --unwindlib=libgcc ${MALLOCLIB})
+    else()
+        set(UBSAN_LIBS -rtlib=compiler-rt ${MALLOCLIB})
+    endif()
 endif ()
 
 # Add sanitize static link flags or tcmalloc
 if ("${CMAKE_BUILD_TYPE}" STREQUAL "DEBUG" OR "${CMAKE_BUILD_TYPE}" STREQUAL "RELEASE")
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${MALLOCLIB})
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "ASAN")
+elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "ASAN" OR "${CMAKE_BUILD_TYPE}" STREQUAL "ASAN_UT")
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${ASAN_LIBS})
 elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "LSAN")
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${LSAN_LIBS})
@@ -408,13 +422,46 @@ elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "UBSAN")
 elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${TSAN_LIBS})
     add_definitions("-DTHREAD_SANITIZER")
+elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "MSAN")
+    add_definitions("-DMEMORY_SANITIZER")
 else()
     message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
 endif()
 
 if (NOT OS_MACOSX)
+    set(_cloud_bfd_probe_flags "")
+    if (CMAKE_CXX_COMPILER_TARGET)
+        list(APPEND _cloud_bfd_probe_flags "--target=${CMAKE_CXX_COMPILER_TARGET}")
+    endif()
+    if (CMAKE_SYSROOT)
+        list(APPEND _cloud_bfd_probe_flags "--sysroot=${CMAKE_SYSROOT}")
+    endif()
+    if (NOT _CLOUD_BFD_LIB)
+        execute_process(
+            COMMAND ${CMAKE_CXX_COMPILER} ${_cloud_bfd_probe_flags} -print-file-name=libbfd.a
+            OUTPUT_VARIABLE _cloud_tc_bfd OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if (_cloud_tc_bfd AND IS_ABSOLUTE "${_cloud_tc_bfd}" AND EXISTS "${_cloud_tc_bfd}")
+            set(_CLOUD_BFD_LIB "${_cloud_tc_bfd}")
+        else()
+            find_library(_CLOUD_BFD_LIB NAMES libbfd.a bfd)
+        endif()
+    endif()
+    if (NOT _CLOUD_IBERTY_LIB)
+        execute_process(
+            COMMAND ${CMAKE_CXX_COMPILER} ${_cloud_bfd_probe_flags} -print-file-name=libiberty.a
+            OUTPUT_VARIABLE _cloud_tc_iberty OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if (_cloud_tc_iberty AND IS_ABSOLUTE "${_cloud_tc_iberty}" AND EXISTS "${_cloud_tc_iberty}")
+            set(_CLOUD_IBERTY_LIB "${_cloud_tc_iberty}")
+        else()
+            find_library(_CLOUD_IBERTY_LIB NAMES libiberty.a iberty)
+        endif()
+    endif()
+    unset(_cloud_bfd_probe_flags)
+    if (_CLOUD_BFD_LIB AND _CLOUD_IBERTY_LIB)
+        list(APPEND DORIS_LINK_LIBS ${_CLOUD_BFD_LIB} ${_CLOUD_IBERTY_LIB} libz)
+    endif()
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS}
-        -lrt -l:libbfd.a -liberty -lc -lm -ldl -pthread
+        -lrt -lc -lm -ldl -pthread
     )
 else()
     list(APPEND DORIS_LINK_LIBS
@@ -466,11 +513,12 @@ add_definitions(-DGLOG_CUSTOM_PREFIX_SUPPORT)
 set(FDB_VERSIONS "7.1.57" "7.3.69")
 set(FDB_DEFAULT_VERSION "7.1.57")
 include(install_fdb)
+doris_relativize_staged_symlinks("${THIRDPARTY_DIR}" "${_cloud_symlink_boundary}")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lfdb_c -L${THIRDPARTY_DIR}/lib")
 
 set(DORIS_CLOUD_LIBS
     CloudGen
-    Common
+    CloudCommon
     MetaService
     MetaStore
     ResourceManager
@@ -509,12 +557,14 @@ set (TEST_LINK_LIBS ${DORIS_LINK_LIBS}
     gtest
     gtest_main
     ${WL_END_GROUP}
+    ${DORIS_LIBCXX_LINK_LIBS}
 )
 
 if (MAKE_TEST)
     add_subdirectory(${TEST_DIR})
 endif ()
 
+set(DORIS_COMMON_CPP_TARGET CloudCommonCPP)
 add_subdirectory(${COMMON_SRC_DIR}/cpp ${BUILD_DIR}/src/common_cpp)
 
 if (NOT MAKE_TEST)
@@ -558,6 +608,7 @@ install(FILES
     ${BASE_DIR}/conf/doris_cloud.conf
     ${BASE_DIR}/conf/asan_suppr.conf
     ${BASE_DIR}/conf/lsan_suppr.conf
+    ${BASE_DIR}/conf/tsan_suppr.conf
     ${BASE_DIR}/conf/ubsan_suppr.conf
     DESTINATION ${OUTPUT_DIR}/conf)
 
@@ -580,4 +631,31 @@ foreach(version ${FDB_VERSIONS})
         GROUP_READ GROUP_WRITE GROUP_EXECUTE
         WORLD_READ WORLD_EXECUTE
         DESTINATION ${OUTPUT_DIR}/lib/fdb/${version})
+endforeach()
+
+function(_doris_cloud_add_header_deps_recursive _dir)
+    if ("${_dir}" MATCHES "/(thirdparty|gensrc)(/|$)")
+        return()
+    endif()
+    get_property(_tgts DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach (_tgt IN LISTS _tgts)
+        get_target_property(_tgt_type "${_tgt}" TYPE)
+        if (_tgt_type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
+            foreach (_hdr_dep IN ITEMS tp_headers doris_gensrc)
+                if (TARGET ${_hdr_dep} AND NOT "${_tgt}" STREQUAL "${_hdr_dep}")
+                    add_dependencies("${_tgt}" "${_hdr_dep}")
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+    get_property(_subdirs DIRECTORY "${_dir}" PROPERTY SUBDIRECTORIES)
+    foreach (_subdir IN LISTS _subdirs)
+        _doris_cloud_add_header_deps_recursive("${_subdir}")
+    endforeach()
+endfunction()
+_doris_cloud_add_header_deps_recursive("${CMAKE_CURRENT_SOURCE_DIR}")
+foreach (_hdr_dep IN ITEMS tp_headers doris_gensrc)
+    if (TARGET CloudCommonCPP AND TARGET ${_hdr_dep})
+        add_dependencies(CloudCommonCPP ${_hdr_dep})
+    endif()
 endforeach()

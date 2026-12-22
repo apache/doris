@@ -105,6 +105,10 @@ set(FDB_CONFIG_7_3_69_AMD64_MACOS_URL "https://github.com/apple/foundationdb/rel
 if (APPLE)
     set(FDB_OS_RELEASE "MACOS")
     set(FDB_LIBRARY_NAME "libfdb_c.dylib")
+elseif (ARCH_AARCH64)
+    # Upstream Doris FDB artifacts publish one portable glibc AARCH64 archive under CENTOS.
+    set(FDB_OS_RELEASE "CENTOS")
+    set(FDB_LIBRARY_NAME "libfdb_c.so")
 else()
     set(OS_RELEASE_CONTENT "")
     file(GLOB RELEASE_FILE_LIST LIST_DIRECTORIES false "/etc/*release*")
@@ -191,41 +195,63 @@ function(download_and_setup_fdb version)
     set(install_dir "${THIRDPARTY_DIR}/lib/fdb/${version_dotted}")
     set(lib_so "${install_dir}/lib64/${FDB_LIBRARY_NAME}")
 
+    # Reuse an existing top-level ${THIRDPARTY_SRC}/${fdb_lib} only when its MD5
+    # matches this target's expected MD5; otherwise isolate per arch/OS so AMD64
+    # and AARCH64 archives that share the same filename (e.g. fdb_lib_7_3_69.tar.xz)
+    # can coexist in one shared thirdparty/src directory.
+    set(fdb_cache_dir "${THIRDPARTY_SRC}/fdb/${fdb_arch}_${FDB_OS_RELEASE}")
+    set(fdb_archive "${fdb_cache_dir}/${fdb_lib}")
+    if (EXISTS "${THIRDPARTY_SRC}/${fdb_lib}")
+        file(MD5 "${THIRDPARTY_SRC}/${fdb_lib}" _legacy_fdb_md5)
+        if ("${_legacy_fdb_md5}" STREQUAL "${fdb_md5}")
+            set(fdb_archive "${THIRDPARTY_SRC}/${fdb_lib}")
+        endif()
+    endif()
+
     # Download FDB library if not exists
-    if (NOT EXISTS "${THIRDPARTY_SRC}/${fdb_lib}")
+    if (NOT EXISTS "${fdb_archive}")
         message(STATUS "Downloading FDB library from ${fdb_url}")
-        file(MAKE_DIRECTORY ${THIRDPARTY_SRC})
+        get_filename_component(_fdb_archive_parent "${fdb_archive}" DIRECTORY)
+        file(MAKE_DIRECTORY "${_fdb_archive_parent}")
         execute_process(COMMAND curl --fail --location --retry 10 --retry-delay 2 --retry-max-time 30 ${fdb_url}
-                                -o ${THIRDPARTY_SRC}/${fdb_lib} -k
+                                -o "${fdb_archive}" -k
                         RESULTS_VARIABLE download_ret)
         if (NOT ${download_ret} STREQUAL "0")
-            execute_process(COMMAND "rm" "-rf" "${THIRDPARTY_SRC}/${fdb_lib}")
+            execute_process(COMMAND "rm" "-rf" "${fdb_archive}")
             message(FATAL_ERROR "Failed to download dependency of fdb ${fdb_url}, remove it")
         endif ()
     endif ()
 
     if (NOT EXISTS "${install_dir}/include/foundationdb" OR NOT EXISTS "${lib_so}")
-        file(MD5 "${THIRDPARTY_SRC}/${fdb_lib}" md5sum_content)
+        file(MD5 "${fdb_archive}" md5sum_content)
         if (NOT "${md5sum_content}" STREQUAL "${fdb_md5}")
-            execute_process(COMMAND "rm" "-rf" "${THIRDPARTY_SRC}/${fdb_lib}")
-            message(FATAL_ERROR "${THIRDPARTY_SRC}/${fdb_lib} md5sum check failed, remove it")
+            execute_process(COMMAND "rm" "-rf" "${fdb_archive}")
+            message(FATAL_ERROR "${fdb_archive} md5sum check failed, remove it")
         endif ()
 
         file(MAKE_DIRECTORY "${install_dir}")
         if (APPLE)
             set(package_dir "${install_dir}/package")
             file(REMOVE_RECURSE "${package_dir}")
-            execute_process(COMMAND pkgutil --expand-full "${THIRDPARTY_SRC}/${fdb_lib}" "${package_dir}"
-                            RESULT_VARIABLE extract_ret)
+            if (CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+                execute_process(COMMAND pkgutil --expand-full "${fdb_archive}" "${package_dir}"
+                                RESULT_VARIABLE extract_ret)
+            else()
+                find_package(Python3 COMPONENTS Interpreter REQUIRED)
+                execute_process(
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/extract_macos_pkg.py"
+                            "${fdb_archive}" "${package_dir}"
+                    RESULT_VARIABLE extract_ret)
+            endif()
             if (NOT "${extract_ret}" STREQUAL "0")
-                message(FATAL_ERROR "Failed to extract FDB package ${THIRDPARTY_SRC}/${fdb_lib}")
+                message(FATAL_ERROR "Failed to extract FDB package ${fdb_archive}")
             endif()
             set(client_dir "${package_dir}/FoundationDB-clients.pkg/Payload/usr/local")
             file(COPY "${client_dir}/include/foundationdb" DESTINATION "${install_dir}/include")
             file(COPY "${client_dir}/lib/${FDB_LIBRARY_NAME}" DESTINATION "${install_dir}/lib64")
             file(REMOVE_RECURSE "${package_dir}")
         else()
-            execute_process(COMMAND tar xf "${THIRDPARTY_SRC}/${fdb_lib}" -C "${install_dir}")
+            execute_process(COMMAND tar --no-same-owner -xf "${fdb_archive}" -C "${install_dir}")
         endif()
     endif ()
 
@@ -270,10 +296,12 @@ function(setup_default_fdb version)
     set(FDB_INSTALL_DIR "${FDB_INSTALL_DIR_${version}}" PARENT_SCOPE)
     set(FDB_LIB_SO "${FDB_LIB_SO_${version}}" PARENT_SCOPE)
 
-    # Install the default FDB library
+    # Install the default FDB library into both lib/ (used by cloud link/install) and lib64/
+    file(MAKE_DIRECTORY "${THIRDPARTY_DIR}/lib" "${THIRDPARTY_DIR}/lib64")
     file(REMOVE_RECURSE "${THIRDPARTY_DIR}/include/foundationdb")
-    file(REMOVE "${THIRDPARTY_DIR}/lib64/${FDB_LIBRARY_NAME}")
+    file(REMOVE "${THIRDPARTY_DIR}/lib/${FDB_LIBRARY_NAME}" "${THIRDPARTY_DIR}/lib64/${FDB_LIBRARY_NAME}")
     file(COPY "${FDB_INSTALL_DIR}/include/foundationdb" DESTINATION "${THIRDPARTY_DIR}/include")
+    file(COPY "${FDB_LIB_SO}" DESTINATION "${THIRDPARTY_DIR}/lib")
     file(COPY "${FDB_LIB_SO}" DESTINATION "${THIRDPARTY_DIR}/lib64")
 
     # Set FDB API version for the default version

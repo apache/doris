@@ -83,6 +83,19 @@ if(NOT DEFINED DORIS_WITH_LZO)
     list(REMOVE_ITEM UT_FILES ${CMAKE_CURRENT_SOURCE_DIR}/exec/plain_text_line_reader_lzop_test.cpp)
 endif()
 
+if (NOT BUILD_RUST_READERS)
+    list(REMOVE_ITEM UT_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/exec/sink/writer/paimon/ffi_paimon_write_backend_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/exec/sink/writer/paimon/paimon_write_backend_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/lance/lance_session_cache_profile_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/lance/lance_session_manager_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/table/lance_reader_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/table/paimon_rust_predicate_converter_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/table/paimon_rust_table_reader_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/format_v2/table/paimon_rust_vector_reader_test.cpp
+    )
+endif()
+
 if (OS_MACOSX)
     list(REMOVE_ITEM UT_FILES ${CMAKE_CURRENT_SOURCE_DIR}/util/system_metrics_test.cpp)
 else ()
@@ -129,9 +142,9 @@ list(APPEND UT_FILES
 )
 
 include_directories(
-  ${CMAKE_SOURCE_DIR}/../contrib/apache-orc/c++/src
-  ${CMAKE_BINARY_DIR}/apache-orc/c++/src
-  ${CMAKE_BINARY_DIR}/apache-orc/c++/include
+  ${CONTRIB_PATH}/apache-orc/c++/src
+  ${PROJECT_BINARY_DIR}/apache-orc/c++/src
+  ${PROJECT_BINARY_DIR}/apache-orc/c++/include
 )
 
 # Removed test files are added back using separate compile arguments.

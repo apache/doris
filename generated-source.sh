@@ -28,6 +28,11 @@ export DORIS_HOME="${ROOT}"
 
 . "${DORIS_HOME}/env.sh"
 
+if [[ ! -x "${DORIS_THIRDPARTY}/build_host/bin/protoc" || ! -x "${DORIS_THIRDPARTY}/build_host/bin/thrift" ]]; then
+    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure-host-tools
+    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" >/dev/null
+fi
+
 echo "Build generated code"
 cd "${DORIS_HOME}/gensrc"
 

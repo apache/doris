@@ -38,10 +38,12 @@
 #pragma clang diagnostic ignored "-Wunused-macros"
 #endif
 
-#define __msan_unpoison(X, Y) // NOLINT
+#define __msan_unpoison(X, Y)     // NOLINT
+#define __msan_unpoison_string(X) // NOLINT
 #if defined(__clang__) && defined(__has_feature)
 #if __has_feature(memory_sanitizer)
 #undef __msan_unpoison
+#undef __msan_unpoison_string
 #include <sanitizer/msan_interface.h>
 #endif
 #endif
@@ -228,10 +230,10 @@ int iteratePHDRCache(int (*callback)(dl_phdr_info* info, size_t size, void* data
 
 } // namespace
 
-// ASAN's slow unwinder can reach this interposer while dlsym is freeing its previous error
-// string. Resolving the original function with dlsym here would reenter that cleanup and
-// free the same string twice. Keep ASAN on the system implementation instead.
-#if !defined(ADDRESS_SANITIZER)
+// ASAN's and MSAN's slow unwinders can reach this interposer while dlsym is freeing its previous
+// error string, and MSAN intercepts dl_iterate_phdr to unpoison glibc's dl_phdr_info structs.
+// Keep ASAN, LSAN, and MSAN on the system/sanitizer implementation instead.
+#if !defined(ADDRESS_SANITIZER) && !defined(LEAK_SANITIZER) && !defined(MEMORY_SANITIZER)
 extern "C"
 #ifndef __clang__
         [[gnu::visibility("default")]] [[gnu::externally_visible]]
@@ -266,9 +268,16 @@ void updatePHDRCache() {
     auto raw_snapshot = std::make_unique<RawPHDRCacheSnapshot>();
     getOriginalDLIteratePHDR()(
             [](dl_phdr_info* info, size_t size, void* data) {
-                // `info` is created by dl_iterate_phdr, which is a non-instrumented
-                // libc function, so we have to unpoison it manually.
+                // `info` and the buffers it points to (`dlpi_name` strdup'd by ld.so,
+                // `dlpi_phdr`) come from glibc's non-instrumented dl_iterate_phdr
+                // (resolved via RTLD_NEXT past MSan's interceptor), so unpoison all three.
                 __msan_unpoison(info, sizeof(*info));
+                if (info->dlpi_name != nullptr) {
+                    __msan_unpoison_string(info->dlpi_name);
+                }
+                if (info->dlpi_phdr != nullptr && info->dlpi_phnum > 0) {
+                    __msan_unpoison(info->dlpi_phdr, info->dlpi_phnum * sizeof(*info->dlpi_phdr));
+                }
 
                 return collectPHDRCacheEntry(info, size, data);
             },

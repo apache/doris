@@ -182,6 +182,8 @@ class Fixture:
                     # start_be.sh points sanitizers here; ASAN aborts before main if they are missing.
                     for suppression in ("asan_suppr.conf", "ubsan_suppr.conf", "lsan_suppr.conf"):
                         shutil.copyfile(source / "conf" / suppression, node / "conf" / suppression)
+                    if (source / "conf/tsan_suppr.conf").is_file():
+                        shutil.copyfile(source / "conf/tsan_suppr.conf", node / "conf/tsan_suppr.conf")
                 if self.profile == "pme" and role == "fe":
                     plugin = node / "plugins/connector/iceberg/iceberg.conf"
                     content = plugin.read_text()
