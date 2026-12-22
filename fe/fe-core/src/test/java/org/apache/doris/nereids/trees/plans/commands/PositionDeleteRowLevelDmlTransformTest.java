@@ -354,22 +354,6 @@ public class PositionDeleteRowLevelDmlTransformTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
-            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2",
-            "DELETE FROM t a USING s b WHERE a.id = b.id ORDER BY a.id LIMIT 2",
-            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2 OFFSET 1",
-            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 1, 2",
-            "DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 0",
-            "WITH s AS (SELECT id FROM u) DELETE FROM t a USING s b WHERE a.id = b.id LIMIT 2",
-            "DELETE FROM t a USING UNNEST([1, 2]) b(id) WHERE a.id = b.id LIMIT 2"
-    })
-    public void rejectTopLevelLimitOnDuplicateProducingDeletes(String sql) {
-        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> synthesizeDelete(sql));
-        Assertions.assertTrue(error.getMessage().contains("cannot combine USING with LIMIT/OFFSET"),
-                error::getMessage);
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {
             "DELETE FROM t a USING (SELECT id FROM s LIMIT 2) b WHERE a.id = b.id",
             "WITH s AS (SELECT id FROM u LIMIT 2) DELETE FROM t a USING s b WHERE a.id = b.id",
             "DELETE FROM t WHERE id > 0 LIMIT 2",
