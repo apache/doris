@@ -38,6 +38,7 @@
 #include "common/logging.h"
 #include "common/util.h"
 #include "cpp/sync_point.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -90,9 +91,12 @@ std::unique_ptr<MetaServiceProxy> get_meta_service(std::shared_ptr<TxnKv> txn_kv
 
     auto rs = std::make_shared<ResourceManager>(txn_kv);
     EXPECT_EQ(rs->init(), 0);
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    EXPECT_EQ(snapshot_meta->init(), 0);
     auto rl = std::make_shared<RateLimiter>();
     auto snapshot = std::make_shared<SnapshotManager>(txn_kv);
-    auto meta_service = std::make_unique<MetaServiceImpl>(txn_kv, rs, rl, snapshot);
+    auto meta_service =
+            std::make_unique<MetaServiceImpl>(txn_kv, rs, rl, snapshot, std::move(snapshot_meta));
     return std::make_unique<MetaServiceProxy>(std::move(meta_service));
 }
 
@@ -572,7 +576,7 @@ TEST(ResourceTest, RestartResourceManager) {
         create_cluster(meta_service.get(), "test_instance_id", "cluster_id", "cluster_name",
                        ClusterPB::SQL);
 
-        ASSERT_FALSE(meta_service->resource_mgr()->is_version_read_enabled("test_instance_id_2"));
+        ASSERT_FALSE(meta_service->snapshot_meta()->is_version_read_enabled("test_instance_id_2"));
 
         // instance_2 enable multi version status
         std::unique_ptr<Transaction> txn;
@@ -589,7 +593,10 @@ TEST(ResourceTest, RestartResourceManager) {
 
         auto [code, msg] = meta_service->resource_mgr()->refresh_instance("test_instance_id_2");
         ASSERT_EQ(code, MetaServiceCode::OK) << msg;
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_read_enabled("test_instance_id_2"));
+        auto [snap_err, snap_msg] =
+                meta_service->snapshot_meta()->refresh_instance("test_instance_id_2");
+        ASSERT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_read_enabled("test_instance_id_2"));
     }
 
     {
@@ -609,7 +616,7 @@ TEST(ResourceTest, RestartResourceManager) {
             ASSERT_EQ(info.name(), "test_instance_id_2name");
         }
 
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_read_enabled("test_instance_id_2"));
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_read_enabled("test_instance_id_2"));
     }
     sp->disable_processing();
     sp->clear_all_call_backs();
@@ -619,6 +626,8 @@ TEST(ResourceTest, RefreshDeletedInstanceClearsRuntimeCaches) {
     auto txn_kv = create_txn_kv();
     ResourceManager resource_mgr(txn_kv);
     ASSERT_EQ(resource_mgr.init(), 0);
+    InstanceSnapshotMeta snapshot_meta(txn_kv);
+    ASSERT_EQ(snapshot_meta.init(), 0);
 
     const std::string instance_id = "deleted_cache_instance";
     const std::string cloud_unique_id = "deleted_cache_cloud_unique_id";
@@ -638,25 +647,27 @@ TEST(ResourceTest, RefreshDeletedInstanceClearsRuntimeCaches) {
     node->set_heartbeat_port(10000);
 
     resource_mgr.refresh_instance(instance_id, instance);
+    snapshot_meta.update_instance(instance_id, instance);
 
     std::vector<NodeInfo> nodes;
     ASSERT_EQ(resource_mgr.get_node(cloud_unique_id, &nodes), "");
     ASSERT_EQ(nodes.size(), 1);
-    ASSERT_TRUE(resource_mgr.is_version_read_enabled(instance_id));
+    ASSERT_TRUE(snapshot_meta.is_version_read_enabled(instance_id));
     std::string source_instance_id;
     Versionstamp source_snapshot_version;
-    ASSERT_TRUE(resource_mgr.get_source_snapshot_info(instance_id, &source_instance_id,
-                                                      &source_snapshot_version));
+    ASSERT_TRUE(snapshot_meta.get_source_snapshot_info(instance_id, &source_instance_id,
+                                                       &source_snapshot_version));
 
     instance.set_status(InstanceInfoPB::DELETED);
     resource_mgr.refresh_instance(instance_id, instance);
+    snapshot_meta.update_instance(instance_id, instance);
 
     nodes.clear();
     EXPECT_EQ(resource_mgr.get_node(cloud_unique_id, &nodes), "");
     ASSERT_TRUE(!nodes.empty());
-    EXPECT_TRUE(resource_mgr.is_version_read_enabled(instance_id));
-    EXPECT_TRUE(resource_mgr.get_source_snapshot_info(instance_id, &source_instance_id,
-                                                      &source_snapshot_version));
+    EXPECT_TRUE(snapshot_meta.is_version_read_enabled(instance_id));
+    EXPECT_TRUE(snapshot_meta.get_source_snapshot_info(instance_id, &source_instance_id,
+                                                       &source_snapshot_version));
 }
 
 // test add/drop cluster

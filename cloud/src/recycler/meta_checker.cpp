@@ -40,15 +40,12 @@
 #include "meta-store/txn_kv.h"
 #include "meta-store/versioned_value.h"
 #include "recycler/checker.h"
-#include "resource-manager/resource_manager.h"
 #include "snapshot/snapshot_manager_factory.h"
 
 namespace doris::cloud {
 
 MetaChecker::MetaChecker(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(txn_kv) {
     snapshot_manager_ = create_snapshot_manager(txn_kv);
-    resource_mgr_ = std::make_shared<ResourceManager>(std::move(txn_kv));
-    resource_mgr_->init();
 }
 
 bool MetaChecker::scan_and_handle_kv(

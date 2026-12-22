@@ -300,10 +300,9 @@ void MetaServiceImpl::prepare_index(::google::protobuf::RpcController* controlle
             msg = std::move(status_result.message);
             return;
         }
-
     } else {
         bool is_versioned_read = is_version_read_enabled(instance_id);
-        CloneChainReader reader(instance_id, resource_mgr_.get());
+        CloneChainReader reader(instance_id, snapshot_meta_.get());
         err = is_versioned_read ? reader.is_index_exists(txn.get(), request->index_ids(0))
                                 : index_exists(txn.get(), instance_id, request);
         // If index has existed, this might be a stale request
@@ -485,7 +484,7 @@ void MetaServiceImpl::commit_index(::google::protobuf::RpcController* controller
         txn->enable_get_versionstamp();
     }
 
-    CloneChainReader reader(instance_id, resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_meta_.get());
     for (auto index_id : request->index_ids()) {
         auto key = recycle_index_key({instance_id, index_id});
         std::string val;
@@ -789,7 +788,7 @@ void MetaServiceImpl::drop_index(::google::protobuf::RpcController* controller,
         drop_index_log.set_stream_db_id(request->stream_db_id());
     }
 
-    CloneChainReader reader(instance_id, resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_meta_.get());
     for (auto index_id : request->index_ids()) {
         auto key = recycle_index_key({instance_id, index_id});
         std::string val;
@@ -955,7 +954,7 @@ void MetaServiceImpl::prepare_partition(::google::protobuf::RpcController* contr
     if (!is_versioned_read) {
         err = partition_exists(txn.get(), instance_id, request);
     } else {
-        CloneChainReader reader(instance_id, resource_mgr_.get());
+        CloneChainReader reader(instance_id, snapshot_meta_.get());
         err = reader.is_partition_exists(txn.get(), request->partition_ids(0));
     }
     // If index has existed, this might be a stale request
@@ -1151,7 +1150,7 @@ void MetaServiceImpl::commit_table_stream_partition_internal(
     }
     const std::vector<TableStreamPartitionSetPB> bindings {binding};
 
-    CloneChainReader clone_chain_reader(instance_id, resource_mgr_.get());
+    CloneChainReader clone_chain_reader(instance_id, snapshot_meta_.get());
     TableStreamMetadataReader metadata_reader(txn, instance_id, multi_version_status,
                                               &clone_chain_reader);
     if (!create_in_progress) {
@@ -1336,7 +1335,7 @@ void MetaServiceImpl::commit_partition_internal(const PartitionRequest* request,
         return;
     }
 
-    CloneChainReader reader(instance_id, resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_meta_.get());
     size_t num_commit = 0;
     int64_t update_time_ms = 0;
     if (request->enable_tso()) {
@@ -1605,7 +1604,7 @@ void MetaServiceImpl::drop_partition(::google::protobuf::RpcController* controll
         txn->enable_get_versionstamp();
     }
 
-    CloneChainReader reader(instance_id, resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_meta_.get());
     for (auto part_id : request->partition_ids()) {
         auto key = recycle_partition_key({instance_id, part_id});
         std::string val;

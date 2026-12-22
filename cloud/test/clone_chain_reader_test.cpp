@@ -29,12 +29,12 @@
 #include "common/util.h"
 #include "meta-store/blob_message.h"
 #include "meta-store/document_message.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
 #include "meta-store/versioned_value.h"
-#include "resource-manager/resource_manager.h"
 
 using namespace doris::cloud;
 
@@ -80,10 +80,10 @@ std::string dump_range(TxnKv* txn_kv, std::string_view begin = "", std::string_v
     return buffer;
 }
 
-class MockResourceManager : public ResourceManager {
+class MockInstanceSnapshotMeta : public InstanceSnapshotMeta {
 public:
-    using ResourceManager::ResourceManager;
-    ~MockResourceManager() override = default;
+    using InstanceSnapshotMeta::InstanceSnapshotMeta;
+    ~MockInstanceSnapshotMeta() override = default;
 
     void add_instance_source_snapshot_info(const std::string& instance_id,
                                            const std::string& source_instance_id,
@@ -93,7 +93,7 @@ public:
     }
 
     bool get_source_snapshot_info(const std::string& instance_id, std::string* source_instance_id,
-                                  Versionstamp* source_snapshot_version) override {
+                                  Versionstamp* source_snapshot_version) const override {
         auto it = instance_source_snapshot_info_.find(instance_id);
         if (it == instance_source_snapshot_info_.end()) {
             return false;
@@ -111,7 +111,7 @@ class CloneChainReaderTest : public ::testing::Test {
 public:
     void SetUp() override {
         txn_kv_ = std::make_shared<MemTxnKv>();
-        auto resource_mgr = std::make_unique<MockResourceManager>(txn_kv_);
+        auto snapshot_meta = std::make_unique<MockInstanceSnapshotMeta>(txn_kv_);
 
         // A (1000) -> B (2000) -> C (3000)
         snapshot_versions_ = {1000, 2000, 3000};
@@ -120,18 +120,18 @@ public:
         // A has no source
         for (size_t i = 1; i < instance_ids_.size(); ++i) {
             std::string instance_id = instance_ids_[i];
-            resource_mgr->add_instance_source_snapshot_info(instance_id, instance_ids_[i - 1],
-                                                            snapshot_versions_[i - 1]);
+            snapshot_meta->add_instance_source_snapshot_info(instance_id, instance_ids_[i - 1],
+                                                             snapshot_versions_[i - 1]);
         }
 
-        resource_mgr_ = std::move(resource_mgr);
+        snapshot_meta_ = std::move(snapshot_meta);
     }
 
     void TearDown() override {}
 
 protected:
     std::shared_ptr<TxnKv> txn_kv_;
-    std::unique_ptr<ResourceManager> resource_mgr_;
+    std::unique_ptr<InstanceSnapshotMeta> snapshot_meta_;
     std::vector<int64_t> snapshot_versions_;
     std::vector<std::string> instance_ids_;
 };
@@ -139,7 +139,7 @@ protected:
 TEST_F(CloneChainReaderTest, GetTableVersion) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Insert table version in instance A
     {
@@ -188,7 +188,7 @@ TEST_F(CloneChainReaderTest, GetTableVersion) {
 TEST_F(CloneChainReaderTest, GetPartitionVersion) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -278,7 +278,7 @@ TEST_F(CloneChainReaderTest, GetPartitionVersion) {
 
 TEST_F(CloneChainReaderTest, GetTableStreamOffsets) {
     CloneChainReader reader(instance_ids_[2], Versionstamp(snapshot_versions_[2]), txn_kv_.get(),
-                            resource_mgr_.get());
+                            snapshot_meta_.get());
     using OffsetMap = std::unordered_map<int64_t, std::unordered_map<int64_t, TableStreamOffsetPB>>;
     using OffsetVersionstampMap =
             std::unordered_map<int64_t, std::unordered_map<int64_t, Versionstamp>>;
@@ -358,7 +358,7 @@ TEST_F(CloneChainReaderTest, GetTableStreamOffsets) {
 TEST_F(CloneChainReaderTest, GetTabletLoadStats) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -449,7 +449,7 @@ TEST_F(CloneChainReaderTest, GetTabletLoadStats) {
 TEST_F(CloneChainReaderTest, BatchGetTabletLoadStats) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     std::vector<int64_t> tablet_ids = {2001, 2002, 2003, 2004};
 
@@ -596,7 +596,7 @@ TEST_F(CloneChainReaderTest, BatchGetTabletLoadStats) {
 TEST_F(CloneChainReaderTest, GetTabletCompactStats) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -687,7 +687,7 @@ TEST_F(CloneChainReaderTest, GetTabletCompactStats) {
 TEST_F(CloneChainReaderTest, GetTabletIndex) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -721,7 +721,7 @@ TEST_F(CloneChainReaderTest, GetTabletIndex) {
 TEST_F(CloneChainReaderTest, GetPartitionIndex) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -754,7 +754,7 @@ TEST_F(CloneChainReaderTest, GetPartitionIndex) {
 TEST_F(CloneChainReaderTest, GetIndexIndex) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -786,7 +786,7 @@ TEST_F(CloneChainReaderTest, GetIndexIndex) {
 TEST_F(CloneChainReaderTest, GetTableVersions) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return empty map
     {
@@ -878,7 +878,7 @@ TEST_F(CloneChainReaderTest, GetTableVersions) {
 TEST_F(CloneChainReaderTest, IsIndexExists) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     ASSERT_EQ(reader.is_index_exists(7001), TxnErrorCode::TXN_KEY_NOT_FOUND);
@@ -929,7 +929,7 @@ TEST_F(CloneChainReaderTest, IsIndexExists) {
 TEST_F(CloneChainReaderTest, IsPartitionExists) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     ASSERT_EQ(reader.is_partition_exists(8001), TxnErrorCode::TXN_KEY_NOT_FOUND);
@@ -980,7 +980,7 @@ TEST_F(CloneChainReaderTest, IsPartitionExists) {
 TEST_F(CloneChainReaderTest, HasNoIndexes) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t db_id = 1001;
     int64_t table_id = 2001;
@@ -1014,7 +1014,7 @@ TEST_F(CloneChainReaderTest, HasNoIndexes) {
 TEST_F(CloneChainReaderTest, GetTabletMergedStats) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return NOT_FOUND
     {
@@ -1153,7 +1153,7 @@ TEST_F(CloneChainReaderTest, GetTabletMergedStats) {
 TEST_F(CloneChainReaderTest, GetPartitionVersions) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return empty maps
     {
@@ -1292,7 +1292,7 @@ TEST_F(CloneChainReaderTest, GetPartitionVersions) {
 TEST_F(CloneChainReaderTest, GetTabletIndexes) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return empty map
     {
@@ -1387,7 +1387,7 @@ TEST_F(CloneChainReaderTest, GetTabletIndexes) {
 TEST_F(CloneChainReaderTest, GetTabletCompactStatsBatch) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     // Case 1: No data exists anywhere - should return empty maps
     {
@@ -1534,7 +1534,7 @@ TEST_F(CloneChainReaderTest, GetTabletCompactStatsBatch) {
 TEST_F(CloneChainReaderTest, GetLoadRowsetMeta) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 14001;
     int64_t version = 5;
@@ -1634,7 +1634,7 @@ TEST_F(CloneChainReaderTest, GetLoadRowsetMeta) {
 TEST_F(CloneChainReaderTest, GetCompactRowsetMeta) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 14001;
     int64_t version = 5;
@@ -1734,7 +1734,7 @@ TEST_F(CloneChainReaderTest, GetCompactRowsetMeta) {
 TEST_F(CloneChainReaderTest, GetRowsetMeta) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 16001;
     int64_t version = 5;
@@ -1955,7 +1955,7 @@ TEST_F(CloneChainReaderTest, GetRowsetMetasMinReadVersionstamp) {
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
     CloneChainReader reader(instance_ids_[2], Versionstamp(3000), txn_kv_.get(),
-                            resource_mgr_.get());
+                            snapshot_meta_.get());
     std::vector<doris::RowsetMetaCloudPB> rowsets;
     ASSERT_EQ(reader.get_rowset_metas(tablet_id, 2, 4, &rowsets), TxnErrorCode::TXN_OK);
     ASSERT_EQ(rowsets.size(), 2);
@@ -1984,7 +1984,7 @@ TEST_F(CloneChainReaderTest, GetRowsetMetasMinReadVersionstamp) {
 TEST_F(CloneChainReaderTest, GetRowsetMetas) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 15001;
     int64_t start_version = 1;
@@ -2137,7 +2137,7 @@ TEST_F(CloneChainReaderTest, GetRowsetMetas) {
 TEST_F(CloneChainReaderTest, GetTabletMeta) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 16001;
 
@@ -2233,21 +2233,21 @@ TEST_F(CloneChainReaderTest, GetTabletMeta) {
 }
 
 TEST_F(CloneChainReaderTest, GetTabletMetaThroughDeletedIntermediateClone) {
-    ResourceManager resource_mgr(txn_kv_);
+    InstanceSnapshotMeta snapshot_meta(txn_kv_);
 
     InstanceInfoPB instance_b;
     instance_b.set_instance_id(instance_ids_[1]);
     instance_b.set_status(InstanceInfoPB::NORMAL);
     instance_b.set_source_instance_id(instance_ids_[0]);
     instance_b.set_source_snapshot_id(Versionstamp(snapshot_versions_[0]).to_string());
-    resource_mgr.refresh_instance(instance_ids_[1], instance_b);
+    snapshot_meta.update_instance(instance_ids_[1], instance_b);
 
     InstanceInfoPB instance_c;
     instance_c.set_instance_id(instance_ids_[2]);
     instance_c.set_status(InstanceInfoPB::NORMAL);
     instance_c.set_source_instance_id(instance_ids_[1]);
     instance_c.set_source_snapshot_id(Versionstamp(snapshot_versions_[1]).to_string());
-    resource_mgr.refresh_instance(instance_ids_[2], instance_c);
+    snapshot_meta.update_instance(instance_ids_[2], instance_c);
 
     constexpr int64_t tablet_id = 16002;
     {
@@ -2264,7 +2264,7 @@ TEST_F(CloneChainReaderTest, GetTabletMetaThroughDeletedIntermediateClone) {
     // Single-level clone lookup remains unchanged.
     {
         CloneChainReader reader(instance_ids_[1], Versionstamp(snapshot_versions_[1]),
-                                txn_kv_.get(), &resource_mgr);
+                                txn_kv_.get(), &snapshot_meta);
         doris::TabletMetaCloudPB tablet_meta;
         Versionstamp versionstamp;
         ASSERT_EQ(reader.get_tablet_meta(tablet_id, &tablet_meta, &versionstamp),
@@ -2273,11 +2273,11 @@ TEST_F(CloneChainReaderTest, GetTabletMetaThroughDeletedIntermediateClone) {
     }
 
     instance_b.set_status(InstanceInfoPB::DELETED);
-    resource_mgr.refresh_instance(instance_ids_[1], instance_b);
+    snapshot_meta.update_instance(instance_ids_[1], instance_b);
 
     // B's tombstone still carries B -> A lineage, so C can continue to A.
     CloneChainReader reader(instance_ids_[2], Versionstamp(snapshot_versions_[2]), txn_kv_.get(),
-                            &resource_mgr);
+                            &snapshot_meta);
     doris::TabletMetaCloudPB tablet_meta;
     Versionstamp versionstamp;
     ASSERT_EQ(reader.get_tablet_meta(tablet_id, &tablet_meta, &versionstamp), TxnErrorCode::TXN_OK);
@@ -2286,18 +2286,18 @@ TEST_F(CloneChainReaderTest, GetTabletMetaThroughDeletedIntermediateClone) {
     // Decoupling the deleted intermediate clone clears both lineage fields and its mapping.
     instance_b.clear_source_instance_id();
     instance_b.clear_source_snapshot_id();
-    resource_mgr.refresh_instance(instance_ids_[1], instance_b);
+    snapshot_meta.update_instance(instance_ids_[1], instance_b);
 
     std::string source_instance_id;
     Versionstamp source_snapshot_version;
-    EXPECT_FALSE(resource_mgr.get_source_snapshot_info(instance_ids_[1], &source_instance_id,
-                                                       &source_snapshot_version));
+    EXPECT_FALSE(snapshot_meta.get_source_snapshot_info(instance_ids_[1], &source_instance_id,
+                                                        &source_snapshot_version));
 }
 
 TEST_F(CloneChainReaderTest, GetTabletSchema) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t index_id = 17001;
     int64_t schema_version = 5;
@@ -2357,7 +2357,7 @@ TEST_F(CloneChainReaderTest, GetTabletSchema) {
 TEST_F(CloneChainReaderTest, GetPartitionPendingTxnId) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t partition_id = 18001;
 
@@ -2458,7 +2458,7 @@ TEST_F(CloneChainReaderTest, GetPartitionPendingTxnId) {
 TEST_F(CloneChainReaderTest, GetDeleteBitmapV2) {
     std::string instance_id = instance_ids_[2]; // C
     Versionstamp snapshot_version = snapshot_versions_[2];
-    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_version, txn_kv_.get(), snapshot_meta_.get());
 
     int64_t tablet_id = 19001;
     std::string rowset_id = "rowset_1";

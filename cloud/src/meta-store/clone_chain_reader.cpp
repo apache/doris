@@ -20,19 +20,29 @@
 #include "common/logging.h"
 #include "common/util.h"
 #include "meta-store/blob_message.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/keys.h"
 #include "meta-store/meta_reader.h"
 #include "meta-store/txn_kv_error.h"
 #include "meta-store/versionstamp.h"
-#include "resource-manager/resource_manager.h"
 
 namespace doris::cloud {
+
+CloneChainReader::CloneChainReader(std::string_view instance_id, Versionstamp snapshot_version,
+                                   TxnKv* txn_kv, const InstanceSnapshotMeta* snapshot_meta)
+        : instance_id_(instance_id),
+          snapshot_version_(snapshot_version),
+          txn_kv_(txn_kv),
+          snapshot_meta_(snapshot_meta),
+          min_read_versionstamp_(Versionstamp::max()) {
+    DCHECK(snapshot_meta_ != nullptr);
+}
 
 bool CloneChainReader::get_source_snapshot_info(const std::string& instance_id,
                                                 std::string* source_instance_id,
                                                 Versionstamp* source_snapshot_version) {
-    return resource_mgr_->get_source_snapshot_info(instance_id, source_instance_id,
-                                                   source_snapshot_version);
+    return snapshot_meta_->get_source_snapshot_info(instance_id, source_instance_id,
+                                                    source_snapshot_version);
 }
 
 TxnErrorCode CloneChainReader::get_table_version(int64_t table_id, Versionstamp* table_version,

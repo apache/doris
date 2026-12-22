@@ -654,7 +654,8 @@ MetaServiceResponseStatus check_new_tablet_stats(
 
 std::pair<MetaServiceCode, std::string> fix_versioned_tablet_stats_internal(
         TxnKv* txn_kv, const std::string& instance_id, const TabletIndexPB& tablet_idx,
-        bool is_versioned_read, bool is_versioned_write, ResourceManager* resource_mgr) {
+        bool is_versioned_read, bool is_versioned_write,
+        const InstanceSnapshotMeta* snapshot_meta) {
     int64_t tablet_id = tablet_idx.tablet_id();
     std::unique_ptr<Transaction> txn;
     MetaServiceCode code = MetaServiceCode::OK;
@@ -674,7 +675,7 @@ std::pair<MetaServiceCode, std::string> fix_versioned_tablet_stats_internal(
     Versionstamp load_versionstamp;
     GetRowsetResponse resp;
 
-    CloneChainReader meta_reader(instance_id, resource_mgr);
+    CloneChainReader meta_reader(instance_id, snapshot_meta);
     if (is_versioned_read) {
         // Get existing compact stats
         err = meta_reader.get_tablet_compact_stats(txn.get(), tablet_id, &existing_compact_stats,

@@ -86,11 +86,11 @@ void MetaServiceImpl::update_table_version(Transaction* txn, std::string_view in
 }
 
 bool MetaServiceImpl::is_version_read_enabled(std::string_view instance_id) const {
-    return resource_mgr_->is_version_read_enabled(instance_id);
+    return snapshot_meta_->is_version_read_enabled(instance_id);
 }
 
 bool MetaServiceImpl::is_version_write_enabled(std::string_view instance_id) const {
-    return resource_mgr_->is_version_write_enabled(instance_id);
+    return snapshot_meta_->is_version_write_enabled(instance_id);
 }
 
 } // namespace doris::cloud

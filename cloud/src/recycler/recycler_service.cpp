@@ -192,8 +192,15 @@ void RecyclerServiceImpl::statistics_recycle(StatisticsRecycleRequest& req, Meta
             LOG_WARNING(msg);
             continue;
         }
-        auto instance_recycler = std::make_shared<InstanceRecycler>(
-                txn_kv_, instance, recycler_->_thread_pool_group, txn_lazy_committer_);
+        const auto& snapshot_meta = recycler_->snapshot_meta();
+        if (int r = snapshot_meta->refresh_clone_chain(id); r != 0) {
+            LOG(WARNING) << "failed to refresh clone chain in statistics_recycle, instance_id="
+                         << id << " ret=" << r;
+            continue;
+        }
+        auto instance_recycler =
+                std::make_shared<InstanceRecycler>(txn_kv_, instance, recycler_->_thread_pool_group,
+                                                   txn_lazy_committer_, snapshot_meta);
 
         if (int r = instance_recycler->init(); r != 0) {
             LOG(WARNING) << "failed to init instance recycler, instance_id=" << id << " ret=" << r;
@@ -476,12 +483,10 @@ std::pair<MetaServiceCode, std::string> RecyclerServiceImpl::skip_instance_data_
     return {MetaServiceCode::OK, "OK"};
 }
 
-void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& instance_id,
-                       MetaServiceCode& code, std::string& msg,
-                       RecyclerThreadPoolGroup thread_pool_group,
-                       std::shared_ptr<TxnLazyCommitter> txn_lazy_committer) {
+void RecyclerServiceImpl::recycle_copy_jobs(const std::string& instance_id, MetaServiceCode& code,
+                                            std::string& msg) {
     std::unique_ptr<Transaction> txn;
-    TxnErrorCode err = txn_kv->create_txn(&txn);
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         code = MetaServiceCode::KV_TXN_CREATE_ERR;
         msg = "failed to create txn";
@@ -502,6 +507,12 @@ void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& 
         msg = fmt::format("malformed instance info, key={}", hex(key));
         return;
     }
+    const auto& snapshot_meta = recycler_->snapshot_meta();
+    if (int r = snapshot_meta->refresh_clone_chain(instance_id); r != 0) {
+        code = MetaServiceCode::KV_TXN_GET_ERR;
+        msg = fmt::format("failed to refresh clone chain, instance_id={}, ret={}", instance_id, r);
+        return;
+    }
     static std::mutex s_worker_mtx;
     static std::set<std::string> s_worker;
     {
@@ -517,8 +528,8 @@ void recycle_copy_jobs(const std::shared_ptr<TxnKv>& txn_kv, const std::string& 
         }
     }
 
-    auto recycler = std::make_unique<InstanceRecycler>(txn_kv, instance, thread_pool_group,
-                                                       txn_lazy_committer);
+    auto recycler = std::make_unique<InstanceRecycler>(
+            txn_kv_, instance, recycler_->thread_pool_group(), txn_lazy_committer_, snapshot_meta);
     if (recycler->init() != 0) {
         LOG(WARNING) << "failed to init InstanceRecycler recycle_copy_jobs on instance "
                      << instance_id;

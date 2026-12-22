@@ -5231,13 +5231,172 @@ TEST(RecyclerTest, safe_exit) {
     checker_->stop();
 }
 
+TEST(RecyclerTest, SharesSnapshotMetaAndWatchesInstanceUpdates) {
+    const bool old_enable_recycler = config::enable_recycler;
+    const bool old_enable_checker = config::enable_checker;
+    const bool old_enable_watcher = config::enable_instance_update_watcher;
+    config::enable_recycler = false;
+    config::enable_checker = true;
+    config::enable_instance_update_watcher = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler = old_enable_recycler;
+        config::enable_checker = old_enable_checker;
+        config::enable_instance_update_watcher = old_enable_watcher;
+    };
+
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    InstanceInfoPB init_inst;
+    init_inst.set_instance_id("recycler_init_inst");
+    init_inst.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(init_inst.instance_id()), init_inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    auto recycler = std::make_unique<Recycler>(txn_kv);
+    brpc::Server server;
+    ASSERT_EQ(recycler->start(&server), 0);
+    DORIS_CLOUD_DEFER {
+        recycler->stop();
+    };
+
+    ASSERT_NE(recycler->snapshot_meta(), nullptr);
+    EXPECT_EQ(recycler->txn_lazy_committer_->snapshot_meta(), recycler->snapshot_meta());
+    ASSERT_NE(recycler->checker_, nullptr);
+    EXPECT_EQ(recycler->checker_->snapshot_meta_, recycler->snapshot_meta());
+    EXPECT_TRUE(recycler->snapshot_meta()->is_version_read_enabled("recycler_init_inst"));
+
+    const Versionstamp vs(8888, 3);
+    InstanceInfoPB watched_inst;
+    watched_inst.set_instance_id("recycler_watched_clone");
+    watched_inst.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    watched_inst.set_source_instance_id("recycler_init_inst");
+    watched_inst.set_source_snapshot_id(vs.to_string());
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(watched_inst.instance_id()), watched_inst.SerializeAsString());
+        txn->atomic_add(system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    bool updated = false;
+    for (int i = 0; i < 100; ++i) {
+        std::string got_src;
+        Versionstamp got_vs;
+        if (recycler->snapshot_meta()->is_version_read_enabled("recycler_watched_clone") &&
+            recycler->snapshot_meta()->get_source_snapshot_info("recycler_watched_clone", &got_src,
+                                                                &got_vs) &&
+            got_src == "recycler_init_inst" && got_vs == vs) {
+            updated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(updated);
+}
+
 TEST(CheckerTest, safe_exit) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
-    auto checker_ = std::make_unique<Checker>(txn_kv);
+    auto checker_ =
+            std::make_unique<Checker>(txn_kv, std::make_shared<InstanceSnapshotMeta>(txn_kv));
     int ret = checker_->start();
     ASSERT_TRUE(ret == 0);
     checker_->stop();
+}
+
+TEST(RecyclerTest, StandaloneAndSharedSnapshotMeta) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const Versionstamp vs(1234, 5);
+    InstanceInfoPB latest;
+    latest.set_instance_id("inst_clone");
+    latest.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    latest.set_source_instance_id("inst_src");
+    latest.set_source_snapshot_id(vs.to_string());
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(latest.instance_id()), latest.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    InstanceInfoPB stale;
+    stale.set_instance_id("inst_clone");
+    stale.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_DISABLED);
+
+    // 4-arg standalone overload creates and initializes a private InstanceSnapshotMeta from KV.
+    InstanceRecycler standalone(txn_kv, stale, thread_group,
+                                std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_NE(standalone.snapshot_meta(), nullptr);
+    EXPECT_TRUE(standalone.snapshot_meta()->is_version_read_enabled("inst_clone"));
+    std::string src;
+    Versionstamp got_vs;
+    ASSERT_TRUE(standalone.snapshot_meta()->get_source_snapshot_info("inst_clone", &src, &got_vs));
+    EXPECT_EQ(src, "inst_src");
+    EXPECT_EQ(got_vs, vs);
+
+    // 5-arg shared overload reuses the injected cache without overwriting it with stale PB.
+    auto shared_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    ASSERT_EQ(shared_meta->init(), 0);
+    InstanceRecycler shared(txn_kv, stale, thread_group,
+                            std::make_shared<TxnLazyCommitter>(txn_kv, shared_meta), shared_meta);
+    EXPECT_EQ(shared.snapshot_meta(), shared_meta.get());
+    EXPECT_TRUE(shared_meta->is_version_read_enabled("inst_clone"));
+    ASSERT_TRUE(shared_meta->get_source_snapshot_info("inst_clone", &src, &got_vs));
+    EXPECT_EQ(src, "inst_src");
+    EXPECT_EQ(got_vs, vs);
+}
+
+TEST(CheckerTest, StandaloneAndSharedSnapshotMeta) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const Versionstamp vs(4321, 9);
+    InstanceInfoPB latest;
+    latest.set_instance_id("checker_clone");
+    latest.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    latest.set_source_instance_id("checker_src");
+    latest.set_source_snapshot_id(vs.to_string());
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key(latest.instance_id()), latest.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    InstanceInfoPB stale;
+    stale.set_instance_id("checker_clone");
+    stale.set_multi_version_status(MultiVersionStatus::MULTI_VERSION_DISABLED);
+
+    // 2-arg standalone overload creates and initializes a private InstanceSnapshotMeta from KV.
+    InstanceChecker standalone(txn_kv, "checker_clone");
+    ASSERT_NE(standalone.snapshot_meta(), nullptr);
+    EXPECT_EQ(standalone.init(stale), 0);
+    EXPECT_TRUE(standalone.snapshot_meta()->is_version_read_enabled("checker_clone"));
+    std::string src;
+    Versionstamp got_vs;
+    ASSERT_TRUE(
+            standalone.snapshot_meta()->get_source_snapshot_info("checker_clone", &src, &got_vs));
+    EXPECT_EQ(src, "checker_src");
+    EXPECT_EQ(got_vs, vs);
+
+    // 3-arg shared overload reuses the injected cache without overwriting it in init().
+    auto shared_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    ASSERT_EQ(shared_meta->init(), 0);
+    InstanceChecker shared(txn_kv, "checker_clone", shared_meta);
+    EXPECT_EQ(shared.snapshot_meta(), shared_meta.get());
+    EXPECT_EQ(shared.init(stale), 0);
+    EXPECT_TRUE(shared_meta->is_version_read_enabled("checker_clone"));
+    ASSERT_TRUE(shared_meta->get_source_snapshot_info("checker_clone", &src, &got_vs));
+    EXPECT_EQ(src, "checker_src");
+    EXPECT_EQ(got_vs, vs);
 }
 
 TEST(CheckerTest, normal_inverted_check) {
@@ -6257,13 +6416,14 @@ TEST(CheckerTest, multi_checker) {
     }
     ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
 
-    Checker c1(mem_kv);
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(mem_kv);
+    Checker c1(mem_kv, snapshot_meta);
     c1.ip_port_ = "r1:p1";
     c1.start();
-    Checker c2(mem_kv);
+    Checker c2(mem_kv, snapshot_meta);
     c2.ip_port_ = "r2:p2";
     c2.start();
-    Checker c3(mem_kv);
+    Checker c3(mem_kv, snapshot_meta);
     c3.ip_port_ = "r3:p3";
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     c3.start();
@@ -6302,7 +6462,7 @@ TEST(CheckerTest, do_inspect) {
         auto obj_info = instance.add_obj_info();
         obj_info->set_id("1");
 
-        Checker checker(mem_kv);
+        Checker checker(mem_kv, std::make_shared<InstanceSnapshotMeta>(mem_kv));
         checker.do_inspect(instance);
 
         {

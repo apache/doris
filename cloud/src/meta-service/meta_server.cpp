@@ -38,6 +38,7 @@
 #include "common/util.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/keys.h"
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -59,6 +60,13 @@ int MetaServer::start(brpc::Server* server) {
         return 1;
     }
 
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv_);
+    ret = snapshot_meta->init();
+    if (ret != 0) {
+        LOG(WARNING) << "failed to init snapshot meta, ret=" << ret;
+        return 1;
+    }
+
     // Add server register
     server_register_.reset(new MetaServerRegister(txn_kv_));
     ret = server_register_->start();
@@ -70,7 +78,7 @@ int MetaServer::start(brpc::Server* server) {
 
     // Add instance watcher
     if (config::enable_instance_update_watcher) {
-        instance_watcher_.reset(new MetaServerInstanceWatcher(txn_kv_, rc_mgr));
+        instance_watcher_.reset(new MetaServerInstanceWatcher(txn_kv_, rc_mgr, snapshot_meta));
         ret = instance_watcher_->start();
         TEST_SYNC_POINT_CALLBACK("MetaServer::start:3", &ret);
         if (ret != 0) {
@@ -83,8 +91,8 @@ int MetaServer::start(brpc::Server* server) {
     auto snapshot_mgr = create_snapshot_manager(txn_kv_);
 
     // Add service
-    auto meta_service = std::make_unique<MetaServiceImpl>(txn_kv_, rc_mgr, rate_limiter,
-                                                          std::move(snapshot_mgr));
+    auto meta_service = std::make_unique<MetaServiceImpl>(
+            txn_kv_, rc_mgr, rate_limiter, std::move(snapshot_mgr), std::move(snapshot_meta));
     auto meta_service_proxy = new MetaServiceProxy(std::move(meta_service));
 
     brpc::ServiceOptions options;
@@ -352,15 +360,24 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
     for (auto&& [id, v] : new_instance_kvs) {
         auto it = instance_kvs_.find(id);
         if (it == instance_kvs_.end() || it->second != v) {
-            // New instance or updated instance info, notify resource manager to refresh
-            //
-            // The ResourceManager::refresh_instance() will new txn to get instance info,
-            // in order to avoid refreshing instance info with stale data.
-            auto&& [code, msg] = resource_manager_->refresh_instance(id);
-            if (code != MetaServiceCode::OK) {
-                LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id=" << id
-                             << " code=" << code << " msg=" << msg;
-                return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
+            // New instance or updated instance info, notify caches to refresh.
+            // Each cache reads from a fresh txn to avoid publishing stale data.
+            if (resource_manager_) {
+                auto&& [code, msg] = resource_manager_->refresh_instance(id);
+                if (code != MetaServiceCode::OK) {
+                    LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id="
+                                 << id << " code=" << code << " msg=" << msg;
+                    return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
+                }
+            }
+            if (snapshot_meta_) {
+                auto&& [err, err_msg] = snapshot_meta_->refresh_instance(id);
+                if (err != TxnErrorCode::TXN_OK) {
+                    LOG(WARNING) << "failed to refresh snapshot meta in watch_instance, "
+                                    "instance_id="
+                                 << id << " err=" << err << " msg=" << err_msg;
+                    return err;
+                }
             }
         }
     }

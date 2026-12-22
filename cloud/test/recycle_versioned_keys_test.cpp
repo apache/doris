@@ -119,6 +119,7 @@ void create_and_refresh_instance(
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
     service->resource_mgr()->refresh_instance(instance_id);
+    service->snapshot_meta()->refresh_instance(instance_id);
 }
 
 void prepare_and_commit_index(MetaServiceProxy* service, const std::string& cloud_unique_id,

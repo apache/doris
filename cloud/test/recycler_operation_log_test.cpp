@@ -1320,7 +1320,8 @@ TEST(RecycleOperationLogTest, CoveredLoadDoesNotProtectLaterCompaction) {
     txn->put(instance_key(test_instance_id), instance.SerializeAsString());
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
     meta_service->resource_mgr()->refresh_instance(test_instance_id);
-    ASSERT_TRUE(meta_service->resource_mgr()->is_version_read_enabled(test_instance_id));
+    meta_service->snapshot_meta()->refresh_instance(test_instance_id);
+    ASSERT_TRUE(meta_service->snapshot_meta()->is_version_read_enabled(test_instance_id));
     create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id);
 
     auto l2 = create_rowset(102, tablet_id, partition_id, 2, 10);
@@ -1525,7 +1526,8 @@ TEST(RecycleOperationLogTest, RecycleCompactionLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(test_instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(test_instance_id));
+        meta_service->snapshot_meta()->refresh_instance(test_instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(test_instance_id));
     }
 
     {
@@ -2049,7 +2051,8 @@ TEST(RecycleOperationLogTest, RecycleSchemaChangeLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     // Create old tablet
@@ -2618,7 +2621,8 @@ TEST(RecycleOperationLogTest, RecycleSchemaChangeLogKeepKeyBoundsWhenDisabled) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     // Create old tablet
@@ -3102,7 +3106,8 @@ TEST(RecycleOperationLogTest, RecycleCompactionLogKeepKeyBoundsWhenDisabled) {
         txn->put(instance_key(test_instance_id), instance_info.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         meta_service->resource_mgr()->refresh_instance(test_instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(test_instance_id));
+        meta_service->snapshot_meta()->refresh_instance(test_instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(test_instance_id));
     }
 
     create_tablet(meta_service.get(), table_id, index_id, partition_id, tablet_id);

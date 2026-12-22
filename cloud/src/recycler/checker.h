@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "resource-manager/resource_manager.h"
 #if defined(USE_LIBCPP) && _LIBCPP_ABI_VERSION <= 1
 #define _LIBCPP_ABI_INCOMPLETE_TYPES_IN_DEQUE
 #endif
@@ -35,6 +34,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/txn_kv_error.h"
 #include "recycler/storage_vault_accessor.h"
 #include "recycler/white_black_list.h"
@@ -162,7 +162,7 @@ private:
 
 class Checker {
 public:
-    explicit Checker(std::shared_ptr<TxnKv> txn_kv);
+    Checker(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<InstanceSnapshotMeta> snapshot_meta);
     ~Checker();
 
     int start();
@@ -179,7 +179,7 @@ private:
     friend class RecyclerServiceImpl;
 
     std::shared_ptr<TxnKv> txn_kv_;
-    std::shared_ptr<ResourceManager> resource_mgr_;
+    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta_;
     std::atomic_bool stopped_ {false};
     std::string ip_port_;
     std::vector<std::thread> workers_;
@@ -203,9 +203,11 @@ private:
 
 class InstanceChecker {
 public:
-    explicit InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,
-                             std::shared_ptr<ResourceManager> resource_mgr = nullptr,
-                             std::shared_ptr<SharedStorageIndex> shared_storage_index = nullptr);
+    // Standalone overload for tests: creates and initializes a private InstanceSnapshotMeta.
+    InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id);
+    InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,
+                    std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta,
+                    std::shared_ptr<SharedStorageIndex> shared_storage_index = nullptr);
     // Return 0 if success, otherwise error
     int init(const InstanceInfoPB& instance);
     // Return 0 if success.
@@ -271,7 +273,7 @@ public:
 
     StorageVaultAccessor* get_accessor(const std::string& id);
 
-    ResourceManager* resource_mgr() const { return resource_mgr_.get(); }
+    const InstanceSnapshotMeta* snapshot_meta() const { return snapshot_meta_.get(); }
 
     SharedStorageIndex* shared_storage_index() const { return shared_storage_index_.get(); }
 
@@ -384,8 +386,8 @@ private:
     // id -> accessor
     std::unordered_map<std::string, std::shared_ptr<StorageVaultAccessor>> accessor_map_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
-    std::shared_ptr<ResourceManager> resource_mgr_;
     bool table_stream_versioned_write_ {false};
+    std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta_;
     std::shared_ptr<SharedStorageIndex> shared_storage_index_;
 };
 

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 
 namespace doris::cloud {
 
@@ -149,6 +150,46 @@ public:
             result[2 * i + 1] = hex_digits[data_[i] & 0x0f];
         }
         return result;
+    }
+
+    static bool from_string(std::string_view hex_str, Versionstamp* versionstamp) {
+        if (hex_str.size() != 20) {
+            return false;
+        }
+
+        std::array<uint8_t, 10> versionstamp_data;
+        for (size_t i = 0; i < 10; ++i) {
+            const char* hex_chars = hex_str.data() + (i * 2);
+            uint8_t high_nibble = 0;
+            uint8_t low_nibble = 0;
+
+            if (hex_chars[0] >= '0' && hex_chars[0] <= '9') {
+                high_nibble = hex_chars[0] - '0';
+            } else if (hex_chars[0] >= 'a' && hex_chars[0] <= 'f') {
+                high_nibble = hex_chars[0] - 'a' + 10;
+            } else if (hex_chars[0] >= 'A' && hex_chars[0] <= 'F') {
+                high_nibble = hex_chars[0] - 'A' + 10;
+            } else {
+                return false;
+            }
+
+            if (hex_chars[1] >= '0' && hex_chars[1] <= '9') {
+                low_nibble = hex_chars[1] - '0';
+            } else if (hex_chars[1] >= 'a' && hex_chars[1] <= 'f') {
+                low_nibble = hex_chars[1] - 'a' + 10;
+            } else if (hex_chars[1] >= 'A' && hex_chars[1] <= 'F') {
+                low_nibble = hex_chars[1] - 'A' + 10;
+            } else {
+                return false;
+            }
+
+            versionstamp_data[i] = static_cast<uint8_t>((high_nibble << 4) | low_nibble);
+        }
+
+        if (versionstamp != nullptr) {
+            *versionstamp = Versionstamp(versionstamp_data);
+        }
+        return true;
     }
 
 private:

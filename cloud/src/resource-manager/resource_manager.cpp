@@ -34,7 +34,6 @@
 #include "meta-service/meta_service_helper.h"
 #include "meta-store/keys.h"
 #include "meta-store/txn_kv_error.h"
-#include "snapshot/snapshot_manager.h"
 
 namespace doris::cloud {
 
@@ -103,7 +102,7 @@ int ResourceManager::init() {
     };
 
     //                     instance_id  instance
-    std::vector<std::tuple<std::string, InstanceInfoPB>> instances;
+    std::vector<std::pair<std::string, InstanceInfoPB>> instances;
     int limit = 10000;
     TEST_SYNC_POINT_CALLBACK("ResourceManager:init:limit", &limit);
     while (it == nullptr /* may be not init */ || it->more()) {
@@ -148,16 +147,15 @@ int ResourceManager::init() {
         key0.push_back('\x00'); // Update to next smallest key for iteration
     }
 
-    std::unique_lock l(mtx_);
-    for (auto& [inst_id, inst] : instances) {
-        // Match refresh_instance(): a rollback target replaces its predecessor.
-        if (!inst.has_successor_instance_id()) {
-            for (const auto& c : inst.clusters()) {
-                add_cluster_to_index_no_lock(inst_id, c);
+    {
+        std::unique_lock l(mtx_);
+        for (auto& [inst_id, inst] : instances) {
+            // Match refresh_instance(): a rollback target replaces its predecessor.
+            if (!inst.has_successor_instance_id()) {
+                for (const auto& c : inst.clusters()) {
+                    add_cluster_to_index_no_lock(inst_id, c);
+                }
             }
-        }
-        if (inst.has_multi_version_status()) {
-            instance_multi_version_status_[inst_id] = inst.multi_version_status();
         }
     }
 
@@ -1557,57 +1555,6 @@ void ResourceManager::refresh_instance(const std::string& instance_id,
             add_cluster_to_index_no_lock(instance_id, instance.clusters(i));
         }
     }
-
-    if (instance.has_multi_version_status()) {
-        instance_multi_version_status_[instance_id] = instance.multi_version_status();
-    } else {
-        instance_multi_version_status_.erase(instance_id);
-    }
-
-    if (instance.has_source_instance_id() && !instance.source_instance_id().empty()) {
-        // Instances that have completed snapshot compact should not be in the map
-        if (instance.snapshot_compact_status() == SnapshotCompactStatus::SNAPSHOT_COMPACT_DONE) {
-            instance_source_snapshot_info_.erase(instance_id);
-            return;
-        }
-        Versionstamp versionstamp;
-        if (!SnapshotManager::parse_snapshot_versionstamp(instance.source_snapshot_id(),
-                                                          &versionstamp)) {
-            LOG(WARNING) << "invalid source_snapshot_id, instance_id=" << instance_id
-                         << " source_snapshot_id=" << instance.source_snapshot_id()
-                         << " source_instance_id=" << instance.source_instance_id();
-            return;
-        }
-        instance_source_snapshot_info_.insert_or_assign(
-                instance_id, std::make_pair(instance.source_instance_id(), versionstamp));
-    } else {
-        instance_source_snapshot_info_.erase(instance_id);
-    }
-}
-
-bool ResourceManager::is_version_read_enabled(std::string_view instance_id) const {
-    MultiVersionStatus status = get_instance_multi_version_status(instance_id);
-    return status == MultiVersionStatus::MULTI_VERSION_READ_WRITE ||
-           status == MultiVersionStatus::MULTI_VERSION_ENABLED;
-}
-
-bool ResourceManager::is_version_write_enabled(std::string_view instance_id) const {
-    MultiVersionStatus status = get_instance_multi_version_status(instance_id);
-    return status == MultiVersionStatus::MULTI_VERSION_WRITE_ONLY ||
-           status == MultiVersionStatus::MULTI_VERSION_READ_WRITE ||
-           status == MultiVersionStatus::MULTI_VERSION_ENABLED;
-}
-
-MultiVersionStatus ResourceManager::get_instance_multi_version_status(
-        std::string_view instance_id) const {
-    std::shared_lock lock(mtx_);
-    auto it = instance_multi_version_status_.find(std::string(instance_id));
-    if (it != instance_multi_version_status_.end()) {
-        return it->second;
-    }
-
-    // Default to disabled if not found or not set
-    return MultiVersionStatus::MULTI_VERSION_DISABLED;
 }
 
 std::pair<MetaServiceCode, std::string> ResourceManager::validate_sub_clusters(
@@ -1649,19 +1596,6 @@ std::pair<MetaServiceCode, std::string> ResourceManager::validate_sub_clusters(
     }
 
     return std::make_pair(MetaServiceCode::OK, "");
-}
-
-bool ResourceManager::get_source_snapshot_info(const std::string& instance_id,
-                                               std::string* source_instance_id,
-                                               Versionstamp* snapshot_versionstamp) {
-    std::shared_lock l(mtx_);
-    auto it = instance_source_snapshot_info_.find(instance_id);
-    if (it == instance_source_snapshot_info_.end()) {
-        return false;
-    }
-    *source_instance_id = it->second.first;
-    *snapshot_versionstamp = it->second.second;
-    return true;
 }
 
 // Reject characters that FE (java.util.Properties + resolveEnvValue + trim) or BE

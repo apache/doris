@@ -78,6 +78,8 @@ protected:
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         auto [code, message] = service_->resource_mgr()->refresh_instance(instance_id_);
         ASSERT_EQ(code, MetaServiceCode::OK) << message;
+        auto [snap_err, snap_msg] = service_->snapshot_meta()->refresh_instance(instance_id_);
+        ASSERT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
     }
 
     void put_partition_mapping(Transaction* txn, int64_t partition_id) {
@@ -186,6 +188,8 @@ protected:
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         auto [code, message] = service_->resource_mgr()->refresh_instance(instance_id);
         ASSERT_EQ(code, MetaServiceCode::OK) << message;
+        auto [snap_err, snap_msg] = service_->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
     }
 
     void mark_transaction_visible(const std::string& instance_id, int64_t txn_id,
@@ -359,10 +363,13 @@ protected:
         auto resource_manager = std::make_shared<ResourceManager>(txn_kv);
         auto [code, message] = resource_manager->refresh_instance(instance_id_);
         EXPECT_EQ(code, MetaServiceCode::OK) << message;
+        auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+        auto [snap_err, snap_msg] = snapshot_meta->refresh_instance(instance_id_);
+        EXPECT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
         auto rate_limiter = std::make_shared<RateLimiter>();
         auto snapshot_manager = std::make_shared<SnapshotManager>(txn_kv);
-        auto restarted_impl = std::make_unique<MetaServiceImpl>(txn_kv, resource_manager,
-                                                                rate_limiter, snapshot_manager);
+        auto restarted_impl = std::make_unique<MetaServiceImpl>(
+                txn_kv, resource_manager, rate_limiter, snapshot_manager, std::move(snapshot_meta));
         return std::make_unique<MetaServiceProxy>(std::move(restarted_impl));
     }
 
@@ -379,6 +386,8 @@ protected:
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         auto [code, message] = service_->resource_mgr()->refresh_instance(instance_id_);
         ASSERT_EQ(code, MetaServiceCode::OK) << message;
+        auto [snap_err, snap_msg] = service_->snapshot_meta()->refresh_instance(instance_id_);
+        ASSERT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
     }
 
     Versionstamp put_auto_versioned_offset(const std::string& target_instance_id,
@@ -508,10 +517,13 @@ TEST_F(MetaServiceTableStreamTest, ReadStateSurvivesMetaServiceRestartAndDoesNot
     auto resource_manager = std::make_shared<ResourceManager>(txn_kv);
     auto [code, message] = resource_manager->refresh_instance(instance_id_);
     ASSERT_EQ(code, MetaServiceCode::OK) << message;
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    auto [snap_err, snap_msg] = snapshot_meta->refresh_instance(instance_id_);
+    ASSERT_EQ(snap_err, TxnErrorCode::TXN_OK) << snap_msg;
     auto rate_limiter = std::make_shared<RateLimiter>();
     auto snapshot_manager = std::make_shared<SnapshotManager>(txn_kv);
-    auto restarted_impl = std::make_unique<MetaServiceImpl>(txn_kv, resource_manager, rate_limiter,
-                                                            snapshot_manager);
+    auto restarted_impl = std::make_unique<MetaServiceImpl>(
+            txn_kv, resource_manager, rate_limiter, snapshot_manager, std::move(snapshot_meta));
     auto restarted_service = std::make_unique<MetaServiceProxy>(std::move(restarted_impl));
 
     const GetTableStreamOffsetResponse restarted_response =

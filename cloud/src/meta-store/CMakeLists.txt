@@ -26,6 +26,7 @@ add_library(MetaStore STATIC
     clone_chain_reader.cpp
     codec.cpp
     document_message.cpp
+    instance_snapshot_meta.cpp
     keys.cpp
     mem_txn_kv.cpp
     meta_reader.cpp

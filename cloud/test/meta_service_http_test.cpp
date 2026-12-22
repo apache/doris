@@ -4201,7 +4201,7 @@ TEST_F(RotateCloudUniqueIdTest, BootstrapPublishesVersionPolicyWithoutReload) {
     CreateInstanceResponse response;
     service.bootstrap_instance(&ctrl, &request, &response, nullptr);
     ASSERT_EQ(response.status().code(), MetaServiceCode::OK) << response.status().msg();
-    EXPECT_TRUE(replica->is_version_write_enabled("inst1"));
+    EXPECT_TRUE(service.snapshot_meta()->is_version_write_enabled("inst1"));
 
     // A KV fallback can resolve the FE even when the local write policy is missing.
     brpc::Controller tablet_ctrl;

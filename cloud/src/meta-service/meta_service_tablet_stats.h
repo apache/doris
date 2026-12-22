@@ -20,6 +20,7 @@
 #include <gen_cpp/cloud.pb.h>
 
 #include "meta-store/clone_chain_reader.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "resource-manager/resource_manager.h"
 
 namespace doris::cloud {
@@ -114,7 +115,7 @@ MetaServiceResponseStatus fix_tablet_stats_internal(
 
 std::pair<MetaServiceCode, std::string> fix_versioned_tablet_stats_internal(
         TxnKv* txn_kv, const std::string& instance_id, const TabletIndexPB& tablet_idx,
-        bool is_versioned_read, bool is_versioned_write, ResourceManager* resource_mgr);
+        bool is_versioned_read, bool is_versioned_write, const InstanceSnapshotMeta* snapshot_meta);
 
 MetaServiceResponseStatus check_new_tablet_stats(
         std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,

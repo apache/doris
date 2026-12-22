@@ -73,6 +73,31 @@ TEST(VersionstampTest, ToString) {
     }
 }
 
+TEST(VersionstampTest, FromString) {
+    using doris::cloud::Versionstamp;
+
+    Versionstamp parsed;
+    ASSERT_TRUE(Versionstamp::from_string("00000000000000000000", &parsed));
+    EXPECT_EQ(parsed, Versionstamp::min());
+
+    ASSERT_TRUE(Versionstamp::from_string("ffffffffffffffffffff", &parsed));
+    EXPECT_EQ(parsed, Versionstamp::max());
+
+    ASSERT_TRUE(Versionstamp::from_string("000102030405060708FF", &parsed));
+    EXPECT_EQ(parsed, Versionstamp(0x0001020304050607, 0x08ff));
+    EXPECT_EQ(parsed.to_string(), "000102030405060708ff");
+
+    // Null output pointer still validates format.
+    EXPECT_TRUE(Versionstamp::from_string("000102030405060708ff", nullptr));
+
+    // Invalid length or non-hex characters.
+    EXPECT_FALSE(Versionstamp::from_string("", &parsed));
+    EXPECT_FALSE(Versionstamp::from_string("000102030405060708f", &parsed));
+    EXPECT_FALSE(Versionstamp::from_string("000102030405060708fff", &parsed));
+    EXPECT_FALSE(Versionstamp::from_string("000102030405060708fg", &parsed));
+    EXPECT_FALSE(Versionstamp::from_string("z00102030405060708ff", &parsed));
+}
+
 TEST(VersionstampTest, Usage) {
     using namespace doris::cloud;
 

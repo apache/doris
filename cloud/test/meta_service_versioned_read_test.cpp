@@ -155,7 +155,8 @@ static void create_and_refresh_instance(MetaServiceProxy* service, std::string i
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
     service->resource_mgr()->refresh_instance(instance_id);
-    ASSERT_TRUE(service->resource_mgr()->is_version_write_enabled(instance_id));
+    service->snapshot_meta()->refresh_instance(instance_id);
+    ASSERT_TRUE(service->snapshot_meta()->is_version_write_enabled(instance_id));
 }
 
 #define MOCK_GET_INSTANCE_ID(instance_id)                                          \
@@ -870,7 +871,7 @@ static void check_stats_with_malformed_row_count_version(bool versioned_read) {
     if (versioned_read) {
         ASSERT_NO_FATAL_FAILURE(create_and_refresh_instance(meta_service.get(), instance_id));
     }
-    ASSERT_EQ(meta_service->resource_mgr()->is_version_read_enabled(instance_id), versioned_read);
+    ASSERT_EQ(meta_service->snapshot_meta()->is_version_read_enabled(instance_id), versioned_read);
 
     constexpr int64_t db_id = 1, table_id = 10001, index_id = 10002;
     constexpr int64_t partition_id = 10003, tablet_id = 10004;

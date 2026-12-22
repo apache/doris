@@ -39,6 +39,7 @@
 #include "common/bvars.h"
 #include "meta-service/delete_bitmap_lock_white_list.h"
 #include "meta-service/txn_lazy_committer.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/versionstamp.h"
 #include "recycler/snapshot_chain_compactor.h"
 #include "recycler/snapshot_data_migrator.h"
@@ -54,6 +55,7 @@ class TxnKv;
 class InstanceRecycler;
 class StorageVaultAccessor;
 class Checker;
+class MetaServerInstanceWatcher;
 class SimpleThreadPool;
 class RecyclerMetricsContext;
 class TabletRecyclerMetricsContext;
@@ -98,6 +100,8 @@ public:
 
     const std::shared_ptr<SnapshotManager>& snapshot_manager() const { return snapshot_manager_; }
 
+    const std::shared_ptr<InstanceSnapshotMeta>& snapshot_meta() const { return snapshot_meta_; }
+
 private:
     void recycle_callback();
 
@@ -130,6 +134,8 @@ private:
 
     RecyclerThreadPoolGroup _thread_pool_group;
 
+    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta_;
+    std::unique_ptr<MetaServerInstanceWatcher> instance_watcher_;
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
     std::shared_ptr<SnapshotDataMigrator> snapshot_data_migrator_;
@@ -304,13 +310,19 @@ public:
         int64_t rowset_scan_count = 0;    // rowset metas scanned during correction
     };
 
-    explicit InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
-                              RecyclerThreadPoolGroup thread_pool_group,
-                              std::shared_ptr<TxnLazyCommitter> txn_lazy_committer);
+    // Standalone overload for tests: creates and initializes a private InstanceSnapshotMeta.
+    InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
+                     RecyclerThreadPoolGroup thread_pool_group,
+                     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer);
+    InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
+                     RecyclerThreadPoolGroup thread_pool_group,
+                     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                     std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta);
     ~InstanceRecycler();
 
     std::string_view instance_id() const { return instance_id_; }
     const InstanceInfoPB& instance_info() const { return instance_info_; }
+    const InstanceSnapshotMeta* snapshot_meta() const { return snapshot_meta_.get(); }
 
     // returns 0 for success otherwise error
     int init();
@@ -728,7 +740,7 @@ private:
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
     std::shared_ptr<DeleteBitmapLockWhiteList> delete_bitmap_lock_white_list_;
-    std::shared_ptr<ResourceManager> resource_mgr_;
+    std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta_;
 
     TabletRecyclerMetricsContext tablet_metrics_context_;
     SegmentRecyclerMetricsContext segment_metrics_context_;

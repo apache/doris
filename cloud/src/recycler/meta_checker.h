@@ -36,7 +36,6 @@
 #include "snapshot/snapshot_manager.h"
 
 namespace doris::cloud {
-class ResourceManager;
 class TxnKv;
 
 struct StatInfo {
@@ -178,7 +177,6 @@ private:
 private:
     std::shared_ptr<TxnKv> txn_kv_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
-    std::shared_ptr<ResourceManager> resource_mgr_;
     MYSQL conn;
     StatInfo stat_info_;
     std::string instance_id_;

@@ -38,6 +38,7 @@
 #include "common/stats.h"
 #include "cpp/sync_point.h"
 #include "meta-service/meta_service.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/keys.h"
 #include "meta-store/mem_txn_kv.h"
 #include "meta-store/txn_kv.h"
@@ -383,6 +384,95 @@ TEST(MetaServerTest, InstanceWatcherMultipleInstances) {
     // Wait for all instances to be refreshed
     ASSERT_TRUE(resource_mgr->wait_for_instances(instance_ids, 5000))
             << "Failed to detect all instance updates";
+
+    watcher->stop();
+}
+
+TEST(MetaServerTest, InstanceWatcherRefreshesSnapshotMeta) {
+    std::shared_ptr<cloud::TxnKv> txn_kv = std::make_shared<cloud::MemTxnKv>();
+    auto resource_mgr = std::make_shared<MockResourceManager>(txn_kv);
+    auto snapshot_meta = std::make_shared<cloud::InstanceSnapshotMeta>(txn_kv);
+
+    auto watcher =
+            std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr, snapshot_meta);
+    ASSERT_EQ(watcher->start(), 0);
+
+    const std::string instance_id = "watcher_snapshot_instance";
+    const std::string source_id = "watcher_source_instance";
+    const cloud::Versionstamp source_vs(12345, 7);
+    std::string key = cloud::instance_key(cloud::InstanceKeyInfo {instance_id});
+
+    cloud::InstanceInfoPB instance_pb;
+    instance_pb.set_instance_id(instance_id);
+    instance_pb.set_multi_version_status(cloud::MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    instance_pb.set_source_instance_id(source_id);
+    instance_pb.set_source_snapshot_id(source_vs.to_string());
+
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, instance_pb.SerializeAsString());
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    bool updated = false;
+    for (int i = 0; i < 100; ++i) {
+        std::string got_source;
+        cloud::Versionstamp got_vs;
+        if (snapshot_meta->is_version_read_enabled(instance_id) &&
+            snapshot_meta->get_source_snapshot_info(instance_id, &got_source, &got_vs) &&
+            got_source == source_id && got_vs == source_vs) {
+            updated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(updated);
+
+    watcher->stop();
+}
+
+TEST(MetaServerTest, InstanceWatcherSnapshotMetaOnlyMode) {
+    std::shared_ptr<cloud::TxnKv> txn_kv = std::make_shared<cloud::MemTxnKv>();
+    auto snapshot_meta = std::make_shared<cloud::InstanceSnapshotMeta>(txn_kv);
+
+    auto watcher =
+            std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, nullptr, snapshot_meta);
+    ASSERT_EQ(watcher->start(), 0);
+
+    const std::string instance_id = "recycler_watcher_instance";
+    const std::string source_id = "recycler_source_instance";
+    const cloud::Versionstamp source_vs(9999, 2);
+    std::string key = cloud::instance_key(cloud::InstanceKeyInfo {instance_id});
+
+    cloud::InstanceInfoPB instance_pb;
+    instance_pb.set_instance_id(instance_id);
+    instance_pb.set_multi_version_status(cloud::MultiVersionStatus::MULTI_VERSION_READ_WRITE);
+    instance_pb.set_source_instance_id(source_id);
+    instance_pb.set_source_snapshot_id(source_vs.to_string());
+
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(key, instance_pb.SerializeAsString());
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    bool updated = false;
+    for (int i = 0; i < 100; ++i) {
+        std::string got_source;
+        cloud::Versionstamp got_vs;
+        if (snapshot_meta->is_version_read_enabled(instance_id) &&
+            snapshot_meta->get_source_snapshot_info(instance_id, &got_source, &got_vs) &&
+            got_source == source_id && got_vs == source_vs) {
+            updated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(updated);
 
     watcher->stop();
 }

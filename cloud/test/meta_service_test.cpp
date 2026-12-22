@@ -12469,6 +12469,7 @@ TEST(MetaServiceTest, CreateVersionedTablet) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
     }
 
     int64_t db_id = 1, table_id = 2, index_id = 3, partition_id = 4, tablet_id = 5;
@@ -15884,7 +15885,8 @@ TEST(MetaServiceTest, CleanTxnLabelVersionedWriteSkipWithoutRecycleKey) {
         txn->put(instance_key(instance_id), instance_info.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     // Mock get_instance_id to return versioned write instance
@@ -16002,7 +16004,8 @@ TEST(MetaServiceTest, CleanTxnLabelVersionedWriteDeleteWithRecycleKey) {
         txn->put(instance_key(instance_id), instance_info.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     // Mock get_instance_id
@@ -16146,7 +16149,8 @@ TEST(MetaServiceTest, CleanTxnLabelVersionedWriteMixedTxns) {
         txn->put(instance_key(instance_id), instance_info.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     // Mock get_instance_id
@@ -16385,6 +16389,8 @@ TEST(MetaServiceTest, OrdinaryOperationsDoNotFanOutTableStreamOffsets) {
     put_table_stream_test_instance(meta_service.get(), instance_id, MULTI_VERSION_WRITE_ONLY);
     ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
               MetaServiceCode::OK);
+    ASSERT_EQ(meta_service->snapshot_meta()->refresh_instance(instance_id).first,
+              TxnErrorCode::TXN_OK);
 
     constexpr int64_t db_id = 601;
     constexpr int64_t table_id = 602;
@@ -17108,12 +17114,14 @@ TEST(MetaServiceTest, InitializeEmptyPartitionTsoVersion) {
         put_table_stream_test_instance(meta_service.get(), instance_id, status);
         ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
                   MetaServiceCode::OK);
-        EXPECT_EQ(meta_service->resource_mgr()->is_version_write_enabled(instance_id),
+        ASSERT_EQ(meta_service->snapshot_meta()->refresh_instance(instance_id).first,
+                  TxnErrorCode::TXN_OK);
+        EXPECT_EQ(meta_service->snapshot_meta()->is_version_write_enabled(instance_id),
                   status == MULTI_VERSION_WRITE_ONLY || status == MULTI_VERSION_READ_WRITE)
                 << "instance=" << instance_id << ", status=" << MultiVersionStatus_Name(status)
                 << ", cached_status="
                 << MultiVersionStatus_Name(
-                           meta_service->resource_mgr()->get_instance_multi_version_status(
+                           meta_service->snapshot_meta()->get_instance_multi_version_status(
                                    instance_id));
 
         constexpr int64_t db_id = 401;

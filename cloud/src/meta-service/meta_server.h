@@ -23,12 +23,14 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
 
 #include "common/metric.h"
 #include "meta-store/txn_kv.h"
 
 namespace doris::cloud {
 
+class InstanceSnapshotMeta;
 class MetaServerInstanceWatcher;
 class MetaServerRegister;
 class ResourceManager;
@@ -95,13 +97,15 @@ private:
                                     // first to destruct
 };
 
-// Watches instance updates and notifies resource manager to refresh instance info
+// Watches instance updates and notifies caches to refresh instance info
 class MetaServerInstanceWatcher {
 public:
     MetaServerInstanceWatcher(std::shared_ptr<TxnKv> txn_kv,
-                              std::shared_ptr<ResourceManager> resource_manager)
+                              std::shared_ptr<ResourceManager> resource_manager,
+                              std::shared_ptr<InstanceSnapshotMeta> snapshot_meta = nullptr)
             : running_(0),
               resource_manager_(std::move(resource_manager)),
+              snapshot_meta_(std::move(snapshot_meta)),
               txn_kv_(std::move(txn_kv)) {}
     ~MetaServerInstanceWatcher();
 
@@ -139,6 +143,7 @@ private:
     std::condition_variable cv_;
 
     std::shared_ptr<ResourceManager> resource_manager_;
+    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta_;
     std::shared_ptr<TxnKv> txn_kv_; // Relies on other members, must be the
                                     // first to destruct
 };

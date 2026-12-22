@@ -249,14 +249,6 @@ public:
      */
     virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
 
-    virtual bool is_version_read_enabled(std::string_view instance_id) const;
-
-    virtual bool is_version_write_enabled(std::string_view instance_id) const;
-
-    virtual bool get_source_snapshot_info(const std::string& instance_id,
-                                          std::string* source_instance_id,
-                                          Versionstamp* source_snapshot_version);
-
     static bool matches_cloud_unique_id(const NodeInfoPB& node, std::string_view id);
     static bool accepts_cloud_unique_id(const InstanceInfoPB& instance, std::string_view id,
                                         bool require_registration);
@@ -276,21 +268,12 @@ public:
 private:
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
 
-    MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
-
     // Serialize KV reads or commits through cache publication. Readers only take mtx_.
     // Lock order: refresh_mtx_ -> mtx_.
     bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
-
-    // instance_id -> MultiVersionStatus
-    std::unordered_map<std::string, MultiVersionStatus> instance_multi_version_status_;
-
-    // instance_id -> (source_instance_id, source_snapshot_version)
-    std::unordered_map<std::string, std::pair<std::string, Versionstamp>>
-            instance_source_snapshot_info_;
 
     std::shared_ptr<TxnKv> txn_kv_;
 };

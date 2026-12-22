@@ -34,6 +34,7 @@
 #include "meta-service/delete_bitmap_lock_white_list.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/txn_lazy_committer.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/txn_kv.h"
 #include "rate-limiter/rate_limiter.h"
 #include "resource-manager/resource_manager.h"
@@ -79,20 +80,35 @@ static void* run_bthread_work(void* arg) {
                                          std::string& instance_id,
                                          std::unique_ptr<Transaction>& txn, TxnKv* txn_kv,
                                          DeleteBitmapLockWhiteList* delete_bitmap_lock_white_list,
-                                         ResourceManager* resource_mgr, MetaServiceCode& code,
-                                         std::string& msg, std::stringstream& ss);
+                                         const InstanceSnapshotMeta* snapshot_meta,
+                                         MetaServiceCode& code, std::string& msg,
+                                         std::stringstream& ss);
+
+// Commits `txn` while holding both caches' refresh mutexes, then publishes `instance`
+// to both caches on TXN_OK without a second KV read.
+TxnErrorCode commit_and_refresh(Transaction& txn, const std::string& instance_id,
+                                const InstanceInfoPB& instance, ResourceManager& resource_mgr,
+                                InstanceSnapshotMeta& snapshot_meta);
 
 class MetaServiceImpl : public cloud::MetaService {
 public:
+    // Standalone overload for tests that do not inject an externally watched InstanceSnapshotMeta.
     MetaServiceImpl(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<ResourceManager> resource_mgr,
                     std::shared_ptr<RateLimiter> rate_controller,
                     std::shared_ptr<SnapshotManager> snapshot_manager);
+    MetaServiceImpl(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<ResourceManager> resource_mgr,
+                    std::shared_ptr<RateLimiter> rate_controller,
+                    std::shared_ptr<SnapshotManager> snapshot_manager,
+                    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta);
     ~MetaServiceImpl() override;
 
     [[nodiscard]] const std::shared_ptr<TxnKv>& txn_kv() const { return txn_kv_; }
     [[nodiscard]] const std::shared_ptr<RateLimiter>& rate_limiter() const { return rate_limiter_; }
     [[nodiscard]] const std::shared_ptr<ResourceManager>& resource_mgr() const {
         return resource_mgr_;
+    }
+    [[nodiscard]] const std::shared_ptr<InstanceSnapshotMeta>& snapshot_meta() const {
+        return snapshot_meta_;
     }
 
     [[nodiscard]] const std::shared_ptr<TxnLazyCommitter>& txn_lazy_committer() const {
@@ -551,6 +567,7 @@ private:
 
     std::shared_ptr<TxnKv> txn_kv_;
     std::shared_ptr<ResourceManager> resource_mgr_;
+    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta_;
     std::shared_ptr<RateLimiter> rate_limiter_;
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
     std::shared_ptr<DeleteBitmapLockWhiteList> delete_bitmap_lock_white_list_;
@@ -570,6 +587,9 @@ public:
     }
     [[nodiscard]] const std::shared_ptr<ResourceManager>& resource_mgr() const {
         return impl_->resource_mgr();
+    }
+    [[nodiscard]] const std::shared_ptr<InstanceSnapshotMeta>& snapshot_meta() const {
+        return impl_->snapshot_meta();
     }
     [[nodiscard]] const std::shared_ptr<TxnLazyCommitter>& txn_lazy_committer() const {
         return impl_->txn_lazy_committer();

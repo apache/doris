@@ -238,7 +238,7 @@ void MetaServiceImpl::get_table_stream_offset(::google::protobuf::RpcController*
             return;
         }
 
-        CloneChainReader clone_chain_reader(instance_id, resource_mgr_.get());
+        CloneChainReader clone_chain_reader(instance_id, snapshot_meta_.get());
         TableStreamMetadataReader reader(txn.get(), instance_id, multi_version_status,
                                          &clone_chain_reader);
         TableStreamReadResult stream_result = validate_table_streams(reader, bindings);

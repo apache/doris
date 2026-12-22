@@ -162,7 +162,8 @@ TEST(MetaServiceOperationLogTest, CommitPartitionLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     {
@@ -268,7 +269,8 @@ TEST(MetaServiceOperationLogTest, DropPartitionLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     {
@@ -440,7 +442,8 @@ TEST(MetaServiceOperationLogTest, CommitIndexLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     {
@@ -631,7 +634,8 @@ TEST(MetaServiceOperationLogTest, DropIndexLog) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     {
@@ -811,7 +815,8 @@ TEST(MetaServiceOperationLogTest, CommitTxn) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     int64_t txn_id = -1;
@@ -1023,7 +1028,8 @@ TEST(MetaServiceOperationLogTest, CommitTxnEventually) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     int64_t txn_id = -1;
@@ -1229,7 +1235,8 @@ TEST(MetaServiceOperationLogTest, CommitTxnWithSubTxn) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     int64_t txn_id = -1;
@@ -1473,7 +1480,8 @@ TEST(MetaServiceOperationLogTest, UpdateVersionedTabletMeta) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         meta_service->resource_mgr()->refresh_instance(instance_id);
-        ASSERT_TRUE(meta_service->resource_mgr()->is_version_write_enabled(instance_id));
+        meta_service->snapshot_meta()->refresh_instance(instance_id);
+        ASSERT_TRUE(meta_service->snapshot_meta()->is_version_write_enabled(instance_id));
     }
 
     {

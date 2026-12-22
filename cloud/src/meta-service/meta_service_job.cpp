@@ -154,7 +154,8 @@ static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
 void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
                           std::unique_ptr<Transaction>& txn, const StartTabletJobRequest* request,
                           StartTabletJobResponse* response, std::string& instance_id,
-                          bool& need_commit, bool is_versioned_read, ResourceManager* resource_mgr,
+                          bool& need_commit, bool is_versioned_read,
+                          const InstanceSnapshotMeta* snapshot_meta,
                           const std::string& use_version) {
     auto& compaction = request->job().compaction(0);
     if (!compaction.has_id() || compaction.id().empty()) {
@@ -205,7 +206,7 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
         }
         CHECK(stats.ParseFromString(stats_val));
     } else {
-        CloneChainReader reader(instance_id, resource_mgr);
+        CloneChainReader reader(instance_id, snapshot_meta);
         TxnErrorCode err = reader.get_tablet_compact_stats(txn.get(), tablet_id, &stats, nullptr);
         if (err != TxnErrorCode::TXN_OK) {
             code = err == TxnErrorCode::TXN_KEY_NOT_FOUND ? MetaServiceCode::TABLET_NOT_FOUND
@@ -404,7 +405,7 @@ void start_schema_change_job(MetaServiceCode& code, std::string& msg, std::strin
                              std::unique_ptr<Transaction>& txn,
                              const StartTabletJobRequest* request, StartTabletJobResponse* response,
                              std::string& instance_id, bool& need_commit, bool is_versioned_read,
-                             ResourceManager* resource_mgr) {
+                             const InstanceSnapshotMeta* snapshot_meta) {
     auto& schema_change = request->job().schema_change();
     if (!schema_change.has_id() || schema_change.id().empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
@@ -434,7 +435,7 @@ void start_schema_change_job(MetaServiceCode& code, std::string& msg, std::strin
         return;
     }
 
-    CloneChainReader reader(instance_id, resource_mgr);
+    CloneChainReader reader(instance_id, snapshot_meta);
     auto& new_tablet_idx = const_cast<TabletIndexPB&>(schema_change.new_tablet_idx());
     if (!new_tablet_idx.has_table_id() || !new_tablet_idx.has_index_id() ||
         !new_tablet_idx.has_partition_id()) {
@@ -594,7 +595,7 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
             get_tablet_idx(code, msg, txn.get(), instance_id, tablet_id, tablet_idx);
             if (code != MetaServiceCode::OK) return;
         } else {
-            CloneChainReader reader(instance_id, resource_mgr_.get());
+            CloneChainReader reader(instance_id, snapshot_meta_.get());
             err = reader.get_tablet_index(txn.get(), tablet_id, &tablet_idx);
             if (err != TxnErrorCode::TXN_OK) {
                 code = err == TxnErrorCode::TXN_KEY_NOT_FOUND ? MetaServiceCode::TABLET_NOT_FOUND
@@ -630,13 +631,13 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
         std::string use_version =
                 delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
         start_compaction_job(code, msg, ss, txn, request, response, instance_id, need_commit,
-                             is_versioned_read, resource_mgr_.get(), use_version);
+                             is_versioned_read, snapshot_meta_.get(), use_version);
         return;
     }
 
     if (request->job().has_schema_change()) {
         start_schema_change_job(code, msg, ss, txn, request, response, instance_id, need_commit,
-                                is_versioned_read, resource_mgr_.get());
+                                is_versioned_read, snapshot_meta_.get());
         return;
     }
 }
@@ -1022,7 +1023,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                             FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                             std::string& instance_id, std::string& job_key, bool& need_commit,
                             std::string& use_version, bool is_versioned_read,
-                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr,
+                            bool is_versioned_write, TxnKv* txn_kv,
+                            const InstanceSnapshotMeta* snapshot_meta,
                             int64_t& compaction_recycle_rowset_kv_put_count) {
     //==========================================================================
     //                                check
@@ -1149,7 +1151,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
     //==========================================================================
     auto stats = response->mutable_stats();
 
-    CloneChainReader meta_reader(instance_id, resource_mgr);
+    CloneChainReader meta_reader(instance_id, snapshot_meta);
     if (compaction.has_changelog_ttl_seconds()) {
         doris::TabletMetaCloudPB tablet_meta;
         TxnErrorCode err;
@@ -1598,7 +1600,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
                                std::string& instance_id, std::string& job_key, bool& need_commit,
                                std::string& use_version, bool is_versioned_read,
                                bool is_versioned_write, TxnKv* txn_kv,
-                               ResourceManager* resource_mgr) {
+                               const InstanceSnapshotMeta* snapshot_meta) {
     //==========================================================================
     //                                check
     //==========================================================================
@@ -1620,7 +1622,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         msg = "not allow new_tablet_id same with base_tablet_id";
         return;
     }
-    CloneChainReader reader(instance_id, resource_mgr);
+    CloneChainReader reader(instance_id, snapshot_meta);
     auto& new_tablet_idx = const_cast<TabletIndexPB&>(schema_change.new_tablet_idx());
     if (!new_tablet_idx.has_table_id() || !new_tablet_idx.has_index_id() ||
         !new_tablet_idx.has_partition_id()) {
@@ -2147,10 +2149,11 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
 void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobResponse* response,
                         std::string& instance_id, std::unique_ptr<Transaction>& txn, TxnKv* txn_kv,
                         DeleteBitmapLockWhiteList* delete_bitmap_lock_white_list,
-                        ResourceManager* resource_mgr, MetaServiceCode& code, std::string& msg,
-                        std::stringstream& ss) {
-    bool is_versioned_read = resource_mgr->is_version_read_enabled(instance_id);
-    bool is_versioned_write = resource_mgr->is_version_write_enabled(instance_id);
+                        const InstanceSnapshotMeta* snapshot_meta, MetaServiceCode& code,
+                        std::string& msg, std::stringstream& ss) {
+    DCHECK(snapshot_meta != nullptr);
+    bool is_versioned_read = snapshot_meta->is_version_read_enabled(instance_id);
+    bool is_versioned_write = snapshot_meta->is_version_write_enabled(instance_id);
     for (int retry = 0; retry <= 1; retry++) {
         bool need_commit = false;
         TxnErrorCode err = txn_kv->create_txn(&txn);
@@ -2173,7 +2176,7 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                 get_tablet_idx(code, msg, txn.get(), instance_id, tablet_id, tablet_idx);
                 if (code != MetaServiceCode::OK) return;
             } else {
-                CloneChainReader reader(instance_id, resource_mgr);
+                CloneChainReader reader(instance_id, snapshot_meta);
                 err = reader.get_tablet_index(txn.get(), tablet_id, &tablet_idx);
                 if (err != TxnErrorCode::TXN_OK) {
                     code = err == TxnErrorCode::TXN_KEY_NOT_FOUND
@@ -2225,13 +2228,13 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             // Process compaction commit
             process_compaction_job(code, msg, ss, txn, request, response, recorded_job, instance_id,
                                    job_key, need_commit, use_version, is_versioned_read,
-                                   is_versioned_write, txn_kv, resource_mgr,
+                                   is_versioned_write, txn_kv, snapshot_meta,
                                    compaction_recycle_rowset_kv_put_count);
         } else if (request->job().has_schema_change()) {
             // Process schema change commit
             process_schema_change_job(code, msg, ss, txn, request, response, recorded_job,
                                       instance_id, job_key, need_commit, use_version,
-                                      is_versioned_read, is_versioned_write, txn_kv, resource_mgr);
+                                      is_versioned_read, is_versioned_write, txn_kv, snapshot_meta);
         }
 
         if (!need_commit) return;
@@ -2294,7 +2297,7 @@ void MetaServiceImpl::finish_tablet_job(::google::protobuf::RpcController* contr
         return;
     }
     _finish_tablet_job(request, response, instance_id, txn, txn_kv_.get(),
-                       delete_bitmap_lock_white_list_.get(), resource_mgr_.get(), code, msg, ss);
+                       delete_bitmap_lock_white_list_.get(), snapshot_meta_.get(), code, msg, ss);
 }
 
 #undef SS

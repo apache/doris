@@ -32,6 +32,8 @@ add_executable(codec_test codec_test.cpp)
 
 add_executable(document_message_test document_message_test.cpp)
 
+add_executable(instance_snapshot_meta_test instance_snapshot_meta_test.cpp)
+
 add_executable(keys_test keys_test.cpp)
 
 add_executable(doris_txn_test doris_txn_test.cpp)
@@ -163,6 +165,8 @@ target_link_libraries(blob_message_test ${TEST_LINK_LIBS})
 target_link_libraries(clone_chain_reader_test ${TEST_LINK_LIBS})
 
 target_link_libraries(codec_test ${TEST_LINK_LIBS})
+
+target_link_libraries(instance_snapshot_meta_test ${TEST_LINK_LIBS})
 
 target_link_libraries(keys_test ${TEST_LINK_LIBS})
 

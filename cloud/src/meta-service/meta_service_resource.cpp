@@ -26,6 +26,7 @@
 #include <charconv>
 #include <chrono>
 #include <initializer_list>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <regex>
@@ -2439,6 +2440,14 @@ static bool add_initial_fe_cluster(ResourceManager& resource_mgr, const ClusterP
     return true;
 }
 
+TxnErrorCode commit_and_refresh(Transaction& txn, const std::string& instance_id,
+                                const InstanceInfoPB& instance, ResourceManager& resource_mgr,
+                                InstanceSnapshotMeta& snapshot_meta) {
+    return snapshot_meta.commit_and_refresh_with(instance_id, instance, [&]() {
+        return resource_mgr.commit_and_refresh(txn, instance_id, instance);
+    });
+}
+
 void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* controller,
                                            const CreateInstanceRequest* request,
                                            CreateInstanceResponse* response,
@@ -2574,8 +2583,11 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
     const bool bootstrap = initial_fe_cluster != nullptr;
-    err = bootstrap ? resource_mgr_->commit_and_refresh(*txn, instance_id, instance)
-                    : txn->commit();
+    if (bootstrap) {
+        err = commit_and_refresh(*txn, instance_id, instance, *resource_mgr_, *snapshot_meta_);
+    } else {
+        err = txn->commit();
+    }
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);
         msg = fmt::format("failed to commit kv txn, err={}", err);
@@ -3071,6 +3083,12 @@ void MetaServiceImpl::alter_instance(google::protobuf::RpcController* controller
     } break;
     case AlterInstanceRequest::REFRESH: {
         ret = resource_mgr_->refresh_instance(request->instance_id());
+        if (ret.first == MetaServiceCode::OK) {
+            auto [err, err_msg] = snapshot_meta_->refresh_instance(request->instance_id());
+            if (err != TxnErrorCode::TXN_OK) {
+                ret = std::make_pair(cast_as<ErrCategory::READ>(err), std::move(err_msg));
+            }
+        }
     } break;
     case AlterInstanceRequest::SET_OVERDUE: {
         ret = alter_instance(request, [&request](Transaction* txn, InstanceInfoPB* instance) {

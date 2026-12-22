@@ -84,12 +84,23 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<TxnKv> txn_kv,
                                  std::shared_ptr<ResourceManager> resource_mgr,
                                  std::shared_ptr<RateLimiter> rate_limiter,
                                  std::shared_ptr<SnapshotManager> snapshot_manager)
+        : MetaServiceImpl(txn_kv, std::move(resource_mgr), std::move(rate_limiter),
+                          std::move(snapshot_manager),
+                          std::make_shared<InstanceSnapshotMeta>(txn_kv)) {}
+
+MetaServiceImpl::MetaServiceImpl(std::shared_ptr<TxnKv> txn_kv,
+                                 std::shared_ptr<ResourceManager> resource_mgr,
+                                 std::shared_ptr<RateLimiter> rate_limiter,
+                                 std::shared_ptr<SnapshotManager> snapshot_manager,
+                                 std::shared_ptr<InstanceSnapshotMeta> snapshot_meta)
         : txn_kv_(std::move(txn_kv)),
           resource_mgr_(std::move(resource_mgr)),
+          snapshot_meta_(std::move(snapshot_meta)),
           rate_limiter_(std::move(rate_limiter)),
-          txn_lazy_committer_(std::make_shared<TxnLazyCommitter>(txn_kv_, resource_mgr_)),
+          txn_lazy_committer_(std::make_shared<TxnLazyCommitter>(txn_kv_, snapshot_meta_)),
           delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
           snapshot_manager_(std::move(snapshot_manager)) {
+    DCHECK(snapshot_meta_);
     rate_limiter_->init(this);
     delete_bitmap_lock_white_list_->init();
 }
@@ -352,7 +363,7 @@ void MetaServiceImpl::get_version(::google::protobuf::RpcController* controller,
 
     bool is_versioned_read = is_version_read_enabled(instance_id);
     if (is_versioned_read) {
-        CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+        CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
         if (is_table_version) {
             Versionstamp table_version;
             TxnErrorCode err = reader.get_table_version(table_id, &table_version);
@@ -659,7 +670,7 @@ std::pair<MetaServiceCode, std::string> MetaServiceImpl::batch_get_table_version
     response->mutable_partition_ids()->CopyFrom(request->partition_ids());
 
     constexpr size_t BATCH_SIZE = 500;
-    CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
     std::vector<int64_t> acquired_ids;
     acquired_ids.reserve(BATCH_SIZE);
 
@@ -718,7 +729,7 @@ std::pair<MetaServiceCode, std::string> MetaServiceImpl::batch_get_partition_ver
 
     constexpr size_t BATCH_SIZE = 500;
 
-    CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
     std::vector<int64_t> acquired_ids;
     acquired_ids.reserve(BATCH_SIZE);
 
@@ -1220,7 +1231,7 @@ static bool try_fetch_and_parse_schema(Transaction* txn, TabletSchemaCloudPB* sc
                                        const std::string& instance_id, int64_t index_id,
                                        int64_t schema_version, MetaServiceCode& code,
                                        std::string& msg, bool is_versioned_read,
-                                       ResourceManager* resource_mgr) {
+                                       const InstanceSnapshotMeta* snapshot_meta) {
     if (!is_versioned_read) {
         std::string key = meta_schema_key({instance_id, index_id, schema_version});
         ValueBuf val_buf;
@@ -1236,7 +1247,7 @@ static bool try_fetch_and_parse_schema(Transaction* txn, TabletSchemaCloudPB* sc
             return false;
         }
     } else {
-        CloneChainReader reader(instance_id, resource_mgr);
+        CloneChainReader reader(instance_id, snapshot_meta);
         TxnErrorCode err = reader.get_tablet_schema(txn, index_id, schema_version, schema);
         if (err != TxnErrorCode::TXN_OK) {
             code = cast_as<ErrCategory::READ>(err);
@@ -1270,7 +1281,7 @@ void MetaServiceImpl::update_tablet(::google::protobuf::RpcController* controlle
     UpdateTabletLogPB update_tablet_log;
     bool is_versioned_write = is_version_write_enabled(instance_id);
     bool is_versioned_read = is_version_read_enabled(instance_id);
-    CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
     for (const TabletMetaInfoPB& tablet_meta_info : request->tablet_meta_infos()) {
         doris::TabletMetaCloudPB tablet_meta;
         if (!is_versioned_read) {
@@ -1348,7 +1359,7 @@ void MetaServiceImpl::update_tablet(::google::protobuf::RpcController* controlle
                 if (!try_fetch_and_parse_schema(txn.get(), &schema_pb, instance_id,
                                                 tablet_meta.index_id(),
                                                 tablet_meta.schema_version(), code, msg,
-                                                is_versioned_read, resource_mgr_.get())) {
+                                                is_versioned_read, snapshot_meta_.get())) {
                     return;
                 }
 
@@ -1469,7 +1480,7 @@ void MetaServiceImpl::get_tablet(::google::protobuf::RpcController* controller,
         return;
     }
 
-    CloneChainReader reader(instance_id, resource_mgr_.get());
+    CloneChainReader reader(instance_id, snapshot_meta_.get());
     TabletMetaCloudPB tablet_meta;
     err = reader.get_tablet_meta(txn.get(), request->tablet_id(), &tablet_meta, nullptr);
     if (err != TxnErrorCode::TXN_OK) {
@@ -1506,7 +1517,8 @@ static void set_schema_in_existed_rowset(MetaServiceCode& code, std::string& msg
                                          const std::string& instance_id,
                                          doris::RowsetMetaCloudPB& rowset_meta,
                                          doris::RowsetMetaCloudPB& existed_rowset_meta,
-                                         bool is_versioned_read, ResourceManager* resource_mgr) {
+                                         bool is_versioned_read,
+                                         const InstanceSnapshotMeta* snapshot_meta) {
     DCHECK(existed_rowset_meta.has_index_id());
     if (!existed_rowset_meta.has_schema_version()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
@@ -1530,7 +1542,7 @@ static void set_schema_in_existed_rowset(MetaServiceCode& code, std::string& msg
         if (!try_fetch_and_parse_schema(txn, existed_rowset_meta.mutable_tablet_schema(),
                                         instance_id, existed_rowset_meta.index_id(),
                                         existed_rowset_meta.schema_version(), code, msg,
-                                        is_versioned_read, resource_mgr)) {
+                                        is_versioned_read, snapshot_meta)) {
             return;
         }
     }
@@ -2471,7 +2483,7 @@ static void fill_schema_from_dict(MetaServiceCode& code, std::string& msg,
 bool check_job_existed(Transaction* txn, MetaServiceCode& code, std::string& msg,
                        const std::string& instance_id, int64_t tablet_id,
                        const std::string& rowset_id, const std::string& job_id,
-                       bool is_versioned_read, ResourceManager* resource_mgr) {
+                       bool is_versioned_read, const InstanceSnapshotMeta* snapshot_meta) {
     TabletIndexPB tablet_idx;
     if (!is_versioned_read) {
         get_tablet_idx(code, msg, txn, instance_id, tablet_id, tablet_idx);
@@ -2479,7 +2491,7 @@ bool check_job_existed(Transaction* txn, MetaServiceCode& code, std::string& msg
             return false;
         }
     } else {
-        CloneChainReader reader(instance_id, resource_mgr);
+        CloneChainReader reader(instance_id, snapshot_meta);
         TxnErrorCode err = reader.get_tablet_index(txn, tablet_id, &tablet_idx);
         if (err != TxnErrorCode::TXN_OK) {
             code = cast_as<ErrCategory::READ>(err);
@@ -2647,7 +2659,7 @@ void MetaServiceImpl::prepare_rowset(::google::protobuf::RpcController* controll
     if (config::enable_tablet_job_check && request->has_tablet_job_id() &&
         !request->tablet_job_id().empty()) {
         if (!check_job_existed(txn.get(), code, msg, instance_id, tablet_id, rowset_id,
-                               request->tablet_job_id(), is_versioned_read, resource_mgr_.get())) {
+                               request->tablet_job_id(), is_versioned_read, snapshot_meta_.get())) {
             return;
         }
     }
@@ -2686,7 +2698,7 @@ void MetaServiceImpl::prepare_rowset(::google::protobuf::RpcController* controll
                 existed_rowset_meta->set_index_id(tablet_idx.index_id());
                 rowset_meta.set_index_id(tablet_idx.index_id());
             } else {
-                CloneChainReader reader(instance_id, resource_mgr_.get());
+                CloneChainReader reader(instance_id, snapshot_meta_.get());
                 TabletIndexPB tablet_idx;
                 TxnErrorCode err = reader.get_tablet_index(txn.get(), tablet_id, &tablet_idx);
                 if (err != TxnErrorCode::TXN_OK) {
@@ -2705,7 +2717,7 @@ void MetaServiceImpl::prepare_rowset(::google::protobuf::RpcController* controll
         if (!existed_rowset_meta->has_tablet_schema()) {
             set_schema_in_existed_rowset(code, msg, txn.get(), instance_id, rowset_meta,
                                          *existed_rowset_meta, is_versioned_read,
-                                         resource_mgr_.get());
+                                         snapshot_meta_.get());
             if (code != MetaServiceCode::OK) return;
         } else {
             existed_rowset_meta->set_schema_version(
@@ -2852,7 +2864,7 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
         std::string tablet_job_id = request->tablet_job_id();
         if (config::enable_tablet_job_check && !tablet_job_id.empty()) {
             if (!check_job_existed(txn.get(), code, msg, instance_id, tablet_id, rowset_id,
-                                   tablet_job_id, is_versioned_read, resource_mgr_.get())) {
+                                   tablet_job_id, is_versioned_read, snapshot_meta_.get())) {
                 return;
             }
         }
@@ -2910,7 +2922,7 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
                 if (code != MetaServiceCode::OK) return;
                 existed_rowset_meta->set_index_id(tablet_idx.index_id());
             } else {
-                CloneChainReader reader(instance_id, resource_mgr_.get());
+                CloneChainReader reader(instance_id, snapshot_meta_.get());
                 TabletIndexPB tablet_idx;
                 TxnErrorCode err = reader.get_tablet_index(txn.get(), tablet_id, &tablet_idx);
                 if (err != TxnErrorCode::TXN_OK) {
@@ -2928,7 +2940,7 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
         if (!existed_rowset_meta->has_tablet_schema()) {
             set_schema_in_existed_rowset(code, msg, txn.get(), instance_id, rowset_meta,
                                          *existed_rowset_meta, is_versioned_read,
-                                         resource_mgr_.get());
+                                         snapshot_meta_.get());
             if (code != MetaServiceCode::OK) return;
         } else {
             existed_rowset_meta->set_schema_version(
@@ -2963,7 +2975,7 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
             if (code != MetaServiceCode::OK) return;
             rowset_meta.set_index_id(tablet_idx.index_id());
         } else if (!rowset_meta.has_index_id()) {
-            CloneChainReader reader(instance_id, resource_mgr_.get());
+            CloneChainReader reader(instance_id, snapshot_meta_.get());
             TabletIndexPB tablet_idx;
             TxnErrorCode err =
                     reader.get_tablet_index(txn.get(), rowset_meta.tablet_id(), &tablet_idx);
@@ -3359,7 +3371,7 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
     int64_t req_cp = request->cumulative_point();
 
     bool is_versioned_read = is_version_read_enabled(instance_id);
-    CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
     do {
         TEST_SYNC_POINT_CALLBACK("get_rowset:begin", &tablet_id);
         std::unique_ptr<Transaction> txn;
@@ -3574,7 +3586,7 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
                 if (!try_fetch_and_parse_schema(txn.get(), rowset_meta.mutable_tablet_schema(),
                                                 instance_id, idx.index_id(),
                                                 rowset_meta.schema_version(), code, msg,
-                                                is_versioned_read, resource_mgr_.get())) {
+                                                is_versioned_read, snapshot_meta_.get())) {
                     return;
                 }
                 version_to_schema.emplace(rowset_meta.schema_version(),
@@ -3608,7 +3620,7 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
     RPC_RATE_LIMIT(get_tablet_stats)
 
     bool is_versioned_read = is_version_read_enabled(instance_id);
-    CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
     const std::unordered_set<int64_t> versioned_row_counts(
             request->tablet_ids_with_row_count_version().begin(),
             request->tablet_ids_with_row_count_version().end());
@@ -3814,7 +3826,7 @@ static bool check_partition_version_when_update_delete_bitmap(
         MetaServiceCode& code, std::string& msg, std::unique_ptr<Transaction>& txn,
         std::string& instance_id, int64_t table_id, int64_t partition_id, int64_t tablet_id,
         int64_t txn_id, int64_t next_visible_version, bool is_versioned_read,
-        ResourceManager* resource_mgr) {
+        const InstanceSnapshotMeta* snapshot_meta) {
     if (partition_id <= 0) {
         LOG(WARNING) << fmt::format(
                 "invalid partition_id, skip to check partition version. txn={}, "
@@ -3888,7 +3900,7 @@ static bool check_partition_version_when_update_delete_bitmap(
             }
         }
     } else {
-        CloneChainReader reader(instance_id, resource_mgr);
+        CloneChainReader reader(instance_id, snapshot_meta);
         VersionPB version_pb;
         TxnErrorCode err =
                 reader.get_partition_version(txn.get(), partition_id, &version_pb, nullptr);
@@ -4186,13 +4198,11 @@ static bool commit_and_renew_delete_bitmap_txn(MetaServiceCode& code, std::strin
     return true;
 }
 
-static bool check_delete_bitmap_rowset(MetaServiceCode& code, std::string& msg,
-                                       std::stringstream& ss, Transaction* txn,
-                                       const UpdateDeleteBitmapRequest* request,
-                                       const std::string& instance_id, size_t request_index,
-                                       bool is_versioned_read, ResourceManager* resource_mgr,
-                                       std::set<std::string>& non_exist_rowset_ids,
-                                       bool& should_write) {
+static bool check_delete_bitmap_rowset(
+        MetaServiceCode& code, std::string& msg, std::stringstream& ss, Transaction* txn,
+        const UpdateDeleteBitmapRequest* request, const std::string& instance_id,
+        size_t request_index, bool is_versioned_read, const InstanceSnapshotMeta* snapshot_meta,
+        std::set<std::string>& non_exist_rowset_ids, bool& should_write) {
     should_write = true;
     if (!request->without_lock() || !request->has_pre_rowset_agg_end_version() ||
         request->pre_rowset_agg_end_version() <= 0) {
@@ -4231,7 +4241,7 @@ static bool check_delete_bitmap_rowset(MetaServiceCode& code, std::string& msg,
             return false;
         }
     } else {
-        CloneChainReader reader(instance_id, resource_mgr);
+        CloneChainReader reader(instance_id, snapshot_meta);
         err = reader.get_rowset_meta(txn, tablet_id, request->pre_rowset_versions(request_index),
                                      &rs);
         if (err != TxnErrorCode::TXN_OK && TxnErrorCode::TXN_KEY_NOT_FOUND != err) {
@@ -4341,7 +4351,7 @@ bool _write_delete_bitmap_kvs(MetaServiceCode& code, std::string& msg, std::stri
                               const UpdateDeleteBitmapRequest* request, std::string& instance_id,
                               std::string& key, const std::string& val,
                               UpdateDeleteBitmapTxnStats& txn_stats, bool is_versioned_read,
-                              ResourceManager* resource_mgr) {
+                              const InstanceSnapshotMeta* snapshot_meta) {
     bool without_lock = request->has_without_lock() ? request->without_lock() : false;
     // Split between logical values when their accumulated size exceeds the budget.
     // For an oversized value, persist pending cleanup/intent first; its load version
@@ -4363,7 +4373,7 @@ bool _write_delete_bitmap_kvs(MetaServiceCode& code, std::string& msg, std::stri
 
     bool should_write = false;
     if (!check_delete_bitmap_rowset(code, msg, ss, txn.get(), request, instance_id, i,
-                                    is_versioned_read, resource_mgr, non_exist_rowset_ids,
+                                    is_versioned_read, snapshot_meta, non_exist_rowset_ids,
                                     should_write)) {
         return false;
     }
@@ -4659,7 +4669,7 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         if (!check_partition_version_when_update_delete_bitmap(
                     code, msg, txn, instance_id, table_id, request->partition_id(), tablet_id,
                     request->txn_id(), request->next_visible_version(), is_versioned_read,
-                    resource_mgr_.get())) {
+                    snapshot_meta_.get())) {
             return;
         }
     }
@@ -4755,7 +4765,7 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, use_version,
                                       non_exist_rowset_ids, i, log, stats, request, instance_id,
                                       key, val, txn_stats, is_versioned_read,
-                                      resource_mgr_.get()) ||
+                                      snapshot_meta_.get()) ||
             code != MetaServiceCode::OK) {
             return;
         }
@@ -4777,7 +4787,7 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, use_version,
                                       non_exist_rowset_ids, i, log, stats, request, instance_id,
                                       key, val, txn_stats, is_versioned_read,
-                                      resource_mgr_.get()) ||
+                                      snapshot_meta_.get()) ||
             code != MetaServiceCode::OK) {
             return;
         }
@@ -5104,7 +5114,7 @@ void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* control
             if (code != MetaServiceCode::OK) return;
 
             DeleteBitmapStoragePB delete_bitmap_storage;
-            CloneChainReader reader(instance_id, resource_mgr_.get());
+            CloneChainReader reader(instance_id, snapshot_meta_.get());
             err = reader.get_delete_bitmap_v2(txn.get(), tablet_id, rowset_ids[i],
                                               &delete_bitmap_storage);
 
@@ -5198,7 +5208,7 @@ void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* control
                 return;
             }
         } else {
-            CloneChainReader reader(instance_id, resource_mgr_.get());
+            CloneChainReader reader(instance_id, snapshot_meta_.get());
             TxnErrorCode err =
                     reader.get_tablet_merged_stats(txn.get(), tablet_id, &tablet_stat, nullptr);
             if (err != TxnErrorCode::TXN_OK) {
@@ -5303,7 +5313,7 @@ bool MetaServiceImpl::get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::
     std::stringstream ss;
     bool is_versioned_read = is_version_read_enabled(instance_id);
     if (!config::enable_batch_get_mow_tablet_stats_and_meta) {
-        CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+        CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
         for (const auto& tablet_idx : request->tablet_indexes()) {
             // 1. get compaction cnts
             TabletStatsPB tablet_stat;
@@ -5491,7 +5501,7 @@ bool MetaServiceImpl::get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::
         }
         DCHECK(request->tablet_indexes_size() == response->tablet_states_size());
     } else {
-        CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+        CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
         std::vector<int64_t> tablet_ids;
         tablet_ids.reserve(request->tablet_indexes_size());
         for (const auto& tablet_idx : request->tablet_indexes()) {
@@ -6331,7 +6341,7 @@ MetaServiceResponseStatus MetaServiceImpl::fix_tablet_stats(std::string cloud_un
         }
 
         TabletIndexPB tablet_idx;
-        CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+        CloneChainReader reader(instance_id, txn_kv_.get(), snapshot_meta_.get());
         TxnErrorCode err = reader.get_tablet_index(tablet_id, &tablet_idx);
         if (err != TxnErrorCode::TXN_OK) {
             st.set_code(cast_as<ErrCategory::READ>(err));
@@ -6342,7 +6352,7 @@ MetaServiceResponseStatus MetaServiceImpl::fix_tablet_stats(std::string cloud_un
 
         auto&& [code, msg] = fix_versioned_tablet_stats_internal(
                 txn_kv_.get(), instance_id, tablet_idx, is_versioned_read, is_versioned_write,
-                resource_mgr_.get());
+                snapshot_meta_.get());
         st.set_code(code);
         st.set_msg(std::move(msg));
         return st;

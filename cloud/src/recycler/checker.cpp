@@ -130,8 +130,9 @@ TxnErrorCode collect_pending_table_stream_drops(
     return iter->error_code();
 }
 
-Checker::Checker(std::shared_ptr<TxnKv> txn_kv)
-        : txn_kv_(std::move(txn_kv)), resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
+Checker::Checker(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<InstanceSnapshotMeta> snapshot_meta)
+        : txn_kv_(std::move(txn_kv)), snapshot_meta_(std::move(snapshot_meta)) {
+    DCHECK(snapshot_meta_);
     ip_port_ = std::string(butil::my_ip_cstr()) + ":" + std::to_string(config::brpc_listen_port);
 }
 
@@ -227,8 +228,13 @@ int Checker::start() {
                     continue;
                 }
             }
+            if (int ret = snapshot_meta_->refresh_clone_chain(instance_id); ret != 0) {
+                LOG(WARNING) << "failed to refresh clone chain before checking, instance_id="
+                             << instance_id << " ret=" << ret;
+                continue;
+            }
             auto checker = std::make_shared<InstanceChecker>(txn_kv_, instance.instance_id(),
-                                                             resource_mgr_,
+                                                             snapshot_meta_,
                                                              std::move(shared_storage_index));
             if (checker->init(instance) != 0) {
                 LOG(WARNING) << "failed to init instance checker, instance_id="
@@ -436,7 +442,7 @@ void Checker::do_inspect(const InstanceInfoPB& instance) {
                                  << " key=" << hex(check_job_key);
         return;
     }
-    auto checker = InstanceChecker(txn_kv_, instance.instance_id(), resource_mgr_);
+    auto checker = InstanceChecker(txn_kv_, instance.instance_id(), snapshot_meta_);
     if (checker.init(instance) != 0) {
         LOG_CHECK_INTERVAL_ALARM << "failed to init instance checker, instance_id="
                                  << instance.instance_id();
@@ -660,27 +666,37 @@ int SharedStorageIndex::get_shared_resource_owners(std::string_view instance_id,
     return 0;
 }
 
+namespace {
+
+std::shared_ptr<InstanceSnapshotMeta> create_initialized_snapshot_meta(
+        const std::shared_ptr<TxnKv>& txn_kv) {
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    snapshot_meta->init();
+    return snapshot_meta;
+}
+
+} // namespace
+
+InstanceChecker::InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id)
+        : InstanceChecker(txn_kv, instance_id, create_initialized_snapshot_meta(txn_kv), nullptr) {}
+
 InstanceChecker::InstanceChecker(std::shared_ptr<TxnKv> txn_kv, const std::string& instance_id,
-                                 std::shared_ptr<ResourceManager> resource_mgr,
+                                 std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta,
                                  std::shared_ptr<SharedStorageIndex> shared_storage_index)
         : txn_kv_(txn_kv),
           instance_id_(instance_id),
-          resource_mgr_(std::move(resource_mgr)),
+          snapshot_meta_(std::move(snapshot_meta)),
           shared_storage_index_(std::move(shared_storage_index)) {
+    DCHECK(snapshot_meta_);
     snapshot_manager_ = create_snapshot_manager(txn_kv);
     if (!shared_storage_index_) {
         shared_storage_index_ = std::make_shared<SharedStorageIndex>(txn_kv);
-    }
-    if (!resource_mgr_) {
-        resource_mgr_ = std::make_shared<ResourceManager>(std::move(txn_kv));
-        resource_mgr_->init();
     }
 }
 
 int InstanceChecker::init(const InstanceInfoPB& instance) {
     table_stream_versioned_write_ = instance.multi_version_status() == MULTI_VERSION_WRITE_ONLY ||
                                     instance.multi_version_status() == MULTI_VERSION_READ_WRITE;
-    resource_mgr_->refresh_instance(instance_id_, instance);
 
     int ret = init_obj_store_accessors(instance);
     if (ret != 0) {
@@ -903,7 +919,7 @@ int InstanceChecker::do_check() {
         }
 
         TabletIndexPB tablet_index;
-        CloneChainReader reader(instance_id_, resource_mgr_.get());
+        CloneChainReader reader(instance_id_, snapshot_meta_.get());
         int index_ret =
                 get_tablet_idx(txn_kv_.get(), instance_id_, rs_meta.tablet_id(), tablet_index);
         if (index_ret == 1) {

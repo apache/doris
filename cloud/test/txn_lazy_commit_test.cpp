@@ -420,7 +420,8 @@ static void create_and_refresh_instance(
     ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
     service->resource_mgr()->refresh_instance(instance_id);
-    ASSERT_TRUE(service->resource_mgr()->is_version_write_enabled(instance_id));
+    service->snapshot_meta()->refresh_instance(instance_id);
+    ASSERT_TRUE(service->snapshot_meta()->is_version_write_enabled(instance_id));
 }
 
 static void get_table_version(MetaServiceProxy* meta_service, int64_t db_id, int64_t table_id,

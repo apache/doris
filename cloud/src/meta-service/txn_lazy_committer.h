@@ -25,8 +25,8 @@
 
 #include "common/simple_thread_pool.h"
 #include "meta-store/clone_chain_reader.h"
+#include "meta-store/instance_snapshot_meta.h"
 #include "meta-store/txn_kv.h"
-#include "resource-manager/resource_manager.h"
 
 namespace doris::cloud {
 
@@ -70,17 +70,18 @@ private:
 class TxnLazyCommitter {
 public:
     TxnLazyCommitter(std::shared_ptr<TxnKv> txn_kv);
-    TxnLazyCommitter(std::shared_ptr<TxnKv> txn_kv, std::shared_ptr<ResourceManager> resource_mgr);
+    TxnLazyCommitter(std::shared_ptr<TxnKv> txn_kv,
+                     std::shared_ptr<InstanceSnapshotMeta> snapshot_meta);
     ~TxnLazyCommitter();
     std::shared_ptr<TxnLazyCommitTask> submit(const std::string& instance_id, int64_t txn_id);
     void remove(int64_t txn_id);
 
-    std::shared_ptr<ResourceManager>& resource_manager() { return resource_mgr_; }
+    std::shared_ptr<InstanceSnapshotMeta>& snapshot_meta() { return snapshot_meta_; }
     std::shared_ptr<SimpleThreadPool>& parallel_commit_pool() { return parallel_commit_pool_; }
 
 private:
     std::shared_ptr<TxnKv> txn_kv_;
-    std::shared_ptr<ResourceManager> resource_mgr_;
+    std::shared_ptr<InstanceSnapshotMeta> snapshot_meta_;
 
     std::unique_ptr<SimpleThreadPool> worker_pool_;
     std::shared_ptr<SimpleThreadPool> parallel_commit_pool_;

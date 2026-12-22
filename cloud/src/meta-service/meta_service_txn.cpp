@@ -2073,7 +2073,7 @@ void MetaServiceImpl::commit_txn_immediately(
 
         LOG(INFO) << "txn_id=" << txn_id << " txn_info=" << txn_info.ShortDebugString();
 
-        CloneChainReader meta_reader(instance_id, resource_mgr_.get());
+        CloneChainReader meta_reader(instance_id, snapshot_meta_.get());
 
         // Prepare rowset meta and new_versions
         AnnotateTag txn_tag("txn_id", txn_id);
@@ -2723,7 +2723,7 @@ void MetaServiceImpl::commit_txn_eventually(
             stats.del_counter += txn->num_del_keys();
         };
 
-        CloneChainReader meta_reader(instance_id, resource_mgr_.get());
+        CloneChainReader meta_reader(instance_id, snapshot_meta_.get());
 
         AnnotateTag txn_tag("txn_id", txn_id);
 
@@ -3354,7 +3354,7 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
 
         AnnotateTag txn_tag("txn_id", txn_id);
 
-        CloneChainReader meta_reader(instance_id, resource_mgr_.get());
+        CloneChainReader meta_reader(instance_id, snapshot_meta_.get());
 
         // Prepare rowset meta and new_versions
         std::unordered_map<int64_t, TabletIndexPB> tablet_ids;

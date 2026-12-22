@@ -28,24 +28,20 @@
 
 namespace doris::cloud {
 
-class ResourceManager;
+class InstanceSnapshotMeta;
 
 class CloneChainReader {
 public:
-    CloneChainReader(std::string_view instance_id, ResourceManager* resource_mgr)
-            : CloneChainReader(instance_id, Versionstamp::max(), nullptr, resource_mgr) {}
+    CloneChainReader(std::string_view instance_id, const InstanceSnapshotMeta* snapshot_meta)
+            : CloneChainReader(instance_id, Versionstamp::max(), nullptr, snapshot_meta) {}
     CloneChainReader(std::string_view instance_id, Versionstamp snapshot_version,
-                     ResourceManager* resource_mgr)
-            : CloneChainReader(instance_id, snapshot_version, nullptr, resource_mgr) {}
-    CloneChainReader(std::string_view instance_id, TxnKv* txn_kv, ResourceManager* resource_mgr)
-            : CloneChainReader(instance_id, Versionstamp::max(), txn_kv, resource_mgr) {}
+                     const InstanceSnapshotMeta* snapshot_meta)
+            : CloneChainReader(instance_id, snapshot_version, nullptr, snapshot_meta) {}
+    CloneChainReader(std::string_view instance_id, TxnKv* txn_kv,
+                     const InstanceSnapshotMeta* snapshot_meta)
+            : CloneChainReader(instance_id, Versionstamp::max(), txn_kv, snapshot_meta) {}
     CloneChainReader(std::string_view instance_id, Versionstamp snapshot_version, TxnKv* txn_kv,
-                     ResourceManager* resource_mgr)
-            : instance_id_(instance_id),
-              snapshot_version_(snapshot_version),
-              txn_kv_(txn_kv),
-              resource_mgr_(resource_mgr),
-              min_read_versionstamp_(Versionstamp::max()) {}
+                     const InstanceSnapshotMeta* snapshot_meta);
 
     uint64_t min_read_version() const { return min_read_versionstamp_.version(); }
     Versionstamp min_read_versionstamp() const { return min_read_versionstamp_; }
@@ -347,8 +343,8 @@ private:
     const Versionstamp snapshot_version_;
     // The txn kv to use for reading, optional.
     TxnKv* txn_kv_;
-    // The resource manager to use for reading.
-    ResourceManager* resource_mgr_;
+    // The snapshot metadata provider to resolve clone source snapshots.
+    const InstanceSnapshotMeta* snapshot_meta_;
     Versionstamp min_read_versionstamp_;
 };
 

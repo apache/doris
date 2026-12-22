@@ -48,6 +48,7 @@
 
 #include "common/defer.h"
 #include "common/stopwatch.h"
+#include "meta-service/meta_server.h"
 #include "meta-service/meta_service.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/meta_service_schema.h"
@@ -314,8 +315,8 @@ Recycler::Recycler(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(std::move(txn_kv)) {
             RecyclerThreadPoolGroup(std::move(s3_producer_pool), std::move(recycle_tablet_pool),
                                     std::move(group_recycle_function_pool));
 
-    auto resource_mgr = std::make_shared<ResourceManager>(txn_kv_);
-    txn_lazy_committer_ = std::make_shared<TxnLazyCommitter>(txn_kv_, std::move(resource_mgr));
+    snapshot_meta_ = std::make_shared<InstanceSnapshotMeta>(txn_kv_);
+    txn_lazy_committer_ = std::make_shared<TxnLazyCommitter>(txn_kv_, snapshot_meta_);
     snapshot_manager_ = create_snapshot_manager(txn_kv_);
 }
 
@@ -391,8 +392,13 @@ void Recycler::recycle_callback() {
                          << " since enable_recycler is false";
             continue;
         }
+        if (int ret = snapshot_meta_->refresh_clone_chain(instance_id); ret != 0) {
+            LOG(WARNING) << "failed to refresh clone chain before recycling, instance_id="
+                         << instance_id << " ret=" << ret;
+            continue;
+        }
         auto instance_recycler = std::make_shared<InstanceRecycler>(
-                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_);
+                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_, snapshot_meta_);
 
         if (int r = instance_recycler->init(); r != 0) {
             LOG(WARNING) << "failed to init instance recycler, instance_id=" << instance_id
@@ -507,8 +513,27 @@ int Recycler::start(brpc::Server* server) {
     initialize_azure_sdk(config::azure_log_level);
 #endif
 
+    if (int ret = snapshot_meta_->init(); ret != 0) {
+        std::string msg = "failed to init snapshot meta";
+        LOG(ERROR) << msg << " ret=" << ret;
+        std::cerr << msg << std::endl;
+        return ret;
+    }
+
+    if (config::enable_instance_update_watcher) {
+        instance_watcher_ =
+                std::make_unique<MetaServerInstanceWatcher>(txn_kv_, nullptr, snapshot_meta_);
+        int ret = instance_watcher_->start();
+        if (ret != 0) {
+            std::string msg = "failed to start instance watcher";
+            LOG(ERROR) << msg << " ret=" << ret;
+            std::cerr << msg << std::endl;
+            return ret;
+        }
+    }
+
     if (config::enable_checker) {
-        checker_ = std::make_unique<Checker>(txn_kv_);
+        checker_ = std::make_unique<Checker>(txn_kv_, snapshot_meta_);
         int ret = checker_->start();
         std::string msg;
         if (ret != 0) {
@@ -575,6 +600,9 @@ void Recycler::stop() {
     }
     if (checker_) {
         checker_->stop();
+    }
+    if (instance_watcher_) {
+        instance_watcher_->stop();
     }
     if (snapshot_data_migrator_) {
         snapshot_data_migrator_->stop();
@@ -677,9 +705,28 @@ private:
     std::unordered_set<Key, HashOfKey> schemas_without_inverted_index_;
 };
 
+namespace {
+
+std::shared_ptr<InstanceSnapshotMeta> create_initialized_snapshot_meta(
+        const std::shared_ptr<TxnKv>& txn_kv) {
+    auto snapshot_meta = std::make_shared<InstanceSnapshotMeta>(txn_kv);
+    snapshot_meta->init();
+    return snapshot_meta;
+}
+
+} // namespace
+
 InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
                                    RecyclerThreadPoolGroup thread_pool_group,
                                    std::shared_ptr<TxnLazyCommitter> txn_lazy_committer)
+        : InstanceRecycler(txn_kv, instance, std::move(thread_pool_group),
+                           std::move(txn_lazy_committer),
+                           create_initialized_snapshot_meta(txn_kv)) {}
+
+InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const InstanceInfoPB& instance,
+                                   RecyclerThreadPoolGroup thread_pool_group,
+                                   std::shared_ptr<TxnLazyCommitter> txn_lazy_committer,
+                                   std::shared_ptr<const InstanceSnapshotMeta> snapshot_meta)
         : txn_kv_(std::move(txn_kv)),
           instance_id_(instance.instance_id()),
           instance_info_(instance),
@@ -687,15 +734,10 @@ InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const Instance
           _thread_pool_group(std::move(thread_pool_group)),
           txn_lazy_committer_(std::move(txn_lazy_committer)),
           delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
-          resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
+          snapshot_meta_(std::move(snapshot_meta)) {
+    DCHECK(snapshot_meta_);
     delete_bitmap_lock_white_list_->init();
-    resource_mgr_->init();
-
     snapshot_manager_ = create_snapshot_manager(txn_kv_);
-
-    // Since the recycler's resource manager could not be notified when instance info changes,
-    // we need to refresh the instance info here to ensure the resource manager has the latest info.
-    txn_lazy_committer_->resource_manager()->refresh_instance(instance_id_, instance);
 };
 
 InstanceRecycler::~InstanceRecycler() = default;
@@ -2206,7 +2248,7 @@ int InstanceRecycler::abort_job_for_related_rowset(int64_t tablet_id, const std:
         }
         req.set_action(FinishTabletJobRequest::ABORT);
         _finish_tablet_job(&req, &res, instance_id_, txn, txn_kv_.get(),
-                           delete_bitmap_lock_white_list_.get(), resource_mgr_.get(), code, msg,
+                           delete_bitmap_lock_white_list_.get(), snapshot_meta_.get(), code, msg,
                            ss);
         if (code != MetaServiceCode::OK) {
             // These two codes mean that the job cannot be aborted anymore.
