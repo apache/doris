@@ -424,8 +424,11 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
 
                     DeleteObjectsResponse resp = getClient().deleteObjects(req);
                     if (!resp.errors().isEmpty()) {
-                        LOG.warn("{} errors returned while deleting {} objects for dir {}",
-                                resp.errors().size(), objectList.size(), absolutePath);
+                        // S3 can return HTTP 200 with per-object errors. Callers must not treat the prefix as empty.
+                        String message = "Failed to delete " + resp.errors().size() + " of " + objectList.size()
+                                + " objects in the S3 batch";
+                        LOG.warn(message);
+                        return new Status(Status.ErrCode.COMMON_ERROR, message);
                     }
                     if (LOG.isDebugEnabled()) {
                         LOG.debug("{} of {} objects deleted for dir {}",
