@@ -40,6 +40,7 @@ class ReadAheadRangeBuffer;
 } // namespace io
 
 namespace segment_v2 {
+class DenseNullBitmapView;
 class EncodingInfo;
 class PageHandle;
 
@@ -71,6 +72,10 @@ struct PageReadOptions {
     OlapReaderStatistics* stats = nullptr;
 
     const EncodingInfo* encoding_info = nullptr;
+    // Whether the owning column has a validated ADAPTIVE_DENSE_NULLS wrapper.
+    bool allow_dense_nulls = false;
+    // Optional iterator-owned output for an LZ4 bitmap decoded during validation.
+    DenseNullBitmapView* dense_null_view = nullptr;
 
     const io::IOContext io_ctx;
 
@@ -80,19 +85,7 @@ struct PageReadOptions {
     }
     PageReadOptions(const io::IOContext& ioctx) : io_ctx(ioctx) {}
 
-    PageReadOptions(const PageReadOptions& old) : io_ctx(old.io_ctx) {
-        file_reader = old.file_reader;
-        read_ahead = old.read_ahead;
-        page_pointer = old.page_pointer;
-        codec = old.codec;
-        stats = old.stats;
-        verify_checksum = old.verify_checksum;
-        use_page_cache = old.use_page_cache;
-        kept_in_memory = old.kept_in_memory;
-        type = old.type;
-        encoding_info = old.encoding_info;
-        pre_decode = old.pre_decode;
-    }
+    PageReadOptions(const PageReadOptions&) = default;
 };
 
 struct InjectionContext {

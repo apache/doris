@@ -22,10 +22,11 @@
 #include <stdint.h>
 
 #include <memory>
-#include <vector>
+#include <optional>
 
 #include "common/status.h"
 #include "core/arena.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/string_ref.h"
 #include "storage/olap_common.h"
@@ -34,7 +35,6 @@
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
-#include "util/faststring.h"
 #include "util/slice.h"
 
 namespace doris {
@@ -78,7 +78,15 @@ public:
 
     bool is_page_full() override;
 
-    Status add(const uint8_t* vals, size_t* count) override;
+    Status add(const uint8_t* vals, size_t* count) override { return add(vals, count, nullptr); }
+    Status add(const uint8_t* vals, size_t* count, const uint8_t* nulls);
+
+    std::optional<uint32_t> null_only_code() const {
+        if (_empty_word_size != 0 && !_has_real_empty) {
+            return _empty_code;
+        }
+        return std::nullopt;
+    }
 
     Status finish(OwnedSlice* slice) override;
 
@@ -96,6 +104,7 @@ public:
 
 private:
     BinaryDictPageBuilder(const PageBuilderOptions& options);
+    bool _is_dict_full() const;
 
     PageBuilderOptions _options;
     bool _finished;
@@ -118,10 +127,10 @@ private:
     phmap::flat_hash_map<Slice, uint32_t, HashOfSlice> _dictionary;
     // TODO(zc): rethink about this arena
     Arena _arena;
-    faststring _buffer;
     uint64_t _raw_data_size = 0;
 
-    bool _has_empty = false;
+    uint64_t _empty_word_size = 0;
+    bool _has_real_empty = false;
     uint32_t _empty_code = 0;
 };
 
@@ -159,7 +168,7 @@ private:
     StringRef* _dict_word_info = nullptr;
     uint32_t _num_dict_items = 0;
 
-    std::vector<int32_t> _buffer;
+    DorisVector<int32_t> _buffer;
 };
 
 } // namespace segment_v2

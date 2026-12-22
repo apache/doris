@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -125,6 +126,25 @@ public:
                          uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                          std::shared_ptr<ColumnReader>* reader);
 
+    // Resolve physical streams without constructing readers or opening pages. The
+    // segment inspector needs the same decisions even when no values are requested.
+    static Status resolve_agg_state_type(const ColumnMetaPB& meta, int be_exec_version,
+                                         FieldType* storage_type);
+    static bool has_value_stream(FieldType storage_type) {
+        return is_scalar_type(storage_type) || storage_type == FieldType::OLAP_FIELD_TYPE_VARIANT ||
+               storage_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    }
+    static Status resolve_value_encoding(const ColumnMetaPB& meta, const EncodingInfo** encoding);
+
+    // Borrowed views into ColumnMetaPB, valid only while the metadata is alive.
+    struct StreamIndexes {
+        const OrdinalIndexPB* ordinal = nullptr;
+        const ZoneMapIndexPB* zone_map = nullptr;
+        const BloomFilterIndexPB* bloom_filter = nullptr;
+    };
+    static Status resolve_indexes(const ColumnMetaPB& meta, uint64_t num_rows,
+                                  const io::FileReaderSPtr& file, StreamIndexes* indexes);
+
     static Status create_array(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                                const io::FileReaderSPtr& file_reader,
                                std::shared_ptr<ColumnReader>* reader);
@@ -134,9 +154,6 @@ public:
     static Status create_struct(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                                 uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                                 std::shared_ptr<ColumnReader>* reader);
-    static Status create_agg_state(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
-                                   uint64_t num_rows, const io::FileReaderSPtr& file_reader,
-                                   std::shared_ptr<ColumnReader>* reader);
 
     enum class DictEncodingType { UNKNOWN_DICT_ENCODING, PARTIAL_DICT_ENCODING, ALL_DICT_ENCODING };
 
@@ -170,10 +187,12 @@ public:
     // read a page from file into a page handle
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                     BlockCompressionCodec* codec,
-                     io::ReadAheadRangeBuffer* read_ahead = nullptr) const;
+                     BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead = nullptr,
+                     DenseNullBitmapView* dense_null_view = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
+
+    bool can_read_dense_nulls() const { return _can_read_dense_nulls; }
 
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
@@ -301,6 +320,7 @@ private:
     FieldType _meta_type;
     FieldType _meta_children_column_type;
     bool _meta_is_nullable;
+    bool _can_read_dense_nulls = false;
     bool _use_index_page_cache;
     int _be_exec_version = -1;
 
@@ -639,6 +659,7 @@ protected:
 
 private:
     Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const;
+
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();
@@ -669,6 +690,7 @@ private:
     bool _is_all_dict_encoding = false;
 
     std::unique_ptr<StringRef[]> _dict_word_info;
+    std::optional<uint32_t> _null_only_code;
 
     bool _enable_prefetch {false};
     std::unique_ptr<SegmentPrefetcher> _prefetcher;

@@ -36,6 +36,7 @@
 #include "common/status.h" // for Status
 #include "core/column/column.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/bloom_filter/bloom_filter.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
@@ -75,6 +76,7 @@ struct ColumnWriterOptions {
     // store compressed page only when space saving is above the threshold.
     // space saving = 1 - compressed_size / uncompressed_size
     double compression_min_space_saving = 0.1;
+    bool enable_dense_nullmap = false;
     bool need_zone_map = false;
     bool need_bloom_filter = false;
     bool is_ngram_bf_index = false;
@@ -122,6 +124,7 @@ struct ColumnWriterOptions {
 
 class EncodingInfo;
 class NullBitmapBuilder;
+struct DenseNullMapBuilder;
 class OrdinalIndexWriter;
 class PageBuilder;
 class BloomFilterIndexWriter;
@@ -168,6 +171,10 @@ public:
     virtual Status append_nulls(size_t num_rows) = 0;
 
     virtual Status finish_current_page() = 0;
+
+    // Seal any open adaptive page in memory before final disk admission
+    // checks. Unlike finish(), this never writes child columns or metadata to disk.
+    virtual Status seal_dense_pages() { return Status::OK(); }
 
     virtual uint64_t estimate_buffer_size() = 0;
 
@@ -220,7 +227,8 @@ public:
 // Writes scalar values and the offset/null streams of the composite writers. append cuts a
 // batch into its NULL runs, written to the null bitmap (append_nulls), and its value runs,
 // each converted to its storage cells (append_values) and written to the data pages and
-// every index (append_data).
+// every index (append_data). Adaptive dense NULL pages instead keep a value slot per row
+// (zero or empty Slice at NULLs) and split runs only for indexes, never for the value encoder.
 class ScalarColumnWriter : public ColumnWriter {
 public:
     ScalarColumnWriter(const ColumnWriterOptions& opts, TabletColumnPtr column,
@@ -235,6 +243,10 @@ public:
     Status append_nulls(size_t num_rows) override;
 
     Status finish_current_page() override;
+
+    Status seal_dense_pages() override {
+        return _dense_nulls ? finish_current_page() : Status::OK();
+    }
 
     uint64_t estimate_buffer_size() override;
 
@@ -284,6 +296,21 @@ private:
     // NullMapColumnWriter feeds a null map's flags, which are its TINYINT cells, directly.
     Status append_data(const uint8_t* cells, size_t num_rows);
 
+    Status _append_dense(const IColumn* values, size_t row_pos, const uint8_t* null_map,
+                         size_t num_rows, size_t* consumed);
+    Status _append_dense_prepared(const uint8_t* cells, const uint8_t* flags, size_t n,
+                                  size_t valid, bool flags_in_place);
+    const uint8_t* _prepare_dense_cells(const IColumn* values, size_t row_pos, const uint8_t* map,
+                                        size_t n, size_t valid, uint8_t* dst);
+    Status _append_compact(const IColumn* values, size_t row_pos, const uint8_t* null_map,
+                           size_t num_rows, size_t* consumed);
+    Status _append_null_indexes(size_t num_rows);
+    Status _append_value_indexes(const uint8_t* data, size_t num_rows);
+    Status _append_dense_indexes(const uint8_t* data, const uint8_t* flags, size_t rows,
+                                 size_t null_count);
+    uint64_t _estimate_dense_buffer_size() const;
+    size_t _dense_buffer_size() const;
+
     void _reserve_null_bitmap(const uint8_t* null_map, size_t num_rows);
 
     // The StorageLayout the values are stored through: the column's own type, or what an
@@ -295,6 +322,10 @@ private:
     std::unique_ptr<PageBuilder> _page_builder;
 
     std::unique_ptr<NullBitmapBuilder> _null_bitmap_builder;
+    std::unique_ptr<DenseNullMapBuilder> _dense_nulls;
+    // Current page mode for an adaptive column: starts true,
+    // falls back to compact RLE after a page with >80% NULLs, and recovers at <=60%.
+    bool _use_dense_page = false;
 
     ColumnWriterOptions _opts;
 
@@ -302,26 +333,27 @@ private:
 
     ordinal_t _next_rowid = 0;
 
-    // All Pages will be organized into a linked list
     struct Page {
         // the data vector may contain:
         //     1. one OwnedSlice if the page body is compressed
         //     2. one OwnedSlice if the page body is not compressed and doesn't have nullmap
         //     3. two OwnedSlice if the page body is not compressed and has nullmap
         // use vector for easier management for lifetime of OwnedSlice
-        std::vector<OwnedSlice> data;
+        DorisVector<OwnedSlice> data;
         PageFooterPB footer;
     };
 
-    void _push_back_page(std::unique_ptr<Page> page) {
-        for (auto& data_slice : page->data) {
-            _data_size += data_slice.slice().size;
-        }
-        // estimate (page footer + footer size + checksum) took 20 bytes
-        _data_size += 20;
-        // add page to pages' tail
-        _pages.emplace_back(std::move(page));
-    }
+    // Estimate of the page footer, footer size and checksum.
+    static constexpr size_t kEstimatedPageOverhead = 20;
+    // Adaptive per-page fallback hysteresis:
+    // switch dense -> compact when NULLs > 80% (4/5), recover compact -> dense at <= 60% (3/5).
+    static constexpr size_t kDenseToCompactNullNumerator = 4;
+    static constexpr size_t kCompactToDenseNullNumerator = 3;
+    static constexpr size_t kAdaptiveNullDenominator = 5;
+    static constexpr size_t kDenseChunkRows = 4096;
+
+    void _push_back_page(std::unique_ptr<Page> page);
+    void _clear_pages();
 
     Status _write_data_page(Page* page);
 
@@ -335,7 +367,7 @@ private:
     uint64_t _total_compressed_data_pages_size {0};
 
     // cached generated pages,
-    std::vector<std::unique_ptr<Page>> _pages;
+    DorisVector<std::unique_ptr<Page>> _pages;
     ordinal_t _first_rowid = 0;
 
     BlockCompressionCodec* _compress_codec;
@@ -402,6 +434,7 @@ public:
     }
 
     Status finish_current_page() override;
+    Status seal_dense_pages() override;
 
     Status write_zone_map() override {
         if (_opts.need_zone_map) {
@@ -471,6 +504,7 @@ public:
     Status append_nulls(size_t num_rows) override;
 
     Status finish_current_page() override;
+    Status seal_dense_pages() override;
 
     Status write_zone_map() override {
         if (_opts.need_zone_map) {
@@ -554,6 +588,7 @@ public:
     }
 
     Status finish_current_page() override;
+    Status seal_dense_pages() override;
 
     Status write_zone_map() override {
         if (_opts.need_zone_map) {

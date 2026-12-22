@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -47,6 +48,7 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/storage_field_type.h"
 #include "core/decimal12.h"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -72,6 +74,7 @@
 #include "storage/segment/binary_dict_page.h" // for BinaryDictPageDecoder
 #include "storage/segment/binary_plain_page.h"
 #include "storage/segment/column_meta_accessor.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h" // for EncodingInfo
 #include "storage/segment/page_decoder.h"
 #include "storage/segment/page_handle.h" // for PageHandle
@@ -457,38 +460,29 @@ Status ColumnReader::create_struct(const ColumnReaderOptions& opts, const Column
     return Status::OK();
 }
 
-Status ColumnReader::create_agg_state(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
-                                      uint64_t num_rows, const io::FileReaderSPtr& file_reader,
-                                      std::shared_ptr<ColumnReader>* reader) {
-    if (!meta.has_function_name()) { // meet old version ColumnMetaPB
-        std::shared_ptr<ColumnReader> reader_local(
-                new ColumnReader(opts, meta, num_rows, file_reader));
-        RETURN_IF_ERROR(reader_local->init(&meta));
-        *reader = std::move(reader_local);
+Status ColumnReader::resolve_agg_state_type(const ColumnMetaPB& meta, int be_exec_version,
+                                            FieldType* storage_type) {
+    // Older segments have no function signature and store the state as bytes.
+    if (!meta.has_function_name()) {
+        *storage_type = FieldType::OLAP_FIELD_TYPE_AGG_STATE;
         return Status::OK();
     }
 
     auto data_type = DataTypeFactory::instance().create_data_type(meta);
     const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
-    agg_state_type->check_function_compatibility(opts.be_exec_version);
+    agg_state_type->check_function_compatibility(be_exec_version);
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();
 
     if (read_as_string(type)) {
-        std::shared_ptr<ColumnReader> reader_local(
-                new ColumnReader(opts, meta, num_rows, file_reader));
-        RETURN_IF_ERROR(reader_local->init(&meta));
-        *reader = std::move(reader_local);
-        return Status::OK();
-    } else if (type == PrimitiveType::TYPE_MAP) {
-        return create_map(opts, meta, file_reader, reader);
-    } else if (type == PrimitiveType::TYPE_ARRAY) {
-        return create_array(opts, meta, file_reader, reader);
-    } else if (type == PrimitiveType::TYPE_STRUCT) {
-        return create_struct(opts, meta, num_rows, file_reader, reader);
+        *storage_type = FieldType::OLAP_FIELD_TYPE_AGG_STATE;
+    } else if (type == PrimitiveType::TYPE_MAP || type == PrimitiveType::TYPE_ARRAY ||
+               type == PrimitiveType::TYPE_STRUCT) {
+        *storage_type = primitive_type_to_storage_field_type(type);
+    } else {
+        return Status::InternalError("Not supported type: {}, serialized type: {}",
+                                     agg_state_type->get_name(), int(type));
     }
-
-    return Status::InternalError("Not supported type: {}, serialized type: {}",
-                                 agg_state_type->get_name(), int(type));
+    return Status::OK();
 }
 
 bool ColumnReader::is_compaction_reader_type(ReaderType type) {
@@ -502,39 +496,29 @@ bool ColumnReader::is_compaction_reader_type(ReaderType type) {
 Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                             uint64_t num_rows, const io::FileReaderSPtr& file_reader,
                             std::shared_ptr<ColumnReader>* reader) {
-    if (is_scalar_type((FieldType)meta.type())) {
+    auto type = static_cast<FieldType>(meta.type());
+    // A state like array_agg(INT NULL) has the same physical children as an ARRAY.
+    if (type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
+        RETURN_IF_ERROR(resolve_agg_state_type(meta, opts.be_exec_version, &type));
+    }
+    // VARIANT reads the root and scalar aggregate states read the serialized bytes.
+    if (has_value_stream(type)) {
         std::shared_ptr<ColumnReader> reader_local(
                 new ColumnReader(opts, meta, num_rows, file_reader));
         RETURN_IF_ERROR(reader_local->init(&meta));
         *reader = std::move(reader_local);
         return Status::OK();
-    } else {
-        auto type = (FieldType)meta.type();
-        switch (type) {
-        case FieldType::OLAP_FIELD_TYPE_AGG_STATE: {
-            return create_agg_state(opts, meta, num_rows, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_STRUCT: {
-            return create_struct(opts, meta, num_rows, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_ARRAY: {
-            return create_array(opts, meta, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_MAP: {
-            return create_map(opts, meta, file_reader, reader);
-        }
-        case FieldType::OLAP_FIELD_TYPE_VARIANT: {
-            // Read variant only root data using a single ColumnReader
-            std::shared_ptr<ColumnReader> reader_local(
-                    new ColumnReader(opts, meta, num_rows, file_reader));
-            RETURN_IF_ERROR(reader_local->init(&meta));
-            *reader = std::move(reader_local);
-            return Status::OK();
-        }
-        default:
-            return Status::NotSupported("unsupported type for ColumnReader: {}",
-                                        std::to_string(int(type)));
-        }
+    }
+    switch (type) {
+    case FieldType::OLAP_FIELD_TYPE_STRUCT:
+        return create_struct(opts, meta, num_rows, file_reader, reader);
+    case FieldType::OLAP_FIELD_TYPE_ARRAY:
+        return create_array(opts, meta, file_reader, reader);
+    case FieldType::OLAP_FIELD_TYPE_MAP:
+        return create_map(opts, meta, file_reader, reader);
+    default:
+        return Status::NotSupported("unsupported type for ColumnReader: {}",
+                                    std::to_string(int(type)));
     }
 }
 
@@ -637,6 +621,58 @@ void ColumnReader::check_data_by_zone_map_for_test(const MutableColumnPtr& dst) 
 }
 #endif
 
+Status ColumnReader::resolve_value_encoding(const ColumnMetaPB& meta,
+                                            const EncodingInfo** encoding) {
+    const auto type = static_cast<FieldType>(meta.type());
+    if (type == FieldType::OLAP_FIELD_TYPE_NONE || type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
+        return Status::NotSupported("unsupported typeinfo, type={}", meta.type());
+    }
+    // The wrapper keeps legacy readers out. The page flag still chooses the NULL
+    // layout, so even compact fallback pages need the wrapped value codec.
+    auto value_encoding = meta.encoding();
+    if (value_encoding == ADAPTIVE_DENSE_NULLS) {
+        value_encoding = meta.value_encoding();
+        // A missing codec defaults to UNKNOWN_ENCODING, which cannot decode any page.
+        if (!meta.is_nullable() || !supports_dense_nulls(type, value_encoding)) {
+            return Status::Corruption(
+                    "Invalid ADAPTIVE_DENSE_NULLS column: type={}, nullable={}, "
+                    "value_encoding={}",
+                    type, meta.is_nullable(), EncodingTypePB_Name(value_encoding));
+        }
+    }
+    return EncodingInfo::get(type, value_encoding, encoding);
+}
+
+Status ColumnReader::resolve_indexes(const ColumnMetaPB& meta, uint64_t num_rows,
+                                     const io::FileReaderSPtr& file, StreamIndexes* indexes) {
+    *indexes = {};
+    for (const auto& index : meta.indexes()) {
+        switch (index.type()) {
+        case BITMAP_INDEX:
+        case NESTED_OFFSETS_INDEX:
+            break;
+        case ORDINAL_INDEX:
+            indexes->ordinal = &index.ordinal_index();
+            break;
+        case ZONE_MAP_INDEX:
+            indexes->zone_map = &index.zone_map_index();
+            break;
+        case BLOOM_FILTER_INDEX:
+            indexes->bloom_filter = &index.bloom_filter_index();
+            break;
+        default:
+            return Status::Corruption("Bad file {}: invalid column index type {}",
+                                      file->path().native(), index.type());
+        }
+    }
+    // Empty array item streams have no pages and may omit the ordinal index.
+    if (indexes->ordinal == nullptr && num_rows != 0) {
+        return Status::Corruption("Bad file {}: missing ordinal index for column {}",
+                                  file->path().native(), meta.column_id());
+    }
+    return Status::OK();
+}
+
 Status ColumnReader::init(const ColumnMetaPB* meta) {
     _type = (FieldType)meta->type();
 
@@ -644,46 +680,25 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
         _be_exec_version = meta->be_exec_version();
     }
 
-    if (_type == FieldType::OLAP_FIELD_TYPE_NONE || _type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
-        return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
-    }
-    RETURN_IF_ERROR(EncodingInfo::get(_type, meta->encoding(), &_encoding_info));
+    _can_read_dense_nulls = meta->encoding() == ADAPTIVE_DENSE_NULLS;
+    RETURN_IF_ERROR(resolve_value_encoding(*meta, &_encoding_info));
 
-    for (int i = 0; i < meta->indexes_size(); i++) {
-        const auto& index_meta = meta->indexes(i);
-        switch (index_meta.type()) {
-        case BITMAP_INDEX:
-            break;
-        case ORDINAL_INDEX:
-            _ordinal_index.reset(
-                    new OrdinalIndexReader(_file_reader, _num_rows, index_meta.ordinal_index()));
-            break;
-        case ZONE_MAP_INDEX:
-            _segment_zone_map =
-                    std::make_unique<ZoneMapPB>(index_meta.zone_map_index().segment_zone_map());
-            _zone_map_index.reset(new ZoneMapIndexReader(
-                    _file_reader, index_meta.zone_map_index().page_zone_maps()));
-            break;
-        case BLOOM_FILTER_INDEX:
-            _bloom_filter_index.reset(
-                    new BloomFilterIndexReader(_file_reader, index_meta.bloom_filter_index()));
-            break;
-        case NESTED_OFFSETS_INDEX:
-            break;
-        default:
-            return Status::Corruption("Bad file {}: invalid column index type {}",
-                                      _file_reader->path().native(), index_meta.type());
-        }
+    StreamIndexes indexes;
+    RETURN_IF_ERROR(resolve_indexes(*meta, _num_rows, _file_reader, &indexes));
+    if (indexes.ordinal) {
+        _ordinal_index =
+                std::make_unique<OrdinalIndexReader>(_file_reader, _num_rows, *indexes.ordinal);
+    }
+    if (indexes.zone_map) {
+        _segment_zone_map = std::make_unique<ZoneMapPB>(indexes.zone_map->segment_zone_map());
+        _zone_map_index = std::make_unique<ZoneMapIndexReader>(_file_reader,
+                                                               indexes.zone_map->page_zone_maps());
+    }
+    if (indexes.bloom_filter) {
+        _bloom_filter_index =
+                std::make_shared<BloomFilterIndexReader>(_file_reader, *indexes.bloom_filter);
     }
     update_metadata_size();
-
-    // ArrayColumnWriter writes a single empty array and flushes. In this scenario,
-    // the item writer doesn't write any data and the corresponding ordinal index is empty.
-    if (_ordinal_index == nullptr && !is_empty()) {
-        return Status::Corruption("Bad file {}: missing ordinal index for column {}",
-                                  _file_reader->path().native(), meta->column_id());
-    }
-
     return Status::OK();
 }
 
@@ -735,8 +750,8 @@ Status ConstantColumnReader::new_index_iterator(
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                               BlockCompressionCodec* codec,
-                               io::ReadAheadRangeBuffer* read_ahead) const {
+                               BlockCompressionCodec* codec, io::ReadAheadRangeBuffer* read_ahead,
+                               DenseNullBitmapView* dense_null_view) const {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().column_reader_read_page);
     iter_opts.sanity_check();
     PageReadOptions opts(iter_opts.io_ctx);
@@ -749,6 +764,8 @@ Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const Pag
     opts.codec = codec;
     opts.stats = iter_opts.stats;
     opts.encoding_info = _encoding_info;
+    opts.allow_dense_nulls = _can_read_dense_nulls;
+    opts.dense_null_view = dense_null_view;
     opts.read_ahead = read_ahead;
 
     return PageIO::read_and_decompress_page(opts, handle, page_body, footer);
@@ -2975,76 +2992,12 @@ Status FileColumnIterator::seek_to_page_start() {
 }
 
 Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const {
-    if (page->offset_in_page == offset_in_page) {
-        // fast path, do nothing
-        return Status::OK();
-    }
-
-    if (page->has_null) {
-        // Commit the bitmap cursor only after the data decoder has also reached the target.
-        auto null_decoder = page->null_decoder;
-        ordinal_t offset_in_data = 0;
-        ordinal_t skips = offset_in_page;
-
-        if (offset_in_page > page->offset_in_page) {
-            // forward, reuse null bitmap
-            skips = offset_in_page - page->offset_in_page;
-            offset_in_data = page->data_decoder->current_index();
-        } else {
-            // rewind null bitmap, and
-            null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
-                                            cast_set<int>(page->null_bitmap.size), 1);
-        }
-
-        size_t skip_nulls = 0;
-        RETURN_IF_CATCH_EXCEPTION({
-            if (!null_decoder.SkipAndCount(skips, &skip_nulls)) [[unlikely]] {
-                return Status::Corruption("Truncated null bitmap while seeking to position {}",
-                                          offset_in_page);
-            }
-        });
-        RETURN_IF_ERROR(
-                page->data_decoder->seek_to_position_in_page(offset_in_data + skips - skip_nulls));
-        page->null_decoder = null_decoder;
-    } else {
-        RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(offset_in_page));
-    }
-
-    page->offset_in_page = offset_in_page;
-    return Status::OK();
+    return page->seek(offset_in_page, read_null_map_only());
 }
 
 Status FileColumnIterator::next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) {
     return _reader->next_batch_of_zone_map(n, dst);
 }
-
-namespace {
-
-// Runs `decode`, a page decoder call that appends values to the column it is given. The decoders
-// append to the column of the type, as ScalarColumnWriter::append peels the Nullable off before
-// the values reach a page, so a Nullable dst lends them its nested column and the rows they
-// append are marked not NULL here. A dictionary page decoder may replace the column it appends to
-// (a ColumnDictI32 becomes a ColumnString when a page falls back to plain encoding), and the
-// replacement goes back into dst.
-template <typename Decode>
-Status decode_values(MutableColumnPtr& dst, const Decode& decode) {
-    if (!is_column_nullable(*dst)) {
-        return decode(dst);
-    }
-    auto& nullable = static_cast<ColumnNullable&>(*dst);
-    MutableColumnPtr nested = nullable.get_nested_column_ptr();
-    const IColumn* const lent = nested.get();
-    const size_t rows = lent->size();
-    Status st = decode(nested);
-    nullable.push_false_to_nullmap(nested->size() - rows);
-    if (nested.get() != lent) {
-        ColumnPtr replacement = std::move(nested);
-        nullable.change_nested_column(replacement);
-    }
-    return st;
-}
-
-} // namespace
 
 Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     if (!need_to_read()) {
@@ -3060,7 +3013,6 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
                    << " in NULL_MAP_ONLY mode, reading only null map.";
         DORIS_CHECK(is_column_nullable(*dst));
         auto& nullable_col = assert_cast<ColumnNullable&>(*dst);
-        auto& null_map_data = nullable_col.get_null_map_data();
 
         size_t remaining = *n;
         *has_null = false;
@@ -3073,29 +3025,9 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
                 }
             }
 
-            size_t nrows_in_page = std::min(remaining, _page.remaining());
-            size_t nrows_to_read = nrows_in_page;
-            if (_page.has_null) {
-                while (nrows_to_read > 0) {
-                    bool is_null = false;
-                    size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
-                    const size_t cur_size = null_map_data.size();
-                    null_map_data.resize(cur_size + this_run);
-                    memset(null_map_data.data() + cur_size, is_null ? 1 : 0, this_run);
-                    if (is_null) {
-                        *has_null = true;
-                    }
-                    nrows_to_read -= this_run;
-                    _page.offset_in_page += this_run;
-                    _current_ordinal += this_run;
-                }
-            } else {
-                const size_t cur_size = null_map_data.size();
-                null_map_data.resize(cur_size + nrows_to_read);
-                memset(null_map_data.data() + cur_size, 0, nrows_to_read);
-                _page.offset_in_page += nrows_to_read;
-                _current_ordinal += nrows_to_read;
-            }
+            const size_t nrows_in_page = std::min(remaining, _page.remaining());
+            RETURN_IF_ERROR(_page.read_batch(nrows_in_page, dst, has_null, true));
+            _current_ordinal += nrows_in_page;
             remaining -= nrows_in_page;
         }
         *n -= remaining;
@@ -3116,43 +3048,9 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
             }
         }
 
-        // number of rows to be read from this page
-        size_t nrows_in_page = std::min(remaining, _page.remaining());
-        size_t nrows_to_read = nrows_in_page;
-        if (_page.has_null) {
-            while (nrows_to_read > 0) {
-                bool is_null = false;
-                size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
-                // we use num_rows only for CHECK
-                size_t num_rows = this_run;
-                if (!is_null) {
-                    RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                        return _page.data_decoder->next_batch(&num_rows, values);
-                    }));
-                    DCHECK_EQ(this_run, num_rows);
-                } else {
-                    *has_null = true;
-                    auto* null_col = check_and_get_column<ColumnNullable>(dst.get());
-                    if (null_col != nullptr) {
-                        null_col->insert_many_defaults(this_run);
-                    } else {
-                        return Status::InternalError("unexpected column type in column reader");
-                    }
-                }
-
-                nrows_to_read -= this_run;
-                _page.offset_in_page += this_run;
-                _current_ordinal += this_run;
-            }
-        } else {
-            RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->next_batch(&nrows_to_read, values);
-            }));
-            DCHECK_EQ(nrows_to_read, nrows_in_page);
-
-            _page.offset_in_page += nrows_to_read;
-            _current_ordinal += nrows_to_read;
-        }
+        const size_t nrows_in_page = std::min(remaining, _page.remaining());
+        RETURN_IF_ERROR(_page.read_batch(nrows_in_page, dst, has_null, false));
+        _current_ordinal += nrows_in_page;
         remaining -= nrows_in_page;
     }
     *n -= remaining;
@@ -3186,62 +3084,15 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
 
         size_t remaining = count;
         size_t total_read_count = 0;
-        size_t nrows_to_read = 0;
         while (remaining > 0) {
             RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
-
-            nrows_to_read = std::min(remaining, _page.remaining());
-
-            if (_page.has_null) {
-                size_t already_read = 0;
-                while ((nrows_to_read - already_read) > 0) {
-                    bool is_null = false;
-                    size_t this_run = std::min(nrows_to_read - already_read, _page.remaining());
-                    if (UNLIKELY(this_run == 0)) {
-                        break;
-                    }
-                    this_run = _page.null_decoder.GetNextRun(&is_null, this_run);
-
-                    size_t offset = total_read_count + already_read;
-                    size_t this_read_count = 0;
-                    rowid_t current_ordinal_in_page =
-                            cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                    for (size_t i = 0; i < this_run; ++i) {
-                        if (rowids[offset + i] - current_ordinal_in_page >= this_run) {
-                            break;
-                        }
-                        this_read_count++;
-                    }
-
-                    if (this_read_count > 0) {
-                        memset(null_map_data.data() + base_size + offset, is_null ? 1 : 0,
-                               this_read_count);
-                    }
-
-                    already_read += this_read_count;
-                    _page.offset_in_page += this_run;
-                }
-
-                nrows_to_read = already_read;
-                total_read_count += nrows_to_read;
-                remaining -= nrows_to_read;
-            } else {
-                rowid_t current_ordinal_in_page =
-                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                size_t rows_in_current_page = 0;
-                for (size_t i = 0; i < nrows_to_read; ++i) {
-                    if (rowids[total_read_count + i] - current_ordinal_in_page >= nrows_to_read) {
-                        break;
-                    }
-                    ++rows_in_current_page;
-                }
-                DCHECK_GT(rows_in_current_page, 0);
-                memset(null_map_data.data() + base_size + total_read_count, 0,
-                       rows_in_current_page);
-                _page.offset_in_page += rows_in_current_page;
-                total_read_count += rows_in_current_page;
-                remaining -= rows_in_current_page;
-            }
+            size_t nrows_to_read = remaining;
+            RETURN_IF_ERROR(
+                    _page.read_by_rowids(rowids + total_read_count, &nrows_to_read, dst,
+                                         null_map_data.data() + base_size + total_read_count));
+            _current_ordinal = _page.first_ordinal + _page.offset_in_page;
+            total_read_count += nrows_to_read;
+            remaining -= nrows_to_read;
         }
 
         null_map_data.resize(base_size + total_read_count);
@@ -3251,80 +3102,14 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
 
     size_t remaining = count;
     size_t total_read_count = 0;
-    size_t nrows_to_read = 0;
     while (remaining > 0) {
         RETURN_IF_ERROR(seek_to_ordinal(rowids[total_read_count]));
-
-        // number of rows to be read from this page
-        nrows_to_read = std::min(remaining, _page.remaining());
-
-        if (_page.has_null) {
-            size_t already_read = 0;
-            while ((nrows_to_read - already_read) > 0) {
-                bool is_null = false;
-                size_t this_run = std::min(nrows_to_read - already_read, _page.remaining());
-                if (UNLIKELY(this_run == 0)) {
-                    break;
-                }
-                this_run = _page.null_decoder.GetNextRun(&is_null, this_run);
-                size_t offset = total_read_count + already_read;
-                size_t this_read_count = 0;
-                rowid_t current_ordinal_in_page =
-                        cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
-                for (size_t i = 0; i < this_run; ++i) {
-                    if (rowids[offset + i] - current_ordinal_in_page >= this_run) {
-                        break;
-                    }
-                    this_read_count++;
-                }
-
-                auto origin_index = _page.data_decoder->current_index();
-                if (this_read_count > 0) {
-                    if (is_null) {
-                        auto* null_col = check_and_get_column<ColumnNullable>(dst.get());
-                        if (UNLIKELY(null_col == nullptr)) {
-                            return Status::InternalError("unexpected column type in column reader");
-                        }
-
-                        null_col->insert_many_defaults(this_read_count);
-                    } else {
-                        size_t read_count = this_read_count;
-
-                        // ordinal in nullable columns' data buffer maybe be not continuously(the data doesn't contain null value),
-                        // so we need use `page_start_off_in_decoder` to calculate the actual offset in `data_decoder`
-                        size_t page_start_off_in_decoder =
-                                _page.first_ordinal + _page.offset_in_page - origin_index;
-                        RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                            return _page.data_decoder->read_by_rowids(&rowids[offset],
-                                                                      page_start_off_in_decoder,
-                                                                      &read_count, values);
-                        }));
-                        DCHECK_EQ(read_count, this_read_count);
-                    }
-                }
-
-                if (!is_null) {
-                    RETURN_IF_ERROR(
-                            _page.data_decoder->seek_to_position_in_page(origin_index + this_run));
-                }
-
-                already_read += this_read_count;
-                _page.offset_in_page += this_run;
-                DCHECK(_page.offset_in_page <= _page.num_rows);
-            }
-
-            nrows_to_read = already_read;
-            total_read_count += nrows_to_read;
-            remaining -= nrows_to_read;
-        } else {
-            RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->read_by_rowids(
-                        &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
-            }));
-            _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
-            total_read_count += nrows_to_read;
-            remaining -= nrows_to_read;
-        }
+        size_t nrows_to_read = remaining;
+        RETURN_IF_ERROR(
+                _page.read_by_rowids(rowids + total_read_count, &nrows_to_read, dst, nullptr));
+        _current_ordinal = _page.first_ordinal + _page.offset_in_page;
+        total_read_count += nrows_to_read;
+        remaining -= nrows_to_read;
     }
     return Status::OK();
 }
@@ -3351,9 +3136,16 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
     _opts.type = DATA_PAGE;
     PageDecoderOptions decoder_opts;
     decoder_opts.only_read_offsets = _opts.only_read_offsets;
+    DenseNullBitmapView bitmap;
+    auto* prepared = _reader->can_read_dense_nulls() ? &bitmap : nullptr;
     auto read_page = [&](const ColumnIteratorOptions& options, io::ReadAheadRangeBuffer* source) {
+        if (prepared) {
+            // Retire the old page before reusing its decompression buffer.
+            _page.data_decoder.reset();
+            bitmap = std::move(_page.dense_null_view);
+        }
         return _reader->read_page(options, iter.page(), &handle, &page_body, &footer,
-                                  _compress_codec, source);
+                                  _compress_codec, source, prepared);
     };
     auto retry_original = [&](const Status& status) {
         if (!context.retry_on_error) {
@@ -3384,13 +3176,13 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
 
     st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                             _reader->encoding_info(), iter.page(), iter.page_index(), &_page,
-                            decoder_opts);
+                            decoder_opts, prepared);
     if (!st.ok() && context.retry_on_error) {
         st = retry_original(st);
         if (st.ok()) {
             st = ParsedPage::create(std::move(handle), page_body, footer.data_page_footer(),
                                     _reader->encoding_info(), iter.page(), iter.page_index(),
-                                    &_page, decoder_opts);
+                                    &_page, decoder_opts, prepared);
         }
     }
     if (!st.ok()) {
@@ -3440,6 +3232,17 @@ Status FileColumnIterator::_read_dict_data() {
 
     _dict_word_info.reset(new StringRef[_dict_decoder->count()]);
     RETURN_IF_ERROR(_dict_decoder->get_dict_word_info(_dict_word_info.get()));
+    const auto& footer = dict_footer.dict_page_footer();
+    // A bad marker must not exclude a real word or split the dictionary out of bounds.
+    if (footer.has_null_only_code()) {
+        const auto code = footer.null_only_code();
+        if (!_reader->can_read_dense_nulls() || code >= _dict_decoder->count() ||
+            _dict_word_info[code].size != 0) {
+            return Status::Corruption("Invalid NULL-only dictionary code {} in {}", code,
+                                      _opts.file_reader->path().native());
+        }
+        _null_only_code = code;
+    }
     return Status::OK();
 }
 
@@ -3474,7 +3277,13 @@ Status FileColumnIterator::get_row_ranges_by_dict(const AndBlockColumnPredicate*
         CHECK_NOTNULL(_dict_decoder);
     }
 
-    if (!col_predicates->evaluate_and(_dict_word_info.get(), _dict_decoder->count())) {
+    // For ['a', NULL, 'b'], the empty word must not satisfy NOT IN ('a', 'b').
+    // Keep the original codebook for decoding and check both real-word ranges.
+    const auto* words = _dict_word_info.get();
+    const size_t count = _dict_decoder->count();
+    const size_t split = _null_only_code ? *_null_only_code : count;
+    if (!col_predicates->evaluate_and(words, split) &&
+        (split == count || !col_predicates->evaluate_and(words + split + 1, count - split - 1))) {
         row_ranges->clear();
     }
     return Status::OK();

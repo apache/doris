@@ -21,6 +21,8 @@
 #include <gen_cpp/segment_v2.pb.h>
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <ostream>
 #include <utility>
 
@@ -34,6 +36,7 @@
 #include "storage/segment/binary_plain_page_v3.h"
 #include "storage/segment/bitshuffle_page.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/segment/page_gather_scratch.h"
 #include "util/coding.h"
 #include "util/slice.h" // for Slice
 
@@ -58,10 +61,11 @@ Status BinaryDictPageBuilder::init() {
             &data_page_builder_ptr, _options));
     _data_page_builder.reset(data_page_builder_ptr);
     PageBuilderOptions dict_builder_options;
-    // here the binary plain page is used to store the dictionary items so
-    // the data page size is set to the same as the dict page size
+    // Keep the reservation hint, but enforce the cutoff in _is_dict_full().
+    // The plain builder cannot tell a NULL placeholder from a real empty word
+    // and would refuse the next distinct word before we can make that decision.
     dict_builder_options.data_page_size = _options.dict_page_size;
-    dict_builder_options.dict_page_size = _options.dict_page_size;
+    dict_builder_options.dict_page_size = std::numeric_limits<size_t>::max();
     dict_builder_options.is_dict_page = true;
 
     const EncodingInfo* encoding_info;
@@ -71,17 +75,20 @@ Status BinaryDictPageBuilder::init() {
     return reset();
 }
 
-bool BinaryDictPageBuilder::is_page_full() {
-    if (_data_page_builder->is_page_full()) {
-        return true;
-    }
-    if (_encoding_type == DICT_ENCODING && _dict_builder->is_page_full()) {
-        return true;
-    }
-    return false;
+bool BinaryDictPageBuilder::_is_dict_full() const {
+    // A 4096-byte dictionary plus a NULL-only offset must not force every
+    // subsequent page to plain. Disk admission still counts the physical bytes.
+    const auto placeholder = _has_real_empty ? 0 : _empty_word_size;
+    return _options.dict_page_size != 0 &&
+           _dict_builder->size() - placeholder > _options.dict_page_size;
 }
 
-Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
+bool BinaryDictPageBuilder::is_page_full() {
+    return _data_page_builder->is_page_full() ||
+           (_encoding_type == DICT_ENCODING && _is_dict_full());
+}
+
+Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count, const uint8_t* nulls) {
     if (_encoding_type == DICT_ENCODING) {
         DCHECK(!_finished);
         DCHECK_GT(*count, 0);
@@ -96,7 +103,7 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
                 break;
             }
 
-            if (src->empty() && _has_empty) {
+            if (src->empty() && _empty_word_size != 0) {
                 value_code = _empty_code;
             } else if (auto iter = _dictionary.find(*src); iter != _dictionary.end()) {
                 value_code = iter->second;
@@ -111,16 +118,15 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
                     dict_item.relocate(item_mem);
                 }
                 value_code = cast_set<uint32_t>(_dictionary.size());
+                // Measure the empty word once: its offset or length depends on the codec.
+                const auto before = src->empty() ? _dict_builder->size() : 0;
                 size_t add_count = 1;
                 RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
                                                    &add_count));
-                if (add_count == 0) {
-                    // current dict page is full, stop processing remaining inputs
-                    break;
-                }
+                DCHECK_EQ(add_count, 1);
                 _dictionary.emplace(dict_item, value_code);
                 if (src->empty()) {
-                    _has_empty = true;
+                    _empty_word_size = _dict_builder->size() - before;
                     _empty_code = value_code;
                 }
             }
@@ -130,6 +136,11 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count) {
             if (add_count == 0) {
                 // current data page is full, stop processing remaining inputs
                 break;
+            }
+            // NULL and '' share one code. A real empty word on any page (including
+            // a later compact page) makes that code eligible for dictionary pruning.
+            if (src->empty() && (!nulls || !nulls[i])) {
+                _has_real_empty = true;
             }
             // Track raw data size: the original string size
             _raw_data_size += src->size;
@@ -160,11 +171,14 @@ Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
 
     OwnedSlice data_slice;
     RETURN_IF_ERROR(_data_page_builder->finish(&data_slice));
-    // TODO(gaodayue) separate page header and content to avoid this copy
-    RETURN_IF_CATCH_EXCEPTION(
-            { _buffer.append(data_slice.slice().data, data_slice.slice().size); });
-    encode_fixed32_le(&_buffer[0], _encoding_type);
-    *slice = _buffer.build();
+    // The outer page is assembled only once, after the encoded length is known.
+    // Allocate it directly rather than retaining a full data_page_size per queued page.
+    RETURN_IF_CATCH_EXCEPTION({
+        *slice = OwnedSlice(BINARY_DICT_PAGE_HEADER_SIZE + data_slice.slice().size);
+        encode_fixed32_le(reinterpret_cast<uint8_t*>(slice->data()), _encoding_type);
+        memcpy(slice->data() + BINARY_DICT_PAGE_HEADER_SIZE, data_slice.data(),
+               data_slice.slice().size);
+    });
     return Status::OK();
 }
 
@@ -172,10 +186,9 @@ Status BinaryDictPageBuilder::reset() {
     RETURN_IF_CATCH_EXCEPTION({
         _finished = false;
         _raw_data_size = 0;
-        _buffer.reserve(_options.data_page_size + BINARY_DICT_PAGE_HEADER_SIZE);
-        _buffer.resize(BINARY_DICT_PAGE_HEADER_SIZE);
 
-        if (_encoding_type == DICT_ENCODING && _dict_builder->is_page_full()) {
+        // Match add() even when a late real empty string just consumed the exemption.
+        if (_encoding_type == DICT_ENCODING && _is_dict_full()) {
             const EncodingInfo* encoding_info;
             RETURN_IF_ERROR(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_VARCHAR,
                                               _binary_plain_encoding_type, &encoding_info));
@@ -193,7 +206,7 @@ size_t BinaryDictPageBuilder::count() const {
 }
 
 uint64_t BinaryDictPageBuilder::size() const {
-    return _arena.used_size() + _data_page_builder->size();
+    return _dict_builder->size() + _data_page_builder->size();
 }
 
 Status BinaryDictPageBuilder::get_dictionary_page(OwnedSlice* dictionary_page) {
@@ -330,6 +343,9 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
     }
 
     auto total = *n;
+    PageGatherScratch<int32_t> scratch;
+    auto* buffer = scratch.prepare(rowids, total, page_first_ordinal,
+                                   _bit_shuffle_ptr->_num_elements, _buffer);
 
     if (_options.only_read_offsets) {
         // OFFSET_ONLY mode: resolve dict codes to get real string lengths
@@ -339,19 +355,17 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
         dst = dst->convert_to_predicate_column_if_dictionary();
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t read_count = 0;
-        _buffer.resize(total);
         for (size_t i = 0; i < total; ++i) {
             ordinal_t ord = rowids[i] - page_first_ordinal;
             if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
                 break;
             }
             int32_t codeword = data_array[ord];
-            _buffer[read_count] = static_cast<int32_t>(_dict_word_info[codeword].size);
+            buffer[read_count] = static_cast<int32_t>(_dict_word_info[codeword].size);
             read_count++;
         }
         if (read_count > 0) {
-            dst->insert_offsets_from_lengths(reinterpret_cast<const uint32_t*>(_buffer.data()),
-                                             read_count);
+            dst->insert_offsets_from_lengths(reinterpret_cast<const uint32_t*>(buffer), read_count);
         }
         *n = read_count;
         return Status::OK();
@@ -359,18 +373,17 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
 
     const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
     size_t read_count = 0;
-    _buffer.resize(total);
     for (size_t i = 0; i < total; ++i) {
         ordinal_t ord = rowids[i] - page_first_ordinal;
         if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
             break;
         }
 
-        _buffer[read_count++] = data_array[ord];
+        buffer[read_count++] = data_array[ord];
     }
 
     if (LIKELY(read_count > 0)) {
-        dst->insert_many_dict_data(_buffer.data(), 0, _dict_word_info, read_count, _num_dict_items);
+        dst->insert_many_dict_data(buffer, 0, _dict_word_info, read_count, _num_dict_items);
     }
     *n = read_count;
     return Status::OK();

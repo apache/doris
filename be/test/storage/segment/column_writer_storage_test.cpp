@@ -20,7 +20,9 @@
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,12 +36,15 @@
 #include "core/value/vdatetime_value.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "storage/index/bloom_filter/bloom_filter_index_writer.h"
 #include "storage/index/index_writer.h"
+#include "storage/index/zone_map/zone_map_index.h"
 #include "storage/segment/binary_plain_page.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/frame_of_reference_page.h"
 #include "storage/segment/plain_page.h"
 #include "testutil/datetime_ut_util.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -208,7 +213,199 @@ MutableColumnPtr array_for(MutableColumnPtr items, std::initializer_list<uint64_
     return ColumnNullable::create(std::move(array), std::move(nulls));
 }
 
+struct IntegerEvents {
+    std::vector<std::optional<int32_t>> rows;
+    Status append(const uint8_t* data, size_t count) {
+        const auto* values = reinterpret_cast<const int32_t*>(data);
+        rows.insert(rows.end(), values, values + count);
+        return Status::OK();
+    }
+};
+
+struct DenseIndexRecorder final : IndexColumnWriter, IntegerEvents {
+    Status init() override { return Status::OK(); }
+    Status add_values(const uint8_t* p, size_t n) override { return append(p, n); }
+    Status add_nulls(uint32_t n) override {
+        rows.insert(rows.end(), n, std::nullopt);
+        return Status::OK();
+    }
+    Status add_array_values(size_t, const uint8_t*, const uint8_t*, const uint64_t*,
+                            size_t) override {
+        return Status::NotSupported("Expected INT input");
+    }
+    Status add_array_nulls(const uint8_t*, size_t) override {
+        return Status::NotSupported("Expected INT input");
+    }
+    Status finish() override { return Status::OK(); }
+    int64_t size() const override { return 0; }
+    void close_on_error() override {}
+};
+
+struct DenseBloomRecorder final : BloomFilterIndexWriter, IntegerEvents {
+    std::vector<size_t> ends;
+    Status add_values(const uint8_t* p, size_t n) override { return append(p, n); }
+    void add_nulls(uint32_t n) override { rows.insert(rows.end(), n, std::nullopt); }
+    Status flush() override {
+        ends.push_back(rows.size());
+        return Status::OK();
+    }
+    Status finish(io::FileWriter*, ColumnIndexMetaPB*) override { return Status::OK(); }
+    uint64_t size() override { return 0; }
+};
+
 } // namespace
+
+TEST(ColumnWriterStorageTest, DenseNullMapBatchesAndIndexOrder) {
+    auto values = ColumnInt32::create();
+    auto flags = ColumnUInt8::create();
+    std::vector<std::optional<int32_t>> expected;
+    for (int i = 0; i < 16; ++i) {
+        flags->insert_value(i % 2);
+        values->insert_value(i % 2 ? 999 : -i);
+        if (i % 2) {
+            expected.emplace_back(std::nullopt);
+        } else {
+            expected.emplace_back(-i);
+        }
+    }
+    auto input = ColumnNullable::create(std::move(values), std::move(flags));
+    for (bool dense : {false, true}) {
+        const auto type = FieldType::OLAP_FIELD_TYPE_INT;
+        ColumnMetaPB meta;
+        set_meta(&meta, type, 4, true, BIT_SHUFFLE);
+        ColumnWriterOptions opts;
+        opts.enable_dense_nullmap = dense;
+        opts.meta = &meta;
+        opts.data_page_size = 8 * sizeof(int32_t);
+        auto column = std::make_shared<TabletColumn>(
+                FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type, true);
+        test::ScopedTempDirectory dir("DenseIndexEvents");
+        io::FileWriterPtr file;
+        ASSERT_TRUE(io::global_local_filesystem()->create_file(dir.path() / "data", &file).ok());
+        ScalarColumnWriter writer(opts, column, file.get());
+        ASSERT_TRUE(writer.init().ok());
+        auto observed = std::make_unique<ObservedPageBuilder>(std::move(writer._page_builder));
+        auto* pages = observed.get();
+        writer._page_builder = std::move(observed);
+        auto inv = std::make_unique<DenseIndexRecorder>();
+        auto* events = inv.get();
+        writer._inverted_index_builders.push_back(std::move(inv));
+        writer._opts.need_inverted_index = true;
+        auto bf = std::make_unique<DenseBloomRecorder>();
+        auto* bloom = bf.get();
+        writer._bloom_filter_index_builder = std::move(bf);
+        writer._opts.need_bloom_filter = true;
+        ASSERT_TRUE(writer.append(*input, 0, 16).ok());
+        EXPECT_EQ(pages->inputs.size(), dense ? 2 : 8);
+        for (const auto& entry : pages->inputs) {
+            EXPECT_EQ(entry.second, dense ? 8 : 1);
+        }
+        if (dense) {
+            // A partial page, explicit NULLs across a boundary, and raw all-valid cells.
+            ASSERT_TRUE(writer.append(*input, 3, 5).ok());
+            expected.insert(expected.end(), {std::nullopt, -4, std::nullopt, -6, std::nullopt});
+            ASSERT_TRUE(writer.append_nulls(6).ok());
+            expected.insert(expected.end(), 6, std::nullopt);
+            const int32_t cell = -42;
+            ASSERT_TRUE(writer.append_data(reinterpret_cast<const uint8_t*>(&cell), 1).ok());
+            expected.emplace_back(cell);
+        }
+        ASSERT_TRUE(writer.finish().ok());
+        ASSERT_TRUE(file->close().ok());
+        EXPECT_EQ(events->rows, expected);
+        EXPECT_EQ(bloom->rows, expected);
+        EXPECT_EQ(writer.get_next_rowid(), expected.size());
+        EXPECT_EQ(writer.get_raw_data_bytes(), (dense ? 11 : 8) * sizeof(int32_t));
+        if (dense) {
+            EXPECT_EQ(bloom->ends, (std::vector<size_t> {8, 16, 24, 28}));
+        }
+    }
+}
+
+TEST(ColumnWriterStorageTest, DenseNullMapZoneMapAndBloomWithoutInvertedIndex) {
+    auto verify_type = []<typename T>(FieldType type) {
+        using ColType = ColumnVector<sizeof(T) == 4 ? TYPE_INT : TYPE_BIGINT>;
+        auto values = ColType::create();
+        auto flags = ColumnUInt8::create();
+        constexpr T kMin = std::numeric_limits<T>::min();
+        constexpr T kMax = std::numeric_limits<T>::max();
+        // Put extreme sentinel values into NULL slots to prove they never leak into ZoneMap
+        // or BloomFilter on the !need_inverted_index fast path.
+        const std::vector<std::pair<uint8_t, T>> rows {
+                {1, kMin}, {0, T(-10)}, {1, kMax}, {0, T(25)},
+                {0, T(0)}, {1, kMin},   {0, kMin}, {1, kMax},
+        };
+        std::vector<T> expected_valid;
+        size_t expected_nulls = 0;
+        for (const auto& [is_null, v] : rows) {
+            flags->insert_value(is_null);
+            values->insert_value(v);
+            if (is_null) {
+                ++expected_nulls;
+            } else {
+                expected_valid.push_back(v);
+            }
+        }
+        auto input = ColumnNullable::create(std::move(values), std::move(flags));
+        ColumnMetaPB meta;
+        set_meta(&meta, type, sizeof(T), true, BIT_SHUFFLE);
+        ColumnWriterOptions opts;
+        opts.enable_dense_nullmap = true;
+        opts.meta = &meta;
+        opts.data_page_size = rows.size() * sizeof(T);
+        opts.need_zone_map = true;
+        opts.need_inverted_index = false;
+        opts.need_bloom_filter = true;
+        auto column = std::make_shared<TabletColumn>(
+                FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, type, true);
+        test::ScopedTempDirectory dir("DenseZoneMapFastPath");
+        io::FileWriterPtr file;
+        ASSERT_TRUE(io::global_local_filesystem()->create_file(dir.path() / "data", &file).ok());
+        ScalarColumnWriter writer(opts, column, file.get());
+        ASSERT_TRUE(writer.init().ok());
+
+        struct TypedBloomRecorder final : BloomFilterIndexWriter {
+            std::vector<T> recorded_values;
+            size_t recorded_nulls = 0;
+            size_t flushes = 0;
+            Status add_values(const uint8_t* p, size_t n) override {
+                const auto* vals = reinterpret_cast<const T*>(p);
+                recorded_values.insert(recorded_values.end(), vals, vals + n);
+                return Status::OK();
+            }
+            void add_nulls(uint32_t n) override { recorded_nulls += n; }
+            Status flush() override {
+                ++flushes;
+                return Status::OK();
+            }
+            Status finish(io::FileWriter*, ColumnIndexMetaPB*) override { return Status::OK(); }
+            uint64_t size() override { return 0; }
+        };
+        auto bf = std::make_unique<TypedBloomRecorder>();
+        auto* bloom = bf.get();
+        writer._bloom_filter_index_builder = std::move(bf);
+
+        ASSERT_TRUE(writer.append(*input, 0, rows.size()).ok());
+        ASSERT_TRUE(writer.finish().ok());
+        ASSERT_TRUE(writer.write_data().ok());
+        ASSERT_TRUE(writer.write_zone_map().ok());
+        ASSERT_TRUE(file->close().ok());
+
+        EXPECT_EQ(bloom->recorded_values, expected_valid);
+        EXPECT_EQ(bloom->recorded_nulls, expected_nulls);
+        EXPECT_EQ(bloom->flushes, 1);
+
+        ASSERT_GE(meta.indexes_size(), 1);
+        const auto& zm_pb = meta.indexes(0).zone_map_index().segment_zone_map();
+        EXPECT_TRUE(zm_pb.has_null());
+        EXPECT_TRUE(zm_pb.has_not_null());
+        EXPECT_FALSE(zm_pb.pass_all());
+        EXPECT_EQ(zm_pb.min(), std::to_string(kMin));
+        EXPECT_EQ(zm_pb.max(), std::to_string(T(25)));
+    };
+    verify_type.template operator()<int32_t>(FieldType::OLAP_FIELD_TYPE_INT);
+    verify_type.template operator()<int64_t>(FieldType::OLAP_FIELD_TYPE_BIGINT);
+}
 
 TEST(ColumnWriterStorageTest, ArrayCharKeepsPageAndIndexValuesConsistent) {
     auto strings = ColumnString::create();
