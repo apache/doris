@@ -153,20 +153,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             if (internalCtx.isSessionVarOverridden(SessionVariable.QUERY_TIMEOUT)) {
                 ctx.setStatementQueryTimeoutOverrideS(internalCtx.getSessionVariable().getQueryTimeoutS());
             }
-            String expectedPolicySig = null;
-            if (mtmv.hasMaterializedPolicyBaseline()) {
-                MTMVPlanUtil.QueryAnalysisResult analysis = MTMVPlanUtil.getBaseTableFromQuery(
-                        mtmv.getQuerySql(), internalCtx);
-                if (!mtmv.isPolicySignatureMatched(analysis.getPolicySignature())) {
-                    throw new UserException("Owner data policy changed for MV " + mtmv.getName()
-                            + "; cannot perform INCREMENTAL dry run. Use COMPLETE, AUTO, or FALLBACK.");
-                }
-                expectedPolicySig = mtmv.getMaterializedPolicySignature();
-            }
             StatementContext stmtCtx = createDryRunStatementContext(mtmv, internalCtx);
-            if (expectedPolicySig != null) {
-                stmtCtx.setExpectedIncrementalPolicySignature(expectedPolicySig);
-            }
 
             LogicalPlan queryPlan = createIvmIncrRefreshManager().buildQueryPlan(mtmv);
             LogicalPlanAdapter adapter = new LogicalPlanAdapter(queryPlan, stmtCtx);

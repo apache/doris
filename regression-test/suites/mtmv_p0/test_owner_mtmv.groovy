@@ -123,7 +123,7 @@ suite("test_owner_mtmv") {
     assertEquals("FAILED", droppedOwnerTasks[0].Status)
     assertTrue(droppedOwnerTasks[0].ErrorMsg.contains("does not exist"))
 
-    // 5. Row policy on owner applies to MV refresh and does not mis-rewrite unrestricted root queries.
+    // 5. Row policy on owner is NOT applied during MV refresh (preserves pre-PR MV materialization semantics).
     sql """CREATE USER '${rpOwnerUser}'@'%' IDENTIFIED BY '${pwd}';"""
     sql """GRANT SELECT_PRIV ON regression_test.* TO '${rpOwnerUser}'@'%';"""
     sql """GRANT SELECT_PRIV ON ${dbName}.${baseTbl} TO '${rpOwnerUser}'@'%';"""
@@ -154,36 +154,19 @@ suite("test_owner_mtmv") {
 
     def rpJobName = getJobName(dbName, rpMvName)
     waitingMTMVTaskFinished(rpJobName)
+    // MV refresh skips user row policy and materializes all rows (including id=1).
     order_qt_rp_mv_data "SELECT id, val FROM ${rpMvName}"
 
-    // Owner with the matching row policy can transparently rewrite queries on base table to the MV.
+    // Querying the base table as rpOwnerUser still applies the row policy (only id > 1).
     connect(rpOwnerUser, pwd, context.config.jdbcUrl) {
         sql """use ${dbName};"""
         sql """SET enable_materialized_view_rewrite = true;"""
-        def ownerExplain = sql """EXPLAIN SELECT id, val FROM ${baseTbl}"""
-        def explainText = ownerExplain.toString()
-        assertTrue(explainText.contains("TABLE: ${dbName}.${rpMvName}"),
-                "Expected owner query scan node to use ${rpMvName}, explain: ${explainText}")
         order_qt_owner_base_with_rp "SELECT id, val FROM ${baseTbl}"
     }
 
-    // Unrestricted root query on base table must still see all rows (including id=1).
+    // Unrestricted root query on base table still sees all rows (including id=1).
     sql """SET enable_materialized_view_rewrite = true;"""
     order_qt_root_base_data "SELECT id, val FROM ${baseTbl}"
-
-    // Dropping the row policy without rebuilding must still not expose stale filtered MV rows to rewrite.
-    sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
-    order_qt_root_base_after_drop_rp "SELECT id, val FROM ${baseTbl}"
-    connect(rpOwnerUser, pwd, context.config.jdbcUrl) {
-        sql """use ${dbName};"""
-        sql """SET enable_materialized_view_rewrite = true;"""
-        order_qt_owner_base_after_drop_rp "SELECT id, val FROM ${baseTbl}"
-    }
-
-    // After a complete refresh without any policy, the MV contains all rows again.
-    sql """REFRESH MATERIALIZED VIEW ${rpMvName} COMPLETE;"""
-    waitingMTMVTaskFinished(rpJobName)
-    order_qt_rp_mv_after_rebuild "SELECT id, val FROM ${rpMvName}"
 
     // 6. Admin altering workload_group validates USAGE against the MV owner, not admin.
     test {
@@ -191,7 +174,7 @@ suite("test_owner_mtmv") {
         exception "Access denied"
     }
 
-    // 7. Partitioned MV + row policy exercises both partition predicate and owner row filter together.
+    // 7. Partitioned MV refresh also applies partition predicates without user row policy.
     sql """
         CREATE TABLE ${partBaseTbl} (
             dt DATE,
@@ -228,13 +211,7 @@ suite("test_owner_mtmv") {
     waitingMTMVTaskFinished(partRpJobName)
     order_qt_part_rp_mv_data "SELECT dt, id, val FROM ${partRpMvName}"
 
-    // Dropping the row policy causes the next AUTO refresh to detect policy signature mismatch
-    // and escalate to COMPLETE refresh even without new base-table writes.
-    sql """drop row policy if exists rp_mtmv_owner_part on ${dbName}.${partBaseTbl} for ${rpOwnerUser};"""
-    sql """REFRESH MATERIALIZED VIEW ${partRpMvName} AUTO;"""
-    waitingMTMVTaskFinished(partRpJobName)
-    order_qt_part_rp_mv_after_auto_refresh "SELECT dt, id, val FROM ${partRpMvName}"
-
     sql """drop row policy if exists rp_mtmv_owner on ${dbName}.${baseTbl} for ${rpOwnerUser};"""
+    sql """drop row policy if exists rp_mtmv_owner_part on ${dbName}.${partBaseTbl} for ${rpOwnerUser};"""
     sql """drop user if exists '${rpOwnerUser}'@'%';"""
 }
