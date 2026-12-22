@@ -95,6 +95,9 @@ public:
     // Reads operator state. Only the worker holding the execution right may call this.
     virtual bool is_blockable() const;
 
+    // Submitters use the cached decision without inspecting operators.
+    bool blockable_hint() const { return _blockable_hint.load(); }
+
     /**
      * `shared_state` is shared by different pipeline tasks. This function aims to establish
      * connections across related tasks.
@@ -182,7 +185,7 @@ public:
         return fmt::format("task{}({})", _index, _pipeline->_name);
     }
 
-    [[nodiscard]] Status do_revoke_memory(const std::shared_ptr<SpillContext>& spill_context);
+    [[nodiscard]] Status do_revoke_memory();
 
     // TODO: Maybe we do not need this safe code anymore
     void stop_if_finished();
@@ -196,11 +199,13 @@ protected:
     explicit PipelineTask(bool blockable_hint) : _index(0), _blockable_hint(blockable_hint) {}
 
 private:
-    friend class HybridTaskScheduler;
     friend class TaskScheduler;
 
-    // A queued revocation still owes a completion notification if the task finalized.
-    virtual void _on_skipped() {}
+    bool _refresh_blockable_hint() {
+        const bool blockable = is_blockable();
+        _blockable_hint.store(blockable);
+        return blockable;
+    }
 
     bool _is_blocked_by(Dependency* dep);
     void wake_up();

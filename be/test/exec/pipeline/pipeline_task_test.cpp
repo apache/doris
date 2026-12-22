@@ -37,6 +37,7 @@
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/revokable_task.h"
 #include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/spill/spill_file.h"
@@ -996,7 +997,7 @@ TEST_F(PipelineTaskTest, WakeRoutesBlockingWorkOnWorker) {
     ASSERT_EQ(executed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     scheduler._blocking_scheduler.stop();
     EXPECT_EQ(task->checks.load(), 2);
-    EXPECT_FALSE(task->_blockable_hint.load());
+    EXPECT_FALSE(task->blockable_hint());
 }
 
 TEST_F(PipelineTaskTest, TEST_SCHEDULER_CATCH_STD_EXCEPTION) {
@@ -1078,8 +1079,14 @@ TEST_F(PipelineTaskTest, WorkerDiscardsLateWakeAfterFinalization) {
             return false;
         }
 
-        void _on_skipped() override { skipped.set_value(); }
-        std::promise<void> skipped;
+        bool set_running(bool running) override {
+            const bool was_running = PipelineTask::set_running(running);
+            if (!running) {
+                released.set_value();
+            }
+            return was_running;
+        }
+        std::promise<void> released;
     };
 
     auto pipeline = std::make_shared<Pipeline>(0, 1, 1);
@@ -1104,12 +1111,12 @@ TEST_F(PipelineTaskTest, WorkerDiscardsLateWakeAfterFinalization) {
         scheduler.stop();
         _query_ctx->_task_scheduler = _task_scheduler.get();
     }};
-    auto skipped = task->skipped.get_future();
+    auto released = task->released.get_future();
     _query_ctx->get_execution_dependency()->set_ready();
     auto& queue = scheduler._simple_scheduler._task_queue;
     ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
     ASSERT_TRUE(scheduler._simple_scheduler.start().ok());
-    ASSERT_EQ(skipped.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_EQ(released.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     expect_empty_queues(scheduler);
     EXPECT_FALSE(task->is_running());
     EXPECT_EQ(task->_exec_state, PipelineTask::State::FINALIZED);
@@ -1983,15 +1990,15 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
     // Case 1: fragment context expired -> InternalError
     {
         task->_fragment_context = std::weak_ptr<PipelineFragmentContext>();
-        EXPECT_FALSE(task->do_revoke_memory(nullptr).ok());
+        EXPECT_FALSE(task->do_revoke_memory().ok());
         // Restore the fragment context
         task->_fragment_context = _context;
     }
-    // Case 2: operators below MIN threshold, null spill_context -> no revoke_memory called
+    // Case 2: operators below MIN threshold -> no revoke_memory called
     {
         task->_operators.front()->cast<DummyOperator>()._revocable_mem_size = 0;
         task->_sink->cast<DummySinkOperatorX>()._revocable_mem_size = 0;
-        EXPECT_TRUE(task->do_revoke_memory(nullptr).ok());
+        EXPECT_TRUE(task->do_revoke_memory().ok());
         EXPECT_FALSE(task->_operators.front()->cast<DummyOperator>()._revoke_called);
         EXPECT_FALSE(task->_sink->cast<DummySinkOperatorX>()._revoke_called);
     }
@@ -2002,7 +2009,7 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
         task->_operators.front()->cast<DummyOperator>()._revoke_called = false;
         task->_sink->cast<DummySinkOperatorX>()._revocable_mem_size = 0;
         task->_sink->cast<DummySinkOperatorX>()._revoke_called = false;
-        EXPECT_TRUE(task->do_revoke_memory(nullptr).ok());
+        EXPECT_TRUE(task->do_revoke_memory().ok());
         EXPECT_TRUE(task->_operators.front()->cast<DummyOperator>()._revoke_called);
         EXPECT_FALSE(task->_sink->cast<DummySinkOperatorX>()._revoke_called);
         task->_operators.front()->cast<DummyOperator>()._revocable_mem_size = 0;
@@ -2015,20 +2022,32 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
         task->_sink->cast<DummySinkOperatorX>()._revocable_mem_size =
                 SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
         task->_sink->cast<DummySinkOperatorX>()._revoke_called = false;
-        EXPECT_TRUE(task->do_revoke_memory(nullptr).ok());
+        EXPECT_TRUE(task->do_revoke_memory().ok());
         EXPECT_FALSE(task->_operators.front()->cast<DummyOperator>()._revoke_called);
         EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._revoke_called);
         task->_sink->cast<DummySinkOperatorX>()._revocable_mem_size = 0;
         task->_sink->cast<DummySinkOperatorX>()._revoke_called = false;
     }
-    // Case 5: non-null spill_context -> on_task_finished called, callback fires
+    // Case 5: a failed revocation and a discarded one each complete their share.
     {
-        bool callback_fired = false;
+        int callbacks = 0;
         auto spill_ctx = std::make_shared<SpillContext>(
-                1, _query_id, [&callback_fired](SpillContext*) { callback_fired = true; });
-        EXPECT_TRUE(task->do_revoke_memory(spill_ctx).ok());
-        EXPECT_TRUE(callback_fired);
+                2, _query_id, [&callbacks](SpillContext*) { ++callbacks; });
+        {
+            RevokableTask discarded(task, spill_ctx);
+            {
+                RevokableTask failed(task, spill_ctx);
+                task->_fragment_context.reset();
+                bool done = false;
+                EXPECT_FALSE(failed.execute(&done).ok());
+                task->_fragment_context = _context;
+                EXPECT_EQ(spill_ctx->running_tasks_count.load(), 2);
+            }
+            EXPECT_EQ(spill_ctx->running_tasks_count.load(), 1);
+            EXPECT_EQ(callbacks, 0);
+        }
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
+        EXPECT_EQ(callbacks, 1);
     }
     // Case 6: wake_up_early -> operators terminated, eos set, callback fires
     {
@@ -2039,12 +2058,28 @@ TEST_F(PipelineTaskTest, TEST_DO_REVOKE_MEMORY) {
         bool callback_fired = false;
         auto spill_ctx = std::make_shared<SpillContext>(
                 1, _query_id, [&callback_fired](SpillContext*) { callback_fired = true; });
-        EXPECT_TRUE(task->do_revoke_memory(spill_ctx).ok());
+        {
+            RevokableTask revocation(task, spill_ctx);
+            bool done = false;
+            EXPECT_TRUE(revocation.execute(&done).ok());
+            EXPECT_FALSE(callback_fired);
+        }
         EXPECT_TRUE(task->_eos);
         EXPECT_TRUE(task->_operators.front()->cast<DummyOperator>()._terminated);
         EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._terminated);
         EXPECT_TRUE(callback_fired);
         task->_wake_up_early = false;
+    }
+    // Completion runs in a destructor. A failed callback must not escape or be retried.
+    {
+        int callbacks = 0;
+        auto spill_ctx = std::make_shared<SpillContext>(1, _query_id, [&](SpillContext*) {
+            ++callbacks;
+            throw std::runtime_error("spill completion failed");
+        });
+        { RevokableTask discarded(task, spill_ctx); }
+        EXPECT_EQ(callbacks, 1);
+        EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
     }
 }
 
@@ -2130,7 +2165,7 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
         EXPECT_TRUE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
     }
-    // Case 3: _opened=true, sufficient revocable -> RevokableTask submitted; run it to fire callback
+    // Case 3: a submitted revocation completes when its last owner releases it.
     {
         auto num_instances = 1;
         auto pip_id = 0;
@@ -2186,9 +2221,27 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
         ASSERT_NE(revokable_task, nullptr);
         bool done = false;
         EXPECT_TRUE(revokable_task->execute(&done).ok());
-        // After execution, spill_context->on_task_finished() was called inside do_revoke_memory
+        EXPECT_FALSE(callback_fired);
+        EXPECT_EQ(spill_ctx->running_tasks_count.load(), 1);
+        revokable_task.reset();
         EXPECT_TRUE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
+
+        // A rejected submission also releases the wrapper before returning the error.
+        {
+            HybridTaskScheduler stopped(1, 1, "test_revoke_rejection", nullptr);
+            stopped.stop();
+            _query_ctx->_task_scheduler = &stopped;
+            Defer restore {[&] { _query_ctx->_task_scheduler = &scheduler; }};
+            task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =
+                    SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
+            int callbacks = 0;
+            auto rejected = std::make_shared<SpillContext>(
+                    1, _query_id, [&callbacks](SpillContext*) { ++callbacks; });
+            EXPECT_FALSE(task->revoke_memory(rejected).ok());
+            EXPECT_EQ(callbacks, 1);
+            EXPECT_EQ(rejected->running_tasks_count.load(), 0);
+        }
 
         // The original task may finish while another revocation is queued.
         task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =

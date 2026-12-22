@@ -70,11 +70,11 @@ public:
 
     void block() {
         std::lock_guard lock(_lock);
-        _block_locked();
+        _block_locked(lock);
     }
 
 protected:
-    void _block_locked() {
+    void _block_locked(const std::lock_guard<std::mutex>& /*lock*/) {
         if (!_always_ready) {
             _ready = false;
         }
@@ -109,7 +109,7 @@ public:
     void add(uint32_t count = 1) {
         std::lock_guard lock(_lock);
         if (!_counter) {
-            _block_locked();
+            _block_locked(lock);
         }
         _counter += count;
     }

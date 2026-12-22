@@ -114,7 +114,6 @@ void TaskScheduler::_do_work(int index) {
         // That worker holds the running flag through both close() and finalize().
         if (task->is_finalized()) {
             task->set_running(false);
-            task->_on_skipped();
             continue;
         }
 
@@ -158,8 +157,7 @@ void TaskScheduler::_do_work(int index) {
         try {
             // Only the running worker can inspect operators. A spill may have changed
             // the answer since submission. The blocking pool can run either kind of task.
-            const bool blockable = task->is_blockable();
-            task->_blockable_hint = blockable;
+            const bool blockable = task->_refresh_blockable_hint();
             if (_type == Type::SIMPLE && blockable) {
                 status = fragment_context->get_query_ctx()->get_pipe_exec_scheduler()->submit(task);
                 continue;
@@ -189,7 +187,7 @@ void TaskScheduler::stop() {
 }
 
 Status HybridTaskScheduler::submit(PipelineTaskSPtr task) {
-    auto& scheduler = task->_blockable_hint ? _blocking_scheduler : _simple_scheduler;
+    auto& scheduler = task->blockable_hint() ? _blocking_scheduler : _simple_scheduler;
     return scheduler.submit(std::move(task));
 }
 

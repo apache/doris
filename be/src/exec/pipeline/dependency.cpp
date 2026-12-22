@@ -36,6 +36,9 @@ bool Dependency::is_blocked(const Callback& callback) {
     if (_ready) {
         return false;
     }
+    // Keep our own copy because the task's callback member may be destroyed before
+    // notification. The lambda captures a weak_ptr by value, so it skips the wake-up
+    // if the task has already been destroyed.
     _callbacks.push_back(callback);
     _watcher.start();
     return true;
