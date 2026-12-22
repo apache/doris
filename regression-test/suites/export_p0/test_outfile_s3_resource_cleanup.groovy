@@ -54,6 +54,16 @@ suite("test_outfile_s3_resource_cleanup", "docker") {
             }
             assertEquals(previous, keys())
 
+            // A malformed writer timeout must fail before FE cleanup can remove a valid export.
+            sql """ALTER RESOURCE "cleanup_store" PROPERTIES ("s3.connection.request.timeout" = "3s")"""
+            test {
+                sql """SELECT 2 INTO OUTFILE "${target}" PROPERTIES (
+                    "s3.resource" = "cleanup_store", "delete_existing_files" = "true")"""
+                exception "Invalid AWS_REQUEST_TIMEOUT_MS"
+            }
+            assertEquals(previous, keys())
+            sql """ALTER RESOURCE "cleanup_store" PROPERTIES ("s3.connection.request.timeout" = "3000")"""
+
             sql """SELECT 3 INTO OUTFILE "s3://${bucket}/${prefix}new_" PROPERTIES (
                 "s3.resource" = "cleanup_store", "delete_existing_files" = "true")"""
             def current = keys()

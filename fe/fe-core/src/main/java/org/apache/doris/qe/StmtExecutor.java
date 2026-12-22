@@ -1775,7 +1775,7 @@ public class StmtExecutor {
         }
     }
 
-    void prepareOutfile(ResultFileSink fileSink) throws UserException {
+    private void prepareOutfile(ResultFileSink fileSink) throws UserException {
         OutFileClause outFileClause = fileSink.getOutFileClause();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {

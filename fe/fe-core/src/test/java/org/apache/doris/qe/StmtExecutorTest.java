@@ -26,6 +26,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.InternalSchemaInitializer;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
@@ -61,7 +62,11 @@ import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecut
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.planner.DataPartition;
+import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.PlanFragmentId;
 import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext.ConnectType;
@@ -971,8 +976,8 @@ public class StmtExecutorTest extends TestWithFeService {
     @Test
     public void testClearDeleteExistingFilesInPlan() throws Exception {
         executeSql("CREATE RESOURCE 'rotating_store' PROPERTIES ('type'='s3',"
-                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
-                + "'s3.access_key'='original', 's3.secret_key'='original-secret', 's3_validity_check'='false')");
+                + "'s3.endpoint'='https://objects.example.org', 's3.region'='us-east-1', 's3.bucket'='example-bucket',"
+                + "'AWS_ACCESS_KEY'='original', 'AWS_SECRET_KEY'='original-secret', 's3_validity_check'='false')");
         String path = "s3://example-bucket/exports/part";
         Map<String, String> props = ImmutableMap.of("s3.resource", "rotating_store", "success_file_name", "_SUCCESS",
                 "delete_existing_files", "true");
@@ -989,19 +994,53 @@ public class StmtExecutorTest extends TestWithFeService {
                 + "'s3.secret_key'='rotated-secret')");
         RemoteFileSystem fs = Mockito.mock(RemoteFileSystem.class);
         Mockito.when(fs.deleteDirectory("s3://example-bucket/exports/")).thenReturn(org.apache.doris.backup.Status.OK);
-        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
+        PlanFragment fragment = new PlanFragment(new PlanFragmentId(0), null, DataPartition.UNPARTITIONED);
+        fragment.setSink(sink);
+        Planner planner = Mockito.mock(Planner.class);
+        Mockito.when(planner.getFragments()).thenReturn(Collections.singletonList(fragment));
+        StmtExecutor executor = new StmtExecutor(connectContext, "select 1");
+        executor.setPlanner(planner);
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        Mockito.when(coordinator.getQueryOptions()).thenReturn(new TQueryOptions());
+        RowBatch end = new RowBatch();
+        end.setEos(true);
+        Mockito.when(coordinator.getNext()).thenReturn(end);
+        Mockito.doAnswer(invocation -> {
+            // A BE fallback delete could hide a missing FE cleanup in a serial export.
+            Mockito.verify(fs).deleteDirectory("s3://example-bucket/exports/");
+            Assertions.assertFalse(fragment.toThrift().getOutputSink().getResultFileSink()
+                    .getFileOptions().isDeleteExistingFiles());
+            return null;
+        }).when(coordinator).exec();
+        EnvFactory factory = Mockito.mock(EnvFactory.class);
+        Mockito.when(factory.createCoordinator(connectContext, planner, connectContext.getStatsErrorEstimator()))
+                .thenReturn(coordinator);
+        TUniqueId previousId = connectContext.queryId();
+        TUniqueId queryId = new TUniqueId(1, 2);
+        connectContext.setQueryId(queryId);
+        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class);
+                MockedStatic<EnvFactory> factories = Mockito.mockStatic(EnvFactory.class)) {
+            factories.when(EnvFactory::getInstance).thenReturn(factory);
             files.when(() -> FileSystemFactory.get(planned.getBrokerDesc().getStorageProperties())).thenReturn(fs);
             Assertions.assertTrue(sink.getSuccessFileOptions().isDeleteExistingFiles());
-            new StmtExecutor(connectContext, "select 1").prepareOutfile(sink);
+            executor.executeAndSendResult(true, true, null, null, null, null);
+            Mockito.verify(coordinator).exec();
             Mockito.verify(fs).deleteDirectory("s3://example-bucket/exports/");
             Mockito.verify(fs).close();
+        } finally {
+            QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+            connectContext.setQueryId(previousId);
         }
         Assertions.assertFalse(sink.getSuccessFileOptions().isDeleteExistingFiles());
         Assertions.assertEquals("original", planned.getBrokerDesc().getBackendConfigProperties().get("AWS_ACCESS_KEY"));
         Assertions.assertEquals("original", sink.getSuccessFileOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("original-secret",
+                sink.getSuccessFileOptions().getBrokerProperties().get("AWS_SECRET_KEY"));
         OutFileClause next = new OutFileClause(path, "orc", ImmutableMap.of("s3.resource", "rotating_store"));
         next.analyze(Lists.newArrayList(new SlotRef(Type.INT, true)), Lists.newArrayList("id"));
-        Assertions.assertEquals("rotated", next.toSinkOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        Map<String, String> rotated = next.toSinkOptions().getBrokerProperties();
+        Assertions.assertEquals("rotated", rotated.get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("rotated-secret", rotated.get("AWS_SECRET_KEY"));
     }
 
     @Test

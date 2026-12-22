@@ -58,6 +58,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Ints;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -654,30 +655,13 @@ public class OutFileClause {
         } finally {
             resource.readUnlock();
         }
-        // The 4.2 storage binder only accepts the short names for these resource provider aliases.
-        String provider = storage.get(S3Properties.CREDENTIALS_PROVIDER_TYPE);
-        if ("ENVIRONMENT".equalsIgnoreCase(StringUtils.trim(provider))) {
-            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, "ENV");
-        } else if ("WEB_IDENTITY_TOKEN_FILE".equalsIgnoreCase(StringUtils.replace(
-                StringUtils.trim(provider), "-", "_"))) {
-            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, "WEB_IDENTITY");
-        } else if ("v1".equalsIgnoreCase(Config.aws_credentials_provider_version) && StringUtils.isBlank(provider)
-                && StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN))
-                && StringUtils.isBlank(storage.get(S3Properties.ACCESS_KEY))
-                && StringUtils.isBlank(storage.get(S3Properties.SECRET_KEY))) {
-            // The v1 BE treats DEFAULT without keys as anonymous. Match the FE's role source before cleanup.
-            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, AwsCredentialsProviderMode.INSTANCE_PROFILE.getMode());
-        }
+        normalizeS3Resource(storage);
         brokerDesc = new BrokerDesc(null, storage);
         if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {
             throw new AnalysisException("Invalid S3 storage configuration for resource '" + name + "'");
         }
         StorageProperties binding = brokerDesc.getStorageProperties();
-        // Compatible connectors also report S3, but may discard the resource's AWS provider or role.
-        if (!(binding instanceof S3Properties) && (StringUtils.isNotBlank(provider)
-                || StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN)))) {
-            throw new AnalysisException("s3.resource cannot preserve the configured AWS credentials for this endpoint");
-        }
+        validateS3ResourceBinding(storage, binding);
         // Cleanup must interpret the same literal bucket and key as the OUTFILE writer.
         if (deleteExistingFiles && binding instanceof ObjectStorageProperties
                 && Boolean.parseBoolean(((ObjectStorageProperties) binding).getForceParsingByStandardUrl())) {
@@ -715,6 +699,76 @@ public class OutFileClause {
                 || StringUtils.containsAny("/" + key + "/", "/./", "/../")
                 || (StringUtils.isNotEmpty(root) && !key.startsWith(root))) {
             throw new AnalysisException(outside);
+        }
+    }
+
+    private static void normalizeS3Resource(Map<String, String> storage) {
+        S3Properties.convertToStdProperties(storage);
+        // ALTER can leave old AWS_* aliases behind. MinIO gives the two aliases different precedence.
+        if (storage.containsKey(S3Properties.ACCESS_KEY) && storage.containsKey(S3Properties.SECRET_KEY)) {
+            storage.remove(S3Properties.Env.ACCESS_KEY);
+            storage.remove(S3Properties.Env.SECRET_KEY);
+        }
+        // Resolve the aliases accepted by S3Properties before a compatible connector can discard them.
+        String role = StringUtils.firstNonBlank(storage.get(S3Properties.ROLE_ARN), storage.get("glue.role_arn"));
+        if (role != null) {
+            storage.put(S3Properties.ROLE_ARN, role);
+        }
+        String provider = StringUtils.trim(StringUtils.firstNonBlank(
+                storage.get(S3Properties.CREDENTIALS_PROVIDER_TYPE), storage.get("glue.credentials_provider_type"),
+                storage.get("iceberg.rest.credentials_provider_type")));
+        if ("ENVIRONMENT".equalsIgnoreCase(provider)) {
+            provider = "ENV";
+        } else if ("WEB_IDENTITY_TOKEN_FILE".equalsIgnoreCase(StringUtils.replace(provider, "-", "_"))) {
+            provider = "WEB_IDENTITY";
+        }
+        // The v1 BE treats DEFAULT without keys as anonymous, even with an explicit role.
+        if ("v1".equalsIgnoreCase(Config.aws_credentials_provider_version) && role != null
+                && (provider == null || "DEFAULT".equalsIgnoreCase(provider))
+                && StringUtils.isBlank(storage.get(S3Properties.ACCESS_KEY))
+                && StringUtils.isBlank(storage.get(S3Properties.SECRET_KEY))) {
+            provider = AwsCredentialsProviderMode.INSTANCE_PROFILE.getMode();
+        }
+        if (provider != null) {
+            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, provider);
+        }
+    }
+
+    private void validateS3ResourceBinding(Map<String, String> storage, StorageProperties binding)
+            throws AnalysisException {
+        if (!(binding instanceof S3Properties)
+                && (StringUtils.isNotBlank(storage.get(S3Properties.CREDENTIALS_PROVIDER_TYPE))
+                        || StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN)))) {
+            throw new AnalysisException("s3.resource cannot preserve the configured AWS credentials for this endpoint");
+        }
+        Map<String, String> writer = binding.getBackendConfigProperties();
+        // The Glue endpoint conversion can also match a private hostname containing "glue".
+        if (!StringUtils.equals(storage.get(S3Properties.ENDPOINT), writer.get(S3Properties.Env.ENDPOINT))) {
+            throw new AnalysisException("s3.resource binding changed the configured endpoint");
+        }
+        // The FE ping uses fixed timeouts. Validate the actual writer values before deleting any objects.
+        for (String key : Lists.newArrayList(S3Properties.Env.MAX_CONNECTIONS, S3Properties.Env.REQUEST_TIMEOUT_MS,
+                S3Properties.Env.CONNECTION_TIMEOUT_MS)) {
+            String value = writer.get(key);
+            if (value != null) {
+                Integer number = Ints.tryParse(value);
+                if (number == null || number < -1) {
+                    throw new AnalysisException("Invalid " + key + " for s3.resource, expected an integer >= -1");
+                }
+            }
+        }
+        if (binding instanceof S3Properties && "v1".equalsIgnoreCase(Config.aws_credentials_provider_version)
+                && StringUtils.isBlank(writer.get(S3Properties.Env.ACCESS_KEY))) {
+            S3Properties s3 = (S3Properties) binding;
+            boolean profile = s3.getAwsCredentialsProviderMode() == AwsCredentialsProviderMode.INSTANCE_PROFILE;
+            // Without keys, v1 FE uses the instance profile only to assume a role. Otherwise it is anonymous.
+            if (StringUtils.isNotBlank(s3.getS3IAMRole()) && !profile) {
+                throw new AnalysisException("s3.resource requires INSTANCE_PROFILE for a role without keys in v1");
+            }
+            if (deleteExistingFiles && profile && StringUtils.isBlank(s3.getS3IAMRole())) {
+                throw new AnalysisException("s3.resource cannot use INSTANCE_PROFILE without a role"
+                        + " for delete_existing_files in v1");
+            }
         }
     }
 
