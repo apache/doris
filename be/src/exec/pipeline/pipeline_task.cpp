@@ -298,7 +298,7 @@ Status PipelineTask::_prepare() {
     return Status::OK();
 }
 
-bool PipelineTask::_try_block(Dependency* dep) {
+bool PipelineTask::_is_blocked_by(Dependency* dep) {
     if (!dep->is_blocked(_wake_up_callback)) {
         return false;
     }
@@ -316,13 +316,13 @@ bool PipelineTask::_wait_to_start() {
     // 2. Runtime filter dependencies are ready
     // 3. All tablets are loaded into local storage
     return std::ranges::any_of(_execution_dependencies,
-                               [this](const auto& dep) { return _try_block(dep.get()); });
+                               [this](const auto& dep) { return _is_blocked_by(dep.get()); });
 }
 
 bool PipelineTask::_is_pending_finish() {
     // Spilling may be in progress if eos is true.
     return std::ranges::any_of(_finish_dependencies,
-                               [this](const auto& dep) { return _try_block(dep.get()); });
+                               [this](const auto& dep) { return _is_blocked_by(dep.get()); });
 }
 
 bool PipelineTask::is_blockable() const {
@@ -353,7 +353,7 @@ bool PipelineTask::_is_blocked() {
         for (int i = cast_set<int>(_read_dependencies.size() - 1); i >= 0; i--) {
             // `_read_dependencies` is organized according to operators. For each operator, running condition is met iff all dependencies are ready.
             for (const auto& dep : _read_dependencies[i]) {
-                if (_try_block(dep.get())) {
+                if (_is_blocked_by(dep.get())) {
                     return true;
                 }
             }
@@ -363,9 +363,9 @@ bool PipelineTask::_is_blocked() {
             }
         }
     }
-    return _try_block(_memory_sufficient_dependency.get()) ||
+    return _is_blocked_by(_memory_sufficient_dependency.get()) ||
            std::ranges::any_of(_write_dependencies,
-                               [this](const auto& dep) { return _try_block(dep.get()); });
+                               [this](const auto& dep) { return _is_blocked_by(dep.get()); });
 }
 
 void PipelineTask::unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline) {

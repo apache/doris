@@ -698,7 +698,7 @@ TEST_F(PipelineTaskTest, TEST_STATE_TRANSITION) {
     // Cancellation can close a waiting task without executing it again.
     task->_exec_state = PipelineTask::State::RUNNABLE;
     auto dep = _query_ctx->get_execution_dependency();
-    ASSERT_TRUE(task->_try_block(dep.get()));
+    ASSERT_TRUE(task->_is_blocked_by(dep.get()));
     ASSERT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
     ASSERT_TRUE(task->close(Status::OK()).ok());
     EXPECT_EQ(task->_blocked_dep.load(), nullptr);
@@ -753,7 +753,7 @@ TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
     task->_wake_up_early = true;
     auto dep = std::make_shared<Dependency>(0, 0, "test_dep", false);
     task->_execution_dependencies.push_back(dep);
-    ASSERT_TRUE(task->_try_block(dep.get()));
+    ASSERT_TRUE(task->_is_blocked_by(dep.get()));
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
 
     std::promise<void> wake_up_reached_promise;

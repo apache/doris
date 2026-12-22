@@ -195,7 +195,7 @@ private:
     friend class HybridTaskScheduler;
     friend class TaskScheduler;
 
-    bool _try_block(Dependency* dep);
+    bool _is_blocked_by(Dependency* dep);
     void wake_up();
 
     void _stop_accepting_submit();
