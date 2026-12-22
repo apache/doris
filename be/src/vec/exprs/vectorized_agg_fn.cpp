@@ -139,12 +139,19 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
         child_expr_name.emplace_back(_input_exprs_ctx->root()->expr_name());
     }
 
+    // One name per argument, so that column_names[i] always describes argument i.
     std::vector<std::string> column_names;
+    column_names.reserve(_input_exprs_ctxs.size());
     for (const auto& expr_ctx : _input_exprs_ctxs) {
         const auto& root = expr_ctx->root();
-        if (!root->expr_name().empty() && !root->is_constant()) {
-            column_names.emplace_back(root->expr_name());
+        std::string name;
+        if (!root->is_constant()) {
+            name = root->expr_name();
         }
+        if (name.empty()) {
+            name = root->expr_label();
+        }
+        column_names.emplace_back(std::move(name));
     }
 
     const DataTypes& argument_types =
