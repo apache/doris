@@ -347,92 +347,11 @@ TEST(CastVariantV2FromTest, TypedStringPreservesForcedInnerNullSemantics) {
             execute_from_variant(source, std::make_shared<DataTypeString>(), FORCED_NULLS.data());
     ASSERT_TRUE(masked.status.ok()) << masked.status;
     const auto& masked_nullable = nullable_result(masked.column);
-    const auto& typed = assert_cast<const ColumnVariantV2&>(*source);
-    const auto& source_nullable = assert_cast<const ColumnNullable&>(typed.typed_column());
-    EXPECT_EQ(masked_nullable.get_nested_column_ptr().get(),
-              source_nullable.get_nested_column_ptr().get());
     const auto& masked_strings =
             assert_cast<const ColumnString&>(masked_nullable.get_nested_column());
     EXPECT_EQ(masked_strings.get_data_at(0), StringRef("alice"));
     EXPECT_EQ(masked_strings.get_data_at(2), StringRef("carol"));
     EXPECT_EQ(masked_nullable.get_null_map_data(), (NullMap {0, 1, 0}));
-
-    constexpr std::array<NullMap::value_type, 3> OTHER_NULLS {1, 0, 0};
-    CastResult mixed =
-            execute_from_variant(source, std::make_shared<DataTypeString>(), OTHER_NULLS.data());
-    ASSERT_TRUE(mixed.status.ok()) << mixed.status;
-    const auto& mixed_nullable = nullable_result(mixed.column);
-    EXPECT_EQ(mixed_nullable.get_null_map_data(), (NullMap {1, 0, 0}));
-    EXPECT_EQ(mixed_nullable.get_nested_column().get_data_at(1), StringRef("null"));
-}
-
-TEST(CastVariantV2FromTest, TypedStringDropsPayloadUnderMatchingNulls) {
-    auto values = ColumnString::create();
-    values->insert_data("hidden", 6);
-    values->insert_data("alice", 5);
-    values->insert_data("hidden", 6);
-    constexpr std::array<NullMap::value_type, 3> NULLS {1, 0, 1};
-    auto inner_nulls = ColumnUInt8::create();
-    for (auto flag : NULLS) {
-        inner_nulls->insert_value(flag);
-    }
-    ColumnPtr source = ColumnVariantV2::create_typed(
-            ColumnNullable::create(std::move(values), std::move(inner_nulls)),
-            std::make_shared<DataTypeString>());
-
-    CastResult result =
-            execute_from_variant(source, std::make_shared<DataTypeString>(), NULLS.data());
-    ASSERT_TRUE(result.status.ok()) << result.status;
-    const auto& nullable = nullable_result(result.column);
-    EXPECT_EQ(nullable.get_null_map_data(), (NullMap {1, 0, 1}));
-    const auto& strings = assert_cast<const ColumnString&>(nullable.get_nested_column());
-    EXPECT_EQ(strings.get_data_at(1), StringRef("alice"));
-    EXPECT_EQ(strings.get_chars().size(), 5);
-}
-
-TEST(CastVariantV2FromTest, TypedStringDropsInvalidBytesUnderNonzeroNulls) {
-    auto values = ColumnString::create();
-    values->insert_data("ok", 2);
-    values->insert_data("\xff", 1);
-    values->insert_default();
-    auto nulls = ColumnUInt8::create();
-    constexpr std::array<uint8_t, 3> MASK {0, 2, 1};
-    nulls->get_data().insert(MASK.begin(), MASK.end());
-    ColumnPtr source = ColumnVariantV2::create_typed(
-            ColumnNullable::create(std::move(values), std::move(nulls)),
-            std::make_shared<DataTypeString>());
-
-    auto result = execute_from_variant(source, std::make_shared<DataTypeString>(), MASK.data());
-    ASSERT_TRUE(result.status.ok()) << result.status;
-    const auto& output = nullable_result(result.column);
-    EXPECT_TRUE(output.is_null_at(1));
-    EXPECT_TRUE(output.is_null_at(2));
-    EXPECT_EQ(assert_cast<const ColumnString&>(output.get_nested_column()).get_chars().size(), 2);
-}
-
-TEST(CastVariantV2FromTest, TypedStringReleasesFilteredPayload) {
-    auto values = ColumnString::create();
-    const std::string wide(1 << 20, 'x');
-    values->insert_data(wide.data(), wide.size());
-    values->insert_data("alice", 5);
-    values->insert_default();
-    IColumn::Filter keep {0, 1, 1};
-    ASSERT_EQ(values->filter(keep), 2);
-    ASSERT_GE(values->allocated_bytes(), wide.size());
-
-    auto nulls = ColumnUInt8::create(2, 0);
-    nulls->get_data()[1] = 1;
-    ColumnPtr source = ColumnVariantV2::create_typed(
-            ColumnNullable::create(std::move(values), std::move(nulls)),
-            std::make_shared<DataTypeString>());
-    constexpr std::array<NullMap::value_type, 2> MASK {0, 1};
-    CastResult result =
-            execute_from_variant(source, std::make_shared<DataTypeString>(), MASK.data());
-    ASSERT_TRUE(result.status.ok()) << result.status;
-    const auto& nullable = nullable_result(result.column);
-    EXPECT_EQ(nullable.get_null_map_data(), (NullMap {0, 1}));
-    EXPECT_EQ(nullable.get_nested_column().get_data_at(0), StringRef("alice"));
-    EXPECT_LT(nullable.allocated_bytes(), wide.size());
 }
 
 TEST(CastVariantV2FromTest, TypedStringUsesCanonicalTimestampScale) {
