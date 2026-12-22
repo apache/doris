@@ -33,6 +33,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -78,6 +79,7 @@ import com.google.common.collect.ImmutableSet;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -1004,20 +1006,26 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
 
     /**
      * Resolves placeholder IvmAggTarget slots to actual slots from the rebuilt Aggregate output.
-     * Matching is done by column name.
+     * Matching prefers ExprId so distinct aggregates sharing the same raw SQL label stay separate,
+     * falling back to column name when an ExprId is not present.
      */
     private List<IvmAggTarget> resolveAggTargetSlots(List<IvmAggTarget> placeholderTargets,
             List<Slot> newAggSlots) {
-        // Build name→slot map from the new Aggregate output
+        Map<ExprId, Slot> slotByExprId = new HashMap<>();
         Map<String, Slot> slotByName = new LinkedHashMap<>();
         for (Slot slot : newAggSlots) {
+            slotByExprId.put(slot.getExprId(), slot);
             slotByName.put(slot.getName(), slot);
         }
 
         List<IvmAggTarget> resolved = new ArrayList<>();
         for (IvmAggTarget target : placeholderTargets) {
-            // Resolve visible slot
-            Slot resolvedVisible = slotByName.get(target.getVisibleSlot().getName());
+            // Resolve visible slot by ExprId first so two distinct aggregates with the same raw label
+            // (e.g. unnamed SUM(1) and explicit SUM(2) AS 'SUM(1)') do not collapse onto one slot.
+            Slot resolvedVisible = slotByExprId.get(target.getVisibleSlot().getExprId());
+            if (resolvedVisible == null) {
+                resolvedVisible = slotByName.get(target.getVisibleSlot().getName());
+            }
             if (resolvedVisible == null) {
                 throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                         "IVM: failed to resolve visible slot '"
@@ -1027,7 +1035,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // Resolve hidden state slots
             ImmutableMap.Builder<IvmAggStateKey, Slot> resolvedHidden = ImmutableMap.builder();
             for (Map.Entry<IvmAggStateKey, Slot> entry : target.getHiddenStateSlots().entrySet()) {
-                Slot resolvedSlot = slotByName.get(entry.getValue().getName());
+                Slot resolvedSlot = slotByExprId.get(entry.getValue().getExprId());
+                if (resolvedSlot == null) {
+                    resolvedSlot = slotByName.get(entry.getValue().getName());
+                }
                 if (resolvedSlot == null) {
                     throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                             "IVM: failed to resolve hidden state slot '"
@@ -1047,9 +1058,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     // whitelisted: result sink — recurse into child, then prepend row-id to output exprs
     @Override
     public Plan visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, NormalizeContext context) {
-        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
-        Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> sinkOutputs = alignResultSinkOutputsWithMtmv(sink.getOutputExprs());
+        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sinkOutputs);
+        Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
                 rewriteOutputsWithIvmHiddenColumns(newChild, sinkOutputs, context.isFirstNonSink));
 

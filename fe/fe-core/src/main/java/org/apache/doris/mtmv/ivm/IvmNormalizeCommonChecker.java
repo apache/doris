@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 
 import com.google.common.collect.ImmutableSet;
 
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -102,7 +103,11 @@ final class IvmNormalizeCommonChecker {
      * the schema the user reads, leaving an MV that holds fewer columns than its query produced.
      */
     static void checkResultSinkOutputNames(LogicalResultSink<? extends Plan> sink) {
-        for (NamedExpression output : sink.getOutputExprs()) {
+        checkResultSinkOutputNames(sink.getOutputExprs());
+    }
+
+    static void checkResultSinkOutputNames(List<NamedExpression> outputs) {
+        for (NamedExpression output : outputs) {
             try {
                 FeNameFormat.checkColumnName(output.getName());
             } catch (AnalysisException e) {

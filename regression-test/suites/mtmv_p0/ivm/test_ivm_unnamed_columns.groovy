@@ -221,15 +221,23 @@ suite("test_ivm_unnamed_columns") {
     sql """UPDATE ivm_unnamed_base SET v = 15 WHERE id = 1"""
     sql """DELETE FROM ivm_unnamed_base WHERE id = 3"""
 
-    // Dry run on unnamed aggregate and unnamed expression must succeed before consuming streams.
+    // Dry run on unnamed aggregate and unnamed expression must succeed before consuming streams,
+    // and preview values must match what incremental refresh will write.
     def dryRunAgg = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_agg_shared INCREMENTAL WITH DRY RUN"""
     assertTrue(dryRunAgg.size() > 0)
     assertTrue(dryRunAgg[0].containsKey("__sum_1"))
     assertTrue(dryRunAgg[0].containsKey("__avg_2"))
+    def dryRunAggGroup3 = dryRunAgg.find { it.g == 3 }
+    assertNotNull(dryRunAggGroup3)
+    assertEquals(100L, (dryRunAggGroup3.__sum_1 as Number).longValue())
+    assertEquals(100.0d, (dryRunAggGroup3.__avg_2 as Number).doubleValue(), 1e-6d)
 
     def dryRunExpr = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN"""
     assertTrue(dryRunExpr.size() > 0)
     assertTrue(dryRunExpr[0].containsKey("__add_1"))
+    def dryRunExprId6 = dryRunExpr.find { it.id == 6 }
+    assertNotNull(dryRunExprId6)
+    assertEquals(101L, (dryRunExprId6.__add_1 as Number).longValue())
 
     for (mv in allMvs) {
         if (mv == "mv_unnamed_agg_bitmap") {
@@ -244,6 +252,12 @@ suite("test_ivm_unnamed_columns") {
         }
     }
 
+    // Empty dry run after consuming the stream must keep the physical result schema and hidden columns.
+    def emptyDryRunMeta = sql_meta """REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN"""
+    def emptyDryRunColNames = emptyDryRunMeta.collect { it[0] }
+    assertEquals(["__DORIS_IVM_ROW_ID_COL__", "id", "__add_1", "__DORIS_SEQUENCE_COL__", "__DORIS_DELETE_SIGN__"],
+            emptyDryRunColNames)
+
     order_qt_agg_basic """SELECT g, __count_1, __count_2, __sum_3, __avg_4, __min_5, __max_6 FROM mv_unnamed_agg_basic"""
     order_qt_agg_array """SELECT g, array_sort(__array_agg_1) FROM mv_unnamed_agg_array"""
     order_qt_agg_bitmap """SELECT g, bitmap_to_string(__bitmap_union_1), __bitmap_union_count_2 FROM mv_unnamed_agg_bitmap"""
@@ -254,4 +268,87 @@ suite("test_ivm_unnamed_columns") {
     order_qt_star_expr """SELECT id, g, v, __add_3 FROM mv_unnamed_star_expr"""
     order_qt_union_expr """SELECT id, `v + 1` FROM mv_unnamed_union_expr"""
     order_qt_auto """SELECT g, __sum_1, __count_2 FROM mv_unnamed_auto"""
+
+    // 11. Colliding raw aggregate labels: unnamed SUM(1) (__sum_1) and explicit SUM(2) AS 'SUM(1)'
+    // must remain separate through aggregate target resolution and apply.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_agg_collide_base"""
+    sql """
+        CREATE TABLE ivm_unnamed_agg_collide_base (
+            id INT,
+            g INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_agg_collide_base VALUES (1, 10)"""
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_agg_collide"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_agg_collide
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT g, SUM(1), SUM(2) AS 'SUM(1)' FROM ivm_unnamed_agg_collide_base GROUP BY g;
+    """
+    refreshComplete("mv_unnamed_agg_collide")
+    sql """INSERT INTO ivm_unnamed_agg_collide_base VALUES (2, 10)"""
+    refreshIncremental("mv_unnamed_agg_collide")
+    order_qt_agg_collide """SELECT g, __sum_1, `SUM(1)` FROM mv_unnamed_agg_collide"""
+
+    // 12. Long unnamed expression (>256 chars) and string truncation coercion in dry run.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_str_base"""
+    sql """
+        CREATE TABLE ivm_unnamed_str_base (
+            id INT,
+            s STRING
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_str_base VALUES (1, 'hello')"""
+
+    def longLiteral = "x" * 270
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_long_label"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_long_label
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT id, CONCAT(s, '${longLiteral}') FROM ivm_unnamed_str_base;
+    """
+    refreshComplete("mv_unnamed_long_label")
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_trunc_str"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_trunc_str
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT CAST(CONCAT(s, s) AS STRING), id FROM ivm_unnamed_str_base;
+    """
+    refreshComplete("mv_unnamed_trunc_str")
+
+    sql """INSERT INTO ivm_unnamed_str_base VALUES (2, repeat('a', 40000))"""
+
+    def dryRunLongLabel = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_long_label INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunLongLabel.size())
+    assertEquals(2, (dryRunLongLabel[0].id as Number).intValue())
+    assertTrue(dryRunLongLabel[0].containsKey("__concat_1"))
+    refreshIncremental("mv_unnamed_long_label")
+
+    def dryRunTrunc = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunTrunc.size())
+    assertEquals(65533, (dryRunTrunc[0].__cast_0 as String).length())
+    refreshIncremental("mv_unnamed_trunc_str")
+    order_qt_trunc_str """SELECT id, length(__cast_0) FROM mv_unnamed_trunc_str"""
 }

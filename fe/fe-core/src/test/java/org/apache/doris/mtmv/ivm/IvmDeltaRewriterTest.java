@@ -34,9 +34,11 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -49,8 +51,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
@@ -737,6 +742,171 @@ class IvmDeltaRewriterTest extends IvmDeltaTestBase {
                 .collect(Collectors.toList());
         Assertions.assertEquals(
                 ImmutableList.of(Column.IVM_ROW_ID_COL, "ID", "__ADD_1",
+                        Column.SEQUENCE_COL, Column.DELETE_SIGN),
+                outputNames);
+    }
+
+    @Test
+    void testAggregatesWithCollidingRawLabelsStaySeparate() {
+        LogicalOlapScan scan = buildScanForTable(123, "colliding_agg_labels");
+        bumpBaseTableTso(scan.getTable(), 20);
+        setStreamOffset(scan.getTable(), getRegisteredStream(scan.getTable(), 1L), 10);
+        Slot name = scan.getOutput().get(1);
+        Alias unnamedSum1 = new Alias(new Sum(new IntegerLiteral(1)), "sum(1)", true);
+        Alias aliasedSum2 = new Alias(new Sum(new IntegerLiteral(2)), "sum(1)", false);
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(name), ImmutableList.of(name, unnamedSum1, aliasedSum2), scan);
+
+        ConnectContext createCtx = newConnectContext();
+        JobContext createJobCtx = newJobContextForRoot(agg, createCtx);
+        Plan createNormalized = new IvmNormalizeUniqKeysMTMV().normalize(agg, createJobCtx);
+        IvmRewriteResult createResult = createJobCtx.getCascadesContext().getIvmRewriteResult().get();
+        Assertions.assertEquals(2, createResult.getAggMeta().getAggTargets().size());
+        Assertions.assertNotEquals(
+                createResult.getAggMeta().getAggTargets().get(0).getVisibleSlot().getExprId(),
+                createResult.getAggMeta().getAggTargets().get(1).getVisibleSlot().getExprId());
+
+        List<Slot> mvSlots = new ArrayList<>();
+        for (Slot s : createNormalized.getOutput()) {
+            if (s.getExprId().equals(unnamedSum1.getExprId())) {
+                mvSlots.add(s.withName("__sum_1"));
+            } else {
+                mvSlots.add(s);
+            }
+        }
+        MTMV mtmv = buildMtmvFromPlan(mvSlots);
+
+        LogicalProject<Plan> rawAdapter = new LogicalProject<>(ImmutableList.of(
+                new Alias(new BigIntLiteral(0), Column.IVM_ROW_ID_COL),
+                new Alias(name, "name"),
+                new Alias(unnamedSum1.toSlot(), "__sum_1"),
+                new Alias(aliasedSum2.toSlot(), "sum(1)"),
+                new Alias(new BigIntLiteral(0), Column.IVM_AGG_COUNT_COL),
+                new Alias(new BigIntLiteral(0), "__DORIS_IVM_AGG_0_COUNT_COL__"),
+                new Alias(new BigIntLiteral(0), "__DORIS_IVM_AGG_1_COUNT_COL__"),
+                new Alias(new BigIntLiteral(0), Column.SEQUENCE_COL),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN)),
+                agg);
+        ConnectContext refreshCtx = newConnectContext();
+        refreshCtx.getStatementContext().setIvmRewriteContext(Optional.of(IvmRewriteContext.incremental(mtmv)));
+        JobContext refreshJobCtx = newJobContextForRoot(rawAdapter, refreshCtx);
+        Plan normalizedWithAdapter = new IvmNormalizeUniqKeysMTMV().normalize(rawAdapter, refreshJobCtx);
+        IvmRewriteResult rewriteResult = refreshJobCtx.getCascadesContext().getIvmRewriteResult().get();
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedWithAdapter, rewriteResult, IvmRewriteContext.incremental(mtmv), refreshCtx);
+
+        // Locate the finalProject below the reattached adapterProject and verify __sum_1 and sum(1) bind to
+        // distinct ExprIds (the two separate aggregate outputs, not the same overwritten expression).
+        LogicalProject<?> finalProject = (LogicalProject<?>) rewritten.child(0);
+        NamedExpression sum1Out = finalProject.getProjects().stream()
+                .filter(p -> "__sum_1".equals(p.getName()))
+                .findFirst()
+                .orElseThrow();
+        NamedExpression sum2Out = finalProject.getProjects().stream()
+                .filter(p -> "sum(1)".equals(p.getName()))
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertNotEquals(sum1Out.getInputSlots(), sum2Out.getInputSlots());
+    }
+
+    @Test
+    void testDryRunAlignsLongUnnamedLabelBeforeNameValidation() {
+        LogicalOlapScan scan = buildScanForTable(124, "long_unnamed_label");
+        Slot id = scan.getOutput().get(0);
+        Slot name = scan.getOutput().get(1);
+        String longLabel = "concat(name, '" + "a".repeat(270) + "')";
+        Alias longExpr = new Alias(name, longLabel, true);
+        LogicalProject<LogicalOlapScan> queryProject = new LogicalProject<>(
+                ImmutableList.of(id, longExpr), scan);
+        LogicalResultSink<Plan> resultSink = new LogicalResultSink<>(
+                ImmutableList.copyOf(queryProject.getOutput()), queryProject);
+
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(
+                id, name.withName("__concat_1")));
+
+        ConnectContext dryRunCtx = newConnectContext();
+        dryRunCtx.getStatementContext().setIvmRewriteContext(
+                Optional.of(IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty())));
+        JobContext dryRunJobCtx = newJobContextForRoot(resultSink, dryRunCtx);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(resultSink, dryRunJobCtx);
+
+        List<String> outputNames = normalized.getOutput().stream()
+                .map(Slot::getName)
+                .collect(Collectors.toList());
+        Assertions.assertTrue(outputNames.contains("__concat_1"));
+    }
+
+    @Test
+    void testDryRunAppliesStringTruncationToMatchTargetColumn() {
+        LogicalOlapScan scan = buildScanForTable(125, "trunc_string_dry_run");
+        bumpBaseTableTso(scan.getTable(), 20);
+        setStreamOffset(scan.getTable(), getRegisteredStream(scan.getTable(), 1L), 10);
+        Slot id = scan.getOutput().get(0);
+        Slot name = scan.getOutput().get(1);
+        Alias castToString = new Alias(new Cast(name, StringType.INSTANCE), "cast(name as string)", true);
+        LogicalProject<LogicalOlapScan> queryProject = new LogicalProject<>(
+                ImmutableList.of(id, castToString), scan);
+
+        ConnectContext connectContext = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(queryProject, connectContext);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(queryProject, jobContext);
+        IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().get();
+
+        List<Slot> normOutputs = normalized.getOutput();
+        Slot truncatedTarget = new SlotReference(
+                normOutputs.get(2).getExprId(), "__cast_1", VarcharType.createVarcharType(10), true, ImmutableList.of());
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(
+                normOutputs.get(0), normOutputs.get(1), truncatedTarget));
+
+        Map<String, Expression> externalMapping = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        externalMapping.put(Column.IVM_ROW_ID_COL, normOutputs.get(0));
+        externalMapping.put("id", normOutputs.get(1));
+        externalMapping.put("__cast_1", normOutputs.get(2));
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalized, rewriteResult, IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty()),
+                connectContext, externalMapping);
+
+        LogicalProject<?> finalProject = (LogicalProject<?>) rewritten;
+        NamedExpression castOut = finalProject.getProjects().stream()
+                .filter(p -> "__cast_1".equals(p.getName()))
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertInstanceOf(Alias.class, castOut);
+        Assertions.assertInstanceOf(Substring.class, ((Alias) castOut).child());
+    }
+
+    @Test
+    void testEmptyDryRunDeltaKeepsPhysicalResultSchema() {
+        LogicalOlapScan scan = buildScanForTable(126, "empty_dry_run_schema");
+        bumpBaseTableTso(scan.getTable(), 20);
+        // Stream offset already equals table TSO -> delta is empty.
+        setStreamOffset(scan.getTable(), getRegisteredStream(scan.getTable(), 1L), 20);
+        Slot id = scan.getOutput().get(0);
+        Alias addExpr = new Alias(new Add(id, new IntegerLiteral(1)), "(id + 1)", true);
+        LogicalProject<LogicalOlapScan> queryProject = new LogicalProject<>(
+                ImmutableList.of(id, addExpr), scan);
+
+        ConnectContext connectContext = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(queryProject, connectContext);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(queryProject, jobContext);
+        IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().get();
+
+        List<Slot> normOutputs = normalized.getOutput();
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(
+                normOutputs.get(0), normOutputs.get(1), normOutputs.get(2).withName("__add_1")));
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalized, rewriteResult, IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty()),
+                connectContext, ImmutableMap.of());
+
+        Assertions.assertInstanceOf(LogicalEmptyRelation.class, rewritten);
+        List<String> outputNames = rewritten.getOutput().stream()
+                .map(Slot::getName)
+                .collect(Collectors.toList());
+        Assertions.assertEquals(
+                ImmutableList.of(Column.IVM_ROW_ID_COL, "id", "__add_1",
                         Column.SEQUENCE_COL, Column.DELETE_SIGN),
                 outputNames);
     }

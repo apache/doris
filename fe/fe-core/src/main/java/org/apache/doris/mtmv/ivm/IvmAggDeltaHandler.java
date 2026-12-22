@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -57,6 +58,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -340,6 +342,7 @@ class IvmAggDeltaHandler {
         Plan joinInput = aggMeta.isScalarAgg() ? join : buildNetZeroFilter(join, delta, mvGroupCount);
 
         Map<String, Expression> finalByColumnName = new LinkedHashMap<>();
+        Map<ExprId, Expression> finalByExprId = new HashMap<>();
         Expression newGroupCount = aggExpressionBuilder.assertNonNegative(
                 new Add(aggExpressionBuilder.zeroIfNullMvSlot(rawMvScan, aggMeta.getGroupCountSlot().getName()),
                         deltaGroupCount(delta)),
@@ -357,8 +360,8 @@ class IvmAggDeltaHandler {
             }
         }
         IvmAggApplyContext applyContext = new IvmAggApplyContext(
-                finalByColumnName, rawMvScan, delta.applyDeltaSlots, newGroupCount, aggExpressionBuilder,
-                visibleColumnNames);
+                finalByColumnName, finalByExprId, rawMvScan, delta.applyDeltaSlots, newGroupCount,
+                aggExpressionBuilder, visibleColumnNames);
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             // The same processor that declared the target's delta outputs now merges old MV state and resolved delta
             // slots into the final visible column and any hidden state columns.
@@ -386,7 +389,7 @@ class IvmAggDeltaHandler {
             int groupKeyIndex = groupKeyIndexIn(target, aggMeta);
             Expression expr = groupKeyIndex >= 0
                     ? delta.deltaGroupKeySlots.get(groupKeyIndex)
-                    : finalByColumnName.get(target.getName());
+                    : finalByExprId.getOrDefault(target.getExprId(), finalByColumnName.get(target.getName()));
             if (expr == null) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM agg delta rewrite missing output expression for column: "
