@@ -50,6 +50,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
+#include "core/string_ref.h"
 #include "core/types.h"
 #include "core/value/large_int_value.h"
 #include "cpp/private_member_accessor.hpp"
@@ -501,6 +502,39 @@ std::string get_compression_string(doris::segment_v2::CompressionTypePB compress
     }
 }
 
+std::string format_binary_value(StringRef str) {
+    std::string result = "'";
+    for (size_t i = 0; i < str.size && i < 50; ++i) {
+        // Escape quotes and special characters
+        char c = str.data[i];
+        if (c == '\0') {
+            result += "\\0";
+        } else if (c == '\n') {
+            result += "\\n";
+        } else if (c == '\r') {
+            result += "\\r";
+        } else if (c == '\t') {
+            result += "\\t";
+        } else if (c == '\'') {
+            result += "\\'";
+        } else if (c == '\\') {
+            result += "\\\\";
+        } else if (static_cast<unsigned char>(c) < 32) {
+            // Other control characters
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned char>(c));
+            result += buf;
+        } else {
+            result += c;
+        }
+    }
+    if (str.size > 50) {
+        result += "...";
+    }
+    result += "'";
+    return result;
+}
+
 // Helper function to format a single value from a column
 std::string format_column_value(const doris::IColumn& column, size_t row,
                                 doris::FieldType field_type, const IDataType& data_type) {
@@ -570,41 +604,16 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
         case FieldType::OLAP_FIELD_TYPE_CHAR:
         case FieldType::OLAP_FIELD_TYPE_VARCHAR:
         case FieldType::OLAP_FIELD_TYPE_STRING:
+        case FieldType::OLAP_FIELD_TYPE_JSONB:
+            return format_binary_value(column.get_data_at(row));
         case FieldType::OLAP_FIELD_TYPE_HLL:
         case FieldType::OLAP_FIELD_TYPE_BITMAP:
-        case FieldType::OLAP_FIELD_TYPE_JSONB:
         case FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE: {
-            const StringRef& str = column.get_data_at(row);
-            std::string result = "'";
-            for (size_t i = 0; i < str.size && i < 50; ++i) {
-                // Escape quotes and special characters
-                char c = str.data[i];
-                if (c == '\0') {
-                    result += "\\0";
-                } else if (c == '\n') {
-                    result += "\\n";
-                } else if (c == '\r') {
-                    result += "\\r";
-                } else if (c == '\t') {
-                    result += "\\t";
-                } else if (c == '\'') {
-                    result += "\\'";
-                } else if (c == '\\') {
-                    result += "\\\\";
-                } else if (static_cast<unsigned char>(c) < 32) {
-                    // Other control characters
-                    char buf[8];
-                    snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned char>(c));
-                    result += buf;
-                } else {
-                    result += c;
-                }
-            }
-            if (str.size > 50) {
-                result += "...";
-            }
-            result += "'";
-            return result;
+            // ColumnComplexType::get_data_at points at the deserialized object,
+            // not its bytes. Serialize it before applying the usual display limit.
+            const auto bytes =
+                    data_type.to_string(column, row, DataTypeSerDe::get_default_format_options());
+            return format_binary_value(StringRef(bytes));
         }
         case FieldType::OLAP_FIELD_TYPE_DECIMAL:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
@@ -1135,6 +1144,16 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
         if (!page.readable) {
             ++unreadable_pages;
         } else if (page.ok()) {
+            // A valid CRC cannot make a dense page readable by an unwrapped codec.
+            // The converse is legal: an adaptive column can fall back to compact pages.
+            if (page.dense_null &&
+                (page.page_type != DATA_PAGE || column_meta.encoding() != ADAPTIVE_DENSE_NULLS)) {
+                return Status::Corruption(
+                        "Dense NULL page at {} incompatible with column {} "
+                        "(page type={}, encoding={})",
+                        pp.offset, column_meta.column_id(), PageTypePB_Name(page.page_type),
+                        get_encoding_string(column_meta.encoding()));
+            }
             ++valid_pages;
             dense_null_pages += page.dense_null;
         } else {
@@ -1170,6 +1189,10 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
             dict_unreadable = true;
         } else if (!page.ok()) {
             dict_bad = true;
+        } else if (page.dense_null) {
+            // Even a wrapped column stores its dictionary without row slots.
+            return Status::Corruption("Dense NULL page at {} used as dictionary for column {}",
+                                      dict_page.offset, column_meta.column_id());
         }
     }
 
@@ -1416,29 +1439,32 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
     std::shared_ptr<ColumnReader> reader;
     RETURN_IF_ERROR(ColumnReader::create(opts, offsets, num_rows, file_reader, &reader));
     OlapReaderStatistics stats;
-    // The last page stores the exclusive end, not just the start of the last row.
-    // Check it before the range shortcuts: a declared zero would hide a missing
-    // item stream even for a full read. No offset values need decoding for a scan.
     reader->disable_index_meta_cache();
     OrdinalIndexReader* index = nullptr;
     RETURN_IF_ERROR(reader->get_ordinal_index_reader(index, &stats));
     if (index->num_data_pages() == 0) {
         return Status::Corruption("missing offset pages for column {}", meta.column_id());
     }
-    OrdinalPageIndexIterator last(index, index->num_data_pages() - 1);
-    const auto page = scan_page_checksum(file_reader, last.page());
-    // A footer must be readable even when value reads disable checksum verification.
-    if (!page.footer_ok ||
-        ((FLAGS_scan_segment_pages || FLAGS_verify_checksum) && !page.checksum_ok)) {
-        return Status::Corruption("invalid last offset page for column {} at {}: {}",
-                                  meta.column_id(), last.page().offset, page.error);
-    }
-    if (page.next_array_item_ordinal != items) {
-        return Status::Corruption(
-                "invalid terminal offset for column {}: expected {} items, got {}",
-                meta.column_id(), items,
-                page.next_array_item_ordinal ? std::to_string(*page.next_array_item_ordinal)
-                                             : "missing");
+    // The final page stores the exclusive end. Always check it for scans and
+    // empty payloads (a missing item stream can look empty), but don't require
+    // a healthy tail to dump an interior range such as just the first row.
+    const bool reaches_end = rows.start + rows.count == num_rows;
+    if (FLAGS_scan_segment_pages || items == 0 || reaches_end) {
+        OrdinalPageIndexIterator last(index, index->num_data_pages() - 1);
+        const auto page = scan_page_checksum(file_reader, last.page());
+        // A footer must be readable even when value reads disable checksum verification.
+        if (!page.footer_ok ||
+            ((FLAGS_scan_segment_pages || FLAGS_verify_checksum) && !page.checksum_ok)) {
+            return Status::Corruption("invalid last offset page for column {} at {}: {}",
+                                      meta.column_id(), last.page().offset, page.error);
+        }
+        if (page.next_array_item_ordinal != items) {
+            return Status::Corruption(
+                    "invalid terminal offset for column {}: expected {} items, got {}",
+                    meta.column_id(), items,
+                    page.next_array_item_ordinal ? std::to_string(*page.next_array_item_ordinal)
+                                                 : "missing");
+        }
     }
     if (rows.count == 0 || items == 0 || rows.count == num_rows) {
         *elements = {.start = 0, .count = rows.count == 0 ? 0 : items};
@@ -1452,15 +1478,14 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
     RETURN_IF_ERROR(iter.init(iter_opts));
     uint64_t begin = 0;
     uint64_t end = items;
-    if (rows.start != 0) {
-        RETURN_IF_ERROR(iter.seek_to_ordinal(rows.start));
-        RETURN_IF_ERROR(iter._peek_one_offset(&begin));
-    }
-    if (rows.start + rows.count != num_rows) {
+    RETURN_IF_ERROR(iter.seek_to_ordinal(rows.start));
+    RETURN_IF_ERROR(iter._peek_one_offset(&begin));
+    if (!reaches_end) {
         RETURN_IF_ERROR(iter.seek_to_ordinal(rows.start + rows.count));
         RETURN_IF_ERROR(iter._peek_one_offset(&end));
     }
-    if (begin > end || end > items) {
+    // A nonzero first offset would silently skip the leading items of a prefix.
+    if ((rows.start == 0 && begin != 0) || begin > end || end > items) {
         return Status::Corruption("invalid element range [{}, {}) for {} items in column {}", begin,
                                   end, items, meta.column_id());
     }

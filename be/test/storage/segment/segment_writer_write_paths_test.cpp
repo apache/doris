@@ -1059,20 +1059,38 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseNullMapSequenceMapping) {
 
 TEST_F(VerticalSegmentWriterWritePathsTest, DenseDictionaryPruning) {
     test::set_config(config::enable_low_cardinality_optimize, true);
+    // Two 2042-byte words exactly fill both dictionaries: V2 has a 4-byte
+    // trailer and two 4-byte offsets; V3 an 8-byte trailer and two 2-byte lengths.
+    const std::string low(2042, 'a');
+    const std::string high(2042, 'z');
+    struct Case {
+        int row;
+        const char* word;
+        bool at_limit = false;
+    };
     for (auto format : {TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2,
                         TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3}) {
         auto schema = create_schema(DUP_KEYS, false);
-        schema->append_column(create_child(3, FieldType::OLAP_FIELD_TYPE_VARCHAR, 32));
+        schema->append_column(create_child(3, FieldType::OLAP_FIELD_TYPE_VARCHAR, 2048));
         schema->set_storage_format(format);
         schema->set_storage_page_size(4096);
+        schema->set_storage_dict_page_size(4096);
         for (bool dense : {false, true}) {
             test::set_config(config::enable_experimental_dense_nullmap, dense);
             // The NULL slot shares a code with a real empty string, even if that
             // string first appears on a later page. Only the latter matches NOT IN.
             // Also keep a match after the skipped code when there is no real ''.
-            for (auto [match_row, match] : {std::pair {-1, ""}, {0, ""}, {2048, ""}, {2047, "z"}}) {
-                SCOPED_TRACE(fmt::format("format={} dense={} match_row={}", int(format), dense,
-                                         match_row));
+            // At the limit, probe 'm' inside the zone map. A late real '' or a
+            // third word must still trigger plain fallback, unlike a NULL slot.
+            for (auto [row, word, at_limit] : {Case {-1, ""},
+                                               {0, ""},
+                                               {2048, ""},
+                                               {2047, "z"},
+                                               {-1, "", true},
+                                               {1600, "", true},
+                                               {1600, "m", true}}) {
+                SCOPED_TRACE(fmt::format("format={} dense={} row={} word={} limit={}", int(format),
+                                         dense, row, word, at_limit));
                 MutableBlock input(schema->create_storage_block());
                 for (int i = 0; i < 2049; ++i) {
                     for (int cid = 0; cid < 3; ++cid) {
@@ -1080,11 +1098,14 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseDictionaryPruning) {
                                 reinterpret_cast<const char*>(&i), sizeof(i));
                     }
                     auto& str = input.get_column_by_position(3);
-                    if (i == match_row) {
-                        const StringRef word(match);
-                        str->insert_data(word.data, word.size);
+                    if (i == row) {
+                        const StringRef value(word);
+                        str->insert_data(value.data, value.size);
                     } else if (i % 3 == 1) {
                         str->insert_default();
+                    } else if (at_limit) {
+                        const auto& value = i % 3 == 0 ? low : high;
+                        str->insert_data(value.data(), value.size());
                     } else {
                         str->insert_data(i % 3 == 0 ? "a" : "b", 1);
                     }
@@ -1105,15 +1126,21 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseDictionaryPruning) {
                                     .ok());
                 ASSERT_EQ(metas.size(), schema->num_columns());
                 ASSERT_EQ(metas.back().encoding(), dense ? ADAPTIVE_DENSE_NULLS : DICT_ENCODING);
-                auto set = build_set<TYPE_STRING>();
-                for (const auto& value : {StringRef("a", 1), StringRef("b", 1)}) {
-                    set->insert(&value);
-                }
                 OlapReaderStatistics stats;
                 StorageReadOptions opts(stats);
                 opts.io_ctx.reader_type = ReaderType::READER_QUERY;
-                opts.column_predicates = {create_in_list_predicate<PredicateType::NOT_IN_LIST>(
-                        3, "3", std::make_shared<DataTypeString>(), set, false)};
+                if (at_limit) {
+                    opts.column_predicates = {create_comparison_predicate<PredicateType::EQ>(
+                            3, "3", std::make_shared<DataTypeString>(),
+                            Field::create_field<TYPE_STRING>("m"), false)};
+                } else {
+                    auto set = build_set<TYPE_STRING>();
+                    for (const auto& value : {StringRef("a", 1), StringRef("b", 1)}) {
+                        set->insert(&value);
+                    }
+                    opts.column_predicates = {create_in_list_predicate<PredicateType::NOT_IN_LIST>(
+                            3, "3", std::make_shared<DataTypeString>(), set, false)};
+                }
                 auto predicates = AndBlockColumnPredicate::create_shared();
                 predicates->add_column_predicate(
                         SingleColumnBlockPredicate::create_unique(opts.column_predicates.front()));
@@ -1134,9 +1161,17 @@ TEST_F(VerticalSegmentWriterWritePathsTest, DenseDictionaryPruning) {
                                 static_cast<int>(batch.get_by_position(0).column->get_int(i)));
                     }
                 }
-                EXPECT_EQ(stats.segment_dict_filtered, match_row == -1 ? 1 : 0);
-                EXPECT_EQ(matches,
-                          match_row == -1 ? std::vector<int>() : std::vector<int> {match_row});
+                // Predicate iterator initialization probes the last page and caches its encoding.
+                std::shared_ptr<ColumnReader> reader;
+                ASSERT_TRUE(segment->get_column_reader_for_pruning(schema->column(3), opts, &reader)
+                                    .ok());
+                using Encoding = ColumnReader::DictEncodingType;
+                EXPECT_EQ(reader->get_dict_encoding_type(),
+                          at_limit && row != -1 ? Encoding::PARTIAL_DICT_ENCODING
+                                                : Encoding::ALL_DICT_ENCODING);
+                EXPECT_EQ(stats.segment_dict_filtered, row == -1 ? 1 : 0);
+                const bool matched = row != -1 && (!at_limit || word[0] == 'm');
+                EXPECT_EQ(matches, matched ? std::vector<int> {row} : std::vector<int>());
             }
         }
     }

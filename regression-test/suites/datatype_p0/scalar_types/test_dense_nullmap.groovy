@@ -181,6 +181,18 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
         """
         sql "INSERT INTO test_dense_nullmap_decimal VALUES (1, 12.34, -1234567890.12), (2, NULL, 0.01)"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_objects"
+        sql """
+            CREATE TABLE test_dense_nullmap_objects (
+                id INT NOT NULL, b BITMAP BITMAP_UNION NOT NULL, h HLL HLL_UNION NOT NULL,
+                q QUANTILE_STATE QUANTILE_UNION NOT NULL
+            ) AGGREGATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql """INSERT INTO test_dense_nullmap_objects
+               SELECT 1, to_bitmap(7), hll_empty(), quantile_state_empty()
+               UNION ALL
+               SELECT 2, bitmap_from_string('1,2,3,4,5,6,7,8'), hll_empty(), quantile_state_empty()"""
         sql "set enable_agg_state=true"
         sql "DROP TABLE IF EXISTS test_dense_nullmap_agg"
         sql """
@@ -297,15 +309,15 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
 
         // One ordinal entry pointing at a checksummed data page. Only the footer
         // is needed: a physical scan must validate metadata without decoding values.
-        def offsetPage = { int tail ->
-            // PageFooterPB with one row and DataPageFooterPB.next_array_item_ordinal.
-            byte[] bytes = [8, 1, 16, 0, 58, 8, 8, 0, 16, 1, 24, 0, 32, tail] as byte[]
+        def checkedPage = { int type, int tag, int value ->
+            byte[] bytes = [8, type, 16, 0, 58, 8, 8, 0, 16, 1, 24, 0, tag, value] as byte[]
             def buffer = java.nio.ByteBuffer.allocate(bytes.length + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             buffer.put(bytes).putInt(bytes.length)
             def crc = new java.util.zip.CRC32C()
             crc.update(buffer.array(), 0, buffer.position())
             return buffer.putInt((int) crc.value).array()
         }
+        def offsetPage = { int tail -> checkedPage(1, 32, tail) } // next_array_item_ordinal
         // All length-delimited fields below fit in one byte.
         def field = { int tag, List bytes -> [tag, bytes.size()] + bytes }
         def oneRow = { List column -> [8, 1] + field(0x12, column) + [0x18, 1] }
@@ -327,6 +339,14 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                       "Invalid ADAPTIVE_DENSE_NULLS", emptyPage, scan)
 
         def scalar = [0x18, 5, 0x28, 6] + ordinal
+        // DataPageFooterPB.is_dense_null (5) requires a DATA_PAGE and the
+        // wrapper (10), but the wrapper also permits compact fallback pages.
+        def legacy = scalar + noCompression + [0x38, 1]
+        def wrapped = [0x18, 5, 0x28, 10, 0x38, 1, 0xf0, 1, 6] + noCompression + ordinal
+        inspectFooter(oneRow(legacy), "Dense NULL page", checkedPage(1, 40, 1), scan)
+        inspectFooter(oneRow(wrapped), "Dense NULL page", checkedPage(3, 40, 1), scan)
+        def compact = inspectFooter(oneRow(wrapped), null, checkedPage(1, 40, 0), scan)
+        assertTrue(compact.contains("dense_null_pages=0"), compact)
         inspectFooter(oneRow(scalar), "unknown compression type", emptyPage, scan)
         inspectFooter(oneRow(scalar + noCompression + field(0x42, [8, 0])),
                       "invalid column index type", emptyPage, scan)
@@ -368,7 +388,7 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             }
             return segments
         }
-        inspectTable("test_dense_nullmap", [
+        def arrays = inspectTable("test_dense_nullmap", [
             "BIT_SHUFFLE",
             "dense:BIT_SHUFFLE",
             "dense:BIT_SHUFFLE",
@@ -417,6 +437,19 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             assertTrue(values.readLines().any { it.trim() == expected }, values)
         }
 
+        def objects = segmentFiles("test_dense_nullmap_objects")
+        assertEquals(1, objects.size())
+        def objectScan = dump(objects[0], scan)
+        assertTrue(objectScan.contains("Columns Checked: 4"), objectScan)
+        // The tool's default bitmap serializer uses SET + count + uint64 values,
+        // even for 7 alone. Empty HLL is one byte, empty quantile has float 2048 first.
+        def objectRows = dump(objects[0], ["--rows=-1"]).readLines().collect { it.trim() }
+        assertEquals(["[0] '\\x05\\x01\\x07\\0\\0\\0\\0\\0\\0\\0'", "[0] '\\0'", "[0] '\\0\\0\\0E\\0'"],
+                     objectRows.findAll { it.startsWith("[0] '") })
+        // The 50-byte display limit fits six of the eight SET elements, in any order.
+        def bitmap = objectRows.find { it.startsWith("[1] '\\x05\\x08") }
+        assertTrue(bitmap != null && bitmap.endsWith("...'") && bitmap.count('\\0') == 42, objectRows.toString())
+
         // V2 stores the sparse stream after the VARIANT root, not under it.
         def v2 = segmentFiles("test_dense_nullmap_pages_V2")
         assertEquals(1, v2.size())
@@ -447,21 +480,40 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         def root = report.substring(report.indexOf("type=VARIANT"), report.indexOf("__DORIS_VARIANT_SPARSE__"))
         assertTrue(root.contains("summary pages=1 valid=1"), root)
         assertTrue(root.contains("dict offset=" + dictionaries[1][0]), root)
-        dictionaries.take(2).each { page ->
+        def withBadChecksum = { File source, long last, Closure check ->
             def copy = File.createTempFile("dense_nullmap_crc", ".dat", manifest.parentFile)
             try {
-                copy.bytes = files[0].bytes
+                copy.bytes = source.bytes
                 new RandomAccessFile(copy, "rw").withCloseable { file ->
-                    def last = page[0] + page[1] - 1
                     file.seek(last)
                     def crc = file.readUnsignedByte()
                     file.seek(last)
                     file.writeByte(crc ^ 1)
                 }
-                def failure = dump(copy, scan, 1)
-                assertTrue(failure.contains("dict_bad=true"), failure)
+                check(copy)
             } finally {
                 copy.delete()
+            }
+        }
+        dictionaries.take(2).each { page ->
+            withBadChecksum(files[0], page[0] + page[1] - 1) { copy ->
+                def failure = dump(copy, scan, 1)
+                assertTrue(failure.contains("dict_bad=true"), failure)
+            }
+        }
+        // 8193 rows fill one 64 KiB offset page and one final offset. Damage
+        // only the latter: reading the first array [0, NULL] must not touch it.
+        def arrayScan = dump(arrays[0], scan)
+        def tail = arrayScan.substring(arrayScan.indexOf("type=ARRAY")) =~
+                /page=1 ordinals=8192\.\.8192 offset=(\d+) size=(\d+)/
+        assertTrue(tail.find(), arrayScan)
+        withBadChecksum(arrays[0], tail.group(1).toLong() + tail.group(2).toLong() - 1) { copy ->
+            def prefix = dump(copy, ["--rows=1"])
+            def items = prefix.substring(prefix.indexOf("type=ARRAY"))
+            assertTrue(items.contains("[0] 0") && items.contains("[1] NULL"), prefix)
+            for (def options in [scan, ["--row_start=8192", "--rows=1"]]) {
+                def failure = dump(copy, options, 1)
+                assertTrue(failure.contains("invalid last offset page"), failure)
             }
         }
     }

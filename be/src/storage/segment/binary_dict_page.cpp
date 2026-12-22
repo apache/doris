@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <ostream>
 #include <utility>
 
@@ -60,10 +61,11 @@ Status BinaryDictPageBuilder::init() {
             &data_page_builder_ptr, _options));
     _data_page_builder.reset(data_page_builder_ptr);
     PageBuilderOptions dict_builder_options;
-    // here the binary plain page is used to store the dictionary items so
-    // the data page size is set to the same as the dict page size
+    // Keep the reservation hint, but enforce the cutoff in _is_dict_full().
+    // The plain builder cannot tell a NULL placeholder from a real empty word
+    // and would refuse the next distinct word before we can make that decision.
     dict_builder_options.data_page_size = _options.dict_page_size;
-    dict_builder_options.dict_page_size = _options.dict_page_size;
+    dict_builder_options.dict_page_size = std::numeric_limits<size_t>::max();
     dict_builder_options.is_dict_page = true;
 
     const EncodingInfo* encoding_info;
@@ -73,14 +75,17 @@ Status BinaryDictPageBuilder::init() {
     return reset();
 }
 
+bool BinaryDictPageBuilder::_is_dict_full() const {
+    // A 4096-byte dictionary plus a NULL-only offset must not force every
+    // subsequent page to plain. Disk admission still counts the physical bytes.
+    const auto placeholder = _has_real_empty ? 0 : _empty_word_size;
+    return _options.dict_page_size != 0 &&
+           _dict_builder->size() - placeholder > _options.dict_page_size;
+}
+
 bool BinaryDictPageBuilder::is_page_full() {
-    if (_data_page_builder->is_page_full()) {
-        return true;
-    }
-    if (_encoding_type == DICT_ENCODING && _dict_builder->is_page_full()) {
-        return true;
-    }
-    return false;
+    return _data_page_builder->is_page_full() ||
+           (_encoding_type == DICT_ENCODING && _is_dict_full());
 }
 
 Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count, const uint8_t* nulls) {
@@ -98,7 +103,7 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count, const uint
                 break;
             }
 
-            if (src->empty() && _has_empty) {
+            if (src->empty() && _empty_word_size != 0) {
                 value_code = _empty_code;
             } else if (auto iter = _dictionary.find(*src); iter != _dictionary.end()) {
                 value_code = iter->second;
@@ -113,16 +118,15 @@ Status BinaryDictPageBuilder::add(const uint8_t* vals, size_t* count, const uint
                     dict_item.relocate(item_mem);
                 }
                 value_code = cast_set<uint32_t>(_dictionary.size());
+                // Measure the empty word once: its offset or length depends on the codec.
+                const auto before = src->empty() ? _dict_builder->size() : 0;
                 size_t add_count = 1;
                 RETURN_IF_ERROR(_dict_builder->add(reinterpret_cast<const uint8_t*>(&dict_item),
                                                    &add_count));
-                if (add_count == 0) {
-                    // current dict page is full, stop processing remaining inputs
-                    break;
-                }
+                DCHECK_EQ(add_count, 1);
                 _dictionary.emplace(dict_item, value_code);
                 if (src->empty()) {
-                    _has_empty = true;
+                    _empty_word_size = _dict_builder->size() - before;
                     _empty_code = value_code;
                 }
             }
@@ -183,7 +187,8 @@ Status BinaryDictPageBuilder::reset() {
         _finished = false;
         _raw_data_size = 0;
 
-        if (_encoding_type == DICT_ENCODING && _dict_builder->is_page_full()) {
+        // Match add() even when a late real empty string just consumed the exemption.
+        if (_encoding_type == DICT_ENCODING && _is_dict_full()) {
             const EncodingInfo* encoding_info;
             RETURN_IF_ERROR(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_VARCHAR,
                                               _binary_plain_encoding_type, &encoding_info));

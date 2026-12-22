@@ -82,7 +82,7 @@ public:
     Status add(const uint8_t* vals, size_t* count, const uint8_t* nulls);
 
     std::optional<uint32_t> null_only_code() const {
-        if (_has_empty && !_has_real_empty) {
+        if (_empty_word_size != 0 && !_has_real_empty) {
             return _empty_code;
         }
         return std::nullopt;
@@ -104,6 +104,7 @@ public:
 
 private:
     BinaryDictPageBuilder(const PageBuilderOptions& options);
+    bool _is_dict_full() const;
 
     PageBuilderOptions _options;
     bool _finished;
@@ -128,7 +129,7 @@ private:
     Arena _arena;
     uint64_t _raw_data_size = 0;
 
-    bool _has_empty = false;
+    uint64_t _empty_word_size = 0;
     bool _has_real_empty = false;
     uint32_t _empty_code = 0;
 };
