@@ -113,8 +113,8 @@ protected:
     virtual Status _init_profile() = 0;
 
     // Hook for subclasses to process only the runtime-filter conjuncts appended by the current
-    // update. Late-arrival updates call this while holding _conjuncts_lock because pruning may
-    // execute expression nodes shared with scanner clones.
+    // update. Late arrivals hold _conjuncts_lock until pruning finishes so a scanner
+    // cannot take a snapshot containing the new filters while pruning executes them.
     virtual Status _on_runtime_filter_update(const VExprContextSPtrs& new_conjuncts);
 
     Status _do_partition_pruning_by_rf(const VExprContextSPtrs& conjuncts);

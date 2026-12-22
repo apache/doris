@@ -56,6 +56,9 @@ Scanner::Scanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t l
 Status Scanner::prepare() {
     SCOPED_RAW_TIMER(&_per_scanner_timer);
     SCOPED_RAW_TIMER(&_per_scanner_prepare_timer);
+    // A task can be cancelled after admission but before the worker opens expensive
+    // residuals (e.g. a regular expression), even when no runtime filter is pending.
+    RETURN_IF_CANCELLED(_state);
     // Only scheduled scanners need predicate contexts. OLAP checks residual predicates
     // in _prepare_impl() before deciding whether it can push LIMIT down to segments.
     RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(_conjuncts, _applied_rf_num));

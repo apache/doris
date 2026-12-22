@@ -19,11 +19,15 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <latch>
 #include <list>
+#include <new>
+#include <semaphore>
 #include <span>
 #include <thread>
+#include <utility>
 
 #include "common/object_pool.h"
 #include "core/column/column_vector.h"
@@ -42,6 +46,7 @@
 #include "exec/scan/scanner.h"
 #include "exec/scan/scanner_context.h"
 #include "exec/scan/scanner_scheduler.h"
+#include "exprs/function_context.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
@@ -245,6 +250,83 @@ public:
 
 namespace {
 
+// The root is shared. Each scanner must open its own row counter in its FunctionContext.
+class ScannerCloneExpr final : public VExpr {
+public:
+    using Scope = FunctionContext::FunctionStateScope;
+    using Eval = std::function<uint8_t(int64_t, int)>;
+
+    explicit ScannerCloneExpr(Eval eval)
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::FUNCTION_CALL),
+              _eval(std::move(eval)) {}
+
+    const std::string& expr_name() const override {
+        static const std::string name = "scanner_clone_expr";
+        return name;
+    }
+
+    bool is_constant() const override { return false; }
+
+    Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* ctx) override {
+        RETURN_IF_ERROR(VExpr::prepare(state, desc, ctx));
+        register_function_context(state, ctx);
+        _prepare_finished = true;
+        return Status::OK();
+    }
+
+    Status open(RuntimeState* state, VExprContext* ctx, Scope scope) override {
+        if (scope == Scope::THREAD_LOCAL && on_clone) {
+            RETURN_IF_ERROR(on_clone());
+        }
+        ctx->fn_context(_fn_context_index)
+                ->set_function_state(Scope::THREAD_LOCAL, std::make_shared<int>(0));
+        return VExpr::open(state, ctx, scope);
+    }
+
+    Status execute_column_impl(VExprContext* ctx, const Block* block, const Selector*, size_t count,
+                               ColumnPtr& result) const override {
+        auto* row = static_cast<int*>(
+                ctx->fn_context(_fn_context_index)->get_function_state(Scope::THREAD_LOCAL));
+        auto values = ColumnUInt8::create();
+        const auto& input = block->get_by_position(0).column;
+        for (size_t i = 0; i < count; ++i) {
+            values->insert_value(_eval(input->get_int(i), ++*row));
+        }
+        result = std::move(values);
+        return Status::OK();
+    }
+
+    std::function<Status()> on_clone;
+
+private:
+    Eval _eval;
+};
+
+// Hold the first open until a peer finishes its work. A regression must fail, not deadlock.
+void with_paused_scanner_clone(ScannerCloneExpr& expr, std::function<void()> clone,
+                               const std::function<void()>& peer) {
+    std::atomic<bool> first {true};
+    std::binary_semaphore entered {0};
+    std::binary_semaphore resume {0};
+    expr.on_clone = [&] {
+        if (first.exchange(false)) {
+            entered.release();
+            if (!resume.try_acquire_for(std::chrono::seconds(5))) {
+                return Status::InternalError("timed out waiting for the peer scanner");
+            }
+        }
+        return Status::OK();
+    };
+    std::thread worker(std::move(clone));
+    Defer release([&] {
+        resume.release();
+        worker.join();
+        expr.on_clone = {};
+    });
+    ASSERT_TRUE(entered.try_acquire_for(std::chrono::seconds(5)));
+    peer();
+}
+
 class CountingScanConjunct final : public VExpr {
 public:
     CountingScanConjunct(double cost, size_t& cost_calls)
@@ -420,6 +502,66 @@ TEST_F(ScannerConjunctSortTest, sorts_only_when_conjuncts_change) {
     }
     EXPECT_NE(first._conjuncts[2], second._conjuncts[2]);
     EXPECT_EQ(_cost_calls, costs_after_arrival);
+}
+
+TEST_F(ScannerConjunctSortTest, late_filter_can_arrive_during_initial_clone) {
+    ASSERT_NO_FATAL_FAILURE(init_scan(false, 1));
+    auto residual = std::make_shared<ScannerCloneExpr>([](int64_t key, int) { return key > 5; });
+    const VExprSPtr predicates[] {residual};
+    ASSERT_NO_FATAL_FAILURE(add_conjuncts(predicates));
+    ASSERT_NO_FATAL_FAILURE(open_scan());
+
+    VExprContextSPtrs snapshot;
+    int applied = -1;
+    Status clone_status;
+    auto clone = [&] { clone_status = _scan->clone_conjunct_ctxs(snapshot, applied); };
+    auto refresh = [&] {
+        ASSERT_NO_FATAL_FAILURE(publish_filter(0, RuntimeFilterWrapper::State::READY));
+        auto& peer = *_scan->_scanners.front()->_scanner;
+        ASSERT_TRUE(peer.try_append_late_arrival_runtime_filter().ok());
+        EXPECT_EQ(peer._applied_rf_num, 1);
+        EXPECT_EQ(peer._conjuncts.size(), 2);
+    };
+    ASSERT_NO_FATAL_FAILURE(with_paused_scanner_clone(*residual, clone, refresh));
+    ASSERT_TRUE(clone_status.ok()) << clone_status;
+    EXPECT_EQ(applied, 0);
+    ASSERT_EQ(snapshot.size(), 1);
+    EXPECT_EQ(snapshot[0]->root(), residual);
+}
+
+TEST_F(ScannerConjunctSortTest, failed_refresh_preserves_residual_until_retry) {
+    ASSERT_NO_FATAL_FAILURE(init_scan(false, 1));
+    auto residual = std::make_shared<ScannerCloneExpr>([](int64_t key, int) { return key > 5; });
+    const VExprSPtr predicates[] {residual};
+    ASSERT_NO_FATAL_FAILURE(add_conjuncts(predicates));
+    ASSERT_NO_FATAL_FAILURE(open_scan());
+    auto& scanner = *_scan->_scanners.front()->_scanner;
+    const auto original = scanner._conjuncts;
+    ASSERT_EQ(original.size(), 1);
+
+    ASSERT_NO_FATAL_FAILURE(publish_filter(0, RuntimeFilterWrapper::State::READY));
+    residual->on_clone = [fail = true]() mutable {
+        return std::exchange(fail, false) ? Status::InternalError("injected refresh failure")
+                                          : Status::OK();
+    };
+    auto st = scanner.try_append_late_arrival_runtime_filter();
+    ASSERT_NE(st.to_string().find("injected refresh failure"), std::string::npos);
+    EXPECT_EQ(scanner._applied_rf_num, 0);
+    EXPECT_EQ(scanner._conjuncts, original);
+    auto before = ColumnHelper::create_block<DataTypeInt32>({5, 7, 9});
+    ASSERT_TRUE(scanner._filter_output_block(&before).ok());
+    ASSERT_EQ(before.rows(), 2);
+    EXPECT_EQ(before.get_by_position(0).column->get_int(0), 7);
+    EXPECT_EQ(before.get_by_position(0).column->get_int(1), 9);
+
+    ASSERT_TRUE(scanner.try_append_late_arrival_runtime_filter().ok());
+    EXPECT_EQ(scanner._applied_rf_num, 1);
+    ASSERT_EQ(scanner._conjuncts.size(), 2);
+    EXPECT_NE(scanner._conjuncts[0], original[0]);
+    auto after = ColumnHelper::create_block<DataTypeInt32>({5, 7, 9});
+    ASSERT_TRUE(scanner._filter_output_block(&after).ok());
+    ASSERT_EQ(after.rows(), 1);
+    EXPECT_EQ(after.get_by_position(0).column->get_int(0), 7);
 }
 
 TEST_F(ScannerConjunctSortTest, sorts_early_filter_before_scanner_init) {
@@ -1015,8 +1157,7 @@ protected:
         _local._projections = {slot};
     }
 
-    void read_filtered_tail(TestScanner& scanner, std::latch& start) {
-        start.arrive_and_wait();
+    void read_filtered_tail(TestScanner& scanner) {
         ASSERT_TRUE(scanner.prepare().ok());
         ASSERT_EQ(scanner._conjuncts.size(), 1);
         EXPECT_TRUE(scanner._projections.empty());
@@ -1024,13 +1165,83 @@ protected:
         scanner.add_block(ColumnHelper::create_block<DataTypeUInt8>({0, 1, 1}));
         Block output;
         bool done = false;
-        ASSERT_TRUE(scanner.get_block_after_projects(&_state, &output, &done).ok());
+        auto st = scanner.get_block_after_projects(&_state, &output, &done);
+        ASSERT_TRUE(st.ok()) << st;
         EXPECT_TRUE(done);
         ASSERT_EQ(output.rows(), 2);
-        EXPECT_EQ(output.get_by_position(0).column->get_int(0), 1);
-        ASSERT_EQ(scanner._projections.size(), 1);
+        // Three applications of 2 * input + row_number: 1 -> 3 -> 7 -> 15,
+        // then 1 -> 4 -> 10 -> 22. Every layer starts its own counter at zero.
+        EXPECT_EQ(output.get_by_position(0).column->get_int(0), 15);
+        EXPECT_EQ(output.get_by_position(0).column->get_int(1), 22);
         ASSERT_EQ(scanner._intermediate_projections.size(), 2);
-        ASSERT_EQ(scanner._intermediate_projections[1].size(), 1);
+    }
+
+    static void check_independent_state(const VExprContextSPtrs& left,
+                                        const VExprContextSPtrs& right) {
+        ASSERT_EQ(left.size(), 1);
+        ASSERT_EQ(right.size(), 1);
+        EXPECT_NE(left[0], right[0]);
+        constexpr auto scope = ScannerCloneExpr::Scope::THREAD_LOCAL;
+        EXPECT_NE(left[0]->fn_context(0)->get_function_state(scope),
+                  right[0]->fn_context(0)->get_function_state(scope));
+    }
+
+    static void check_scanner_clones(const TestScanner& left, const TestScanner& right) {
+        EXPECT_NE(left._conjuncts[0], right._conjuncts[0]);
+        ASSERT_NO_FATAL_FAILURE(check_independent_state(left._projections, right._projections));
+        for (size_t i = 0; i < left._intermediate_projections.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(check_independent_state(left._intermediate_projections[i],
+                                                            right._intermediate_projections[i]));
+        }
+    }
+
+    void check_clone_failure(VExprContextSPtr& target) {
+        _op._should_run_serial = true;
+        _local._custom_profile = std::make_unique<RuntimeProfile>("scan");
+        ASSERT_TRUE(_local._init_profile().ok());
+        auto expr = std::make_shared<ScannerCloneExpr>([](int64_t key, int) { return key; });
+        expr->on_clone = [fail = true]() mutable -> Status {
+            if (std::exchange(fail, false)) {
+                throw std::bad_alloc();
+            }
+            return Status::OK();
+        };
+        target = VExprContext::create_shared(expr);
+        ASSERT_TRUE(target->prepare(&_state, _op._row_descriptor).ok());
+        ASSERT_TRUE(target->open(&_state).ok());
+
+        auto scanner = std::make_shared<TestScanner>(&_state, &_local, -1, &_profile);
+        scanner->add_block(ColumnHelper::create_block<DataTypeUInt8>({1}));
+        ScannerSPtr base = scanner;
+        std::list<std::shared_ptr<ScannerDelegate>> delegates {
+                std::make_shared<ScannerDelegate>(base)};
+        auto dependency = Dependency::create_shared(0, 0, "scanner clone");
+        auto ctx = ScannerContext::create_shared(&_state, &_local, _op._output_tuple_desc, true,
+                                                 delegates, -1, dependency, nullptr, nullptr,
+                                                 nullptr, 0, false, 1);
+        ctx->_newly_create_free_blocks_num = _local._newly_create_free_blocks_num;
+        auto task = ctx->_pull_next_scan_task(nullptr, 0);
+        ASSERT_NE(task, nullptr);
+        task->set_state(ScanTask::State::IN_FLIGHT);
+        ctx->_in_flight_tasks_num = 1;
+
+        ASSERT_TRUE(ScannerScheduler::execute_scan_task(ctx, task));
+        ASSERT_NO_FATAL_FAILURE(check_failed_completion(ctx, task, scanner));
+    }
+
+    void check_failed_completion(const std::shared_ptr<ScannerContext>& ctx,
+                                 const std::shared_ptr<ScanTask>& task,
+                                 const ScannerSPtr& scanner) {
+        EXPECT_TRUE(task->is_eos());
+        EXPECT_TRUE(scanner->need_to_close());
+        EXPECT_TRUE(task->get_status().is<ErrorCode::INTERNAL_ERROR>());
+        EXPECT_NE(task->get_status().to_string().find(std::bad_alloc().what()), std::string::npos);
+        EXPECT_EQ(task->cached_block, nullptr);
+        EXPECT_EQ(ctx->_in_flight_tasks_num, 0);
+        ASSERT_EQ(ctx->_completed_tasks.size(), 1);
+        EXPECT_EQ(ctx->_completed_tasks.front(), task);
+        EXPECT_FALSE(ctx->_process_status.ok());
+        EXPECT_EQ(_local._projection_init_scanner_count->value(), 0);
     }
 
     ObjectPool _pool;
@@ -1066,17 +1277,37 @@ TEST_F(ScannerProjectionInitTest, fully_filtered_scanner_only_clones_conjuncts) 
 }
 
 TEST_F(ScannerProjectionInitTest, concurrent_scanners_clone_independent_contexts_on_padded_eos) {
+    auto expr = std::make_shared<ScannerCloneExpr>(
+            [](int64_t value, int row) { return 2 * value + row; });
+    auto ctx = VExprContext::create_shared(expr);
+    ASSERT_TRUE(ctx->prepare(&_state, _op._row_descriptor).ok());
+    ASSERT_TRUE(ctx->open(&_state).ok());
+    _local._intermediate_projections = {{ctx}, {ctx}};
+    _local._projections = {ctx};
     TestScanner left(&_state, &_local, -1, &_profile);
     TestScanner right(&_state, &_local, -1, &_profile);
-    std::latch start(2);
-    std::thread worker([&] { read_filtered_tail(left, start); });
-    read_filtered_tail(right, start);
-    worker.join();
+    ASSERT_NO_FATAL_FAILURE(with_paused_scanner_clone(
+            *expr, [&] { read_filtered_tail(left); }, [&] { read_filtered_tail(right); }));
     ASSERT_FALSE(HasFatalFailure());
-    EXPECT_NE(left._conjuncts[0], right._conjuncts[0]);
-    EXPECT_NE(left._projections[0], right._projections[0]);
-    EXPECT_NE(left._intermediate_projections[1][0], right._intermediate_projections[1][0]);
+    ASSERT_NO_FATAL_FAILURE(check_scanner_clones(left, right));
     EXPECT_EQ(_local._projection_init_scanner_count->value(), 2);
+}
+
+TEST_F(ScannerProjectionInitTest, cancelled_before_prepare_skips_residual_clone) {
+    TestScanner scanner(&_state, &_local, -1, &_profile);
+    _state.cancel(Status::Cancelled("cancel before prepare"));
+    auto st = scanner.prepare();
+    EXPECT_TRUE(st.is<ErrorCode::CANCELLED>());
+    EXPECT_FALSE(scanner.has_prepared());
+    EXPECT_TRUE(scanner._conjuncts.empty());
+}
+
+TEST_F(ScannerProjectionInitTest, conjunct_bad_alloc_completes_once_without_output) {
+    ASSERT_NO_FATAL_FAILURE(check_clone_failure(_local._conjuncts.front()));
+}
+
+TEST_F(ScannerProjectionInitTest, projection_bad_alloc_completes_once_without_output) {
+    ASSERT_NO_FATAL_FAILURE(check_clone_failure(_local._projections.front()));
 }
 
 TEST(ScannerProjectionTest, intermediate_clone_failure_is_not_published) {

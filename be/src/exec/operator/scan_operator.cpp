@@ -93,8 +93,8 @@ Status ScanLocalStateBase::update_late_arrival_runtime_filter(RuntimeState* stat
     }
     VExprContextSPtrs new_conjuncts(_conjuncts.begin() + conjuncts_before, _conjuncts.end());
     sort_conjuncts_by_cost(state, _conjuncts);
-    // Partition projection executes the shared expression tree. Keep it serialized with
-    // clone_conjunct_ctxs(), whose VExprContext::clone() opens that same tree.
+    // Prune only with the new filters, before a scanner can snapshot them. Earlier
+    // snapshots can already be opening their own thread-local state without this lock.
     return _on_runtime_filter_update(new_conjuncts);
 }
 
@@ -105,11 +105,17 @@ Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjun
         // No scanner can append or reorder predicates in this case.
         return VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts);
     }
-    // Another scanner may already have appended filters before this scanner's first
-    // prepare. Capture the count with the predicates so open won't clone them again.
-    LockGuard lock(_conjuncts_lock);
-    RETURN_IF_ERROR(VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts));
-    applied_rf_num = _helper.applied_rf_num();
+    VExprContextSPtrs snapshot;
+    int snapshot_rf_num;
+    {
+        LockGuard lock(_conjuncts_lock);
+        snapshot = _conjuncts;
+        snapshot_rf_num = _helper.applied_rf_num();
+    }
+    // Thread-local open can compile a regex. Let other workers append filters meanwhile;
+    // keep the snapshot's count so the next refresh notices any intervening arrival.
+    RETURN_IF_ERROR(VExpr::clone_if_not_exists(snapshot, _state, scanner_conjuncts));
+    applied_rf_num = snapshot_rf_num;
     return Status::OK();
 }
 

@@ -36,15 +36,39 @@ suite("test_scanner_lazy_expr_init") {
         FROM numbers("number" = "16384")
     """
 
+    sql "set enable_profile=true"
+    sql "set profile_level=2"
+    sql "set enable_sql_cache=false"
+    sql "set enable_query_cache=false"
+    def checkScanProjection = { String query ->
+        // In these single-table plans a project above the scan would not exercise the scanner.
+        def plan = sql "EXPLAIN VERBOSE ${query}"
+        def scan = plan.collect { it[0] }.dropWhile { !it.contains("VOlapScanNode") }
+        assertTrue(scan.any { it.contains("final projections:") && it.contains("label") },
+                "Missing scan projection: ${plan}")
+    }
+
     // The same result for every qualifying row makes an unordered LIMIT deterministic.
-    qt_limit """
+    def limited = """
         SELECT IF(label RLIKE '^group-[0-9]+', upper(label), 'other')
         FROM scanner_lazy_expr_init WHERE id % 4 = 1 LIMIT 1
     """
-    qt_filtered """
+    checkScanProjection(limited)
+    def limitToken = UUID.randomUUID().toString()
+    qt_limit "/* ${limitToken} */ ${limited}"
+    checkProfileCounters(limitToken, ["NumScanners", "ProjectionInitScannerCount"], [])
+
+    // Every such id has label 'group-1'. Filtering on length rather than equality
+    // keeps the optimizer from substituting a literal for label in the projection.
+    def filtered = """
         SELECT label RLIKE '^group-[0-9]+'
-        FROM scanner_lazy_expr_init WHERE id % 4 = 1 AND label = 'other'
+        FROM scanner_lazy_expr_init WHERE id % 4 = 1 AND length(label) = 5
     """
+    checkScanProjection(filtered)
+    def filteredToken = UUID.randomUUID().toString()
+    qt_filtered "/* ${filteredToken} */ ${filtered}"
+    checkProfileCounters(filteredToken, ["NumScanners"], ["ProjectionInitScannerCount"])
+
     qt_all """
         SELECT CASE WHEN label RLIKE '^group-[0-9]+' THEN upper(label)
                     WHEN label IS NULL THEN 'missing'
