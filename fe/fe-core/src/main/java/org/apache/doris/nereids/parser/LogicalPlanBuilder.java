@@ -1928,7 +1928,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (selectHintMap == null || selectHintMap.isEmpty()) {
             return ImmutableMap.of();
         }
-        Pair<Integer, Integer> statementBounds = getStatementHintBounds(stmtCtx);
+        Pair<Integer, Integer> statementBounds = getStatementBounds(stmtCtx);
         int stmtLowerBound = statementBounds.first;
         int stmtUpperBound = statementBounds.second;
         int refreshStopIndex = refreshToken.getSymbol().getStopIndex();
@@ -2047,7 +2047,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return new SelectHintSetVar(hintName, parameters);
     }
 
-    private Pair<Integer, Integer> getStatementHintBounds(ParserRuleContext ctx) {
+    private Pair<Integer, Integer> getStatementBounds(ParserRuleContext ctx) {
         ParserRuleContext current = ctx;
         while (current != null && !(current instanceof DorisParser.StatementContext)) {
             current = current.getParent();
@@ -6121,7 +6121,12 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 setVarOpList.add(typedVisit((RuleNode) child));
             }
         }
-        return new SetOptionsCommand(setVarOpList);
+        // Keep comments and whitespace within this SET, even when the batch splitter disagrees with the parser.
+        Pair<Integer, Integer> bounds = getStatementBounds(ctx);
+        int start = Math.max(0, bounds.first + 1);
+        int end = Math.min(ctx.start.getInputStream().size(), bounds.second);
+        String sql = ctx.start.getInputStream().getText(org.antlr.v4.runtime.misc.Interval.of(start, end - 1));
+        return new SetOptionsCommand(setVarOpList, sql);
     }
 
     @Override

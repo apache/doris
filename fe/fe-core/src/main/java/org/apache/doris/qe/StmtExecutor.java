@@ -97,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.commands.Redirect;
+import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.commands.SupportProfile;
 import org.apache.doris.nereids.trees.plans.commands.TransactionCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
@@ -1022,6 +1023,18 @@ public class StmtExecutor {
             }
         }
         if (logicalPlan instanceof Command) {
+            if (logicalPlan instanceof SetOptionsCommand set) {
+                // Check before forwarding or applying any assignment. EXECUTE can inherit an unrelated connection hash.
+                String sql = set.getRuleSql() != null ? set.getRuleSql() : getOriginStmtInString();
+                try {
+                    Env.getCurrentEnv().getSqlBlockRuleMgr().matchSql(
+                            sql, DigestUtils.md5Hex(sql), context.getQualifiedUser());
+                } catch (AnalysisException e) {
+                    context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
+                    context.getState().setErrType(QueryState.ErrType.SET_BLOCK_RULE_ERR);
+                    return;
+                }
+            }
             if (logicalPlan instanceof Redirect) {
                 OlapGroupCommitInsertExecutor.analyzeGroupCommit(context, logicalPlan);
                 redirectStatus = ((Redirect) logicalPlan).toRedirectStatus();

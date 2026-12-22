@@ -23,6 +23,7 @@ import org.apache.doris.common.ThriftServer;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.MysqlServer;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectProcessor.LegacySetBlockRuleException;
 import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -35,6 +36,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TProcessor;
 
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -103,6 +105,11 @@ public class OssFeServerStarterProvider implements FeServerStarterProvider {
                             feServiceLogger.debug("receive request for {}", name);
                             try {
                                 return method.invoke(service, args);
+                            } catch (InvocationTargetException e) {
+                                if (e.getCause() instanceof LegacySetBlockRuleException rejection) {
+                                    throw rejection;
+                                }
+                                throw e;
                             } finally {
                                 ConnectContext.remove();
                                 feServiceLogger.debug("finish process request for {}", name);

@@ -91,6 +91,7 @@ import com.google.common.collect.Maps;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TApplicationException;
 import org.apache.thrift.TException;
 
 import java.io.IOException;
@@ -404,6 +405,10 @@ public abstract class ConnectProcessor {
                     throw throwable;
                 }
             } finally {
+                // A subsequent COM_STMT_EXECUTE must not inherit the rejected SET or batch hash.
+                if (ctx.getState().getErrType() == QueryState.ErrType.SET_BLOCK_RULE_ERR) {
+                    ctx.setSqlHash(null);
+                }
                 StatementContext statementContext = ctx.getStatementContext();
                 if (statementContext != null) {
                     statementContext.close();
@@ -585,6 +590,13 @@ public abstract class ConnectProcessor {
         }
     }
 
+    // Only this application error should cross the reflective FE service proxy with its message.
+    public static final class LegacySetBlockRuleException extends TApplicationException {
+        private LegacySetBlockRuleException(String message) {
+            super(message);
+        }
+    }
+
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
         ctx.setDatabase(request.db);
         ctx.setEnv(Env.getCurrentEnv());
@@ -716,6 +728,10 @@ public abstract class ConnectProcessor {
             if (forwardedStatementContext != null) {
                 forwardedStatementContext.close();
             }
+        }
+        // 4.0 followers run afterForwardToMaster even for a normal ERR reply, applying the denied SET locally.
+        if (ctx.getState().getErrType() == QueryState.ErrType.SET_BLOCK_RULE_ERR) {
+            throw new LegacySetBlockRuleException(ctx.getState().getErrorMessage());
         }
         // no matter the master execute success or fail, the master must transfer the result to follower
         // and tell the follower the current journalID.
