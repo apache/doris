@@ -289,14 +289,6 @@ NativeColumnReader::~NativeColumnReader() {
     (void)sync_native_profile();
 }
 
-size_t NativeColumnReader::configured_read_ahead_bytes() {
-    // Compare unsigned byte limits as before. A negative limit must not override
-    // a finite cap on the other side. Widen before shifting large MiB values.
-    const auto group = static_cast<size_t>(config::parquet_rowgroup_max_buffer_mb) << 20;
-    const auto column = static_cast<size_t>(config::parquet_column_max_buffer_mb) << 20;
-    return std::min(group, column);
-}
-
 Status NativeColumnReader::create(
         const ParquetColumnSchema& column_schema, const format::LocalColumnIndex* projection,
         io::FileReaderSPtr file, const NativeParquetMetadata* metadata, int row_group_id,
@@ -306,8 +298,7 @@ Status NativeColumnReader::create(
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
         bool enable_dictionary_filter, ParquetColumnReaderProfile profile,
-        std::unique_ptr<ParquetColumnReader>* reader, size_t read_ahead_bytes,
-        ParquetLocalReadAhead* local_read_ahead) {
+        std::unique_ptr<ParquetColumnReader>* reader, ParquetLocalReadAhead* local_read_ahead) {
     if (reader == nullptr) {
         return Status::InvalidArgument("Native parquet reader result is null");
     }
@@ -358,7 +349,7 @@ Status NativeColumnReader::create(
             std::move(file), metadata, row_group_id, field, std::move(schema_node),
             std::move(projected_ids), selected_ranges, offset_indexes, timezone,
             int96_timezone_override, io_ctx, runtime_state, enable_page_cache, page_cache_file_key,
-            enable_dictionary_filter, read_ahead_bytes, local_read_ahead));
+            enable_dictionary_filter, local_read_ahead));
     *reader = std::move(native_reader);
     return Status::OK();
 }
@@ -371,8 +362,7 @@ Status NativeColumnReader::init(
         const cctz::time_zone* timezone,
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
-        bool enable_dictionary_filter, size_t read_ahead_bytes,
-        ParquetLocalReadAhead* local_read_ahead) {
+        bool enable_dictionary_filter, ParquetLocalReadAhead* local_read_ahead) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(metadata != nullptr);
     DORIS_CHECK(field != nullptr);
@@ -395,6 +385,9 @@ Status NativeColumnReader::init(
     _projected_column_ids = std::move(projected_column_ids);
     _dictionary_filter_enabled = enable_dictionary_filter && metadata->encryption() == nullptr;
 
+    const size_t max_group_buffer = config::parquet_rowgroup_max_buffer_mb << 20;
+    const size_t max_column_buffer = config::parquet_column_max_buffer_mb << 20;
+    const size_t max_buffer_size = std::min(max_group_buffer, max_column_buffer);
     const auto& thrift_metadata = metadata->to_thrift();
     const native::ColumnReaderCreateContext context {
             .file = std::move(file),
@@ -405,7 +398,7 @@ Status NativeColumnReader::init(
             .filter_column_ids = _filter_column_ids,
             .row_group_ordinal = row_group.__isset.ordinal ? row_group.ordinal : row_group_id,
             .io_ctx = io_ctx,
-            .options = {.max_buf_size = read_ahead_bytes,
+            .options = {.max_buf_size = max_buffer_size,
                         .local_read_ahead = local_read_ahead,
                         .timezone = timezone,
                         .int96_timezone_override = int96_timezone_override,

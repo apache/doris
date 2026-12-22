@@ -95,7 +95,6 @@ struct ParquetSharedFileContext final : public FileContext {
 struct ParquetPageCacheRange {
     int64_t offset = 0;
     int64_t size = 0;
-    int64_t data_page_offset = -1;
 
     int64_t end_offset() const { return offset + size; }
 };
@@ -160,8 +159,6 @@ struct ParquetFileContext {
     // local files, in-memory files and large chunks keep native_file.
     io::FileReaderSPtr native_row_group_file;
     io::IOContext* native_io_ctx = nullptr;
-    // Conservative bound for deferred prefetch, not a cap on newly opened readers.
-    size_t min_read_ahead_bytes = 0;
     // V2-owned Thrift footer/schema used to construct native page/encoding readers. The shared
     // parent context owns either the parsed value or its process-cache handle.
     const NativeParquetMetadata* native_metadata = nullptr;
@@ -193,7 +190,7 @@ struct ParquetFileContext {
     // the underlying Doris file reader is a CachedRemoteFileReader; other readers keep the same
     // random-access behavior and simply skip prefetch.
     void prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                         const io::IOContext* io_ctx, bool cached_start = false);
+                         const io::IOContext* io_ctx);
     // Install the row-group-scoped MergeRangeFileReader on the native data-page path. Dictionary
     // probes must run before this method because their native ReadAt order is independent of the
     // sequential projected chunk ranges consumed by MergeRangeFileReader.

@@ -40,7 +40,6 @@
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
-#include "storage/cache/page_cache.h"
 #include "util/coding.h"
 #include "util/slice.h"
 #include "util/thrift_util.h"
@@ -772,7 +771,7 @@ Status ParquetFileContext::load_native_page_indexes(
 }
 
 void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                                         const io::IOContext* io_ctx, bool cached_start) {
+                                         const io::IOContext* io_ctx) {
     io::FileReaderSPtr reader = native_file;
     if (auto tracing_reader = std::dynamic_pointer_cast<io::TracingFileReader>(reader)) {
         reader = tracing_reader->inner_reader();
@@ -782,34 +781,7 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
         return;
     }
     const auto* prefetch_io_ctx = io_ctx != nullptr ? io_ctx : native_io_ctx;
-    // Preserve coalesced reads for budgeted scans and synchronous download ownership
-    // when foreground writes are asynchronous.
-    const bool probe = cached_start && native_page_cache_enabled &&
-                       !config::disable_storage_page_cache && prefetch_io_ctx &&
-                       !prefetch_io_ctx->remote_scan_cache_write_limiter &&
-                       cached_reader->uses_sync_cache_write(*prefetch_io_ctx);
-    auto* pages = probe ? StoragePageCache::instance() : nullptr;
-    const auto valid = detail::valid_prefetch_ranges(ranges);
-    // Adjacent chunks can share FileCache blocks. Preserve the original batch if any
-    // reader needs its dictionary or first data page, so cold starts can overlap.
-    const auto warm_start = [&](const ParquetPageCacheRange& range) {
-        if (cast_set<size_t>(range.size) > min_read_ahead_bytes ||
-            range.data_page_offset < range.offset || range.data_page_offset >= range.end_offset()) {
-            return false;
-        }
-        const auto cached = [&](int64_t offset) {
-            PageCacheHandle handle;
-            return pages->lookup(StoragePageCache::CacheKey(native_page_cache_file_key,
-                                                            range.end_offset(), offset),
-                                 &handle, segment_v2::DATA_PAGE);
-        };
-        return cached(range.offset) &&
-               (range.offset == range.data_page_offset || cached(range.data_page_offset));
-    };
-    if (pages && std::ranges::all_of(valid, warm_start)) {
-        return;
-    }
-    for (const auto& range : valid) {
+    for (const auto& range : detail::valid_prefetch_ranges(ranges)) {
         cached_reader->prefetch_range(cast_set<size_t>(range.offset), cast_set<size_t>(range.size),
                                       prefetch_io_ctx);
     }
