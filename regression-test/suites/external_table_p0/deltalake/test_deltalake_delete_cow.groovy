@@ -105,6 +105,15 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         sql "refresh catalog delta_delete_cow"
         String tracked = "select id,payload,_metadata.row_id,_metadata.row_commit_version from ${splitTable}"
         def beforeSplit = reference("${tracked} order by id")
+        sql "set enable_strict_consistency_dml=false"
+        try {
+            test {
+                sql "delete from split_events where id % 5 = 0 or id = 8192"
+                exception "enable_strict_consistency_dml=true"
+            }
+        } finally {
+            sql "set enable_strict_consistency_dml=true"
+        }
         sql "delete from split_events where id % 5 = 0 or id = 8192"
         def removed = beforeSplit.findAll { it[0] % 5 == 0 || it[0] == 8192 }
         assertEquals(beforeSplit.findAll { it[0] % 5 != 0 && it[0] != 8192 }, reference("${tracked} order by id"))

@@ -55,6 +55,11 @@ suite("test_deltalake_delete_dv", "p0,external,deltalake,external_docker") {
             sql "delete from by_part where id=1"
             contains "rowMode=DELETE_DV"
         }
+        test {
+            sql """with src as (select /*+ SET_VAR(enable_strict_consistency_dml=false) */ 1 id)
+                   delete from by_part a using src where a.id=src.id"""
+            exception "enable_strict_consistency_dml=true"
+        }
         qt_merge "delete from by_part where id in (1,3,7,8,11,13)"
         qt_repeat "delete from by_part where id in (1,3,7,8,11,13)"
         assertEquals(original, files())

@@ -508,7 +508,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
     void sinkBindsOnlyPlannedTargetsAndDoesNotSupplyALegacyAppendSchema() throws Exception {
         fixture();
         var txn = new DeltaLakeConnectorTransaction(10, runtime, QUERY);
-        var session = new TestingConnectorSession(QUERY) {
+        var session = new TestingConnectorSession(QUERY, Map.of("enable_strict_consistency_dml", "true")) {
             @Override
             public Optional<ConnectorTransaction> getCurrentTransaction() {
                 return Optional.of(txn);

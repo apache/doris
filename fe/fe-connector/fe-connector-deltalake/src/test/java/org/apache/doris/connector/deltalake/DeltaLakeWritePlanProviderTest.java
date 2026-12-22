@@ -462,6 +462,22 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
+    void rowDeleteRequiresExplicitFileDistributionBeforeBinding() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var request = bind(Map.of());
+        var delete = new Request(request.table(), request.columns(), request.identity(), Map.of(),
+                WriteOperation.DELETE, false, Optional.empty());
+        var writes = connector.getWritePlanProvider();
+        for (var settings : List.of(session,
+                new TestingConnectorSession("disabled", Map.of("enable_strict_consistency_dml", "false")))) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(settings, delete));
+            Assertions.assertTrue(failure.getMessage().contains("enable_strict_consistency_dml=true"),
+                    failure::getMessage);
+        }
+    }
+
+    @Test
     void rejectsBranchesSystemTablesAndUnboundDeletes() throws Exception {
         version(0, SCHEMA, LEGACY, Map.of());
         var request = bind(Map.of());
@@ -473,7 +489,8 @@ class DeltaLakeWritePlanProviderTest {
                 () -> writes.getWriteColumns(session, system, Optional.empty()));
         var delete = new Request(request.table(), request.columns(), request.identity(), Map.of(),
                 WriteOperation.DELETE, false, Optional.empty());
-        var failure = Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
+        var strict = new TestingConnectorSession("strict", Map.of("enable_strict_consistency_dml", "true"));
+        var failure = Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(strict, delete));
         Assertions.assertTrue(failure.getMessage().contains("DELETE target binding"), failure::getMessage);
         StringBuilder explain = new StringBuilder();
         writes.appendExplainInfo(explain, "", session, delete);

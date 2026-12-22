@@ -267,6 +267,12 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     private ConnectorSinkPlan planDelete(ConnectorSession session, ConnectorWriteHandle handle) {
+        // Each DV or CoW writer needs all matching positions for a source file. The planner
+        // can omit the file-path exchange when strict DML consistency is disabled.
+        if (!"true".equalsIgnoreCase(session.getSessionProperties().get("enable_strict_consistency_dml"))) {
+            throw new DorisConnectorException("Delta Lake row-level DELETE requires enable_strict_consistency_dml=true"
+                    + " to route all matching rows of each file to one writer");
+        }
         var table = (DeltaLakeTableHandle) handle.getTableHandle();
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
         if (scan == null || handle.isOverwrite() || !handle.getStaticPartitionSpec().isEmpty()

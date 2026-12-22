@@ -69,7 +69,13 @@ suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker")
         def mixed = actions("by_part", 4)
         assertTrue(mixed.any { it.add } && mixed.any { it.remove } && mixed.any { it.cdc })
         order_qt_mixed_remaining "select * from by_part"
-        qt_whole "delete from by_part"
+        // Metadata-only deletion does not dispatch a row writer.
+        sql "set enable_strict_consistency_dml=false"
+        try {
+            qt_whole "delete from by_part"
+        } finally {
+            sql "set enable_strict_consistency_dml=true"
+        }
         qt_repeat_whole "delete from by_part"
         qt_no_files 'select count(*) from `by_part$files`'
         qt_history '''select version, operation, readVersion, isBlindAppend from `by_part$history`

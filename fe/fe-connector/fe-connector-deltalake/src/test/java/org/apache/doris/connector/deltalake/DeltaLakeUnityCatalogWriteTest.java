@@ -1033,7 +1033,7 @@ class DeltaLakeUnityCatalogWriteTest {
         }
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
             appendManaged(connector, 1, false, false);
-            var session = new TestingConnectorSession("e-f") {
+            var session = new TestingConnectorSession("e-f", Map.of("enable_strict_consistency_dml", "true")) {
                 private ConnectorTransaction current;
 
                 @Override
