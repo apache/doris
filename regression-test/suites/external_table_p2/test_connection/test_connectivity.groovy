@@ -17,33 +17,11 @@
 
 suite("test_connectivity", "p2,external") {
 
-    String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-
-    // ========== S3 Configuration ==========
-    String s3_ak = context.config.otherConfigs.get("AWSAK")
-    String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
-    String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_bucket = getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")
-
-    String s3_storage_properties = """
-        's3.access_key' = '${s3_ak}',
-        's3.secret_key' = '${s3_sk}',
-        's3.endpoint' = 'http://${s3_endpoint}',
-        's3.region' = '${s3_region}'
-    """
-
-    // ========== HMS Configuration ==========
-    String hms_port = context.config.otherConfigs.get("hms_port") ?: "9083"
-    String hms_uri = "thrift://${externalEnvIp}:${hms_port}"
-
-    // ========== Iceberg REST Configuration ==========
-    String rest_port = context.config.otherConfigs.get("iceberg_rest_uri_port_s3") ?: "8181"
-    String rest_uri = "http://${externalEnvIp}:${rest_port}"
-
     // ========== Test 1: Hive HMS Connectivity ==========
     String enabledHive = context.config.otherConfigs.get("enableExternalHiveTest")
     if (enabledHive != null && enabledHive.equalsIgnoreCase("true")) {
+        String externalEnvIp = requireConf("externalEnvIp")
+        String hmsUri = "thrift://${externalEnvIp}:${requireConf("hive2HmsPort")}"
         logger.info("========== Testing Hive HMS Connectivity ==========")
 
         // Test 1.1: HMS connectivity failure (invalid HMS URI)
@@ -55,7 +33,6 @@ suite("test_connectivity", "p2,external") {
                 CREATE CATALOG ${hive_meta_fail_catalog} PROPERTIES (
                     'type' = 'hms',
                     'hive.metastore.uris' = 'thrift://${externalEnvIp}:9999',
-                    ${s3_storage_properties},
                     'test_connection' = 'true'
                 );
             """
@@ -70,8 +47,7 @@ suite("test_connectivity", "p2,external") {
         sql """
             CREATE CATALOG ${hive_success_catalog} PROPERTIES (
                 'type' = 'hms',
-                'hive.metastore.uris' = '${hms_uri}',
-                ${s3_storage_properties},
+                'hive.metastore.uris' = '${hmsUri}',
                 'test_connection' = 'true'
             );
         """
@@ -82,6 +58,21 @@ suite("test_connectivity", "p2,external") {
     // ========== Test 2 & 3: Iceberg Connectivity ==========
     String enabledIceberg = context.config.otherConfigs.get("enableExternalIcebergTest")
     if (enabledIceberg != null && enabledIceberg.equalsIgnoreCase("true")) {
+        String externalEnvIp = requireConf("externalEnvIp")
+        String hmsUri = "thrift://${externalEnvIp}:${requireConf("hive2HmsPort")}"
+        String restUri = "http://${externalEnvIp}:${requireConf("iceberg_rest_uri_port_s3")}"
+        String s3_endpoint = requireConf("awsEndpoint")
+        if (!s3_endpoint.contains("://")) {
+            s3_endpoint = "http://${s3_endpoint}"
+        }
+        String s3_region = requireConf("awsRegion")
+        String s3_storage_properties = """
+            's3.access_key' = '${requireConf("awsAccessKey")}',
+            's3.secret_key' = '${requireConf("awsSecretKey")}',
+            's3.endpoint' = '${s3_endpoint}',
+            's3.region' = '${s3_region}'
+        """
+        String s3_bucket = requireConf("awsBucket")
         // ========== Test 2: Iceberg HMS + S3 Connectivity ==========
         logger.info("========== Testing Iceberg HMS + S3 Connectivity ==========")
 
@@ -113,11 +104,11 @@ suite("test_connectivity", "p2,external") {
                 CREATE CATALOG ${iceberg_hms_storage_fail_catalog} PROPERTIES (
                     'type' = 'iceberg',
                     'iceberg.catalog.type' = 'hms',
-                    'hive.metastore.uris' = '${hms_uri}',
+                    'hive.metastore.uris' = '${hmsUri}',
                     'warehouse' = 's3a://${s3_bucket}/iceberg_hms_warehouse',
                     's3.access_key' = 'wrong_key',
                     's3.secret_key' = 'wrong_secret',
-                    's3.endpoint' = 'http://${s3_endpoint}',
+                    's3.endpoint' = '${s3_endpoint}',
                     's3.region' = '${s3_region}',
                     'test_connection' = 'true'
                 );
@@ -134,7 +125,7 @@ suite("test_connectivity", "p2,external") {
             CREATE CATALOG ${iceberg_hms_success_catalog} PROPERTIES (
                 'type' = 'iceberg',
                 'iceberg.catalog.type' = 'hms',
-                'hive.metastore.uris' = '${hms_uri}',
+                'hive.metastore.uris' = '${hmsUri}',
                 'warehouse' = 's3a://${s3_bucket}/iceberg_hms_warehouse',
                 ${s3_storage_properties},
                 'test_connection' = 'true'
@@ -174,11 +165,11 @@ suite("test_connectivity", "p2,external") {
                 CREATE CATALOG ${iceberg_rest_storage_fail_catalog} PROPERTIES (
                     'type' = 'iceberg',
                     'iceberg.catalog.type' = 'rest',
-                    'iceberg.rest.uri' = '${rest_uri}',
+                    'iceberg.rest.uri' = '${restUri}',
                     'warehouse' = 's3a://${s3_bucket}/iceberg_rest_warehouse',
                     's3.access_key' = 'wrong_key',
                     's3.secret_key' = 'wrong_secret',
-                    's3.endpoint' = 'http://${s3_endpoint}',
+                    's3.endpoint' = '${s3_endpoint}',
                     's3.region' = '${s3_region}',
                     'test_connection' = 'true'
                 );
@@ -195,7 +186,7 @@ suite("test_connectivity", "p2,external") {
             CREATE CATALOG ${iceberg_rest_success_catalog} PROPERTIES (
                 'type' = 'iceberg',
                 'iceberg.catalog.type' = 'rest',
-                'iceberg.rest.uri' = '${rest_uri}',
+                'iceberg.rest.uri' = '${restUri}',
                 'warehouse' = 's3a://${s3_bucket}/iceberg_rest_warehouse',
                 ${s3_storage_properties},
                 'test_connection' = 'true'

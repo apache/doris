@@ -350,8 +350,10 @@ TabletColumn ReadSchema::tablet_column_from_slot(const SlotDescriptor& slot) {
     column.set_name(slot.col_name());
     column.set_unique_id(slot.col_unique_id());
     set_type_from_data_type(slot.type(), &column);
-    if (!slot.col_default_value().empty()) {
-        column.set_default_value(slot.col_default_value());
+    // Before the next load, the slot is the only source of a newly added column's
+    // default. DEFAULT '' must set the tablet column's presence bit too.
+    if (slot.col_default_value().has_value()) {
+        column.set_default_value(*slot.col_default_value());
     }
     return column;
 }

@@ -85,16 +85,20 @@ public class AuthenticationIntegrationMgr implements Writable {
         }
     }
 
+    private void alterIntegration(AuthenticationIntegrationMeta updated) {
+        AuthenticationIntegrationMeta previous = nameToIntegration.put(updated.getName(), updated);
+        Env env = Env.getCurrentEnv();
+        env.getEditLog().logAlterAuthenticationIntegration(updated);
+        if (!updated.hasSameRuntimeConfig(previous)) {
+            env.getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(updated.getName());
+        }
+    }
+
     public void alterAuthenticationIntegrationProperties(
             String integrationName, Map<String, String> properties, String alterUser) throws DdlException {
         writeLock();
         try {
-            AuthenticationIntegrationMeta current = getOrThrow(integrationName);
-            AuthenticationIntegrationMeta updated = current.withAlterProperties(properties, alterUser);
-            nameToIntegration.put(integrationName, updated);
-            Env.getCurrentEnv().getEditLog().logAlterAuthenticationIntegration(updated);
-            Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
-                    integrationName);
+            alterIntegration(getOrThrow(integrationName).withAlterProperties(properties, alterUser));
         } finally {
             writeUnlock();
         }
@@ -104,12 +108,7 @@ public class AuthenticationIntegrationMgr implements Writable {
             String integrationName, Set<String> propertiesToUnset, String alterUser) throws DdlException {
         writeLock();
         try {
-            AuthenticationIntegrationMeta current = getOrThrow(integrationName);
-            AuthenticationIntegrationMeta updated = current.withUnsetProperties(propertiesToUnset, alterUser);
-            nameToIntegration.put(integrationName, updated);
-            Env.getCurrentEnv().getEditLog().logAlterAuthenticationIntegration(updated);
-            Env.getCurrentEnv().getAuthenticationIntegrationRuntime().markAuthenticationIntegrationDirty(
-                    integrationName);
+            alterIntegration(getOrThrow(integrationName).withUnsetProperties(propertiesToUnset, alterUser));
         } finally {
             writeUnlock();
         }
@@ -119,10 +118,7 @@ public class AuthenticationIntegrationMgr implements Writable {
             throws DdlException {
         writeLock();
         try {
-            AuthenticationIntegrationMeta current = getOrThrow(integrationName);
-            AuthenticationIntegrationMeta updated = current.withComment(comment, alterUser);
-            nameToIntegration.put(integrationName, updated);
-            Env.getCurrentEnv().getEditLog().logAlterAuthenticationIntegration(updated);
+            alterIntegration(getOrThrow(integrationName).withComment(comment, alterUser));
         } finally {
             writeUnlock();
         }
@@ -156,28 +152,25 @@ public class AuthenticationIntegrationMgr implements Writable {
         }
     }
 
-    public void replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
+    public void replayUpsertAuthenticationIntegration(
+            AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
-            nameToIntegration.put(meta.getName(), meta);
+            AuthenticationIntegrationMeta previous = nameToIntegration.put(meta.getName(), meta);
+            if (!meta.hasSameRuntimeConfig(previous)) {
+                runtime.markAuthenticationIntegrationDirty(meta.getName());
+            }
         } finally {
             writeUnlock();
         }
     }
 
-    public void replayAlterAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
-        writeLock();
-        try {
-            nameToIntegration.put(meta.getName(), meta);
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    public void replayDropAuthenticationIntegration(DropAuthenticationIntegrationOperationLog log) {
+    public void replayDropAuthenticationIntegration(
+            DropAuthenticationIntegrationOperationLog log, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
             nameToIntegration.remove(log.getIntegrationName());
+            runtime.removeAuthenticationIntegration(log.getIntegrationName());
         } finally {
             writeUnlock();
         }

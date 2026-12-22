@@ -20,6 +20,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 
 #include "core/column/column.h"
+#include "exec/common/join_op_utils.h"
 #include "util/simd/bits.h"
 
 namespace doris {
@@ -35,9 +36,14 @@ void build_join_hash_table(Method& method, const ColumnRawPtrs& columns, uint32_
     }
     method.init_serialized_keys(columns, rows, null_map, true, true,
                                 method.hash_table->get_bucket_size());
-    method.hash_table->build(method.keys, method.bucket_nums.data(), rows, keep_null_key);
-    method.bucket_nums.resize(batch_size);
-    method.bucket_nums.shrink_to_fit();
+    if constexpr (is_asof_join_op_v<JoinOpType>) {
+        // build_asof_index consumes the prepared bucket numbers when inserting groups.
+        method.hash_table->init_asof_build(method.keys, keep_null_key);
+    } else {
+        method.hash_table->build(method.keys, method.bucket_nums.data(), rows, keep_null_key);
+        method.bucket_nums.resize(batch_size);
+        method.bucket_nums.shrink_to_fit();
+    }
 }
 
 template <typename Method>

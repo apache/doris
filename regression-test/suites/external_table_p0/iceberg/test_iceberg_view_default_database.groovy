@@ -26,6 +26,7 @@ suite("test_iceberg_view_default_database", "p0,external,iceberg,external_docker
         CREATE NAMESPACE IF NOT EXISTS demo.doris_view_default_source;
         CREATE NAMESPACE IF NOT EXISTS demo.doris_view_default_store;
         DROP VIEW IF EXISTS demo.doris_view_default_store.v;
+        DROP VIEW IF EXISTS demo.doris_view_default_store.renamed;
         DROP TABLE IF EXISTS demo.doris_view_default_source.t;
         DROP TABLE IF EXISTS demo.doris_view_default_store.t;
         CREATE TABLE demo.doris_view_default_source.t (x INT) USING iceberg;
@@ -34,6 +35,8 @@ suite("test_iceberg_view_default_database", "p0,external,iceberg,external_docker
         INSERT INTO demo.doris_view_default_store.t VALUES (100), (101);
         USE demo.doris_view_default_source;
         CREATE VIEW demo.doris_view_default_store.v AS SELECT x FROM t;
+        CREATE VIEW demo.doris_view_default_store.renamed (a, b, c) AS
+            SELECT x AS first_x, x AS second_x, x + 100 AS shifted_x FROM t;
     """
 
     String host = config.get("externalEnvIp")
@@ -52,4 +55,15 @@ suite("test_iceberg_view_default_database", "p0,external,iceberg,external_docker
     def sourceRows = spark_iceberg "SELECT x FROM demo.doris_view_default_source.t ORDER BY x"
     def viewRows = sql "SELECT x FROM test_iceberg_view_default_database.doris_view_default_store.v ORDER BY x"
     assertSparkDorisResultEquals(sourceRows, viewRows)
+
+    // The first two positions share a source. The third detects a projection that always reads the first slot.
+    def sparkRows = spark_iceberg "SELECT a, b, c FROM demo.doris_view_default_store.renamed ORDER BY a"
+    def dorisRows = sql """
+        SELECT a, b, c FROM test_iceberg_view_default_database.doris_view_default_store.renamed ORDER BY a
+    """
+    assertSparkDorisResultEquals(sparkRows, dorisRows)
+    test {
+        sql "SELECT first_x FROM test_iceberg_view_default_database.doris_view_default_store.renamed"
+        exception "Unknown column"
+    }
 }

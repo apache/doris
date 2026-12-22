@@ -78,7 +78,7 @@ suite("st06_warmup_ttl_type_assert", "nonConcurrent") {
                         // Fetch only tablet metadata, leaving the target data cache cold for warm-up.
                         httpTest {
                             endpoint "${be.Host}:${be.HttpPort}"
-                            uri "/api/meta/header/${tabletId}"
+                            opsUri "/api/meta/header/${tabletId}"
                             op "get"
                             check { respCode, body ->
                                 if ((respCode as int) == 200) {

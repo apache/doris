@@ -80,7 +80,7 @@ final class ArrayFunctionUtils {
     static boolean isSupportedByArraySortLambdaFunction(DataType dataType) {
         return dataType.isNumericType() || dataType.isBooleanType() || dataType.isStringLikeType()
                 || dataType.isVarBinaryType() || dataType.isArrayType() || dataType.isIPType()
-                || (dataType.isDateLikeType() && !dataType.isTimeStampTzType())
+                || dataType.isDateLikeType()
                 || dataType.isTimeType() || dataType.isUuidType() || dataType.isNullType();
     }
 

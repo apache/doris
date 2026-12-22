@@ -272,7 +272,7 @@ inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
 class Int32LessThanExpr final : public VExpr {
 public:
     Int32LessThanExpr(int column_id, int32_t upper_bound)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _column_id(column_id),
               _upper_bound(upper_bound) {}
 

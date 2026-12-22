@@ -160,6 +160,13 @@ public class AuthenticationIntegrationMeta extends UserAuditMetadata implements 
         return comment;
     }
 
+    /**
+     * Return true if {@code other} carries the same runtime plugin configuration (type and properties).
+     */
+    boolean hasSameRuntimeConfig(AuthenticationIntegrationMeta other) {
+        return other != null && type.equals(other.type) && properties.equals(other.properties);
+    }
+
     public Map<String, String> toSqlPropertiesView() {
         Map<String, String> allProperties = new LinkedHashMap<>();
         allProperties.put(TYPE_PROPERTY, type);

@@ -30,6 +30,7 @@
 
 #include "common/object_pool.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner.h"
 #include "exec/scan/scanner_scheduler.h"

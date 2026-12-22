@@ -19,6 +19,8 @@
 
 #include <gtest/gtest.h>
 
+#include "testutil/datetime_ut_util.h"
+
 namespace doris {
 TEST(VAccurateComparison, TestsOP) {
     EXPECT_TRUE((EqualsOp<TYPE_INT>::apply(1, 1)));
@@ -48,19 +50,15 @@ TEST(VAccurateComparison, StringSpecializations) {
 }
 
 TEST(VAccurateComparison, DateTimeSpecializations) {
-    VecDateTimeValue date_a;
-    VecDateTimeValue date_b;
-    date_a.from_date_int64(20240101);
-    date_b.from_date_int64(20240102);
+    const auto date_a = make_date_v1(2024, 1, 1);
+    const auto date_b = make_date_v1(2024, 1, 2);
     EXPECT_TRUE((EqualsOp<TYPE_DATE>::apply(date_a, date_a)));
     EXPECT_TRUE((NotEqualsOp<TYPE_DATE>::apply(date_a, date_b)));
     EXPECT_TRUE((LessOp<TYPE_DATE>::apply(date_a, date_b)));
     EXPECT_TRUE((GreaterOrEqualsOp<TYPE_DATE>::apply(date_b, date_a)));
 
-    VecDateTimeValue datetime_a;
-    VecDateTimeValue datetime_b;
-    datetime_a.from_date_int64(20240101010203);
-    datetime_b.from_date_int64(20240101010204);
+    const auto datetime_a = make_datetime_v1(2024, 1, 1, 1, 2, 3);
+    const auto datetime_b = make_datetime_v1(2024, 1, 1, 1, 2, 4);
     EXPECT_TRUE((LessOrEqualsOp<TYPE_DATETIME>::apply(datetime_a, datetime_b)));
     EXPECT_TRUE((GreaterOp<TYPE_DATETIME>::apply(datetime_b, datetime_a)));
 

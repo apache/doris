@@ -99,7 +99,7 @@ suite("test_be_stack_trace_api", "nonConcurrent") {
 
     def fetchStack = { String endpoint ->
         def url = "http://${endpoint}/api/stack_trace?mode=FAST&timeout_ms=3000&skip_blocking_syscalls=false"
-        return Http.GET(url, false, false) as String
+        return Http.opsGet(url, false, false) as String
     }
 
     try {

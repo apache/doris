@@ -216,6 +216,36 @@ public class JdbcSourceOffsetProviderAsyncSplitTest {
     }
 
     @Test
+    public void testFailedUpsertRetriesFromLastPersistedBoundary() throws JobException {
+        provider.initOnCreate(List.of("db.tbl_a"));
+        SnapshotSplit first = split("db.tbl_a", 0, null, 100L);
+        SnapshotSplit second = split("db.tbl_a", 1, 100L, 200L);
+        provider.mockBatches.add(List.of(first));
+        provider.advanceSplits();
+
+        List<SnapshotSplit> expectedSplits = List.of(first, second);
+        MockedStatic.Verification upsert =
+                () -> StreamingJobUtils.upsertChunkList(provider.getJobId(), "tbl_a", expectedSplits);
+        utilsMock.when(upsert).thenThrow(new JobException("metadata write rejected"))
+                .thenAnswer(invocation -> null);
+        provider.mockBatches.add(List.of(second));
+        Assertions.assertThrows(JobException.class, provider::advanceSplits);
+        Assertions.assertEquals(List.of(first), provider.remainingSplits);
+        Assertions.assertArrayEquals(new Object[]{100L}, provider.cdcSplitProgress.getNextSplitStart());
+        Assertions.assertEquals(Integer.valueOf(1), provider.cdcSplitProgress.getNextSplitId());
+
+        provider.mockBatches.add(List.of(second));
+        provider.advanceSplits();
+        RpcCall retry = provider.rpcCalls.get(2);
+        Assertions.assertEquals("tbl_a", retry.table);
+        Assertions.assertArrayEquals(new Object[]{100L}, retry.startVal);
+        Assertions.assertEquals(Integer.valueOf(1), retry.splitId);
+        utilsMock.verify(upsert, Mockito.times(2));
+        Assertions.assertEquals(expectedSplits, provider.remainingSplits);
+        Assertions.assertArrayEquals(new Object[]{200L}, provider.cdcSplitProgress.getNextSplitStart());
+    }
+
+    @Test
     public void testAdvanceTableDoneSwitchesToNextTable() throws JobException {
         provider.initOnCreate(Arrays.asList("db.tbl_a", "db.tbl_b"));
         // tbl_a's last chunk: splitEnd=null

@@ -70,14 +70,14 @@ TEST_F(IndexStorageVariantIoContextTest,
     TUniqueId query_id;
     query_id.hi = 101;
     query_id.lo = 202;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 0);
+    auto limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 0);
     OlapReaderStatistics stats;
     StorageReadOptions read_options(stats);
     read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
     read_options.io_ctx.query_id = &query_id;
     read_options.io_ctx.file_cache_stats = &stats.file_cache_stats;
     read_options.io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
-    read_options.io_ctx.remote_scan_cache_write_limiter = &limiter;
+    read_options.io_ctx.remote_scan_cache_write_limiter = limiter;
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -94,7 +94,7 @@ TEST_F(IndexStorageVariantIoContextTest,
                 EXPECT_EQ(source_io_ctx->file_cache_stats, &stats.file_cache_stats);
                 EXPECT_EQ(source_io_ctx->file_cache_miss_policy,
                           io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
-                EXPECT_EQ(source_io_ctx->remote_scan_cache_write_limiter, &limiter);
+                EXPECT_EQ(source_io_ctx->remote_scan_cache_write_limiter, limiter);
             },
             &guard);
 

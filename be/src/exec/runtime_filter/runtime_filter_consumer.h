@@ -48,6 +48,10 @@ public:
         return Status::OK();
     }
 
+    static Status publish_remote(const std::vector<std::shared_ptr<RuntimeFilterConsumer>>& filters,
+                                 const PPublishFilterRequestV2& request,
+                                 butil::IOBufAsZeroCopyInputStream* data);
+
     // Published by producer.
     void signal(RuntimeFilter* other);
 

@@ -16,6 +16,7 @@
 // under the License.
 
 suite("index_scan_opt") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists index_scan_opt"
     sql "drop table if exists index_scan_opt_index"
 

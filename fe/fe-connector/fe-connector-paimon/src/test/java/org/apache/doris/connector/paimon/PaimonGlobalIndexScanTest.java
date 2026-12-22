@@ -40,6 +40,7 @@ import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.IndexQuerySplit;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
@@ -123,6 +124,9 @@ public class PaimonGlobalIndexScanTest {
             ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                     new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(10));
             assertIndexedRows(provider, session, table, handle, columns, filter, deferred, Arrays.asList(1, 4));
+            ConnectorSession forced = nativeSession();
+            forced.getSessionProperties().put("force_jni_scanner", "true");
+            assertIndexedRows(provider, forced, table, handle, columns, filter, deferred, Arrays.asList(1, 4));
             PaimonTableHandle pinned = handle.withScanOptions(Collections.singletonMap(
                     CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(indexedSnapshot)));
             assertIndexedRows(provider, session, table, pinned, columns, filter, deferred,
@@ -132,7 +136,7 @@ public class PaimonGlobalIndexScanTest {
                 catalog.alterTable(id, Collections.singletonList(SchemaChange.setOption(
                         "global-index.query-in-reader.enabled", Boolean.toString(nextDeferred))), false);
                 // External ALTER leaves Doris's cached table intact. REFRESH must change the
-                // serialized split class, even though both modes use JNI and return the same rows.
+                // serialized split class without changing the visible rows.
                 Assertions.assertSame(beforeRefresh, cached.getTable(id));
                 assertIndexedRows(provider, session, beforeRefresh, handle, columns, filter,
                         !nextDeferred, Arrays.asList(1, 4));
@@ -153,10 +157,11 @@ public class PaimonGlobalIndexScanTest {
         Assertions.assertFalse(ranges.isEmpty());
         List<Split> splits = new ArrayList<>();
         for (ConnectorScanRange range : ranges) {
-            Assertions.assertEquals("PAIMON_JNI", range.getProperties().get("paimon.reader_type"));
-            Split split = (Split) InstantiationUtil.deserializeObject(
-                    Base64.getDecoder().decode(range.getProperties().get("paimon.split")),
-                    PaimonGlobalIndexScanTest.class.getClassLoader());
+            boolean rust = !deferred && !"true".equals(session.getSessionProperties().get("force_jni_scanner"));
+            Assertions.assertEquals(rust ? "PAIMON_RUST" : "PAIMON_JNI", range.getProperties().get("paimon.reader_type"));
+            byte[] bytes = Base64.getDecoder().decode(range.getProperties().get("paimon.split"));
+            Split split = rust ? IndexedSplit.deserialize(new DataInputDeserializer(bytes))
+                    : (Split) InstantiationUtil.deserializeObject(bytes, PaimonGlobalIndexScanTest.class.getClassLoader());
             Assertions.assertTrue(deferred ? split instanceof IndexQuerySplit : split instanceof IndexedSplit);
             splits.add(split);
         }

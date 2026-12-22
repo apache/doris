@@ -50,6 +50,52 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_append (id INT, region STRING)
         USING paimon PARTITIONED BY (region)
         TBLPROPERTIES ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_orc;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_orc (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='orc',
+            'file.compression'='none', 'orc.compress'='NONE', 'write-only'='true');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pending;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pending (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='-2', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_kind;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_kind (id INT, v INT, op STRING)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
+            'write-only'='true', 'rowkind.field'='op');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_kind_default;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_kind_default (id INT, seq INT DEFAULT 42, op STRING)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+            'rowkind.field'='op', 'sequence.field'='seq');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_mor;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_mor (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='parquet',
+            'write-only'='true', 'deletion-vectors.enabled'='true', 'deletion-vectors.merge-on-read'='true',
+            'merge-engine'='aggregation', 'fields.v.aggregate-function'='sum');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_vector;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_vector (id INT, embedding ARRAY<FLOAT>)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
+            'vector-field'='embedding', 'field.embedding.vector-dim'='2');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_variant;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_variant (id INT, v VARIANT, items ARRAY<VARIANT>)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
+            'sequence.field'='v', 'write-only'='true', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input_codec;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input_codec (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+            'changelog-producer'='input', 'file.compression'='uncompressed', 'parquet.compression#v'='zstd');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_bitmap;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_bitmap (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file-index.bitmap.columns'='id',
+            'write-only'='true', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input_compact;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input_compact (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
+            'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_compact;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_compact (id INT, v INT)
+        USING paimon TBLPROPERTIES ('bucket'='1', 'bucket-key'='id', 'file.format'='orc', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_partial;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_partial (id INT, name STRING, score INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='2',
@@ -101,6 +147,124 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)), 'java-negative'"""
         checkWriter("Java JNI", "rust_writer_disabled")
         sql "SET enable_paimon_rust_writer=true"
+
+        ["t_pk_orc", "t_mor"].each { name ->
+            [10, 3].each { v ->
+                sql "INSERT INTO ${name} SELECT 1, ${v}"
+                checkWriter()
+            }
+            assertEquals(sql("SELECT 1, ${name == 't_mor' ? 13 : 3}"), sql("SELECT id, v FROM ${name}"))
+            compareWithSpark(name)
+        }
+        // StmtExecutor skips INSERT ... VALUES profiles, so checkWriter needs INSERT ... SELECT.
+        sql "INSERT INTO t_kind SELECT 1,10,'+I' UNION ALL SELECT 2,20,'+I'"
+        checkWriter()
+        sql "INSERT INTO t_kind SELECT 1,11,'+U' UNION ALL SELECT 2,20,'-D'"
+        checkWriter()
+        assertEquals(sql("SELECT 1, 11, '+U'"), sql("SELECT id, v, op FROM t_kind"))
+        compareWithSpark("t_kind")
+
+        // The update wins only if Java fills the sequence default before comparing events.
+        sql """INSERT INTO t_kind_default
+            SELECT 1,10,'+I' UNION ALL SELECT 1,CAST(NULL AS INT),'+U'"""
+        checkWriter("Java JNI", "schema_defaults")
+        assertEquals(sql("SELECT 1,42,'+U'"), sql("SELECT id,seq,op FROM t_kind_default"))
+        compareWithSpark("t_kind_default")
+
+        // Pending files are only visible after an external compactor assigns buckets.
+        2.times { n ->
+            sql "INSERT INTO t_pending SELECT 1, ${n}"
+            checkWriter()
+            assertEquals((n + 1) as long, sql("SELECT COUNT(*) FROM t_pending\$snapshots")[0][0] as long)
+            assertEquals([], sql("SELECT * FROM t_pending"))
+            assertEquals([], sql("SELECT * FROM t_pending\$files"))
+        }
+        compareWithSpark("t_pending")
+
+        sql """INSERT INTO t_vector
+            SELECT 1, CAST(NULL AS ARRAY<FLOAT>)
+            UNION ALL
+            SELECT 2, array(CAST(1.5 AS FLOAT), CAST(-3.5 AS FLOAT))"""
+        checkWriter()
+        assertEquals([[1]], sql("SELECT id FROM t_vector WHERE embedding IS NULL"))
+        assertEquals([[2]], sql("SELECT id FROM t_vector WHERE embedding[1]=1.5 AND embedding[2]=-3.5"))
+        test {
+            sql "INSERT INTO t_vector VALUES (3,array(CAST(1 AS FLOAT)))"
+            exception "dimension"
+        }
+        def vectorSnapshots = sql("SELECT snapshot_id FROM t_vector\$snapshots ORDER BY snapshot_id")
+        test {
+            sql "INSERT INTO t_vector VALUES (4,array(CAST(1 AS FLOAT), CAST(NULL AS FLOAT)))"
+            exception "null element"
+        }
+        assertEquals(vectorSnapshots, sql("SELECT snapshot_id FROM t_vector\$snapshots ORDER BY snapshot_id"))
+        assertEquals([[1],[2]], sql("SELECT id FROM t_vector ORDER BY id"))
+
+        sql """INSERT INTO t_variant
+            SELECT 1, parse_to_variant('{"n":7}'), array(parse_to_variant('{"n":8}'), CAST(NULL AS VARIANT))
+            UNION ALL
+            SELECT 2, CAST(NULL AS VARIANT), CAST(NULL AS ARRAY<VARIANT>)"""
+        checkWriter()
+        assertEquals([[1,7],[2,null]], sql("SELECT id, CAST(v['n'] AS INT) FROM t_variant ORDER BY id"))
+        assertEquals([[2]], sql("SELECT id FROM t_variant WHERE v IS NULL AND items IS NULL"))
+        assertEquals([[8]], sql("""SELECT CAST(items[1]['n'] AS INT) FROM t_variant
+                WHERE size(items)=2 AND items[2] IS NULL AND id=1"""))
+
+        // Input changelog files retain both inserts even when batch reads collapse the keys.
+        def inputBatches = ["SELECT 1, 11", "SELECT 1, 22"]
+        inputBatches.each { batch ->
+            sql "INSERT INTO t_input ${batch}"
+            checkWriter()
+            assertEquals(sql(batch), sql("SELECT * FROM t_input ORDER BY id"))
+        }
+        def inputCount = sql("SELECT COUNT(*) FROM (${inputBatches.join(' UNION ALL ')}) src")[0][0]
+        assertEquals(inputCount as long, sql("SELECT SUM(changelog_record_count) FROM t_input\$snapshots")[0][0] as long)
+        compareWithSpark("t_input")
+
+        // INPUT must keep both versions from one batch even though the sequence field picks one winner.
+        def before = sql("SELECT MAX(snapshot_id) FROM t_input\$snapshots")[0][0]
+        sql "INSERT INTO t_input SELECT 1, 44 UNION ALL SELECT 1, 33"
+        checkWriter()
+        def after = sql("SELECT MAX(snapshot_id) FROM t_input\$snapshots")[0][0]
+        assertEquals(sql("SELECT 1, 44"), sql("SELECT id,v FROM t_input"))
+        def events = sql """SELECT '+I', id, v FROM (SELECT 1 AS id, 44 AS v UNION ALL SELECT 1, 33) src ORDER BY v"""
+        assertEquals(events, sql("""SELECT rowkind,id,v FROM t_input\$audit_log
+                @incr('startSnapshotId'=${before}, 'endSnapshotId'=${after},
+                      'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
+        compareWithSpark("t_input")
+
+        // Column compression overrides the default for both data and INPUT files.
+        sql "INSERT INTO t_input_codec SELECT 1, 7"
+        checkWriter("Java JNI", "table_option:parquet.compression#v")
+        assertEquals([[1,7]], sql("SELECT id,v FROM t_input_codec"))
+        assertEquals(1L, sql("SELECT SUM(changelog_record_count) FROM t_input_codec\$snapshots")[0][0] as long)
+        compareWithSpark("t_input_codec")
+
+        sql "INSERT INTO t_pk_bitmap SELECT 1, 7"
+        checkWriter("Java JNI", "table_option:file-index.bitmap.columns")
+        assertEquals(sql("SELECT 1, 7"), sql("SELECT id,v FROM t_pk_bitmap WHERE id=1"))
+        compareWithSpark("t_pk_bitmap")
+        assertEquals(1L, sql("""SELECT SUM(record_count) FROM t_pk_bitmap\$file_indexes
+                WHERE column_name='id' AND index_type='bitmap' AND NOT is_empty""")[0][0] as long)
+
+        // Both Java writers compact five small runs with the default table options.
+        ["t_input_compact", "t_orc_compact"].each { name ->
+            5.times { n ->
+                sql "INSERT INTO ${name} SELECT 1, ${n}"
+                checkWriter("Java JNI", "automatic_compaction")
+            }
+            assertEquals(1L, sql("SELECT COUNT(*) FROM ${name}\$files")[0][0] as long)
+        }
+        assertTrue((sql("SELECT MIN(level) FROM t_input_compact\$files")[0][0] as int) > 0)
+        assertEquals(sql("SELECT 1, 4"), sql("SELECT id,v FROM t_input_compact"))
+        assertEquals(sql('SELECT CAST(number AS INT) FROM numbers("number"="5") ORDER BY number'),
+                sql("SELECT v FROM t_orc_compact ORDER BY v"))
+
+        def replacement = "SELECT 2, 33"
+        sql "INSERT OVERWRITE TABLE t_input ${replacement}"
+        checkWriter("Rust FFI", "supported_overwrite")
+        assertEquals(sql(replacement), sql("SELECT * FROM t_input ORDER BY id"))
+        compareWithSpark("t_input")
 
         // The higher user sequence must win even if the lower sequence arrives later.
         sql """INSERT INTO t_fixed SELECT 1, 'east', 20, 'new'
@@ -181,11 +345,11 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 sql("""SELECT COUNT(*), MIN(id), MAX(id), SUM(LENGTH(payload))
                     FROM t_dynamic WHERE id >= 1000"""))
 
-        // Cross-partition dynamic buckets use the existing single-writer distribution.
+        // Bootstrapping a global index must use the memory-bounded Java assigner.
         sql "INSERT INTO t_cross SELECT 1, 'east', 10, 'initial'"
-        checkWriter()
+        checkWriter("Java JNI", "cross_partition_index")
         sql "INSERT INTO t_cross SELECT 1, 'west', 20, 'moved'"
-        checkWriter()
+        checkWriter("Java JNI", "cross_partition_index")
         order_qt_cross_partition "SELECT * FROM t_cross ORDER BY id"
         compareWithSpark("t_cross")
 

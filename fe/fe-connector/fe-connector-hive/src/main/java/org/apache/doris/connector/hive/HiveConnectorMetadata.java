@@ -538,19 +538,19 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
         }
         // Only a sibling that can also be explicitly created here can supply the full CREATE DDL.
         // Use the plugin declaration, never an HMS property, to authorize rendering its options.
-        boolean delegatedEngine = HiveConnectorProvider.DELEGATED_ENGINES.contains(type);
-        if (delegatedEngine && capabilities.contains(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL)) {
+        if (HiveConnectorProvider.DELEGATED_ENGINES.contains(type)
+                && capabilities.contains(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL)) {
             inherited.add(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
         }
-        if (inherited.isEmpty() && !delegatedEngine) {
-            return siblingSchema;
-        }
         inherited.addAll(siblingSchema.getTableCapabilities());
+        // Every sibling's table carries its owner's schema-cache policy, whether or not the engine can be created
+        // here: its table cache settings (e.g. meta.cache.iceberg.table.*) then govern the cached schema of its
+        // tables as in its own catalog, while unrelated Hive tables keep the catalog's schema TTL.
         // Delegation may enrich capabilities, but it must preserve the sibling generation bound with the schema.
         return new ConnectorTableSchema(siblingSchema.getTableName(), siblingSchema.getColumns(),
                 siblingSchema.getTableFormatType(), siblingSchema.getProperties(), inherited,
-                siblingSchema.getWriteMetadataIdentity(), delegatedEngine
-                        ? new ConnectorTableSchema.Delegation(type, owner.schemaCacheTtlSecondOverride()) : null);
+                siblingSchema.getWriteMetadataIdentity(),
+                new ConnectorTableSchema.Delegation(type, owner.schemaCacheTtlSecondOverride()));
     }
 
     // ========== ConnectorTableOps: Column Handles ==========
@@ -652,13 +652,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
         if (!viewDialectMode) {
-            HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
-            String sql = HmsViewText.resolveViewText(tableInfo);
-            if (sql == null) {
-                throw new DorisConnectorException(
-                        "Hive view " + dbName + "." + viewName + " has no view definition text");
-            }
-            return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, buildColumns(tableInfo));
+            return readHiveViewDefinition(hmsClient.getTable(dbName, viewName));
         }
         HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
         return switch (relation.getRelationKind()) {

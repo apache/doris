@@ -180,6 +180,10 @@ public final class IcebergSchemaBuilder {
      * @throws DorisConnectorException for an unsupported transform or missing transform argument
      */
     public static PartitionSpec buildPartitionSpec(ConnectorPartitionSpec spec, Schema schema) {
+        // The connector receives only partition fields, so accepting values would silently discard them.
+        if (spec != null && spec.hasExplicitPartitionValues()) {
+            throw new DorisConnectorException("Iceberg does not support explicit partition definitions");
+        }
         if (spec == null || spec.getFields().isEmpty()) {
             return PartitionSpec.unpartitioned();
         }

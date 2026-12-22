@@ -132,7 +132,7 @@ Status PartitionSortSinkOperatorX::sink_impl(RuntimeState* state, Block* input_b
                     LockGuard lock(local_state._shared_state->buffer_mutex);
                     local_state._shared_state->blocks_buffer.push(std::move(*input_block));
                     // buffer have data, source could read this.
-                    local_state._dependency->set_ready_to_read();
+                    local_state._shared_state->set_ready_to_read();
                 }
             } else {
                 RETURN_IF_ERROR(_split_block_by_partition(input_block, local_state, eos));
@@ -163,7 +163,7 @@ Status PartitionSortSinkOperatorX::sink_impl(RuntimeState* state, Block* input_b
             LockGuard lc(local_state._shared_state->prepared_finish_lock);
             sorter->set_prepared_finish();
             // iff one sorter have data, then could set source ready to read
-            local_state._dependency->set_ready_to_read();
+            local_state._shared_state->set_ready_to_read();
         }
 
         COUNTER_SET(local_state._hash_table_size_counter, int64_t(local_state._num_partition));
@@ -174,7 +174,7 @@ Status PartitionSortSinkOperatorX::sink_impl(RuntimeState* state, Block* input_b
             LockGuard lc(local_state._shared_state->sink_eos_lock);
             local_state._shared_state->sink_eos = true;
             // this ready is also need, as source maybe block by self in some case
-            local_state._dependency->set_ready_to_read();
+            local_state._shared_state->set_ready_to_read();
         }
         local_state.custom_profile()->add_info_string(
                 "HasPassThrough", local_state._is_need_passthrough ? "Yes" : "No");
@@ -269,7 +269,7 @@ Status PartitionSortSinkOperatorX::_emplace_into_hash_table(
                                 local_state._shared_state->blocks_buffer.push(
                                         std::move(*input_block));
                                 // buffer have data, source could read this.
-                                local_state._dependency->set_ready_to_read();
+                                local_state._shared_state->set_ready_to_read();
                             }
                         }
                         local_state._serialize_key_arena_memory_usage->set(

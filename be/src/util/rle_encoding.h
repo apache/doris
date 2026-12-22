@@ -99,8 +99,21 @@ public:
 
     RleDecoder() {}
 
-    // Skip n values, and returns the number of non-zero entries skipped.
-    size_t Skip(size_t to_skip);
+    // Keep the count of non-zero values actually skipped, even at EOF.
+    size_t Skip(size_t to_skip) {
+        size_t set_count = 0;
+        (void)SkipAndCount(to_skip, &set_count);
+        return set_count;
+    }
+
+    // Null bitmaps need to distinguish a complete skip from a partial count at EOF.
+    [[nodiscard]] bool SkipAndCount(size_t to_skip, size_t* set_count) {
+        *set_count = 0;
+        return skip<true>(to_skip, set_count);
+    }
+
+    // Position-only skips can advance across packed literals without decoding them.
+    [[nodiscard]] bool SkipValues(size_t to_skip) { return skip<false>(to_skip, nullptr); }
 
     // Gets the next value.  Returns false if there are no more.
     bool Get(T* val);
@@ -126,6 +139,9 @@ public:
 
 private:
     bool ReadHeader();
+
+    template <bool count_nonzero>
+    bool skip(size_t to_skip, size_t* set_count);
 
     enum RewindState { REWIND_LITERAL, REWIND_RUN, CANT_REWIND };
 
@@ -280,8 +296,9 @@ bool RleDecoder<T>::Get(T* val) {
         rewind_state_ = REWIND_RUN;
     } else {
         DCHECK(literal_count_ > 0);
-        bool result = bit_reader_.GetValue(bit_width_, val);
-        DCHECK(result);
+        if (!bit_reader_.GetValue(bit_width_, val)) [[unlikely]] {
+            return false;
+        }
         --literal_count_;
         rewind_state_ = REWIND_LITERAL;
     }
@@ -407,45 +424,51 @@ T RleDecoder<T>::get_repeated_value(size_t count) {
 }
 
 template <typename T>
-size_t RleDecoder<T>::Skip(size_t to_skip) {
+template <bool count_nonzero>
+bool RleDecoder<T>::skip(size_t to_skip, size_t* set_count) {
     DCHECK(bit_reader_.is_initialized());
 
-    size_t set_count = 0;
     while (to_skip > 0) {
-        // Stop at EOF instead of spinning in Release builds when DCHECK is disabled.
         if (!ReadHeader()) [[unlikely]] {
-            return set_count;
+            return false;
         }
 
         if (repeat_count_ > 0) [[likely]] {
             size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
             repeat_count_ -= nskip;
             to_skip -= nskip;
-            if (current_value_ != 0) {
-                set_count += nskip;
+            if constexpr (count_nonzero) {
+                if (current_value_ != 0) {
+                    *set_count += nskip;
+                }
             }
         } else {
             DCHECK(literal_count_ > 0);
-            size_t nskip = (literal_count_ < to_skip) ? literal_count_ : to_skip;
+            const size_t nskip = std::min<size_t>(literal_count_, to_skip);
+            if constexpr (count_nonzero) {
+                for (size_t i = 0; i < nskip; ++i) {
+                    T value = 0;
+                    if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                        // Drain incomplete values so a subsequent Skip sees EOF.
+                        literal_count_ = 0;
+                        (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) *
+                                                          8 -
+                                                  bit_reader_.position());
+                        return false;
+                    }
+                    if (value != 0) {
+                        ++*set_count;
+                    }
+                }
+            } else if (!bit_reader_.Advance(static_cast<int64_t>(nskip) * bit_width_))
+                    [[unlikely]] {
+                return false;
+            }
             literal_count_ -= nskip;
             to_skip -= nskip;
-            for (; nskip > 0; nskip--) {
-                T value = 0;
-                if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
-                    // Drain any trailing bits shorter than bit_width_ so later calls see EOF
-                    // instead of parsing leftover payload bytes as a new run header.
-                    literal_count_ = 0;
-                    (void)bit_reader_.Advance(static_cast<int64_t>(bit_reader_.max_bytes()) * 8 -
-                                              bit_reader_.position());
-                    return set_count;
-                }
-                if (value != 0) {
-                    set_count++;
-                }
-            }
         }
     }
-    return set_count;
+    return true;
 }
 
 // This function buffers input values 8 at a time.  After seeing all 8 values,

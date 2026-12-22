@@ -511,7 +511,6 @@ public class EditLog {
                 case OperationType.OP_RECOVER_PARTITION: {
                     RecoverInfo info = (RecoverInfo) journal.getData();
                     env.replayRecoverPartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     env.getBinlogManager().addRecoverTableRecord(info, logId);
                     break;
                 }
@@ -961,7 +960,9 @@ public class EditLog {
                 case OperationType.OP_CREATE_LOAD_JOB: {
                     org.apache.doris.load.loadv2.LoadJob loadJob =
                             (org.apache.doris.load.loadv2.LoadJob) journal.getData();
-                    env.getLoadManager().replayCreateLoadJob(loadJob);
+                    if (loadJob != null) {
+                        env.getLoadManager().replayCreateLoadJob(loadJob);
+                    }
                     break;
                 }
                 case OperationType.OP_END_LOAD_JOB: {
@@ -1152,20 +1153,18 @@ public class EditLog {
                     env.getSqlBlockRuleMgr().replayDrop(log.getRuleNames());
                     break;
                 }
-                case OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION: {
-                    AuthenticationIntegrationMeta log = (AuthenticationIntegrationMeta) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayCreateAuthenticationIntegration(log);
-                    break;
-                }
+                case OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION:
                 case OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION: {
                     AuthenticationIntegrationMeta log = (AuthenticationIntegrationMeta) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayAlterAuthenticationIntegration(log);
+                    env.getAuthenticationIntegrationMgr().replayUpsertAuthenticationIntegration(
+                            log, env.getAuthenticationIntegrationRuntime());
                     break;
                 }
                 case OperationType.OP_DROP_AUTHENTICATION_INTEGRATION: {
                     DropAuthenticationIntegrationOperationLog log =
                             (DropAuthenticationIntegrationOperationLog) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayDropAuthenticationIntegration(log);
+                    env.getAuthenticationIntegrationMgr().replayDropAuthenticationIntegration(
+                            log, env.getAuthenticationIntegrationRuntime());
                     break;
                 }
                 case OperationType.OP_CREATE_ROLE_MAPPING: {

@@ -22,6 +22,7 @@ import groovy.transform.stc.ClosureParams
 import groovy.transform.stc.FromString
 import groovy.util.logging.Slf4j
 import org.apache.doris.regression.suite.SuiteContext
+import org.apache.doris.regression.util.Http
 import org.apache.http.client.methods.HttpDelete
 import org.apache.http.client.methods.HttpGet
 import org.apache.http.client.methods.HttpPost
@@ -92,6 +93,13 @@ class HttpCliAction implements SuiteAction {
     void endpoint(String endpoint) { this.endpoint = endpoint }
     void uri(Closure<String> uriSupplier) { this.uri = uriSupplier.call() }
     void uri(String uri) { this.uri = uri }
+    void opsUri(String uri, String user = "", String password = "") {
+        def request = Http.opsRequest(uri, user, password)
+        this.uri = request.url
+        if (request.user) {
+            basicAuthorization(request.user, request.password)
+        }
+    }
     void header(String key, String value) { this.headers.put(key, value) }
 
     void basicAuthorization(String user, String password) {

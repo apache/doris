@@ -133,7 +133,7 @@ suite("test_file_cache_info", "nonConcurrent") {
             long startedMs = System.currentTimeMillis()
             clearResponses[beId] = [url: url]
             logger.info("file_cache_info clear start: BE=${beId}, url=${url}")
-            def connection = Http.openConnection(url)
+            def connection = Http.opsRequest(url).openConnection()
             connection.setConnectTimeout(5000)
             connection.setReadTimeout(60000)
             try {

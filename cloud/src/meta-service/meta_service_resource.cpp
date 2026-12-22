@@ -2573,23 +2573,16 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
-    bool local_refreshed = false;
-    err = txn->commit();
+    const bool bootstrap = initial_fe_cluster != nullptr;
+    err = bootstrap ? resource_mgr_->commit_and_refresh(*txn, instance_id, instance)
+                    : txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);
         msg = fmt::format("failed to commit kv txn, err={}", err);
         LOG(WARNING) << msg;
-    } else if (initial_fe_cluster != nullptr) {
-        auto [refresh_code, refresh_msg] = resource_mgr_->refresh_instance(instance_id);
-        if (refresh_code == MetaServiceCode::OK) {
-            local_refreshed = true;
-        } else {
-            LOG(WARNING) << "failed to refresh_instance after create_instance, instance_id="
-                         << instance_id << " code=" << refresh_code << " msg=" << refresh_msg;
-        }
     }
 
-    const bool include_self = !local_refreshed;
+    const bool include_self = err != TxnErrorCode::TXN_OK || !bootstrap;
     async_notify_refresh_instance(
             txn_kv_, request->instance_id(), include_self,
             [instance_id = request->instance_id()](const KVStats& stats) {
@@ -3273,6 +3266,9 @@ void MetaServiceImpl::get_instance(google::protobuf::RpcController* controller,
     }
 
     response->mutable_instance()->CopyFrom(instance);
+    for (auto& cluster : *response->mutable_instance()->mutable_clusters()) {
+        clear_rotation_history(cluster);
+    }
 }
 
 std::pair<MetaServiceCode, std::string> MetaServiceImpl::alter_instance(
@@ -3421,7 +3417,7 @@ void handle_drop_node(const std::string& instance_id, const AlterClusterRequest*
 }
 
 static bool matches_node(const NodeInfoPB& node, const NodeInfoPB& requested) {
-    if (node.cloud_unique_id() != requested.cloud_unique_id() ||
+    if (!ResourceManager::matches_cloud_unique_id(node, requested.cloud_unique_id()) ||
         node.heartbeat_port() != requested.heartbeat_port()) {
         return false;
     }
@@ -3884,7 +3880,8 @@ void MetaServiceImpl::get_cluster(google::protobuf::RpcController* controller,
     }
 
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
-    if (instance_id.empty()) {
+    const bool use_instance_fallback = instance_id.empty();
+    if (use_instance_fallback) {
         if (request->has_instance_id()) {
             instance_id = request->instance_id();
             // FIXME(gavin): this mechanism benifits debugging and
@@ -3950,6 +3947,13 @@ void MetaServiceImpl::get_cluster(google::protobuf::RpcController* controller,
         return;
     }
 
+    if (use_instance_fallback &&
+        !ResourceManager::accepts_cloud_unique_id(instance, cloud_unique_id, false)) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "unregistered or expired cloud_unique_id";
+        return;
+    }
+
     response->set_enable_storage_vault(instance.enable_storage_vault());
     if (instance.enable_storage_vault() &&
         std::find_if(instance.storage_vault_names().begin(), instance.storage_vault_names().end(),
@@ -4007,6 +4011,9 @@ void MetaServiceImpl::get_cluster(google::protobuf::RpcController* controller,
     if (response->cluster().empty()) {
         msg = fmt::format("cluster not found in instance {}", instance_id);
         code = MetaServiceCode::CLUSTER_NOT_FOUND;
+    }
+    for (auto& cluster : *response->mutable_cluster()) {
+        clear_rotation_history(cluster);
     }
 } // get_cluster
 
@@ -5382,6 +5389,18 @@ void notify_refresh_instance(std::shared_ptr<TxnKv> txn_kv, const std::string& i
     } // for
     for (auto& i : btids) bthread_join(i, nullptr);
     LOG(INFO) << "finish notify_refresh_instance, num_items=" << reg.items_size();
+}
+
+std::pair<MetaServiceCode, std::string> MetaServiceImpl::rotate_cloud_unique_id(
+        const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes, int64_t grace_period_seconds,
+        std::vector<RotateCloudUniqueIdNodeResult>* result) {
+    std::vector<std::string> instances_to_notify;
+    auto status = resource_mgr_->rotate_cloud_unique_id(req_nodes, grace_period_seconds, result,
+                                                        &instances_to_notify);
+    for (const auto& inst_id : instances_to_notify) {
+        async_notify_refresh_instance(txn_kv_, inst_id, /*include_self=*/false);
+    }
+    return status;
 }
 
 } // namespace doris::cloud

@@ -25,6 +25,38 @@
 
 namespace doris::format::parquet::native {
 
+TEST(ParquetNonNullSelectionTest, ReusesRangeBufferAcrossBatches) {
+    ParquetSelection result;
+    result.ranges.reserve(64);
+    const auto capacity = result.ranges.capacity();
+    ColumnSelectVector selection;
+    for (const uint16_t rows : {uint16_t {65}, uint16_t {32}, uint16_t {1}, uint16_t {33}}) {
+        const std::vector<uint16_t> runs {rows};
+        for (int mode : {0, 1, 2}) {
+            // The unused first byte keeps the filter active for an all-selected slice.
+            std::vector<uint8_t> mask {0};
+            for (size_t i = 0; i < rows; ++i) {
+                mask.push_back(mode == 1 || (mode == 0 && i % 2 == 0));
+            }
+            FilterMap filter;
+            ASSERT_TRUE(filter.init(mask.data(), mask.size(), false).ok());
+            ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 1).ok());
+            selection.consume_filtered_non_null_selection(result);
+            EXPECT_EQ(result.total_values, rows);
+            EXPECT_EQ(result.ranges.capacity(), capacity);
+            size_t selected = 0;
+            std::vector<uint8_t> actual(rows, 0);
+            for (const auto& range : result.ranges) {
+                ASSERT_LE(range.first + range.count, rows);
+                selected += range.count;
+                std::fill_n(actual.begin() + range.first, range.count, 1);
+            }
+            EXPECT_EQ(result.selected_values, selected);
+            EXPECT_TRUE(std::equal(actual.begin(), actual.end(), mask.begin() + 1));
+        }
+    }
+}
+
 TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
     constexpr uint16_t rows = 99;
     const std::vector<uint16_t> runs {rows};
@@ -36,6 +68,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
             {.first = 95, .count = 4},
     };
     ColumnSelectVector selection;
+    ParquetSelection result;
     for (const auto& expected :
          {sparse, std::vector<ParquetSelectionRange> {{.first = 0, .count = rows}},
           std::vector<ParquetSelectionRange> {}}) {
@@ -59,7 +92,7 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
             FilterMap filter;
             ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
             ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 2, skipped_indices).ok());
-            const auto result = selection.consume_filtered_non_null_selection();
+            selection.consume_filtered_non_null_selection(result);
             EXPECT_EQ(result.total_values, rows);
             EXPECT_EQ(result.selected_values, expected_count);
             ASSERT_EQ(result.ranges.size(), expected.size());
@@ -75,6 +108,8 @@ TEST(ParquetNonNullSelectionTest, PreservesRangesAcrossBitmapBoundaries) {
 
 TEST(ParquetNonNullSelectionTest, MatchesScalarReferenceForPartialBlocks) {
     constexpr uint16_t batch_sizes[] = {0, 1, 31, 32, 33, 63, 64, 65, 257};
+    // Exercise the helper with the same output across empty, dense and fragmented batches.
+    ParquetSelection actual;
     for (const uint16_t rows : batch_sizes) {
         for (size_t phase = 0; phase < 32; ++phase) {
             SCOPED_TRACE(::testing::Message() << "rows=" << rows << " phase=" << phase);
@@ -92,7 +127,7 @@ TEST(ParquetNonNullSelectionTest, MatchesScalarReferenceForPartialBlocks) {
             const std::vector<uint16_t> runs {rows};
             ColumnSelectVector selection;
             ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 2).ok());
-            const auto actual = selection.consume_filtered_non_null_selection();
+            selection.consume_filtered_non_null_selection(actual);
             EXPECT_EQ(actual.total_values, rows);
             EXPECT_EQ(actual.selected_values, expected.size());
             std::vector<size_t> selected;

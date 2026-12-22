@@ -556,4 +556,46 @@ suite("test_iceberg_rewrite_data_files", "p0,external") {
     assertTrue(totalDeleteRecords[0][0] == 2, "Delete table should still have 2 logical records after rewrite")
 
     logger.info("Merge-on-read update/delete rewrite_data_files tests completed successfully")
+
+    sql """DROP TABLE IF EXISTS test_rewrite_writer_target"""
+    sql """
+        CREATE TABLE test_rewrite_writer_target (id BIGINT) ENGINE=iceberg
+        PROPERTIES ("write.format.default" = "parquet")
+    """
+    // Six inserts satisfy the default minimum input file count. The combined input
+    // still spans multiple writer blocks with a 65,535-row batch size and RPC coalescing.
+    long rowsPerInsert = 32768L
+    for (int batch = 0; batch < 6; batch++) {
+        sql """
+            INSERT INTO test_rewrite_writer_target
+            SELECT number + ${batch * rowsPerInsert} FROM numbers("number" = "${rowsPerInsert}")
+        """
+    }
+
+    def writerTargetFileStats = {
+        sql """SELECT COUNT(*), SUM(record_count) FROM test_rewrite_writer_target\$files"""
+    }
+    def originalStats = writerTargetFileStats()[0]
+    // First compact the input using the BE default target of 1 GiB as a control.
+    def defaultTargetRewrite = sql """
+        ALTER TABLE ${catalog_name}.${db_name}.test_rewrite_writer_target
+        EXECUTE rewrite_data_files("target-file-size-bytes" = "1073741824")
+    """
+    long defaultTargetFiles = writerTargetFileStats()[0][0] as long
+    assertEquals(originalStats[0] as long, defaultTargetRewrite[0][0] as long)
+    assertTrue(defaultTargetFiles < (originalStats[0] as long), "Expected control rewrite to compact the input")
+
+    // Even the Parquet header exceeds a one-byte target. The writer must roll between blocks,
+    // and the planner selects the compacted file because it exceeds the target's max input size.
+    def smallTargetRewrite = sql """
+        ALTER TABLE ${catalog_name}.${db_name}.test_rewrite_writer_target
+        EXECUTE rewrite_data_files("target-file-size-bytes" = "1")
+    """
+    def smallTargetStats = writerTargetFileStats()[0]
+    long smallTargetFiles = smallTargetStats[0] as long
+    assertEquals(defaultTargetFiles, smallTargetRewrite[0][0] as long)
+    assertEquals(smallTargetFiles, smallTargetRewrite[0][1] as long)
+    assertEquals(originalStats[1] as long, smallTargetStats[1] as long)
+    assertTrue(smallTargetFiles > defaultTargetFiles,
+        "Procedure target of 1 byte produced ${smallTargetFiles} files, versus ${defaultTargetFiles} at 1 GiB")
 }

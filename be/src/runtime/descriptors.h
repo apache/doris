@@ -23,6 +23,7 @@
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -90,7 +91,7 @@ public:
     bool is_skip_bitmap_col() const { return _col_name == SKIP_BITMAP_COL; }
     bool is_sequence_col() const { return _col_name == SEQUENCE_COL; }
 
-    const std::string& col_default_value() const { return _col_default_value; }
+    const std::optional<std::string>& col_default_value() const { return _col_default_value; }
     PrimitiveType col_type() const;
 
     std::shared_ptr<doris::TExpr> get_virtual_column_expr() const {
@@ -137,7 +138,7 @@ private:
     TColumnAccessPaths _predicate_access_paths;
 
     const bool _is_auto_increment;
-    const std::string _col_default_value;
+    const std::optional<std::string> _col_default_value;
 
     std::shared_ptr<doris::TExpr> virtual_column_expr = nullptr;
 

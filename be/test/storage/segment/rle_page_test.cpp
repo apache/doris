@@ -219,18 +219,71 @@ TEST_F(RlePageTest, BooleanBatchReadAcrossRuns) {
     ASSERT_EQ(1, data[0]);
     EXPECT_TRUE(std::equal(values.begin(), values.end(), data.begin() + 1));
 
-    ASSERT_TRUE(decoder.seek_to_position_in_page(135).ok());
-    const segment_v2::rowid_t rowids[] = {135, 137, 167};
+    ASSERT_TRUE(decoder.seek_to_position_in_page(126).ok());
+    const segment_v2::rowid_t rowids[] = {126, 127, 134, 135, 1390};
     size_t n = std::size(rowids);
     ASSERT_TRUE(decoder.read_by_rowids(rowids, 0, &n, column).ok());
     ASSERT_EQ(std::size(rowids), n);
     for (size_t i = 0; i < n; ++i) {
         EXPECT_EQ(values[rowids[i]], data[values.size() + 1 + i]);
     }
+    const auto next_row = rowids[n - 1] + 1;
     n = 133;
     ASSERT_TRUE(decoder.next_batch(&n, column).ok());
     ASSERT_EQ(133, n);
-    EXPECT_TRUE(std::equal(values.begin() + 168, values.begin() + 168 + n, data.end() - n));
+    EXPECT_TRUE(
+            std::equal(values.begin() + next_row, values.begin() + next_row + n, data.end() - n));
+}
+
+TEST_F(RlePageTest, TruncatedBooleanSeekPreservesPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // Eight zeros followed by a literal run declaring 16 bits with only eight present.
+    const uint8_t bytes[] = {24, 0, 0, 0, 16, 0, 5, 0x55};
+    auto decoder = std::make_unique<segment_v2::RlePageDecoder<type>>(Slice(bytes, sizeof(bytes)),
+                                                                      PageDecoderOptions {});
+    ASSERT_TRUE(decoder->init().ok());
+    ASSERT_TRUE(decoder->seek_to_position_in_page(7).ok());
+    EXPECT_TRUE(decoder->seek_to_position_in_page(17).is<ErrorCode::CORRUPTION>());
+    EXPECT_EQ(7, decoder->current_index());
+
+    MutableColumnPtr column = ColumnUInt8::create();
+    size_t n = 2;
+    ASSERT_TRUE(decoder->next_batch(&n, column).ok());
+    const auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+    ASSERT_EQ(2, data.size());
+    EXPECT_EQ(0, data[0]);
+    EXPECT_EQ(1, data[1]);
+}
+
+TEST_F(RlePageTest, TruncatedBooleanRowIdsPreserveColumnAndPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // Row 8 fails on Get, row 9 on SkipValues. A missing repeated value throws in ReadHeader.
+    const uint8_t literal[] = {16, 0, 0, 0, 5, 0x55};
+    const uint8_t repeated[] = {16, 0, 0, 0, 3, 0x55, 16};
+    auto check = [](Slice page, segment_v2::rowid_t missing_row) {
+        auto decoder =
+                std::make_unique<segment_v2::RlePageDecoder<type>>(page, PageDecoderOptions {});
+        ASSERT_TRUE(decoder->init().ok());
+        ASSERT_TRUE(decoder->seek_to_position_in_page(3).ok());
+        MutableColumnPtr column = ColumnUInt8::create();
+        auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+        data.push_back(1);
+        // Rewind twice before the failure. The saved cursor and output prefix must survive.
+        const segment_v2::rowid_t rowids[] = {2, 2, missing_row};
+        size_t n = std::size(rowids);
+        EXPECT_TRUE(decoder->read_by_rowids(rowids, 0, &n, column).is<ErrorCode::CORRUPTION>());
+        EXPECT_EQ(std::size(rowids), n);
+        EXPECT_EQ(3, decoder->current_index());
+        ASSERT_EQ(1, data.size());
+        EXPECT_EQ(1, data[0]);
+        n = 1;
+        ASSERT_TRUE(decoder->next_batch(&n, column).ok());
+        ASSERT_EQ(2, data.size());
+        EXPECT_EQ(0, data[1]);
+    };
+    check(Slice(literal, sizeof(literal)), 8);
+    check(Slice(literal, sizeof(literal)), 9);
+    check(Slice(repeated, sizeof(repeated)), 8);
 }
 
 TEST_F(RlePageTest, SignedIntegerBatchReadAcrossRuns) {

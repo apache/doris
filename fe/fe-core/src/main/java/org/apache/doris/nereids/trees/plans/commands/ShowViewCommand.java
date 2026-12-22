@@ -27,6 +27,8 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -97,32 +99,46 @@ public class ShowViewCommand extends ShowCommand {
 
         Database database = Env.getCurrentInternalCatalog().getDbOrAnalysisException(dbName);
         database.getOlapTableOrAnalysisException(tbl.getTbl());
-        for (Table table : database.getViewsOnIdOrder()) {
-            View view = (View) table;
-            // get table refs instead of get tables because it don't need to check table's validity
-            List<TableNameInfo> tableNameInfos = getTableNames(ctx, view.getInlineViewDef());
-            for (TableNameInfo tableNameInfo : tableNameInfos) {
-                tableNameInfo.analyze(ctx.getNameSpaceContext());
-                if (tableNameInfo.equals(tbl)) {
-                    matchViews.add(view);
+        StatementContext outerStatement = ctx.getStatementContext();
+        ConnectorStatementScope connectorScope = outerStatement == null ? new ConnectorStatementScopeImpl()
+                : outerStatement.getConnectorStatementScopeForNewSession();
+        try {
+            for (Table table : database.getViewsOnIdOrder()) {
+                View view = (View) table;
+                // get table refs instead of get tables because it don't need to check table's validity
+                List<TableNameInfo> tableNameInfos = getTableNames(ctx, view.getInlineViewDef(), connectorScope);
+                for (TableNameInfo tableNameInfo : tableNameInfos) {
+                    tableNameInfo.analyze(ctx.getNameSpaceContext());
+                    if (tableNameInfo.equals(tbl)) {
+                        matchViews.add(view);
+                    }
                 }
+            }
+        } finally {
+            if (outerStatement == null) {
+                connectorScope.closeAll();
             }
         }
     }
 
-    private List<TableNameInfo> getTableNames(ConnectContext ctx, String sql) {
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(sql);
+    private List<TableNameInfo> getTableNames(ConnectContext ctx, String sql, ConnectorStatementScope connectorScope) {
         StatementContext statementContext = new StatementContext(ctx,
-                new OriginStatement(sql, 0));
-        NereidsPlanner planner = new NereidsPlanner(statementContext);
-        if (ctx.getStatementContext() == null) {
-            ctx.setStatementContext(statementContext);
-        }
-        planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
-        LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
+                new OriginStatement(sql, 0), connectorScope);
+        StatementContext previousContext = ctx.getStatementContext();
+        boolean previousBoundary = statementContext.exchangeViewPrivilegeBoundary(true);
+        ctx.setStatementContext(statementContext);
+        try {
+            LogicalPlan unboundView = new NereidsParser().parseSingle(sql);
+            NereidsPlanner planner = new NereidsPlanner(statementContext);
+            planner.planWithLock(unboundView, PhysicalProperties.ANY, ExplainCommand.ExplainLevel.ANALYZED_PLAN);
+            LogicalPlan logicalPlan = (LogicalPlan) planner.getCascadesContext().getRewritePlan();
 
-        return PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream()
-                .map(plan -> new TableNameInfo(plan.getTable().getFullQualifiers())).collect(Collectors.toList());
+            return PlanUtils.getLogicalScanFromRootPlan(logicalPlan).stream()
+                    .map(plan -> new TableNameInfo(plan.getTable().getFullQualifiers())).collect(Collectors.toList());
+        } finally {
+            statementContext.exchangeViewPrivilegeBoundary(previousBoundary);
+            ctx.setStatementContext(previousContext);
+        }
     }
 
     @Override

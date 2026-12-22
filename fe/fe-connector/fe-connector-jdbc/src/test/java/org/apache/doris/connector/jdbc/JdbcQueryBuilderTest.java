@@ -395,6 +395,28 @@ class JdbcQueryBuilderTest {
     }
 
     @Test
+    void testBackslashTextStaysLocalBeforeLimit() {
+        ConnectorColumnRef name = new ConnectorColumnRef("name", STRING_TYPE);
+        ConnectorLiteral path = ConnectorLiteral.ofString("docs\\notes");
+        ConnectorExpression eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, name, path);
+        ConnectorExpression id = simpleComparison("id", 1);
+        for (JdbcDbType db : Arrays.asList(JdbcDbType.MYSQL, JdbcDbType.CLICKHOUSE, JdbcDbType.POSTGRESQL)) {
+            JdbcQueryBuilder builder = new JdbcQueryBuilder(db);
+            for (ConnectorExpression filter : Arrays.asList(eq, new ConnectorNot(eq),
+                    new ConnectorIn(name, Arrays.asList(ConnectorLiteral.ofString("docs"), path), false),
+                    new ConnectorOr(Arrays.asList(id, eq)))) {
+                Assertions.assertEquals(builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.empty(), -1),
+                        builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(filter), 1));
+            }
+            ConnectorExpression mixed = new ConnectorAnd(Arrays.asList(id, eq));
+            Assertions.assertEquals(builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(id), -1),
+                    builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(mixed), 1));
+        }
+        assertMysqlPredicate(new ConnectorComparison(ConnectorComparison.Operator.EQ, name,
+                ConnectorLiteral.ofString("O'Brien")), "`name` = 'O''Brien'");
+    }
+
+    @Test
     void testArrayLiteralsRemainLocalWithoutLimit() {
         ConnectorType stringArray = ConnectorType.arrayOf(STRING_TYPE);
         ConnectorColumnRef tags = new ConnectorColumnRef("tags", stringArray);

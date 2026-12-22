@@ -236,21 +236,30 @@ inline std::unique_ptr<JoinDataVariants> make_join_probe_context(const JoinDataV
 }
 
 template <typename Method>
-void primary_to_direct_mapping(Method* context, const ColumnRawPtrs& key_columns,
-                               const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    using FieldType = typename Method::Base::Key;
+void try_convert_to_direct_mapping(Method*, const ColumnRawPtrs&, const uint8_t*,
+                                   const std::vector<std::shared_ptr<JoinDataVariants>>&) {}
+
+template <typename FieldType>
+    requires(sizeof(FieldType) <= sizeof(UInt128))
+void try_convert_to_direct_mapping(
+        PrimaryTypeHashTableContext<FieldType>*, const ColumnRawPtrs& key_columns,
+        const uint8_t* null_map,
+        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
+    // _extract_join_column has already split the NULL flags from this single key.
+    // A hidden zero in [8000000, 8000001, NULL] must not widen the range.
+    DCHECK_EQ(key_columns.size(), 1);
+    DCHECK(!is_column_nullable(*key_columns[0]));
+    const size_t num_rows = key_columns[0]->size();
+    if (num_rows <= 1) {
+        return; // No real build rows, only the mock row.
+    }
+    const auto* input_keys =
+            reinterpret_cast<const FieldType*>(key_columns[0]->get_raw_data().data);
     FieldType max_key = std::numeric_limits<FieldType>::min();
     FieldType min_key = std::numeric_limits<FieldType>::max();
 
-    size_t num_rows = key_columns[0]->size();
-    if (is_column_nullable(*key_columns[0])) {
-        const FieldType* input_keys = (FieldType*)assert_cast<const ColumnNullable*>(key_columns[0])
-                                              ->get_nested_column_ptr()
-                                              ->get_raw_data()
-                                              .data;
-        const NullMap& null_map =
-                assert_cast<const ColumnNullable*>(key_columns[0])->get_null_map_data();
-        // skip first mocked row
+    // Skip the mock row at index 0.
+    if (null_map) {
         for (size_t i = 1; i < num_rows; i++) {
             if (null_map[i]) {
                 continue;
@@ -258,58 +267,35 @@ void primary_to_direct_mapping(Method* context, const ColumnRawPtrs& key_columns
             max_key = std::max(max_key, input_keys[i]);
             min_key = std::min(min_key, input_keys[i]);
         }
+        if (max_key < min_key) {
+            // All rows use the NULL bucket. Map [0, 0] so the directory stays small;
+            // a probe for zero still hits an empty bucket, not the NULL bucket.
+            min_key = 0;
+            max_key = 0;
+        }
     } else {
-        const FieldType* input_keys = (FieldType*)key_columns[0]->get_raw_data().data;
-        // skip first mocked row
         for (size_t i = 1; i < num_rows; i++) {
             max_key = std::max(max_key, input_keys[i]);
             min_key = std::min(min_key, input_keys[i]);
         }
     }
 
-    constexpr auto MAX_MAPPING_RANGE = 1 << 23;
-    bool allow_direct_mapping = (max_key >= min_key && max_key - min_key < MAX_MAPPING_RANGE - 1);
-    if (allow_direct_mapping) {
-        for (const auto& variant_ptr : variant_ptrs) {
-            variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(
-                    max_key, min_key);
-        }
+    constexpr uint32_t MAX_MAPPING_RANGE = 1 << 23;
+    uint32_t limit = MAX_MAPPING_RANGE;
+    // Only wider keys can cross the cap when NULLs are masked. For example,
+    // [100000000, 108000000, NULL] with a hidden zero would switch from ordinary
+    // hashing to 8M buckets. Keep such sparse builds within the ordinary table size.
+    if (null_map && sizeof(FieldType) > sizeof(UInt16)) {
+        limit = std::min(limit, hash_join_table_calc_bucket_size(num_rows + 1));
     }
-}
-
-template <typename Method>
-void try_convert_to_direct_mapping(
-        Method* method, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt8>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt16>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt32>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt64>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt128>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
+    // The direct range includes two slots. Subtract before comparing to avoid overflow.
+    if (max_key - min_key > limit - 2) {
+        return;
+    }
+    for (const auto& variant_ptr : variant_ptrs) {
+        variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(max_key,
+                                                                                          min_key);
+    }
 }
 
 } // namespace doris

@@ -17,7 +17,7 @@
 # under the License.
 
 ################################################################
-# Fetches the one jar the official fluss server image does not carry and the
+# Fetches the one jar the official Fluss server image does not carry and the
 # fluss servers need to reach an s3:// lake warehouse: paimon-s3, at the paimon
 # version fluss.env.tpl pins (FLUSS_PAIMON_VERSION). It is put in cache/ beside
 # this script, at the path the compose file bind mounts into the coordinator and
@@ -28,82 +28,61 @@
 #   MAVEN_REPO         local maven repository (default ~/.m2/repository), looked
 #                      in before anything is downloaded
 #   MAVEN_REPOSITORY_URL  the remote repository to download from (default
-#                      Maven Central); custom_settings.env exports it, and the
+#                      Maven Central). The launcher exports it, and the
 #                      CI pipeline points it at a mirror, so every jar download
 #                      under docker/thirdparties honors the same override
 #   FLUSS_ARTIFACT_CACHE  where the jar is kept between runs (default cache/
-#                      beside this script, which git ignores)
+#                      beside this script, which Git ignores)
 ################################################################
 
 set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
-# The paimon version lives in fluss.env.tpl so the compose file and this script
-# cannot drift apart. The template's other entries reference variables that are
-# empty here; only that literal is read.
+FLUSS_ARTIFACT_CACHE="${FLUSS_ARTIFACT_CACHE:-$SCRIPT_DIR/cache}"
+# Resolve the exact path mounted by Compose, including any external cache.
 # shellcheck source=/dev/null
 . "${SCRIPT_DIR}/fluss.env.tpl"
-FLUSS_PAIMON_VERSION="${FLUSS_PAIMON_VERSION:?fluss.env.tpl must set FLUSS_PAIMON_VERSION}"
-
-MAVEN_REPO="${MAVEN_REPO:-${HOME}/.m2/repository}"
-FLUSS_ARTIFACT_CACHE="${FLUSS_ARTIFACT_CACHE:-${SCRIPT_DIR}/cache}"
+MAVEN_REPO="${MAVEN_REPO:-$HOME/.m2/repository}"
 MAVEN_REPOSITORY_URL="${MAVEN_REPOSITORY_URL:-https://repo1.maven.org/maven2}"
+file="paimon-s3-$FLUSS_PAIMON_VERSION.jar"
+path="org/apache/paimon/paimon-s3/$FLUSS_PAIMON_VERSION/$file"
+read -r expected pinned_file <"$SCRIPT_DIR/fixture-jars.manifest"
+if [[ ! $expected =~ ^[0-9a-f]{64}$ || $pinned_file != "$file" || ${FLUSS_PAIMON_S3_JAR##*/} != "$file" ]]; then
+    echo "ERROR: missing or invalid SHA-256 pin for $file" >&2
+    exit 1
+fi
 
-# Prints a file's sha1 with whichever tool the host has (coreutils or BSD).
-sha1_of() {
-    if command -v sha1sum >/dev/null 2>&1; then
-        sha1sum "$1" | cut -d' ' -f1
+verified() {
+    local actual
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum <"$1") || return 1
     else
-        shasum -a 1 "$1" | cut -d' ' -f1
+        actual=$(shasum -a 256 <"$1") || return 1
     fi
+    [[ ${actual%% *} == "$expected" ]]
 }
 
-# Resolves one released maven artifact into the cache. The local repository is
-# looked in first, so a machine that has built Doris needs no network for what
-# that build already fetched; then the cache itself; and only then the remote
-# repository, checked against the .sha1 it publishes so that a truncated
-# download cannot poison the cache.
-resolve_maven_artifact() {
-    local group_path="$1" artifact="$2" version="$3" extension="$4"
-    local file="${artifact}-${version}.${extension}"
-    local local_path="${MAVEN_REPO}/${group_path}/${artifact}/${version}/${file}"
-    local cached="${FLUSS_ARTIFACT_CACHE}/${file}"
-    local url="${MAVEN_REPOSITORY_URL}/${group_path}/${artifact}/${version}/${file}"
-    local expected actual
+mkdir -p "$FLUSS_ARTIFACT_CACHE"
+if [[ -f "$FLUSS_PAIMON_S3_JAR" ]] && verified "$FLUSS_PAIMON_S3_JAR"; then
+    chmod 644 "$FLUSS_PAIMON_S3_JAR"
+    echo "Using verified $file from cache"
+    exit 0
+fi
 
-    mkdir -p "${FLUSS_ARTIFACT_CACHE}"
-    if [[ -f "${cached}" ]]; then
-        echo "  ${file} (already in ${FLUSS_ARTIFACT_CACHE})"
-        return 0
+# Keep the destination intact until a complete replacement is available.
+tmp=$(mktemp "$FLUSS_ARTIFACT_CACHE/$file.tmp.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+if [[ -f "$MAVEN_REPO/$path" ]] && cp "$MAVEN_REPO/$path" "$tmp" && verified "$tmp"; then
+    echo "Using verified $file from Maven cache"
+else
+    echo "Downloading $file"
+    curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 -o "$tmp" "${MAVEN_REPOSITORY_URL%/}/$path"
+    if ! verified "$tmp"; then
+        echo "ERROR: SHA-256 mismatch for $file" >&2
+        exit 1
     fi
-    if [[ -f "${local_path}" ]]; then
-        cp "${local_path}" "${cached}"
-        echo "  ${file} (from ${MAVEN_REPO})"
-        return 0
-    fi
-
-    echo "  ${file} (downloading ${url})"
-    if ! expected="$(curl -fsSL --retry 3 "${url}.sha1" | tr -d '[:space:]' | cut -c1-40)"; then
-        echo "ERROR: could not fetch ${url}.sha1" >&2
-        return 1
-    fi
-    if ! curl -fsSL --retry 3 -o "${cached}.tmp" "${url}"; then
-        rm -f "${cached}.tmp"
-        echo "ERROR: could not download ${url}" >&2
-        return 1
-    fi
-    actual="$(sha1_of "${cached}.tmp")"
-    if [[ "${actual}" != "${expected}" ]]; then
-        rm -f "${cached}.tmp"
-        echo "ERROR: sha1 mismatch for ${file}: repository says ${expected}, downloaded ${actual}" >&2
-        return 1
-    fi
-    mv "${cached}.tmp" "${cached}"
-}
-
-echo "Fetching the paimon-s3 plugin for the fluss servers"
-resolve_maven_artifact "org/apache/paimon" "paimon-s3" "${FLUSS_PAIMON_VERSION}" "jar"
-# The servers run as uid 9999 (see the compose file) and read the jar through a
-# bind mount, so it has to be readable by a user other than the one running this.
-chmod 644 "${FLUSS_ARTIFACT_CACHE}/paimon-s3-${FLUSS_PAIMON_VERSION}.jar"
+fi
+# The Fluss servers read this bind mount as container uid 9999.
+chmod 644 "$tmp"
+mv -f "$tmp" "$FLUSS_PAIMON_S3_JAR"

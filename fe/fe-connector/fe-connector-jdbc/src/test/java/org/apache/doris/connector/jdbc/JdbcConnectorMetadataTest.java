@@ -27,6 +27,12 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.PassthroughQueryTableHandle;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorFunctionCall;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 
@@ -309,6 +315,38 @@ class JdbcConnectorMetadataTest {
         metadata.getColumnsFromQuery(sessionWithProps(Collections.emptyMap()), handle.getQuery());
         metadata.getColumnsFromQuery(sessionWithProps(Collections.emptyMap()), handle.getQuery());
         Assertions.assertEquals(5, client.columnsFetches.get());
+    }
+
+    @Test
+    void planScanKeepsBackslashFiltersAndLimitLocal() {
+        JdbcScanPlanProvider provider = new JdbcScanPlanProvider(JdbcDbType.MYSQL, minimalCatalogProps(), 0);
+        ConnectorSession session = sessionWithProps(Collections.emptyMap());
+        JdbcTableHandle table = new JdbcTableHandle("db", "t");
+        ConnectorType integer = ConnectorType.of("INT");
+        ConnectorType text = ConnectorType.of("VARCHAR");
+        List<ConnectorColumnHandle> columns = Arrays.asList(
+                new JdbcColumnHandle("id", "id", integer), new JdbcColumnHandle("path", "path", text));
+        ConnectorExpression id = new ConnectorComparison(ConnectorComparison.Operator.GT,
+                new ConnectorColumnRef("id", integer), ConnectorLiteral.ofInt(0));
+        ConnectorColumnRef path = new ConnectorColumnRef("path", text);
+        String caseSql = "CASE WHEN id = 2 THEN 'dir\\notes' WHEN id = 3 THEN 'other' ELSE 'missing' END";
+        // EXPLAIN always requests an unlimited scan. Check the SQL sent to the reader instead.
+        for (ConnectorExpression value : Arrays.asList(ConnectorLiteral.ofString("dir\\notes"),
+                new ConnectorFunctionCall(caseSql, text, Collections.emptyList()))) {
+            ConnectorExpression eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, path, value);
+            ConnectorScanRequest request = ConnectorScanRequest.builder(table, columns)
+                    .filter(Optional.of(new ConnectorAnd(Arrays.asList(id, eq)))).limit(1).build();
+            String sql = provider.planScan(session, request).get(0).getProperties().get("query_sql");
+            Assertions.assertEquals("SELECT `id`, `path` FROM `db`.`t` WHERE (`id` > 0)", sql);
+        }
+        String plainCase = caseSql.replace("dir\\notes", "notes");
+        ConnectorExpression safe = new ConnectorComparison(ConnectorComparison.Operator.EQ, path,
+                new ConnectorFunctionCall(plainCase, text, Collections.emptyList()));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(table, columns)
+                .filter(Optional.of(safe)).limit(1).build();
+        String sql = provider.planScan(session, request).get(0).getProperties().get("query_sql");
+        Assertions.assertTrue(sql.contains(plainCase), sql);
+        Assertions.assertTrue(sql.endsWith(" LIMIT 1"), sql);
     }
 
     @Test
