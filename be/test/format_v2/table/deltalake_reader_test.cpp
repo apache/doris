@@ -857,7 +857,6 @@ TEST_F(DeltaReaderTest, DeletionVectorsUseFileGlobalPositionsAcrossByteRanges) {
     for (int group = metadata->num_row_groups() - 1; group >= 0; --group) {
         const auto chunk = metadata->RowGroup(group)->ColumnChunk(0);
         auto params = table_params(disk_dv(2));
-        params.__set_table_format_type("deltalake_delete");
         const std::string log_path = "p=a%2Fb/part%20one.parquet";
         params.deltalake_params.__set_original_file_path(log_path);
         auto options = split(params, path.c_str());
@@ -884,13 +883,11 @@ TEST_F(DeltaReaderTest, DeleteLocatorRequiresLogPathAndResetsAcrossFiles) {
     std::iota(expected.begin(), expected.end(), 0);
     for (const auto* log_path : {"p=a%20b/one.parquet", "p=a%2520b/two.parquet"}) {
         auto params = table_params();
-        params.__set_table_format_type("deltalake_delete");
         params.deltalake_params.__set_original_file_path(log_path);
         ASSERT_TRUE(reader.prepare_split(split(params)).ok());
         check_positions(reader, log_path, expected);
     }
     auto bad = table_params();
-    bad.__set_table_format_type("deltalake_delete");
     auto status = reader.prepare_split(split(bad));
     if (status.ok()) {
         bool eos = false;
@@ -900,6 +897,38 @@ TEST_F(DeltaReaderTest, DeleteLocatorRequiresLogPathAndResetsAcrossFiles) {
     }
     EXPECT_NE(status.to_string().find("Missing Delta DELETE log path"), std::string::npos)
             << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RejectsEmptyLogPathAndLogPathWithoutLocator) {
+    for (bool locator : {false, true}) {
+        if (locator) {
+            project_position();
+        }
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        auto params = table_params();
+        params.deltalake_params.__set_original_file_path(locator ? "" : "part.parquet");
+        ASSERT_TRUE(reader.prepare_split(split(params)).ok());
+        Block block;
+        block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+        bool eos = false;
+        auto status = reader.get_block(&block, &eos);
+        EXPECT_NE(status.to_string().find("Invalid Delta DELETE row locator"), std::string::npos)
+                << status;
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST_F(DeltaReaderTest, MissingPhysicalColumnNamedLikeLocatorDoesNotRequireLogPath) {
+    // An older file may predate a user column with the reserved name.
+    columns = {table_column(1, BeConsts::ICEBERG_ROWID_COL)};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_TRUE(reader.prepare_split(split(table_params())).ok());
+    std::vector<std::optional<int64_t>> values;
+    read(&reader, &values);
+    EXPECT_EQ(values, std::vector<std::optional<int64_t>>(50, std::nullopt));
     ASSERT_TRUE(reader.close().ok());
 }
 

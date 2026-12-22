@@ -75,7 +75,7 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             Assertions.assertEquals(3, ranges.size());
             String path = "dir%20with%20spaces/part%2520.parquet";
             for (var range : ranges) {
-                Assertions.assertEquals("deltalake_delete", range.getTableFormatType());
+                Assertions.assertEquals("deltalake", range.getTableFormatType());
                 var format = new TTableFormatFileDesc();
                 range.populateRangeParams(format, new TFileRangeDesc());
                 Assertions.assertEquals(path, format.getDeltalakeParams().getOriginalFilePath());
@@ -85,8 +85,13 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             var sourceRanges = scan.planScan(session, source);
             Assertions.assertTrue(state.hasAdditionalRead());
             Assertions.assertEquals("deltalake", sourceRanges.get(0).getTableFormatType());
+            var sourceFormat = new TTableFormatFileDesc();
+            sourceRanges.get(0).populateRangeParams(sourceFormat, new TFileRangeDesc());
+            Assertions.assertFalse(sourceFormat.getDeltalakeParams().isSetOriginalFilePath());
             Assertions.assertSame(sourceRanges, scan.planScan(session, source));
-            Assertions.assertEquals("deltalake_delete", scan.planScan(session, request).get(0).getTableFormatType());
+            var repeatedTarget = new TTableFormatFileDesc();
+            scan.planScan(session, request).get(0).populateRangeParams(repeatedTarget, new TFileRangeDesc());
+            Assertions.assertEquals(path, repeatedTarget.getDeltalakeParams().getOriginalFilePath());
             session.getStatementScope().endPlanning();
             Assertions.assertEquals(1, state.candidates().size());
             var file = state.candidates().get(path);
@@ -182,9 +187,14 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void neverDeleteFromAPhysicalColumnNamedLikeTheLocator() {
+    void neverDeleteFromAPhysicalColumnNamedLikeTheLocator() throws Exception {
         var schema = new StructType().add(DeltaLakeDeleteScan.ROW_ID, IntegerType.INTEGER);
         DeltaKernelCompat.createTable(runtime.engine, location, schema, DataLayoutSpec.noDataLayout(), Map.of(), null);
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        try (var c = connector()) {
+            Assertions.assertEquals(ConnectorColumnCategory.DEFAULT,
+                    c.getScanPlanProvider(handle).classifyColumn(DeltaLakeDeleteScan.ROW_ID));
+        }
         var error = Assertions.assertThrows(DorisConnectorException.class, () ->
                 DeltaKernelCompat.validateDelete(latest(), DeltaLakeCatalogType.FILESYSTEM));
         Assertions.assertTrue(error.getMessage().contains("row locator"));

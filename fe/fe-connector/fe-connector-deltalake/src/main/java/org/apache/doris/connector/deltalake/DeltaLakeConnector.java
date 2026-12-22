@@ -84,8 +84,8 @@ final class DeltaLakeConnector implements Connector {
 
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider(ConnectorTableHandle handle) {
-        DeltaLakeTableKind kind = handle == null ? DeltaLakeTableKind.DATA : ((DeltaLakeTableHandle) handle).kind();
-        return new DeltaLakeScanPlanProvider(runtime(), statisticsCache, properties.isMapVarbinary(), kind);
+        return new DeltaLakeScanPlanProvider(runtime(), statisticsCache, properties.isMapVarbinary(),
+                (DeltaLakeTableHandle) handle);
     }
 
     @Override

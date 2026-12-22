@@ -67,6 +67,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeStatisticsCache statistics;
     private final boolean mapVarbinary;
+    private final DeltaLakeTableHandle table;
     private final DeltaLakeTableKind kind;
     // The connector creates a provider per scan node. The gate runs before that node opens its source.
     private boolean streamingCount;
@@ -74,17 +75,22 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private boolean planningReuseHit;
 
     DeltaLakeScanPlanProvider(DeltaLakeRuntime runtime, DeltaLakeStatisticsCache statistics, boolean mapVarbinary,
-            DeltaLakeTableKind kind) {
+            DeltaLakeTableHandle table) {
         this.runtime = runtime;
         this.statistics = statistics;
         this.mapVarbinary = mapVarbinary;
-        this.kind = kind;
+        this.table = table;
+        this.kind = table == null ? DeltaLakeTableKind.DATA : table.kind();
     }
 
     @Override
     public ConnectorColumnCategory classifyColumn(String name) {
-        return DeltaLakeDeleteScan.ROW_ID.equals(name)
-                ? ConnectorColumnCategory.SYNTHESIZED : ConnectorColumnCategory.DEFAULT;
+        if (!DeltaLakeDeleteScan.ROW_ID.equals(name) || table == null || kind != DeltaLakeTableKind.DATA) {
+            return ConnectorColumnCategory.DEFAULT;
+        }
+        // A user column with this name can be absent from files written before it was added.
+        return runtime.execute(() -> table.snapshot(runtime).getSchema().fieldNames().contains(name))
+                ? ConnectorColumnCategory.DEFAULT : ConnectorColumnCategory.SYNTHESIZED;
     }
 
     @Override

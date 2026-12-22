@@ -113,5 +113,17 @@ suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker")
         order_qt_kept "select id from no_bounds"
         assertSparkDorisResultEquals(reference("select id from ${noBounds} order by id"),
                 sql("select id from no_bounds order by id"))
+
+        // The older file has no physical column for the new field. Its NULL must not request a DELETE locator.
+        sql "drop table if exists locator_name"
+        String names = "delta.`${warehouse}/m4_meta/locator_name`"
+        String field = "`__DORIS_ICEBERG_ROWID_COL__`"
+        reference("create table ${names} (id bigint) using delta")
+        reference("insert into ${names} values (1)")
+        reference("alter table ${names} add columns (${field} bigint)")
+        reference("insert into ${names} values (2,77)")
+        sql "refresh catalog delta_delete_meta"
+        assertSparkDorisResultEquals(reference("select id, ${field} from ${names} order by id"),
+                sql("select id, ${field} from locator_name order by id"))
     }
 }

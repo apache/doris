@@ -270,19 +270,21 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
         return Status::OK();
     }
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    // Only the target projects a synthesized locator. Ordinary scans use the same format.
+    const auto& mappings = _data_reader.column_mapper->mappings();
+    for (size_t i = 0; i < mappings.size(); ++i) {
+        if (mappings[i].virtual_column_type == TableVirtualColumnType::ICEBERG_ROWID &&
+            _projected_columns[i].is_synthesized) {
+            _row_id_output = i;
+            break;
+        }
+    }
     if (!delta.__isset.original_file_path) {
-        if (_current_file_range_desc.table_format_params.table_format_type == "deltalake_delete") {
+        if (_row_id_output) {
             return Status::InvalidArgument("Missing Delta DELETE log path for {}",
                                            _current_file_range_desc.path);
         }
         return Status::OK();
-    }
-    const auto& mappings = _data_reader.column_mapper->mappings();
-    for (size_t i = 0; i < mappings.size(); ++i) {
-        if (mappings[i].virtual_column_type == TableVirtualColumnType::ICEBERG_ROWID) {
-            _row_id_output = i;
-            break;
-        }
     }
     if (!_row_id_output || delta.original_file_path.empty()) {
         return Status::InvalidArgument("Invalid Delta DELETE row locator for {}",
