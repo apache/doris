@@ -36,6 +36,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ParseUtil;
 import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
@@ -660,6 +661,12 @@ public class OutFileClause {
         } else if ("WEB_IDENTITY_TOKEN_FILE".equalsIgnoreCase(StringUtils.replace(
                 StringUtils.trim(provider), "-", "_"))) {
             storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, "WEB_IDENTITY");
+        } else if ("v1".equalsIgnoreCase(Config.aws_credentials_provider_version) && StringUtils.isBlank(provider)
+                && StringUtils.isNotBlank(storage.get(S3Properties.ROLE_ARN))
+                && StringUtils.isBlank(storage.get(S3Properties.ACCESS_KEY))
+                && StringUtils.isBlank(storage.get(S3Properties.SECRET_KEY))) {
+            // The v1 BE treats DEFAULT without keys as anonymous. Match the FE's role source before cleanup.
+            storage.put(S3Properties.CREDENTIALS_PROVIDER_TYPE, AwsCredentialsProviderMode.INSTANCE_PROFILE.getMode());
         }
         brokerDesc = new BrokerDesc(null, storage);
         if (brokerDesc.getStorageType() != StorageBackend.StorageType.S3) {

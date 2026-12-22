@@ -175,6 +175,29 @@ class OutFileS3ResourceTest extends TestWithFeService {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"v1", "v2"})
+    void preservesRoleSourceForWriterAndMarker(String version) throws Exception {
+        String previous = Config.aws_credentials_provider_version;
+        try {
+            Config.aws_credentials_provider_version = version;
+            TestSink sink = new TestSink(analyze(DESTINATION, "orc",
+                    ImmutableMap.of("s3.resource", "role_store", "success_file_name", "_SUCCESS")));
+            Map<String, String> writer = sink.writerOptions().getBrokerProperties();
+            Assertions.assertEquals("v1".equals(version) ? "INSTANCE_PROFILE" : "DEFAULT",
+                    writer.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+            Assertions.assertEquals("example-role", writer.get("AWS_ROLE_ARN"));
+            Assertions.assertEquals("example-id", writer.get("AWS_EXTERNAL_ID"));
+            Assertions.assertEquals(writer, sink.getSuccessFileOptions().getBrokerProperties());
+
+            OutFileClause keyed = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "key_role_store"));
+            Assertions.assertEquals("DEFAULT", keyed.toSinkOptions().getBrokerProperties()
+                    .get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        } finally {
+            Config.aws_credentials_provider_version = previous;
+        }
+    }
+
     @Test
     void resolvesRoleForOrc() throws Exception {
         OutFileClause clause = analyze(DESTINATION, "orc", ImmutableMap.of("S3.RESOURCE", "role_store",
