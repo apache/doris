@@ -119,3 +119,6 @@
 0
 4
 
+-- !self_join_delete --
+1
+

@@ -27,6 +27,7 @@
 #include <parquet/arrow/reader.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -54,16 +55,10 @@ namespace doris {
 
 class VDeltaLakeDeleteWriterTest : public testing::Test {
 protected:
-    const std::filesystem::path fixtures = std::filesystem::path(std::getenv("ROOT")) /
-                                           "be/test/format_v2/table/test_data/deltalake";
-    const std::filesystem::path parquet =
-            fixtures / "part-00000-90177277-75c2-48db-92a2-20dcba39fd06-c000.snappy.parquet";
-    const std::filesystem::path first =
-            fixtures / "deletion_vector_37d10da3-70a1-4730-bc58-3b44f9617505.bin";
-    const std::filesystem::path second =
-            fixtures / "deletion_vector_3d8a467a-2fbd-4d35-8e3a-775894a30576.bin";
-    const std::filesystem::path root =
-            std::filesystem::absolute("delta_dv_" + UniqueId::gen_uid().to_string());
+    std::filesystem::path parquet;
+    std::filesystem::path first;
+    std::filesystem::path second;
+    std::filesystem::path root;
     const std::string table = "s3a://example/table/";
     DataTypes types {std::make_shared<DataTypeInt8>(),
                      std::make_shared<DataTypeStruct>(
@@ -76,7 +71,18 @@ protected:
     std::shared_ptr<TDeltaLakeTableSink> sink = std::make_shared<TDeltaLakeTableSink>();
 
     void SetUp() override {
-        std::filesystem::create_directory(root);
+        const char* repo = std::getenv("ROOT");
+        ASSERT_NE(nullptr, repo);
+        ASSERT_NE('\0', *repo);
+        const auto fixtures =
+                std::filesystem::path(repo) / "be/test/format_v2/table/test_data/deltalake";
+        parquet = fixtures / "part-00000-90177277-75c2-48db-92a2-20dcba39fd06-c000.snappy.parquet";
+        first = fixtures / "deletion_vector_37d10da3-70a1-4730-bc58-3b44f9617505.bin";
+        second = fixtures / "deletion_vector_3d8a467a-2fbd-4d35-8e3a-775894a30576.bin";
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("delta_dv_" + UniqueId::gen_uid().to_string());
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        root = dir;
         TQueryOptions options;
         options.__set_supports_external_file_report_ack(true);
         state.set_query_options(options);
@@ -88,7 +94,11 @@ protected:
         sink->__set_delete_target_files({});
     }
 
-    void TearDown() override { std::filesystem::remove_all(root); }
+    void TearDown() override {
+        if (!root.empty()) {
+            std::filesystem::remove_all(root);
+        }
+    }
 
     static std::string read(const std::filesystem::path& path) {
         std::ifstream file(path, std::ios::binary);

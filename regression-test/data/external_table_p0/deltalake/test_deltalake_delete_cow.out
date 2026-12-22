@@ -54,6 +54,9 @@
 4	40	v4	\N	delete	6
 7	70	v7	\N	delete	7
 
+-- !split_events_delete --
+1639
+
 -- !sparse --
 5
 
@@ -73,4 +76,16 @@
 5	null	false
 6	[1,2,null]	false
 7	\N	true
+
+-- !fold_delete_none --
+2
+
+-- !fold_delete_name --
+2
+
+-- !fold_delete_id --
+2
+
+-- !fold_by_id_delete --
+1
 

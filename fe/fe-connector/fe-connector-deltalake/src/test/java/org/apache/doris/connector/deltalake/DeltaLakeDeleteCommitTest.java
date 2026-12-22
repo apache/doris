@@ -496,6 +496,12 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertFalse(stats.get("tightBounds").asBoolean());
         var wide = JSON.readTree(DeltaLakeDeleteReports.widenStats(tight.replace("true", "false"), 50, 2));
         Assertions.assertEquals(48, wide.at("/nullCount/s/n").asInt());
+        // A second DV update must not reinterpret a wide count as an exact live count.
+        var again = JSON.readTree(DeltaLakeDeleteReports.widenStats(stats.toString(), 50, 49));
+        Assertions.assertEquals(stats, again);
+        var absent = JSON.readTree(DeltaLakeDeleteReports.widenStats(
+                tight.replace("\"tightBounds\":true,", ""), 50, 2));
+        Assertions.assertEquals(wide, absent);
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaLakeDeleteReports.widenStats(tight.replace("48", "49"), 50, 2));
         Assertions.assertEquals(JSON.readTree("{\"numRecords\":50,\"tightBounds\":false}"),

@@ -136,7 +136,7 @@ suite("test_deltalake_delete_metadata", "p0,external,deltalake,external_docker,n
 
         // Only positions 0 and 4 remain in the same file. The target is 4, the source is 0.
         def expectedSurvivors = reference("select id from ${noBounds} where id = 0")
-        sql "delete from no_bounds a using no_bounds b where a.id = b.id + 4"
+        qt_self_join_delete "delete from no_bounds a using no_bounds b where a.id = b.id + 4"
         assertSparkDorisResultEquals(expectedSurvivors, sql("select id from no_bounds order by id"))
         assertSparkDorisResultEquals(reference("select id from ${noBounds} order by id"),
                 sql("select id from no_bounds order by id"))

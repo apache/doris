@@ -159,7 +159,7 @@ cat > "$dir/fixture.py"
                      (1,1730622600123456L), (2,1730626200123456L) as src(id,us)""")
         sql "refresh catalog delta_delete_dv"
         def expected = reference("select id from ${fold} where unix_micros(ts)=1730626200123456")
-        sql "delete from fold_dv where ts = cast('2024-11-03 01:30:00.123456-08:00' as timestamptz(6))"
+        qt_fold_dv_delete "delete from fold_dv where ts = cast('2024-11-03 01:30:00.123456-08:00' as timestamptz(6))"
         assertTrue(actions("fold_dv", 2).any { it.add?.deletionVector })
         assertEquals(expected, reference("select id from table_changes_by_path('${foldPath}',2,2)"))
         assertSparkDorisResultEquals(expected, sql("""select id from table_changes(

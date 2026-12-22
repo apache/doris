@@ -109,6 +109,10 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(OptionalLong.of(3), check.deletedRows(Map.of(), stats.replace(":3", ":5"), 2));
         Assertions.assertEquals(OptionalLong.of(0), check.deletedRows(Map.of(), stats.replace(":3", ":0"), 2));
         Assertions.assertEquals(OptionalLong.of(3), check.deletedRows(Map.of(), stats.replace("false", "true"), 2));
+        Assertions.assertTrue(check.deletedRows(Map.of(), stats.replace("\"tightBounds\":false,", ""), 2).isEmpty());
+        var notNull = proof(base, new ConnectorIsNull(ID, true));
+        Assertions.assertEquals(OptionalLong.of(0), notNull.deletedRows(Map.of(), stats.replace("false", "true"), 2));
+        Assertions.assertTrue(notNull.deletedRows(Map.of(), stats, 2).isEmpty());
         Assertions.assertThrows(DorisConnectorException.class, () -> check.deletedRows(Map.of(), stats, 6));
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> check.deletedRows(Map.of(), stats.replace(":3", ":6"), 2));

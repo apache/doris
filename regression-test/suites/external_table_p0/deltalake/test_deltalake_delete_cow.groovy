@@ -114,7 +114,7 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         } finally {
             sql "set enable_strict_consistency_dml=true"
         }
-        sql "delete from split_events where id % 5 = 0 or id = 8192"
+        qt_split_events_delete "delete from split_events where id % 5 = 0 or id = 8192"
         def removed = beforeSplit.findAll { it[0] % 5 == 0 || it[0] == 8192 }
         assertEquals(beforeSplit.findAll { it[0] % 5 != 0 && it[0] != 8192 }, reference("${tracked} order by id"))
         assertEquals(removed.collect { it.take(2) }, reference("""select id,payload
@@ -184,7 +184,7 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
             String firstInstant = "cast('2024-11-03 01:30:00.123456-07:00' as timestamptz(6))"
             assertSparkDorisResultEquals(reference("select id from ${target} where unix_micros(nested.t)=1730622600123456"),
                     sql("select id from ${name} where nested.t = ${firstInstant}"))
-            sql "delete from ${name} where ts = ${firstInstant} or id=3"
+            quickTest("fold_delete_${mapping}", "delete from ${name} where ts = ${firstInstant} or id=3")
             assertEquals(initial.findAll { it[0] == 2 }, reference("${projection} ${target} order by id"))
             assertEquals(initial.findAll { it[0] != 2 },
                     reference("${projection} table_changes_by_path('${uri}',2,2) where _change_type='delete' order by id"))
@@ -202,7 +202,7 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
                      (1,1730622600123456L), (2,1730626200123456L), (3,1730626200123456L) as src(id,us)""")
         sql "refresh catalog delta_delete_cow"
         def beforeFold = reference("select id,unix_micros(ts) from ${fold} order by id")
-        sql "delete from fold_by_id where id=3"
+        qt_fold_by_id_delete "delete from fold_by_id where id=3"
         assertEquals(beforeFold.take(2), reference("select id,unix_micros(ts) from ${fold} order by id"))
         assertEquals(beforeFold.drop(2), reference("""select id,unix_micros(ts)
                 from table_changes_by_path('${foldUri}',2,2) where _change_type='delete'"""))
