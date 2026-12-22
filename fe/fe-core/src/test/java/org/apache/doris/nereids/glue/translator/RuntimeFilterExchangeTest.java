@@ -38,9 +38,12 @@ import org.apache.doris.planner.ExchangeNode;
 import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TExprNode;
+import org.apache.doris.thrift.TExprNodeType;
+import org.apache.doris.thrift.TExprOpcode;
 import org.apache.doris.thrift.TRuntimeFilterDesc;
 import org.apache.doris.thrift.TRuntimeFilterType;
 
@@ -114,10 +117,33 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
 
     @Test
     void testAliasBelowExchangeUsesBoundaryExpression() {
-        TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder) t"
-                + " join [shuffle] customer on x = c_custkey");
+        TranslatedPlan plan = translate("select x, y from (select lo_custkey + 1 as x, lo_partkey + 1 as y"
+                + " from lineorder) t join [shuffle] customer on x = c_custkey");
         Assertions.assertEquals(1, plan.exchangeTargets().size());
-        Assertions.assertEquals(2, plan.exchangeTargets().get(0).filter.getPlanIdToTargetExpr().size());
+        ExchangeTarget target = plan.exchangeTargets().get(0);
+        Assertions.assertEquals(2, target.filter.planId_to_target_expr.size());
+        Map<String, SlotDescriptor> inputs = target.exchange.getTupleIds().stream()
+                .flatMap(tuple -> plan.context.getTupleDesc(tuple).getSlots().stream())
+                .collect(Collectors.toMap(SlotDescriptor::getLabel, slot -> slot));
+        Assertions.assertTrue(inputs.containsKey("x") && inputs.containsKey("y"), inputs.keySet().toString());
+        Assertions.assertEquals(inputs.get("x").getType(), inputs.get("y").getType());
+        int receiverId = target.exchange.getId().asInt();
+        List<TExprNode> receiver = target.filter.planId_to_target_expr.get(receiverId).nodes;
+        Assertions.assertEquals(1, receiver.size());
+        Assertions.assertEquals(TExprNodeType.SLOT_REF, receiver.get(0).node_type);
+        Assertions.assertEquals(inputs.get("x").getId().asInt(), receiver.get(0).slot_ref.slot_id);
+
+        int scanId = target.filter.planId_to_target_expr.keySet().stream()
+                .filter(id -> id != receiverId).findFirst().orElseThrow();
+        ScanNode scan = (ScanNode) plan.nodes.get(scanId);
+        SlotDescriptor key = scan.getTupleDesc().getSlots().stream()
+                .filter(slot -> "lo_custkey".equals(slot.getLabel())).findFirst().orElseThrow();
+        List<TExprNode> computation = target.filter.planId_to_target_expr.get(scanId).nodes.stream()
+                .filter(node -> node.node_type != TExprNodeType.CAST_EXPR).collect(Collectors.toList());
+        Assertions.assertEquals(3, computation.size(), computation.toString());
+        Assertions.assertEquals(TExprOpcode.ADD, computation.get(0).opcode);
+        Assertions.assertEquals(key.getId().asInt(), computation.get(1).slot_ref.slot_id);
+        Assertions.assertEquals(1, computation.get(2).int_literal.value);
         Assertions.assertTrue(plan.filters.getNereidsRuntimeFilter().stream()
                 .anyMatch(filter -> !(filter.getTargetExpression() instanceof Slot)
                         && filter.getExchangeTargets().values().stream().anyMatch(Slot.class::isInstance)));
@@ -377,7 +403,9 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
                 Map<Integer, SlotDescriptor> inputSlots = target.exchange.getTupleIds().stream()
                         .flatMap(tuple -> context.getTupleDesc(tuple).getSlots().stream())
                         .collect(Collectors.toMap(slot -> slot.getId().asInt(), slot -> slot));
-                for (TExprNode expr : target.filter.planId_to_target_expr.get(target.exchange.getId().asInt()).nodes) {
+                List<TExprNode> nodes = target.filter.planId_to_target_expr.get(target.exchange.getId().asInt()).nodes;
+                Assertions.assertTrue(nodes.stream().anyMatch(TExprNode::isSetSlotRef));
+                for (TExprNode expr : nodes) {
                     if (expr.isSetSlotRef()) {
                         Assertions.assertTrue(inputSlots.containsKey(expr.slot_ref.slot_id),
                                 "exchange RF must use an input slot, before receiver projection");
