@@ -438,7 +438,7 @@ bool PipelineTask::_should_trigger_revoking(const size_t reserve_size) const {
     }
 
     if (is_high_memory_pressure) {
-        const auto revocable_size = _get_revocable_size();
+        const auto revocable_size = _compute_revocable_size();
         const auto total_estimated_revocable = revocable_size * parallelism;
         return total_estimated_revocable >= int64_t(double(query_limit) * 0.2);
     }
@@ -481,7 +481,6 @@ Status PipelineTask::execute(bool* done) {
     if (!fragment_context) {
         return Status::InternalError("Fragment already finished! Query: {}", print_id(_query_id));
     }
-    int64_t time_spent = 0;
     ThreadCpuStopWatch cpu_time_stop_watch;
     cpu_time_stop_watch.start();
     SCOPED_ATTACH_TASK(_state);
@@ -516,6 +515,13 @@ Status PipelineTask::execute(bool* done) {
             THROW_IF_ERROR(_sink->terminate(_state));
         }
     }};
+    RETURN_IF_ERROR(_execute(fragment_context.get()));
+    _update_revocable_size();
+    return Status::OK();
+}
+
+Status PipelineTask::_execute(PipelineFragmentContext* fragment_context) {
+    int64_t time_spent = 0;
     const auto query_id = _state->query_id();
     // If this task is already EOS and block is empty (which means we already output all blocks),
     // just return here.
@@ -756,6 +762,11 @@ Status PipelineTask::do_revoke_memory() {
     if (!fragment_context) {
         return Status::InternalError("Fragment already finished! Query: {}", print_id(_query_id));
     }
+    // The task may have closed its operators and started waiting for finish
+    // dependencies since the controller selected it.
+    if (_eos && !_spilling) {
+        return Status::OK();
+    }
 
     SCOPED_ATTACH_TASK(_state);
     ThreadCpuStopWatch cpu_time_stop_watch;
@@ -787,6 +798,7 @@ Status PipelineTask::do_revoke_memory() {
     if (_sink->revocable_mem_size(_state) >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
         RETURN_IF_ERROR(_sink->revoke_memory(_state));
     }
+    _update_revocable_size();
     return Status::OK();
 }
 
@@ -921,6 +933,8 @@ Status PipelineTask::finalize() {
 }
 
 Status PipelineTask::close(Status exec_status, bool close_sink) {
+    // Cancellation can close a blocked task without another execute() call.
+    _revocable_size = 0;
     int64_t close_ns = 0;
     Status s;
     {
@@ -1029,7 +1043,7 @@ std::string PipelineTask::debug_string() {
     return fmt::to_string(debug_string_buffer);
 }
 
-size_t PipelineTask::_get_revocable_size() const {
+size_t PipelineTask::_compute_revocable_size() const {
     // Sum revocable memory from every operator in the pipeline + the sink.
     // Each operator reports only its own revocable memory (no child recursion).
     size_t total = 0;
@@ -1046,23 +1060,16 @@ size_t PipelineTask::_get_revocable_size() const {
     return total;
 }
 
-size_t PipelineTask::get_revocable_size() const {
-    if (!_opened || is_finalized() || _running || (_eos && !_spilling)) {
-        return 0;
+void PipelineTask::_update_revocable_size() {
+    if (!_opened || _wake_up_early || (_eos && !_spilling)) {
+        _revocable_size = 0;
+        return;
     }
-
-    return _get_revocable_size();
+    _revocable_size = _compute_revocable_size();
 }
 
 Status PipelineTask::revoke_memory(const std::shared_ptr<SpillContext>& spill_context) {
     DCHECK(spill_context);
-    if (is_finalized()) {
-        spill_context->on_task_finished();
-        VLOG_DEBUG << "Query: " << print_id(_state->query_id()) << ", task: " << ((void*)this)
-                   << " finalized";
-        return Status::OK();
-    }
-
     const auto revocable_size = get_revocable_size();
     if (revocable_size >= SpillFile::MIN_SPILL_WRITE_BATCH_MEM) {
         // The wrapper owns this task's completion notification, even if submission fails.
@@ -1070,7 +1077,7 @@ Status PipelineTask::revoke_memory(const std::shared_ptr<SpillContext>& spill_co
                 std::make_shared<RevokableTask>(shared_from_this(), spill_context));
     }
     spill_context->on_task_finished();
-    VLOG_DEBUG << "Query: " << print_id(_state->query_id()) << ", task: " << ((void*)this)
+    VLOG_DEBUG << "Query: " << print_id(_query_id) << ", task: " << ((void*)this)
                << " has not enough data to revoke: " << revocable_size;
     return Status::OK();
 }

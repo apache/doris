@@ -521,6 +521,12 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
         EXPECT_TRUE(task->_finish_dependencies.empty());
         EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
     }
+    constexpr size_t batch = SpillFile::MIN_SPILL_WRITE_BATCH_MEM;
+    auto& source = task->_operators.front()->cast<DummyOperator>();
+    auto& sink = task->_sink->cast<DummySinkOperatorX>();
+    source._revocable_mem_size = batch;
+    sink._revocable_mem_size = batch - 1;
+    EXPECT_EQ(task->get_revocable_size(), 0);
     {
         // `open` phase. And then task is blocked by read dependency.
         task->_execution_dependencies.back()->set_ready();
@@ -529,6 +535,7 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
         EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
         bool done = false;
         EXPECT_TRUE(task->execute(&done).ok());
+        EXPECT_EQ(task->get_revocable_size(), batch);
         EXPECT_FALSE(task->_eos);
         EXPECT_FALSE(done);
         EXPECT_FALSE(task->_wake_up_early);
@@ -548,6 +555,9 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
     {
         // The notification is consumed even if the dependency blocks again before dequeue.
         auto before = _task_scheduler->submit_count();
+        // Controller reads must not inspect live operator state between publications.
+        sink._revocable_mem_size = batch;
+        EXPECT_EQ(task->get_revocable_size(), batch);
         ASSERT_FALSE(task->set_running(true));
         read_dep->set_ready();
         read_dep->set_ready();
@@ -561,6 +571,7 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
         bool done = false;
         ASSERT_TRUE(task->execute(&done).ok());
         EXPECT_FALSE(done);
+        EXPECT_EQ(task->get_revocable_size(), 2 * batch);
         EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
         EXPECT_EQ(task->_blocked_dep.load(), read_dep);
         EXPECT_EQ(read_dep->_callbacks.size(), 1);
@@ -580,6 +591,12 @@ TEST_F(PipelineTaskTest, TEST_EXECUTE) {
         EXPECT_FALSE(source_finish_dep->ready());
         EXPECT_FALSE(source_finish_dep->_callbacks.empty());
         EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
+        EXPECT_EQ(task->get_revocable_size(), 0);
+
+        // A previously queued revocation must leave the closed operators alone.
+        ASSERT_TRUE(task->do_revoke_memory().ok());
+        EXPECT_FALSE(source._revoke_called);
+        EXPECT_FALSE(sink._revoke_called);
     }
     {
         // `execute` phase.
@@ -1729,6 +1746,7 @@ TEST_F(PipelineTaskTest, TEST_RESERVE_MEMORY_FAIL_SPILLABLE) {
         EXPECT_FALSE(task->_sink->cast<DummySinkOperatorX>()._low_memory_mode);
         EXPECT_TRUE(task->_eos);
         EXPECT_TRUE(task->_spilling);
+        EXPECT_EQ(task->get_revocable_size(), 2 * (SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1));
         EXPECT_FALSE(done);
         EXPECT_FALSE(task->_wake_up_early);
         EXPECT_TRUE(source_finish_dep->ready());
@@ -2196,9 +2214,15 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
             EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
             _query_ctx->get_execution_dependency()->set_ready();
         }
-        task->_opened = true;
-        task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =
-                SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
+        auto& source = task->_operators.front()->cast<DummyOperator>();
+        source._revocable_mem_size = SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
+        auto* read_dep = rs->get_local_state(source.operator_id())->dependencies().front();
+        read_dep->block();
+        bool done = false;
+        ASSERT_TRUE(task->execute(&done).ok());
+        ASSERT_EQ(task->get_revocable_size(), source._revocable_mem_size);
+        // The controller selects by snapshot, but the worker must recheck the live size.
+        source._revocable_mem_size = 0;
         bool callback_fired = false;
         auto spill_ctx = std::make_shared<SpillContext>(
                 1, _query_id, [&callback_fired](SpillContext*) { callback_fired = true; });
@@ -2219,13 +2243,24 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
         ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
         auto revokable_task = queue.take(0);
         ASSERT_NE(revokable_task, nullptr);
-        bool done = false;
         EXPECT_TRUE(revokable_task->execute(&done).ok());
+        EXPECT_FALSE(source._revoke_called);
+        EXPECT_EQ(task->get_revocable_size(), 0);
         EXPECT_FALSE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 1);
         revokable_task.reset();
         EXPECT_TRUE(callback_fired);
         EXPECT_EQ(spill_ctx->running_tasks_count.load(), 0);
+
+        // Block again with enough memory to submit another revocation.
+        read_dep->set_ready();
+        auto& simple_queue = scheduler._simple_scheduler._task_queue;
+        ASSERT_EQ(simple_queue._prio_task_queues.front()._total_task_size.load(), 1);
+        ASSERT_EQ(simple_queue.take(0), task);
+        read_dep->block();
+        source._revocable_mem_size = SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
+        ASSERT_TRUE(task->execute(&done).ok());
+        ASSERT_EQ(task->get_revocable_size(), source._revocable_mem_size);
 
         // A rejected submission also releases the wrapper before returning the error.
         {
@@ -2233,8 +2268,6 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
             stopped.stop();
             _query_ctx->_task_scheduler = &stopped;
             Defer restore {[&] { _query_ctx->_task_scheduler = &scheduler; }};
-            task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =
-                    SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
             int callbacks = 0;
             auto rejected = std::make_shared<SpillContext>(
                     1, _query_id, [&callbacks](SpillContext*) { ++callbacks; });
@@ -2244,15 +2277,15 @@ TEST_F(PipelineTaskTest, TEST_REVOKE_MEMORY) {
         }
 
         // The original task may finish while another revocation is queued.
-        task->_operators.front()->cast<DummyOperator>()._revocable_mem_size =
-                SpillFile::MIN_SPILL_WRITE_BATCH_MEM + 1;
         auto finished = skipped.get_future();
         auto pending = std::make_shared<SpillContext>(
                 1, _query_id, [&skipped](SpillContext*) { skipped.set_value(); });
         ASSERT_TRUE(task->revoke_memory(pending).ok());
         ASSERT_EQ(queue._prio_task_queues.front()._total_task_size.load(), 1);
         ASSERT_TRUE(task->close(Status::OK()).ok());
+        EXPECT_EQ(task->get_revocable_size(), 0);
         ASSERT_TRUE(task->finalize().ok());
+        EXPECT_EQ(task->get_revocable_size(), 0);
         ASSERT_TRUE(scheduler._blocking_scheduler.start().ok());
         ASSERT_EQ(finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
         scheduler._blocking_scheduler.stop();

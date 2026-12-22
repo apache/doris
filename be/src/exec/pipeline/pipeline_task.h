@@ -191,7 +191,9 @@ public:
     void stop_if_finished();
 
     virtual PipelineId pipeline_id() const { return _pipeline->id(); }
-    [[nodiscard]] size_t get_revocable_size() const;
+    // The memory controller can race with execution and finalize(). Only read the
+    // worker's snapshot here. The revocation worker rechecks each operator.
+    [[nodiscard]] size_t get_revocable_size() const { return _revocable_size.load(); }
     [[nodiscard]] Status revoke_memory(const std::shared_ptr<SpillContext>& spill_context);
 
 protected:
@@ -221,12 +223,14 @@ private:
     void _init_profile();
     Status _open();
     Status _prepare();
+    Status _execute(PipelineFragmentContext* fragment_context);
 
     // Operator `op` try to reserve memory before executing. Return false if reserve failed
     // otherwise return true.
     bool _try_to_reserve_memory(const size_t reserve_size, OperatorBase* op);
     bool _should_trigger_revoking(const size_t reserve_size) const;
-    size_t _get_revocable_size() const;
+    void _update_revocable_size();
+    size_t _compute_revocable_size() const;
 
     const TUniqueId _query_id;
     const uint32_t _index;
@@ -300,6 +304,7 @@ private:
     std::mutex _dependency_lifecycle_lock;
     // Submitters can race with execution. Use the last worker's answer only for routing.
     std::atomic<bool> _blockable_hint {false};
+    std::atomic<size_t> _revocable_size {0};
 
     std::atomic<bool> _running {false};
     std::atomic<bool> _eos {false};
