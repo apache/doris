@@ -86,6 +86,21 @@
 -- !fold_delete_id --
 2
 
+-- !fold_first_offset --
+0
+
+-- !fold_local_match --
+2
+
+-- !fold_local_delete --
+1
+
+-- !fold_remaining --
+0
+
+-- !fold_local_cdf --
+2	delete	3
+
 -- !fold_by_id_delete --
 1
 

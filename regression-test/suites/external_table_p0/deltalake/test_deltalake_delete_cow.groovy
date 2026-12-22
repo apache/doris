@@ -190,9 +190,19 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
                     reference("${projection} table_changes_by_path('${uri}',2,2) where _change_type='delete' order by id"))
         }
 
-        // A DELETE by id never projects ts during row selection. The rewrite must still
-        // keep both instants even when ordinary reads expose wall-clock DATETIME values.
+        // The legacy false setting no longer downgrades instant columns. Only the second
+        // 01:30 survives in fold_none. Comparing local DATETIME values must still find it.
         sql "alter catalog delta_delete_cow set properties ('enable.mapping.timestamp_tz'='false')"
+        String localFold = "cast('2024-11-03 01:30:00.123456' as datetime(6))"
+        qt_fold_first_offset """delete from fold_none
+                where ts=cast('2024-11-03 01:30:00.123456-07:00' as timestamptz(6))"""
+        qt_fold_local_match "select id from fold_none where ts=${localFold} order by id"
+        qt_fold_local_delete "delete from fold_none where ts=${localFold}"
+        qt_fold_remaining "select count(*) from fold_none"
+        qt_fold_local_cdf """select id,_change_type,_commit_version from table_changes(
+                'table'='delta_delete_cow.m4_cow.fold_none','start_version'='3','end_version'='3') order by id"""
+
+        // A DELETE by id never projects ts during row selection. Preserve both instants on rewrite.
         sql "drop table if exists fold_by_id"
         String foldUri = "${warehouse}/m4_cow/fold_by_id"
         String fold = "delta.`${foldUri}`"
