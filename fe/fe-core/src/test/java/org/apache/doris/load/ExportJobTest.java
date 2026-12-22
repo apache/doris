@@ -18,15 +18,74 @@
 package org.apache.doris.load;
 
 import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 
 public class ExportJobTest {
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    public void testHdfsOutfileRebindsOnlyUserInputs(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("site.xml"), "<configuration>"
+                + "<property><name>dfs.operator.option</name><value>operator</value></property>"
+                + "<property><name>dfs.nameservices</name><value>ns</value></property>"
+                + "<property><name>dfs.ha.namenodes.ns</name><value>nn1,nn2</value></property>"
+                + "<property><name>dfs.namenode.rpc-address.ns.nn1</name><value>host1:8020</value></property>"
+                + "<property><name>dfs.namenode.rpc-address.ns.nn2</name><value>host2:8020</value></property>"
+                + "<property><name>dfs.client.failover.proxy.provider.ns</name><value>operator</value></property>"
+                + "</configuration>");
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try {
+            Map<String, String> inputs = Map.of("fs.defaultFS", "hdfs://ns", "hadoop.config.resources", "site.xml",
+                    "dfs.client.use.datanode.hostname", "true", "hadoop.username", "user");
+            ExportJob job = new ExportJob(1);
+            job.setFormat("parquet");
+            job.setMaxFileSize("");
+            BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, inputs);
+            Assertions.assertEquals("hdfs://ns/output", desc.getFileLocationForExport("hdfs:///output"));
+            job.setBrokerDesc(desc);
+            Map<String, String> outfile = Deencapsulation.invoke(job, "convertOutfileProperties");
+            Assertions.assertTrue(outfile.entrySet().containsAll(inputs.entrySet()));
+            Assertions.assertFalse(outfile.containsKey("dfs.operator.option"));
+            Assertions.assertFalse(outfile.containsKey("dfs.nameservices"));
+            Assertions.assertFalse(outfile.containsKey("doris.fs.cache.key.hdfs"));
+            BrokerDesc rebound = new BrokerDesc(null, outfile);
+            Assertions.assertEquals("operator", rebound.getBackendConfigProperties().get("dfs.operator.option"));
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
+    }
+
+    @Test
+    public void testHdfsPolicyRejectionDoesNotFallBackToBroker() {
+        Map<String, String> raw = Map.of("fs.defaultFS", "hdfs://ns", "dfs.unlisted", "ignored");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new BrokerDesc(null, raw));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new BrokerDesc("HDFS", StorageType.HDFS, raw));
+    }
+
+    @Test
+    public void testHdfsReplayDefersValidationUntilUse() {
+        BrokerDesc restored = new BrokerDesc("HDFS");
+        restored.setStorageType(StorageType.HDFS);
+        restored.setProperties(Map.of("fs.defaultFS", "hdfs://ns", "dfs.retired", "legacy"));
+        Assertions.assertDoesNotThrow(restored::gsonPostProcess);
+        Assertions.assertThrows(IllegalArgumentException.class, restored::getBackendConfigProperties);
+    }
 
     @Test
     public void testEnableInt96TimestampsOutfileProperty() {

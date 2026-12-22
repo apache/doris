@@ -78,6 +78,8 @@ public final class StorageAdapter {
 
     /** Called once at FE startup, before any {@code of}/{@code ofAll} binding. */
     public static void initPluginManager(FileSystemPluginManager manager) {
+        // A process setting, never a key from the SQL property map. The config is immutable after startup.
+        System.setProperty("doris.hadoop.config.dir", Config.hadoop_config_dir);
         pluginManager = manager;
     }
 
@@ -201,7 +203,7 @@ public final class StorageAdapter {
     // Resolve them on the resource snapshot only, leaving inline storage properties unchanged.
     public static void canonicalizeS3ResourceProvider(Map<String, String> properties) {
         if (properties.containsKey(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE)) {
-            FileSystemProperties binding = manager().bindPrimary(withHadoopConfigDir(properties));
+            FileSystemProperties binding = manager().bindPrimary(properties);
             binding.toBackendProperties()
                     .map(props -> props.toMap().get(S3ResourceCompat.Env.CREDENTIALS_PROVIDER_TYPE))
                     .ifPresent(mode -> properties.put(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE, mode));
@@ -213,7 +215,7 @@ public final class StorageAdapter {
      * {@code StorageProperties.createPrimary}.
      */
     public static StorageAdapter of(Map<String, String> origProps) {
-        return new StorageAdapter(manager().bindPrimary(withHadoopConfigDir(origProps)), origProps);
+        return new StorageAdapter(manager().bindPrimary(origProps), origProps);
     }
 
     /**
@@ -221,7 +223,7 @@ public final class StorageAdapter {
      * (multi-hit, OSS-HDFS/OSS exclusivity, default HDFS fallback at index 0).
      */
     public static List<StorageAdapter> ofAll(Map<String, String> origProps) {
-        List<FileSystemProperties> bindings = manager().bindAll(withHadoopConfigDir(origProps));
+        List<FileSystemProperties> bindings = manager().bindAll(origProps);
         List<StorageAdapter> result = new ArrayList<>(bindings.size());
         for (FileSystemProperties binding : bindings) {
             result.add(new StorageAdapter(binding, origProps));
@@ -239,7 +241,7 @@ public final class StorageAdapter {
         Map<String, String> props = origProps == null ? new HashMap<>() : origProps;
         for (FileSystemProvider<?> provider : manager().getProviders()) {
             if (provider.name().equalsIgnoreCase(providerName)) {
-                return new StorageAdapter(provider.bind(withHadoopConfigDir(props)), props);
+                return new StorageAdapter(provider.bind(props), props);
             }
         }
         throw new StoragePropertiesException(
@@ -262,36 +264,6 @@ public final class StorageAdapter {
             }
         }
         return false;
-    }
-
-    /**
-     * Quirk preservation (converter parity): fe-filesystem resolves relative
-     * {@code hadoop.config.resources} entries against the injected {@code _HADOOP_CONFIG_DIR_}
-     * context key because it cannot see fe-core {@code Config.hadoop_config_dir}; the legacy
-     * conversion layer injected that key for every HDFS-family conversion. The marker is added
-     * only to the copy handed to {@code bind()} — {@link #getOrigProps()} and the
-     * Broker/Local/Http verbatim backend maps stay clean — and only when a
-     * {@code *config.resources} key is present (the only consumer of the marker).
-     */
-    public static Map<String, String> withHadoopConfigDir(Map<String, String> props) {
-        if (props == null || props.containsKey("_HADOOP_CONFIG_DIR_")
-                || StringUtils.isBlank(Config.hadoop_config_dir)) {
-            return props;
-        }
-        boolean hasConfigResources = false;
-        for (Map.Entry<String, String> entry : props.entrySet()) {
-            if (entry.getKey() != null && entry.getKey().endsWith("config.resources")
-                    && StringUtils.isNotBlank(entry.getValue())) {
-                hasConfigResources = true;
-                break;
-            }
-        }
-        if (!hasConfigResources) {
-            return props;
-        }
-        Map<String, String> copy = new HashMap<>(props);
-        copy.put("_HADOOP_CONFIG_DIR_", Config.hadoop_config_dir);
-        return copy;
     }
 
     /**

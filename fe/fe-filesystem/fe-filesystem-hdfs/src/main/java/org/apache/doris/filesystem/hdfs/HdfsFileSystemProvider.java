@@ -89,7 +89,7 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
     private static final Set<String> GUESS_HINT_KEYS = Set.of("hdfs.authentication.type",
             "hadoop.security.authentication", "hadoop.username", "fs.defaultFS",
             "hdfs.authentication.kerberos.principal", "hadoop.kerberos.principal",
-            "dfs.nameservices", "hdfs.config.resources");
+            "dfs.nameservices", "hdfs.config.resources", "hadoop.config.resources");
 
     @Override
     public boolean supportsExplicit(Map<String, String> properties) {

@@ -260,7 +260,7 @@ public class HdfsPropertiesUtils {
      * @param s the input string
      * @return list of trimmed non-empty values
      */
-    private static List<String> splitAndTrim(String s) {
+    static List<String> splitAndTrim(String s) {
         if (Strings.isNullOrEmpty(s)) {
             return Collections.emptyList();
         }

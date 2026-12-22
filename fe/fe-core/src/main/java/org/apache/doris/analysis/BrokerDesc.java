@@ -18,6 +18,7 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.catalog.HdfsResource;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
@@ -122,7 +123,8 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public String getFileLocation(String location) throws UserException {
-        return (null != storageAdapter) ? storageAdapter.validateAndNormalizeUri(location) : location;
+        StorageAdapter adapter = getStorageAdapter();
+        return adapter != null ? adapter.validateAndNormalizeUri(location) : location;
     }
 
     /**
@@ -140,6 +142,12 @@ public class BrokerDesc extends StorageDesc implements Writable {
             if (uri.getScheme() == null || uri.isOpaque()) {
                 throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
             }
+        }
+        // EXPORT forwards the XML reference to OUTFILE. Resolve an XML-only HA authority before
+        // OUTFILE extracts fs.defaultFS from the destination.
+        if (type == StorageType.HDFS && location.startsWith("hdfs:///")
+                && getBackendConfigProperties().containsKey(HdfsResource.DSF_NAMESERVICES)) {
+            return getFileLocation(location);
         }
         // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
         // Preserve the path spelling expected by each writer.

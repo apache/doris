@@ -57,8 +57,8 @@ import java.util.TreeMap;
  * providers can be bound via {@code FileSystemProvider.bind(Map)} like every other provider.
  * For this family the backend map and the Hadoop configuration map are the same thing —
  * fe-core's parity oracle (HdfsPropertiesParityTest) shows its Hadoop config is built directly
- * from the backend map; the generic user-fs.* passthrough and disable-cache orchestration are
- * the facade's job, not this layer's.</p>
+ * from the backend map. The provider validates SQL overrides before merging them with
+ * operator-provisioned XML.</p>
  *
  * <p>Zero fe-core / fe-common dependency — only fe-foundation.</p>
  */
@@ -330,14 +330,16 @@ public abstract class HdfsCompatibleProperties
      */
     protected abstract void doInitNormalizeAndCheckProps();
 
-    // The config directory prefix is taken from the injected `_HADOOP_CONFIG_DIR_` property
-    // instead of fe-core's Config.hadoop_config_dir, keeping this module fe-core independent.
-    protected Map<String, String> loadConfigFromFile(String resourceConfig) {
-        if (Strings.isNullOrEmpty(resourceConfig)) {
-            return new HashMap<>();
-        }
-        String configDir = origProps == null ? null : origProps.get("_HADOOP_CONFIG_DIR_");
-        return HdfsConfigFileLoader.load(resourceConfig, configDir);
+    /** Keep only SQL inputs in matchedProperties. EXPORT rebinds them when planning OUTFILE. */
+    protected Map<String, String> loadHadoopConfig(String resourceConfig) {
+        Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
+        Map<String, String> overrides = HadoopUserConfigPolicy.select(
+                origProps, matchedProperties, config, getSupportedSchemes());
+        Map<String, String> inputs = new HashMap<>(matchedProperties);
+        inputs.putAll(overrides);
+        matchedProperties = Collections.unmodifiableMap(inputs);
+        config.putAll(overrides);
+        return config;
     }
 
     public Map<String, String> getBackendConfigProperties() {

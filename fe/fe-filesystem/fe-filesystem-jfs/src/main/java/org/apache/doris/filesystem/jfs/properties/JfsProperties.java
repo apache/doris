@@ -24,10 +24,8 @@ import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.foundation.property.NoPathTraversalValidator;
 
 import com.google.common.collect.ImmutableSet;
-import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -49,8 +47,6 @@ public class JfsProperties extends HdfsCompatibleProperties {
             validator = NoPathTraversalValidator.class,
             description = "The xml files of Hadoop configuration.")
     private String hadoopConfigResources = "";
-
-    private Map<String, String> userOverriddenConfig;
 
     public JfsProperties(Map<String, String> origProps) {
         super(origProps);
@@ -81,28 +77,7 @@ public class JfsProperties extends HdfsCompatibleProperties {
         if (StringUtils.isBlank(fsDefaultFS)) {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
-        extractUserOverriddenConfig(origProps);
-        initBackendConfigProperties();
-    }
-
-    private void extractUserOverriddenConfig(Map<String, String> origProps) {
-        if (MapUtils.isEmpty(origProps)) {
-            return;
-        }
-        userOverriddenConfig = new HashMap<>();
-        origProps.forEach((key, value) -> {
-            if (key.startsWith("hadoop.") || key.startsWith("dfs.") || key.startsWith("fs.")
-                    || key.startsWith("juicefs.")) {
-                userOverriddenConfig.put(key, value);
-            }
-        });
-    }
-
-    private void initBackendConfigProperties() {
-        Map<String, String> props = loadConfigFromFile(hadoopConfigResources);
-        if (MapUtils.isNotEmpty(userOverriddenConfig)) {
-            props.putAll(userOverriddenConfig);
-        }
+        Map<String, String> props = loadHadoopConfig(hadoopConfigResources);
         if (StringUtils.isNotBlank(fsDefaultFS)) {
             props.put(HDFS_DEFAULT_FS_NAME, fsDefaultFS);
         }

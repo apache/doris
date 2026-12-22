@@ -117,20 +117,15 @@ class OssHdfsPropertiesTest {
         Assertions.assertEquals("cn-beijing", resolved.get("fs.oss.region"));
     }
 
-    /**
-     * The converter map also carries entries the kernel loaded from XML config files (Jindo
-     * tuning keys) plus {@code fs.defaultFS}; rebinding must pass them through instead of
-     * rebuilding the config from the fixed credential/endpoint fields only.
-     */
     @Test
-    void convertedBackendMapPreservesPassThroughEntries() {
+    void convertedBackendMapPreservesApprovedTuningEntries() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.oss.endpoint", "cn-beijing.oss-dls.aliyuncs.com");
         raw.put("fs.oss.accessKeyId", "ak");
         raw.put("fs.oss.accessKeySecret", "sk");
         raw.put("fs.oss.region", "cn-beijing");
-        raw.put("fs.oss.tmp.data.dirs", "/tmp/jindo");
         raw.put("fs.oss.upload.thread.concurrency", "16");
+        raw.put("fs.oss-hdfs.support", "true");
         raw.put("fs.defaultFS", "oss://bucket");
         raw.put("hadoop.username", "hive");
         raw.put("_STORAGE_TYPE_", "OSS_HDFS");
@@ -138,7 +133,11 @@ class OssHdfsPropertiesTest {
 
         Map<String, String> resolved = resolve(raw);
 
-        Assertions.assertEquals("/tmp/jindo", resolved.get("fs.oss.tmp.data.dirs"));
+        raw.put("oss.hdfs.fs.defaultFS", "unsupported://bucket");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
+        raw.remove("oss.hdfs.fs.defaultFS");
+        raw.put("fs.oss.tmp.data.dirs", "/tmp/jindo");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
         Assertions.assertEquals("16", resolved.get("fs.oss.upload.thread.concurrency"));
         Assertions.assertEquals("oss://bucket", resolved.get("fs.defaultFS"));
         Assertions.assertEquals("hive", resolved.get("hadoop.username"));

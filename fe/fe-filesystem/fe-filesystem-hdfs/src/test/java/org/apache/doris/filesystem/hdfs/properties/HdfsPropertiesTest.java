@@ -19,16 +19,39 @@ package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class HdfsPropertiesTest {
+    private static final String CONFIG_DIR = "doris.hadoop.config.dir";
+    private String previousDir;
+    @TempDir
+    Path tmp;
+
+    @BeforeEach
+    void configureDirectory() {
+        previousDir = System.setProperty(CONFIG_DIR, tmp.toString());
+    }
+
+    @AfterEach
+    void restoreDirectory() {
+        if (previousDir == null) {
+            System.clearProperty(CONFIG_DIR);
+        } else {
+            System.setProperty(CONFIG_DIR, previousDir);
+        }
+    }
 
     private Map<String, String> resolve(Map<String, String> raw) {
         HdfsProperties props = new HdfsProperties(raw);
@@ -85,6 +108,16 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void rejectsUndeclaredHadoopPropertiesBeforeCreatingAFileSystem() {
+        for (String key : new String[] {"fs.unlisted", "dfs.unlisted", "hadoop.unlisted", "juicefs.unlisted",
+                "FS.Unlisted", "fs.hdfs.impl", "fs.viewfs.mounttable.ns.link./data", "dfs.ha.namenodes.unknown"}) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> resolve(Map.of("fs.defaultFS", "hdfs://ns", key, "private-value")), key);
+            Assertions.assertEquals("Unsupported Hadoop property: " + key, error.getMessage());
+        }
+    }
+
+    @Test
     void userOverriddenHadoopKeysArePreserved() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
@@ -98,7 +131,7 @@ class HdfsPropertiesTest {
     }
 
     @Test
-    void xmlResourcesAreLoadedFromInjectedConfigDir(@TempDir Path tmp) throws Exception {
+    void xmlResourcesAreLoadedFromOperatorConfigDir() throws Exception {
         Path site = tmp.resolve("my-hdfs-site.xml");
         Files.write(site, ("<?xml version=\"1.0\"?><configuration>"
                 + "<property><name>dfs.custom.key</name><value>v1</value></property>"
@@ -107,7 +140,6 @@ class HdfsPropertiesTest {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
         raw.put("hadoop.config.resources", "my-hdfs-site.xml");
-        raw.put("_HADOOP_CONFIG_DIR_", tmp.toString() + "/");
 
         Map<String, String> resolved = resolve(raw);
 
@@ -115,29 +147,64 @@ class HdfsPropertiesTest {
     }
 
     @Test
-    void xmlResourcesAreLoadedFromAbsolutePathWhenNoConfigDirInjected(@TempDir Path tmp) throws Exception {
-        Path site = tmp.resolve("abs-hdfs-site.xml");
-        Files.write(site, ("<?xml version=\"1.0\"?><configuration>"
-                + "<property><name>dfs.custom.abs.key</name><value>v2</value></property>"
-                + "</configuration>").getBytes());
-
-        Map<String, String> raw = new HashMap<>();
-        raw.put("fs.defaultFS", "hdfs://ns");
-        // An absolute resource must remain absolute even when the configured Hadoop directory is set.
-        raw.put("_HADOOP_CONFIG_DIR_", tmp.resolve("configured").toString() + "/");
-        raw.put("hadoop.config.resources", site.toString());
-
-        Map<String, String> resolved = resolve(raw);
-
-        Assertions.assertEquals("v2", resolved.get("dfs.custom.abs.key"));
+    void xmlResourcesRequireAnOperatorControlledDirectory() throws Exception {
+        Path root = Files.createDirectory(tmp.resolve("conf"));
+        System.setProperty(CONFIG_DIR, root.toString());
+        Path outside = Files.write(tmp.resolve("outside.xml"), config("dfs.custom.key", "outside"));
+        Files.createSymbolicLink(root.resolve("link.xml"), outside);
+        Files.write(root.resolve("ok.xml"), config("dfs.custom.key", "inside"));
+        for (String name : new String[] {outside.toString(), "link.xml", "ok.xml,link.xml", "outside.xml"}) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                    "_HADOOP_CONFIG_DIR_", tmp.toString(), "hadoop.config.resources", name)), name);
+        }
+        System.clearProperty(CONFIG_DIR);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of(
+                "hadoop.config.resources", "ok.xml", "_HADOOP_CONFIG_DIR_", root.toString())));
     }
 
     @Test
-    void xmlResourcesRejectParentDirectoryTraversal(@TempDir Path tmp) {
+    void operatorViewFsAndSqlTuningReachBothMaps() throws Exception {
+        String link = "fs.viewfs.mounttable.ns.link./data";
+        Files.write(tmp.resolve("mounts.xml"), config(link, "hdfs://ns1/data"));
+        Files.write(tmp.resolve("tuning.xml"), config("dfs.client.use.datanode.hostname", "false"));
+        Map<String, String> raw = Map.of("fs.defaultFS", "viewfs://ns",
+                "hadoop.config.resources", "mounts.xml,tuning.xml", "dfs.client.use.datanode.hostname", "true");
+        HdfsProperties props = new HdfsProperties(raw);
+        props.initNormalizeAndCheckProps();
+        Assertions.assertEquals(raw, props.matchedProperties());
+        Assertions.assertEquals(props.toMap(), props.toHadoopConfigurationMap());
+        Assertions.assertEquals("hdfs://ns1/data", props.toMap().get(link));
+        Assertions.assertEquals("true", props.toMap().get("dfs.client.use.datanode.hostname"));
+        Assertions.assertFalse(props.toMap().containsKey("hadoop.config.resources"));
+        Map<String, String> override = new HashMap<>(raw);
+        override.put(link, "hdfs://other/data");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(override));
+    }
+
+    @Test
+    void rejectsInvalidValuesAndUndeclaredHaNodes() {
+        Map<String, String> ha = haConfig();
+        Assertions.assertDoesNotThrow(() -> resolve(ha));
+        Map.of("fs.defaultFS", "unsupported://ns", "dfs.client.use.datanode.hostname", "maybe",
+                "dfs.client.failover.proxy.provider.ns", "unsupported",
+                "dfs.namenode.rpc-address.ns.nn1", "not-an-address",
+                "dfs.namenode.rpc-address.ns.nn3", "host:8020",
+                "hadoop.rpc.protection", "unknown", "dfs.data.transfer.protection", ",",
+                "hadoop.username", "${unresolved}", "hdfs.authentication.kerberos.keytab", "${unresolved}",
+                "hdfs.authentication.type", "unsupported").forEach((key, value) -> {
+                    Map<String, String> changed = new HashMap<>(ha);
+                    changed.put(key, value);
+                    IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                            () -> resolve(changed));
+                    Assertions.assertEquals("Unsupported Hadoop property: " + key, error.getMessage());
+                });
+    }
+
+    @Test
+    void xmlResourcesRejectParentDirectoryTraversal() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
         raw.put("hadoop.config.resources", "../outside.xml");
-        raw.put("_HADOOP_CONFIG_DIR_", tmp.toString() + "/");
 
         IllegalArgumentException exception = Assertions.assertThrows(
                 IllegalArgumentException.class, () -> resolve(raw));
@@ -147,14 +214,14 @@ class HdfsPropertiesTest {
     }
 
     @Test
-    void fsCacheFingerprintTracksXmlResourceContent(@TempDir Path tmp) throws Exception {
+    void fsCacheFingerprintTracksXmlResourceContent() throws Exception {
         // Only the file *path* is a bound alias, so a fingerprint taken over matchedProperties()
         // alone would survive an edit of the file — and the patched FileSystem would keep handing
         // out the client built from the old contents.
         Path site = tmp.resolve("hdfs-site.xml");
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "hdfs://ns");
-        raw.put("hadoop.config.resources", site.toString());
+        raw.put("hadoop.config.resources", "hdfs-site.xml");
 
         Files.write(site, config("dfs.client.failover.proxy.provider.ns", "provider.A"));
         String before = fingerprint(raw);
@@ -166,16 +233,18 @@ class HdfsPropertiesTest {
 
     @Test
     void fsCacheFingerprintTracksRawHadoopOverrides() {
-        // extractUserOverriddenHdfsConfig() copies these into the derived map, and every connector
-        // overlays them onto its Configuration again; neither is a bound alias.
-        Map<String, String> hostA = new HashMap<>();
-        hostA.put("fs.defaultFS", "hdfs://ns");
-        hostA.put("dfs.namenode.rpc-address.ns.nn1", "hostA:8020");
-
+        Map<String, String> hostA = haConfig();
         Map<String, String> hostB = new HashMap<>(hostA);
         hostB.put("dfs.namenode.rpc-address.ns.nn1", "hostB:8020");
 
         Assertions.assertNotEquals(fingerprint(hostA), fingerprint(hostB));
+    }
+
+    private static Map<String, String> haConfig() {
+        return Map.of("fs.defaultFS", "hdfs://ns", "dfs.nameservices", "ns", "dfs.ha.namenodes.ns", "nn1,nn2",
+                "dfs.namenode.rpc-address.ns.nn1", "hostA:8020", "dfs.namenode.rpc-address.ns.nn2", "hostC:8020",
+                "dfs.client.failover.proxy.provider.ns",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
     }
 
     private static byte[] config(String name, String value) {

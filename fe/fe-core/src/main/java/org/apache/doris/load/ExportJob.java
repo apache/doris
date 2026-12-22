@@ -39,6 +39,8 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -79,7 +81,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -504,8 +505,12 @@ public class ExportJob implements Writable {
             outfileProperties.put(BROKER_PROPERTY_PREFIXES + "name", brokerDesc.getName());
             brokerDesc.getProperties().forEach((k, v) -> outfileProperties.put(BROKER_PROPERTY_PREFIXES + k, v));
         } else {
-            for (Entry<String, String> kv : brokerDesc.getBackendConfigProperties().entrySet()) {
-                outfileProperties.put(kv.getKey(), kv.getValue());
+            StorageAdapter adapter = brokerDesc.getStorageAdapter();
+            if (adapter != null && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
+                // OUTFILE binds these again. Keep the XML reference, never its contents or generated keys.
+                outfileProperties.putAll(adapter.getSpiProperties().matchedProperties());
+            } else {
+                outfileProperties.putAll(brokerDesc.getBackendConfigProperties());
             }
         }
         return outfileProperties;

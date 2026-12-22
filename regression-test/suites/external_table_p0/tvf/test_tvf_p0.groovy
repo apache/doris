@@ -66,14 +66,16 @@ suite("test_tvf_p0", "p0,external") {
             "format" = "parquet") order by ss_ticket_number,ss_item_sk limit 10;
         """
 
-        // viewfs
-        qt_viewfs """select count(id), count(m1), count(m2)
-            from hdfs(
-            "uri" = "viewfs://my-cluster/ns1/catalog/tvf/parquet/row_cross_pages.parquet",
-            "format" = "parquet",
-            "fs.viewfs.mounttable.my-cluster.link./ns1" = "hdfs://${nameNodeHost}:${hdfsPort}/",
-            "fs.viewfs.mounttable.my-cluster.homedir" = "/ns1")"""
-    
+        // The operator provisions my-cluster's /ns1 mount in this XML on the FE.
+        String viewfsConfig = context.config.otherConfigs.get("viewfsHadoopConfigResources")
+        if (viewfsConfig) {
+            qt_viewfs """select count(id), count(m1), count(m2)
+                from hdfs(
+                "uri" = "viewfs://my-cluster/ns1/catalog/tvf/parquet/row_cross_pages.parquet",
+                "format" = "parquet",
+                "hadoop.config.resources" = "${viewfsConfig}")"""
+        }
+
         // (2): a row of complex type may be stored across more pages 
         qt_row_cross_pages_2  """select count(id), count(experiment)
             from hdfs(

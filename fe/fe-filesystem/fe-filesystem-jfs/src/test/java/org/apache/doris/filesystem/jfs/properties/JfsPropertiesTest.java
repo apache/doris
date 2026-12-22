@@ -113,6 +113,14 @@ class JfsPropertiesTest {
     }
 
     @Test
+    void rejectsUnapprovedHadoopOverrides() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> bind(Map.of("fs.defaultFS", "jfs://myvol", "fs.unlisted", "unused")));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> bind(Map.of("fs.defaultFS", "jfs://myvol", "fs.jfs.impl", "unsupported")));
+    }
+
+    @Test
     void simpleFallbackWithoutKerberosProps() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "jfs://myvol");

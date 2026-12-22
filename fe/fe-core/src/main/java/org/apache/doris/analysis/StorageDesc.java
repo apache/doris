@@ -110,6 +110,9 @@ public class StorageDesc extends ResourceDesc implements GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
-        initStorageAdapter();
+        // An old HDFS descriptor can contain retired options. Revalidate on use, outside journal replay.
+        if (storageType != StorageBackend.StorageType.HDFS && storageType != StorageBackend.StorageType.JFS) {
+            initStorageAdapter();
+        }
     }
 }

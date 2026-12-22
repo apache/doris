@@ -21,39 +21,43 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 
-import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 
-/**
- * Loads Hadoop xml config files (hdfs-site.xml / core-site.xml ...) into a key-value map.
- *
- * <p>Faithful port of the Hadoop branch of fe-common's {@code CatalogConfigFileUtils},
- * minus the HiveConf path and the direct dependency on fe-core's {@code Config}. The config
- * directory prefix is supplied by the caller (sourced from the {@code _HADOOP_CONFIG_DIR_}
- * property that fe-core injects) instead of being read from {@code Config.hadoop_config_dir}.
- */
+/** Loads only XML resources provisioned beneath the operator's Hadoop configuration directory. */
 public final class HdfsConfigFileLoader {
 
     private HdfsConfigFileLoader() {
     }
 
-    public static Map<String, String> load(String resourcesPath, String configDir) {
+    public static Map<String, String> load(String resourcesPath) {
         Map<String, String> result = new HashMap<>();
         if (StringUtils.isBlank(resourcesPath)) {
             return result;
         }
-        String dir = configDir == null ? "" : configDir;
+        String configDir = System.getProperty("doris.hadoop.config.dir");
+        if (StringUtils.isBlank(configDir)) {
+            throw new IllegalArgumentException("Hadoop configuration directory is not configured");
+        }
         Configuration conf = new Configuration();
-        for (String resource : resourcesPath.split(",")) {
-            String resourceName = resource.trim();
-            String path = new File(resourceName).isAbsolute() ? resourceName : dir + resourceName;
-            File file = new File(path);
-            if (file.exists() && file.isFile()) {
-                conf.addResource(new Path(file.toURI()));
-            } else {
-                throw new IllegalArgumentException("Config resource file does not exist: " + path);
+        try {
+            java.nio.file.Path root = Paths.get(configDir).toRealPath();
+            for (String resource : resourcesPath.split(",", -1)) {
+                java.nio.file.Path name = Paths.get(resource.trim());
+                if (name.isAbsolute() || !name.toString().endsWith(".xml")) {
+                    throw new IllegalArgumentException("Expected a relative Hadoop XML resource");
+                }
+                java.nio.file.Path file = root.resolve(name).toRealPath();
+                if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+                    throw new IllegalArgumentException("Invalid Hadoop XML resource");
+                }
+                conf.addResource(new Path(file.toUri()));
             }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Cannot resolve Hadoop XML resource in hadoop_config_dir", e);
         }
         for (Map.Entry<String, String> entry : conf) {
             result.put(entry.getKey(), entry.getValue());
