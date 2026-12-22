@@ -1284,15 +1284,15 @@ TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
         ASSERT_GT(index->num_data_pages(), 1);
         EXPECT_EQ(uncached_stats.cached_pages_num, 0);
 
-        const std::vector<ZoneMapPB>* zone_maps = nullptr;
+        size_t num_zone_map_pages = 0;
         ASSERT_TRUE(uncached_reader
-                            ->get_page_zone_maps({.use_page_cache = false,
-                                                  .file_reader = source.get(),
-                                                  .stats = &uncached_stats,
-                                                  .io_ctx = {}},
-                                                 &zone_maps)
+                            ->get_page_zone_map_count({.use_page_cache = false,
+                                                       .file_reader = source.get(),
+                                                       .stats = &uncached_stats,
+                                                       .io_ctx = {}},
+                                                      &num_zone_map_pages)
                             .ok());
-        ASSERT_NE(zone_maps, nullptr);
+        ASSERT_GT(num_zone_map_pages, 0);
         EXPECT_EQ(uncached_stats.cached_pages_num, 0);
     }
 
@@ -1313,15 +1313,15 @@ TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
         }
 
         OlapReaderStatistics zm_warmup_stats;
-        const std::vector<ZoneMapPB>* zone_maps = nullptr;
+        size_t num_zone_map_pages = 0;
         ASSERT_TRUE(warmup_reader
-                            ->get_page_zone_maps({.use_page_cache = true,
-                                                  .file_reader = source.get(),
-                                                  .stats = &zm_warmup_stats,
-                                                  .io_ctx = {}},
-                                                 &zone_maps)
+                            ->get_page_zone_map_count({.use_page_cache = true,
+                                                       .file_reader = source.get(),
+                                                       .stats = &zm_warmup_stats,
+                                                       .io_ctx = {}},
+                                                      &num_zone_map_pages)
                             .ok());
-        ASSERT_NE(zone_maps, nullptr);
+        ASSERT_GT(num_zone_map_pages, 0);
         if (pass == 0) {
             EXPECT_EQ(zm_warmup_stats.cached_pages_num, 0);
         } else {
@@ -1369,14 +1369,14 @@ TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
                             .ok());
 
         OlapReaderStatistics zm_stats;
-        const std::vector<ZoneMapPB>* zone_maps = nullptr;
-        ASSERT_TRUE(reader->get_page_zone_maps({.use_page_cache = true,
-                                                .file_reader = source.get(),
-                                                .stats = &zm_stats,
-                                                .io_ctx = {}},
-                                               &zone_maps)
+        size_t num_zone_map_pages = 0;
+        ASSERT_TRUE(reader->get_page_zone_map_count({.use_page_cache = true,
+                                                     .file_reader = source.get(),
+                                                     .stats = &zm_stats,
+                                                     .io_ctx = {}},
+                                                    &num_zone_map_pages)
                             .ok());
-        ASSERT_NE(zone_maps, nullptr);
+        ASSERT_GT(num_zone_map_pages, 0);
         EXPECT_GT(zm_stats.cached_pages_num, 0);
     }
 
@@ -1496,8 +1496,18 @@ TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
                                     .stats = &stats,
                                     .io_ctx = {}})
                                 .ok());
-            RowRanges ranges = RowRanges::create_single(num_rows);
-            ASSERT_TRUE(iter->get_row_ranges_by_zone_map(&eq_pred, nullptr, &ranges).ok());
+            size_t num_pages = 0;
+            ASSERT_TRUE(iter->get_page_zone_map_count(&num_pages).ok());
+            ASSERT_GT(num_pages, 0);
+            RowRanges ranges;
+            for (size_t page_idx = 0; page_idx < num_pages; ++page_idx) {
+                RowRange page_range;
+                ZoneMap zm;
+                ASSERT_TRUE(iter->get_page_zone_map(page_idx, &page_range, &zm).ok());
+                if (eq_pred.evaluate_zonemap_filter(zm) != ZoneMapFilterResult::kNoMatch) {
+                    ranges.add(page_range);
+                }
+            }
             EXPECT_GT(ranges.count(), 0);
             EXPECT_LT(ranges.count(), num_rows);
             if (use_cache) {
@@ -6295,9 +6305,10 @@ TEST_F(ColumnReaderTest, ZoneMapProvesNothingWithAWrappedCutMax) {
         // Pruning reads only the column metadata, so the reader needs no file.
         std::shared_ptr<ColumnReader> reader;
         ASSERT_TRUE(ColumnReader::create({}, meta, 0, nullptr, &reader).ok());
-        std::vector<std::shared_ptr<ColumnPredicate>> predicates {std::move(predicate)};
-        ASSERT_TRUE(reader->prune_predicates_by_zone_map(predicates, 0, pruned).ok());
-        EXPECT_EQ(*pruned, predicates.empty());
+        ZoneMap decoded_zone_map;
+        ASSERT_TRUE(reader->get_segment_zone_map(&decoded_zone_map).ok());
+        *pruned = predicate->evaluate_zonemap_filter(decoded_zone_map) ==
+                  ZoneMapFilterResult::kAllMatch;
     };
     auto equals = [](const std::string& value) {
         return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::EQ>>(

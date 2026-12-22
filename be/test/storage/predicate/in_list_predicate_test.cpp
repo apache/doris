@@ -61,6 +61,10 @@ std::shared_ptr<ColumnPredicate> make_in_predicate(
     return create_in_list_predicate<PredicateType::IN_LIST>(0, "c", data_type, set, false);
 }
 
+bool may_match(const ColumnPredicate& predicate, const segment_v2::ZoneMap& zone_map) {
+    return predicate.evaluate_zonemap_filter(zone_map) != ZoneMapFilterResult::kNoMatch;
+}
+
 } // namespace
 
 class InListPredicateZoneMapTest : public testing::Test {
@@ -74,15 +78,15 @@ DORIS_TEST_SUITE_CONFIG(InListPredicateZoneMapTest) {
 
 TEST_F(InListPredicateZoneMapTest, SparseIntegerSet) {
     auto predicate = make_in_predicate<TYPE_INT>({10, 30}, std::make_shared<DataTypeInt32>());
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 12)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 9)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(31, 40)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(10, 10)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(30, 30)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 10)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(29, 40)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 40)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 12)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(0, 9)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(31, 40)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(10, 10)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(30, 30)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(0, 10)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(29, 40)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(0, 40)));
 }
 
 TEST_F(InListPredicateZoneMapTest, FixedIntegerSet) {
@@ -92,9 +96,9 @@ TEST_F(InListPredicateZoneMapTest, FixedIntegerSet) {
     }
     auto predicate = create_in_list_predicate<PredicateType::IN_LIST>(
             0, "c", std::make_shared<DataTypeInt32>(), set, false);
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(10, 10)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(30, 30)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(10, 10)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(30, 30)));
 }
 
 TEST_F(InListPredicateZoneMapTest, IntegerRangesMatchSetIntersection) {
@@ -104,7 +108,7 @@ TEST_F(InListPredicateZoneMapTest, IntegerRangesMatchSetIntersection) {
         for (int32_t max = min; max <= 31; ++max) {
             const bool intersects = std::ranges::any_of(
                     values, [&](int32_t value) { return min <= value && value <= max; });
-            EXPECT_EQ(intersects, predicate->evaluate_and(make_zone_map<TYPE_INT>(min, max)))
+            EXPECT_EQ(intersects, may_match(*predicate, make_zone_map<TYPE_INT>(min, max)))
                     << min << ", " << max;
         }
     }
@@ -113,14 +117,14 @@ TEST_F(InListPredicateZoneMapTest, IntegerRangesMatchSetIntersection) {
 TEST_F(InListPredicateZoneMapTest, NullAndEmptySets) {
     auto predicate = make_in_predicate<TYPE_INT>({10, 30}, std::make_shared<DataTypeInt32>());
     segment_v2::ZoneMap zone_map;
-    EXPECT_FALSE(predicate->evaluate_and(zone_map));
+    EXPECT_FALSE(may_match(*predicate, zone_map));
     zone_map.has_null = true;
-    EXPECT_FALSE(predicate->evaluate_and(zone_map));
+    EXPECT_FALSE(may_match(*predicate, zone_map));
     zone_map = make_zone_map<TYPE_INT>(11, 29);
     zone_map.has_null = true;
-    EXPECT_FALSE(predicate->evaluate_and(zone_map));
+    EXPECT_FALSE(may_match(*predicate, zone_map));
     zone_map.max_value = Field::create_field<TYPE_INT>(30);
-    EXPECT_TRUE(predicate->evaluate_and(zone_map));
+    EXPECT_TRUE(may_match(*predicate, zone_map));
 
     auto set = build_set<TYPE_INT>();
     for (bool contains_null : {false, true}) {
@@ -129,7 +133,7 @@ TEST_F(InListPredicateZoneMapTest, NullAndEmptySets) {
         }
         auto empty_predicate = create_in_list_predicate<PredicateType::IN_LIST>(
                 0, "c", std::make_shared<DataTypeInt32>(), set, false);
-        EXPECT_FALSE(empty_predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 100)));
+        EXPECT_FALSE(may_match(*empty_predicate, make_zone_map<TYPE_INT>(0, 100)));
     }
 }
 
@@ -142,23 +146,30 @@ TEST_F(InListPredicateZoneMapTest, NegativePredicatesRemainConservative) {
             0, "c", std::make_shared<DataTypeInt32>(), set, false);
     auto opposite_in = create_in_list_predicate<PredicateType::IN_LIST>(
             0, "c", std::make_shared<DataTypeInt32>(), set, true);
+    // A zone in the gap between the listed values: the delete form probes the list and keeps the
+    // zone whole, while a query NOT IN skips the probe because kAllMatch would drop nothing.
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch,
+              not_in->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_EQ(ZoneMapFilterResult::kAllMatch,
+              opposite_in->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(11, 29)));
     for (const auto& predicate : {not_in, opposite_in}) {
-        EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-        EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(31, 40)));
-        EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(10, 10)));
+        EXPECT_EQ(ZoneMapFilterResult::kAllMatch,
+                  predicate->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(31, 40)));
+        EXPECT_EQ(ZoneMapFilterResult::kNoMatch,
+                  predicate->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(10, 10)));
     }
 }
 
 TEST_F(InListPredicateZoneMapTest, ExactCheckThreshold) {
     auto predicate = make_in_predicate<TYPE_INT>({10, 30}, std::make_shared<DataTypeInt32>());
     test::set_config(config::in_zonemap_point_check_threshold, 2);
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 29)));
     test::set_config(config::in_zonemap_point_check_threshold, 1);
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(31, 40)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(31, 40)));
     test::set_config(config::in_zonemap_point_check_threshold, 0);
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 9)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_INT>(0, 9)));
 }
 
 TEST_F(InListPredicateZoneMapTest, DenseDomainSetUsesBoundsOnly) {
@@ -168,40 +179,40 @@ TEST_F(InListPredicateZoneMapTest, DenseDomainSetUsesBoundsOnly) {
     }
     auto predicate = create_in_list_predicate<PredicateType::IN_LIST>(
             0, "c", std::make_shared<DataTypeInt16>(), set, false);
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_SMALLINT>(11, 29)));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_SMALLINT>(31, 40)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_SMALLINT>(11, 29)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_SMALLINT>(31, 40)));
 }
 
 TEST_F(InListPredicateZoneMapTest, StringSetsPreserveBinaryOrdering) {
     auto predicate = make_in_predicate<TYPE_STRING>(
             {std::string("a\0a", 3), std::string("a\0z", 3)}, std::make_shared<DataTypeString>());
-    EXPECT_FALSE(predicate->evaluate_and(
-            make_zone_map<TYPE_STRING>(std::string("a\0b", 3), std::string("a\0y", 3))));
-    EXPECT_TRUE(predicate->evaluate_and(
-            make_zone_map<TYPE_STRING>(std::string("a\0a", 3), std::string("a\0a", 3))));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_STRING>(std::string("a\0b", 3),
+                                                                  std::string("a\0y", 3))));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_STRING>(std::string("a\0a", 3),
+                                                                 std::string("a\0a", 3))));
     auto clone = predicate->clone(1);
     predicate.reset();
-    EXPECT_FALSE(clone->evaluate_and(
-            make_zone_map<TYPE_STRING>(std::string("a\0b", 3), std::string("a\0y", 3))));
-    EXPECT_TRUE(clone->evaluate_and(
-            make_zone_map<TYPE_STRING>(std::string("a\0y", 3), std::string("a\0z", 3))));
+    EXPECT_FALSE(may_match(
+            *clone, make_zone_map<TYPE_STRING>(std::string("a\0b", 3), std::string("a\0y", 3))));
+    EXPECT_TRUE(may_match(
+            *clone, make_zone_map<TYPE_STRING>(std::string("a\0y", 3), std::string("a\0z", 3))));
 
     auto dynamic = make_in_predicate<TYPE_STRING>({"", "a", "c", "e", "g", "i", "k", "m", "o"},
                                                   std::make_shared<DataTypeString>());
-    EXPECT_FALSE(dynamic->evaluate_and(make_zone_map<TYPE_STRING>("b", "b")));
-    EXPECT_TRUE(dynamic->evaluate_and(make_zone_map<TYPE_STRING>("", "")));
-    EXPECT_TRUE(dynamic->evaluate_and(make_zone_map<TYPE_STRING>("n", "o")));
+    EXPECT_FALSE(may_match(*dynamic, make_zone_map<TYPE_STRING>("b", "b")));
+    EXPECT_TRUE(may_match(*dynamic, make_zone_map<TYPE_STRING>("", "")));
+    EXPECT_TRUE(may_match(*dynamic, make_zone_map<TYPE_STRING>("n", "o")));
 }
 
 TEST_F(InListPredicateZoneMapTest, DecimalSet) {
     auto predicate = make_in_predicate<TYPE_DECIMAL64>({Decimal64(-1234), Decimal64(5678)},
                                                        std::make_shared<DataTypeDecimal64>(18, 2));
-    EXPECT_FALSE(predicate->evaluate_and(
-            make_zone_map<TYPE_DECIMAL64>(Decimal64(-1000), Decimal64(5000))));
-    EXPECT_TRUE(predicate->evaluate_and(
-            make_zone_map<TYPE_DECIMAL64>(Decimal64(-1234), Decimal64(-1234))));
-    EXPECT_TRUE(predicate->evaluate_and(
-            make_zone_map<TYPE_DECIMAL64>(Decimal64(5000), Decimal64(5678))));
+    EXPECT_FALSE(may_match(*predicate,
+                           make_zone_map<TYPE_DECIMAL64>(Decimal64(-1000), Decimal64(5000))));
+    EXPECT_TRUE(may_match(*predicate,
+                          make_zone_map<TYPE_DECIMAL64>(Decimal64(-1234), Decimal64(-1234))));
+    EXPECT_TRUE(
+            may_match(*predicate, make_zone_map<TYPE_DECIMAL64>(Decimal64(5000), Decimal64(5678))));
 }
 
 TEST_F(InListPredicateZoneMapTest, DatetimeSet) {
@@ -213,34 +224,34 @@ TEST_F(InListPredicateZoneMapTest, DatetimeSet) {
     middle.unchecked_set_time(2024, 1, 1, 0, 0, 0, 500000);
     auto predicate = make_in_predicate<TYPE_DATETIMEV2>({low, high},
                                                         std::make_shared<DataTypeDateTimeV2>(6));
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_DATETIMEV2>(middle, middle)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_DATETIMEV2>(low, low)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_DATETIMEV2>(middle, high)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_DATETIMEV2>(middle, middle)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_DATETIMEV2>(low, low)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_DATETIMEV2>(middle, high)));
 }
 
 TEST_F(InListPredicateZoneMapTest, FloatingPointSet) {
     auto predicate =
             make_in_predicate<TYPE_DOUBLE>({10.0, 30.0}, std::make_shared<DataTypeFloat64>());
-    EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_DOUBLE>(11.0, 29.0)));
-    EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_DOUBLE>(30.0, 30.0)));
+    EXPECT_FALSE(may_match(*predicate, make_zone_map<TYPE_DOUBLE>(11.0, 29.0)));
+    EXPECT_TRUE(may_match(*predicate, make_zone_map<TYPE_DOUBLE>(30.0, 30.0)));
 
     auto with_nan =
             make_in_predicate<TYPE_DOUBLE>({10.0, 30.0, std::numeric_limits<double>::quiet_NaN()},
                                            std::make_shared<DataTypeFloat64>());
     auto zone_map = make_zone_map<TYPE_DOUBLE>(11.0, 29.0);
     zone_map.has_nan = true;
-    EXPECT_TRUE(with_nan->evaluate_and(zone_map));
+    EXPECT_TRUE(may_match(*with_nan, zone_map));
     const auto nan = std::numeric_limits<double>::quiet_NaN();
     auto only_nan = make_in_predicate<TYPE_DOUBLE>({nan}, std::make_shared<DataTypeFloat64>());
-    EXPECT_TRUE(only_nan->evaluate_and(make_zone_map<TYPE_DOUBLE>(nan, nan)));
+    EXPECT_TRUE(may_match(*only_nan, make_zone_map<TYPE_DOUBLE>(nan, nan)));
 
     auto zero = make_in_predicate<TYPE_FLOAT>({-0.0F, 1.0F}, std::make_shared<DataTypeFloat32>());
-    EXPECT_TRUE(zero->evaluate_and(make_zone_map<TYPE_FLOAT>(0.0F, 0.0F)));
+    EXPECT_TRUE(may_match(*zero, make_zone_map<TYPE_FLOAT>(0.0F, 0.0F)));
     const auto inf = std::numeric_limits<double>::infinity();
     auto infinities =
             make_in_predicate<TYPE_DOUBLE>({-inf, inf}, std::make_shared<DataTypeFloat64>());
-    EXPECT_FALSE(infinities->evaluate_and(make_zone_map<TYPE_DOUBLE>(0.0, 0.0)));
-    EXPECT_TRUE(infinities->evaluate_and(make_zone_map<TYPE_DOUBLE>(inf, inf)));
+    EXPECT_FALSE(may_match(*infinities, make_zone_map<TYPE_DOUBLE>(0.0, 0.0)));
+    EXPECT_TRUE(may_match(*infinities, make_zone_map<TYPE_DOUBLE>(inf, inf)));
 }
 
 } // namespace doris

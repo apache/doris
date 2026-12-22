@@ -90,6 +90,21 @@ namespace doris::segment_v2 {
 
 namespace {
 
+// True when a VARIANT subcolumn has a hierarchy conflict in this segment (for example, both a
+// physical scalar leaf `v.b` and nested `v.b.c` exist, so the read plan resolves to TYPE_VARIANT /
+// ReadKind::HIERARCHICAL). The physical leaf reader at `v.b` only describes the scalar rows and
+// misses nested objects, whereas a ConstantColumnReader synthesized for an absent ALTER-added root
+// has no conflict and covers every row.
+bool has_variant_subcolumn_hierarchy_conflict(const TabletColumn& column,
+                                              const DataTypePtr& storage_data_type,
+                                              const ColumnReader* reader) {
+    if (!column.has_path_info() || dynamic_cast<const ConstantColumnReader*>(reader) != nullptr) {
+        return false;
+    }
+    return storage_data_type != nullptr &&
+           remove_nullable(storage_data_type)->get_primitive_type() == PrimitiveType::TYPE_VARIANT;
+}
+
 Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
                                      const StorageReadOptions& read_options,
                                      const VExprContextSPtrs& conjuncts, ZoneMapEvalContext* ctx) {
@@ -134,7 +149,8 @@ Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (reader->has_zone_map()) {
+        if (reader->has_zone_map() &&
+            !has_variant_subcolumn_hierarchy_conflict(*tablet_column, data_type, reader.get())) {
             ZoneMap zone_map;
             RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
             slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
@@ -168,10 +184,16 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (!reader->has_zone_map()) {
-            // For example, a VARIANT root is deliberately written without a zone map. Selecting
-            // the statistics iterator would make next_batch_of_zone_map() fail instead of scanning
-            // the column normally.
+        const auto& column = *schema.column(ordinal);
+        if (!reader->has_zone_map() ||
+            (column.has_path_info() &&
+             has_variant_subcolumn_hierarchy_conflict(
+                     column,
+                     segment->get_data_type_of(column, schema.data_type(ordinal), read_options),
+                     reader.get()))) {
+            // For example, a VARIANT root is deliberately written without a zone map, and a
+            // hierarchical VARIANT subpath cannot be answered from its scalar leaf zone map alone.
+            // Selecting the statistics iterator would either fail or miss nested rows.
             *usable = false;
             return Status::OK();
         }
@@ -429,10 +451,16 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
     RETURN_IF_ERROR(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
 
     read_options.stats->total_segment_number++;
+    // Predicates the segment zone map proves true for every row here. They are dropped from the
+    // read options further down, once the iterator exists.
+    std::set<const ColumnPredicate*> always_true_predicates;
+
     // trying to prune the current segment by segment-level zone map
     for (const auto& entry : read_options.col_id_to_predicates) {
         // col_id_to_predicates is keyed by read-schema ordinal.
         int32_t column_id = entry.first;
+        // Every predicate on this column, ANDed together.
+        const auto& col_predicates = entry.second;
         const TabletColumn& col = *schema->column(column_id);
         std::shared_ptr<ColumnReader> reader;
         Status st = get_column_reader_for_pruning(col, read_options, &reader);
@@ -446,28 +474,59 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         if (!reader->has_zone_map()) {
             continue;
         }
-        if (read_options.col_id_to_predicates.contains(column_id) &&
-            can_apply_predicate_safely(column_id, *schema,
-                                       read_options.target_cast_type_for_variants, read_options)) {
-            bool matched = true;
-            RETURN_IF_ERROR(reader->match_condition(entry.second.get(), &matched));
-            if (!matched) {
-                // any condition not satisfied, return.
-                *iter = std::make_unique<EmptySegmentIterator>(*schema);
-                read_options.stats->filtered_segment_number++;
-                read_options.stats->rows_stats_filtered += num_rows();
-                return Status::OK();
+        // A read-time system column is represented by a request-scoped constant reader. Its
+        // zonemap is valid for pruning, but the value is not persisted evidence for dropping the
+        // predicate from later row-level evaluation.
+        const bool is_read_time_constant =
+                dynamic_cast<ConstantColumnReader*>(reader.get()) != nullptr &&
+                (col.name() == VERSION_COL || col.name() == CHANGELOG_TSO_COL ||
+                 col.name() == COMMIT_TSO_COL);
+        const bool can_drop_predicate = !is_read_time_constant &&
+                                        read_options.io_ctx.reader_type == ReaderType::READER_QUERY;
+        if (!can_apply_predicate_safely(column_id, *schema,
+                                        read_options.target_cast_type_for_variants, read_options)) {
+            continue;
+        }
+        if (col.has_path_info() &&
+            has_variant_subcolumn_hierarchy_conflict(
+                    col, get_data_type_of(col, schema->data_type(column_id), read_options),
+                    reader.get())) {
+            continue;
+        }
+
+        ZoneMap zone_map;
+        RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
+        if (col_predicates->evaluate_zonemap_filter(zone_map) == ZoneMapFilterResult::kNoMatch) {
+            // any condition not satisfied, return.
+            *iter = std::make_unique<EmptySegmentIterator>(*schema);
+            read_options.stats->filtered_segment_number++;
+            read_options.stats->rows_stats_filtered += num_rows();
+            return Status::OK();
+        }
+        // The group above answers for the column as a whole. Dropping needs to know which single
+        // predicate the zone map proves redundant, which only a per-predicate answer can tell.
+        if (can_drop_predicate) {
+            for (const auto& predicate : read_options.column_predicates) {
+                if (predicate->column_id() == column_id &&
+                    predicate->evaluate_zonemap_filter(zone_map) ==
+                            ZoneMapFilterResult::kAllMatch) {
+                    always_true_predicates.insert(predicate.get());
+                }
             }
         }
     }
+
+    // Marks the pushed-down conjuncts the segment zone map proves true for every row. They are
+    // dropped from the read options further down, together with the always-true predicates.
+    std::vector<bool> always_true_conjuncts;
 
     if (expr_zonemap::is_expr_zonemap_filter_enabled(read_options.runtime_state) &&
         !read_options.common_expr_ctxs_push_down.empty()) {
         ZoneMapEvalContext ctx;
         RETURN_IF_ERROR(build_segment_zonemap_context(
                 this, *schema, read_options, read_options.common_expr_ctxs_push_down, &ctx));
-        const auto result =
-                VExprContext::evaluate_zonemap_filter(read_options.common_expr_ctxs_push_down, ctx);
+        const auto result = VExprContext::evaluate_zonemap_filter(
+                read_options.common_expr_ctxs_push_down, ctx, &always_true_conjuncts);
         ctx.stats.accumulate_to(read_options.stats);
         if (result == ZoneMapFilterResult::kNoMatch) {
             *iter = std::make_unique<EmptySegmentIterator>(*schema);
@@ -500,30 +559,21 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         *iter = std::make_unique<SegmentIterator>(this->shared_from_this(), schema, read_options);
     }
 
-    // TODO: Valid the opt not only in ReaderType::READER_QUERY
-    if (read_options.io_ctx.reader_type == ReaderType::READER_QUERY &&
-        !read_options.column_predicates.empty()) {
-        auto pruned_predicates = read_options.column_predicates;
-        auto pruned = false;
-        for (auto& it : _column_reader_cache->get_available_readers(false)) {
-            const auto uid = it.first;
-            // Column readers are keyed by UID; predicates use read schema ordinals.
-            const auto ordinal = schema->ordinal_by_uid(uid);
-            if (ordinal < 0) {
-                continue;
-            }
-            bool tmp_pruned = false;
-            RETURN_IF_ERROR(it.second->prune_predicates_by_zone_map(pruned_predicates, ordinal,
-                                                                    &tmp_pruned));
-            pruned |= tmp_pruned;
-        }
-
-        if (pruned) {
-            auto options_with_pruned_predicates = read_options;
-            options_with_pruned_predicates.column_predicates = pruned_predicates;
+    const bool has_always_true_conjunct = std::ranges::any_of(
+            always_true_conjuncts, [](bool always_true) { return always_true; });
+    if (!always_true_predicates.empty() || has_always_true_conjunct) {
+        auto options_with_pruned_predicates = read_options;
+        if (!always_true_predicates.empty()) {
+            auto& pruned_predicates = options_with_pruned_predicates.column_predicates;
+            pruned_predicates.erase(
+                    std::remove_if(pruned_predicates.begin(), pruned_predicates.end(),
+                                   [&](const std::shared_ptr<ColumnPredicate>& pred) {
+                                       return always_true_predicates.contains(pred.get());
+                                   }),
+                    pruned_predicates.end());
             //because column_predicates is changed, we need to rebuild col_id_to_predicates so that inverted index will not go through it.
             options_with_pruned_predicates.col_id_to_predicates.clear();
-            for (auto pred : options_with_pruned_predicates.column_predicates) {
+            for (auto pred : pruned_predicates) {
                 if (!options_with_pruned_predicates.col_id_to_predicates.contains(
                             pred->column_id())) {
                     options_with_pruned_predicates.col_id_to_predicates.insert(
@@ -532,18 +582,38 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
                 options_with_pruned_predicates.col_id_to_predicates[pred->column_id()]
                         ->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
             }
+            // A virtual column is computed from its input columns in the block, and FE leaves those
+            // inputs out of output_column_unique_ids. Skipping their read would compute the virtual
+            // column from defaults, e.g. `SELECT c MATCH_ANY 'x' ... WHERE c IS NOT NULL` without
+            // an index on c.
+            std::set<int> virtual_column_inputs;
+            for (const auto& [_, expr_ctx] : read_options.virtual_column_exprs) {
+                expr_ctx->root()->collect_slot_column_ids(virtual_column_inputs);
+            }
             for (const auto& pred : read_options.column_predicates) {
                 const auto pred_cid = pred->column_id();
                 // Key columns may still be required by key range seeks even if the segment zone
                 // map proves their predicates always true. Only mark non-key columns as safe for
                 // the no-need-read path.
                 if (!schema->column(pred_cid)->is_key() &&
+                    !virtual_column_inputs.contains(cast_set<int>(pred_cid)) &&
                     !options_with_pruned_predicates.col_id_to_predicates.contains(pred_cid)) {
                     options_with_pruned_predicates.zonemap_always_true_pred_cols.insert(pred_cid);
                 }
             }
-            return iter->get()->init(options_with_pruned_predicates);
         }
+        if (has_always_true_conjunct) {
+            auto& conjuncts = options_with_pruned_predicates.common_expr_ctxs_push_down;
+            VExprContextSPtrs kept_conjuncts;
+            kept_conjuncts.reserve(conjuncts.size());
+            for (size_t i = 0; i < conjuncts.size(); ++i) {
+                if (!always_true_conjuncts[i]) {
+                    kept_conjuncts.emplace_back(conjuncts[i]);
+                }
+            }
+            conjuncts = std::move(kept_conjuncts);
+        }
+        return iter->get()->init(options_with_pruned_predicates);
     }
     return iter->get()->init(read_options);
 }
