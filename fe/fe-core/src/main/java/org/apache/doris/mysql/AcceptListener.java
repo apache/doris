@@ -74,6 +74,8 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             String[] parts = network.split("/", 2);
             String address = parts[0];
             try {
+                // CIDR matching uses address bytes, so it cannot enforce a link-local zone restriction.
+                Preconditions.checkArgument(address.indexOf('%') < 0, "IPv6 zone identifiers are not supported");
                 Preconditions.checkArgument(InetAddresses.isInetAddress(address), "Expected a literal IP address");
                 if (InetAddresses.isMappedIPv4Address(address)) {
                     int prefix = parts.length == 2 ? Integer.parseInt(parts[1]) : 128;

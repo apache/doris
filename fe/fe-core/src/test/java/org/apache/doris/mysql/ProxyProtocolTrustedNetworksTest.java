@@ -102,6 +102,27 @@ class ProxyProtocolTrustedNetworksTest {
     }
 
     @Test
+    void acceptsUnscopedIpv6Network() throws Exception {
+        Config.proxy_protocol_networks = "2001:db8::/32";
+        try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
+            Assertions.assertTrue(handleConnection("2001:db8::7", HEADER).isProxiedConnection());
+            Assertions.assertFalse(handleConnection("2001:db9::7", HEADER).isProxiedConnection());
+            Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
+            mysql.verify(() -> MysqlProto.negotiate(context));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fe80::1%1", "fe80::1%1/64"})
+    void rejectsScopedIpv6AllowlistEntries(String network) {
+        Config.proxy_protocol_networks = network;
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> new AcceptListener(scheduler));
+        Assertions.assertTrue(error.getMessage().contains("proxy_protocol_networks"));
+        Assertions.assertTrue(error.getCause().getMessage().contains("zone identifier"));
+    }
+
+    @Test
     void mappedIpv6SubnetMatchesOnlyItsIpv4Range() throws Exception {
         Config.proxy_protocol_networks = "::ffff:198.51.100.0/120";
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
