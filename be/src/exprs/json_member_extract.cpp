@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exprs/json_string_extract.h"
+#include "exprs/json_member_extract.h"
 
 #include <optional>
 #include <string>
@@ -38,12 +38,15 @@
 namespace doris {
 namespace {
 
+enum class MemberOutput { STRING, JSONB };
+
 // Only the first occurrence of the requested top-level key is visible to ObjectVal::find.
 // Borrow decoded strings from simdjson until the row has been completely validated. For
 // other types, encode just the matched subtree so the normal JSON formatter handles it.
-class StringFieldWriter {
+template <MemberOutput Output>
+class JsonMemberWriter {
 public:
-    explicit StringFieldWriter(std::string_view key) : _key(key) {}
+    explicit JsonMemberWriter(std::string_view key) : _key(key) {}
 
     void reset() {
         _depth = 0;
@@ -76,24 +79,27 @@ public:
     }
 
     bool writeNull() {
-        // A matched JSON null casts to SQL NULL. Nested nulls stay in the encoded value.
-        return !_capture || _depth == 1 || _value.writeNull();
+        // Only the final STRING result can map JSON null directly to SQL NULL.
+        return !_capture || (Output == MemberOutput::STRING && _depth == 1) || _value.writeNull();
     }
     bool writeStartString() {
-        if (_capture && _depth == 1) {
+        if (Output == MemberOutput::STRING && _capture && _depth == 1) {
             _string.emplace("");
             return true;
         }
         return !_capture || _value.writeStartString();
     }
     bool writeString(const char* data, size_t len) {
-        if (_capture && _depth == 1) {
+        if (Output == MemberOutput::STRING && _capture && _depth == 1) {
             _string.emplace(data, len);
             return true;
         }
         return !_capture || _value.writeString(data, len);
     }
-    bool writeEndString() { return !_capture || _depth == 1 || _value.writeEndString(); }
+    bool writeEndString() {
+        return !_capture || (Output == MemberOutput::STRING && _depth == 1) ||
+               _value.writeEndString();
+    }
 
     bool writeBool(bool v) { return !_capture || _value.writeBool(v); }
     bool writeInt8(int8_t v) { return !_capture || _value.writeInt8(v); }
@@ -104,16 +110,22 @@ public:
     bool writeDouble(double v) { return !_capture || _value.writeDouble(v); }
 
     bool append_if_present(ColumnString& out) {
-        if (_string) {
-            out.insert_data(_string->data(), _string->size());
-            return true;
+        if constexpr (Output == MemberOutput::STRING) {
+            if (_string) {
+                out.insert_data(_string->data(), _string->size());
+                return true;
+            }
         }
         auto* encoded = _value.getOutput();
         if (encoded->getSize() == 0) {
             return false;
         }
-        out.insert_value(
-                JsonbToJson::jsonb_to_json_string(encoded->getBuffer(), encoded->getSize()));
+        if constexpr (Output == MemberOutput::JSONB) {
+            out.insert_data(encoded->getBuffer(), encoded->getSize());
+        } else {
+            out.insert_value(
+                    JsonbToJson::jsonb_to_json_string(encoded->getBuffer(), encoded->getSize()));
+        }
         return true;
     }
 
@@ -126,9 +138,42 @@ private:
     bool _capture = false;
 };
 
+template <MemberOutput Output>
+Status extract_member(const ColumnPtr& input, std::string_view key, size_t count,
+                      ColumnPtr& result) {
+    auto strings = ColumnString::create();
+    auto nulls = ColumnUInt8::create(count, 0);
+    strings->get_offsets().reserve(count);
+    JsonMemberWriter<Output> writer(key);
+    simdjson::ondemand::parser parser;
+    for (size_t i = 0; i < count; ++i) {
+        if (!input->is_null_at(i)) {
+            const auto json = input->get_data_at(i);
+            // Conservative bound on encoded size: the widest scalar is 17 bytes, each
+            // container/string header is 5 and decoded text never expands beyond its input.
+            if (json.size > JsonBinaryValue::MAX_LENGTH / 32) {
+                return Status::OK();
+            }
+            Status st = JsonbParser::parse(json.data, json.size, writer, parser);
+            if (!st.ok() && !st.is<ErrorCode::INVALID_ARGUMENT>()) {
+                return st;
+            }
+            // Non-strict CAST maps an invalid document to NULL, even if the requested
+            // member came before the error. Never append a partial result.
+            if (st.ok() && writer.append_if_present(*strings)) {
+                continue;
+            }
+        }
+        strings->insert_default();
+        nulls->get_data()[i] = 1;
+    }
+    result = ColumnNullable::create(std::move(strings), std::move(nulls));
+    return Status::OK();
+}
+
 } // namespace
 
-Status try_extract_json_string(const VExpr& cast, VExprContext* context, const Block* block,
+Status try_extract_json_member(const VExpr& cast, VExprContext* context, const Block* block,
                                size_t count, ColumnPtr& result) {
     // Match once per batch on the actual, possibly file-local, tree. A shared JSONB slot
     // must continue to use the existing projection, without reparsing its source.
@@ -136,6 +181,20 @@ Status try_extract_json_string(const VExpr& cast, VExprContext* context, const B
     if (!extract.is_nullable() || extract.fn().binary_type != TFunctionBinaryType::BUILTIN ||
         extract.fn().name.function_name != "jsonb_extract" || extract.get_num_children() != 2 ||
         extract.data_type()->get_primitive_type() != TYPE_JSONB) {
+        return Status::OK();
+    }
+    if (!cast.is_nullable()) {
+        return Status::OK();
+    }
+    switch (cast.result_type()) {
+    case TYPE_STRING:
+    case TYPE_INT:
+    case TYPE_BIGINT:
+    case TYPE_DOUBLE:
+    case TYPE_BOOLEAN:
+    case TYPE_LARGEINT:
+        break;
+    default:
         return Status::OK();
     }
     const auto& inner = *extract.children()[0];
@@ -180,33 +239,9 @@ Status try_extract_json_string(const VExpr& cast, VExprContext* context, const B
     if (is_column_const(*input)) {
         return Status::OK();
     }
-    auto strings = ColumnString::create();
-    auto nulls = ColumnUInt8::create(count, 0);
-    strings->get_offsets().reserve(count);
-    StringFieldWriter writer(key);
-    simdjson::ondemand::parser parser;
-    for (size_t i = 0; i < count; ++i) {
-        if (!input->is_null_at(i)) {
-            const auto json = input->get_data_at(i);
-            // Conservative bound on encoded size: the widest scalar is 17 bytes, each
-            // container/string header is 5 and decoded text never expands beyond its input.
-            if (json.size > JsonBinaryValue::MAX_LENGTH / 32) {
-                return Status::OK();
-            }
-            auto st = JsonbParser::parse(json.data, json.size, writer, parser);
-            if (!st.ok() && !st.is<ErrorCode::INVALID_ARGUMENT>()) {
-                return st;
-            }
-            // Non-strict CAST maps an invalid document to NULL, even if the requested
-            // string came before the error. Never append a partial result.
-            if (st.ok() && writer.append_if_present(*strings)) {
-                continue;
-            }
-        }
-        strings->insert_default();
-        nulls->get_data()[i] = 1;
+    if (cast.result_type() == TYPE_STRING) {
+        return extract_member<MemberOutput::STRING>(input, key, count, result);
     }
-    result = ColumnNullable::create(std::move(strings), std::move(nulls));
-    return Status::OK();
+    return extract_member<MemberOutput::JSONB>(input, key, count, result);
 }
 } // namespace doris

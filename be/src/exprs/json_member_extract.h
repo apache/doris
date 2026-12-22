@@ -25,7 +25,9 @@ class VExpr;
 class VExprContext;
 class Block;
 
+// For STRING, return the final column. For numeric and boolean targets, return the
+// selected JSONB values as input to the existing outer cast.
 // Leave result empty to execute the original expression tree for the entire batch.
-Status try_extract_json_string(const VExpr& cast, VExprContext* context, const Block* block,
+Status try_extract_json_member(const VExpr& cast, VExprContext* context, const Block* block,
                                size_t count, ColumnPtr& result);
 } // namespace doris

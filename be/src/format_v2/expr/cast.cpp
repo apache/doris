@@ -29,7 +29,7 @@
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "exprs/function/cast/cast_base.h"
-#include "exprs/json_string_extract.h"
+#include "exprs/json_member_extract.h"
 #include "exprs/vexpr_context.h"
 
 namespace doris::format {
@@ -96,19 +96,20 @@ Status Cast::_do_execute(VExprContext* context, const Block* block, const Select
         return Status::OK();
     }
 
-    if (!selector && _data_type->get_primitive_type() == TYPE_STRING && _data_type->is_nullable() &&
-        _children[0]->node_type() == TExprNodeType::FUNCTION_CALL &&
+    ColumnPtr input_column;
+    if (!selector && _children[0]->node_type() == TExprNodeType::FUNCTION_CALL &&
         typeid(*this) == typeid(Cast)) {
-        ColumnPtr direct;
-        RETURN_IF_ERROR(try_extract_json_string(*this, context, block, count, direct));
-        if (direct) {
-            result_column = std::move(direct);
+        RETURN_IF_ERROR(try_extract_json_member(*this, context, block, count, input_column));
+        if (input_column && _data_type->get_primitive_type() == TYPE_STRING) {
+            result_column = std::move(input_column);
             return result_column->column_self_check();
         }
     }
 
-    ColumnPtr input_column;
-    RETURN_IF_ERROR(_children[0]->execute_column(context, block, selector, count, input_column));
+    if (!input_column) {
+        RETURN_IF_ERROR(
+                _children[0]->execute_column(context, block, selector, count, input_column));
+    }
     ColumnWithTypeAndName source {input_column, _children[0]->execute_type(block),
                                   _children[0]->expr_name()};
     ColumnWithTypeAndName target {nullptr, _data_type, _expr_name};

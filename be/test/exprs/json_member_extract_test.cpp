@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "exprs/json_string_extract.h"
+#include "exprs/json_member_extract.h"
 
 #include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
@@ -27,6 +27,7 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "exprs/vcast_expr.h"
@@ -42,8 +43,9 @@
 namespace doris {
 namespace {
 
-VExprSPtr json_string_expr(const std::string& path, bool file_local,
-                           const std::string& function = "jsonb_extract", bool strict = false) {
+VExprSPtr json_member_expr(const std::string& path, bool file_local,
+                           const std::string& function = "jsonb_extract", bool strict = false,
+                           DataTypePtr target = std::make_shared<DataTypeString>()) {
     DataTypePtr text = std::make_shared<DataTypeString>();
     auto json = std::make_shared<DataTypeJsonb>();
     auto cast = [file_local](const DataTypePtr& type, VExprSPtr child, bool is_strict) {
@@ -79,7 +81,7 @@ VExprSPtr json_string_expr(const std::string& path, bool file_local,
     auto slot = VSlotRef::create_shared(0, 0, -1, make_nullable(text), "doc");
     extract->add_child(cast(json, slot, strict));
     extract->add_child(VLiteral::create_shared(text, Field::create_field<TYPE_STRING>(path)));
-    return cast(text, extract, false);
+    return cast(target, extract, false);
 }
 
 Block json_text_block(const std::vector<std::string>& docs) {
@@ -92,7 +94,7 @@ Block json_text_block(const std::vector<std::string>& docs) {
     return Block {{std::move(input), type, "doc"}};
 }
 
-TEST(JsonStringExtractTest, MatchesJsonbForMixedRows) {
+TEST(JsonMemberExtractTest, MatchesJsonbForMixedRows) {
     auto nested = [](size_t depth) {
         return R"({"k":"ok","tail":)" + std::string(depth, '[') + "0" + std::string(depth, ']') +
                "}";
@@ -119,12 +121,12 @@ TEST(JsonStringExtractTest, MatchesJsonbForMixedRows) {
                                   R"({"k":"after errors"})"});
     RuntimeState state;
     for (bool file_local : {false, true}) {
-        auto expr = json_string_expr("$.k", file_local);
+        auto expr = json_member_expr("$.k", file_local);
         VExprContext ctx(expr);
         ASSERT_TRUE(ctx.prepare(&state, RowDescriptor()).ok());
         ASSERT_TRUE(ctx.open(&state).ok());
         ColumnPtr direct;
-        ASSERT_TRUE(try_extract_json_string(*expr, &ctx, &block, block.rows(), direct).ok());
+        ASSERT_TRUE(try_extract_json_member(*expr, &ctx, &block, block.rows(), direct).ok());
         ASSERT_TRUE(direct);
         EXPECT_EQ(direct->get_data_at(0).to_string(), "first");
         EXPECT_TRUE(direct->is_null_at(1));
@@ -135,7 +137,7 @@ TEST(JsonStringExtractTest, MatchesJsonbForMixedRows) {
         EXPECT_TRUE(direct->is_null_at(6));
 
         // The registered alias runs the same JSONB function through the unfused casts.
-        auto reference = json_string_expr("$.k", file_local, "json_extract");
+        auto reference = json_member_expr("$.k", file_local, "json_extract");
         VExprContext ref_ctx(reference);
         ASSERT_TRUE(ref_ctx.prepare(&state, RowDescriptor()).ok());
         ASSERT_TRUE(ref_ctx.open(&state).ok());
@@ -151,33 +153,112 @@ TEST(JsonStringExtractTest, MatchesJsonbForMixedRows) {
     }
 }
 
-TEST(JsonStringExtractTest, DoesNotModifyEscapedPathAcrossBatches) {
+TEST(JsonMemberExtractTest, ReusesOuterCastForTypedMembers) {
+    auto block = json_text_block({R"({"k":1,"k":2})",
+                                  R"({"k":null,"k":42})",
+                                  R"({"other":1})",
+                                  R"({"k":1,"tail":01})",
+                                  R"({"k":-42})",
+                                  R"({"k":true})",
+                                  R"({"k":false})",
+                                  R"({"k":"true"})",
+                                  R"({"k":"-123"})",
+                                  R"({"k":"1.5"})",
+                                  R"({"k":"bad"})",
+                                  R"({"k":""})",
+                                  R"({"k":"\u0031"})",
+                                  R"({"k":1.25})",
+                                  R"({"k":-3.5e2})",
+                                  R"({"k":2147483648})",
+                                  R"({"k":-2147483649})",
+                                  R"({"k":9223372036854775808})",
+                                  R"({"k":170141183460469231731687303715884105727})",
+                                  R"({"k":-170141183460469231731687303715884105728})",
+                                  R"({"k":170141183460469231731687303715884105728})",
+                                  R"({"k":[null,1]})",
+                                  R"({"k":{"k":true}})",
+                                  "bad",
+                                  R"({"k":0})"});
+    RuntimeState state;
+    const std::vector<DataTypePtr> types {
+            std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt64>(),
+            std::make_shared<DataTypeFloat64>(), std::make_shared<DataTypeBool>(),
+            std::make_shared<DataTypeInt128>()};
+    for (const auto& type : types) {
+        SCOPED_TRACE(type->get_name());
+        for (bool file_local : {false, true}) {
+            SCOPED_TRACE(file_local);
+            auto expr = json_member_expr("$.k", file_local, "jsonb_extract", false, type);
+            auto ref = json_member_expr("$.k", file_local, "json_extract", false, type);
+            VExprContext ctx(expr);
+            VExprContext ref_ctx(ref);
+            for (auto* c : {&ctx, &ref_ctx}) {
+                ASSERT_TRUE(c->prepare(&state, RowDescriptor()).ok());
+                ASSERT_TRUE(c->open(&state).ok());
+            }
+            ColumnPtr selected;
+            ASSERT_TRUE(try_extract_json_member(*expr, &ctx, &block, block.rows(), selected).ok());
+            ASSERT_TRUE(selected);
+            // JSON null stays encoded until CAST. Missing and invalid documents are SQL NULL.
+            EXPECT_FALSE(selected->is_null_at(1));
+            EXPECT_TRUE(selected->is_null_at(2));
+            EXPECT_TRUE(selected->is_null_at(3));
+            ColumnPtr expected;
+            ASSERT_TRUE(
+                    try_extract_json_member(*ref, &ref_ctx, &block, block.rows(), expected).ok());
+            ASSERT_FALSE(expected);
+            ASSERT_TRUE(
+                    ref->execute_column(&ref_ctx, &block, nullptr, block.rows(), expected).ok());
+            ColumnPtr actual;
+            ASSERT_TRUE(expr->execute_column(&ctx, &block, nullptr, block.rows(), actual).ok());
+            ASSERT_FALSE(actual->is_null_at(0));
+            for (size_t i = 0; i < block.rows(); ++i) {
+                EXPECT_EQ(actual->compare_at(i, i, *expected, 1), 0) << i;
+            }
+        }
+    }
+}
+
+TEST(JsonMemberExtractTest, LeavesUnsupportedTargetToOriginalCast) {
+    RuntimeState state;
+    auto block = json_text_block({R"({"k":1})"});
+    auto expr = json_member_expr("$.k", false, "jsonb_extract", false,
+                                 std::make_shared<DataTypeFloat32>());
+    VExprContext ctx(expr);
+    ASSERT_TRUE(ctx.prepare(&state, RowDescriptor()).ok());
+    ASSERT_TRUE(ctx.open(&state).ok());
+    ColumnPtr result;
+    ASSERT_TRUE(try_extract_json_member(*expr, &ctx, &block, block.rows(), result).ok());
+    EXPECT_FALSE(result);
+}
+
+TEST(JsonMemberExtractTest, DoesNotModifyEscapedPathAcrossBatches) {
     RuntimeState state;
     auto block = json_text_block({R"({"a\tb":"tab"})"});
-    auto expr = json_string_expr(R"($.a\tb)", false);
+    auto expr = json_member_expr(R"($.a\tb)", false);
     VExprContext ctx(expr);
     ASSERT_TRUE(ctx.prepare(&state, RowDescriptor()).ok());
     ASSERT_TRUE(ctx.open(&state).ok());
     for (int i = 0; i < 2; ++i) {
         ColumnPtr result;
-        ASSERT_TRUE(try_extract_json_string(*expr, &ctx, &block, block.rows(), result).ok());
+        ASSERT_TRUE(try_extract_json_member(*expr, &ctx, &block, block.rows(), result).ok());
         ASSERT_TRUE(result);
         ASSERT_FALSE(result->is_null_at(0));
         EXPECT_EQ(result->get_data_at(0).to_string(), "tab");
     }
 }
 
-TEST(JsonStringExtractTest, PreservesGeneralPathsAndStrictErrors) {
+TEST(JsonMemberExtractTest, PreservesGeneralPathsAndStrictErrors) {
     RuntimeState state;
     auto block = json_text_block({R"({"k":{"x":"value"}})", "bad"});
     for (const std::string path : {"$.k.x", "$.*", "$[0]", "$", "$.k"}) {
         const bool strict = path == "$.k";
-        auto expr = json_string_expr(path, false, "jsonb_extract", strict);
+        auto expr = json_member_expr(path, false, "jsonb_extract", strict);
         VExprContext ctx(expr);
         ASSERT_TRUE(ctx.prepare(&state, RowDescriptor()).ok());
         ASSERT_TRUE(ctx.open(&state).ok());
         ColumnPtr result;
-        ASSERT_TRUE(try_extract_json_string(*expr, &ctx, &block, block.rows(), result).ok());
+        ASSERT_TRUE(try_extract_json_member(*expr, &ctx, &block, block.rows(), result).ok());
         EXPECT_FALSE(result);
         auto st = expr->execute_column(&ctx, &block, nullptr, block.rows(), result);
         if (strict) {
