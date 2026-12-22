@@ -38,24 +38,17 @@ public class AIProperties extends BaseProperties {
     public static final String API_KEY = "ai.api_key";
     public static final String EMBED_API_KEY = "ai.embed.api_key";
     public static final String MULTIMODAL_EMBED_API_KEY = "ai.embed.mm.api_key";
-    public static final String TEMPERATURE = "ai.temperature";
-    public static final String MAX_TOKEN = "ai.max_token";
     public static final String MAX_RETRIES = "ai.max_retries";
     public static final String RETRY_DELAY_SECOND = "ai.retry_delay_second";
     public static final String ANTHROPIC_VERSION = "ai.anthropic_version";
-    public static final String DIMENSIONS = "ai.dimensions";
-    public static final String EFFORT = "ai.effort";
 
     public static final String ENABLE_STRUCTURED_OUTPUT = "ai.enable_structured_output";
 
     // default_val
     public static final String DEFAULT_ENABLE_STRUCTURED_OUTPUT = "true";
-    public static final String DEFAULT_TEMPERATURE = "-1";
-    public static final String DEFAULT_MAX_TOKEN = "-1";
     public static final String DEFAULT_MAX_RETRIES = "3";
     public static final String DEFAULT_RETRY_DELAY_SECOND = "1";
     public static final String DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
-    public static final String DEFAULT_DIMENSIONS = "-1";
 
     public static final String VALIDITY_CHECK = "ai.validity_check";
 

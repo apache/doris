@@ -21,6 +21,7 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
 #include "core/column/column_string.h"
@@ -31,6 +32,7 @@
 #include "exprs/function/ai/ai_request_executor.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
+#include "util/jsonb_utils.h"
 #include "util/string_util.h"
 #include "util/time.h"
 
@@ -57,6 +59,7 @@ public:
         _ai_adapter = rhs._ai_adapter;
         _ai_config = rhs._ai_config;
         _task = rhs._task;
+        _option = rhs._option;
 
         size_t delta_size = (inited ? SEPARATOR_SIZE : 0) + rhs.data.size();
         handle_overflow(delta_size);
@@ -75,6 +78,11 @@ public:
         buf.write_binary(_task);
 
         _ai_config.serialize(buf);
+        if (!_option.empty()) {
+            // Older states optionally end with effort. Keep its slot before option.
+            buf.write_binary(std::string {});
+            buf.write_binary(_option);
+        }
     }
 
     void read(BufferReadable& buf) {
@@ -83,6 +91,10 @@ public:
         buf.read_binary(_task);
 
         _ai_config.deserialize(buf);
+        _option.clear();
+        if (buf.has_remaining()) {
+            buf.read_binary(_option);
+        }
         _ai_adapter = AIAdapterFactory::create_adapter(_ai_config.provider_type);
         _ai_adapter->init(_ai_config);
     }
@@ -91,6 +103,7 @@ public:
         data.clear();
         inited = false;
         _task.clear();
+        _option.clear();
         _ai_adapter.reset();
         _ai_config = {};
     }
@@ -117,8 +130,13 @@ public:
 
         std::string request_body, response;
 
-        THROW_IF_ERROR(
-                _ai_adapter->build_request_payload(inputs, system_prompt.c_str(), request_body));
+        rapidjson::Document option;
+        if (!_option.empty()) {
+            parse_option(option);
+        }
+        THROW_IF_ERROR(_ai_adapter->build_request_payload(inputs, system_prompt.c_str(),
+                                                          request_body, false,
+                                                          _option.empty() ? nullptr : &option));
         THROW_IF_ERROR(send_request_to_ai(request_body, response));
         const auto& statistics = _request_executor->statistics();
         const auto parse_start = statistics ? MonotonicNanos() : 0;
@@ -136,9 +154,15 @@ public:
     }
 
     // init task and ai related parameters
-    void prepare(StringRef resource_name_ref, StringRef task_ref) {
+    void prepare(StringRef resource_name_ref, StringRef task_ref,
+                 std::optional<std::string> option = std::nullopt) {
         if (!inited) {
             _task = task_ref.to_string();
+            if (option) {
+                _option = std::move(*option);
+                rapidjson::Document parsed;
+                parse_option(parsed);
+            }
 
             std::string resource_name = resource_name_ref.to_string();
             const std::shared_ptr<std::map<std::string, TAIResource>>& ai_resources =
@@ -171,6 +195,13 @@ public:
 #endif
 
 private:
+    void parse_option(rapidjson::Document& option) const {
+        option.Parse(_option.data(), _option.size());
+        if (option.HasParseError() || !option.IsObject()) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "ai_agg option must be a JSON object");
+        }
+    }
+
     Status send_request_to_ai(const std::string& request_body, std::string& response) const {
         // Real providers still use HTTP in BE_TEST; only explicit mocks bypass it.
 #ifdef BE_TEST
@@ -250,6 +281,7 @@ private:
     AIResource _ai_config;
     std::shared_ptr<AIAdapter> _ai_adapter;
     std::string _task;
+    std::string _option;
 };
 
 class AggregateFunctionAIAgg final
@@ -292,14 +324,9 @@ public:
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena&) const override {
-        if (const auto& statistics = _request_executor->statistics()) {
-            statistics->record_input(1, 0);
+        if (!prepare_input(place, columns, 1)) {
+            return;
         }
-        data(place).prepare(
-                assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(*columns[0])
-                        .get_data_at(0),
-                assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(*columns[2])
-                        .get_data_at(0));
 
         data(place).add(assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(*columns[1])
                                 .get_data_at(row_num));
@@ -307,15 +334,8 @@ public:
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
-        if (const auto& statistics = _request_executor->statistics()) {
-            statistics->record_input(batch_size, 0);
-        }
-        if (!data(place).inited) {
-            data(place).prepare(
-                    assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(*columns[0])
-                            .get_data_at(0),
-                    assert_cast<const ColumnString&, TypeCheckOnRelease::DISABLE>(*columns[2])
-                            .get_data_at(0));
+        if (!prepare_input(place, columns, batch_size)) {
+            return;
         }
 
         const auto& data_column =
@@ -329,6 +349,9 @@ public:
         this->template check_argument_column_type<ColumnString>(columns[0]);
         this->template check_argument_column_type<ColumnString>(columns[1]);
         this->template check_argument_column_type<ColumnString>(columns[2]);
+        if (argument_types.size() == 4) {
+            this->template check_argument_column_type<ColumnString>(columns[3]);
+        }
     }
 
     void reset(AggregateDataPtr place) const override {
@@ -354,7 +377,6 @@ public:
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         std::string result = data(place)._execute_task();
-        DCHECK(!result.empty()) << "AI returns an empty result";
         assert_cast<ColumnString&, TypeCheckOnRelease::DISABLE>(to).insert_data(result.data(),
                                                                                 result.size());
     }
@@ -365,6 +387,32 @@ public:
     }
 
 private:
+    bool prepare_input(AggregateDataPtr place, const IColumn** columns, size_t rows) const {
+        if (rows == 0) {
+            return false;
+        }
+        const IColumn* option = argument_types.size() == 4 ? columns[3] : nullptr;
+        if (option && option->is_null_at(0)) {
+            record_null_input(rows);
+            return false;
+        }
+        if (const auto& statistics = _request_executor->statistics()) {
+            statistics->record_input(rows, 0);
+        }
+        if (!data(place).inited) {
+            std::optional<std::string> json;
+            if (option) {
+                auto value = option->get_data_at(0);
+                json = argument_types[3]->get_primitive_type() == TYPE_JSONB
+                               ? JsonbToJson::jsonb_to_json_string(value.data, value.size)
+                               : value.to_string();
+            }
+            data(place).prepare(columns[0]->get_data_at(0), columns[2]->get_data_at(0),
+                                std::move(json));
+        }
+        return true;
+    }
+
     QueryContext* _ctx = nullptr;
     // Shared by local group states across input Blocks and result extraction.
     std::shared_ptr<AIRequestExecutor> _request_executor = std::make_shared<AIRequestExecutor>();

@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.AIResource;
-import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -30,10 +29,8 @@ import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
-import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
@@ -44,27 +41,23 @@ import java.util.List;
 public class AIAgg extends NullableAggregateFunction
         implements ExplicitlyCastableSignature, NotSupportAggState, NullIgnoringAggregateFunction {
 
-    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE, StringType.INSTANCE),
-            FunctionSignature.ret(StringType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT),
+    public static final List<FunctionSignature> SIGNATURES = AIFunction.appendOptionSignatures(ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE)
                 .args(StringType.INSTANCE, StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
                 .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
-    );
+    ));
 
-    /**
-     * constructor with 1 argument.
-     */
     public AIAgg(Expression arg0, Expression arg1) {
-        this(new StringLiteral(getResourceName()), arg0, arg1);
+        super("ai_agg", false, false, new StringLiteral(AIFunction.getResourceName()), arg0, arg1);
     }
 
-    /**
-     * constructor with 2 argument.
-     */
     public AIAgg(Expression arg0, Expression arg1, Expression arg2) {
-        super("ai_agg", false, false, arg0, arg1, arg2);
+        super("ai_agg", false, false, AIFunction.prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1, arg2));
+    }
+
+    public AIAgg(Expression resource, Expression text, Expression task, Expression option) {
+        super("ai_agg", false, false, resource, text, task, option);
     }
 
     /**
@@ -81,82 +74,48 @@ public class AIAgg extends NullableAggregateFunction
 
     @Override
     public void checkLegalityAfterRewrite() {
-        // The rewrite has folded a constant task and resource name, unless constant folding is skipped
-        // (debug_skip_fold_constant). The value FE can evaluate is validated like the literal, and BE reads the
-        // value it evaluates from the first row.
-        if (!ExpressionUtils.foldConstantArgument(child(arity() - 1)).isLiteral()) {
+        if (!ExpressionUtils.foldConstantArgument(getArgument(2)).isLiteral()) {
             throw new AnalysisException("AI_AGG must accept literal for the task.");
         }
-
-        if (arity() == 3) {
-            //The resource must be literal
-            Expression resourceName = ExpressionUtils.foldConstantArgument(child(0));
-            if (!resourceName.isLiteral()) {
-                throw new AnalysisException("AI_AGG must accept literal for the resource name.");
-            }
-            checkResource(resourceName);
+        checkResource();
+        if (arity() == 4) {
+            AIFunction.checkOption(getName(), getArgument(3), true);
         }
     }
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
-        // An aggregate function is not removed by constant folding, so a constant task or resource name only has
-        // to be a literal in checkLegalityAfterRewrite, once the rewrite has folded it. A literal resource name
-        // is already validated here.
-        if (!child(arity() - 1).isConstant()) {
+        if (!getArgument(2).isConstant()) {
             throw new AnalysisException("AI_AGG must accept literal for the task.");
         }
-        if (arity() == 3) {
-            if (!child(0).isConstant()) {
-                throw new AnalysisException("AI_AGG must accept literal for the resource name.");
-            }
-            if (child(0).isLiteral()) {
-                checkResource(child(0));
-            }
+        if (!getArgument(0).isConstant()) {
+            throw new AnalysisException("AI_AGG must accept literal for the resource name.");
+        }
+        if (getArgument(0).isLiteral()) {
+            checkResource();
+        }
+        if (arity() == 4) {
+            AIFunction.checkOption(getName(), getArgument(3), false);
         }
     }
 
-    private void checkResource(Expression resourceNameArgument) {
-        //Check if the resource is valid
-        String resourceName = resourceNameArgument.toString().replaceAll("^['\"]|['\"]$", "");
-        AIFunction.checkResourceUsagePrivilege(resourceName);
-        Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(resourceName);
-        if (!(resource instanceof AIResource)) {
-            throw new AnalysisException("AI resource '" + resourceName + "' does not exist");
+    private void checkResource() {
+        AIResource resource = AIFunction.checkResourceArgument(getName(), getArgument(0));
+        if (resource != null) {
+            AIFunction.validateGeneralProperties(resource);
+            Resource.registerUsedAIResourceName(resource.getName());
         }
-        if (!((AIResource) resource).hasCompleteGeneralProperties()) {
-            throw new AnalysisException("AI resource '" + resourceName
-                    + "' does not contain complete general AI properties");
-        }
-        Resource.registerUsedAIResourceName(resourceName);
     }
 
     @Override
     public AIAgg withDistinctAndChildren(boolean distinct, List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 3,
-                "AI_AGG only accept two or three parameters");
+        Preconditions.checkArgument(children.size() == arity());
         return new AIAgg(getFunctionParams(distinct, children));
     }
 
     @Override
     public NullableAggregateFunction withAlwaysNullable(boolean alwaysNullable) {
         return new AIAgg(getAlwaysNullableFunctionParams(alwaysNullable));
-    }
-
-    /**
-     *  If a user doesn't specify which resource to use when calling a function
-     *  the current session variable will automatically allocate a resource.
-     *  <p>
-     *  1. First, attempt to use the user-specified argument passed to the function.
-     *  2. If not available, try using the global default AI resource.
-     */
-    public static String getResourceName() throws AnalysisException {
-        String resourceName = ConnectContext.get().getSessionVariable().defaultAIResource;
-        if (Strings.isNullOrEmpty(resourceName)) {
-            throw new AnalysisException("Please specify the AI Resource in argument "
-                + "or session variable.");
-        }
-        return resourceName;
     }
 
     @Override

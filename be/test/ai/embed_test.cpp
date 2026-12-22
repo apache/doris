@@ -112,10 +112,11 @@ public:
 
 class CountingMultimodalMockAdapter : public MockAdapter {
 public:
-    Status build_multimodal_embedding_request(const std::vector<MultimodalType>& media_types,
-                                              const std::vector<std::string>& media_urls,
-                                              const std::vector<std::string>& media_content_types,
-                                              std::string& request_body) const override {
+    Status build_multimodal_embedding_request(
+            const std::vector<MultimodalType>& media_types,
+            const std::vector<std::string>& media_urls,
+            const std::vector<std::string>& media_content_types, std::string& request_body,
+            const rapidjson::Value* option = nullptr) const override {
         EXPECT_EQ(media_types.size(), media_urls.size());
         EXPECT_EQ(media_content_types.size(), media_urls.size());
         batch_sizes.push_back(media_urls.size());
@@ -129,7 +130,8 @@ public:
 class CountingTextMockAdapter : public MockAdapter {
 public:
     Status build_embedding_request(const std::vector<std::string>& inputs,
-                                   std::string& request_body) const override {
+                                   std::string& request_body,
+                                   const rapidjson::Value* option = nullptr) const override {
         batch_sizes.push_back(inputs.size());
         request_body = "{}";
         return Status::OK();
@@ -290,11 +292,8 @@ TEST(EMBED_TEST, prefer_embed_resource_properties) {
     ai_resource.__set_embed_provider_type("MOCK");
     ai_resource.__set_embed_model_name("embed-model");
     ai_resource.__set_embed_api_key("embed-api-key");
-    ai_resource.__set_temperature(0.5);
-    ai_resource.__set_max_tokens(16);
     ai_resource.__set_max_retries(1);
     ai_resource.__set_retry_delay_second(1);
-    ai_resource.__set_dimensions(514);
     query_ctx->set_ai_resources(
             std::map<std::string, TAIResource> {{"embed_resource", ai_resource}});
 
@@ -324,6 +323,8 @@ TEST(EMBED_TEST, prefer_embed_resource_properties) {
 
 TEST(EMBED_TEST, select_resource_properties_by_input_type) {
     TAIResource ai_resource;
+    EXPECT_EQ(-1, AIResource(ai_resource).dimensions);
+    ai_resource.__set_dimensions(512);
     ai_resource.__set_endpoint("general-endpoint");
     ai_resource.__set_provider_type("OPENAI");
     ai_resource.__set_model_name("general-model");
@@ -342,16 +343,19 @@ TEST(EMBED_TEST, select_resource_properties_by_input_type) {
             embed_function.select_ai_resource(ai_resource, PrimitiveType::TYPE_STRING);
     EXPECT_EQ(text_resource.endpoint, "embed-endpoint");
     EXPECT_EQ(text_resource.provider_type, "QWEN");
+    EXPECT_EQ(text_resource.dimensions, 512);
 
     AIResource multimodal_resource =
             embed_function.select_ai_resource(ai_resource, PrimitiveType::TYPE_JSONB);
     EXPECT_EQ(multimodal_resource.endpoint, "multimodal-endpoint");
     EXPECT_EQ(multimodal_resource.provider_type, "GEMINI");
+    EXPECT_EQ(multimodal_resource.dimensions, 512);
 
     AIResource fused_resource =
             embed_function.select_ai_resource(ai_resource, PrimitiveType::TYPE_ARRAY);
     EXPECT_EQ(fused_resource.endpoint, "multimodal-endpoint");
     EXPECT_EQ(fused_resource.provider_type, "GEMINI");
+    EXPECT_EQ(fused_resource.dimensions, 512);
 }
 
 TEST(EMBED_TEST, multimodal_resource_fallback) {
@@ -505,10 +509,10 @@ TEST(EMBED_TEST, embed_function_partial_null_through_framework) {
     runtime_state->_query_options.__set_enable_profile(true);
     auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
 
-    std::vector<std::string> resources(5, "mock_resource");
     std::vector<std::string> texts = {"", "text-a", "", "text-c", ""};
     std::vector<UInt8> null_map = {1, 0, 1, 0, 1};
-    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_resource = ColumnConst::create(
+            ColumnHelper::create_column<DataTypeString>({"mock_resource"}), texts.size());
     auto col_text = ColumnHelper::create_nullable_column<DataTypeString>(texts, null_map);
     auto return_type = make_nullable(
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())));
@@ -542,12 +546,12 @@ TEST(EMBED_TEST, embed_function_multimodal_partial_null_through_framework) {
     auto runtime_state = std::make_unique<MockRuntimeState>();
     auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
 
-    std::vector<std::string> resources(5, "mock_resource");
     std::vector<std::string> file_json_rows = {
             "", R"({"content_type":"image/png","uri":"https://example.com/a.png"})", "",
             R"({"content_type":"video/mp4","uri":"https://example.com/b.mp4"})", ""};
     std::vector<UInt8> null_map = {1, 0, 1, 0, 1};
-    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_resource = ColumnConst::create(
+            ColumnHelper::create_column<DataTypeString>({"mock_resource"}), file_json_rows.size());
     auto col_file = create_nullable_jsonb_column(file_json_rows, null_map);
     auto return_type = make_nullable(
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())));
@@ -574,8 +578,8 @@ TEST(EMBED_TEST, embed_function_all_null_const_nullable_through_framework) {
     auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
 
     constexpr size_t row_count = 5;
-    std::vector<std::string> resources(row_count, "mock_resource");
-    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_resource = ColumnConst::create(
+            ColumnHelper::create_column<DataTypeString>({"mock_resource"}), row_count);
     auto nullable_text =
             ColumnHelper::create_nullable_column<DataTypeString>({""}, std::vector<UInt8> {1});
     auto col_text = ColumnConst::create(std::move(nullable_text), row_count);
@@ -620,8 +624,8 @@ TEST(EMBED_TEST, embed_function_null_rows_across_batches_through_framework) {
     std::vector<std::string> texts = {"", "text-a", "", "text-b", "", "text-c",
                                       "", "text-d", "", "text-e", ""};
     std::vector<UInt8> null_map = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
-    std::vector<std::string> resources(texts.size(), "mock_resource");
-    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_resource = ColumnConst::create(
+            ColumnHelper::create_column<DataTypeString>({"mock_resource"}), texts.size());
     auto col_text = ColumnHelper::create_nullable_column<DataTypeString>(texts, null_map);
     auto return_type = make_nullable(
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())));
@@ -902,6 +906,55 @@ TEST(EMBED_TEST, embed_function_multimodal_s3_missing_region) {
     ASSERT_NE(exec_status.to_string().find("field 'region' is required"), std::string::npos);
 }
 
+TEST(EMBED_TEST, ConstantOptionForTextAndFile) {
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    options.__set_ai_context_window_size(4096);
+    options.__set_embed_max_batch_size(1);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    TAIResource resource;
+    resource.provider_type = "QWEN";
+    resource.endpoint = "http://127.0.0.1:1/embedding";
+    resource.max_retries = 0;
+    query->set_ai_resources({{"r", resource}});
+    TQueryGlobals globals;
+    RuntimeState state(TUniqueId(), 0, options, globals, nullptr, query.get());
+    auto ctx = FunctionContext::create_context(&state, {}, {});
+    auto text = std::make_shared<DataTypeString>();
+    auto json = std::make_shared<DataTypeJsonb>();
+    auto option = make_nullable(json);
+    auto output = make_nullable(FunctionEmbed().get_nested_return_type_impl({}));
+    for (bool file : {false, true}) {
+        Block block;
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"r"}), 2),
+                      text, "resource"});
+        if (file) {
+            auto media = create_jsonb_column(
+                    {R"({"content_type":"image/png","uri":"https://example.com/a.png"})"});
+            block.insert({ColumnConst::create(std::move(media), 2), json, "file"});
+        } else {
+            block.insert({ColumnHelper::create_column<DataTypeString>({"a", "b"}), text, "text"});
+        }
+        block.insert({option->create_column_const(2, Field()), option, "option"});
+        auto function = get_embed_function(block, output);
+        ASSERT_NE(nullptr, function);
+        EXPECT_TRUE(function->is_use_default_implementation_for_constants());
+        block.insert({nullptr, output, "result"});
+        ASSERT_TRUE(function->execute(ctx.get(), block, {0, 1, 2}, 3, 2).ok());
+        EXPECT_TRUE(block.get_by_position(3).column->only_null());
+        EXPECT_EQ(2, block.get_by_position(3).column->size());
+        block.get_by_position(2).column =
+                ColumnConst::create(make_nullable(create_jsonb_column({"[]"})), 2);
+        auto status = function->execute(ctx.get(), block, {0, 1, 2}, 3, 2);
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+        EXPECT_NE(std::string::npos, status.to_string().find("option must be a JSON object"));
+    }
+}
+
 TEST(EMBED_TEST, embed_function_wrong_argument_count) {
     auto runtime_state = std::make_unique<MockRuntimeState>();
     auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
@@ -924,8 +977,7 @@ TEST(EMBED_TEST, embed_function_wrong_argument_count) {
             embed_func->execute_impl(ctx.get(), block, arguments, result_idx, resources.size());
 
     ASSERT_FALSE(exec_status.ok());
-    ASSERT_NE(exec_status.to_string().find("Function EMBED expects 2 arguments"),
-              std::string::npos);
+    ASSERT_NE(exec_status.to_string().find("embed expects 2 or 3 arguments"), std::string::npos);
 }
 
 TEST(EMBED_TEST, embed_function_invalid_input_type) {
@@ -1020,7 +1072,6 @@ TEST(EMBED_TEST, local_adapter_embedding_request) {
     LocalAdapter adapter;
     TAIResource config;
     config.model_name = "local-embedding-model";
-    config.dimensions = 1536;
     adapter.init(config);
 
     // header test
@@ -1167,7 +1218,6 @@ TEST(EMBED_TEST, openai_adapter_embedding_request) {
     TAIResource config;
     config.model_name = "text-embedding-ada-002";
     config.api_key = "test_openai_key";
-    config.dimensions = 1536;
     adapter.init(config);
 
     // header test
@@ -1200,12 +1250,13 @@ TEST(EMBED_TEST, openai_adapter_embedding_request) {
     ASSERT_EQ(doc["input"].Size(), 1);
     ASSERT_STREQ(doc["input"][0].GetString(), "embed this text");
 
-    // should not support dimensions param
     ASSERT_FALSE(doc.HasMember("dimensions"));
 
     config.model_name = "text-embedding-3";
     adapter.init(config);
-    st = adapter.build_embedding_request(inputs, request_body);
+    rapidjson::Document option;
+    option.Parse(R"({"dimensions":1536})");
+    st = adapter.build_embedding_request(inputs, request_body, &option);
     ASSERT_TRUE(st.ok());
     doc.Parse(request_body.c_str());
     ASSERT_FALSE(doc.HasParseError()) << "JSON parse error";
@@ -1257,7 +1308,6 @@ TEST(EMBED_TEST, zhipu_embedding_request) {
     TAIResource config;
     config.model_name = "embedding-2";
     config.api_key = "test_zhipu_key";
-    config.dimensions = 1024;
     adapter.init(config);
 
     MockHttpClient mock_client;
@@ -1280,14 +1330,16 @@ TEST(EMBED_TEST, zhipu_embedding_request) {
 
     config.model_name = "embedding-3";
     adapter.init(config);
-    st = adapter.build_embedding_request(inputs, request_body);
+    rapidjson::Document option;
+    option.Parse(R"({"dimensions":1024})");
+    st = adapter.build_embedding_request(inputs, request_body, &option);
     ASSERT_TRUE(st.ok());
     doc.Parse(request_body.c_str());
     ASSERT_FALSE(doc.HasParseError()) << "JSON parse error";
     ASSERT_TRUE(doc.IsObject()) << "JSON is not an object";
     ASSERT_TRUE(doc.HasMember("dimensions")) << request_body;
     ASSERT_TRUE(doc["dimensions"].IsInt()) << "Dimensions is not an integer";
-    ASSERT_EQ(doc["dimensions"].GetInt(), config.dimensions);
+    ASSERT_EQ(doc["dimensions"].GetInt(), 1024);
 }
 
 TEST(EMBED_TEST, qwen_embedding_request) {
@@ -1295,7 +1347,6 @@ TEST(EMBED_TEST, qwen_embedding_request) {
     TAIResource config;
     config.model_name = "text-embedding-v2";
     config.api_key = "test_qwen_key";
-    config.dimensions = 1024;
     adapter.init(config);
 
     MockHttpClient mock_client;
@@ -1318,14 +1369,16 @@ TEST(EMBED_TEST, qwen_embedding_request) {
 
     config.model_name = "test-embedding-v4";
     adapter.init(config);
-    st = adapter.build_embedding_request(inputs, request_body);
+    rapidjson::Document option;
+    option.Parse(R"({"dimension":1024})");
+    st = adapter.build_embedding_request(inputs, request_body, &option);
     ASSERT_TRUE(st.ok());
     doc.Parse(request_body.c_str());
     ASSERT_FALSE(doc.HasParseError()) << "JSON parse error";
     ASSERT_TRUE(doc.IsObject()) << "JSON is not an object";
     ASSERT_TRUE(doc.HasMember("dimension")) << request_body;
     ASSERT_TRUE(doc["dimension"].IsInt()) << "Dimension is not an integer";
-    ASSERT_EQ(doc["dimension"].GetInt(), config.dimensions);
+    ASSERT_EQ(doc["dimension"].GetInt(), 1024);
 }
 
 TEST(EMBED_TEST, qwen_adapter_rejects_non_object_embedding_item) {
@@ -1348,7 +1401,6 @@ TEST(EMBED_TEST, gemini_adapter_embedding_request) {
     TAIResource config;
     config.model_name = "embedding-001";
     config.api_key = "test_gemini_key";
-    config.dimensions = 768;
     adapter.init(config);
 
     // header test
@@ -1399,7 +1451,9 @@ TEST(EMBED_TEST, gemini_adapter_embedding_request) {
 
     config.model_name = "gemini-embedding-001";
     adapter.init(config);
-    st = adapter.build_embedding_request(inputs, request_body);
+    rapidjson::Document option;
+    option.Parse(R"({"outputDimensionality":768})");
+    st = adapter.build_embedding_request(inputs, request_body, &option);
     ASSERT_TRUE(st.ok());
     doc.Parse(request_body.c_str());
     ASSERT_FALSE(doc.HasParseError()) << "JSON parse error";
@@ -1494,7 +1548,6 @@ TEST(EMBED_TEST, voyageai_adapter_embedding_request) {
     TAIResource config;
     config.model_name = "voyage-multimodal-3";
     config.api_key = "test_voyage_key";
-    config.dimensions = 1024;
     adapter.init(config);
 
     // header test
@@ -1532,7 +1585,9 @@ TEST(EMBED_TEST, voyageai_adapter_embedding_request) {
 
     config.model_name = "voyage-3.5";
     adapter.init(config);
-    st = adapter.build_embedding_request(inputs, request_body);
+    rapidjson::Document option;
+    option.Parse(R"({"output_dimension":1024})");
+    st = adapter.build_embedding_request(inputs, request_body, &option);
     ASSERT_TRUE(st.ok());
     doc.Parse(request_body.c_str());
     ASSERT_FALSE(doc.HasParseError()) << "JSON parse error";
@@ -1830,8 +1885,8 @@ TEST(EMBED_TEST, embed_function_multimodal_text_input) {
         Status build_multimodal_embedding_request(
                 const std::vector<MultimodalType>& media_types,
                 const std::vector<std::string>& media_urls,
-                const std::vector<std::string>& media_content_types,
-                std::string& request_body) const override {
+                const std::vector<std::string>& media_content_types, std::string& request_body,
+                const rapidjson::Value* /*option*/) const override {
             captured_types = media_types;
             captured_inputs = media_urls;
             captured_content_types = media_content_types;
@@ -1914,7 +1969,8 @@ TEST(EMBED_TEST, embed_function_fused_multimodal_batch_and_nullable) {
     public:
         Status build_fused_multimodal_embedding_request(
                 const std::vector<std::vector<MultimodalInputItem>>& fused_inputs,
-                std::string& request_body) const override {
+                std::string& request_body, const rapidjson::Value* option) const override {
+            EXPECT_NE(option, nullptr);
             batches.push_back(fused_inputs);
             request_body = "{}";
             return Status::OK();
@@ -1978,8 +2034,10 @@ TEST(EMBED_TEST, embed_function_fused_multimodal_batch_and_nullable) {
     adapter->init(config);
 
     FunctionEmbed embed_func;
-    Status exec_status =
-            embed_func.execute(ctx.get(), block, {0, 1}, 2, row_null_map.size(), config, adapter);
+    rapidjson::Document option;
+    option.Parse(R"({"dimension":1024})");
+    Status exec_status = embed_func.execute(ctx.get(), block, {0, 1}, 2, row_null_map.size(),
+                                            config, adapter, &option);
     ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
 
     ASSERT_EQ(capturing_adapter->batches.size(), 2);
@@ -2190,8 +2248,8 @@ TEST(EMBED_TEST, embed_function_multimodal_preserves_embedded_nul) {
         Status build_multimodal_embedding_request(
                 const std::vector<MultimodalType>& media_types,
                 const std::vector<std::string>& media_urls,
-                const std::vector<std::string>& /*media_content_types*/,
-                std::string& request_body) const override {
+                const std::vector<std::string>& /*media_content_types*/, std::string& request_body,
+                const rapidjson::Value* /*option*/) const override {
             captured_types = media_types;
             captured_inputs = media_urls;
             request_body = "{}";

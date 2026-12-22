@@ -47,6 +47,7 @@
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "util/defer_op.h"
+#include "util/jsonb_utils.h"
 #include "util/string_util.h"
 #include "util/threadpool.h"
 #include "util/time.h"
@@ -76,11 +77,10 @@ public:
 
     std::string get_name() const override { return assert_cast<const Derived&>(*this).name; }
 
-    // If the user doesn't provide the first arg, `resource_name`
-    // FE will add the `resource_name` to the arguments list using the Session Variable.
-    // So the value here should be the maximum number that the function can accept.
-    size_t get_number_of_arguments() const override {
-        return assert_cast<const Derived&>(*this).number_of_arguments;
+    bool is_variadic() const override { return true; }
+    size_t get_number_of_arguments() const override { return 0; }
+    ColumnNumbers get_arguments_that_are_always_constant() const override {
+        return {0, Derived::base_arguments};
     }
 
     bool is_blockable() const override { return true; }
@@ -115,8 +115,16 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto* executor = get_executor(context);
-        if (block.get_by_position(arguments[0]).column->only_null()) {
+        constexpr size_t base = Derived::base_arguments;
+        if (arguments.size() != base && arguments.size() != base + 1) {
+            return Status::InvalidArgument("{} expects {} or {} arguments, got {}", get_name(),
+                                           base, base + 1, arguments.size());
+        }
+        const auto* arg =
+                arguments.size() == base + 1 ? &block.get_by_position(arguments[base]) : nullptr;
+        if (block.get_by_position(arguments[0]).column->only_null() ||
+            (arg && arg->column->only_null())) {
+            auto* executor = get_executor(context);
             if (executor->statistics()) {
                 executor->statistics()->record_input(input_rows_count, input_rows_count);
             }
@@ -126,6 +134,19 @@ public:
             return Status::OK();
         }
 
+        rapidjson::Document option;
+        if (arg) {
+            if (arg->type->get_primitive_type() != TYPE_JSONB) {
+                return Status::InvalidArgument("{} option must be JSON", get_name());
+            }
+            auto value = arg->column->get_data_at(0);
+            auto json = JsonbToJson::jsonb_to_json_string(value.data, value.size);
+            option.Parse(json.data(), json.size());
+            if (option.HasParseError() || !option.IsObject()) {
+                return Status::InvalidArgument("{} option must be a JSON object", get_name());
+            }
+        }
+
         AIResource config;
         std::shared_ptr<AIAdapter> adapter;
         if (Status status = this->_init_from_resource(context, block, arguments, config, adapter);
@@ -133,8 +154,15 @@ public:
             return status;
         }
 
-        return assert_cast<const Derived&>(*this).execute(context, block, arguments, result,
-                                                          input_rows_count, config, adapter);
+        RETURN_IF_ERROR(assert_cast<const Derived&>(*this).execute(
+                context, block, arguments, result, input_rows_count, config, adapter,
+                arg ? &option : nullptr));
+        // A nullable constant can make the result nullable even when all input rows are non-null.
+        auto& output = block.get_by_position(result);
+        if (output.type->is_nullable()) {
+            output.column = make_nullable(output.column);
+        }
+        return Status::OK();
     }
 
 protected:
@@ -224,6 +252,11 @@ protected:
     static void record_input(FunctionContext* context, size_t rows,
                              const ColumnUInt8::MutablePtr& null_map) {
         if (const auto& statistics = get_executor(context)->statistics()) {
+            // The constant implementation can pass a single NULL for the entire input block.
+            if (null_map && null_map->size() == 1) {
+                statistics->record_input(rows, null_map->get_data()[0] ? rows : 0);
+                return;
+            }
             const int64_t skipped = null_map ? std::count_if(null_map->get_data().begin(),
                                                              null_map->get_data().end(),
                                                              [](UInt8 value) { return value != 0; })
@@ -250,8 +283,8 @@ protected:
     // Executes one batch request and parses the provider result into one string per input row.
     Status execute_batch_request(const std::vector<std::string>& batch_prompts,
                                  std::vector<std::string>& results, const AIResource& config,
-                                 std::shared_ptr<AIAdapter>& adapter,
-                                 FunctionContext* context) const {
+                                 std::shared_ptr<AIAdapter>& adapter, FunctionContext* context,
+                                 const rapidjson::Value* option = nullptr) const {
 #ifdef BE_TEST
         const char* test_result = std::getenv("AI_TEST_RESULT");
         if (test_result != nullptr) {
@@ -298,7 +331,7 @@ protected:
         // Disabling provider format constraints keeps batching and the output protocol intact.
         RETURN_IF_ERROR(adapter->build_request_payload(
                 inputs, batch_system_prompt(adapter->supports_structured_batch()), request_body,
-                config.enable_structured_output && adapter->supports_structured_batch()));
+                config.enable_structured_output && adapter->supports_structured_batch(), option));
 
         std::string response;
         RETURN_IF_ERROR(send_request_to_llm(request_body, response, config, adapter, context));
@@ -345,12 +378,14 @@ protected:
     // Runs the common batch execution flow; derived classes only need to define how one batch of
     // string results is inserted into the final output column.
     Status execute(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                   uint32_t result, size_t input_rows_count, const AIResource& config,
-                   std::shared_ptr<AIAdapter>& adapter) const {
+                   uint32_t result, size_t logical_rows, const AIResource& config,
+                   std::shared_ptr<AIAdapter>& adapter, const rapidjson::Value* option) const {
+        // Constant evaluation unwraps the business columns to one row but keeps the resource constant.
+        const size_t input_rows_count = block.get_by_position(arguments[1]).column->size();
         Columns prompt_columns;
-        prompt_columns.reserve(arguments.size() - 1);
+        prompt_columns.reserve(Derived::base_arguments - 1);
         ColumnUInt8::MutablePtr result_null_map;
-        for (size_t i = 1; i < arguments.size(); ++i) {
+        for (size_t i = 1; i < Derived::base_arguments; ++i) {
             const auto& argument = block.get_by_position(arguments[i]);
             if (argument.type->is_nullable()) {
                 const auto& [column, is_const] = unpack_if_const(argument.column);
@@ -370,7 +405,7 @@ protected:
                             .column);
         }
 
-        record_input(context, input_rows_count, result_null_map);
+        record_input(context, logical_rows, result_null_map);
 
         if (result_null_map &&
             !simd::contain_zero(result_null_map->get_data().data(), input_rows_count)) {
@@ -401,7 +436,7 @@ protected:
                 if (!batch_prompts.empty()) {
                     std::vector<std::string> batch_results;
                     RETURN_IF_ERROR(this->execute_batch_request(batch_prompts, batch_results,
-                                                                config, adapter, context));
+                                                                config, adapter, context, option));
                     RETURN_IF_ERROR(
                             append_results_with_statistics(context, batch_results, *col_result));
                     batch_prompts.clear();
@@ -412,7 +447,7 @@ protected:
                 single_prompts.emplace_back(std::move(prompt));
                 std::vector<std::string> single_results;
                 RETURN_IF_ERROR(this->execute_batch_request(single_prompts, single_results, config,
-                                                            adapter, context));
+                                                            adapter, context, option));
                 RETURN_IF_ERROR(
                         append_results_with_statistics(context, single_results, *col_result));
                 continue;
@@ -423,7 +458,7 @@ protected:
                 current_batch_size + additional_size > max_batch_prompt_size) {
                 std::vector<std::string> batch_results;
                 RETURN_IF_ERROR(this->execute_batch_request(batch_prompts, batch_results, config,
-                                                            adapter, context));
+                                                            adapter, context, option));
                 RETURN_IF_ERROR(
                         append_results_with_statistics(context, batch_results, *col_result));
                 batch_prompts.clear();
@@ -438,7 +473,7 @@ protected:
         if (!batch_prompts.empty()) {
             std::vector<std::string> batch_results;
             RETURN_IF_ERROR(this->execute_batch_request(batch_prompts, batch_results, config,
-                                                        adapter, context));
+                                                        adapter, context, option));
             RETURN_IF_ERROR(append_results_with_statistics(context, batch_results, *col_result));
         }
 

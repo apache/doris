@@ -363,7 +363,7 @@ TEST_F(AIRequestExecutorTest, AllNullScalarAndEmbedHaveNoRequestsOrUsageCoverage
         const auto status =
                 embed ? FunctionEmbed().execute(context.get(), block, {0, 1}, 2, 2, config, adapter)
                       : FunctionAISummarize().execute(context.get(), block, {0, 1}, 2, 2, config,
-                                                      adapter);
+                                                      adapter, nullptr);
         ASSERT_TRUE(status.ok()) << status;
     }
     auto* profile = query_ctx->get_ai_statistics(state->fragment_id())->profile();
@@ -527,6 +527,8 @@ TEST_F(AIRequestExecutorTest, ScalarReusesConnectionAcrossBatchesAndBlocksWithNu
             {{HttpStatus::OK,
               R"({"choices":[{"message":{"content":"{\"results\":[\"summary\"]}"}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})"}});
     FunctionAISummarize function;
+    rapidjson::Document option;
+    option.Parse(R"({"temperature":0.25})");
     for (int block_index = 0; block_index < 5; ++block_index) {
         Block block;
         block.insert({ColumnHelper::create_column<DataTypeString>({"resource"}),
@@ -535,7 +537,8 @@ TEST_F(AIRequestExecutorTest, ScalarReusesConnectionAcrossBatchesAndBlocksWithNu
                               {"first", "ignored", "second"}, {0, 1, 0}),
                       make_nullable(std::make_shared<DataTypeString>()), "input"});
         block.insert({nullptr, make_nullable(std::make_shared<DataTypeString>()), "result"});
-        const auto status = function.execute(context.get(), block, {0, 1}, 2, 3, config, adapter);
+        const auto status =
+                function.execute(context.get(), block, {0, 1}, 2, 3, config, adapter, &option);
         ASSERT_TRUE(status.ok()) << status.to_string();
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
         ASSERT_EQ(result.size(), 3);
@@ -544,6 +547,10 @@ TEST_F(AIRequestExecutorTest, ScalarReusesConnectionAcrossBatchesAndBlocksWithNu
         EXPECT_EQ(result.get_data_at(2).to_string(), "summary");
     }
     ASSERT_EQ(handler.bodies.size(), 10);
+    for (const auto& body : handler.bodies) {
+        rapidjson::Document request;
+        EXPECT_DOUBLE_EQ(0.25, request.Parse(body.c_str())["temperature"].GetDouble());
+    }
     EXPECT_EQ(connection_count(), 1);
     auto* profile = query_ctx->get_ai_statistics(state->fragment_id())->profile();
     EXPECT_EQ(profile->get_counter("AIFunctionRequestCount")->value(), 10);
@@ -563,12 +570,42 @@ TEST_F(AIRequestExecutorTest, ScalarReusesConnectionAcrossBatchesAndBlocksWithNu
     EXPECT_TRUE(owner.expired());
 }
 
+TEST_F(AIRequestExecutorTest, EmbedNullableOptionWithNonNullValue) {
+    set_resource();
+    handler.set_responses({{HttpStatus::OK, R"({"data":[{"embedding":[0.5,1.0]}]})"}});
+    FunctionEmbed function;
+    auto text = std::make_shared<DataTypeString>();
+    auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    JsonBinaryValue value;
+    ASSERT_TRUE(value.from_json_string(R"({"dimensions":2})").ok());
+    auto option = ColumnString::create();
+    option->insert_data(value.value(), value.size());
+    Block block;
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"resource"}), 1),
+                  text, "resource"});
+    block.insert({ColumnHelper::create_column<DataTypeString>({"original"}), text, "input"});
+    block.insert({ColumnConst::create(make_nullable(std::move(option)), 1), json, "option"});
+    block.insert({nullptr, function.get_return_type_impl({text, text, json}), "result"});
+    auto status = function.execute_impl(context.get(), block, {0, 1, 2}, 3, 1);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    const auto& result = block.get_by_position(3);
+    ASSERT_TRUE(result.column->is_nullable());
+    EXPECT_FALSE(result.column->is_null_at(0));
+    ASSERT_EQ(1, handler.bodies.size());
+    rapidjson::Document request;
+    ASSERT_TRUE(request.Parse(handler.bodies[0].c_str()).IsObject());
+    EXPECT_STREQ("original", request["input"][0].GetString());
+    EXPECT_EQ(2, request["dimensions"].GetInt());
+}
+
 TEST_F(AIRequestExecutorTest, EmbedReusesConnectionAcrossBatchesAndBlocksWithNulls) {
     state->_query_options.__set_enable_profile(true);
     handler.set_responses(
             {{HttpStatus::OK,
               R"({"data":[{"index":0,"embedding":[0.5,1.0]}],"usage":{"total_tokens":5}})"}});
     FunctionEmbed function;
+    rapidjson::Document option;
+    option.Parse(R"({"dimensions":2})");
     for (int block_index = 0; block_index < 5; ++block_index) {
         Block block;
         block.insert({ColumnHelper::create_column<DataTypeString>({"resource"}),
@@ -580,7 +617,8 @@ TEST_F(AIRequestExecutorTest, EmbedReusesConnectionAcrossBatchesAndBlocksWithNul
                       make_nullable(std::make_shared<DataTypeArray>(
                               make_nullable(std::make_shared<DataTypeFloat32>()))),
                       "result"});
-        ASSERT_TRUE(function.execute(context.get(), block, {0, 1}, 2, 3, config, adapter).ok());
+        ASSERT_TRUE(function.execute(context.get(), block, {0, 1}, 2, 3, config, adapter, &option)
+                            .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
         ASSERT_EQ(result.size(), 3);
         EXPECT_EQ(result.get_null_map_data()[1], 1);
@@ -590,6 +628,10 @@ TEST_F(AIRequestExecutorTest, EmbedReusesConnectionAcrossBatchesAndBlocksWithNul
         EXPECT_EQ(arrays.get_offsets()[2], 4);
     }
     ASSERT_EQ(handler.bodies.size(), 10);
+    for (const auto& body : handler.bodies) {
+        rapidjson::Document request;
+        EXPECT_EQ(2, request.Parse(body.c_str())["dimensions"].GetInt());
+    }
     EXPECT_EQ(connection_count(), 1);
     auto* profile = query_ctx->get_ai_statistics(state->fragment_id())->profile();
     EXPECT_EQ(profile->get_counter("AIFunctionRequestCount")->value(), 10);
@@ -609,6 +651,8 @@ TEST_F(AIRequestExecutorTest, MultimodalEmbedReusesConnectionAcrossBatchesAndBlo
     adapter = std::make_shared<VoyageAIAdapter>();
     adapter->init(config);
     FunctionEmbed function;
+    rapidjson::Document option;
+    option.Parse(R"({"input_type":"document"})");
     for (int block_index = 0; block_index < 5; ++block_index) {
         auto input = ColumnString::create();
         for (const auto& file :
@@ -626,13 +670,18 @@ TEST_F(AIRequestExecutorTest, MultimodalEmbedReusesConnectionAcrossBatchesAndBlo
                       std::make_shared<DataTypeArray>(
                               make_nullable(std::make_shared<DataTypeFloat32>())),
                       "result"});
-        ASSERT_TRUE(function.execute(context.get(), block, {0, 1}, 2, 2, config, adapter).ok());
+        ASSERT_TRUE(function.execute(context.get(), block, {0, 1}, 2, 2, config, adapter, &option)
+                            .ok());
         const auto& arrays = assert_cast<const ColumnArray&>(*block.get_by_position(2).column);
         ASSERT_EQ(arrays.size(), 2);
         EXPECT_EQ(arrays.get_offsets()[0], 2);
         EXPECT_EQ(arrays.get_offsets()[1], 4);
     }
     ASSERT_EQ(handler.bodies.size(), 10);
+    for (const auto& body : handler.bodies) {
+        rapidjson::Document request;
+        EXPECT_STREQ("document", request.Parse(body.c_str())["input_type"].GetString());
+    }
     EXPECT_EQ(connection_count(), 1);
     auto* profile = query_ctx->get_ai_statistics(state->fragment_id())->profile();
     EXPECT_EQ(profile->get_counter("AIFunctionRequestCount")->value(), 10);
@@ -695,13 +744,18 @@ TEST_F(AIRequestExecutorTest, AggregateReusesConnectionAcrossFlushesAndResets) {
                                    query_ctx->get_ai_statistics(state->fragment_id())));
     // A tiny context window forces add() to summarize the preceding context.
     for (int block_index = 0; block_index < 5; ++block_index) {
-        data.prepare(StringRef("resource", 8), StringRef("summarize", 9));
+        data.prepare(StringRef("resource", 8), StringRef("summarize", 9),
+                     R"({"temperature":0.25})");
         data.add(StringRef("first", 5));
         data.add(StringRef("second", 6));
         EXPECT_EQ(data._execute_task(), "summary");
         data.reset();
     }
     ASSERT_EQ(handler.bodies.size(), 10);
+    for (const auto& body : handler.bodies) {
+        rapidjson::Document request;
+        EXPECT_DOUBLE_EQ(0.25, request.Parse(body.c_str())["temperature"].GetDouble());
+    }
     EXPECT_EQ(connection_count(), 1);
     auto* profile = query_ctx->get_ai_statistics(state->fragment_id())->profile();
     EXPECT_EQ(profile->get_counter("AIFunctionRequestCount")->value(), 10);

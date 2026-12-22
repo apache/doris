@@ -77,7 +77,7 @@ public class AIResourceCommandTest {
         Mockito.when(connectContext.getCurrentUserIdentity()).thenReturn(UserIdentity.ADMIN);
 
         AlterResourceCommand alterCommand = new AlterResourceCommand(
-                RESOURCE_NAME, Collections.singletonMap("ai.temperature", "0.8"));
+                RESOURCE_NAME, Collections.singletonMap("ai.max_retries", "4"));
         AnalysisException alterException = Assertions.assertThrows(
                 AnalysisException.class, () -> alterCommand.doRun(connectContext, null));
         Assertions.assertTrue(alterException.getMessage()
@@ -96,7 +96,7 @@ public class AIResourceCommandTest {
         Mockito.when(connectContext.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
 
         AlterResourceCommand alterCommand = new AlterResourceCommand(
-                RESOURCE_NAME, Collections.singletonMap("ai.temperature", "0.8"));
+                RESOURCE_NAME, Collections.singletonMap("ai.max_retries", "4"));
         Assertions.assertDoesNotThrow(() -> alterCommand.doRun(connectContext, null));
 
         DropResourceCommand dropCommand = new DropResourceCommand(false, RESOURCE_NAME);
@@ -109,7 +109,7 @@ public class AIResourceCommandTest {
         Mockito.when(connectContext.getCurrentUserIdentity()).thenReturn(UserIdentity.ADMIN);
 
         AlterResourceCommand alterCommand = new AlterResourceCommand(
-                RESOURCE_NAME, Collections.singletonMap("ai.temperature", "0.8"));
+                RESOURCE_NAME, Collections.singletonMap("ai.max_retries", "4"));
         Assertions.assertDoesNotThrow(() -> alterCommand.doRun(connectContext, null));
 
         DropResourceCommand dropCommand = new DropResourceCommand(false, RESOURCE_NAME);

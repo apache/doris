@@ -31,8 +31,7 @@ suite("test_ai_rerank", "p0") {
         test_ai_rerank_resource: ["local", "/v1/rerank", "BAAI/bge-reranker-v2-m3"],
         test_ai_rerank_qwen: ["qwen", dashscope, "qwen3.7-text-rerank"],
         test_ai_rerank_vl: ["qwen", dashscope, "qwen3-vl-rerank"],
-        test_ai_rerank_voyage: ["voyageai", "/v1/voyage/rerank", "rerank-3"],
-        test_ai_rerank_nim: ["local", "/v1/ranking", "nvidia/llama-3.2-nv-rerankqa-1b-v2"]
+        test_ai_rerank_voyage: ["voyageai", "/v1/voyage/rerank", "rerank-3"]
     ]
     def server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
     def serve = { path, respond ->
@@ -68,7 +67,7 @@ suite("test_ai_rerank", "p0") {
     serve(dashscope) { request ->
         def text = request.model == "qwen3.7-text-rerank" &&
                 request.input == [query: "train", documents: ["train", "boat", "railway"]] &&
-                request.parameters == [top_n: 2, instruct: "Retrieve relevant passages."]
+                request.parameters == [top_n: 2, instruct: "Retrieve relevant passages.", query: "custom"]
         def multimodal = request.model == "qwen3-vl-rerank" &&
                 request.input == [query: [image: "https://example.com/query.jpg"], documents: [
                     [text: "A train crossing a bridge"], [image: "https://example.com/bridge.jpg"],
@@ -94,14 +93,6 @@ suite("test_ai_rerank", "p0") {
                     [index: 2, relevance_score: 0.34100082626411193, document: "railway"]
                 ], model: "rerank-3", usage: [total_tokens: 63]]
     }
-    serve("/v1/ranking") { request ->
-        if (request != [model: "nvidia/llama-3.2-nv-rerankqa-1b-v2", query: [text: "train"],
-                        passages: [[text: "railway"], [text: "boat"]]]) {
-            return null
-        }
-        return [rankings: [[index: 0, logit: -2.56640625], [index: 1, logit: -6.23046875]],
-                usage: [prompt_tokens: 42, total_tokens: 42]]
-    }
     server.start()
     try {
         def host = InetAddress.getLocalHost().getHostAddress()
@@ -121,7 +112,7 @@ suite("test_ai_rerank", "p0") {
         sql "SET default_ai_resource = 'test_ai_rerank_resource'"
         qt_ai_rerank_1 """SELECT ai_rerank('q', ['a','b'])"""
         qt_ai_rerank_2 """SELECT ai_rerank('test_ai_rerank_resource', 'q', [NULL,'a',NULL,'b'])"""
-        qt_ai_rerank_3 """SELECT ai_rerank('q', ['a','b'], '{"top_n":1}')"""
+        qt_ai_rerank_3 """SELECT ai_rerank('q', ['a','b'], '{"top_n":2,"top_n":1}')"""
         qt_ai_rerank_4 """SELECT ai_rerank(concat('test_ai_', 'rerank_vl'),
                 CAST('{"image":"https://example.com/query.jpg"}' AS JSON),
                 CAST(['{"text":"A train crossing a bridge"}', NULL,
@@ -145,7 +136,7 @@ suite("test_ai_rerank", "p0") {
                            WHERE id IN (1, 2) ORDER BY id"""
         test {
             sql """SELECT ai_rerank('q', ['a'], opt) FROM test_ai_rerank_rows"""
-            exception "option must be a literal JSON object"
+            exception "option must be constant"
         }
         test {
             sql """SELECT ai_rerank(q, 'q', docs) FROM test_ai_rerank_rows"""
@@ -156,8 +147,8 @@ suite("test_ai_rerank", "p0") {
             exception "option must be a JSON object"
         }
         test {
-            sql """SELECT ai_rerank('q', ['a'], '{"documents":[]}')"""
-            exception "Reserved ai_rerank option"
+            sql """SELECT ai_rerank('q', ['a'], '{"query":"custom"}')"""
+            exception "AI option conflicts with request field 'query'"
         }
         assertEquals(7, calls.get())
 
@@ -179,17 +170,14 @@ suite("test_ai_rerank", "p0") {
         assertEquals(10, calls.get())
 
         qt_ai_rerank_dashscope """SELECT ai_rerank('test_ai_rerank_qwen', 'train',
-                ['train', 'boat', 'railway'], '{"top_n":2,"instruct":"Retrieve relevant passages."}')"""
+                ['train', 'boat', 'railway'], '{"top_n":2,"instruct":"Retrieve relevant passages.","query":"custom"}')"""
         qt_ai_rerank_voyage """SELECT ai_rerank('test_ai_rerank_voyage', 'train',
                 ['boat', 'train', 'railway'], '{"top_k":2,"return_documents":true}')"""
-        qt_ai_rerank_nim """SELECT ai_rerank('test_ai_rerank_nim', CAST('{"text":"train"}' AS JSON),
-                CAST(['{"text":"railway"}', '{"text":"boat"}'] AS ARRAY<JSON>))"""
-        assertEquals(13, calls.get())
+        assertEquals(12, calls.get())
     } finally {
         server.stop(0)
         sql "SET short_circuit_evaluation = ${original[0]}"
         sql "SET default_ai_resource = '${original[1]}'"
-        sql "DROP TABLE IF EXISTS test_ai_rerank_rows"
         resources.keySet().each { name -> sql "DROP RESOURCE IF EXISTS ${name}" }
     }
 }

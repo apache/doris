@@ -58,11 +58,12 @@ public class AIResourcePropertiesTest {
         Assertions.assertEquals("LOCAL", thrift.getProviderType());
         Assertions.assertEquals("chat-model", thrift.getModelName());
         Assertions.assertFalse(thrift.isSetApiKey());
-        Assertions.assertEquals(-1.0, thrift.getTemperature());
-        Assertions.assertEquals(-1L, thrift.getMaxTokens());
+        Assertions.assertFalse(properties.toMap().containsKey("ai.temperature"));
+        Assertions.assertFalse(properties.toMap().containsKey("ai.max_token"));
         Assertions.assertEquals(3, thrift.getMaxRetries());
         Assertions.assertEquals(1, thrift.getRetryDelaySecond());
-        Assertions.assertEquals(-1, thrift.getDimensions());
+        Assertions.assertFalse(properties.toMap().containsKey("ai.dimensions"));
+        Assertions.assertFalse(properties.toMap().containsKey("ai.effort"));
         Assertions.assertEquals("2023-06-01", thrift.getAnthropicVersion());
         Assertions.assertTrue(properties.hasCompleteGeneralProperties());
         Assertions.assertFalse(properties.hasCompleteEmbedProperties());
@@ -109,13 +110,9 @@ public class AIResourcePropertiesTest {
         raw.put("ai.embed.mm.provider_type", "gemini");
         raw.put("ai.embed.mm.model_name", "image-model");
         raw.put("ai.embed.mm.api_key", "image-key");
-        raw.put("ai.temperature", "0.75");
-        raw.put("ai.max_token", "4294967296");
         raw.put("ai.max_retries", "0");
         raw.put("ai.retry_delay_second", "0");
-        raw.put("ai.dimensions", "768");
         raw.put("ai.anthropic_version", "2024-01-01");
-        raw.put("ai.effort", "high");
         AIResourceProperties properties = AIResourceProperties.of(raw);
         TAIResource thrift = properties.toThrift();
         Assertions.assertTrue(properties.hasCompleteGeneralProperties());
@@ -128,13 +125,9 @@ public class AIResourcePropertiesTest {
         Assertions.assertEquals("http://localhost:8002/embeddings", thrift.getEmbedMmEndpoint());
         Assertions.assertEquals("OPENAI", thrift.getEmbedProviderType());
         Assertions.assertEquals("GEMINI", thrift.getEmbedMmProviderType());
-        Assertions.assertEquals(0.75, thrift.getTemperature());
-        Assertions.assertEquals(4294967296L, thrift.getMaxTokens());
         Assertions.assertEquals(0, thrift.getMaxRetries());
         Assertions.assertEquals(0, thrift.getRetryDelaySecond());
-        Assertions.assertEquals(768, thrift.getDimensions());
         Assertions.assertEquals("2024-01-01", thrift.getAnthropicVersion());
-        Assertions.assertEquals("high", thrift.getEffort());
         Assertions.assertFalse(properties.toString().contains("general-key"));
         Assertions.assertFalse(properties.toString().contains("text-key"));
         Assertions.assertFalse(properties.toString().contains("image-key"));
@@ -150,23 +143,48 @@ public class AIResourcePropertiesTest {
         raw.put("ai.provider_type", "openai");
         Assertions.assertThrows(IllegalArgumentException.class, () -> AIResourceProperties.of(raw));
         raw.put("ai.api_key", "key");
-        raw.put("ai.temperature", "1.5");
-        Assertions.assertThrows(IllegalArgumentException.class, () -> AIResourceProperties.of(raw));
-        raw.put("ai.temperature", "-1");
-        raw.put("ai.dimensions", "0");
-        Assertions.assertThrows(IllegalArgumentException.class, () -> AIResourceProperties.of(raw));
-        raw.put("ai.dimensions", "-1");
-        raw.put("ai.provider_type", "anthropic");
-        raw.put("ai.effort", "none");
-        Assertions.assertThrows(IllegalArgumentException.class, () -> AIResourceProperties.of(raw));
+        Assertions.assertTrue(AIResourceProperties.of(raw).hasCompleteGeneralProperties());
+    }
+
+    @Test
+    public void testLegacyModelParametersStayInMetadata() throws Exception {
+        Map<String, String> raw = generalProperties();
+        raw.put("ai.temperature", "0.75");
+        raw.put("ai.max_token", "4096");
+        raw.put("ai.dimensions", " 768 ");
         raw.put("ai.effort", "high");
-        Assertions.assertEquals("high", AIResourceProperties.of(raw).toThrift().getEffort());
+        AIResource loaded = readMetadata(raw);
+        Assertions.assertEquals(raw, loaded.getCopiedProperties());
+        loaded.modifyProperties(ImmutableMap.of("ai.max_retries", "4"));
+        TAIResource thrift = loaded.toThrift();
+        Assertions.assertEquals(4, thrift.getMaxRetries());
+        Assertions.assertFalse(thrift.isSetTemperature());
+        Assertions.assertFalse(thrift.isSetMaxTokens());
+        Assertions.assertTrue(thrift.isSetDimensions());
+        Assertions.assertEquals(768, thrift.getDimensions());
+        Assertions.assertFalse(thrift.isSetEffort());
+    }
+
+    @Test
+    public void testLegacyDimensionsOnly() {
+        Map<String, String> raw = generalProperties();
+        Assertions.assertFalse(readMetadata(raw).toThrift().isSetDimensions());
+        for (String value : new String[] {"", " ", "0", "-1", "1.5", "bad", "2147483648"}) {
+            raw.put("ai.dimensions", value);
+            Assertions.assertFalse(readMetadata(raw).toThrift().isSetDimensions(), value);
+        }
+        raw.put("ai.dimensions", "512");
+        AIResource resource = new AIResource("new-resource");
+        Assertions.assertThrows(DdlException.class, () -> resource.setProperties(ImmutableMap.copyOf(raw)));
+        AIResource loaded = readMetadata(raw);
+        Assertions.assertThrows(DdlException.class,
+                () -> loaded.modifyProperties(ImmutableMap.of("ai.dimensions", "256")));
+        Assertions.assertEquals(512, loaded.toThrift().getDimensions());
     }
 
     @Test
     public void testInvalidNumericBinding() {
-        for (String key : new String[] {"ai.temperature", "ai.max_token", "ai.max_retries",
-                "ai.retry_delay_second", "ai.dimensions"}) {
+        for (String key : new String[] {"ai.max_retries", "ai.retry_delay_second"}) {
             for (String value : new String[] {"", " ", "not-a-number"}) {
                 Map<String, String> raw = generalProperties();
                 raw.put(key, value);
@@ -200,18 +218,6 @@ public class AIResourcePropertiesTest {
 
     private static Stream<Arguments> invalidNumericProperties() {
         return Stream.of(
-                Arguments.of("ai.temperature", "NaN"),
-                Arguments.of("ai.temperature", "Infinity"),
-                Arguments.of("ai.temperature", "-Infinity"),
-                Arguments.of("ai.temperature", "1e309"),
-                Arguments.of("ai.temperature", "-0.1"),
-                Arguments.of("ai.temperature", "1.1"),
-                Arguments.of("ai.temperature", "-2"),
-                Arguments.of("ai.max_token", "0"),
-                Arguments.of("ai.max_token", "-2"),
-                Arguments.of("ai.max_token", "-9223372036854775808"),
-                Arguments.of("ai.max_token", "9223372036854775808"),
-                Arguments.of("ai.max_token", "1.5"),
                 Arguments.of("ai.max_retries", "-1"),
                 Arguments.of("ai.max_retries", "-2147483648"),
                 Arguments.of("ai.max_retries", "2147483648"),
@@ -219,43 +225,23 @@ public class AIResourcePropertiesTest {
                 Arguments.of("ai.retry_delay_second", "-1"),
                 Arguments.of("ai.retry_delay_second", "-2147483648"),
                 Arguments.of("ai.retry_delay_second", "2147483648"),
-                Arguments.of("ai.retry_delay_second", "1.5"),
-                Arguments.of("ai.dimensions", "0"),
-                Arguments.of("ai.dimensions", "-2"),
-                Arguments.of("ai.dimensions", "-2147483648"),
-                Arguments.of("ai.dimensions", "2147483648"),
-                Arguments.of("ai.dimensions", "1.5"));
+                Arguments.of("ai.retry_delay_second", "1.5"));
     }
 
     @Test
     public void testNumericBoundaryValues() throws Exception {
         Map<String, String> raw = generalProperties();
-        raw.putAll(ImmutableMap.of("ai.temperature", "1", "ai.max_token", "9223372036854775807",
-                "ai.max_retries", "2147483647", "ai.retry_delay_second", "2147483647",
-                "ai.dimensions", "2147483647"));
+        raw.putAll(ImmutableMap.of("ai.max_retries", "2147483647", "ai.retry_delay_second", "2147483647"));
         AIResource resource = new AIResource("numeric-boundaries");
         resource.setProperties(ImmutableMap.copyOf(raw));
         TAIResource maximum = resource.toThrift();
-        Assertions.assertEquals(1.0, maximum.getTemperature());
-        Assertions.assertEquals(Long.MAX_VALUE, maximum.getMaxTokens());
         Assertions.assertEquals(Integer.MAX_VALUE, maximum.getMaxRetries());
         Assertions.assertEquals(Integer.MAX_VALUE, maximum.getRetryDelaySecond());
-        Assertions.assertEquals(Integer.MAX_VALUE, maximum.getDimensions());
 
-        resource.modifyProperties(ImmutableMap.of("ai.temperature", "0", "ai.max_token", "1",
-                "ai.max_retries", "0", "ai.retry_delay_second", "0", "ai.dimensions", "1"));
+        resource.modifyProperties(ImmutableMap.of("ai.max_retries", "0", "ai.retry_delay_second", "0"));
         TAIResource minimum = resource.toThrift();
-        Assertions.assertEquals(0.0, minimum.getTemperature());
-        Assertions.assertEquals(1L, minimum.getMaxTokens());
         Assertions.assertEquals(0, minimum.getMaxRetries());
         Assertions.assertEquals(0, minimum.getRetryDelaySecond());
-        Assertions.assertEquals(1, minimum.getDimensions());
-
-        resource.modifyProperties(ImmutableMap.of("ai.temperature", "-1", "ai.max_token", "-1",
-                "ai.dimensions", "-1"));
-        Assertions.assertEquals(-1.0, resource.toThrift().getTemperature());
-        Assertions.assertEquals(-1L, resource.toThrift().getMaxTokens());
-        Assertions.assertEquals(-1, resource.toThrift().getDimensions());
     }
 
     @Test
@@ -292,7 +278,7 @@ public class AIResourcePropertiesTest {
     @Test
     public void testLegacyOutOfRangeMetadataLoadsAndCanBeRepaired() throws Exception {
         Map<String, String> invalid = ImmutableMap.of(
-                "ai.max_token", "0", "ai.max_retries", "-1", "ai.retry_delay_second", "-1");
+                "ai.max_retries", "-1", "ai.retry_delay_second", "-1");
         for (Map.Entry<String, String> entry : invalid.entrySet()) {
             Map<String, String> raw = generalProperties();
             raw.put(entry.getKey(), entry.getValue());
@@ -312,18 +298,18 @@ public class AIResourcePropertiesTest {
         AIResource resource = new AIResource("typed-resource");
         resource.setProperties(ImmutableMap.copyOf(generalProperties()));
         resource.modifyProperties(ImmutableMap.of("ai.provider_type", "openai", "ai.api_key", "key",
-                "ai.effort", "high", "ai.max_token", "2048"));
+                "ai.max_retries", "5"));
         Assertions.assertEquals("OPENAI", resource.getProperty("ai.provider_type"));
-        Assertions.assertEquals(2048L, resource.toThrift().getMaxTokens());
+        Assertions.assertEquals("5", resource.getProperty("ai.max_retries"));
         Map<String, String> before = resource.getCopiedProperties();
         long version = resource.version;
         Assertions.assertThrows(DdlException.class,
-                () -> resource.modifyProperties(ImmutableMap.of("ai.effort", "invalid")));
+                () -> resource.modifyProperties(ImmutableMap.of("ai.max_retries", "invalid")));
         Assertions.assertEquals(before, resource.getCopiedProperties());
         Assertions.assertEquals(version, resource.version);
         Assertions.assertThrows(DdlException.class,
-                () -> resource.modifyProperties(ImmutableMap.of("ai.effort", "")));
-        Assertions.assertEquals("high", resource.toThrift().getEffort());
+                () -> resource.modifyProperties(ImmutableMap.of("ai.max_retries", "")));
+        Assertions.assertEquals("5", resource.getProperty("ai.max_retries"));
 
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream output = new DataOutputStream(bytes)) {
@@ -385,13 +371,9 @@ public class AIResourcePropertiesTest {
                 .put("ai.embed.mm.endpoint", "http://localhost:8002/embeddings")
                 .put("ai.embed.mm.model_name", "image-model")
                 .put("ai.embed.mm.api_key", "image-key")
-                .put("ai.temperature", "0.75")
-                .put("ai.max_token", "4294967296")
                 .put("ai.max_retries", "3")
                 .put("ai.retry_delay_second", "2")
-                .put("ai.dimensions", "768")
                 .put("ai.anthropic_version", "2023-06-01")
-                .put("ai.effort", "high")
                 .put("ai.enable_structured_output", "true")
                 .build());
         Map<String, String> raw = new HashMap<>();
@@ -401,16 +383,15 @@ public class AIResourcePropertiesTest {
         expected.put("custom.property", " retained ");
         expected.put("ai.validity_check", " false ");
         Assertions.assertEquals(expected, AIResourceProperties.of(raw).toMap());
-        Assertions.assertEquals(" \t768\t ", raw.get("ai.dimensions"));
+        Assertions.assertEquals(" \t3\t ", raw.get("ai.max_retries"));
 
         AIResource resource = new AIResource("normalized-resource");
         resource.setProperties(ImmutableMap.copyOf(raw));
         assertNormalizedMetadata(resource, expected);
 
-        resource.modifyProperties(ImmutableMap.of("ai.dimensions", " 1024 ",
-                "ai.max_retries", " 4 ", "ai.model_name", " updated-model ",
+        resource.modifyProperties(ImmutableMap.of("ai.max_retries", " 4 ", "ai.model_name", " updated-model ",
                 "ai.embed.api_key", " updated-key ", "ai.enable_structured_output", " false "));
-        expected.putAll(ImmutableMap.of("ai.dimensions", "1024", "ai.max_retries", "4",
+        expected.putAll(ImmutableMap.of("ai.max_retries", "4",
                 "ai.model_name", "updated-model", "ai.embed.api_key", "updated-key",
                 "ai.enable_structured_output", "false"));
         assertNormalizedMetadata(resource, expected);
@@ -426,11 +407,8 @@ public class AIResourcePropertiesTest {
             AIResource loaded = (AIResource) Resource.read(input);
             Assertions.assertEquals(expected, loaded.getCopiedProperties());
             Assertions.assertEquals(resource.toThrift(), loaded.toThrift());
-            Assertions.assertDoesNotThrow(() -> Double.parseDouble(loaded.getProperty("ai.temperature")));
-            Assertions.assertDoesNotThrow(() -> Long.parseLong(loaded.getProperty("ai.max_token")));
             Assertions.assertDoesNotThrow(() -> Integer.parseInt(loaded.getProperty("ai.max_retries")));
             Assertions.assertDoesNotThrow(() -> Integer.parseInt(loaded.getProperty("ai.retry_delay_second")));
-            Assertions.assertDoesNotThrow(() -> Integer.parseInt(loaded.getProperty("ai.dimensions")));
             Assertions.assertEquals(resource.toThrift().isEnableStructuredOutput(),
                     Boolean.parseBoolean(loaded.getProperty("ai.enable_structured_output")));
         }
@@ -445,8 +423,7 @@ public class AIResourcePropertiesTest {
         for (String key : new String[] {"ai.endpoint", "ai.provider_type", "ai.model_name", "ai.api_key",
                 "ai.embed.endpoint", "ai.embed.provider_type", "ai.embed.model_name", "ai.embed.api_key",
                 "ai.embed.mm.endpoint", "ai.embed.mm.provider_type", "ai.embed.mm.model_name", "ai.embed.mm.api_key",
-                "ai.temperature", "ai.max_token", "ai.max_retries", "ai.retry_delay_second", "ai.dimensions",
-                "ai.anthropic_version", "ai.effort"}) {
+                "ai.max_retries", "ai.retry_delay_second", "ai.anthropic_version"}) {
             for (String value : new String[] {"", " \t ", null}) {
                 Map<String, String> raw = generalProperties();
                 raw.put(key, value);
@@ -480,7 +457,7 @@ public class AIResourcePropertiesTest {
 
     @Test
     public void testLegacyBlankMetadataLoadsAndCanBeRepaired() throws Exception {
-        for (String key : new String[] {"ai.model_name", "ai.anthropic_version", "ai.effort", "ai.max_retries"}) {
+        for (String key : new String[] {"ai.model_name", "ai.anthropic_version", "ai.max_retries"}) {
             for (String value : new String[] {"", " \t "}) {
                 Map<String, String> raw = generalProperties();
                 raw.put(key, value);

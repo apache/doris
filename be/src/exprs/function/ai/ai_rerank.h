@@ -27,13 +27,9 @@ namespace doris {
 class FunctionAIRerank : public AIFunction<FunctionAIRerank> {
 public:
     static constexpr auto name = "ai_rerank";
-    static constexpr size_t number_of_arguments = 0;
+    static constexpr size_t base_arguments = 3;
 
     static FunctionPtr create() { return std::make_shared<FunctionAIRerank>(); }
-
-    bool is_variadic() const override { return true; }
-    bool use_default_implementation_for_constants() const override { return false; }
-    ColumnNumbers get_arguments_that_are_always_constant() const override { return {0, 3}; }
 
     DataTypePtr get_nested_return_type_impl(const DataTypes& /*arguments*/) const {
         auto entry = std::make_shared<DataTypeStruct>(
@@ -46,15 +42,15 @@ public:
     using PreparedFunctionImpl::execute;
 
     Status execute(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                   uint32_t result, size_t input_rows_count, const AIResource& config,
-                   std::shared_ptr<AIAdapter>& adapter) const {
+                   uint32_t result, size_t logical_rows, const AIResource& config,
+                   std::shared_ptr<AIAdapter>& adapter, const rapidjson::Value* option) const {
         const auto& query = block.get_by_position(arguments[1]);
+        const size_t input_rows_count = query.column->size();
         const auto& documents = block.get_by_position(arguments[2]);
-        const auto* option = arguments.size() == 4 ? &block.get_by_position(arguments[3]) : nullptr;
         ColumnUInt8::MutablePtr null_map;
         if (block.get_by_position(result).type->is_nullable()) {
             null_map = ColumnUInt8::create(input_rows_count, 0);
-            for (size_t i = 1; i < arguments.size(); ++i) {
+            for (size_t i = 1; i < base_arguments; ++i) {
                 const auto& arg = block.get_by_position(arguments[i]);
                 if (arg.type->is_nullable()) {
                     const auto& [column, is_const] = unpack_if_const(arg.column);
@@ -64,21 +60,12 @@ public:
                 }
             }
         }
-        record_input(context, input_rows_count, null_map);
+        record_input(context, logical_rows, null_map);
         if (null_map && !simd::contain_zero(null_map->get_data().data(), input_rows_count)) {
             block.get_by_position(result).column =
                     block.get_by_position(result).type->create_column_const(input_rows_count,
                                                                             Field());
             return Status::OK();
-        }
-
-        rapidjson::Document parameters;
-        if (option) {
-            RETURN_IF_ERROR(read_rerank_value(option->type->get_primitive_type(),
-                                              option->column->get_data_at(0), parameters));
-            if (!parameters.IsObject()) {
-                return Status::InvalidArgument("ai_rerank option must be a JSON object");
-            }
         }
 
         const auto& [column, is_const] = unpack_if_const(documents.column);
@@ -118,8 +105,7 @@ public:
                 RETURN_IF_ERROR(read_rerank_value(query.type->get_primitive_type(),
                                                   query.column->get_data_at(row), q));
                 std::string body;
-                RETURN_IF_ERROR(adapter->build_rerank_request(
-                        q, docs, option ? &parameters : nullptr, body));
+                RETURN_IF_ERROR(adapter->build_rerank_request(q, docs, body, option));
                 std::string response;
                 RETURN_IF_ERROR(send_request_to_llm(body, response, config, adapter, context));
                 const auto start = statistics ? MonotonicNanos() : 0;

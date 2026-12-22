@@ -49,6 +49,3 @@
 
 -- !ai_rerank_voyage --
 [{"index":1, "relevance_score":0.9334521178273196}, {"index":2, "relevance_score":0.34100082626411193}]
-
--- !ai_rerank_nim --
-[{"index":0, "relevance_score":-2.56640625}, {"index":1, "relevance_score":-6.23046875}]

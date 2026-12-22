@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
@@ -33,43 +34,44 @@ import java.util.List;
  * AI function 'AI_Sentiment'
  */
 public class AISentiment extends AIFunction {
-    public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE),
-            FunctionSignature.ret(StringType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT),
+    public static final List<FunctionSignature> SIGNATURES = appendOptionSignatures(ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
-    );
+    ));
 
     /**
      * constructor with 1 argument.
      */
     public AISentiment(Expression arg) {
-        this(new StringLiteral(getResourceName()), arg);
+        super("ai_sentiment", new StringLiteral(getResourceName()), arg);
     }
 
     /**
      * constructor with 2 argument.
      */
     public AISentiment(Expression arg0, Expression arg1) {
-        super("ai_sentiment", arg0, arg1);
+        super("ai_sentiment", prependDefaultResourceForJsonOption(SIGNATURES, arg0, arg1));
+    }
+
+    public AISentiment(Expression resource, Expression text, Expression option) {
+        super("ai_sentiment", resource, text, option);
+    }
+
+    private AISentiment(ScalarFunctionParams params) {
+        super(params);
     }
 
     @Override
     public AISentiment withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
-                "AI_SENTIMENT only accepts 1 or 2 arguments");
-        if (children.size() == 1) {
-            return new AISentiment(new StringLiteral(getResourceName()),
-                    children.get(0));
-        }
-        return new AISentiment(children.get(0), children.get(1));
+        Preconditions.checkArgument(children.size() == arity());
+        return new AISentiment(getFunctionParams(children));
     }
 
     @Override
-    public int getMaxArgsNum() {
-        return 2;
+    public int getCoreArgsNum() {
+        return 1;
     }
 
     @Override

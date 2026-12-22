@@ -46,9 +46,18 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AIAgg;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIClassify;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIExtract;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFixGrammar;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIMask;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIRerank;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISentiment;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AISimilarity;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AISummarize;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AITranslate;
 import org.apache.doris.nereids.trees.expressions.functions.ai.Embed;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -111,8 +120,6 @@ public class AIResourceTest {
     private String providerType;
     private String apiKey;
     private String modelName;
-    private String temperature;
-    private String maxToken;
     private String maxRetries;
     private String retryDelaySecond;
     private Map<String, String> aiProperties;
@@ -125,8 +132,6 @@ public class AIResourceTest {
         providerType = "openai";
         apiKey = "xxxxxxxxxxxxxxxxxxxxxxx";
         modelName = "gpt-3.5-turbo";
-        temperature = "0.5";
-        maxToken = "2048";
         maxRetries = "5";
         retryDelaySecond = "2";
 
@@ -206,18 +211,12 @@ public class AIResourceTest {
             Assertions.assertEquals(apiKey, aiResource.getProperty(AIProperties.API_KEY));
             Assertions.assertEquals(modelName, aiResource.getProperty(AIProperties.MODEL_NAME));
 
-            Assertions.assertEquals(AIProperties.DEFAULT_TEMPERATURE,
-                    aiResource.getProperty(AIProperties.TEMPERATURE));
-            Assertions.assertEquals(AIProperties.DEFAULT_MAX_TOKEN,
-                    aiResource.getProperty(AIProperties.MAX_TOKEN));
             Assertions.assertEquals(AIProperties.DEFAULT_MAX_RETRIES,
                     aiResource.getProperty(AIProperties.MAX_RETRIES));
             Assertions.assertEquals("1",
                     aiResource.getProperty(AIProperties.RETRY_DELAY_SECOND));
 
             // with no default settings
-            aiProperties.put(AIProperties.TEMPERATURE, temperature);
-            aiProperties.put(AIProperties.MAX_TOKEN, maxToken);
             aiProperties.put(AIProperties.MAX_RETRIES, maxRetries);
             aiProperties.put(AIProperties.RETRY_DELAY_SECOND, retryDelaySecond);
 
@@ -232,8 +231,6 @@ public class AIResourceTest {
             Assertions.assertEquals(providerType.toUpperCase(), aiResource.getProperty(AIProperties.PROVIDER_TYPE));
             Assertions.assertEquals(apiKey, aiResource.getProperty(AIProperties.API_KEY));
             Assertions.assertEquals(modelName, aiResource.getProperty(AIProperties.MODEL_NAME));
-            Assertions.assertEquals(temperature, aiResource.getProperty(AIProperties.TEMPERATURE));
-            Assertions.assertEquals(maxToken, aiResource.getProperty(AIProperties.MAX_TOKEN));
             Assertions.assertEquals(maxRetries, aiResource.getProperty(AIProperties.MAX_RETRIES));
             Assertions.assertEquals(retryDelaySecond, aiResource.getProperty(AIProperties.RETRY_DELAY_SECOND));
         }
@@ -448,6 +445,12 @@ public class AIResourceTest {
                             new JsonLiteral("{\"content_type\":\"image/png\",\"uri\":\"https://a/b.png\"}"))));
             Assertions.assertDoesNotThrow(function::checkLegalityBeforeTypeCoercion);
             Assertions.assertDoesNotThrow(function::checkLegalityAfterRewrite);
+            Embed withOption = new Embed(function.child(0), function.child(1), new JsonLiteral("{}"));
+            Assertions.assertTrue(withOption.hasOption());
+            Assertions.assertEquals(function.getSignature().argumentsTypes.get(1),
+                    withOption.getSignature().argumentsTypes.get(1));
+            Assertions.assertDoesNotThrow(withOption::checkLegalityBeforeTypeCoercion);
+            Assertions.assertDoesNotThrow(withOption::checkLegalityAfterRewrite);
         });
     }
 
@@ -481,6 +484,84 @@ public class AIResourceTest {
                 previousContext.setThreadLocalInfo();
             }
         }
+    }
+
+    @Test
+    public void testAIOptionSignaturesAndValidation() throws DdlException {
+        AIResource resource = new AIResource("option_test");
+        resource.setProperties(ImmutableMap.of("ai.provider_type", "LOCAL",
+                "ai.endpoint", "http://localhost:8000", "ai.model_name", "test"));
+        withAIResource(resource, () -> {
+            ConnectContext.get().getSessionVariable().defaultAIResource = resource.getName();
+            StringLiteral name = new StringLiteral(resource.getName());
+            StringLiteral text = new StringLiteral("text");
+            ArrayLiteral labels = new ArrayLiteral(ImmutableList.of(text));
+            JsonLiteral option = new JsonLiteral("{\"temperature\":0.5}");
+            StringLiteral json = new StringLiteral("{}");
+            Concat folded = new Concat(new StringLiteral("{"), new StringLiteral("}"));
+            List<BoundFunction> functions = ImmutableList.of(
+                    new AIGenerate(text, option), new AIFilter(text, option), new AIFixGrammar(text, option),
+                    new AISentiment(text, option), new AISummarize(text, option), new AIClassify(text, labels, option),
+                    new AIExtract(text, labels, option), new AIMask(text, labels, option),
+                    new AISimilarity(text, text, option), new AITranslate(text, text, option),
+                    new AIRerank(text, labels, option), new Embed(name, text, option), new AIAgg(text, text, option));
+            List<BoundFunction> plain = ImmutableList.of(
+                    new AIGenerate(name, text), new AIFilter(name, text), new AIFixGrammar(name, text),
+                    new AISentiment(name, text), new AISummarize(name, text), new AIClassify(name, text, labels),
+                    new AIExtract(name, text, labels), new AIMask(name, text, labels),
+                    new AISimilarity(name, text, text), new AITranslate(name, text, text),
+                    new AIRerank(name, text, labels), new Embed(name, text), new AIAgg(name, text, text));
+            for (int i = 0; i < functions.size(); i++) {
+                BoundFunction fn = functions.get(i);
+                BoundFunction base = plain.get(i);
+                Assertions.assertEquals(base.getArguments(), fn.getArguments().subList(0, fn.arity() - 1));
+                Assertions.assertEquals(base.getDataType(), fn.getDataType());
+                Assertions.assertEquals(JsonType.INSTANCE, fn.getSignature().argumentsTypes.get(fn.arity() - 1));
+                if (fn instanceof AIFunction) {
+                    Assertions.assertTrue(((AIFunction) fn).hasOption());
+                    Assertions.assertEquals(option, ((AIFunction) fn).getOptionArgument());
+                    Assertions.assertFalse(((AIFunction) base).hasOption());
+                }
+                for (BoundFunction call : ImmutableList.of(fn, base)) {
+                    call.checkLegalityBeforeTypeCoercion();
+                    call.checkLegalityAfterRewrite();
+                    Expression missing = call.withChildren((child, index) ->
+                            index == 0 ? new StringLiteral("missing_option_resource") : child);
+                    Assertions.assertThrows(AnalysisException.class, missing::checkLegalityBeforeTypeCoercion);
+                    Assertions.assertThrows(AnalysisException.class, missing::checkLegalityAfterRewrite);
+                    call.withChildren((child, index) -> index == 0 ? NullLiteral.INSTANCE : child)
+                            .checkLegalityBeforeTypeCoercion();
+                }
+                for (Expression valid : ImmutableList.of(option, new Cast(folded, JsonType.INSTANCE),
+                        new Cast(new StringLiteral("[]"), JsonType.INSTANCE),
+                        NullLiteral.INSTANCE)) {
+                    Expression call = fn.withChildren((child, index) -> index == fn.arity() - 1 ? valid : child);
+                    call.checkLegalityBeforeTypeCoercion();
+                    call.checkLegalityAfterRewrite();
+                }
+                Expression variable = fn.withChildren((child, index) ->
+                        index == fn.arity() - 1 ? new SlotReference("opt", JsonType.INSTANCE) : child);
+                Assertions.assertThrows(AnalysisException.class, variable::checkLegalityBeforeTypeCoercion);
+                for (Expression invalid : ImmutableList.of(new JsonLiteral("[]"), new JsonLiteral("1"),
+                        new JsonLiteral("null"))) {
+                    Expression call = fn.withChildren((child, index) -> index == fn.arity() - 1 ? invalid : child);
+                    call.checkLegalityBeforeTypeCoercion();
+                    Assertions.assertThrows(AnalysisException.class, call::checkLegalityAfterRewrite);
+                }
+            }
+            Assertions.assertTrue(new AIMask(name, text, labels).getSignature().argumentsTypes.get(2).isArrayType());
+            Assertions.assertFalse(new AIGenerate(name, json).hasOption());
+            Assertions.assertFalse(new AITranslate(name, text, json).hasOption());
+            Assertions.assertEquals(3, new AIAgg(name, text, json).arity());
+            Assertions.assertTrue(new AIClassify(text, NullLiteral.INSTANCE, json).hasOption());
+            Assertions.assertTrue(new AIExtract(text, labels, json).hasOption());
+            Assertions.assertTrue(new AIMask(text, labels, json).hasOption());
+            Embed file = new Embed(name, option);
+            Assertions.assertFalse(file.hasOption());
+            Assertions.assertEquals(JsonType.INSTANCE, file.getSignature().argumentsTypes.get(1));
+            Assertions.assertEquals(JsonType.INSTANCE, new Embed(name, option, json)
+                    .getSignature().argumentsTypes.get(1));
+        });
     }
 
     @Test
@@ -529,8 +610,7 @@ public class AIResourceTest {
                     new Cast(new StringLiteral("{}"), JsonType.INSTANCE))) {
                 new AIRerank(name, query, docs, value).checkLegalityBeforeTypeCoercion();
             }
-            for (Expression invalid : ImmutableList.of(new JsonLiteral("[]"), new StringLiteral("{"),
-                    new StringLiteral("{} 42"), new SlotReference("opt", JsonType.INSTANCE),
+            for (Expression invalid : ImmutableList.of(new SlotReference("opt", JsonType.INSTANCE),
                     new Cast(new SlotReference("s", StringType.INSTANCE), JsonType.INSTANCE))) {
                 Assertions.assertThrows(AnalysisException.class,
                         () -> new AIRerank(name, query, docs, invalid).checkLegalityBeforeTypeCoercion());
@@ -767,132 +847,6 @@ public class AIResourceTest {
     }
 
     @Test
-    public void testRejectInvalidEffort() {
-        Map<String, String> properties = new HashMap<>(aiProperties);
-        properties.put(AIProperties.EFFORT, "invalid");
-
-        AIResource aiResource = new AIResource("invalid-effort-resource");
-        DdlException exception = Assertions.assertThrows(DdlException.class,
-                () -> aiResource.setProperties(ImmutableMap.copyOf(properties)));
-        Assertions.assertTrue(exception.getMessage().contains(AIProperties.EFFORT));
-    }
-
-    @Test
-    public void testOpenAiDeepSeekAndQwenAcceptAllEffortLevels() throws DdlException {
-        List<String> providers = Arrays.asList("OPENAI", "DEEPSEEK", "QWEN");
-        List<String> effortLevels = Arrays.asList("none", "minimal", "low", "medium", "high", "xhigh", "max");
-        for (String provider : providers) {
-            for (String effort : effortLevels) {
-                Map<String, String> properties = new HashMap<>(aiProperties);
-                properties.put(AIProperties.PROVIDER_TYPE, provider);
-                properties.put(AIProperties.EFFORT, effort);
-
-                AIResource aiResource = new AIResource("effort-resource");
-                aiResource.setProperties(ImmutableMap.copyOf(properties));
-
-                Assertions.assertEquals(effort, aiResource.toThrift().getEffort());
-            }
-        }
-    }
-
-    @Test
-    public void testAnthropicEffortLevels() throws DdlException {
-        for (String effort : Arrays.asList("low", "medium", "high", "xhigh", "max")) {
-            Map<String, String> properties = new HashMap<>(aiProperties);
-            properties.put(AIProperties.PROVIDER_TYPE, "ANTHROPIC");
-            properties.put(AIProperties.EFFORT, effort);
-
-            AIResource aiResource = new AIResource("effort-resource");
-            aiResource.setProperties(ImmutableMap.copyOf(properties));
-
-            Assertions.assertEquals(effort, aiResource.toThrift().getEffort());
-        }
-
-        for (String effort : Arrays.asList("none", "minimal")) {
-            Map<String, String> properties = new HashMap<>(aiProperties);
-            properties.put(AIProperties.PROVIDER_TYPE, "ANTHROPIC");
-            properties.put(AIProperties.EFFORT, effort);
-
-            AIResource aiResource = new AIResource("invalid-anthropic-effort-resource");
-            Assertions.assertThrows(DdlException.class,
-                    () -> aiResource.setProperties(ImmutableMap.copyOf(properties)));
-        }
-    }
-
-    @Test
-    public void testGeminiEffortLevels() throws DdlException {
-        for (String effort : Arrays.asList("minimal", "low", "medium", "high")) {
-            Map<String, String> properties = new HashMap<>(aiProperties);
-            properties.put(AIProperties.PROVIDER_TYPE, "GEMINI");
-            properties.put(AIProperties.EFFORT, effort);
-
-            AIResource aiResource = new AIResource("effort-resource");
-            aiResource.setProperties(ImmutableMap.copyOf(properties));
-
-            Assertions.assertEquals(effort, aiResource.toThrift().getEffort());
-        }
-
-        for (String effort : Arrays.asList("none", "xhigh", "max")) {
-            Map<String, String> properties = new HashMap<>(aiProperties);
-            properties.put(AIProperties.PROVIDER_TYPE, "GEMINI");
-            properties.put(AIProperties.EFFORT, effort);
-
-            AIResource aiResource = new AIResource("invalid-gemini-effort-resource");
-            Assertions.assertThrows(DdlException.class,
-                    () -> aiResource.setProperties(ImmutableMap.copyOf(properties)));
-        }
-    }
-
-    @Test
-    public void testOtherProvidersAcceptAllEffortLevels() throws DdlException {
-        List<String> providers = Arrays.asList("LOCAL", "MOONSHOT", "MINIMAX", "ZHIPU", "BAICHUAN", "VOYAGEAI", "JINA");
-        List<String> effortLevels = Arrays.asList("none", "minimal", "low", "medium", "high", "xhigh", "max");
-        for (String provider : providers) {
-            for (String effort : effortLevels) {
-                Map<String, String> properties = new HashMap<>(aiProperties);
-                properties.put(AIProperties.PROVIDER_TYPE, provider);
-                properties.put(AIProperties.EFFORT, effort);
-
-                AIResource aiResource = new AIResource("effort-resource");
-                aiResource.setProperties(ImmutableMap.copyOf(properties));
-
-                Assertions.assertEquals(effort, aiResource.toThrift().getEffort());
-            }
-        }
-    }
-
-    @Test
-    public void testEmptyEffortIsRejected() throws DdlException {
-        Map<String, String> properties = new HashMap<>(aiProperties);
-        properties.put(AIProperties.EFFORT, "");
-
-        AIResource aiResource = new AIResource("empty-effort-resource");
-        Assertions.assertThrows(DdlException.class, () -> aiResource.setProperties(ImmutableMap.copyOf(properties)));
-    }
-
-    @Test
-    public void testRejectEmptyEffortOnModifyAndPersistence() throws Exception {
-        Map<String, String> properties = new HashMap<>(aiProperties);
-        properties.put(AIProperties.EFFORT, "high");
-
-        AIResource aiResource = new AIResource("non-empty-effort-resource");
-        aiResource.setProperties(ImmutableMap.copyOf(properties));
-        Assertions.assertThrows(DdlException.class,
-                () -> aiResource.modifyProperties(ImmutableMap.of(AIProperties.EFFORT, "")));
-
-        Assertions.assertEquals("high", aiResource.getProperty(AIProperties.EFFORT));
-        Assertions.assertEquals("high", aiResource.toThrift().getEffort());
-
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        aiResource.write(new DataOutputStream(bytes));
-        AIResource restoredResource = (AIResource) Resource.read(
-                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
-
-        Assertions.assertEquals("high", restoredResource.getProperty(AIProperties.EFFORT));
-        Assertions.assertEquals("high", restoredResource.toThrift().getEffort());
-    }
-
-    @Test
     public void testInvalidProvider() throws UserException {
         Assertions.assertThrows(DdlException.class, () -> {
             try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
@@ -961,8 +915,6 @@ public class AIResourceTest {
         Assertions.assertEquals(rAiResource2.getProperty(AIProperties.PROVIDER_TYPE), providerType.toUpperCase());
         Assertions.assertEquals(rAiResource2.getProperty(AIProperties.API_KEY), apiKey);
         Assertions.assertEquals(rAiResource2.getProperty(AIProperties.MODEL_NAME), modelName);
-        Assertions.assertEquals(rAiResource2.getProperty(AIProperties.TEMPERATURE), AIProperties.DEFAULT_TEMPERATURE);
-        Assertions.assertEquals(rAiResource2.getProperty(AIProperties.MAX_TOKEN), AIProperties.DEFAULT_MAX_TOKEN);
         Assertions.assertEquals(rAiResource2.getProperty(AIProperties.MAX_RETRIES), AIProperties.DEFAULT_MAX_RETRIES);
         Assertions.assertEquals(rAiResource2.getProperty(AIProperties.RETRY_DELAY_SECOND),
                             AIProperties.DEFAULT_RETRY_DELAY_SECOND);
@@ -987,11 +939,11 @@ public class AIResourceTest {
 
         Map<String, String> modify = new HashMap<>();
         modify.put("ai.api_key", "new_api_key");
-        modify.put("ai.temperature", "0.9");
+        modify.put("ai.max_retries", "5");
         aiResource.modifyProperties(modify);
 
         Assertions.assertEquals("new_api_key", aiResource.getProperty(AIProperties.API_KEY));
-        Assertions.assertEquals("0.9", aiResource.getProperty(AIProperties.TEMPERATURE));
+        Assertions.assertEquals("5", aiResource.getProperty(AIProperties.MAX_RETRIES));
     }
 
     @Test
@@ -1002,7 +954,6 @@ public class AIResourceTest {
         properties.put(AIProperties.EMBED_PROVIDER_TYPE, "openai");
         properties.put(AIProperties.EMBED_MODEL_NAME, "text-embedding-3-small");
         properties.put(AIProperties.EMBED_API_KEY, "embed-api-key");
-        properties.put(AIProperties.DIMENSIONS, "8");
 
         AIResource aiResource = new AIResource("normalized-provider-resource");
         aiResource.setProperties(ImmutableMap.copyOf(properties));
@@ -1032,8 +983,7 @@ public class AIResourceTest {
         aiResource.setProperties(ImmutableMap.of(
                 AIProperties.ENDPOINT, "http://127.0.0.1:8000/v1/chat/completions",
                 AIProperties.PROVIDER_TYPE, "local",
-                AIProperties.MODEL_NAME, "local-model",
-                AIProperties.DIMENSIONS, "8"));
+                AIProperties.MODEL_NAME, "local-model"));
 
         aiResource.modifyProperties(ImmutableMap.of(
                 AIProperties.EMBED_ENDPOINT, "http://127.0.0.1:8000/v1/embeddings",
@@ -1049,7 +999,6 @@ public class AIResourceTest {
     public void testModifyPropertiesNormalizesMultimodalProviderWhenValidityCheckDisabled()
             throws Exception {
         AIResource aiResource = new AIResource("validity-check-disabled-resource");
-        aiProperties.put(AIProperties.DIMENSIONS, "8");
         aiResource.setProperties(ImmutableMap.copyOf(aiProperties));
 
         aiResource.modifyProperties(ImmutableMap.of(
@@ -1066,37 +1015,36 @@ public class AIResourceTest {
     @Test
     public void testConcurrentModifyPropertiesPreservesIndependentUpdates() throws Exception {
         AIResource aiResource = new AIResource("concurrent-resource");
-        aiProperties.put(AIProperties.DIMENSIONS, "8");
         aiResource.setProperties(ImmutableMap.copyOf(aiProperties));
 
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<>();
-        Thread updateTemperature = new Thread(() -> modifyPropertiesAfterStart(
-                aiResource, ImmutableMap.of(AIProperties.TEMPERATURE, "0.8"), ready, start, failure));
-        Thread updateMaxToken = new Thread(() -> modifyPropertiesAfterStart(
-                aiResource, ImmutableMap.of(AIProperties.MAX_TOKEN, "4096"), ready, start, failure));
+        Thread updateRetries = new Thread(() -> modifyPropertiesAfterStart(
+                aiResource, ImmutableMap.of(AIProperties.MAX_RETRIES, "8"), ready, start, failure));
+        Thread updateDelay = new Thread(() -> modifyPropertiesAfterStart(
+                aiResource, ImmutableMap.of(AIProperties.RETRY_DELAY_SECOND, "4"), ready, start, failure));
 
         boolean bothWaiting;
         aiResource.writeLock();
         try {
-            updateTemperature.start();
-            updateMaxToken.start();
+            updateRetries.start();
+            updateDelay.start();
             Assertions.assertTrue(ready.await(5, TimeUnit.SECONDS));
             start.countDown();
-            bothWaiting = waitUntilBlocked(updateTemperature, updateMaxToken);
+            bothWaiting = waitUntilBlocked(updateRetries, updateDelay);
         } finally {
             aiResource.writeUnlock();
         }
 
-        updateTemperature.join(5000);
-        updateMaxToken.join(5000);
+        updateRetries.join(5000);
+        updateDelay.join(5000);
         Assertions.assertTrue(bothWaiting);
-        Assertions.assertFalse(updateTemperature.isAlive());
-        Assertions.assertFalse(updateMaxToken.isAlive());
+        Assertions.assertFalse(updateRetries.isAlive());
+        Assertions.assertFalse(updateDelay.isAlive());
         Assertions.assertNull(failure.get(), () -> "Concurrent ALTER failed: " + failure.get());
-        Assertions.assertEquals("0.8", aiResource.getProperty(AIProperties.TEMPERATURE));
-        Assertions.assertEquals("4096", aiResource.getProperty(AIProperties.MAX_TOKEN));
+        Assertions.assertEquals("8", aiResource.getProperty(AIProperties.MAX_RETRIES));
+        Assertions.assertEquals("4", aiResource.getProperty(AIProperties.RETRY_DELAY_SECOND));
     }
 
     private static void modifyPropertiesAfterStart(AIResource aiResource,

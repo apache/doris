@@ -92,11 +92,13 @@ TEST(AI_RERANK_TEST, RegisteredFunctionWithConstantColumns) {
             auto function = SimpleFunctionFactory::instance().get_function(
                     "ai_rerank", block.get_columns_with_type_and_name(), output);
             ASSERT_NE(function, nullptr);
-            ASSERT_FALSE(function->is_use_default_implementation_for_constants());
+            ASSERT_TRUE(function->is_use_default_implementation_for_constants());
             block.insert({nullptr, output, "result"});
             auto status = function->execute(ctx.get(), block, args, args.size(), rows);
             ASSERT_TRUE(status.ok()) << status.to_string();
-            const auto& result = block.get_by_position(args.size()).column;
+            const auto& column = block.get_by_position(args.size()).column;
+            ASSERT_TRUE(is_column_const(*column));
+            auto result = column->convert_to_full_column_if_const();
             ASSERT_EQ(rows, result->size());
             EXPECT_EQ(nullable, result->is_nullable());
             const auto& arrays = assert_cast<const ColumnArray&>(*remove_nullable(result));
@@ -111,7 +113,7 @@ TEST(AI_RERANK_TEST, RegisteredFunctionWithConstantColumns) {
         }
     }
     auto* profile = query->get_ai_statistics(state.fragment_id())->profile();
-    EXPECT_EQ(4 * rows, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(4, profile->get_counter("AIFunctionRequestCount")->value());
     EXPECT_EQ(4 * rows, profile->get_counter("AIFunctionInputRows")->value());
 }
 
@@ -136,6 +138,12 @@ TEST(AI_RERANK_TEST, EmptyAndNullInputsSkipRequests) {
     EXPECT_TRUE(function.is_variadic());
     EXPECT_EQ(0, function.get_number_of_arguments());
     EXPECT_EQ((ColumnNumbers {0, 3}), function.get_arguments_that_are_always_constant());
+    EXPECT_TRUE(function.use_default_implementation_for_constants());
+    Block invalid;
+    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+              function.execute_impl(ctx.get(), invalid, {0, 1}, 2, 4).code());
+    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+              function.execute_impl(ctx.get(), invalid, {0, 1, 2, 3, 4}, 5, 4).code());
     AIResource config(resource);
     function.normalize_endpoint(config);
     EXPECT_EQ(resource.endpoint, config.endpoint);
