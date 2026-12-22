@@ -19,15 +19,22 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/arena.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/string_buffer.hpp"
+#include "exprs/aggregate/aggregate_function_min_max.h"
+#include "exprs/aggregate/aggregate_function_min_max_by.h"
+#include "exprs/aggregate/aggregate_function_simple_factory.h"
 
 namespace doris {
 
@@ -320,6 +327,111 @@ TEST(SingleValueDataColumnTest, CompareCopyAndSerialize) {
     ASSERT_EQ(result->size(), 1);
     EXPECT_EQ((*result)[0],
               Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_INT>(1)}));
+}
+
+
+void register_aggregate_function_minmax(AggregateFunctionSimpleFactory& factory);
+
+TEST(SingleValueDataColumnTest, FileValueByScalarKeyOwnsAndPreservesWireFormat) {
+    using KeyState = SingleValueDataFixed<TYPE_INT>;
+    const auto file_type = std::make_shared<DataTypeFile>();
+    const auto key_type = std::make_shared<DataTypeInt32>();
+    const DataTypes inputs {file_type, key_type};
+    const int version = BeExecVersionManager::get_newest_version();
+    Arena arena;
+
+    auto source = file_type->create_column();
+    File first(6);
+    first[0] = Field::create_field<TYPE_STRING>("urn:first");
+    first[1] = Field::create_field<TYPE_BIGINT>(3);
+    File second(6);
+    second[0] = Field::create_field<TYPE_STRING>("urn:second");
+    second[2] = Field::create_field<TYPE_BIGINT>(42);
+    source->insert(Field::create_field<TYPE_FILE>(std::move(first)));
+    source->insert(Field::create_field<TYPE_FILE>(std::move(second)));
+    const auto expected_min = (*source)[0];
+    const auto expected_max = (*source)[1];
+    auto keys = ColumnInt32::create();
+    keys->insert_value(10);
+    keys->insert_value(20);
+
+    AggregateFunctionMaxByData<KeyState> max_state(inputs);
+    AggregateFunctionMinByData<KeyState> min_state(inputs);
+    for (size_t i = 0; i < source->size(); ++i) {
+        max_state.change_if_better(*source, *keys, i, arena);
+        min_state.change_if_better(*source, *keys, i, arena);
+    }
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_minmax(factory);
+    const DataTypes file_input {file_type};
+    auto any = factory.get("any", file_input, nullptr, false, -1);
+    ASSERT_NE(any, nullptr);
+    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMinData>(
+                      "min", file_input, nullptr, false, {}),
+              nullptr);
+    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMaxData>(
+                      "max", file_input, nullptr, false, {}),
+              nullptr);
+    auto any_state = std::make_unique<char[]>(any->size_of_data());
+    const IColumn* columns[] = {source.get()};
+    any->create(any_state.get());
+    any->add(any_state.get(), columns, 0, arena);
+    source->clear();
+
+    const auto check_file = [](const Field& value, const Field& expected) {
+        ASSERT_EQ(value.get_type(), TYPE_FILE);
+        const auto& actual_fields = value.get<TYPE_FILE>();
+        const auto& expected_fields = expected.get<TYPE_FILE>();
+        ASSERT_EQ(actual_fields.size(), expected_fields.size());
+        for (size_t i = 0; i < actual_fields.size(); ++i) {
+            ASSERT_EQ(actual_fields[i].get_type(), expected_fields[i].get_type());
+            EXPECT_EQ(actual_fields[i], expected_fields[i]);
+        }
+    };
+    const auto check = [&](const auto& state, const Field& expected, int32_t key) {
+        auto result = file_type->create_column();
+        state.insert_result_into(*result);
+        ASSERT_EQ(result->size(), 1);
+        check_file((*result)[0], expected);
+
+        auto actual = ColumnString::create();
+        BufferWritable writer(*actual);
+        state.write(writer, file_type, key_type, version);
+        writer.commit();
+
+        // Reference framing from the former SingleValueDataComplexType writer, followed
+        // by the unchanged fixed-width key state's framing.
+        auto expected_row = file_type->create_column();
+        expected_row->insert(expected);
+        auto legacy = ColumnString::create();
+        BufferWritable ref(*legacy);
+        ref.write_binary(true);
+        const auto size = file_type->get_uncompressed_serialized_bytes(*expected_row, version);
+        ref.write_binary(size);
+        ref.resize(size);
+        ASSERT_EQ(file_type->serialize(*expected_row, ref.data(), version), ref.data() + size);
+        ref.add_offset(size);
+        ref.write_binary(true);
+        ref.write_binary(key);
+        ref.commit();
+        EXPECT_EQ(actual->get_data_at(0).to_string(), legacy->get_data_at(0).to_string());
+
+        std::decay_t<decltype(state)> restored(inputs);
+        BufferReadable reader(legacy->get_data_at(0));
+        restored.read(reader, file_type, key_type, version, arena);
+        auto roundtrip = file_type->create_column();
+        restored.insert_result_into(*roundtrip);
+        ASSERT_EQ(roundtrip->size(), 1);
+        check_file((*roundtrip)[0], expected);
+    };
+    auto any_result = file_type->create_column();
+    any->insert_result_into(any_state.get(), *any_result);
+    any->destroy(any_state.get());
+    ASSERT_EQ(any_result->size(), 1);
+    check_file((*any_result)[0], expected_min);
+
+    check(min_state, expected_min, 10);
+    check(max_state, expected_max, 20);
 }
 
 } // namespace doris
