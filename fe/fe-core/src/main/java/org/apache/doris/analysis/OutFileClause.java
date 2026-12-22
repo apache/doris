@@ -835,10 +835,17 @@ public class OutFileClause {
         if (binding instanceof S3Properties && "v1".equalsIgnoreCase(Config.aws_credentials_provider_version)
                 && StringUtils.isBlank(writer.get(S3Properties.Env.ACCESS_KEY))) {
             S3Properties s3 = (S3Properties) binding;
-            boolean profile = s3.getAwsCredentialsProviderMode() == AwsCredentialsProviderMode.INSTANCE_PROFILE;
+            AwsCredentialsProviderMode mode = s3.getAwsCredentialsProviderMode();
+            boolean profile = mode == AwsCredentialsProviderMode.INSTANCE_PROFILE;
             // Without keys, v1 FE uses the instance profile only to assume a role. Otherwise it is anonymous.
             if (StringUtils.isNotBlank(s3.getS3IAMRole()) && !profile) {
                 throw new AnalysisException("s3.resource requires INSTANCE_PROFILE for a role without keys in v1");
+            }
+            // The v1 BE replaces every non-profile mode with anonymous access when there are no keys.
+            if (!profile && mode != AwsCredentialsProviderMode.DEFAULT
+                    && mode != AwsCredentialsProviderMode.ANONYMOUS) {
+                throw new AnalysisException("s3.resource without keys would use anonymous access instead of "
+                        + mode.getMode() + " in v1");
             }
             if (deleteExistingFiles && profile && StringUtils.isBlank(s3.getS3IAMRole())) {
                 throw new AnalysisException("s3.resource cannot use INSTANCE_PROFILE without a role"

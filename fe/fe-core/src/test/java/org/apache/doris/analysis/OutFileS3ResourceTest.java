@@ -36,6 +36,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 
 import java.util.Map;
 
@@ -103,14 +104,67 @@ class OutFileS3ResourceTest extends TestWithFeService {
                 "repeated slashes");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"ENV", "SYSTEM_PROPERTIES", "WEB_IDENTITY", "CONTAINER", "ENVIRONMENT"})
+    void rejectsIgnoredV1ProvidersWithoutKeys(String mode) throws Exception {
+        String name = "unkeyed_" + mode;
+        executeSql("CREATE RESOURCE '" + name + "' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.credentials_provider_type'='" + mode + "', 's3_validity_check'='false')");
+        String previous = Config.aws_credentials_provider_version;
+        boolean deleteEnabled = Config.enable_delete_existing_files;
+        try {
+            Config.aws_credentials_provider_version = "v1";
+            Config.enable_delete_existing_files = true;
+            assertRejected(DESTINATION, ImmutableMap.of("s3.resource", name), "would use anonymous access");
+            assertRejected(DESTINATION, ImmutableMap.of("s3.resource", name, "delete_existing_files", "true"),
+                    "would use anonymous access");
+            // Static keys take precedence over the configured provider in both FE and BE.
+            executeSql("ALTER RESOURCE '" + name + "' PROPERTIES ('s3.access_key'='example',"
+                    + "'s3.secret_key'='example')");
+            OutFileClause keyed = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", name));
+            Assertions.assertEquals("example", keyed.toSinkOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        } finally {
+            Config.aws_credentials_provider_version = previous;
+            Config.enable_delete_existing_files = deleteEnabled;
+        }
+    }
+
     @Test
-    void acceptsProcessLocalCredentials() throws Exception {
+    void usesEnvironmentCredentialsInV2() throws Exception {
         executeSql("CREATE RESOURCE 'env_store' PROPERTIES ('type'='s3',"
                 + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
                 + "'s3.credentials_provider_type'='ENV', 's3_validity_check'='false')");
-        TResultFileSinkOptions options = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "env_store"))
-                .toSinkOptions();
-        Assertions.assertEquals("ENV", options.getBrokerProperties().get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        String previous = Config.aws_credentials_provider_version;
+        try {
+            Config.aws_credentials_provider_version = "v2";
+            OutFileClause clause = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", "env_store"));
+            S3Properties binding = (S3Properties) clause.getBrokerDesc().getStorageProperties();
+            Assertions.assertInstanceOf(EnvironmentVariableCredentialsProvider.class,
+                    binding.getAwsCredentialsProvider());
+            Assertions.assertEquals("ENV", clause.toSinkOptions().getBrokerProperties()
+                    .get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        } finally {
+            Config.aws_credentials_provider_version = previous;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DEFAULT", "ANONYMOUS"})
+    void preservesV1AnonymousAccess(String mode) throws Exception {
+        String name = "anonymous_" + mode;
+        executeSql("CREATE RESOURCE '" + name + "' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.credentials_provider_type'='" + mode + "', 's3_validity_check'='false')");
+        String previous = Config.aws_credentials_provider_version;
+        try {
+            Config.aws_credentials_provider_version = "v1";
+            OutFileClause clause = analyze(DESTINATION, "orc", ImmutableMap.of("s3.resource", name));
+            S3Properties binding = (S3Properties) clause.getBrokerDesc().getStorageProperties();
+            Assertions.assertTrue(binding.getAwsCredentialsProvider() instanceof AnonymousCredentialsProvider);
+        } finally {
+            Config.aws_credentials_provider_version = previous;
+        }
     }
 
     @Test

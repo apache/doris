@@ -51,7 +51,9 @@ suite("test_outfile_s3_resource", "p0") {
             "s3_validity_check" = "false", ${storage})""")
         JdbcUtils.executeToList(context.getConnection(), "CREATE USER '${user}' IDENTIFIED BY '${password}'")
         if (isCloudMode()) {
-            def cluster = (sql "SHOW CLUSTERS")[0][0]
+            // SHOW CLUSTERS sorts by name, so a standby group can appear before the session's group.
+            def cluster = sql_return_maparray("SHOW CLUSTERS").find { it.is_current == "TRUE" }?.cluster
+            assertTrue(cluster != null && !cluster.isEmpty(), "Expected a current compute group for OUTFILE")
             sql "GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO '${user}'"
         }
         connectToDoris(user, password, url) {
