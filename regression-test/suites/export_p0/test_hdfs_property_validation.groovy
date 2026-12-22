@@ -25,15 +25,18 @@ suite("test_hdfs_property_validation", "p0") {
             "hadoop.password" = "unused",
             "dfs.client.hedged.read.threadpool.size" = "128",
             "dfs.client.hedged.read.threshold.millis" = "500",
-            "dfs.client.retry.max.attempts" = "3",
+            "dfs.client.retry.max.attempts" = "0x3",
             "dfs.client.use.datanode.hostname" = "true")
     """
 
+    // Only Hadoop interprets tuning values. EXPLAIN does not construct the writer.
     sql """
         EXPLAIN INSERT INTO hdfs(
             "file_path" = "hdfs://127.0.0.1:8020/test/output_",
             "format" = "csv",
-            "dfs.client.read.prefetch.size" = "4194304") SELECT 1
+            "dfs.client.read.prefetch.size" = "4194304",
+            "dfs.client.hedged.read.threadpool.size" = "-1",
+            "dfs.client.failover.random.order" = "default") SELECT 1
     """
     test {
         sql """
@@ -49,14 +52,14 @@ suite("test_hdfs_property_validation", "p0") {
             EXPLAIN INSERT INTO hdfs(
                 "file_path" = "hdfs://127.0.0.1:8020/test/output_",
                 "format" = "csv",
-                "dfs.client.hedged.read.threadpool.size" = "-1") SELECT 1
+                "hadoop.rpc.protection" = "unsupported") SELECT 1
         """
-        exception "Unsupported Hadoop property: dfs.client.hedged.read.threadpool.size"
+        exception "Unsupported Hadoop property: hadoop.rpc.protection"
     }
 
     // All failures must come from FE analysis.
     for (String key : ["fs.unlisted", "dfs.unlisted", "hadoop.unlisted", "fs.viewfs.mounttable.ns.homedir",
-                        "dfs.client.retry.unlisted", "dfs.domain.socket.path", "dfs.client.failover.random.order"]) {
+                        "dfs.client.retry.unlisted", "dfs.domain.socket.path", "hadoop.security.authentication"]) {
         test {
             sql """
                 SELECT * FROM hdfs(

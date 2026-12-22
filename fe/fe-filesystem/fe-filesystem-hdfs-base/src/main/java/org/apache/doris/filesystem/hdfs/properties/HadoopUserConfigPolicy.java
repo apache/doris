@@ -17,13 +17,11 @@
 
 package org.apache.doris.filesystem.hdfs.properties;
 
-import com.google.common.primitives.Longs;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.Failover;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.HedgedRead;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.Read;
 import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys.Read.ShortCircuit;
-import org.apache.hadoop.util.StringUtils.TraditionalBinaryPrefix;
 
 import java.net.URI;
 import java.util.Arrays;
@@ -32,12 +30,12 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
  * Selects SQL overrides before merging them with operator XML and provider defaults.
- * Prefixes select a family of rules. Only exact client options or declared topology keys may pass.
+ * Prefixes select the allowed keys. Hadoop parses tuning values. Doris checks security-sensitive
+ * values and binds HA options to the declared topology.
  */
 final class HadoopUserConfigPolicy {
     private static final String FAILOVER = Failover.PROXY_PROVIDER_KEY_PREFIX + ".";
@@ -53,63 +51,25 @@ final class HadoopUserConfigPolicy {
             "fs.s3.support");
     private static final Pattern JFS_META = Pattern.compile("juicefs\\.([a-zA-Z0-9_-]+\\.)?meta");
     private static final Set<String> PROTECTION = Set.of("authentication", "integrity", "privacy");
-    // All SQL values, including free-form strings, are checked for variable references in select().
-    private static final Predicate<String> LITERAL = v -> true;
-    private static final Predicate<String> BOOLEAN = v -> "true".equalsIgnoreCase(v) || "false".equalsIgnoreCase(v);
-    private static final Predicate<String> NON_NEGATIVE_INT = range(0, Integer.MAX_VALUE);
-    private static final Predicate<String> NON_NEGATIVE_LONG = range(0, Long.MAX_VALUE);
-    private static final Predicate<String> AUTH = v -> "simple".equalsIgnoreCase(v) || "kerberos".equalsIgnoreCase(v);
-    private static final Predicate<String> QOP = v -> Arrays.stream(v.split(",", -1))
-            .allMatch(level -> PROTECTION.contains(level.trim().toLowerCase(Locale.ROOT)));
 
     // Use the client constants, including options that do not appear in hdfs-default.xml.
-    private static final Map<String, Predicate<String>> CLIENT = Map.ofEntries(
-            Map.entry(HdfsClientConfigKeys.DFS_CLIENT_USE_DN_HOSTNAME, BOOLEAN),
-            Map.entry(HdfsClientConfigKeys.DFS_CLIENT_SOCKET_TIMEOUT_KEY, NON_NEGATIVE_INT),
-            Map.entry(Read.PREFETCH_SIZE_KEY, range(1, Long.MAX_VALUE)),
-            Map.entry(ShortCircuit.KEY, BOOLEAN),
-            Map.entry(ShortCircuit.METRICS_SAMPLING_PERCENTAGE_KEY, range(0, 100)),
-            Map.entry(ShortCircuit.STREAMS_CACHE_SIZE_KEY, NON_NEGATIVE_INT),
-            Map.entry(ShortCircuit.STREAMS_CACHE_EXPIRY_MS_KEY, NON_NEGATIVE_LONG),
-            Map.entry(HedgedRead.THREADPOOL_SIZE_KEY, NON_NEGATIVE_INT),
-            Map.entry(HedgedRead.THRESHOLD_MILLIS_KEY, NON_NEGATIVE_LONG),
-            Map.entry(HdfsClientConfigKeys.BlockWrite.RETRIES_KEY, NON_NEGATIVE_INT),
-            Map.entry(HdfsClientConfigKeys.Retry.MAX_ATTEMPTS_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.MAX_ATTEMPTS_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.SLEEPTIME_BASE_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.SLEEPTIME_MAX_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.CONNECTION_RETRIES_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.CONNECTION_RETRIES_ON_SOCKET_TIMEOUTS_KEY, NON_NEGATIVE_INT),
-            Map.entry(Failover.RANDOM_ORDER, BOOLEAN));
-
-    private static final Map<String, Predicate<String>> DFS = Map.of(
-            HdfsClientConfigKeys.DFS_NAMESERVICES, LITERAL,
-            HdfsClientConfigKeys.DFS_NAMENODE_KERBEROS_PRINCIPAL_KEY, LITERAL,
-            HdfsClientConfigKeys.DFS_DATA_TRANSFER_PROTECTION_KEY, QOP,
-            HdfsClientConfigKeys.DFS_REPLICATION_KEY, range(1, Short.MAX_VALUE),
-            HdfsClientConfigKeys.DFS_BLOCK_SIZE_KEY, HadoopUserConfigPolicy::positiveBytes);
-
-    private static final Map<String, Predicate<String>> AUTHENTICATION = Map.ofEntries(
-            Map.entry("hadoop.username", LITERAL),
-            Map.entry("hadoop.kerberos.principal", LITERAL),
-            Map.entry("hadoop.kerberos.keytab", LITERAL),
-            Map.entry("hadoop.security.auth_to_local", LITERAL),
-            Map.entry("hadoop.security.authentication", AUTH),
-            Map.entry("hadoop.rpc.protection", QOP),
-            Map.entry("hadoop.security.token.service.use_ip", BOOLEAN),
-            Map.entry("hadoop.kerberos.keytab.login.autorenewal.enabled", BOOLEAN),
-            Map.entry("ipc.client.fallback-to-simple-auth-allowed", BOOLEAN),
-            Map.entry("hadoop.kerberos.min.seconds.before.relogin", range(0, Long.MAX_VALUE / 1000)));
-
-    private static final Map<String, Predicate<String>> OSS = Map.of(
-            "fs.oss.endpoint", LITERAL,
-            "fs.oss.accessKeyId", LITERAL,
-            "fs.oss.accessKeySecret", LITERAL,
-            "fs.oss.region", LITERAL,
-            "fs.oss.securityToken", LITERAL,
-            "fs.oss.connection.timeout", NON_NEGATIVE_INT,
-            "fs.oss.connection.establish.timeout", NON_NEGATIVE_INT,
-            "fs.oss.upload.thread.concurrency", range(1, Integer.MAX_VALUE));
+    private static final Set<String> CLIENT_OPTIONS = Set.of(
+            HdfsClientConfigKeys.DFS_CLIENT_USE_DN_HOSTNAME, HdfsClientConfigKeys.DFS_CLIENT_SOCKET_TIMEOUT_KEY,
+            Read.PREFETCH_SIZE_KEY, ShortCircuit.KEY, ShortCircuit.METRICS_SAMPLING_PERCENTAGE_KEY,
+            ShortCircuit.STREAMS_CACHE_SIZE_KEY, ShortCircuit.STREAMS_CACHE_EXPIRY_MS_KEY,
+            HedgedRead.THREADPOOL_SIZE_KEY, HedgedRead.THRESHOLD_MILLIS_KEY,
+            HdfsClientConfigKeys.BlockWrite.RETRIES_KEY, HdfsClientConfigKeys.Retry.MAX_ATTEMPTS_KEY,
+            Failover.MAX_ATTEMPTS_KEY, Failover.SLEEPTIME_BASE_KEY, Failover.SLEEPTIME_MAX_KEY,
+            Failover.CONNECTION_RETRIES_KEY, Failover.CONNECTION_RETRIES_ON_SOCKET_TIMEOUTS_KEY, Failover.RANDOM_ORDER);
+    private static final Set<String> DFS_OPTIONS = Set.of(
+            HdfsClientConfigKeys.DFS_NAMESERVICES, HdfsClientConfigKeys.DFS_NAMENODE_KERBEROS_PRINCIPAL_KEY,
+            HdfsClientConfigKeys.DFS_REPLICATION_KEY, HdfsClientConfigKeys.DFS_BLOCK_SIZE_KEY);
+    private static final Set<String> HADOOP_OPTIONS = Set.of(
+            "hadoop.username", "hadoop.kerberos.principal", "hadoop.kerberos.keytab",
+            "hadoop.security.auth_to_local", "hadoop.kerberos.min.seconds.before.relogin");
+    private static final Set<String> OSS_OPTIONS = Set.of(
+            "fs.oss.endpoint", "fs.oss.accessKeyId", "fs.oss.accessKeySecret", "fs.oss.region", "fs.oss.securityToken",
+            "fs.oss.connection.timeout", "fs.oss.connection.establish.timeout", "fs.oss.upload.thread.concurrency");
 
     private HadoopUserConfigPolicy() {
     }
@@ -137,7 +97,7 @@ final class HadoopUserConfigPolicy {
             }
             if (!hadoopKey && !"ipc.client.fallback-to-simple-auth-allowed".equals(key)) {
                 // Typed aliases are translated by their provider.
-                if (("hdfs.authentication.type".equals(key) && !AUTH.test(value))
+                if (("hdfs.authentication.type".equals(key) && !validAuthentication(value))
                         || ("oss.hdfs.fs.defaultFS".equals(key) && !validDefaultFs(value, schemes))) {
                     throw unsupported(key);
                 }
@@ -148,8 +108,7 @@ final class HadoopUserConfigPolicy {
                 selected.put(key, rpcAddress(key, value));
                 return;
             }
-            Predicate<String> rule = ruleFor(key, haKeys, schemes);
-            if (rule == null || !rule.test(value)) {
+            if (!isAllowed(key, value, haKeys, schemes)) {
                 throw unsupported(key);
             }
             // bindAll also creates a plain HDFS fallback for OSS catalogs. Keep OSS inputs in their owner.
@@ -165,50 +124,52 @@ final class HadoopUserConfigPolicy {
         return new IllegalArgumentException("Unsupported Hadoop property: " + key);
     }
 
-    private static Predicate<String> ruleFor(String key, Set<String> haKeys, Set<String> schemes) {
+    private static boolean isAllowed(String key, String value, Set<String> haKeys, Set<String> schemes) {
         if (haKeys.contains(key)) {
-            return key.startsWith(FAILOVER) ? FAILOVER_PROVIDERS::contains : LITERAL;
-        }
-        if (key.startsWith(HdfsClientConfigKeys.PREFIX)) {
-            return CLIENT.get(key);
-        }
-        if (key.startsWith("dfs.")) {
-            return DFS.get(key);
-        }
-        if (key.startsWith("hadoop.") || key.startsWith("ipc.")) {
-            return AUTHENTICATION.get(key);
-        }
-        if (key.startsWith("fs.oss.")) {
-            return OSS.get(key);
+            return !key.startsWith(FAILOVER) || FAILOVER_PROVIDERS.contains(value);
         }
         switch (key) {
             case "fs.defaultFS":
-                return value -> validDefaultFs(value, schemes);
+                return validDefaultFs(value, schemes);
+            case "fs.jfs.impl":
+                return schemes.contains("jfs") && "io.juicefs.JuiceFileSystem".equals(value);
+            case "fs.AbstractFileSystem.jfs.impl":
+                return schemes.contains("jfs") && "io.juicefs.JuiceFS".equals(value);
+            case "hadoop.security.authentication":
+                return validAuthentication(value);
+            case HdfsClientConfigKeys.DFS_DATA_TRANSFER_PROTECTION_KEY:
+            case "hadoop.rpc.protection":
+                return Arrays.stream(value.split(",", -1))
+                        .allMatch(level -> PROTECTION.contains(level.trim().toLowerCase(Locale.ROOT)));
             case "fs.hdfs.support":
             case "fs.oss-hdfs.support":
-                return BOOLEAN;
-            case "fs.jfs.impl":
-                return schemes.contains("jfs") ? "io.juicefs.JuiceFileSystem"::equals : null;
-            case "fs.AbstractFileSystem.jfs.impl":
-                return schemes.contains("jfs") ? "io.juicefs.JuiceFS"::equals : null;
+            case "hadoop.security.token.service.use_ip":
+            case "hadoop.kerberos.keytab.login.autorenewal.enabled":
+            case "ipc.client.fallback-to-simple-auth-allowed":
+                return "true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value);
             default:
-                return schemes.contains("jfs") && JFS_META.matcher(key).matches() ? LITERAL : null;
+                return isPassThroughOption(key, schemes);
         }
     }
 
-    private static Predicate<String> range(long min, long max) {
-        return value -> {
-            Long number = Longs.tryParse(value);
-            return number != null && number >= min && number <= max;
-        };
+    private static boolean isPassThroughOption(String key, Set<String> schemes) {
+        if (key.startsWith(HdfsClientConfigKeys.PREFIX)) {
+            return CLIENT_OPTIONS.contains(key);
+        }
+        if (key.startsWith("dfs.")) {
+            return DFS_OPTIONS.contains(key);
+        }
+        if (key.startsWith("hadoop.")) {
+            return HADOOP_OPTIONS.contains(key);
+        }
+        if (key.startsWith("fs.oss.")) {
+            return OSS_OPTIONS.contains(key);
+        }
+        return schemes.contains("jfs") && JFS_META.matcher(key).matches();
     }
 
-    private static boolean positiveBytes(String value) {
-        try {
-            return !value.isBlank() && TraditionalBinaryPrefix.string2long(value) > 0;
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
+    private static boolean validAuthentication(String value) {
+        return "simple".equalsIgnoreCase(value) || "kerberos".equalsIgnoreCase(value);
     }
 
     private static boolean validDefaultFs(String value, Set<String> schemes) {

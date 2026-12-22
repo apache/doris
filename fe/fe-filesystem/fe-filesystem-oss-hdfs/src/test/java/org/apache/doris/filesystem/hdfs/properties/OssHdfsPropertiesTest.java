@@ -56,17 +56,18 @@ class OssHdfsPropertiesTest {
     }
 
     @Test
-    void validatesOssTimeoutsBeforeProjection() {
+    void passesOssTuningValuesUnchangedToBothProjections() {
         Map<String, String> raw = baseProps();
-        for (String key : new String[] {"fs.oss.connection.timeout", "fs.oss.connection.establish.timeout"}) {
-            raw.put(key, "3000");
-            OssHdfsProperties props = initialized(raw);
-            Assertions.assertEquals("3000", props.toHadoopConfigurationMap().get(key));
-            Assertions.assertEquals("3000", props.toMap().get(key));
-            raw.put(key, "-1");
-            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
-            raw.remove(key);
-        }
+        Map<String, String> tuning = Map.of("fs.oss.connection.timeout", "-1",
+                "fs.oss.connection.establish.timeout", "0x1000", "fs.oss.upload.thread.concurrency", "0");
+        raw.putAll(tuning);
+        OssHdfsProperties props = initialized(raw);
+        Assertions.assertTrue(props.toHadoopConfigurationMap().entrySet().containsAll(tuning.entrySet()));
+        Assertions.assertTrue(props.toMap().entrySet().containsAll(tuning.entrySet()));
+
+        raw.put("fs.oss.connection.timeout", "${unresolved}");
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
+        Assertions.assertEquals("Unsupported Hadoop property: fs.oss.connection.timeout", error.getMessage());
     }
 
     @Test

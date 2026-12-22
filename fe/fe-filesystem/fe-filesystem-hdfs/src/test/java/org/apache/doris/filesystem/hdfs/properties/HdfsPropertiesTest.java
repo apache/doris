@@ -111,9 +111,18 @@ class HdfsPropertiesTest {
     }
 
     @Test
-    void hedgedReadOptionsReachBothProjections() {
-        Map<String, String> raw = Map.of("dfs.client.hedged.read.threadpool.size", "128",
-                "dfs.client.hedged.read.threshold.millis", "500");
+    void passesTuningValuesUnchangedToBothProjections() {
+        // Binding preserves the text even when the Hadoop client may reject it later.
+        Map<String, String> raw = Map.of(
+                "dfs.client.hedged.read.threadpool.size", "-1",
+                "dfs.client.hedged.read.threshold.millis", "3000000000",
+                "dfs.client.retry.max.attempts", "0x3",
+                "dfs.client.read.shortcircuit.metrics.sampling.percentage", "101",
+                "dfs.client.failover.random.order", "default",
+                "dfs.client.use.datanode.hostname", "maybe",
+                "dfs.replication", "0",
+                "dfs.blocksize", "client-defined",
+                "hadoop.kerberos.min.seconds.before.relogin", "9223372036854775807");
         HdfsProperties props = new HdfsProperties(raw);
         props.initNormalizeAndCheckProps();
         Assertions.assertTrue(props.matchedProperties().entrySet().containsAll(raw.entrySet()));
@@ -124,11 +133,13 @@ class HdfsPropertiesTest {
     @Test
     void hadoopClientCanReadProjectedSizesAndThresholds() {
         Map<String, String> config = resolve(Map.of("dfs.blocksize", "64M",
+                "dfs.client.retry.max.attempts", "0x3",
                 "dfs.client.read.prefetch.size", "4194304",
                 "dfs.client.hedged.read.threadpool.size", "8",
                 "dfs.client.hedged.read.threshold.millis", "3000000000"));
         DfsClientConf client = new DfsClientConf(HdfsConfigBuilder.build(config));
         Assertions.assertEquals(64L << 20, client.getDefaultBlockSize());
+        Assertions.assertEquals(3, client.getMaxRetryAttempts());
         Assertions.assertEquals(4L << 20, client.getPrefetchSize());
         Assertions.assertEquals(8, client.getHedgedReadThreadpoolSize());
         Assertions.assertEquals(3000000000L, client.getHedgedReadThresholdMillis());
@@ -136,23 +147,16 @@ class HdfsPropertiesTest {
 
     @ParameterizedTest
     @CsvSource({
-            "dfs.client.hedged.read.threadpool.size, 0, 2147483648",
-            "dfs.client.hedged.read.threshold.millis, 3000000000, -1",
-            "dfs.client.read.prefetch.size, 4194304, 4m",
-            "dfs.client.read.shortcircuit.metrics.sampling.percentage, 100, 101",
-            "dfs.client.read.shortcircuit.streams.cache.size, 64, -1",
-            "dfs.client.read.shortcircuit.streams.cache.expiry.ms, 5000, 9223372036854775808",
-            "dfs.client.failover.random.order, FALSE, yes",
-            "dfs.client.failover.connection.retries.on.timeouts, 3, 1.5",
-            "dfs.client.failover.sleep.base.millis, 100, -2",
-            "dfs.client.retry.max.attempts, 2, abc",
-            "dfs.client.block.write.retries, 1, -1",
-            "dfs.replication, 3, 0",
-            "dfs.blocksize, 128M, 9223372036854775807m",
-            "hadoop.kerberos.min.seconds.before.relogin, 60, 9223372036854775807",
-            "dfs.data.transfer.protection, 'integrity, privacy', 'privacy,'"
+            "hadoop.security.authentication, simple, unsupported",
+            "hadoop.rpc.protection, privacy, unknown",
+            "dfs.data.transfer.protection, 'integrity, privacy', 'privacy,'",
+            "ipc.client.fallback-to-simple-auth-allowed, false, maybe",
+            "hadoop.security.token.service.use_ip, true, maybe",
+            "hadoop.kerberos.keytab.login.autorenewal.enabled, false, maybe",
+            "fs.hdfs.support, true, maybe",
+            "fs.oss-hdfs.support, false, maybe"
     })
-    void validatesClientValuesByFunction(String key, String valid, String invalid) {
+    void validatesSecurityAndRoutingValues(String key, String valid, String invalid) {
         Assertions.assertEquals(valid, resolve(Map.of(key, valid)).get(key));
         IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> resolve(Map.of(key, invalid)));
@@ -272,11 +276,11 @@ class HdfsPropertiesTest {
     void rejectsInvalidValuesAndUndeclaredHaNodes() {
         Map<String, String> ha = haConfig();
         Assertions.assertDoesNotThrow(() -> resolve(ha));
-        Map.of("fs.defaultFS", "unsupported://ns", "dfs.client.use.datanode.hostname", "maybe",
+        Map.of("fs.defaultFS", "unsupported://ns", "dfs.client.use.datanode.hostname", "${unresolved}",
                 "dfs.client.failover.proxy.provider.ns", "unsupported",
                 "dfs.namenode.rpc-address.ns.nn1", "not-an-address",
                 "dfs.namenode.rpc-address.ns.nn3", "host:8020",
-                "hadoop.rpc.protection", "unknown", "dfs.data.transfer.protection", ",",
+                "dfs.client.retry.max.attempts", "${unresolved}",
                 "hadoop.username", "${unresolved}", "hdfs.authentication.kerberos.keytab", "${unresolved}",
                 "hdfs.authentication.type", "unsupported").forEach((key, value) -> {
                     Map<String, String> changed = new HashMap<>(ha);
