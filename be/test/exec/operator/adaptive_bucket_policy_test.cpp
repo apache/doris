@@ -1,0 +1,67 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include "exec/operator/adaptive_bucket_policy.h"
+
+#include <gtest/gtest.h>
+
+namespace doris {
+
+TEST(AdaptiveBucketPolicyTest, DisabledAndSmallSamplesStayLocal) {
+    AdaptiveBucketPolicy disabled;
+    disabled.observe(20000, 20000);
+    EXPECT_FALSE(disabled.deferring());
+    AdaptiveBucketPolicy enabled;
+    enabled.start_sampling();
+    enabled.observe(16383, 16383);
+    EXPECT_FALSE(enabled.deferring());
+    enabled.observe(1, 16384);
+    EXPECT_TRUE(enabled.deferring());
+}
+
+TEST(AdaptiveBucketPolicyTest, ThresholdUsesAllRowsThroughLastBlock) {
+    AdaptiveBucketPolicy high;
+    AdaptiveBucketPolicy low;
+    high.start_sampling();
+    low.start_sampling();
+    high.observe(16000, 15500);
+    low.observe(16000, 15500);
+    high.observe(4000, 18000);
+    low.observe(4000, 17999);
+    EXPECT_TRUE(high.deferring());
+    EXPECT_FALSE(low.deferring());
+    high.observe(200000, 18000);
+    low.observe(200000, 217999);
+    EXPECT_TRUE(high.deferring());
+    EXPECT_FALSE(low.deferring());
+}
+
+TEST(AdaptiveBucketPolicyTest, SkewFallbackIsStickyAndIgnoresShortTails) {
+    AdaptiveBucketPolicy policy;
+    policy.start_sampling();
+    policy.observe(16384, 16384);
+    ASSERT_TRUE(policy.deferring());
+    EXPECT_FALSE(policy.resume_if_skewed(255, 255));
+    EXPECT_FALSE(policy.resume_if_skewed(256, 63));
+    EXPECT_TRUE(policy.resume_if_skewed(256, 64));
+    EXPECT_FALSE(policy.deferring());
+    policy.observe(20000, 20000);
+    EXPECT_FALSE(policy.deferring());
+    EXPECT_FALSE(policy.resume_if_skewed(256, 256));
+}
+
+} // namespace doris

@@ -1063,6 +1063,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String MULTI_DISTINCT_STRATEGY = "multi_distinct_strategy";
     public static final String AGG_PHASE = "agg_phase";
     public static final String ENABLE_BUCKETED_HASH_AGG = "enable_bucketed_hash_agg";
+    public static final String ENABLE_ADAPTIVE_BUCKETED_AGG = "enable_adaptive_bucketed_agg";
     public static final String BUCKETED_AGG_NUM_BUCKETS = "bucketed_agg_num_buckets";
     public static final String BUCKETED_AGG_MIN_INPUT_ROWS = "bucketed_agg_min_input_rows";
     public static final String BUCKETED_AGG_MAX_GROUP_KEYS = "bucketed_agg_max_group_keys";
@@ -3304,6 +3305,11 @@ public class SessionVariable implements Serializable, Writable {
             + "aggregation into a single operator on single-BE deployments, eliminating exchange overhead "
             + "and serialization/deserialization costs. Enabled by default.")
     public boolean enableBucketedHashAgg = true;
+
+    @VarAttrDef.VarAttr(name = ENABLE_ADAPTIVE_BUCKETED_AGG, needForward = true,
+            description = "Allow bucketed hash aggregation to defer local aggregation when sampled "
+                    + "group cardinality is high. Only applies to eligible bucketed plans. Default false.")
+    public boolean enableAdaptiveBucketedAgg = false;
 
     @VarAttrDef.VarAttr(name = BUCKETED_AGG_NUM_BUCKETS, needForward = true,
             checker = "checkBucketedAggNumBuckets",

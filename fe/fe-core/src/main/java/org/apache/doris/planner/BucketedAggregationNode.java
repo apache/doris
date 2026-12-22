@@ -41,13 +41,15 @@ public class BucketedAggregationNode extends PlanNode {
     private final AggregateInfo aggInfo;
     private final boolean needsFinalize;
     private final int numBuckets;
+    private final boolean enableAdaptive;
 
     public BucketedAggregationNode(PlanNodeId id, PlanNode input, AggregateInfo aggInfo,
-            boolean needsFinalize, int numBuckets) {
+            boolean needsFinalize, int numBuckets, boolean enableAdaptive) {
         super(id, aggInfo.getOutputTupleId().asList(), "BUCKETED AGGREGATE");
         this.aggInfo = aggInfo;
         this.needsFinalize = needsFinalize;
         this.numBuckets = numBuckets;
+        this.enableAdaptive = enableAdaptive;
         this.children.add(input);
     }
 
@@ -71,6 +73,7 @@ public class BucketedAggregationNode extends PlanNode {
         bucketedAggNode.setTupleId(aggInfo.getOutputTupleId().asInt());
         bucketedAggNode.setNeedFinalize(needsFinalize);
         bucketedAggNode.setNumBuckets(numBuckets);
+        bucketedAggNode.setEnableAdaptive(enableAdaptive);
 
         msg.bucketed_agg_node = bucketedAggNode;
     }
@@ -82,6 +85,9 @@ public class BucketedAggregationNode extends PlanNode {
         output.append(detailPrefix).append("buckets: ")
                 .append(numBuckets == 0 ? "auto" : Integer.toString(numBuckets)).append("\n");
 
+        if (enableAdaptive) {
+            output.append(detailPrefix).append("adaptive aggregation: enabled").append("\n");
+        }
         if (detailLevel == TExplainLevel.BRIEF) {
             output.append(detailPrefix).append(String.format("cardinality=%,d", cardinality)).append("\n");
             return output.toString();

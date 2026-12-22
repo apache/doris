@@ -202,11 +202,23 @@ struct AggregatedDataVariants
 using AggregatedDataVariantsUPtr = std::unique_ptr<AggregatedDataVariants>;
 using ArenaUPtr = std::unique_ptr<Arena>;
 
+// Owned by one sink until EOS, then consumed under the bucket's exclusive merge lock.
+// Columns are ordered as grouping keys followed by the nonempty aggregate arguments.
+struct DeferredBucketRows {
+    static constexpr size_t CHUNK_ROWS = 32768;
+    std::vector<MutableColumns> chunks;
+    size_t rows = 0;
+};
+
 /// Data variants for bucketed hash aggregation.
 /// Uses BucketedAggMethodVariants (PHHashMap for string keys).
 struct BucketedAggDataVariants
         : public AggDataVariantsBase<BucketedAggMethodVariants, AggregatedDataWithStringKey,
                                      AggregatedDataWithNullableStringKey> {
+    std::unique_ptr<DeferredBucketRows> deferred;
+    // Unlike a source task's merge arena, this arena can be released after one bucket.
+    ArenaUPtr replay_arena;
+
     void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
         this->init_agg_data(data_types, type);
     }

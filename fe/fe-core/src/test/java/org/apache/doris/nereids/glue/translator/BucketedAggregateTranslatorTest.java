@@ -702,6 +702,7 @@ public class BucketedAggregateTranslatorTest extends TestWithFeService {
         int oldBeNumberForTest = sessionVariable.getBeNumberForTest();
         int oldParallelPipelineTaskNum = sessionVariable.parallelPipelineTaskNum;
         int oldBucketedAggNumBuckets = sessionVariable.bucketedAggNumBuckets;
+        boolean oldEnableAdaptive = sessionVariable.enableAdaptiveBucketedAgg;
         long oldBucketedAggMinInputRows = sessionVariable.bucketedAggMinInputRows;
         long oldBucketedAggMaxGroupKeys = sessionVariable.bucketedAggMaxGroupKeys;
         double oldBucketedAggHighCardThreshold = sessionVariable.bucketedAggHighCardThreshold;
@@ -717,12 +718,19 @@ public class BucketedAggregateTranslatorTest extends TestWithFeService {
                 sessionVariable.parallelPipelineTaskNum = parallelism;
                 for (int numBuckets : new int[] {0, 1, 16, 256}) {
                     sessionVariable.bucketedAggNumBuckets = numBuckets;
+                    boolean adaptive = numBuckets == 0 || numBuckets == 16;
+                    sessionVariable.enableAdaptiveBucketedAgg = adaptive;
                     List<BucketedAggregationNode> nodes = collectBucketedAggregationNodes("sum(kint)");
                     Assertions.assertEquals(1, nodes.size());
                     BucketedAggregationNode node = nodes.get(0);
                     // Serialization must use the plan's captured value, even if the session changes later.
                     sessionVariable.bucketedAggNumBuckets = numBuckets == 256 ? 0 : 256;
+                    sessionVariable.enableAdaptiveBucketedAgg = !adaptive;
                     TBucketedAggregationNode thriftNode = node.treeToThrift().getNodes().get(0).getBucketedAggNode();
+                    Assertions.assertTrue(thriftNode.isSetEnableAdaptive());
+                    Assertions.assertEquals(adaptive, thriftNode.isEnableAdaptive());
+                    Assertions.assertEquals(adaptive, node.getNodeExplainString("", TExplainLevel.NORMAL)
+                            .contains("adaptive aggregation: enabled"));
                     Assertions.assertTrue(thriftNode.isSetNumBuckets());
                     Assertions.assertEquals(numBuckets, thriftNode.getNumBuckets());
                     String expected = "buckets: " + (numBuckets == 0 ? "auto" : Integer.toString(numBuckets)) + "\n";
@@ -735,6 +743,7 @@ public class BucketedAggregateTranslatorTest extends TestWithFeService {
             sessionVariable.setBeNumberForTest(oldBeNumberForTest);
             sessionVariable.parallelPipelineTaskNum = oldParallelPipelineTaskNum;
             sessionVariable.bucketedAggNumBuckets = oldBucketedAggNumBuckets;
+            sessionVariable.enableAdaptiveBucketedAgg = oldEnableAdaptive;
             sessionVariable.bucketedAggMinInputRows = oldBucketedAggMinInputRows;
             sessionVariable.bucketedAggMaxGroupKeys = oldBucketedAggMaxGroupKeys;
             sessionVariable.bucketedAggHighCardThreshold = oldBucketedAggHighCardThreshold;

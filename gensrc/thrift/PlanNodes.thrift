@@ -1665,6 +1665,8 @@ struct TBucketedAggregationNode {
   // 0 selects one bucket when both sink and source have one instance, otherwise 256 buckets.
   // Positive values must be powers of two in [1, 256]. Missing retains 256 buckets.
   6: optional i32 num_buckets
+  // Missing on plans from older FEs. Keep the regular bucketed aggregation path.
+  7: optional bool enable_adaptive = false
 }
 
 struct TRepeatNode {

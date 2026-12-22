@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "exec/common/agg_utils.h"
+#include "exec/operator/adaptive_bucket_policy.h"
 #include "exec/operator/operator.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
@@ -49,6 +50,8 @@ public:
 private:
     friend class BucketedAggSinkOperatorX;
 
+    bool _can_defer() const;
+    Status _defer_rows(Block* block, ColumnRawPtrs& keys, uint32_t rows);
     Status _execute_with_serialized_key(Block* block);
     void _emplace_into_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
                                   uint32_t num_rows);
@@ -77,6 +80,12 @@ private:
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
 
     PODArray<AggregateDataPtr> _places;
+
+    AdaptiveBucketPolicy _policy;
+    int64_t _buffered_bytes = 0;
+    RuntimeProfile::Counter* _deferred_rows = nullptr;
+    RuntimeProfile::Counter* _deferred_bytes = nullptr;
+    RuntimeProfile::Counter* _defer_timer = nullptr;
 
     /// Pre-grouped row indices by bucket, reused across blocks.
     /// _bucket_row_indices[b] holds row indices that map to bucket b.
@@ -140,6 +149,7 @@ private:
 
     // Missing Thrift field preserves the behavior of an older FE. Zero selects auto.
     int _num_buckets = BUCKETED_AGG_NUM_BUCKETS;
+    const bool _enable_adaptive;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
 
     // Bucketed agg is one-phase: intermediate and output tuples are identical.

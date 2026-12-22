@@ -120,6 +120,14 @@ public:
     }
     // Whether the inline UInt64 count path can replace this aggregate function.
     bool is_simple_count() const;
+    bool is_trivial() const { return _function->is_trivial(); }
+
+    // The caller owns the already evaluated arguments. Do not mutate the evaluator's
+    // expression contexts or its argument scratch space on concurrent source tasks.
+    void add_batch_with_columns(size_t rows, AggregateDataPtr* places, size_t offset,
+                                const IColumn** columns, Arena& arena) const {
+        _function->add_batch(rows, places, offset, columns, arena);
+    }
     void merge(AggregateDataPtr place, ConstAggregateDataPtr rhs, Arena& arena) const {
         _function->merge(place, rhs, arena);
     }

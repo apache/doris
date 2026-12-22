@@ -139,6 +139,12 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
     // the same hash key type. We use per-instance _probe_expr_ctxs here (read-only
     // for data types), which is safe since they were cloned above.
     RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
+    if (p._enable_adaptive && _can_defer()) {
+        _policy.start_sampling();
+        _deferred_rows = ADD_COUNTER(custom_profile(), "AdaptiveStagedRows", TUnit::UNIT);
+        _deferred_bytes = ADD_COUNTER(custom_profile(), "AdaptiveStagedBytes", TUnit::BYTES);
+        _defer_timer = ADD_TIMER(custom_profile(), "AdaptiveStageTime");
+    }
 
     return Status::OK();
 }
@@ -164,6 +170,105 @@ Status BucketedAggSinkLocalState::_destroy_agg_status(AggregateDataPtr data) {
     for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
         _aggregate_evaluators[i]->destroy(data + shared_state.offsets_of_aggregate_states[i]);
     }
+    return Status::OK();
+}
+
+bool BucketedAggSinkLocalState::_can_defer() const {
+    if (_num_buckets < 64 || _shared_state->num_sink_instances < 2 ||
+        _aggregate_evaluators.empty() ||
+        std::holds_alternative<MethodSerialized<AggregatedDataWithStringKey>>(
+                _bucket_agg_data[0]->method_variant)) {
+        return false;
+    }
+    auto integer_slot = [](const auto& ctx) {
+        const auto& expr = ctx->root();
+        if (expr->node_type() != TExprNodeType::SLOT_REF || expr->data_type()->is_nullable()) {
+            return false;
+        }
+        auto type = expr->data_type()->get_primitive_type();
+        return type == TYPE_TINYINT || type == TYPE_SMALLINT || type == TYPE_INT ||
+               type == TYPE_BIGINT;
+    };
+    auto supported = [&](const auto* eval) {
+        const auto& args = eval->input_exprs_ctxs();
+        const auto name = eval->get_name();
+        return !eval->is_merge() && eval->is_trivial() &&
+               (name == "sum" || name == "avg" || name == "count") &&
+               (args.empty() ? name == "count" : args.size() == 1 && integer_slot(args.front()));
+    };
+    return std::ranges::all_of(_probe_expr_ctxs, integer_slot) &&
+           std::ranges::all_of(_aggregate_evaluators, supported);
+}
+
+Status BucketedAggSinkLocalState::_defer_rows(Block* block, ColumnRawPtrs& keys, uint32_t rows) {
+    SCOPED_TIMER(_defer_timer);
+    for (int b = 0; b < _num_buckets; ++b) {
+        _bucket_row_indices[b].clear();
+    }
+    // Use exactly the same packed-key hash and bucket mapping as the original sink.
+    std::visit(Overload {[](std::monostate&) {
+                             throw Exception(ErrorCode::INTERNAL_ERROR, "uninitialized bucket");
+                         },
+                         [&](auto& method) {
+                             method.init_serialized_keys(keys, rows);
+                             for (uint32_t i = 0; i < rows; ++i) {
+                                 const auto b = BucketedAggSharedState::bucket_index(
+                                         method.hash_values[i], _num_buckets);
+                                 _bucket_row_indices[b].push_back(i);
+                             }
+                         }},
+               _bucket_agg_data[0]->method_variant);
+
+    // No row has been staged yet. The caller can still aggregate this entire block.
+    size_t largest = 0;
+    for (int b = 0; b < _num_buckets; ++b) {
+        largest = std::max(largest, _bucket_row_indices[b].size());
+    }
+    if (_policy.resume_if_skewed(rows, largest)) {
+        COUNTER_SET(ADD_COUNTER(custom_profile(), "AdaptiveSkewFallbacks", TUnit::UNIT),
+                    int64_t {1});
+        return Status::OK();
+    }
+
+    ColumnRawPtrs columns = keys;
+    for (const auto* eval : _aggregate_evaluators) {
+        const auto& args = eval->input_exprs_ctxs();
+        if (!args.empty()) {
+            int pos = -1;
+            RETURN_IF_ERROR(args.front()->execute(block, &pos));
+            auto& column = block->get_by_position(pos).column;
+            column = column->convert_to_full_column_if_const();
+            columns.push_back(column.get());
+        }
+    }
+    for (int b = 0; b < _num_buckets; ++b) {
+        const auto& indices = _bucket_row_indices[b];
+        if (indices.empty()) {
+            continue;
+        }
+        auto& buffer = _bucket_agg_data[b]->deferred;
+        if (!buffer) {
+            buffer = std::make_unique<DeferredBucketRows>();
+        }
+        auto& chunks = buffer->chunks;
+        if (chunks.empty() ||
+            chunks.back()[0]->size() + indices.size() > DeferredBucketRows::CHUNK_ROWS) {
+            auto& chunk = chunks.emplace_back();
+            for (const auto* col : columns) {
+                chunk.emplace_back(col->clone_empty());
+            }
+        }
+        auto& chunk = chunks.back();
+        for (size_t i = 0; i < columns.size(); ++i) {
+            auto& dst = chunk[i];
+            _buffered_bytes -= dst->allocated_bytes();
+            dst->insert_indices_from(*columns[i], indices.data(), indices.data() + indices.size());
+            _buffered_bytes += dst->allocated_bytes();
+        }
+        buffer->rows += indices.size();
+    }
+    COUNTER_UPDATE(_deferred_rows, rows);
+    COUNTER_SET(_deferred_bytes, _buffered_bytes);
     return Status::OK();
 }
 
@@ -195,6 +300,12 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     }
 
     auto rows = (uint32_t)block->rows();
+    if (_policy.deferring()) {
+        RETURN_IF_ERROR(_defer_rows(block, key_columns, rows));
+        if (_policy.deferring()) {
+            return Status::OK();
+        }
+    }
     // Inline COUNT updates mapped counters and never reads the places array.
     if (!shared_state.use_simple_count && _places.size() < rows) {
         _places.resize(rows);
@@ -372,7 +483,8 @@ void BucketedAggSinkLocalState::_update_memusage() {
 
     COUNTER_SET(_hash_table_memory_usage, hash_table_memory_usage);
     COUNTER_SET(_memory_usage_arena, arena_memory_usage);
-    COUNTER_SET(_memory_used_counter, hash_table_memory_usage + arena_memory_usage);
+    COUNTER_SET(_memory_used_counter,
+                hash_table_memory_usage + arena_memory_usage + _buffered_bytes);
 }
 
 size_t BucketedAggSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) const {
@@ -414,6 +526,8 @@ BucketedAggSinkOperatorX::BucketedAggSinkOperatorX(ObjectPool* pool, int operato
                                                    const TPlanNode& tnode,
                                                    const DescriptorTbl& descs)
         : DataSinkOperatorX<BucketedAggSinkLocalState>(operator_id, tnode, dest_id),
+          _enable_adaptive(tnode.bucketed_agg_node.__isset.enable_adaptive &&
+                           tnode.bucketed_agg_node.enable_adaptive),
           _tuple_id(tnode.bucketed_agg_node.tuple_id),
           _pool(pool) {}
 
@@ -511,8 +625,13 @@ Status BucketedAggSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block,
     if (in_block->rows() > 0) {
         RETURN_IF_ERROR(local_state._execute_with_serialized_key(in_block));
         local_state._update_memusage();
-        COUNTER_SET(local_state._hash_table_size_counter,
-                    (int64_t)local_state._get_hash_table_size());
+        if (!local_state._policy.deferring()) {
+            const size_t groups = local_state._get_hash_table_size();
+            COUNTER_SET(local_state._hash_table_size_counter, static_cast<int64_t>(groups));
+            // Decide once per sink at a block boundary. Sample states stay in the
+            // ordinary merge path, including any keys repeated after the switch.
+            local_state._policy.observe(in_block->rows(), groups);
+        }
     }
 
     if (eos) {
