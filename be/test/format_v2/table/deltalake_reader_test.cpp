@@ -411,7 +411,6 @@ TEST_F(DeltaReaderTest, ChangeFeedRejectsUnresolvedSplitSchema) {
     scan_params.__set_history_schema_info(
             {schema(0, {schema_field("renamed", 7)}), schema(1, {schema_field("original", 7)})});
     auto params = table_params(std::nullopt, 1);
-    params.__set_table_format_type("deltalake_cdf");
     TDeltaLakeCdfDesc cdf;
     cdf.__set_commit_version(2);
     cdf.__set_commit_timestamp_millis(0);

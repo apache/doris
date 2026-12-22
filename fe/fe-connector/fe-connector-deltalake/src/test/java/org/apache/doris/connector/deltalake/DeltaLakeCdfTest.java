@@ -148,15 +148,15 @@ class DeltaLakeCdfTest {
         if (filter != null) {
             request.filter(Optional.of(filter));
         }
-        return connector.getScanPlanProvider(handle).planScan(null, request.build()).stream().map(range -> {
-            Assertions.assertEquals("deltalake_cdf", range.getTableFormatType());
-            return descriptor(range);
-        }).toList();
+        return connector.getScanPlanProvider(handle).planScan(null, request.build()).stream()
+                .map(DeltaLakeCdfTest::descriptor).toList();
     }
 
     private static TDeltaLakeFileDesc descriptor(ConnectorScanRange range) {
+        Assertions.assertEquals("deltalake", range.getTableFormatType());
         TTableFormatFileDesc desc = new TTableFormatFileDesc();
         range.populateRangeParams(desc, new TFileRangeDesc());
+        Assertions.assertTrue(desc.getDeltalakeParams().isSetCdf());
         return desc.getDeltalakeParams();
     }
 
