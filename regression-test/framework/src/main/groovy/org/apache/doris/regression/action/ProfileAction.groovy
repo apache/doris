@@ -17,6 +17,7 @@
 
 package org.apache.doris.regression.action
 
+import com.google.common.net.HostAndPort
 import groovy.json.JsonSlurper
 import groovy.transform.stc.ClosureParams
 import groovy.transform.stc.FromString
@@ -63,10 +64,14 @@ class ProfileAction implements SuiteAction {
         this.check = check
     }
 
+    private static String profileEndpoint(InetSocketAddress addr) {
+        return HostAndPort.fromParts(addr.hostString, addr.port).toString()
+    }
+
     List getProfileList() {
         def httpCli = new HttpCliAction(context)
         def addr = profileAddress ?: context.getFeHttpAddress()
-        httpCli.endpoint("${addr.hostString}:${addr.port}")
+        httpCli.endpoint(profileEndpoint(addr))
         httpCli.uri("/rest/v1/query_profile")
         httpCli.op("get")
         httpCli.printResponse(false)
@@ -108,7 +113,7 @@ class ProfileAction implements SuiteAction {
     String getProfile(String profileId) {
         def profileCli = new HttpCliAction(context)
         def addr = profileAddress ?: context.getFeHttpAddress()
-        profileCli.endpoint("${addr.hostString}:${addr.port}")
+        profileCli.endpoint(profileEndpoint(addr))
         profileCli.uri("/rest/v1/query_profile/${profileId}")
         profileCli.op("get")
         profileCli.printResponse(false)
@@ -221,7 +226,7 @@ class ProfileAction implements SuiteAction {
 
             def httpCli = new HttpCliAction(context)
             def addr = profileAddress ?: context.getFeHttpAddress()
-            httpCli.endpoint("${addr.hostString}:${addr.port}")
+            httpCli.endpoint(profileEndpoint(addr))
             httpCli.uri("/rest/v1/query_profile")
             httpCli.op("get")
             httpCli.printResponse(false)
@@ -241,7 +246,7 @@ class ProfileAction implements SuiteAction {
                         def profileId = profileItem["Profile ID"].toString()
 
                         def profileCli = new HttpCliAction(context)
-                        profileCli.endpoint("${addr.hostString}:${addr.port}")
+                        profileCli.endpoint(profileEndpoint(addr))
                         profileCli.uri("/rest/v1/query_profile/${profileId}")
                         profileCli.op("get")
                         profileCli.printResponse(false)
