@@ -26,6 +26,7 @@ import org.apache.iceberg.aws.HttpClientProperties;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.io.DelegateFileIO;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
@@ -36,6 +37,7 @@ import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
@@ -47,6 +49,8 @@ final class VendedS3FileIO implements DelegateFileIO {
     private final String prefix;
     private final S3FileIO s3;
     private final Supplier<Map<String, String>> credentials;
+    // Manifest tasks share one SDK template per session. Keep it open until all serializers release the table.
+    private final Map<Map<String, String>, FileIO> snapshots = new IdentityHashMap<>();
 
     VendedS3FileIO(DelegateFileIO original, String prefix, Map<String, String> options,
             Supplier<Map<String, String>> credentials) {
@@ -82,9 +86,21 @@ final class VendedS3FileIO implements DelegateFileIO {
                 session.get(S3FileIOProperties.SECRET_ACCESS_KEY), session.get(S3FileIOProperties.SESSION_TOKEN));
     }
 
+    Map<String, String> propertiesFor(String location) {
+        // A config-only session may also cover a separate data root that the renewal does not cover.
+        if (IcebergVendedCredentials.covers(prefix, location)) {
+            return currentProperties();
+        }
+        Map<String, String> root = original.properties();
+        return IcebergVendedCredentials.complete(root) ? planProperties(root, root) : root;
+    }
+
     Map<String, String> currentProperties() {
-        Map<String, String> session = credentials.get();
-        Map<String, String> current = rotate(s3.properties(), session);
+        return planProperties(s3.properties(), credentials.get());
+    }
+
+    private static Map<String, String> planProperties(Map<String, String> options, Map<String, String> session) {
+        Map<String, String> current = rotate(options, session);
         // The BE converter prefers Doris aliases over SDK names. Publish the entire session together
         // so an inherited alias cannot pair an old access key with a renewed token.
         current.put(S3FileSystemProperties.ACCESS_KEY, session.get(S3FileIOProperties.ACCESS_KEY_ID));
@@ -100,27 +116,27 @@ final class VendedS3FileIO implements DelegateFileIO {
         return current;
     }
 
-    private static Map<String, String> snapshot(Map<String, String> options, Map<String, String> session) {
-        Map<String, String> frozen = rotate(options, session);
-        // Detached SDK clients would otherwise fetch credentials again and reject sessions without expiry.
-        frozen.put(AwsClientProperties.REFRESH_CREDENTIALS_ENABLED, "false");
-        return frozen;
+    private Object writeReplace() {
+        Map<String, String> session = credentials.get();
+        synchronized (snapshots) {
+            return snapshots.computeIfAbsent(session, this::snapshot);
+        }
     }
 
-    private Object writeReplace() {
-        // Serialized scan tasks must carry only SDK classes and a snapshot, never the live REST session.
+    private FileIO snapshot(Map<String, String> session) {
+        // Keep the original root for external manifests. SDK prefix matching uses startsWith, so
+        // include the directory separator to avoid applying the renewal to sibling directories.
         Object conf = original instanceof ResolvingFileIO ? ((ResolvingFileIO) original).getConf() : null;
-        Map<String, String> session = credentials.get();
+        Map<String, String> root = new HashMap<>(original.properties());
+        root.put(AwsClientProperties.REFRESH_CREDENTIALS_ENABLED, "false");
         List<StorageCredential> scopes = ((SupportsStorageCredentials) original).credentials();
-        Map<String, String> root = original.properties();
-        if (scopes.isEmpty() || s3.properties().get(S3FileIOProperties.SESSION_TOKEN)
-                .equals(root.get(S3FileIOProperties.SESSION_TOKEN))) {
-            root = snapshot(root, session);
-        }
-        if (!scopes.isEmpty()) {
-            scopes = List.of(StorageCredential.create(prefix, snapshot(scopes.get(0).config(), session)));
-        }
-        return CatalogUtil.loadFileIO(original.getClass().getName(), root, conf, scopes);
+        Map<String, String> scoped = rotate(scopes.isEmpty() ? Map.of() : scopes.get(0).config(), session);
+        // Iceberg 1.12 schedules a second timer from scoped expiry even with client refresh disabled.
+        scoped.remove(S3FileIOProperties.SESSION_TOKEN_EXPIRES_AT_MS);
+        scoped.put(AwsClientProperties.REFRESH_CREDENTIALS_ENABLED, "false");
+        String directory = prefix.endsWith("/") ? prefix : prefix + "/";
+        return CatalogUtil.loadFileIO(original.getClass().getName(), root, conf,
+                List.of(StorageCredential.create(directory, scoped)));
     }
 
     private DelegateFileIO io(String path) {
@@ -172,6 +188,10 @@ final class VendedS3FileIO implements DelegateFileIO {
     @Override
     public void close() {
         try {
+            synchronized (snapshots) {
+                snapshots.values().forEach(FileIO::close);
+                snapshots.clear();
+            }
             s3.close();
         } finally {
             original.close();

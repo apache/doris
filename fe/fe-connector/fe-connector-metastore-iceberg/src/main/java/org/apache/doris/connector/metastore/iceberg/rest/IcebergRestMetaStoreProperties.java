@@ -77,9 +77,10 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
             description = "Ask the rest catalog service to vend per-table storage credentials.")
     private boolean vendedCredentialsEnabled;
 
+    // Older catalogs could persist arbitrary text here. Parse only on DDL or when vending is active.
     @ConnectorProperty(names = {"iceberg.rest.vended-credentials-max-age-seconds"}, required = false,
             description = "Maximum reuse time in seconds for renewable S3 credentials from an Iceberg REST catalog.")
-    private int vendedCredentialsMaxAgeSeconds = 900;
+    private String vendedCredentialsMaxAgeSeconds = "900";
 
     @ConnectorProperty(names = {DROP_WITH_PURGE_ENABLED}, required = false,
             description = "Whether REST table drops request file deletion, including DROP DATABASE FORCE. "
@@ -223,7 +224,11 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     }
 
     public int getVendedCredentialsMaxAgeSeconds() {
-        return vendedCredentialsMaxAgeSeconds;
+        int seconds = Integer.parseInt(vendedCredentialsMaxAgeSeconds);
+        if (seconds <= 0) {
+            throw new IllegalArgumentException("iceberg.rest.vended-credentials-max-age-seconds must be positive");
+        }
+        return seconds;
     }
 
     public boolean isDropWithPurgeEnabled() {
@@ -380,9 +385,7 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
         rules.requireTogether(new String[] {accessKeyId, secretAccessKey},
                 "iceberg.rest.access-key-id and iceberg.rest.secret-access-key must be set together");
         rules.validate();
-        if (vendedCredentialsMaxAgeSeconds <= 0) {
-            throw new IllegalArgumentException("iceberg.rest.vended-credentials-max-age-seconds must be positive");
-        }
+        getVendedCredentialsMaxAgeSeconds();
         String dropWithPurge = raw.get(DROP_WITH_PURGE_ENABLED);
         if (dropWithPurge != null && !"true".equalsIgnoreCase(dropWithPurge)
                 && !"false".equalsIgnoreCase(dropWithPurge)) {

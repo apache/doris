@@ -1565,7 +1565,13 @@ public class IcebergWritePlanProviderTest {
 
     @Test
     void writeSinkConvertsOneRenewedSessionDespiteOldAliases() {
+        assertWriteSession("s3://bucket/table/data", "new");
+        assertWriteSession("s3://bucket/external/data", "old");
+    }
+
+    private void assertWriteSession(String location, String expected) {
         Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.updateProperties().set(TableProperties.WRITE_DATA_LOCATION, location).commit();
         Map<String, String> options = Map.of("s3.endpoint", "https://storage.example.invalid",
                 "client.region", "us-east-1", "s3.access_key", "old-id", "s3.secret_key", "old-secret",
                 "s3.session_token", "old-token");
@@ -1580,9 +1586,9 @@ public class IcebergWritePlanProviderTest {
                     ((HasTableOperations) table).operations(), io), table.name());
             Map<String, String> config = planSink(wrapped, ctx,
                     new WriteHandle(new IcebergTableHandle("db1", "t2")), restVendedProps()).getHadoopConfig();
-            Assertions.assertEquals("new-id", config.get("AWS_ACCESS_KEY"));
-            Assertions.assertEquals("new-secret", config.get("AWS_SECRET_KEY"));
-            Assertions.assertEquals("new-token", config.get("AWS_TOKEN"));
+            Assertions.assertEquals(expected + "-id", config.get("AWS_ACCESS_KEY"));
+            Assertions.assertEquals(expected + "-secret", config.get("AWS_SECRET_KEY"));
+            Assertions.assertEquals(expected + "-token", config.get("AWS_TOKEN"));
         }
     }
 

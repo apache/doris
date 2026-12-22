@@ -30,6 +30,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 class RefreshingCredentialTest {
     private final AtomicLong now = new AtomicLong(100);
@@ -68,6 +69,45 @@ class RefreshingCredentialTest {
         Assertions.assertEquals(130L, cache.get(Assertions::fail));
         now.set(130);
         Assertions.assertEquals(300L, cache.get(() -> 300L));
+    }
+
+    @Test
+    void overlappingReadersShareFailureThenRetry() throws Exception {
+        int readers = 8;
+        // One clock read at construction, then one by each reader while it joins the attempt.
+        CountDownLatch entered = new CountDownLatch(readers + 1);
+        AtomicInteger calls = new AtomicInteger();
+        RefreshingCredential<Long> cache = new RefreshingCredential<>(1L, OptionalLong::of,
+                Duration.ZERO, Duration.ofMinutes(1), () -> {
+                    entered.countDown();
+                    return 100L;
+                });
+        var executor = Executors.newFixedThreadPool(readers);
+        try {
+            List<Future<?>> results = new ArrayList<>();
+            IllegalStateException failure = new IllegalStateException("unavailable");
+            Supplier<Long> refresh = () -> {
+                calls.incrementAndGet();
+                try {
+                    Assertions.assertTrue(entered.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                throw failure;
+            };
+            for (int i = 0; i < readers; i++) {
+                results.add(executor.submit(() -> Assertions.assertSame(failure,
+                        Assertions.assertThrows(IllegalStateException.class, () -> cache.get(refresh)))));
+            }
+            for (Future<?> result : results) {
+                result.get(10, TimeUnit.SECONDS);
+            }
+            Assertions.assertEquals(1, calls.get());
+            Assertions.assertEquals(200L, cache.get(() -> 200L));
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

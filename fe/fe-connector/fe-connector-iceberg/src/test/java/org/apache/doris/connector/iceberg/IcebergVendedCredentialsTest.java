@@ -30,6 +30,7 @@ import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
@@ -55,6 +56,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -77,6 +79,8 @@ class IcebergVendedCredentialsTest {
     private boolean explicitEndpoint;
     private boolean configOnly;
     private boolean rejectRefresh;
+    private boolean tableAuth;
+    private final Map<String, String> tableProperties = new HashMap<>();
     private final Map<String, String> options = new HashMap<>();
     private final Map<String, String> initial = new HashMap<>(credentials("initial", 1));
     private final Map<String, String> replacement = new HashMap<>(credentials("renewed", Long.MAX_VALUE));
@@ -129,6 +133,123 @@ class IcebergVendedCredentialsTest {
         });
     }
 
+    @Test
+    void manifestTasksReuseTheTemplateUntilRotationAndCloseItWithTheTable() throws Exception {
+        S3FileIO original = new S3FileIO();
+        original.initialize(initial);
+        AtomicReference<Map<String, String>> current = new AtomicReference<>(initial);
+        Method replace = VendedS3FileIO.class.getDeclaredMethod("writeReplace");
+        replace.setAccessible(true);
+        var closed = S3FileIO.class.getDeclaredField("isResourceClosed");
+        closed.setAccessible(true);
+        FileIO first;
+        FileIO second;
+        try (FileIO io = new VendedS3FileIO(original, LOCATION, initial, current::get)) {
+            first = (FileIO) replace.invoke(io);
+            Assertions.assertSame(first, replace.invoke(io));
+            current.set(replacement);
+            second = (FileIO) replace.invoke(io);
+            Assertions.assertNotSame(first, second);
+        }
+        Assertions.assertTrue(((AtomicBoolean) closed.get(first)).get());
+        Assertions.assertTrue(((AtomicBoolean) closed.get(second)).get());
+    }
+
+    @Test
+    void externalPathsKeepTheOriginalConfigSession() throws Exception {
+        configOnly = true;
+        options.put("s3.access_key", "stale-id");
+        options.put("s3.secret_key", "stale-key");
+        options.put("s3.session_token", "stale-token");
+        tableProperties.put("write.data.path", "s3://bucket/data/events");
+        tableProperties.put("write.metadata.path", "s3://bucket/manifests/events");
+        initial.put("s3.session-token-expires-at-ms", Long.toString(clock.get() + 120000));
+        withTable((catalog, table) -> {
+            assertSignedRead(table.io());
+            Map<String, String> plan = scanProperties(table, new IcebergTableHandle("db", "events"), "initial");
+            Assertions.assertEquals("id-initial", plan.get("location.AWS_ACCESS_KEY"));
+            Assertions.assertEquals("key-initial", plan.get("location.AWS_SECRET_KEY"));
+            Assertions.assertEquals("initial", plan.get("location.AWS_TOKEN"));
+            byte[] serialized = SerializationUtil.serializeToBytes(table.io());
+            try (FileIO snapshot = SerializationUtil.deserializeFromBytes(serialized)) {
+                assertSignedRead(snapshot);
+                for (String path : List.of("s3://bucket/manifests/events/a.avro", "s3://bucket/table-other/a.avro")) {
+                    for (FileIO io : List.of(table.io(), snapshot)) {
+                        signedToken.set(null);
+                        Assertions.assertTrue(io.newInputFile(path).exists());
+                        Assertions.assertEquals("initial", signedToken.get());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    void unauthorizedRefreshRetiresOnlyTheRejectedTableSession() throws Exception {
+        tableAuth = true;
+        properties.put("rest.auth.type", "oauth2");
+        properties.put("iceberg.rest.security.type", "oauth2");
+        properties.put("iceberg.rest.oauth2.credential", "example:sample");
+        properties.put("iceberg.rest.oauth2.token-refresh-enabled", "false");
+        initial.put("s3.session-token-expires-at-ms", Long.toString(clock.get() + 120000));
+        withTable((catalog, table) -> {
+            Assertions.assertThrows(NotAuthorizedException.class,
+                    () -> IcebergScanPlanProvider.extractVendedToken(table, true));
+            TableIdentifier id = TableIdentifier.of("db", "events");
+            Table next = catalog.loadTable(id);
+            try {
+                Assertions.assertEquals(0, notModified.get());
+                assertPlan(next);
+                // A late failure from the first query must leave the replacement response cached.
+                Assertions.assertThrows(NotAuthorizedException.class,
+                        () -> IcebergScanPlanProvider.extractVendedToken(table, true));
+                Table again = catalog.loadTable(id);
+                try {
+                    Assertions.assertEquals(1, notModified.get());
+                    assertPlan(again);
+                } finally {
+                    IcebergConnector.cachedTableCleanup(again, "rest").run();
+                }
+            } finally {
+                IcebergConnector.cachedTableCleanup(next, "rest").run();
+            }
+        });
+    }
+
+    @Test
+    void notModifiedDoesNotExtendMaxAgeWithoutExpiry() throws Exception {
+        properties.put(AGE, "60");
+        initial.remove("s3.session-token-expires-at-ms");
+        replacement.remove("s3.session-token-expires-at-ms");
+        withTable((catalog, table) -> {
+            clock.addAndGet(59000);
+            Table next = catalog.loadTable(TableIdentifier.of("db", "events"));
+            try {
+                Assertions.assertEquals(1, notModified.get());
+                Assertions.assertEquals("initial", IcebergScanPlanProvider.extractVendedToken(next, true).get(TOKEN));
+                Assertions.assertEquals(0, refreshes.get());
+                clock.addAndGet(1000);
+                assertPlan(next);
+                Assertions.assertEquals(1, refreshes.get());
+            } finally {
+                IcebergConnector.cachedTableCleanup(next, "rest").run();
+            }
+        });
+    }
+
+    @Test
+    void inactiveLegacyRestAgeAllowsRebuildButFailsNewDdl() throws Exception {
+        properties.put("iceberg.rest.vended-credentials-enabled", "false");
+        properties.put(AGE, "default");
+        withTable((catalog, table) -> {
+            Assertions.assertFalse(IcebergScanPlanProvider.restVendedCredentialsEnabled(properties));
+            IcebergConnectorProvider provider = new IcebergConnectorProvider();
+            Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(properties));
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> provider.validatePropertiesForUpdate(properties, Map.of(AGE, "invalid")));
+        });
+    }
+
     private void assertSignedRead(FileIO io) {
         signedToken.set(null);
         Assertions.assertTrue(io.newInputFile(location + "/metadata/a.avro").exists());
@@ -139,8 +260,8 @@ class IcebergVendedCredentialsTest {
     private void assertDetachedRead(Table table) {
         try (FileIO snapshot = SerializationUtil.deserializeFromBytes(SerializationUtil.serializeToBytes(table.io()))) {
             Assertions.assertFalse(snapshot instanceof VendedS3FileIO);
-            Map<String, String> session = configOnly ? snapshot.properties()
-                    : ((SupportsStorageCredentials) snapshot).credentials().get(0).config();
+            Map<String, String> session = ((SupportsStorageCredentials) snapshot).credentials().get(0).config();
+            Assertions.assertFalse(session.containsKey("s3.session-token-expires-at-ms"));
             Assertions.assertEquals("renewed", session.get(TOKEN));
             assertSignedRead(snapshot);
         }
@@ -216,6 +337,9 @@ class IcebergVendedCredentialsTest {
         server.createContext("/", this::respond);
         server.start();
         properties.put("iceberg.rest.uri", uri);
+        if (tableAuth) {
+            properties.put("iceberg.rest.oauth2.server-uri", uri + "/oauth");
+        }
         try (IcebergConnector connector = new IcebergConnector(Map.copyOf(properties),
                 new RecordingConnectorContext(), clock::get)) {
             Method get = IcebergConnector.class.getDeclaredMethod("getOrCreateCatalog");
@@ -235,7 +359,7 @@ class IcebergVendedCredentialsTest {
     private TableMetadata metadata() {
         return TableMetadata.newTableMetadata(
                 new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
-                PartitionSpec.unpartitioned(), SortOrder.unsorted(), location, Map.of());
+                PartitionSpec.unpartitioned(), SortOrder.unsorted(), location, tableProperties);
     }
 
     @ParameterizedTest
@@ -344,13 +468,17 @@ class IcebergVendedCredentialsTest {
     }
 
     private static Map<String, String> scanProperties(Table table, IcebergTableHandle handle) {
+        return scanProperties(table, handle, "renewed");
+    }
+
+    private static Map<String, String> scanProperties(Table table, IcebergTableHandle handle, String expected) {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
         RecordingConnectorContext context = new RecordingConnectorContext();
         context.vendConverter = raw -> {
-            Assertions.assertEquals("renewed", raw.get(TOKEN));
-            Assertions.assertEquals("id-renewed", raw.get("s3.access-key-id"));
-            Assertions.assertEquals("key-renewed", raw.get("s3.secret-access-key"));
+            Assertions.assertEquals(expected, raw.get(TOKEN));
+            Assertions.assertEquals("id-" + expected, raw.get("s3.access-key-id"));
+            Assertions.assertEquals("key-" + expected, raw.get("s3.secret-access-key"));
             return S3FileSystemProperties.of(raw).toMap();
         };
         IcebergCatalogProperties properties = IcebergCatalogProperties.of(Map.of(
@@ -375,6 +503,10 @@ class IcebergVendedCredentialsTest {
         try (exchange) {
             String body;
             switch (exchange.getRequestURI().getPath()) {
+                case "/oauth":
+                    body = JsonUtil.mapper().writeValueAsString(Map.of("access_token", "catalog-session",
+                            "token_type", "Bearer", "expires_in", 3600));
+                    break;
                 case "/v1/config":
                     body = "{\"defaults\":{},\"overrides\":{},\"endpoints\":["
                             + "\"GET /v1/{prefix}/namespaces/{namespace}/tables/{table}\","
@@ -388,6 +520,9 @@ class IcebergVendedCredentialsTest {
                         exchange.sendResponseHeaders(304, -1);
                         return;
                     }
+                    if (tableAuth) {
+                        options.put("token", loads.get() == 1 ? "first-session" : "next-session");
+                    }
                     var response = LoadTableResponse.builder().withTableMetadata(metadata()).addAllConfig(options);
                     if (configOnly) {
                         response.addAllConfig(initial);
@@ -399,6 +534,11 @@ class IcebergVendedCredentialsTest {
                     break;
                 case TABLE + "/credentials":
                     refreshes.incrementAndGet();
+                    if (tableAuth && !"Bearer next-session".equals(
+                            exchange.getRequestHeaders().getFirst("Authorization"))) {
+                        exchange.sendResponseHeaders(401, -1);
+                        return;
+                    }
                     if (rejectRefresh) {
                         exchange.sendResponseHeaders(400, -1);
                         return;
@@ -406,6 +546,8 @@ class IcebergVendedCredentialsTest {
                     body = JsonUtil.mapper().writeValueAsString(Map.of("storage-credentials",
                             List.of(Map.of("prefix", location + "/", "config", replacement))));
                     break;
+                case "/bucket/table-other/a.avro":
+                case "/bucket/manifests/events/a.avro":
                 case "/bucket/table/metadata/a.avro":
                     signedToken.set(exchange.getRequestHeaders().getFirst("x-amz-security-token"));
                     exchange.sendResponseHeaders(200, -1);

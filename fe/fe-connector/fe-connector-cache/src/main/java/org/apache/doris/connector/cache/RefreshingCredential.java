@@ -20,6 +20,8 @@ package org.apache.doris.connector.cache;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -33,6 +35,7 @@ public final class RefreshingCredential<T> {
     private final long refreshAheadMillis;
     private final long maxAgeMillis;
     private final LongSupplier clock;
+    private CompletableFuture<T> inFlight;
     private T current;
     private long refreshAt;
 
@@ -48,11 +51,46 @@ public final class RefreshingCredential<T> {
         install(initial, true);
     }
 
-    public synchronized T get(Supplier<T> refresh) {
-        if (clock.getAsLong() >= refreshAt) {
-            install(refresh.get(), false);
+    public T get(Supplier<T> refresh) {
+        CompletableFuture<T> attempt;
+        boolean owner;
+        synchronized (this) {
+            if (clock.getAsLong() < refreshAt) {
+                return current;
+            }
+            // Share failures too. Queued readers must not each pay for another remote timeout.
+            owner = inFlight == null;
+            if (owner) {
+                inFlight = new CompletableFuture<>();
+            }
+            attempt = inFlight;
         }
-        return current;
+        if (!owner) {
+            try {
+                return attempt.join();
+            } catch (CompletionException e) {
+                if (e.getCause() instanceof RuntimeException) {
+                    throw (RuntimeException) e.getCause();
+                }
+                throw e;
+            }
+        }
+
+        try {
+            T value = refresh.get();
+            synchronized (this) {
+                install(value, false);
+            }
+            attempt.complete(value);
+            return value;
+        } catch (RuntimeException | Error failure) {
+            attempt.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            synchronized (this) {
+                inFlight = null;
+            }
+        }
     }
 
     private void install(T value, boolean initial) {

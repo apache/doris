@@ -2550,6 +2550,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * non-REST reads. Renewable S3 tables use the same credential source as FE request signing.
      */
     static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled) {
+        return extractVendedToken(table, vendedEnabled, null);
+    }
+
+    static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled, String outputPath) {
         if (!vendedEnabled || table == null || table.io() == null) {
             return Collections.emptyMap();
         }
@@ -2561,7 +2565,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
         if (fileIO instanceof VendedS3FileIO) {
-            return ((VendedS3FileIO) fileIO).currentProperties();
+            // Native scans have one credential map per node, chosen before split enumeration.
+            String root = outputPath != null ? outputPath : IcebergWritePlanProvider.storageLocation(table);
+            return ((VendedS3FileIO) fileIO).propertiesFor(root);
         }
         Map<String, String> ioProps = new HashMap<>(properties);
         if (fileIO instanceof SupportsStorageCredentials) {

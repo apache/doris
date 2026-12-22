@@ -134,7 +134,7 @@ public final class IcebergVendedCredentials {
                 && (location.length() == length || location.charAt(length) == '/');
     }
 
-    private static boolean complete(Map<String, String> config) {
+    static boolean complete(Map<String, String> config) {
         return SESSION_KEYS.stream().allMatch(key -> !config.getOrDefault(key, "").isBlank());
     }
 
