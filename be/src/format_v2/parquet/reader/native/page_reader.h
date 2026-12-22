@@ -20,8 +20,10 @@
 #include <gen_cpp/parquet_types.h>
 #include <stdint.h>
 
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/config.h"
@@ -48,9 +50,28 @@ struct Slice;
 } // namespace doris
 
 namespace doris::format::parquet::native {
-/**
- * Use to deserialize parquet page header, and get the page data in iterator interface.
- */
+
+// One scan thread owns the pins for both predicate and lazy readers of a row group.
+// The same physical leaf may have a reader in each stage, hence one handle per visit.
+class ParquetPagePins {
+public:
+    bool try_pin_chunk(StoragePageCache& cache, const std::string& file_key, int64_t offset,
+                       int64_t end);
+    bool take(uint64_t end, uint64_t offset, PageCacheHandle* handle, tparquet::PageHeader* header,
+              uint32_t* header_size);
+
+private:
+    struct Page {
+        PageCacheHandle handle;
+        tparquet::PageHeader header;
+        uint32_t header_size = 0;
+    };
+    std::multimap<std::pair<uint64_t, uint64_t>, Page> _pages;
+    // Limit speculative cache pressure even for wide projections and tiny pages. Failed
+    // probes also consume the lookup budget so a cold tail cannot trigger unbounded work.
+    size_t _remaining_bytes = 8 * 1024 * 1024;
+    size_t _remaining_probes = 128;
+};
 
 // Session-level options for parquet page reading/caching.
 struct ParquetPageReadContext {
@@ -59,6 +80,7 @@ struct ParquetPageReadContext {
     std::string page_cache_file_key;
     bool data_page_v2_always_compressed = false;
     std::shared_ptr<ParquetColumnCrypto> encryption;
+    ParquetPagePins* pins = nullptr;
     ParquetPageReadContext() = default;
     ParquetPageReadContext(bool enable_parquet_file_page_cache, std::string page_cache_file_key,
                            bool data_page_v2_always_compressed = false,
@@ -99,6 +121,9 @@ private:
     std::string _file_key_prefix;
 };
 
+/**
+ * Use to deserialize parquet page header, and get the page data in iterator interface.
+ */
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 class PageReader {
 public:

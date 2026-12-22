@@ -801,6 +801,7 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
     ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,
                                options.compat.data_page_v2_always_compressed, std::move(crypto));
 
+    ctx.pins = options.page_pins;
     _chunk_reader = std::make_unique<ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>>(
             _stream_reader.get(), &_chunk_meta, field, _offset_index, _total_rows, _io_ctx, ctx,
             &chunk_range);

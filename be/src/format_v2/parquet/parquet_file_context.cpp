@@ -31,6 +31,7 @@
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
+#include "format_v2/parquet/reader/native/page_reader.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
@@ -771,7 +772,8 @@ Status ParquetFileContext::load_native_page_indexes(
 }
 
 void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                                         const io::IOContext* io_ctx) {
+                                         const io::IOContext* io_ctx,
+                                         native::ParquetPagePins* pins) {
     io::FileReaderSPtr reader = native_file;
     if (auto tracing_reader = std::dynamic_pointer_cast<io::TracingFileReader>(reader)) {
         reader = tracing_reader->inner_reader();
@@ -781,7 +783,13 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
         return;
     }
     const auto* prefetch_io_ctx = io_ctx != nullptr ? io_ctx : native_io_ctx;
+    auto* cache =
+            pins && !config::disable_storage_page_cache ? StoragePageCache::instance() : nullptr;
     for (const auto& range : detail::valid_prefetch_ranges(ranges)) {
+        if (cache && pins->try_pin_chunk(*cache, native_page_cache_file_key, range.offset,
+                                         range.end_offset())) {
+            continue;
+        }
         cached_reader->prefetch_range(cast_set<size_t>(range.offset), cast_set<size_t>(range.size),
                                       prefetch_io_ctx);
     }

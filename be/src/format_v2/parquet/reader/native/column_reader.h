@@ -68,6 +68,7 @@ struct ColumnReaderOptions {
     std::string page_cache_file_key;
     ParquetReaderCompat compat {};
     bool enable_strict_mode = false;
+    ParquetPagePins* page_pins = nullptr;
 };
 
 // Shared by one recursive construction only. Referenced metadata/ranges must outlive the readers;

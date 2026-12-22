@@ -45,6 +45,10 @@ class TFileEncryptionInfo;
 
 namespace doris::format::parquet {
 
+namespace native {
+class ParquetPagePins;
+} // namespace native
+
 struct NativeParquetPageIndex;
 class ParquetFileCrypto;
 class ParquetAdaptiveContext;
@@ -190,7 +194,7 @@ struct ParquetFileContext {
     // the underlying Doris file reader is a CachedRemoteFileReader; other readers keep the same
     // random-access behavior and simply skip prefetch.
     void prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                         const io::IOContext* io_ctx);
+                         const io::IOContext* io_ctx, native::ParquetPagePins* pins = nullptr);
     // Install the row-group-scoped MergeRangeFileReader on the native data-page path. Dictionary
     // probes must run before this method because their native ReadAt order is independent of the
     // sequential projected chunk ranges consumed by MergeRangeFileReader.

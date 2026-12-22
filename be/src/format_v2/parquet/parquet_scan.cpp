@@ -1374,6 +1374,7 @@ void ParquetScanScheduler::reset_current_row_group() {
     _current_row_group_first_row = 0;
     _current_selected_ranges.clear();
     _current_offset_indexes.clear();
+    _current_page_pins.reset();
     _current_range_idx = 0;
     _current_range_rows_read = 0;
     // Readers are row-group scoped. If every remaining row was filtered, no future output can
@@ -1743,6 +1744,11 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_predicate_columns.clear();
     _current_non_predicate_columns.clear();
     _current_dictionary_filters.clear();
+    _current_page_pins = file_context.native_page_cache_enabled && _condition_cache_ctx &&
+                                         _condition_cache_ctx->is_hit &&
+                                         !request.row_ids.has_value()
+                                 ? std::make_shared<native::ParquetPagePins>()
+                                 : nullptr;
     const auto& thrift_metadata = file_context.native_metadata->to_thrift();
     const auto compat = native::parquet_reader_compat(
             thrift_metadata.__isset.created_by ? thrift_metadata.created_by : std::string {});
@@ -1800,7 +1806,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader, local_read_ahead));
+                &column_reader, local_read_ahead, _current_page_pins.get()));
         _current_predicate_columns[local_id] = std::move(column_reader);
     }
     // Start warming filter-column chunks as soon as their row group is selected. The native
@@ -1840,7 +1846,8 @@ Status ParquetScanScheduler::open_next_row_group(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead,
+                _current_page_pins.get()));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
@@ -2346,7 +2353,8 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead,
+                _current_page_pins.get()));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);
@@ -3057,7 +3065,7 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             metadata, file_schema, scan_columns, _current_row_group_id,
             file_context.native_file->size(), compat.parquet_816_padding, &ranges));
-    file_context.prefetch_ranges(ranges, nullptr);
+    file_context.prefetch_ranges(ranges, nullptr, _current_page_pins.get());
     return Status::OK();
 }
 
