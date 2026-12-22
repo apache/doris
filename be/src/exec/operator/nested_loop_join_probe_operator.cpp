@@ -1281,13 +1281,19 @@ Status NestedLoopJoinProbeOperatorX::pull(RuntimeState* state, Block* block, boo
                               local_state._matched_rows_done
                     : local_state._matched_rows_done);
 
-    // Inner and cross joins can emit several batches for the same probe block.
-    if ((_join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::CROSS_JOIN) &&
-        !local_state._join_block.empty()) {
-        local_state._join_block.set_applied_runtime_filters(
-                local_state._child_block->applied_runtime_filters());
-        local_state._join_block.add_applied_runtime_filters(
-                local_state._shared_state->build_filters);
+    if (!local_state._join_block.empty()) {
+        const bool inner_or_cross =
+                _join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::CROSS_JOIN;
+        if (inner_or_cross) {
+            local_state._join_block.set_applied_runtime_filters(
+                    local_state._child_block->applied_runtime_filters());
+        }
+        // Right outer batches can mix matches and build-only rows. Both retain build keys,
+        // while preserve_probe_filters() only keeps probe bits for a batch of matches.
+        if (inner_or_cross || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
+            local_state._join_block.add_applied_runtime_filters(
+                    local_state._shared_state->build_filters);
+        }
     }
     size_t join_block_column_size = local_state._join_block.columns();
     {

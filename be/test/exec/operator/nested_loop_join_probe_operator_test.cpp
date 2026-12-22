@@ -264,24 +264,31 @@ TEST(NestedLoopJoinProbeTest, LeftOuterJoinPreservesOnlyCurrentProbeFilterWithEm
 }
 
 static void check_right_outer_probe(size_t rows, bool lazy) {
-    check_probe_batches<TJoinOp::RIGHT_OUTER_JOIN>(1, [rows, lazy](auto& op, RuntimeState& state) {
-        op._enable_lazy_materialize = lazy;
-        op._enable_lazy_build_finalize = lazy;
-        op._materialize_column_ids = {0, 1};
-        auto& probe = *op.get_local_state(&state)._child_block;
-        probe = Block {{ColumnInt32::create(rows, 7), std::make_shared<DataTypeInt32>(), "probe"}};
-        probe.set_applied_runtime_filters({5});
-        Block output;
-        ASSERT_NO_FATAL_FAILURE(run_probe_batch(op, state, true, output));
-        ASSERT_EQ(output.rows(), 1);
-        EXPECT_EQ(output.get_by_position(0).column->is_null_at(0), rows == 0);
-        EXPECT_EQ(output.applied_runtime_filters().bits, rows == 0 ? 0 : 5);
-    });
+    check_probe_batches<TJoinOp::RIGHT_OUTER_JOIN>(
+            1,
+            [rows, lazy](auto& op, RuntimeState& state) {
+                op._enable_lazy_materialize = lazy;
+                op._enable_lazy_build_finalize = lazy;
+                op._materialize_column_ids = {0, 1};
+                auto& probe = *op.get_local_state(&state)._child_block;
+                probe = Block {
+                        {ColumnInt32::create(rows, 7), std::make_shared<DataTypeInt32>(), "probe"}};
+                probe.set_applied_runtime_filters({6});
+                Block output;
+                ASSERT_NO_FATAL_FAILURE(run_probe_batch(op, state, true, output));
+                const size_t expected_rows = rows == 0 ? 1 : rows;
+                ASSERT_EQ(output.rows(), expected_rows);
+                EXPECT_EQ(output.get_by_position(0).column->is_null_at(0), rows == 0);
+                EXPECT_EQ(output.applied_runtime_filters().bits, rows == 0 ? 1 : 7);
+                OperatorHelper::check_exchange_filter(output, 1, {29}, expected_rows,
+                                                      expected_rows);
+            },
+            1);
 }
 
-TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsProofOnlyWhenAllRowsHaveAProbe) {
+TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsBuildFiltersAndOnlyValidProbeFilters) {
     for (bool lazy : {false, true}) {
-        for (const size_t rows : {0, 1}) {
+        for (const size_t rows : {0, 1, 2}) {
             SCOPED_TRACE(testing::Message() << "lazy=" << lazy << ", probe rows=" << rows);
             check_right_outer_probe(rows, lazy);
         }
