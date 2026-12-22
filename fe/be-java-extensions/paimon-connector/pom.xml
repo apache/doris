@@ -150,4 +150,21 @@ under the License.
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Arrow 20 omits the Intel macOS C Data library. Keep the isolated Paimon plugin's
+             Java artifacts and JNI library on the same release on this platform. -->
+        <profile>
+            <id>paimon-intel-macos</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                    <arch>x86_64</arch>
+                </os>
+            </activation>
+            <properties>
+                <arrow.version>19.0.0</arrow.version>
+            </properties>
+        </profile>
+    </profiles>
 </project>
