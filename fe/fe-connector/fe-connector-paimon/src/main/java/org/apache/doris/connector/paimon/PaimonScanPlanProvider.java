@@ -526,7 +526,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
      * (offline/no-session) or a scan the SDK recorded no metrics for.
      */
     private void stashScanProfile(ConnectorSession session, Table table, PaimonTableHandle handle,
-            PaimonMetricRegistry registry) {
+            PaimonMetricRegistry registry, PaimonFileIndexPruner pruner) {
         // Guard a null session (offline unit tests) — production planScan always carries one.
         if (session == null) {
             return;
@@ -536,7 +536,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return;
         }
         String scanLabel = "Table Scan (" + handle.getDatabaseName() + "." + handle.getTableName() + ")";
-        PaimonScanMetrics.harvest(registry, table.name(), scanLabel).ifPresent(profile ->
+        PaimonScanMetrics.harvest(registry, table.name(), scanLabel, pruner).ifPresent(profile ->
                 scanProfileStash.computeIfAbsent(queryId, k -> new CopyOnWriteArrayList<>()).add(profile));
     }
 
@@ -1100,7 +1100,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         List<Split> paimonSplits = fileCreationTime.isPresent()
                 ? planFileCreationTimeSplits(table, pinnedOptions, predicates, fileCreationTime.get())
                 : planSplits(scan);
-        stashScanProfile(session, table, paimonHandle, metricRegistry);
 
         String defaultFileFormat = table.options().getOrDefault(
                 CoreOptions.FILE_FORMAT.key(), "parquet");
@@ -1202,6 +1201,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         int[] binaryPartitionFields = binaryPartitionFields(table);
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
+        PaimonFileIndexPruner pruner = !predicates.isEmpty() && table instanceof FileStoreTable
+                && table.primaryKeys().isEmpty() && !usesFallbackRead(table, paimonHandle)
+                && ((FileStoreTable) table).coreOptions().fileIndexReadEnabled()
+                ? new PaimonFileIndexPruner((FileStoreTable) table, predicates) : null;
         // Process DataSplits
         for (DataSplit dataSplit : dataSplits) {
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
@@ -1286,6 +1289,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 // needed (and not computed) under count pushdown.
                 List<RawFile> rawFiles = optRawFiles.get();
                 for (int i = 0; i < rawFiles.size(); i++) {
+                    // convertToRawFiles preserves dataFiles order. Keep i unchanged for the DV below.
+                    if (pruner != null) {
+                        DataFileMeta meta = dataSplit.dataFiles().get(i);
+                        if (pruner.registerNativeFile(meta)
+                                && withSchemaHistoryAuthentication(() -> pruner.canSkip(dataSplit, meta))) {
+                            continue;
+                        }
+                    }
                     RawFile file = rawFiles.get(i);
                     long nativeCoarseSize = coarseSplitSizeForRawFile(file.path(), defaultFileFormat,
                             countPushdown ? -1 : coarseSplitSize);
@@ -1335,6 +1346,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     partitionValues, countSum, weightDenominator));
         }
 
+        stashScanProfile(session, table, paimonHandle, metricRegistry, pruner);
         return ranges;
     }
 

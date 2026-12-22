@@ -74,6 +74,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -149,6 +150,52 @@ public class PaimonScanPlanProviderTest {
 
     private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
     private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
+
+    @Test
+    public void standaloneIndexUsesFileSchemaAndKeepsFilesOnReadFailure(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "indexed");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("file-index.bitmap.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 B").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1));
+                write.write(GenericRow.of(9));
+                commit.commit(write.prepareCommit());
+            }
+            DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            DataFileMeta file = split.dataFiles().get(0);
+            catalog.alterTable(id, Arrays.asList(SchemaChange.removeOption("file-index.bitmap.columns"),
+                    SchemaChange.renameColumn("id", "renamed"), SchemaChange.addColumn("id", DataTypes.INT())), false);
+            FileStoreTable evolved = (FileStoreTable) catalog.getTable(id);
+            PredicateBuilder predicates = new PredicateBuilder(evolved.rowType());
+            PaimonFileIndexPruner renamed = new PaimonFileIndexPruner(evolved,
+                    Collections.singletonList(predicates.equal(0, 5)));
+            Assertions.assertTrue(renamed.registerNativeFile(file));
+            Assertions.assertTrue(renamed.canSkip(split, file));
+            // A new column with the original name must never use the old column's bitmap.
+            PaimonFileIndexPruner added = new PaimonFileIndexPruner(evolved,
+                    Collections.singletonList(predicates.equal(1, 5)));
+            Assertions.assertFalse(added.canSkip(split, file));
+
+            org.apache.paimon.fs.Path sidecar = table.store().pathFactory().createDataFilePathFactory(
+                    split.partition(), split.bucket()).toAlignedPath(file.extraFiles().get(0), file);
+            try (java.io.OutputStream stream = table.fileIO().newOutputStream(sidecar, true)) {
+                stream.write(0);
+            }
+            Assertions.assertFalse(renamed.canSkip(split, file));
+            table.fileIO().delete(sidecar, false);
+            Assertions.assertFalse(renamed.canSkip(split, file));
+            Map<String, String> metrics = new HashMap<>();
+            renamed.appendMetrics(metrics);
+            Assertions.assertEquals("2", metrics.get("file_index_read_failures"));
+        }
+    }
 
     @Test
     public void vectorSchemaHistoryIsLoadedOncePerStatement(@TempDir Path directory) throws Exception {
