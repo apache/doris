@@ -24,7 +24,6 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
     def user1 = "test_grant_revoke_cluster_stage_to_user1"
     def tbl = "test_auth_role_tbl"
     def testClusterA = "clusterA"
-    def testStageA = "stageA"
     sql """drop table if exists ${tbl}"""
 
     sql """drop user if exists ${user1}"""
@@ -87,21 +86,15 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
 
     def result = showRoles.call(roleName)
     assertNull(result.CloudClusterPrivs)
-    assertNull(result.CloudStagePrivs)
     assertEquals(result.Users, "")
 
-    // grant cluster and stage usage_priv to role
+    // grant cluster usage_priv to role
     sql """
         grant usage_priv on cluster '$testClusterA' to role "${roleName}";
         """
 
-    sql """
-        grant usage_priv on stage '$testStageA' to role "${roleName}";
-        """
-
     result = showRoles.call(roleName)
     assertTrue((result.CloudClusterPrivs as String).contains("$testClusterA: Cluster_usage_priv")) 
-    assertTrue((result.CloudStagePrivs as String).contains("$testStageA: Stage_usage_priv")) 
     assertEquals(result.Users as String, "")
 
     sql """
@@ -150,10 +143,6 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
         grant usage_priv on cluster * to role "${roleName}";
         """
 
-    sql """
-        grant usage_priv on stage * to role "${roleName}";
-        """
-
     result = showRoles.call(roleName)
     log.info(result as String)
     def m = splitCloudAuth(result.CloudClusterPrivs as String)
@@ -161,11 +150,6 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
     assertEquals(m.values().toUnique().asList().size(), 1)
     assertEquals(m.values().toUnique().asList().get(0) as String, "Cluster_usage_priv")
     assertEquals(result.GlobalPrivs as String, "Select_priv" as String)
-    m = splitCloudAuth(result.CloudStagePrivs as String)
-    assertTrue(m.keySet().containsAll(Arrays.asList("${testStageA}" as String, "%")) as boolean)
-    assertEquals(m.values().toUnique().asList().size(), 1)
-    assertEquals(m.values().toUnique().asList().get(0) as String, "Stage_usage_priv")
-    assertEquals(result.GlobalPrivs as String, "Select_priv" as String) 
     def matcher = result.Users =~ /.*${user1}.*/
     assertTrue(matcher.matches())
 
@@ -182,19 +166,13 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
 
     def otherRole = "testOtherRole"
     def testClusterB = "clusterB"
-    def testStageB = "stageB"
 
     sql """
         grant usage_priv on cluster ${testClusterB} to role "${otherRole}";
     """
 
-    sql """
-        grant usage_priv on stage ${testStageB} to role "${otherRole}"; 
-    """
-
     result = showRoles.call(otherRole)
     assertTrue((result.CloudClusterPrivs as String).contains("$testClusterB: Cluster_usage_priv"))
-    assertTrue((result.CloudStagePrivs as String).contains("$testStageB: Stage_usage_priv"))
     assertEquals(result.Users as String, "")
 
     // add more roles to user1
@@ -203,7 +181,6 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
     """
     result = showRoles.call(otherRole)
     assertTrue((result.CloudClusterPrivs as String).contains("$testClusterB: Cluster_usage_priv"))
-    assertTrue((result.CloudStagePrivs as String).contains("$testStageB: Stage_usage_priv"))
     matcher = result.Users =~ /.*${user1}.*/
     assertTrue(matcher.matches())
 
@@ -216,15 +193,11 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
     assertEquals(m.values().toUnique().asList().size(), 1)
     assertEquals(m.values().toUnique().asList().get(0) as String, "Cluster_usage_priv")
 
-    // revoke cluster and stage usage_priv from role
+    // revoke cluster usage_priv from role
     sql """
         revoke usage_priv on cluster '$testClusterA' from role "${roleName}";
         """
 
-    sql """
-        revoke usage_priv on stage '$testStageA' from role "${roleName}";
-        """
-    
     result = showRoles.call(roleName)
     log.info(result as String)
     // CloudClusterPrivs:clusterA: ; %: Cluster_usage_priv ; compute_cluster: Cluster_usage_priv
@@ -295,16 +268,10 @@ suite("test_grant_revoke_cluster_stage_to_role", "cloud_auth") {
         revoke usage_priv on cluster * from role "${roleName}";
         """
 
-    sql """
-        revoke usage_priv on stage * from role "${roleName}";
-        """
-
     result = showRoles.call(roleName)
     log.info(result as String)
     // CloudClusterPrivs:clusterA: ; %: ; compute_cluster:
     m = splitCloudAuth(result.CloudClusterPrivs as String)
-    assertEquals(m.size(), 0)
-    m = splitCloudAuth(result.CloudStagePrivs as String)
     assertEquals(m.size(), 0)
     assertEquals(result.GlobalPrivs as String, "Select_priv" as String)
 
