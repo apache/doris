@@ -83,6 +83,8 @@ public class DorisBatchStreamLoad implements Serializable {
     private String hostPort;
     @Setter private String frontendAddress;
     private final Map<String, BatchRecordBuffer> bufferMap = new ConcurrentHashMap<>();
+    // Guarded by bufferMap. Excludes queued batches and in-flight retries.
+    private long pendingFlushBytes;
     private ExecutorService loadExecutorService;
     private LoadAsyncExecutor loadAsyncExecutor;
     private BlockingQueue<BatchRecordBuffer> flushQueue;
@@ -120,15 +122,17 @@ public class DorisBatchStreamLoad implements Serializable {
                         new DefaultThreadFactory("stream-load-executor-" + jobId),
                         new ThreadPoolExecutor.AbortPolicy());
         this.started = new AtomicBoolean(true);
-        this.loadExecutorService.execute(loadAsyncExecutor);
         this.targetDb = targetDb;
         this.jobId = jobId;
-        // Wait for the load thread to start
+        this.loadExecutorService.execute(loadAsyncExecutor);
+        // The coordinator cannot close a writer until construction succeeds.
         try {
             if (!loadThreadStarted.await(10, TimeUnit.SECONDS)) {
+                close();
                 throw new RuntimeException("LoadAsyncExecutor thread startup timed out");
             }
         } catch (InterruptedException e) {
+            close();
             Thread.currentThread().interrupt();
             throw new RuntimeException(
                     "Thread interrupted while waiting for load thread to start", e);
@@ -144,6 +148,7 @@ public class DorisBatchStreamLoad implements Serializable {
     public void writeRecord(String database, String table, byte[] record) {
         String bufferKey = getTableIdentifier(database, table);
         long tableBytes;
+        long pendingBytes;
         synchronized (bufferMap) {
             checkFlushException();
             BatchRecordBuffer buffer =
@@ -155,20 +160,25 @@ public class DorisBatchStreamLoad implements Serializable {
                                             table,
                                             this.lineDelimiter,
                                             this::updateBufferedBytes));
-            buffer.insert(record);
+            pendingFlushBytes += buffer.insert(record);
+            pendingBytes = pendingFlushBytes;
             tableBytes = buffer.getBufferSizeBytes();
         }
 
         long jobBufferedBytes = currentCacheBytes.get();
         long processSinkBufferedBytes = resources.getSinkBufferedBytes();
         if (jobBufferedBytes > maxBlockedBytes
-                || processSinkBufferedBytes > resources.getSinkByteLimit()) {
+                || (pendingBytes >= resources.getSinkEarlyFlushMinBytes()
+                        && processSinkBufferedBytes > resources.getSinkByteLimit())) {
             LOG.info(
-                    "Early Stream Load flush, jobId={}, taskId={}, jobBufferedBytes={}/{}, processSinkBufferedBytes={}/{}",
+                    "Early Stream Load flush, jobId={}, taskId={}, jobBufferedBytes={}/{}, "
+                            + "pendingFlushBytes={}, earlyFlushMinBytes={}, processSinkBufferedBytes={}/{}",
                     jobId,
                     currentTaskId,
                     jobBufferedBytes,
                     maxBlockedBytes,
+                    pendingBytes,
+                    resources.getSinkEarlyFlushMinBytes(),
                     processSinkBufferedBytes,
                     resources.getSinkByteLimit());
             cacheFullFlush();
@@ -240,10 +250,11 @@ public class DorisBatchStreamLoad implements Serializable {
         BatchRecordBuffer buffer;
         synchronized (bufferMap) {
             buffer = bufferMap.remove(bufferKey);
-        }
-        if (buffer == null) {
-            LOG.info("buffer key is not exist {}, skipped", bufferKey);
-            return;
+            if (buffer == null) {
+                LOG.info("buffer key is not exist {}, skipped", bufferKey);
+                return;
+            }
+            pendingFlushBytes -= buffer.getBufferSizeBytes();
         }
         buffer.setLabelName(UUID.randomUUID().toString().replace("-", ""));
         LOG.debug("flush buffer for key {} with label {}", bufferKey, buffer.getLabelName());
@@ -311,6 +322,7 @@ public class DorisBatchStreamLoad implements Serializable {
                 buffer.close();
             }
             bufferMap.clear();
+            pendingFlushBytes = 0;
         }
         // Drain the queue to unblock writers in put() and release each batch's byte accounting.
         BatchRecordBuffer pending;
@@ -413,6 +425,9 @@ public class DorisBatchStreamLoad implements Serializable {
                         }
                     }
                 } catch (Exception e) {
+                    if (!started.get() && e instanceof InterruptedException) {
+                        break;
+                    }
                     LOG.error("worker running error", e);
                     exception.set(e);
                     clearPendingBuffers();
@@ -551,10 +566,6 @@ public class DorisBatchStreamLoad implements Serializable {
             t.setDaemon(false);
             return t;
         }
-    }
-
-    public void resetTaskId() {
-        this.currentTaskId = null;
     }
 
     /** commit offfset to frontends. */

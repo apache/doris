@@ -17,8 +17,8 @@
 
 package org.apache.doris.cdcclient.common;
 
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.JOB_INCREMENTAL;
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.JOB_SNAPSHOT;
+import static org.apache.doris.cdcclient.service.CdcTaskScheduler.TaskPhase.JOB_INCREMENTAL;
+import static org.apache.doris.cdcclient.service.CdcTaskScheduler.TaskPhase.JOB_SNAPSHOT;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -30,21 +30,23 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class CdcTaskSchedulerTest {
     @Test
     void incrementalRunsWhileSnapshotWorkerIsOccupied() throws Exception {
         CountDownLatch snapshotStarted = new CountDownLatch(1);
         CountDownLatch releaseSnapshot = new CountDownLatch(1);
-        try (CdcTaskScheduler scheduler = new CdcTaskScheduler(resources(), 1, 8)) {
+        try (CdcTaskScheduler scheduler = new CdcTaskScheduler(resources(), 1, 1)) {
             CompletableFuture<Void> snapshot =
                     scheduler.submit(
                             "snapshot-job",
@@ -56,6 +58,11 @@ class CdcTaskSchedulerTest {
                             });
             try {
                 await(snapshotStarted);
+                scheduler.submit("second", "queued", JOB_SNAPSHOT, () -> {});
+                assertTrue(scheduler.getResourceWaitReason("queued").contains(JOB_SNAPSHOT.name()));
+                assertThrows(
+                        RejectedExecutionException.class,
+                        () -> scheduler.submit("third", "full", JOB_SNAPSHOT, () -> {}));
                 scheduler
                         .submit("incremental-job", "incremental", JOB_INCREMENTAL, () -> {})
                         .get(5, TimeUnit.SECONDS);
@@ -68,102 +75,138 @@ class CdcTaskSchedulerTest {
     }
 
     @Test
-    void quotaRetryFreesWorkerAndGivesAvailableQuotaToWaitingIncremental() throws Exception {
+    void waitingSnapshotsResumeInOrderWithoutResubmittingTasks() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(288L * 1024 * 1024, new Properties());
-        AtomicInteger attempts = new AtomicInteger();
-        CountDownLatch readerPrepared = new CountDownLatch(1);
-        CountDownLatch finishIncremental = new CountDownLatch(1);
-        try (CdcResourceManager.SnapshotQuota occupying =
-                        resources.newSnapshotQuota("holder", JOB_SNAPSHOT);
-                CdcTaskScheduler scheduler = new CdcTaskScheduler(resources, 1, 8)) {
-            assertEquals(1, occupying.tryReserveSlots(1));
-            CompletableFuture<Void> waiting =
-                    scheduler.submit(
-                            "incremental",
-                            "waiting",
-                            JOB_INCREMENTAL,
-                            () -> {
-                                attempts.incrementAndGet();
-                                try (ManagedReader<Object> reader =
-                                        resources.createIncrementalReader(
-                                                "incremental",
-                                                JOB_INCREMENTAL,
-                                                Object::new,
-                                                ignored -> terminatedWorker())) {
-                                    if (reader == null) {
-                                        throw new ReaderQuotaUnavailableException(
-                                                "incremental",
-                                                resources.getReaderReservationBytes(),
-                                                0);
-                                    }
-                                    scheduler.onReaderPrepared("waiting");
-                                    readerPrepared.countDown();
-                                    await(finishIncremental);
-                                }
-                            });
-            // This action can run on the same worker only after the first task enters quota
-            // waiting.
-            scheduler
-                    .submit("existing-job", "existing", JOB_INCREMENTAL, () -> {})
-                    .get(5, TimeUnit.SECONDS);
-            assertTrue(scheduler.getResourceWaitReason("waiting").contains("reader memory quota"));
-            assertFalse(waiting.isDone());
-            assertEquals(1, attempts.get());
-
-            try (CdcResourceManager.SnapshotQuota snapshot =
-                    resources.newSnapshotQuota("new", JOB_SNAPSHOT)) {
-                occupying.close();
-                assertEquals(0, snapshot.tryReserveSlots(1));
-                await(readerPrepared);
-                assertEquals("", scheduler.getResourceWaitReason("waiting"));
-            } finally {
-                finishIncremental.countDown();
+        List<String> order = new CopyOnWriteArrayList<>();
+        AtomicInteger executions = new AtomicInteger();
+        try (var holder = resources.newSnapshotQuota("holder");
+                var scheduler = new CdcTaskScheduler(resources, 3)) {
+            assertEquals(1, holder.tryReserveSlots(1));
+            var results = new ArrayList<CompletableFuture<Void>>();
+            for (String taskId : List.of("a", "b", "c")) {
+                AtomicReference<Thread> worker = new AtomicReference<>();
+                results.add(scheduler.submit(taskId, taskId, JOB_SNAPSHOT, () -> {
+                    worker.set(Thread.currentThread());
+                    executions.incrementAndGet();
+                    try (var quota = resources.newSnapshotQuota(taskId)) {
+                        assertEquals(1, quota.reserveSlots(16, taskId));
+                        assertEquals("", scheduler.getResourceWaitReason(taskId));
+                        order.add(taskId);
+                    }
+                }));
+                Awaitility.await().atMost(Duration.ofSeconds(5))
+                        .until(() -> scheduler.getResourceWaitReason(taskId).contains("reader memory quota")
+                                && worker.get().getState() == Thread.State.WAITING);
             }
+            holder.close();
+            CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("a", "b", "c"), order);
+            assertEquals(3, executions.get());
+        }
+        assertEquals(0, resources.getReservedSnapshotBytes());
+    }
+
+    @Test
+    void waitingSnapshotTakesAdditionalFreeSlotsWithoutWaitingForAllSplits() throws Exception {
+        var resources = resources();
+        try (var holder = resources.newSnapshotQuota("holder");
+                var scheduler = new CdcTaskScheduler(resources, 1)) {
+            assertEquals(3, holder.tryReserveSlots(16));
+            var waiting = scheduler.submit("job", "waiting", JOB_SNAPSHOT, () -> {
+                try (var quota = resources.newSnapshotQuota("job")) {
+                    assertEquals(3, quota.reserveSlots(16, "waiting"));
+                }
+            });
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> resources.isWaitingForSnapshot("waiting"));
+            holder.close();
             waiting.get(5, TimeUnit.SECONDS);
-            assertEquals(2, attempts.get());
-            assertEquals(0, resources.getReaderBytes(JOB_INCREMENTAL));
+        }
+        assertEquals(0, resources.getReservedSnapshotBytes());
+    }
+
+    @Test
+    void cancellingQuotaWaitFreesWorkerAndLeavesOtherReadersAlone() throws Exception {
+        CdcResourceManager resources = new CdcResourceManager(288L * 1024 * 1024, new Properties());
+        try (var occupying = resources.newSnapshotQuota("holder");
+                var scheduler = new CdcTaskScheduler(resources, 1, 1)) {
+            assertEquals(1, occupying.tryReserveSlots(1));
+            var waiting = scheduler.submit("snapshot", "waiting", JOB_SNAPSHOT, () -> {
+                try (var quota = resources.newSnapshotQuota("snapshot")) {
+                    quota.reserveSlots(1, "waiting");
+                }
+            });
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> scheduler.getResourceWaitReason("waiting").contains("reader memory quota"));
+            var next = scheduler.submit("next", "queued", JOB_SNAPSHOT, () -> {});
+            assertTrue(scheduler.getResourceWaitReason("queued").contains(JOB_SNAPSHOT.name()));
+            assertThrows(RejectedExecutionException.class,
+                    () -> scheduler.submit("snapshot", "full", JOB_SNAPSHOT, () -> {}));
+            assertFalse(waiting.isDone());
+            scheduler.submit("stream", "stream", JOB_INCREMENTAL, () -> {}).get(5, TimeUnit.SECONDS);
+            scheduler.cancel("snapshot", "waiting");
+            next.get(5, TimeUnit.SECONDS);
+            assertTrue(waiting.isCancelled());
+            assertFalse(resources.isWaitingForSnapshot("waiting"));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
+        }
+        assertEquals(0, resources.getReservedSnapshotBytes());
+    }
+
+    @Test
+    void newTaskSupersedesOnlyUnpreparedSnapshotsOfTheSameJob() throws Exception {
+        CdcResourceManager resources = resources();
+        CountDownLatch prepared = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var occupied = resources.newSnapshotQuota("holder");
+                var scheduler = new CdcTaskScheduler(resources, 2)) {
+            occupied.tryReserveSlots(Integer.MAX_VALUE);
+            var waiting = scheduler.submit("job", "10", JOB_SNAPSHOT, () -> {
+                try (var quota = resources.newSnapshotQuota("job")) {
+                    quota.reserveSlots(1, "10");
+                }
+            });
+            Awaitility.await().atMost(Duration.ofSeconds(5))
+                    .until(() -> scheduler.getResourceWaitReason("10").contains("reader memory quota"));
+            scheduler.submit("other", "11", JOB_SNAPSHOT, () -> {}).get(5, TimeUnit.SECONDS);
+            assertFalse(waiting.isDone());
+
+            var successor = scheduler.submit("job", "12", JOB_SNAPSHOT, () -> {
+                scheduler.onReaderPrepared("12");
+                prepared.countDown();
+                await(finish);
+            });
+            try {
+                await(prepared);
+                assertTrue(waiting.isCancelled());
+                assertEquals("", scheduler.getResourceWaitReason("10"));
+                // FE can start the next round before the last commit RPC returns.
+                scheduler.submit("job", "13", JOB_INCREMENTAL, () -> {}).get(5, TimeUnit.SECONDS);
+                assertFalse(successor.isDone());
+            } finally {
+                finish.countDown();
+            }
+            successor.get(5, TimeUnit.SECONDS);
         }
     }
 
     @Test
-    void cancellingQuotaWaitFreesQueueCapacityAndIncrementalPriority() throws Exception {
-        CdcResourceManager resources = new CdcResourceManager(288L * 1024 * 1024, new Properties());
-        AtomicInteger attempts = new AtomicInteger();
-        CountDownLatch attempted = new CountDownLatch(1);
-        try (CdcResourceManager.SnapshotQuota occupying =
-                        resources.newSnapshotQuota("holder", JOB_SNAPSHOT);
-                CdcTaskScheduler scheduler = new CdcTaskScheduler(resources, 1, 1)) {
-            assertEquals(1, occupying.tryReserveSlots(1));
-            CompletableFuture<Void> waiting =
-                    scheduler.submit(
-                            "incremental",
-                            "waiting",
-                            JOB_INCREMENTAL,
-                            () -> {
-                                attempts.incrementAndGet();
-                                attempted.countDown();
-                                throw new ReaderQuotaUnavailableException(
-                                        "incremental", resources.getReaderReservationBytes(), 0);
-                            });
-            await(attempted);
-            // Wait for the quota failure to be recorded before exercising cancellation.
-            Awaitility.await()
-                    .atMost(Duration.ofSeconds(5))
-                    .until(
-                            () ->
-                                    scheduler
-                                            .getResourceWaitReason("waiting")
-                                            .contains("reader memory quota"));
-            scheduler.cancel("incremental", "waiting");
-            assertTrue(waiting.isCancelled());
-            assertEquals("", scheduler.getResourceWaitReason("waiting"));
-            occupying.close();
-            try (CdcResourceManager.SnapshotQuota next =
-                    resources.newSnapshotQuota("next", JOB_SNAPSHOT)) {
-                assertEquals(1, next.tryReserveSlots(1));
+    void delayedOlderRequestCannotEvictNewerSnapshot() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (var scheduler = new CdcTaskScheduler(resources(), 1)) {
+            var current = scheduler.submit("job", "10", JOB_SNAPSHOT, () -> {
+                started.countDown();
+                await(release);
+            });
+            try {
+                await(started);
+                assertThrows(RejectedExecutionException.class,
+                        () -> scheduler.submit("job", "9", JOB_SNAPSHOT, () -> {}));
+            } finally {
+                release.countDown();
             }
-            scheduler.submit("next", "next", JOB_INCREMENTAL, () -> {}).get(5, TimeUnit.SECONDS);
-            assertEquals(1, attempts.get());
+            current.get(5, TimeUnit.SECONDS);
         }
     }
 
@@ -288,12 +331,6 @@ class CdcTaskSchedulerTest {
 
     private static CdcResourceManager resources() {
         return new CdcResourceManager(4096L * 1024 * 1024, new Properties());
-    }
-
-    private static ExecutorService terminatedWorker() {
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        worker.shutdown();
-        return worker;
     }
 
     private static void await(CountDownLatch latch) {

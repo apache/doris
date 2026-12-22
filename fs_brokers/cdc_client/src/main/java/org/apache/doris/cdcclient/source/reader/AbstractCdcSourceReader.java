@@ -18,14 +18,11 @@
 package org.apache.doris.cdcclient.source.reader;
 
 import org.apache.doris.cdcclient.common.CdcResourceManager;
-import org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup;
 import org.apache.doris.cdcclient.common.CdcResourceManager.SnapshotQuota;
 import org.apache.doris.cdcclient.common.Env;
-import org.apache.doris.cdcclient.common.ManagedReader;
 import org.apache.doris.cdcclient.common.ReaderQuotaUnavailableException;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
 import org.apache.doris.cdcclient.source.deserialize.SourceRecordDeserializer;
-import org.apache.doris.cdcclient.utils.ConfigUtil;
 import org.apache.doris.cdcclient.utils.SchemaChangeManager;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
@@ -40,11 +37,11 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -88,45 +85,57 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     protected JobBaseRecordRequest snapshotRequest;
     protected ExecutorService snapshotPollExecutor;
 
-    protected <R> ManagedReader<R> createIncrementalReader(
-            JobBaseRecordRequest request,
-            Supplier<R> factory,
-            Function<R, ExecutorService> closer) {
-        ReaderGroup group = readerGroup(request, ReaderGroup.JOB_INCREMENTAL);
-        CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
-        ManagedReader<R> reader =
-                resources.createIncrementalReader(request.getJobId(), group, factory, closer);
-        if (reader == null) {
-            throw quotaUnavailable(request, resources, group);
-        }
-        return reader;
+    /**
+     * Publish the quota under the reader lock before waiting so release can interrupt admission.
+     */
+    protected SnapshotQuota newSnapshotQuota(String jobId) {
+        snapshotQuota = Env.getCurrentEnv().getCdcResourceManager().newSnapshotQuota(jobId);
+        return snapshotQuota;
     }
 
-    /** Reserve this batch's reader slots before any physical reader is opened. */
-    protected SnapshotQuota prepareSnapshotReaders(JobBaseRecordRequest request, int splitCount) {
-        snapshotRequest = request;
-        ReaderGroup group = readerGroup(request, ReaderGroup.JOB_SNAPSHOT);
-        CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
-        snapshotQuota = resources.newSnapshotQuota(request.getJobId(), group);
-        int readerSlots = snapshotQuota.tryReserveSlots(splitCount);
+    /** Wait outside the reader lock so release can cancel this preparation. */
+    protected void prepareSnapshotReaders(
+            SnapshotQuota quota, JobBaseRecordRequest request, int splitCount) {
+        Env env = Env.getCurrentEnv();
+        String jobId = request.getJobId();
+        String taskId = null;
+        if (request instanceof WriteRecordRequest write) {
+            taskId = write.getTaskId();
+        } else if (request instanceof FetchRecordRequest fetch) {
+            taskId = fetch.getTaskId();
+        }
+        // Only a scheduled task claims its reader. Synchronous HTTP requests never wait for quota.
+        boolean scheduled = taskId != null && env.isOwner(jobId, taskId);
+        int readerSlots = quota.reserveSlots(splitCount, scheduled ? taskId : null);
         if (readerSlots == 0) {
-            throw quotaUnavailable(request, resources, group);
+            CdcResourceManager resources = env.getCdcResourceManager();
+            throw new ReaderQuotaUnavailableException(
+                    jobId,
+                    resources.getBytesPerSnapshotReader(),
+                    resources.getAvailableSnapshotBytes());
+        }
+        synchronized (this) {
+            if (snapshotQuota != quota
+                    || Thread.currentThread().isInterrupted()
+                    || (scheduled && !env.isOwner(jobId, taskId))) {
+                throw new CancellationException("Snapshot preparation cancelled for job " + jobId);
+            }
+            snapshotRequest = request;
+            snapshotPollExecutor =
+                    Executors.newFixedThreadPool(
+                            readerSlots,
+                            runnable -> {
+                                Thread thread = new Thread(runnable, "snapshot-reader-" + jobId);
+                                thread.setDaemon(true);
+                                return thread;
+                            });
         }
         LOG.info(
-                "Snapshot task admitted, jobId={}, splits={}, readerSlots={}",
-                snapshotRequest.getJobId(),
+                "Snapshot task admitted, jobId={}, taskId={}, splits={}, readerSlots={}",
+                jobId,
+                taskId,
                 splitCount,
                 readerSlots);
-        String jobId = snapshotRequest.getJobId();
-        snapshotPollExecutor =
-                Executors.newFixedThreadPool(
-                        readerSlots,
-                        runnable -> {
-                            Thread thread = new Thread(runnable, "snapshot-reader-" + jobId);
-                            thread.setDaemon(true);
-                            return thread;
-                        });
-        return snapshotQuota;
     }
 
     protected void shutdownSnapshotPollExecutor() {
@@ -141,22 +150,6 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
         }
         snapshotRequest = null;
         notifyAll();
-    }
-
-    private ReaderQuotaUnavailableException quotaUnavailable(
-            JobBaseRecordRequest request, CdcResourceManager resources, ReaderGroup group) {
-        return new ReaderQuotaUnavailableException(
-                request.getJobId(),
-                resources.getReaderReservationBytes(),
-                resources.getAvailableReaderBytes(group));
-    }
-
-    private ReaderGroup readerGroup(JobBaseRecordRequest request, ReaderGroup jobGroup) {
-        if (request instanceof FetchRecordRequest
-                && !ConfigUtil.isJobDrivenTvf(request.getJobId())) {
-            return ReaderGroup.STANDALONE_TVF;
-        }
-        return jobGroup;
     }
 
     /** Keep the reader and deserializer on the same schema baseline. */

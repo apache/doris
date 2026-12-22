@@ -18,51 +18,49 @@
 package org.apache.doris.cdcclient.service;
 
 import org.apache.doris.cdcclient.common.CdcResourceManager;
-import org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup;
-import org.apache.doris.cdcclient.common.ReaderQuotaUnavailableException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import com.google.common.primitives.Longs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Runs tasks in separate phase pools and retries tasks waiting for reader quota. */
+/** Runs each phase in its own bounded pool so waiting snapshots cannot block incremental tasks. */
 public final class CdcTaskScheduler implements AutoCloseable {
+    public enum TaskPhase {
+        JOB_SNAPSHOT,
+        JOB_INCREMENTAL
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(CdcTaskScheduler.class);
     private static final int QUEUE_CAPACITY = 128;
     private final CdcResourceManager resources;
-    private final int queueCapacity;
-    private final ThreadPoolExecutor snapshots;
-    private final ThreadPoolExecutor incrementals;
-    private final ScheduledExecutorService waitingTaskRetryExecutor;
+    private final ThreadPoolExecutor snapshotExecutor;
+    private final ThreadPoolExecutor incrementalExecutor;
     private final Map<String, Task> tasks = new LinkedHashMap<>();
-    // Only failed quota requests wait here; remove them before resubmitting to the executor.
-    private final Map<String, Task> waitingTasks = new LinkedHashMap<>();
     private volatile boolean closed;
 
     private final class Task implements Runnable {
         private final String jobId;
         private final String taskId;
-        private final ReaderGroup group;
+        private final TaskPhase phase;
         private final Runnable action;
         private final CompletableFuture<Void> result = new CompletableFuture<>();
-        private boolean needsQuota;
+        private boolean readerPrepared;
         private Thread executionThread;
 
-        private Task(String jobId, String taskId, ReaderGroup group, Runnable action) {
+        private Task(String jobId, String taskId, TaskPhase phase, Runnable action) {
             this.jobId = jobId;
             this.taskId = taskId;
-            this.group = group;
+            this.phase = phase;
             this.action = action;
         }
 
@@ -78,107 +76,86 @@ public final class CdcTaskScheduler implements AutoCloseable {
 
     public CdcTaskScheduler(CdcResourceManager resources, int workers, int queueCapacity) {
         this.resources = resources;
-        this.queueCapacity = queueCapacity;
-        snapshots = createTaskExecutor(workers, queueCapacity, "cdc-snapshot-task");
-        incrementals = createTaskExecutor(workers, queueCapacity, "cdc-incremental-task");
-        waitingTaskRetryExecutor =
-                Executors.newSingleThreadScheduledExecutor(
-                        r -> {
-                            Thread thread = new Thread(r, "cdc-waiting-task-retry");
-                            thread.setDaemon(true);
-                            return thread;
-                        });
-        waitingTaskRetryExecutor.scheduleWithFixedDelay(
-                this::retryWaitingTasks, 0, 1, TimeUnit.SECONDS);
+        snapshotExecutor = createTaskExecutor(workers, queueCapacity, "cdc-snapshot-task");
+        incrementalExecutor = createTaskExecutor(workers, queueCapacity, "cdc-incremental-task");
     }
 
     private static ThreadPoolExecutor createTaskExecutor(
             int workers, int queueCapacity, String name) {
-        // Include this pool's running tasks, which may rejoin the queue after a quota failure.
         return new ThreadPoolExecutor(
                 workers,
                 workers,
                 0L,
                 TimeUnit.MILLISECONDS,
-                new LinkedBlockingQueue<>(Math.addExact(queueCapacity, workers)),
+                new LinkedBlockingQueue<>(queueCapacity),
                 runnable -> new Thread(runnable, name));
     }
 
     public synchronized CompletableFuture<Void> submit(
-            String jobId, String taskId, ReaderGroup group, Runnable action) {
+            String jobId, String taskId, TaskPhase phase, Runnable action) {
         Task previous = tasks.get(taskId);
         if (previous != null) {
             return previous.result;
         }
-        long queued = tasks.values().stream().filter(task -> task.executionThread == null).count();
-        if (closed || queued >= queueCapacity) {
+        Task superseded = null;
+        for (Task active : tasks.values()) {
+            if (!active.jobId.equals(jobId) || active.result.isDone()) {
+                continue;
+            }
+            // FE allocates increasing task IDs, but requests can arrive out of order.
+            Long activeId = Longs.tryParse(active.taskId);
+            Long incomingId = Longs.tryParse(taskId);
+            if (activeId != null && incomingId != null && incomingId < activeId) {
+                throw new RejectedExecutionException(
+                        "Stale CDC task " + taskId + ", newer task " + activeId + " is active");
+            }
+            // A prepared task may still be returning from its commit RPC.
+            if (active.phase == TaskPhase.JOB_SNAPSHOT && !active.readerPrepared) {
+                superseded = active;
+            }
+        }
+        Task task = new Task(jobId, taskId, phase, action);
+        // runTask takes this lock before starting. A rejected submission leaves no registration.
+        try {
+            executorFor(phase).execute(task);
+        } catch (RejectedExecutionException full) {
             LOG.info(
-                    "Rejected CDC task, jobId={}, taskId={}, group={}, queuedTasks={}, queueCapacity={}, closed={}",
+                    "Rejected CDC task, jobId={}, taskId={}, phase={}, closed={}",
                     jobId,
                     taskId,
-                    group,
-                    queued,
-                    queueCapacity,
+                    phase,
                     closed);
-            throw new RejectedExecutionException("CDC task queue is full or closed");
+            throw new RejectedExecutionException("CDC task queue is full or closed", full);
         }
-        Task task = new Task(jobId, taskId, group, action);
         tasks.put(taskId, task);
-        executor(group).execute(task);
+        // Only an accepted successor can invalidate a queued or waiting snapshot.
+        if (superseded != null) {
+            cancel(superseded);
+        }
         return task.result;
     }
 
     synchronized CompletableFuture<Void> submitStream(
-            String jobId, String taskId, ReaderGroup group, Runnable action) {
+            String jobId, String taskId, TaskPhase phase, Runnable action) {
         // Each HTTP request owns its output stream and needs its own execution.
         if (tasks.containsKey(taskId)) {
             throw new RejectedExecutionException("CDC task already active: " + taskId);
         }
-        return submit(jobId, taskId, group, action);
+        return submit(jobId, taskId, phase, action);
     }
 
     synchronized void cancelStream(String taskId, CompletableFuture<Void> result) {
         Task task = tasks.get(taskId);
         if (task != null && task.result == result && !result.isDone()) {
             cancel(task);
-            updateWaitingIncrementalReaders();
         }
     }
 
-    private ThreadPoolExecutor executor(ReaderGroup group) {
-        return group == ReaderGroup.JOB_INCREMENTAL ? incrementals : snapshots;
-    }
-
-    private void retryWaitingTasks() {
-        resources.refreshClosingReaders();
-        synchronized (this) {
-            if (closed) {
-                return;
-            }
-            submitWaitingTasks(ReaderGroup.JOB_INCREMENTAL);
-            submitWaitingTasks(ReaderGroup.JOB_SNAPSHOT);
-        }
-    }
-
-    private void submitWaitingTasks(ReaderGroup group) {
-        for (Task task : new ArrayList<>(waitingTasks.values())) {
-            if (task.group != group) {
-                continue;
-            }
-            if (!hasReaderQuota(group)) {
-                continue;
-            }
-            waitingTasks.remove(task.taskId);
-            executor(group).execute(task);
-        }
-    }
-
-    private boolean hasReaderQuota(ReaderGroup group) {
-        return resources.getAvailableReaderBytes(group) >= resources.getReaderReservationBytes();
+    private ThreadPoolExecutor executorFor(TaskPhase phase) {
+        return phase == TaskPhase.JOB_INCREMENTAL ? incrementalExecutor : snapshotExecutor;
     }
 
     private void runTask(Task task) {
-        boolean retry = false;
         synchronized (this) {
             task.executionThread = Thread.currentThread();
         }
@@ -186,36 +163,14 @@ public final class CdcTaskScheduler implements AutoCloseable {
             if (task.result.isCancelled()) {
                 return;
             }
-            // Another task may have taken the quota while this retry was in the executor queue.
-            if (task.needsQuota && !hasReaderQuota(task.group)) {
-                retry = true;
-                return;
-            }
             task.action.run();
             task.result.complete(null);
-        } catch (ReaderQuotaUnavailableException unavailable) {
-            retry = true;
-            if (!task.needsQuota) {
-                LOG.info(
-                        "CDC task waiting for reader memory quota, jobId={}, taskId={}, group={}, reason={}",
-                        task.jobId,
-                        task.taskId,
-                        task.group,
-                        unavailable.getMessage());
-            }
         } catch (Throwable failure) {
             task.result.completeExceptionally(failure);
         } finally {
             synchronized (this) {
                 task.executionThread = null;
-                if (retry && !task.result.isCancelled() && !closed) {
-                    task.needsQuota = true;
-                    waitingTasks.put(task.taskId, task);
-                } else {
-                    tasks.remove(task.taskId, task);
-                    waitingTasks.remove(task.taskId, task);
-                }
-                updateWaitingIncrementalReaders();
+                tasks.remove(task.taskId, task);
             }
         }
     }
@@ -223,16 +178,7 @@ public final class CdcTaskScheduler implements AutoCloseable {
     public synchronized void onReaderPrepared(String taskId) {
         Task task = tasks.get(taskId);
         if (task != null) {
-            if (task.needsQuota) {
-                LOG.info(
-                        "CDC task resumed after reader memory quota wait, jobId={}, taskId={}, group={}",
-                        task.jobId,
-                        task.taskId,
-                        task.group);
-            }
-            task.needsQuota = false;
-            waitingTasks.remove(taskId);
-            updateWaitingIncrementalReaders();
+            task.readerPrepared = true;
         }
     }
 
@@ -241,11 +187,11 @@ public final class CdcTaskScheduler implements AutoCloseable {
         if (task == null || task.result.isCancelled()) {
             return "";
         }
-        if (task.needsQuota) {
-            return resources.getReaderWaitReason(task.group);
+        if (resources.isWaitingForSnapshot(taskId)) {
+            return resources.getSnapshotQuotaWaitReason();
         }
         if (task.executionThread == null) {
-            return "Waiting for a CDC " + task.group + " task execution slot";
+            return "Waiting for a CDC " + task.phase + " task execution slot";
         }
         return "";
     }
@@ -261,39 +207,26 @@ public final class CdcTaskScheduler implements AutoCloseable {
                 cancel(task);
             }
         }
-        updateWaitingIncrementalReaders();
     }
 
     private void cancel(Task task) {
-        if (!task.result.isCancelled() && (task.executionThread == null || task.needsQuota)) {
+        String reason = getResourceWaitReason(task.taskId);
+        if (!reason.isEmpty()) {
             LOG.info(
-                    "Cancelling waiting CDC task, jobId={}, taskId={}, group={}, reason={}",
+                    "Cancelling waiting CDC task, jobId={}, taskId={}, phase={}, reason={}",
                     task.jobId,
                     task.taskId,
-                    task.group,
-                    getResourceWaitReason(task.taskId));
+                    task.phase,
+                    reason);
         }
         task.result.cancel(false);
         if (task.executionThread != null) {
             task.executionThread.interrupt();
-        } else if (waitingTasks.remove(task.taskId, task) || executor(task.group).remove(task)) {
+        } else if (executorFor(task.phase).remove(task)) {
             tasks.remove(task.taskId, task);
         }
         // A worker that already dequeued the task will observe cancellation and remove its
         // registration.
-    }
-
-    private void updateWaitingIncrementalReaders() {
-        int waiting = 0;
-        // A resubmitted task retains its priority until its reader is prepared.
-        for (Task task : tasks.values()) {
-            if (task.needsQuota
-                    && task.group == ReaderGroup.JOB_INCREMENTAL
-                    && !task.result.isCancelled()) {
-                waiting++;
-            }
-        }
-        resources.setWaitingIncrementalReaders(waiting);
     }
 
     @Override
@@ -303,10 +236,7 @@ public final class CdcTaskScheduler implements AutoCloseable {
             cancel(task);
         }
         tasks.clear();
-        waitingTasks.clear();
-        resources.setWaitingIncrementalReaders(0);
-        waitingTaskRetryExecutor.shutdown();
-        snapshots.shutdown();
-        incrementals.shutdown();
+        snapshotExecutor.shutdown();
+        incrementalExecutor.shutdown();
     }
 }

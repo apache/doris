@@ -156,6 +156,52 @@ class DorisBatchStreamLoadTest {
     }
 
     @Test
+    void interruptedWriterStartupDoesNotLeaveALoadThread() throws Exception {
+        String jobId = "cancel-during-start";
+        FutureTask<DorisBatchStreamLoad> start =
+                new FutureTask<>(
+                        () -> {
+                            Thread.currentThread().interrupt();
+                            return new DorisBatchStreamLoad(jobId, "db");
+                        });
+        new Thread(start).start();
+        ExecutionException failure =
+                assertThrows(ExecutionException.class, () -> start.get(5, SECONDS));
+        assertTrue(failure.getCause().getCause() instanceof InterruptedException);
+        String name = "-stream-load-executor-" + jobId + "-";
+        await().atMost(5, SECONDS)
+                .until(() -> Thread.getAllStackTraces().keySet().stream()
+                        .noneMatch(thread -> thread.getName().contains(name)));
+    }
+
+    @Test
+    void processPressureUsesPendingBytesAcrossTables() {
+        CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
+        AtomicInteger flushes = new AtomicInteger();
+        DorisBatchStreamLoad writer = new DorisBatchStreamLoad("many-tables", "db") {
+            @Override
+            public void cacheFullFlush() {
+                flushes.incrementAndGet();
+            }
+        };
+        long limit = resources.getSinkByteLimit();
+        resources.addSinkBufferedBytes(limit);
+        try {
+            byte[] row = new byte[1024 * 1024];
+            for (int i = 1; i < 10; i++) {
+                writer.writeRecord("db", "t" + i, row);
+            }
+            assertEquals(0, flushes.get());
+            writer.writeRecord("db", "t10", row);
+            assertEquals(1, flushes.get());
+        } finally {
+            writer.close();
+            resources.addSinkBufferedBytes(-limit);
+        }
+        assertEquals(0, resources.getSinkBufferedBytes());
+    }
+
+    @Test
     void crossingProcessThresholdFlushesCurrentJobAndCountsRetries() throws Exception {
         Env env = Env.getCurrentEnv();
         CdcResourceManager resources = env.getCdcResourceManager();
@@ -196,11 +242,22 @@ class DorisBatchStreamLoadTest {
             first.writeRecord("db", "a", new byte[2]);
             assertEquals(initialBytes + 5, resources.getSinkBufferedBytes());
             second.setToken("token");
-            CompletableFuture<Void> write = CompletableFuture.runAsync(
-                    () -> second.writeRecord("db", "b", "abc".getBytes(StandardCharsets.UTF_8)));
+            int minimum = Math.toIntExact(resources.getSinkEarlyFlushMinBytes());
+            String payload = "x".repeat(minimum - 4);
+            CompletableFuture<Void> write =
+                    CompletableFuture.runAsync(
+                            () -> {
+                                second.writeRecord(
+                                        "db", "b", "abc".getBytes(StandardCharsets.UTF_8));
+                                second.writeRecord(
+                                        "db", "b", payload.getBytes(StandardCharsets.UTF_8));
+                            });
             assertTrue(retry.await(10, SECONDS));
-            assertEquals(List.of("abc", "abc"), bodies);
-            assertEquals(initialBytes + 8, resources.getSinkBufferedBytes());
+            assertEquals(
+                    List.of(minimum, minimum), bodies.stream().map(String::length).toList());
+            assertEquals("abc\n" + payload, bodies.get(0));
+            assertEquals(bodies.get(0), bodies.get(1));
+            assertEquals(initialBytes + 5 + minimum, resources.getSinkBufferedBytes());
             assertFalse(write.isDone());
             respond.countDown();
             write.get(5, SECONDS);
@@ -248,10 +305,18 @@ class DorisBatchStreamLoadTest {
         DorisBatchStreamLoad loader = new DorisBatchStreamLoad("3", "db");
         try {
             loader.setToken("token");
-            loader.writeRecord("db", "a", new byte[4]);
+            int inFlight = Math.toIntExact(resources.getSinkEarlyFlushMinBytes());
+            loader.writeRecord("db", "a", new byte[inFlight]);
             loader.bufferFullFlush("db.a");
             assertTrue(received.await(5, SECONDS));
-            loader.writeRecord("db", "b", new byte[3]);
+            // Pressure from another job must not turn this small write into a synchronous flush.
+            resources.addSinkBufferedBytes(resources.getSinkByteLimit());
+            try {
+                CompletableFuture.runAsync(() -> loader.writeRecord("db", "b", new byte[3]))
+                        .get(5, SECONDS);
+            } finally {
+                resources.addSinkBufferedBytes(-resources.getSinkByteLimit());
+            }
             loader.bufferFullFlush("db.b");
             loader.writeRecord("db", "c", new byte[2]);
             FutureTask<Void> flush = new FutureTask<>(loader::forceFlush, null);
@@ -260,16 +325,16 @@ class DorisBatchStreamLoadTest {
             // The worker awaits the HTTP response and the one-slot queue holds db.b.
             await().atMost(5, SECONDS).until(() -> producer.getState() == Thread.State.WAITING);
             loader.writeRecord("db", "d", new byte[1]);
-            assertEquals(10, resources.getSinkBufferedBytes());
+            assertEquals(inFlight + 6, resources.getSinkBufferedBytes());
             if (interruptProducer) {
                 producer.interrupt();
                 assertThrows(ExecutionException.class, () -> flush.get(5, SECONDS));
-                assertEquals(8, resources.getSinkBufferedBytes());
+                assertEquals(inFlight + 4, resources.getSinkBufferedBytes());
             }
             loader.close();
             loader.close();
             assertThrows(ExecutionException.class, () -> flush.get(5, SECONDS));
-            assertEquals(4, resources.getSinkBufferedBytes());
+            assertEquals(inFlight, resources.getSinkBufferedBytes());
             respond.countDown();
             await().atMost(5, SECONDS).until(() -> resources.getSinkBufferedBytes() == 0);
         } finally {

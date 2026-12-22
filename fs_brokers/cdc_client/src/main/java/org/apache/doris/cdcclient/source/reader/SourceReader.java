@@ -69,11 +69,6 @@ public interface SourceReader {
     /** Retrieve data from the current split(s); the caller must close the returned batch. */
     ReaderBatch<SourceRecord> pollRecords() throws Exception;
 
-    /** Describes a resource wait without changing the task's timeout or failure state. */
-    default String getResourceWaitReason() {
-        return "";
-    }
-
     /** Extract offset information from snapshot split state. */
     Map<String, String> extractSnapshotStateOffset(Object splitState);
 

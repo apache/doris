@@ -37,8 +37,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
-
 /**
  * Test-only driver that exercises the real cdc_client TVF read path against a containerized
  * database, mirroring the production sequence used by the BE HttpScanner:
@@ -46,7 +44,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
  * <ol>
  *   <li>{@code /api/fetchSplits} -> {@link SourceReader#getSourceSplits} computes the chunk
  *       boundaries (flink-cdc ChunkSplitter). See {@link #fetchAllSnapshotSplits}.
- *   <li>{@code /api/fetchRecordStream} -> {@link PipelineCoordinator#fetchRecordStream} streams the
+ *   <li>{@code /api/fetchRecordStream} -> {@link PipelineCoordinator#submitJobTvf} streams the
  *       deserialized JSON rows; the per-task offset is published into the coordinator's task-offset
  *       cache. See {@link #readSnapshot} / {@link #readBinlogUntil}.
  *   <li>{@code /api/getTaskOffset} -> {@link PipelineCoordinator#getOffsetWithTaskId} returns that
@@ -282,9 +280,13 @@ public final class CdcClientReadHarness implements AutoCloseable {
         req.setTaskId(taskId);
 
         openReader();
-        StreamingResponseBody body = coordinator.fetchRecordStream(req);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        body.writeTo(out);
+        var task = coordinator.submitJobTvf(req, out);
+        try {
+            task.get();
+        } finally {
+            coordinator.cancelJobTvf(taskId, task);
+        }
 
         List<String> records = new ArrayList<>();
         String payload = out.toString(StandardCharsets.UTF_8);

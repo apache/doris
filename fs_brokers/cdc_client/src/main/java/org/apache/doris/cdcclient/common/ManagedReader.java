@@ -17,8 +17,6 @@
 
 package org.apache.doris.cdcclient.common;
 
-import org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup;
-
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.concurrent.ExecutorService;
@@ -38,30 +36,28 @@ public final class ManagedReader<R> implements AutoCloseable {
 
     private final CdcResourceManager resources;
     private final String jobId;
-    private final ReaderGroup group;
     private final Function<R, ExecutorService> closeReader;
-    private final Runnable releaseQuota;
+    private final Runnable returnSlot;
     private R reader;
     private String snapshotSplitId;
     private boolean closing;
     private boolean closeInProgress;
     // Counts each poll from its start until the returned batch is closed.
     private int pendingBatches;
+    private Thread pollThread;
     private ExecutorService worker;
 
     ManagedReader(
             CdcResourceManager resources,
             String jobId,
-            ReaderGroup group,
             R reader,
             Function<R, ExecutorService> closeReader,
-            Runnable releaseQuota) {
+            Runnable returnSlot) {
         this.resources = resources;
         this.jobId = jobId;
-        this.group = group;
         this.reader = reader;
         this.closeReader = closeReader;
-        this.releaseQuota = releaseQuota;
+        this.returnSlot = returnSlot;
     }
 
     public synchronized R getReader() {
@@ -81,6 +77,7 @@ public final class ManagedReader<R> implements AutoCloseable {
             }
             pollingReader = reader;
             pendingBatches++;
+            pollThread = Thread.currentThread();
         }
         boolean handedOff = false;
         try {
@@ -89,8 +86,11 @@ public final class ManagedReader<R> implements AutoCloseable {
             handedOff = true;
             return batch;
         } finally {
-            if (!handedOff) {
-                releaseBatch();
+            synchronized (this) {
+                pollThread = null;
+                if (!handedOff) {
+                    releaseBatch();
+                }
             }
         }
     }
@@ -110,6 +110,11 @@ public final class ManagedReader<R> implements AutoCloseable {
                 return;
             }
             closing = true;
+            // Stopping the producer alone leaves an empty snapshot queue polling indefinitely.
+            // Interrupt under the same lock that clears the thread before the pool can reuse it.
+            if (pollThread != null) {
+                pollThread.interrupt();
+            }
             closeInProgress = true;
             closingReader = reader;
         }
@@ -129,12 +134,11 @@ public final class ManagedReader<R> implements AutoCloseable {
                 releaseIfTerminated();
                 if ((reader != null || worker != null) && resources.registerClosingReader(this)) {
                     LOG.warn(
-                            "CDC reader close pending, jobId={}, snapshotSplitId={}, group={}, "
-                                    + "reservedBytes={}, pendingBatches={}",
+                            "CDC snapshot reader close pending, jobId={}, snapshotSplitId={}, "
+                                    + "bytesPerSnapshotReader={}, pendingBatches={}",
                             jobId,
                             snapshotSplitId,
-                            group,
-                            resources.getReaderReservationBytes(),
+                            resources.getBytesPerSnapshotReader(),
                             pendingBatches);
                 }
             }
@@ -144,7 +148,7 @@ public final class ManagedReader<R> implements AutoCloseable {
     synchronized void releaseIfTerminated() {
         if (!closeInProgress && pendingBatches == 0 && worker != null && worker.isTerminated()) {
             resources.unregisterClosingReader(this);
-            releaseQuota.run();
+            returnSlot.run();
             reader = null;
             worker = null;
         }

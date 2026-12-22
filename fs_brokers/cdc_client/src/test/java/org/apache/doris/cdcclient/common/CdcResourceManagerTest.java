@@ -17,9 +17,6 @@
 
 package org.apache.doris.cdcclient.common;
 
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.JOB_INCREMENTAL;
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.JOB_SNAPSHOT;
-import static org.apache.doris.cdcclient.common.CdcResourceManager.ReaderGroup.STANDALONE_TVF;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -29,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.doris.cdcclient.utils.ConfigUtil;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -44,22 +43,36 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 class CdcResourceManagerTest {
     private static final long MIB = 1024L * 1024;
 
     @Test
-    void readerReservationUsesConfiguredQueueAndHeap() {
+    void snapshotReaderReservationUsesConfiguredQueueAndHeap() {
         Properties config = new Properties();
         assertEquals(
-                96 * MIB, new CdcResourceManager(1024 * MIB, config).getReaderReservationBytes());
+                96 * MIB, new CdcResourceManager(1024 * MIB, config).getBytesPerSnapshotReader());
         assertEquals(
-                384 * MIB, new CdcResourceManager(4096 * MIB, config).getReaderReservationBytes());
+                384 * MIB, new CdcResourceManager(4096 * MIB, config).getBytesPerSnapshotReader());
         config.setProperty(ConfigUtil.MAX_QUEUE_BYTES_SYS_PROP, "1025");
-        assertEquals(1538, new CdcResourceManager(4096 * MIB, config).getReaderReservationBytes());
+        assertEquals(1538, new CdcResourceManager(4096 * MIB, config).getBytesPerSnapshotReader());
         config.setProperty(ConfigUtil.MAX_QUEUE_BYTES_SYS_PROP, "0");
         assertEquals(
-                384 * MIB, new CdcResourceManager(4096 * MIB, config).getReaderReservationBytes());
+                384 * MIB, new CdcResourceManager(4096 * MIB, config).getBytesPerSnapshotReader());
+    }
+
+    @Test
+    void sinkEarlyFlushMinimumIsPositiveAndConfigurable() {
+        Properties config = new Properties();
+        assertEquals(10 * MIB, new CdcResourceManager(1024 * MIB, config).getSinkEarlyFlushMinBytes());
+        config.setProperty("cdc.sink.early.flush.min.bytes", "1048576");
+        assertEquals(MIB, new CdcResourceManager(1024 * MIB, config).getSinkEarlyFlushMinBytes());
+        for (String invalid : List.of("0", "-1", "invalid")) {
+            config.setProperty("cdc.sink.early.flush.min.bytes", invalid);
+            assertThrows(IllegalArgumentException.class, () -> new CdcResourceManager(1024 * MIB, config));
+        }
     }
 
     @Test
@@ -69,11 +82,11 @@ class CdcResourceManagerTest {
         config.setProperty("cdc.sink.memory.ratio", "0.25");
         CdcResourceManager resources = new CdcResourceManager(heap, config);
         assertEquals(heap / 4, resources.getSinkByteLimit());
-        assertEquals(heap / 3, resources.getReaderMemoryQuotaBytes());
-        config.setProperty("cdc.reader.memory.ratio", "0.375");
+        assertEquals(heap / 3, resources.getSnapshotQuotaBytes());
+        config.setProperty("cdc.snapshot.reader.memory.ratio", "0.375");
         resources = new CdcResourceManager(heap, config);
         assertEquals(heap / 4, resources.getSinkByteLimit());
-        assertEquals(1536 * MIB, resources.getReaderMemoryQuotaBytes());
+        assertEquals(1536 * MIB, resources.getSnapshotQuotaBytes());
     }
 
     @Test
@@ -93,37 +106,31 @@ class CdcResourceManagerTest {
         "0.25,Infinity",
         "bad,0.25"
     })
-    void rejectsInvalidHeapRatios(String sinkRatio, String readerRatio) {
+    void rejectsInvalidHeapRatios(String sinkRatio, String snapshotRatio) {
         Properties config = new Properties();
         config.setProperty("cdc.sink.memory.ratio", sinkRatio);
-        config.setProperty("cdc.reader.memory.ratio", readerRatio);
+        config.setProperty("cdc.snapshot.reader.memory.ratio", snapshotRatio);
         assertThrows(
                 IllegalArgumentException.class, () -> new CdcResourceManager(4096 * MIB, config));
     }
 
     @Test
-    void fourGiBHeapSharesAllThreeReaderSlotsAcrossGroups() {
+    void fourGiBHeapSharesAllThreeSlotsAcrossSnapshots() {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
-        try (CdcResourceManager.SnapshotQuota quota =
-                resources.newSnapshotQuota("snapshot", JOB_SNAPSHOT)) {
-            assertEquals(3, quota.tryReserveSlots(16));
-            assertNull(
-                    resources.createIncrementalReader(
-                            "incremental",
-                            JOB_INCREMENTAL,
-                            Object::new,
-                            ignored -> terminatedWorker()));
+        try (var first = resources.newSnapshotQuota("first");
+                var next = resources.newSnapshotQuota("next")) {
+            assertEquals(3, first.tryReserveSlots(16));
+            assertEquals(0, next.tryReserveSlots(1));
+            first.close();
+            assertEquals(1, next.tryReserveSlots(1));
         }
-        assertEquals(
-                resources.getReaderMemoryQuotaBytes(),
-                resources.getAvailableReaderBytes(STANDALONE_TVF));
+        assertEquals(resources.getSnapshotQuotaBytes(), resources.getAvailableSnapshotBytes());
     }
 
     @Test
     void taskReusesItsSlotOnlyAfterTheLastBatchCloses() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(1024 * MIB, new Properties());
-        try (CdcResourceManager.SnapshotQuota quota =
-                resources.newSnapshotQuota("snapshot", JOB_SNAPSHOT)) {
+        try (CdcResourceManager.SnapshotQuota quota = resources.newSnapshotQuota("snapshot")) {
             assertEquals(1, quota.tryReserveSlots(1));
             try (ManagedReader<Object> reader =
                             quota.createSnapshotReader(Object::new, ignored -> terminatedWorker());
@@ -132,18 +139,17 @@ class CdcResourceManagerTest {
                 reader.close();
                 assertNull(quota.createSnapshotReader(Object::new, ignored -> terminatedWorker()));
                 batch.close();
-                resources.setWaitingIncrementalReaders(10);
                 try (ManagedReader<Object> next =
                         quota.createSnapshotReader(Object::new, ignored -> terminatedWorker())) {
                     assertNotNull(next);
                     quota.close();
                     assertEquals(
-                            resources.getReaderReservationBytes(),
-                            resources.getReaderBytes(JOB_SNAPSHOT));
+                            resources.getBytesPerSnapshotReader(),
+                            resources.getReservedSnapshotBytes());
                 }
             }
         }
-        assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
@@ -151,39 +157,37 @@ class CdcResourceManagerTest {
         Properties config = new Properties();
         config.setProperty(ConfigUtil.MAX_QUEUE_BYTES_SYS_PROP, Long.toString(4096 * MIB));
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, config);
-        AtomicInteger creations = new AtomicInteger();
-        assertThrows(
-                IllegalArgumentException.class,
-                () ->
-                        resources.createIncrementalReader(
-                                "snapshot",
-                                JOB_SNAPSHOT,
-                                creations::incrementAndGet,
-                                ignored -> terminatedWorker()));
-        assertEquals(0, creations.get());
-        assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
+        try (var quota = resources.newSnapshotQuota("snapshot")) {
+            assertThrows(IllegalArgumentException.class, () -> quota.tryReserveSlots(1));
+        }
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
     void reservesBeforeCreationAndReleasesOnFailure() {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
         IllegalStateException failure = new IllegalStateException("creation failed");
-        assertSame(
-                failure,
-                assertThrows(
-                        IllegalStateException.class,
-                        () ->
-                                resources.createIncrementalReader(
-                                        "incremental",
-                                        JOB_INCREMENTAL,
-                                        () -> {
-                                            assertEquals(
-                                                    resources.getReaderReservationBytes(),
-                                                    resources.getReaderBytes(JOB_INCREMENTAL));
-                                            throw failure;
-                                        },
-                                        ignored -> terminatedWorker())));
-        assertEquals(0, resources.getReaderBytes(JOB_INCREMENTAL));
+        try (var quota = resources.newSnapshotQuota("snapshot")) {
+            assertEquals(1, quota.tryReserveSlots(1));
+            assertSame(
+                    failure,
+                    assertThrows(
+                            IllegalStateException.class,
+                            () ->
+                                    quota.createSnapshotReader(
+                                            () -> {
+                                                assertEquals(
+                                                        resources.getBytesPerSnapshotReader(),
+                                                        resources.getReservedSnapshotBytes());
+                                                throw failure;
+                                            },
+                                            ignored -> terminatedWorker())));
+            try (var reader =
+                    quota.createSnapshotReader(Object::new, ignored -> terminatedWorker())) {
+                assertNotNull(reader);
+            }
+        }
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
@@ -193,9 +197,8 @@ class CdcResourceManagerTest {
         CountDownLatch finishClose = new CountDownLatch(1);
         AtomicInteger closes = new AtomicInteger();
         ManagedReader<Object> reader =
-                resources.createIncrementalReader(
-                        "tvf",
-                        STANDALONE_TVF,
+                managedReader(
+                        resources,
                         Object::new,
                         ignored -> {
                             closes.incrementAndGet();
@@ -224,18 +227,16 @@ class CdcResourceManagerTest {
         try {
             assertTrue(closing.await(5, TimeUnit.SECONDS));
             new Thread(second).start();
-            assertEquals(
-                    resources.getReaderReservationBytes(),
-                    resources.getReaderBytes(STANDALONE_TVF));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             // Closing a different reader must not need the slow connector's lock.
-            managedReader(resources, JOB_SNAPSHOT).close();
+            managedReader(resources, Object::new, ignored -> terminatedWorker()).close();
         } finally {
             finishClose.countDown();
         }
         first.get(5, TimeUnit.SECONDS);
         second.get(5, TimeUnit.SECONDS);
         assertEquals(1, closes.get());
-        assertEquals(0, resources.getReaderBytes(STANDALONE_TVF));
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
@@ -243,9 +244,8 @@ class CdcResourceManagerTest {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
         AtomicInteger attempts = new AtomicInteger();
         ManagedReader<Object> reader =
-                resources.createIncrementalReader(
-                        "tvf",
-                        STANDALONE_TVF,
+                managedReader(
+                        resources,
                         Object::new,
                         ignored -> {
                             if (attempts.getAndIncrement() == 0) {
@@ -254,10 +254,9 @@ class CdcResourceManagerTest {
                             return terminatedWorker();
                         });
         assertThrows(IllegalStateException.class, reader::close);
-        assertEquals(
-                resources.getReaderReservationBytes(), resources.getReaderBytes(STANDALONE_TVF));
+        assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
         resources.retryClosingReaders();
-        assertEquals(0, resources.getReaderBytes(STANDALONE_TVF));
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
@@ -271,11 +270,8 @@ class CdcResourceManagerTest {
                 () -> {
                     ready.countDown();
                     assertTrue(start.await(5, TimeUnit.SECONDS));
-                    return resources.createIncrementalReader(
-                            "snapshot",
-                            JOB_SNAPSHOT,
-                            creations::incrementAndGet,
-                            ignored -> terminatedWorker());
+                    return managedReader(
+                            resources, creations::incrementAndGet, ignored -> terminatedWorker());
                 };
         try {
             Future<ManagedReader<Integer>> first = callers.submit(create);
@@ -290,58 +286,34 @@ class CdcResourceManagerTest {
                 assertTrue((one == null) != (two == null));
                 assertEquals(1, creations.get());
                 assertEquals(
-                        resources.getReaderReservationBytes(),
-                        resources.getReaderBytes(JOB_SNAPSHOT));
+                        resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             }
         } finally {
             start.countDown();
             callers.shutdownNow();
         }
-        assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
-    }
-
-    @Test
-    void waitingIncrementalReaderReservesOneAdmissionWithoutBlockingOtherSnapshots() {
-        Properties config = new Properties();
-        // One third of this heap fits three 96 MiB readers.
-        CdcResourceManager resources = new CdcResourceManager(864 * MIB, config);
-        resources.setWaitingIncrementalReaders(1);
-        try (ManagedReader<Object> first = managedReader(resources, JOB_SNAPSHOT);
-                ManagedReader<Object> second = managedReader(resources, JOB_SNAPSHOT)) {
-            assertNotNull(first);
-            assertNotNull(second);
-            assertNull(managedReader(resources, JOB_SNAPSHOT));
-            assertNull(managedReader(resources, STANDALONE_TVF));
-            try (ManagedReader<Object> incremental = managedReader(resources, JOB_INCREMENTAL)) {
-                assertNotNull(incremental);
-                resources.setWaitingIncrementalReaders(0);
-                assertEquals(0, resources.getAvailableReaderBytes(JOB_SNAPSHOT));
-            }
-        }
-        assertEquals(0, resources.getReaderBytes(JOB_INCREMENTAL));
-        assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
+        assertEquals(0, resources.getReservedSnapshotBytes());
     }
 
     @Test
     void polledBatchRetainsReservationAfterReaderCloseUntilBatchClose() throws Exception {
         CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
-        try (ManagedReader<Object> reader = managedReader(resources, JOB_SNAPSHOT);
+        try (ManagedReader<Object> reader =
+                        managedReader(resources, Object::new, ignored -> terminatedWorker());
                 ReaderBatch<String> batch =
                         reader.pollBatch(
                                 ignored -> Collections.singletonList("record").iterator())) {
             reader.close();
             resources.refreshClosingReaders();
             assertNull(reader.getReader());
-            assertEquals(
-                    resources.getReaderReservationBytes(), resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             assertEquals("record", batch.next());
             assertFalse(batch.hasNext());
-            assertEquals(
-                    resources.getReaderReservationBytes(), resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             batch.close();
             batch.close();
             resources.refreshClosingReaders();
-            assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(0, resources.getReservedSnapshotBytes());
         }
     }
 
@@ -357,9 +329,8 @@ class CdcResourceManagerTest {
                 });
         AtomicInteger closes = new AtomicInteger();
         ManagedReader<Object> reader =
-                resources.createIncrementalReader(
-                        "snapshot",
-                        JOB_SNAPSHOT,
+                managedReader(
+                        resources,
                         Object::new,
                         ignored -> {
                             closes.incrementAndGet();
@@ -375,7 +346,9 @@ class CdcResourceManagerTest {
                                     reader.pollBatch(
                                             unused -> {
                                                 polling.countDown();
-                                                finishPoll.await();
+                                                // The connector needs time to exit even after
+                                                // interruption.
+                                                Uninterruptibles.awaitUninterruptibly(finishPoll);
                                                 return Collections.emptyIterator();
                                             })) {
                                 return null;
@@ -386,8 +359,7 @@ class CdcResourceManagerTest {
             assertTrue(polling.await(5, TimeUnit.SECONDS));
             reader.close();
             resources.retryClosingReaders();
-            assertEquals(
-                    resources.getReaderReservationBytes(), resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             try (ReaderBatch<Object> batch =
                     reader.pollBatch(
                             ignored -> {
@@ -398,11 +370,10 @@ class CdcResourceManagerTest {
             finishWorker.countDown();
             assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
             resources.retryClosingReaders();
-            assertEquals(
-                    resources.getReaderReservationBytes(), resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             finishPoll.countDown();
             poll.get(5, TimeUnit.SECONDS);
-            assertEquals(0, resources.getReaderBytes(JOB_SNAPSHOT));
+            assertEquals(0, resources.getReservedSnapshotBytes());
             resources.retryClosingReaders();
             assertEquals(1, closes.get());
         } finally {
@@ -418,9 +389,14 @@ class CdcResourceManagerTest {
         return worker;
     }
 
-    private static ManagedReader<Object> managedReader(
-            CdcResourceManager resources, CdcResourceManager.ReaderGroup group) {
-        return resources.createIncrementalReader(
-                "job", group, Object::new, ignored -> terminatedWorker());
+    private static <T> ManagedReader<T> managedReader(
+            CdcResourceManager resources,
+            Supplier<T> factory,
+            Function<T, ExecutorService> closer) {
+        try (var quota = resources.newSnapshotQuota("snapshot")) {
+            return quota.tryReserveSlots(1) == 0
+                    ? null
+                    : quota.createSnapshotReader(factory, closer);
+        }
     }
 }
