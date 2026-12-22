@@ -315,12 +315,14 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
         return st;
     }
 
-    // Both duplicate matches and NULL-extended left rows retain the current probe key.
-    // finish_probing() emits build rows that never passed the probe's filters.
-    if (probing && !temp_block.empty()) {
-        temp_block.set_applied_runtime_filters(local_state._probe_block.applied_runtime_filters());
-        // Only matched rows can inherit proof from both sides.
-        if (_join_op == TJoinOp::INNER_JOIN) {
+    if (!temp_block.empty()) {
+        // finish_probing() emits build rows with no probe input.
+        if (probing) {
+            temp_block.set_applied_runtime_filters(
+                    local_state._probe_block.applied_runtime_filters());
+        }
+        // Every right outer row retains a real build row, including unmatched rows.
+        if (_join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
             temp_block.add_applied_runtime_filters(local_state._shared_state->build_filters);
         }
     }

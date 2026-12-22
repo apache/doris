@@ -982,6 +982,35 @@ TEST_F(HashJoinProbeOperatorTest, LeftOuterJoin2) {
              Field()});
 }
 
+TEST_F(HashJoinProbeOperatorTest, RightOuterJoinKeepsBuildFiltersOnMatchesAndUnmatchedRows) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1}),
+                              ColumnHelper::create_block<DataTypeInt64>({2})};
+    build[0].set_applied_runtime_filters({3});
+    build[1].set_applied_runtime_filters({5});
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 1})};
+    probe[0].set_applied_runtime_filters({8});
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({TJoinOp::RIGHT_OUTER_JOIN}, {TPrimitiveType::BIGINT}, {false},
+                                     {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 3);
+    // The unmatched 2 has no probe row. Only the common build bit survives the merge.
+    EXPECT_EQ(output.applied_runtime_filters().bits, 1);
+    OperatorHelper::check_exchange_filter(output, 1, {1, 2}, 3, 3);
+}
+
+TEST_F(HashJoinProbeOperatorTest, RightOuterJoinChecksMixedBuildInputs) {
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1}),
+                              ColumnHelper::create_block<DataTypeInt64>({2})};
+    build[0].set_applied_runtime_filters({1});
+    std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 1})};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({TJoinOp::RIGHT_OUTER_JOIN}, {TPrimitiveType::BIGINT}, {false},
+                                     {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 0);
+    OperatorHelper::check_exchange_filter(output, 1, {1}, 2, 0);
+}
+
 TEST_F(HashJoinProbeOperatorTest, RightOuterJoin) {
     auto sink_block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
     sink_block.insert(ColumnHelper::create_nullable_column_with_name<DataTypeString>(
