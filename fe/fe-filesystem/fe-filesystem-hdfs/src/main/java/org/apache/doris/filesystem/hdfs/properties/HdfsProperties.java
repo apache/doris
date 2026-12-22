@@ -23,6 +23,7 @@ import org.apache.doris.foundation.property.NoPathTraversalValidator;
 
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 
 import java.util.Map;
 import java.util.Set;
@@ -90,6 +91,11 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
         Map<String, String> props = loadHadoopConfig(hadoopConfigResources);
+        if (StringUtils.isNotBlank(hadoopConfigResources)
+                && Boolean.parseBoolean(props.get(HdfsClientConfigKeys.Read.ShortCircuit.KEY))
+                && StringUtils.isBlank(props.get(HdfsClientConfigKeys.DFS_DOMAIN_SOCKET_PATH_KEY))) {
+            props.put(HdfsClientConfigKeys.Read.ShortCircuit.KEY, "false");
+        }
         if (StringUtils.isNotBlank(fsDefaultFS)) {
             props.put(HDFS_DEFAULT_FS_NAME, fsDefaultFS);
         }

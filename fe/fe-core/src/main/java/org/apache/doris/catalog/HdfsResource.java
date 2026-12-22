@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Map;
 
@@ -73,10 +74,9 @@ public class HdfsResource extends Resource {
 
     @Override
     protected void setProperties(ImmutableMap<String, String> newProperties) throws DdlException {
-        // `dfs.client.read.shortcircuit` and `dfs.domain.socket.path` should be both set to enable short circuit read.
-        // We should disable short circuit read if they are not both set because it will cause performance down.
+        // XML may supply the socket path and the flag. Resolve the pair after merging SQL and XML.
         this.properties = Maps.newHashMap(newProperties);
-        if (!(enableShortCircuitRead(properties))) {
+        if (StringUtils.isBlank(properties.get("hadoop.config.resources")) && !enableShortCircuitRead(properties)) {
             this.properties.put(HADOOP_SHORT_CIRCUIT, "false");
         }
     }

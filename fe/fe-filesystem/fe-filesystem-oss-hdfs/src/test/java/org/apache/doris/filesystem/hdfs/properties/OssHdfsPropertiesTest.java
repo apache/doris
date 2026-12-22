@@ -56,6 +56,20 @@ class OssHdfsPropertiesTest {
     }
 
     @Test
+    void validatesOssTimeoutsBeforeProjection() {
+        Map<String, String> raw = baseProps();
+        for (String key : new String[] {"fs.oss.connection.timeout", "fs.oss.connection.establish.timeout"}) {
+            raw.put(key, "3000");
+            OssHdfsProperties props = initialized(raw);
+            Assertions.assertEquals("3000", props.toHadoopConfigurationMap().get(key));
+            Assertions.assertEquals("3000", props.toMap().get(key));
+            raw.put(key, "-1");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
+            raw.remove(key);
+        }
+    }
+
+    @Test
     void jindoImplAndCredentialsArePopulated() {
         Map<String, String> resolved = resolve(baseProps());
 

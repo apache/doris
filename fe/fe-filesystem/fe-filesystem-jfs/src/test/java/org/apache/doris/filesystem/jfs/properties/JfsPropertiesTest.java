@@ -58,6 +58,22 @@ class JfsPropertiesTest {
         Assertions.assertEquals("redis://localhost:6379/0", resolved.get("juicefs.meta"));
     }
 
+    @Test
+    void acceptsOnlyPinnedImplementationsAndMetadataOptions() {
+        Map<String, String> raw = Map.of("fs.defaultFS", "jfs://myvol",
+                "fs.jfs.impl", "io.juicefs.JuiceFileSystem",
+                "fs.AbstractFileSystem.jfs.impl", "io.juicefs.JuiceFS",
+                "juicefs.myvol.meta", "redis://localhost:6379/0");
+        JfsProperties props = bind(raw);
+        Assertions.assertTrue(props.toMap().entrySet().containsAll(raw.entrySet()));
+        Assertions.assertEquals(props.toMap(), props.toHadoopConfigurationMap());
+        for (String key : new String[] {"fs.AbstractFileSystem.jfs.impl", "juicefs.myvol.access-log",
+                "juicefs.access-log", "juicefs.meta.unlisted"}) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> bind(Map.of("fs.defaultFS", "jfs://myvol", key, "unused")), key);
+        }
+    }
+
     // Legacy fe-core served jfs:// with the SAME HdfsProperties class as hdfs://, so JuiceFS
     // carries the full kerberos semantics: both alias families, credential validation with the
     // oracle's message, authenticator selection, and the translated backend-map keys.

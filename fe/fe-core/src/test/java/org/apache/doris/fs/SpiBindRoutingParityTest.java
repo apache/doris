@@ -17,6 +17,7 @@
 
 package org.apache.doris.fs;
 
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
@@ -43,6 +44,33 @@ public class SpiBindRoutingParityTest {
     static void setUp() {
         manager = new FileSystemPluginManager();
         manager.loadBuiltins();
+    }
+
+    @Test
+    public void testHdfsTvfRequiresCompatibleProvider() {
+        Assertions.assertEquals("JFS", StorageAdapter.ofHdfs(Map.of("fs.defaultFS", "jfs://vol"))
+                .getSpiProperties().providerName());
+        String path = "hdfs://ns/output_";
+        Assertions.assertEquals("HDFS", StorageAdapter.ofTvfSink("hdfs", Map.of(), path)
+                .getSpiProperties().providerName());
+        Map<String, String> local = Map.of("fs.local.support", "true");
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StorageAdapter.ofHdfs(local));
+        Assertions.assertEquals("hdfs() requires an HDFS-compatible filesystem", error.getMessage());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StorageAdapter.ofTvfSink("hdfs", local, path));
+    }
+
+    @Test
+    public void testOssOptionsStayWithTheirProviderInMixedCatalogs() {
+        Map<String, String> props = Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.oss.upload.thread.concurrency", "16");
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "OSS_HDFS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        String key = "fs.oss.upload.thread.concurrency";
+        Assertions.assertFalse(bindings.get(0).toBackendProperties().orElseThrow().toMap().containsKey(key));
+        Assertions.assertEquals("16", bindings.get(1).toBackendProperties().orElseThrow().toMap().get(key));
     }
 
     @Test

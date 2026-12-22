@@ -25,6 +25,7 @@ import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.foundation.security.ExecutionAuthenticator;
@@ -216,6 +217,29 @@ public final class StorageAdapter {
      */
     public static StorageAdapter of(Map<String, String> origProps) {
         return new StorageAdapter(manager().bindPrimary(origProps), origProps);
+    }
+
+    /** The hdfs() TVF always selects the HDFS reader/writer, even when a routing flag is present. */
+    public static StorageAdapter ofHdfs(Map<String, String> properties) {
+        StorageAdapter adapter = of(properties);
+        if (adapter.spi.kind() != StorageKind.HDFS_COMPATIBLE) {
+            throw new IllegalArgumentException("hdfs() requires an HDFS-compatible filesystem");
+        }
+        return adapter;
+    }
+
+    /** Use the same provider for planning the write and deleting existing output. */
+    public static StorageAdapter ofTvfSink(String tvfName, Map<String, String> properties, String filePath) {
+        if (!"hdfs".equalsIgnoreCase(tvfName)) {
+            return of(properties);
+        }
+        // The writer calls its URI file_path, which the registry otherwise treats as a LOCAL hint.
+        if (!filePath.contains("://") || properties.containsKey("uri")) {
+            return ofHdfs(properties);
+        }
+        Map<String, String> sinkProps = new HashMap<>(properties);
+        sinkProps.put("uri", filePath);
+        return ofHdfs(sinkProps);
     }
 
     /**

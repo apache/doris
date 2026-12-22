@@ -122,7 +122,8 @@ public class TVFTableSink extends DataSink {
             // S3/HDFS: use the storage adapter to normalize connection property keys
             // (e.g. "s3.endpoint" -> "AWS_ENDPOINT", "hadoop.username" -> hadoop config)
             try {
-                StorageAdapter storageAdapter = StorageAdapter.of(propsCopy);
+                StorageAdapter storageAdapter = StorageAdapter.ofTvfSink(tvfName, propsCopy,
+                        properties.get("file_path"));
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);

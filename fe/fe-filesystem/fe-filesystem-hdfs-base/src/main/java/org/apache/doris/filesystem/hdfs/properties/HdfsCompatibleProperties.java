@@ -94,7 +94,7 @@ public abstract class HdfsCompatibleProperties
             description = "The keytab of the kerberos authentication.")
     protected String hdfsKerberosKeytab = "";
 
-    @ConnectorProperty(names = {"hadoop.username"},
+    @ConnectorProperty(names = {"hadoop.username", "hadoop.user.name"},
             required = false,
             description = "The username of Hadoop. Doris will user this user to access HDFS")
     protected String hadoopUsername = "";

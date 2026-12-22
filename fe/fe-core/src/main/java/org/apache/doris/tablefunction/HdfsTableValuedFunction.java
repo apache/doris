@@ -46,7 +46,7 @@ public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
         Map<String, String> props = super.parseCommonProperties(properties);
         // 2. analyze uri
         try {
-            this.storageAdapter = StorageAdapter.of(props);
+            this.storageAdapter = StorageAdapter.ofHdfs(props);
             backendConnectProperties.putAll(storageAdapter.getBackendConfigProperties());
             String uri = storageAdapter.validateAndGetUri(props);
             filePath = storageAdapter.validateAndNormalizeUri(uri);

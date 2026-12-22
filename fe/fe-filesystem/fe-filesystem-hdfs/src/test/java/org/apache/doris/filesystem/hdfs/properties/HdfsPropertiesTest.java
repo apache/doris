@@ -19,6 +19,7 @@ package org.apache.doris.filesystem.hdfs.properties;
 
 import org.apache.doris.filesystem.hdfs.HdfsConfigBuilder;
 
+import org.apache.hadoop.hdfs.client.impl.DfsClientConf;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -108,9 +111,93 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void hedgedReadOptionsReachBothProjections() {
+        Map<String, String> raw = Map.of("dfs.client.hedged.read.threadpool.size", "128",
+                "dfs.client.hedged.read.threshold.millis", "500");
+        HdfsProperties props = new HdfsProperties(raw);
+        props.initNormalizeAndCheckProps();
+        Assertions.assertTrue(props.matchedProperties().entrySet().containsAll(raw.entrySet()));
+        Assertions.assertTrue(props.toHadoopConfigurationMap().entrySet().containsAll(raw.entrySet()));
+        Assertions.assertTrue(props.toMap().entrySet().containsAll(raw.entrySet()));
+    }
+
+    @Test
+    void hadoopClientCanReadProjectedSizesAndThresholds() {
+        Map<String, String> config = resolve(Map.of("dfs.blocksize", "64M",
+                "dfs.client.read.prefetch.size", "4194304",
+                "dfs.client.hedged.read.threadpool.size", "8",
+                "dfs.client.hedged.read.threshold.millis", "3000000000"));
+        DfsClientConf client = new DfsClientConf(HdfsConfigBuilder.build(config));
+        Assertions.assertEquals(64L << 20, client.getDefaultBlockSize());
+        Assertions.assertEquals(4L << 20, client.getPrefetchSize());
+        Assertions.assertEquals(8, client.getHedgedReadThreadpoolSize());
+        Assertions.assertEquals(3000000000L, client.getHedgedReadThresholdMillis());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "dfs.client.hedged.read.threadpool.size, 0, 2147483648",
+            "dfs.client.hedged.read.threshold.millis, 3000000000, -1",
+            "dfs.client.read.prefetch.size, 4194304, 4m",
+            "dfs.client.read.shortcircuit.metrics.sampling.percentage, 100, 101",
+            "dfs.client.read.shortcircuit.streams.cache.size, 64, -1",
+            "dfs.client.read.shortcircuit.streams.cache.expiry.ms, 5000, 9223372036854775808",
+            "dfs.client.failover.random.order, FALSE, yes",
+            "dfs.client.failover.connection.retries.on.timeouts, 3, 1.5",
+            "dfs.client.failover.sleep.base.millis, 100, -2",
+            "dfs.client.retry.max.attempts, 2, abc",
+            "dfs.client.block.write.retries, 1, -1",
+            "dfs.replication, 3, 0",
+            "dfs.blocksize, 128M, 9223372036854775807m",
+            "hadoop.kerberos.min.seconds.before.relogin, 60, 9223372036854775807",
+            "dfs.data.transfer.protection, 'integrity, privacy', 'privacy,'"
+    })
+    void validatesClientValuesByFunction(String key, String valid, String invalid) {
+        Assertions.assertEquals(valid, resolve(Map.of(key, valid)).get(key));
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> resolve(Map.of(key, invalid)));
+        Assertions.assertEquals("Unsupported Hadoop property: " + key, error.getMessage());
+    }
+
+    @Test
+    void legacyInputsDoNotLeakIntoHadoopConfiguration() {
+        HdfsProperties props = new HdfsProperties(Map.of("hadoop.user.name", "legacy", "hadoop.password", "unused",
+                "fs.oss.connection.timeout", "3000", "fs.oss.connection.establish.timeout", "2000"));
+        props.initNormalizeAndCheckProps();
+        Assertions.assertEquals("legacy", props.toMap().get("hadoop.username"));
+        Assertions.assertEquals("preferred", resolve(Map.of("hadoop.user.name", "legacy",
+                "hadoop.username", "preferred")).get("hadoop.username"));
+        Assertions.assertEquals(Map.of("hadoop.user.name", "legacy"), props.matchedProperties());
+        for (String key : props.rawProperties().keySet()) {
+            Assertions.assertFalse(props.toHadoopConfigurationMap().containsKey(key), key);
+            Assertions.assertFalse(props.toMap().containsKey(key), key);
+        }
+    }
+
+    @Test
+    void normalizesRpcUrisForDeclaredNodesOnly() throws Exception {
+        Files.write(tmp.resolve("ha.xml"), config("dfs.nameservices", "ns"));
+        Map<String, String> raw = new HashMap<>(haConfig());
+        raw.remove("dfs.nameservices");
+        raw.put("hadoop.config.resources", "ha.xml");
+        String key = "dfs.namenode.rpc-address.ns.nn1";
+        raw.put(key, "hdfs://nn1-host:8020/");
+        Assertions.assertEquals("nn1-host:8020", resolve(raw).get(key));
+        Assertions.assertEquals("[::1]:8020", resolve(Map.of("dfs.namenode.rpc-address", "[::1]:8020"))
+                .get("dfs.namenode.rpc-address"));
+        for (String value : new String[] {"host:0", "host:65536", "hdfs://host:8020/path", "other://host:8020"}) {
+            raw.put(key, value);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw), value);
+        }
+    }
+
+    @Test
     void rejectsUndeclaredHadoopPropertiesBeforeCreatingAFileSystem() {
         for (String key : new String[] {"fs.unlisted", "dfs.unlisted", "hadoop.unlisted", "juicefs.unlisted",
-                "FS.Unlisted", "fs.hdfs.impl", "fs.viewfs.mounttable.ns.link./data", "dfs.ha.namenodes.unknown"}) {
+                "dfs.client.retry.unlisted", "dfs.client.hedged.read.unlisted", "dfs.client.read.unlisted",
+                "dfs.client.failover.proxy.provider.unlisted", "dfs.domain.socket.path", "dfs.datanode.unlisted",
+                "fs.jfs.impl", "fs.oss.impl", "FS.Unlisted", "fs.hdfs.impl",
+                "fs.viewfs.mounttable.ns.link./data", "dfs.ha.namenodes.unknown"}) {
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> resolve(Map.of("fs.defaultFS", "hdfs://ns", key, "private-value")), key);
             Assertions.assertEquals("Unsupported Hadoop property: " + key, error.getMessage());

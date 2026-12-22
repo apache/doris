@@ -183,7 +183,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         fsCopyProps.remove("compression_type");
         fsCopyProps.remove("compress_type");
 
-        StorageAdapter storageAdapter = StorageAdapter.of(fsCopyProps);
+        StorageAdapter storageAdapter = StorageAdapter.ofTvfSink(tvfName, fsCopyProps, props.get("file_path"));
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
         String filePath = storageAdapter.validateAndNormalizeUri(props.get("file_path"));
