@@ -354,6 +354,9 @@ Cache::Handle* LRUCache::probe(const CacheKey& key, uint32_t hash) {
         // A speculative miss must not refresh the LRU-K admission history.
         return nullptr;
     }
+    // refs == 1 means only the cache owns this entry. The first probe removes
+    // it from eviction. Later probes must preserve any overlapping real read,
+    // even if its handle is released before the last probe.
     if (e->refs == 1) {
         _lru_remove(e);
         e->probe_only = true;
@@ -364,7 +367,9 @@ Cache::Handle* LRUCache::probe(const CacheKey& key, uint32_t hash) {
 
 void LRUCache::promote(Cache::Handle* handle) {
     std::lock_guard l(_mutex);
-    // The key may have been erased or replaced. Touch only the retained object.
+    // The key may now name a different value. Charge this read to the retained
+    // object without looking it up again or reinserting an erased entry.
+    // Each consuming probe counts as a hit, even when another reader used it first.
     auto* e = reinterpret_cast<LRUHandle*>(handle);
     e->probe_only = false;
     e->last_visit_time = UnixMillis();
@@ -861,6 +866,7 @@ Cache::Handle* ShardedLRUCache::probe(const CacheKey& key) {
 }
 
 void ShardedLRUCache::promote(Handle* handle) {
+    // The handle keeps the immutable hash alive until release, even after erase.
     auto* h = reinterpret_cast<LRUHandle*>(handle);
     _shards[_shard(h->hash)]->promote(handle);
 }

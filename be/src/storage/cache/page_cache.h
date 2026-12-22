@@ -166,7 +166,10 @@ public:
     // Return true if entry is found, otherwise return false.
     bool lookup(const CacheKey& key, PageCacheHandle* handle, segment_v2::PageTypePB page_type);
 
-    // Call promote() on consumption. Destruction alone abandons the probe.
+    // Check residency without counting a read. On success the handle pins the
+    // original page, so a later reader can use it without a second key lookup.
+    // On a miss the output handle is unchanged. A failed multi-page check can
+    // abandon all its probes by letting their handles go out of scope.
     bool probe(const CacheKey& key, PageCacheHandle* handle, segment_v2::PageTypePB page_type);
 
     // Insert a page with key into this cache.
@@ -253,7 +256,11 @@ public:
     }
 
     LRUCachePolicy* cache() const { return _cache; }
+
+    // Call once when a successful probe becomes a demand read. Inspecting data()
+    // alone (for example, to locate the next page) must not warm the entry.
     void promote() { _cache->promote(_handle); }
+
     Slice data() const;
 
     template <typename T>

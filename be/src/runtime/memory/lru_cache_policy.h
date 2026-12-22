@@ -135,6 +135,8 @@ public:
 
     Cache::Handle* lookup(const CacheKey& key) { return _cache->lookup(key); }
 
+    // Keep speculative callers on the same cache and release path as lookup().
+    // Only the owning shard can arbitrate overlapping probes and demand reads.
     Cache::Handle* probe(const CacheKey& key) { return _cache->probe(key); }
     void promote(Cache::Handle* handle) { _cache->promote(handle); }
 

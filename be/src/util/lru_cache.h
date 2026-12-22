@@ -188,12 +188,18 @@ public:
     // longer needed.
     virtual Handle* lookup(const CacheKey& key) = 0;
 
-    // A probe owns a normal reference but does not record demand. Promote once on
-    // use. Otherwise release returns an exclusively probed entry to the cold end.
+    // Pin a resident entry while deciding whether it will be read. Unlike lookup(),
+    // this leaves demand counters, last_visit_time and LRU-K miss history untouched.
+    // Unsupported caches report a miss. Release every successful probe, even on rollback.
     virtual Handle* probe(const CacheKey& key) { return nullptr; }
+
+    // Record one demand hit for a live probe when its caller commits to using it.
+    // Call at most once per probe. This neither acquires nor consumes a reference.
     virtual void promote(Handle* handle) {}
 
-    // Release a mapping returned by a previous Lookup().
+    // Release a reference from insert(), lookup() or probe(). When the last user
+    // leaves, a resident entry touched only by probes returns to the cold end.
+    // Its original list position is not preserved.
     // REQUIRES: handle must not have been released yet.
     // REQUIRES: handle must have been returned by a method on *this.
     virtual void release(Handle* handle) = 0;
@@ -202,8 +208,7 @@ public:
     // memory tracker. The caller must hold a live handle. Stale smaller charges are ignored.
     virtual void update_charge(Handle* handle, size_t charge) = 0;
 
-    // Return the value encapsulated in a handle returned by a
-    // successful lookup().
+    // A live handle keeps its value readable even after erase or replacement.
     // REQUIRES: handle must not have been released yet.
     // REQUIRES: handle must have been returned by a method on *this.
     virtual void* value(Handle* handle) = 0;
@@ -249,7 +254,7 @@ private:
 };
 
 // An entry is a variable length heap-allocated structure.  Entries
-// are kept in a circular doubly linked list ordered by access time.
+// are kept in a circular doubly linked list in eviction order while idle.
 // Note: member variables can only be POD types and raw pointer,
 // cannot be class objects or smart pointers, because LRUHandle will be created using malloc.
 struct LRUHandle {
