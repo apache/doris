@@ -446,6 +446,22 @@ TEST_F(FunctionConstantArgumentTest, date_trunc_nullable_date_with_deferred_unit
     ASSERT_EQ(result.size(), 2);
     EXPECT_FALSE(result.has_null());
     EXPECT_EQ(assert_cast<const ColumnDateV2&>(result.get_nested_column()).get_element(1), month);
+
+    // An invalid unit exposes early parsing: only the block with non-NULL dates should fail.
+    std::vector<Block> invalid_blocks(2);
+    invalid_blocks[0].insert(nulls);
+    invalid_blocks[1].insert(dates);
+    for (auto& block : invalid_blocks) {
+        block.insert({strings({"month0", "month0"}), std::make_shared<DataTypeString>(), "unit"});
+    }
+    status = execute("date_trunc", invalid_blocks, dates.type, {nullptr, nullptr});
+    const auto& null_result = invalid_blocks[0].get_by_position(2).column;
+    ASSERT_TRUE(null_result) << status.to_string();
+    ASSERT_EQ(null_result->size(), 2);
+    EXPECT_TRUE(null_result->only_null());
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Illegal second argument"), std::string::npos)
+            << status.to_string();
 }
 
 TEST_F(FunctionConstantArgumentTest, random_seed) {
