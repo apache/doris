@@ -532,6 +532,11 @@ void ColumnMap::insert_range_from_ignore_overflow(const IColumn& src, size_t sta
                                std::to_string(src_concrete.size()));
     }
 
+    // Only skip zero rows. An empty map still needs an offset.
+    if (length == 0) {
+        return;
+    }
+
     size_t nested_offset = src_concrete.offset_at(start);
     size_t nested_length = src_concrete.offset_at(start + length) - nested_offset;
 
