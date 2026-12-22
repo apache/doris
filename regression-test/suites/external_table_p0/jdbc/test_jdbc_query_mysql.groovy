@@ -48,6 +48,61 @@ suite("test_jdbc_query_mysql", "p0,external,mysql,external_docker,external_docke
             );
             """
 
+        // Database CREATE and resource USAGE are independent grants.
+        def db = getCurDbName()
+        // The reader only has grants on the suite database, so it must connect there from the start.
+        def readerUrl = getCurDbConnectUrl()
+        def suffix = UUID.randomUUID().toString().replace("-", "")
+        def reader = "jdbc_reader_${suffix}"
+        def probe = "${db}.jdbc_items_${suffix}"
+        def createJdbc = """CREATE EXTERNAL TABLE ${probe} (k8 INT) ENGINE=JDBC
+                PROPERTIES ("resource"="${jdbcResourceMysql57}", "table"="test1", "table_type"="mysql")"""
+        sql "CREATE USER '${reader}'"
+        try {
+            sql "GRANT CREATE_PRIV, SELECT_PRIV ON ${db}.* TO '${reader}'"
+            connect(reader, "", readerUrl) {
+                test {
+                    sql createJdbc
+                    exception "USAGE denied"
+                }
+            }
+            sql "GRANT USAGE_PRIV ON RESOURCE '${jdbcResourceMysql57}' TO '${reader}'"
+            connect(reader, "", readerUrl) {
+                sql createJdbc
+                def details = sql "DESC ${probe} ALL"
+                assertEquals(1, details.size())
+                assertEquals(8, details[0].size())
+                assertEquals("*XXX", details[0][0])
+                assertEquals("*XXX", details[0][2])
+                assertEquals(jdbcResourceMysql57, details[0][6])
+            }
+            // Disable client-side fallback so metadata is checked before the server executes DESC.
+            def prepareUrl = getServerPrepareJdbcUrl(context.config.jdbcUrl, db, false) +
+                    "&emulateUnsupportedPstmts=false"
+            connect(reader, "", prepareUrl) {
+                def names = ["JdbcUrl", "User", "Password", "DriverClass", "DriverUrl",
+                             "Table", "Resource", "TableType"]
+                def checkColumns = { meta ->
+                    assertEquals(names.size(), meta.getColumnCount())
+                    assertEquals(names, (1..names.size()).collect { meta.getColumnLabel(it) })
+                }
+                prepareStatement("DESC ${probe} ALL").withCloseable { stmt ->
+                    checkColumns(stmt.getMetaData())
+                    2.times {
+                        stmt.executeQuery().withCloseable { result ->
+                            checkColumns(result.getMetaData())
+                            assertTrue(result.next())
+                            assertEquals(jdbcResourceMysql57, result.getString("Resource"))
+                            assertFalse(result.next())
+                        }
+                    }
+                }
+            }
+        } finally {
+            sql "DROP TABLE IF EXISTS ${probe}"
+            sql "DROP USER IF EXISTS '${reader}'"
+        }
+
         sql """drop table if exists $jdbcMysql57Table1"""
         sql """
             CREATE EXTERNAL TABLE `$jdbcMysql57Table1` (

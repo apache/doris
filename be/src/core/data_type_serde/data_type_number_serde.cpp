@@ -601,6 +601,12 @@ public:
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
         _logical_values.clear();
         _conversion_nulls.clear();
+        if (can_forward_plain_values()) {
+            // The decoder has already expanded bit-packed PLAIN booleans. All supported
+            // matching carriers reach the predicate in the Doris value representation.
+            DORIS_CHECK_EQ(value_width, sizeof(DorisCppType));
+            return _consumer.consume(values, num_values, value_width, nullptr);
+        }
         _conversion_nulls.resize_fill(num_values, 0);
         ParquetMaterializationState state;
         state.enable_strict_mode = _enable_strict_mode;
@@ -613,6 +619,31 @@ public:
     }
 
 private:
+    bool can_forward_plain_values() const {
+        if (_context.encoding != ParquetValueEncoding::PLAIN) {
+            return false;
+        }
+        if constexpr (DorisType == TYPE_INT || DorisType == TYPE_BIGINT) {
+            constexpr auto physical_type =
+                    DorisType == TYPE_INT ? ParquetPhysicalType::INT32 : ParquetPhysicalType::INT64;
+            constexpr int32_t bit_width = sizeof(DorisCppType) * 8;
+            return _context.physical_type == physical_type &&
+                   (_context.logical_type == ParquetLogicalType::NONE ||
+                    _context.logical_type == ParquetLogicalType::INTEGER) &&
+                   (_context.logical_integer_bit_width <= 0 ||
+                    (_context.logical_integer_is_signed &&
+                     _context.logical_integer_bit_width == bit_width));
+        } else if constexpr (DorisType == TYPE_BOOLEAN || DorisType == TYPE_FLOAT ||
+                             DorisType == TYPE_DOUBLE) {
+            constexpr auto physical_type = DorisType == TYPE_BOOLEAN ? ParquetPhysicalType::BOOLEAN
+                                           : DorisType == TYPE_FLOAT ? ParquetPhysicalType::FLOAT
+                                                                     : ParquetPhysicalType::DOUBLE;
+            return _context.physical_type == physical_type &&
+                   _context.logical_type == ParquetLogicalType::NONE && !_context.logical_float16;
+        }
+        return false;
+    }
+
     const ParquetDecodeContext& _context;
     bool _enable_strict_mode;
     ParquetLogicalValueConsumer& _consumer;

@@ -335,6 +335,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 throw new AnalysisException("tables with unknown column stats: " + builder);
             }
         }
+        IcebergScanNode.prepareStatementScanTaskReuse(context.getScanNodes());
         for (ScanNode scanNode : context.getScanNodes()) {
             try {
                 scanNode.finalizeForNereids();

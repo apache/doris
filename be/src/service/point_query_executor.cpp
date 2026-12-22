@@ -393,8 +393,8 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
     }
     // Also validate cached query contexts against this tablet's persisted storage policy.
     for (const auto* slot : _reusable->tuple_desc()->slots()) {
-        RETURN_IF_ERROR(variant_util::check_variant_execution(
-                _tablet->tablet_schema()->variant_escape_dots_in_keys(), slot->type()));
+        RETURN_IF_ERROR(variant_util::check_variant_execution(*_tablet->tablet_schema(),
+                                                              slot->col_unique_id(), slot->type()));
     }
     _init_remote_scan_cache_write_limiter();
     if (request->has_version() && request->version() >= 0) {

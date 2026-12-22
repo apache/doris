@@ -153,6 +153,7 @@ public class HmsQueryCacheTest extends AnalyzeCheckTestBase {
         Mockito.when(tbl.isView()).thenReturn(false);
         Mockito.when(tbl.getType()).thenReturn(TableIf.TableType.HMS_EXTERNAL_TABLE);
         Mockito.when(tbl.getDlaType()).thenReturn(DLAType.HIVE);
+        Mockito.when(tbl.getReadTable()).thenReturn(tbl);
         Mockito.when(tbl.getDatabase()).thenReturn(db);
         Mockito.when(tbl.getUpdateTime()).thenReturn(NOW);
         // mock initSchemaAndUpdateTime and do nothing
@@ -175,6 +176,7 @@ public class HmsQueryCacheTest extends AnalyzeCheckTestBase {
         Mockito.when(tbl2.isView()).thenReturn(false);
         Mockito.when(tbl2.getType()).thenReturn(TableIf.TableType.HMS_EXTERNAL_TABLE);
         Mockito.when(tbl2.getDlaType()).thenReturn(DLAType.HIVE);
+        Mockito.when(tbl2.getReadTable()).thenReturn(tbl2);
         Mockito.when(tbl2.getDatabase()).thenReturn(db);
         Mockito.when(tbl2.getSupportedSysTables()).thenReturn(PartitionsSysTable.HIVE_SUPPORTED_SYS_TABLES);
         Mockito.when(tbl2.getUpdateTime()).thenReturn(NOW);
@@ -196,6 +198,7 @@ public class HmsQueryCacheTest extends AnalyzeCheckTestBase {
         Mockito.when(view1.getViewText()).thenReturn("SELECT * FROM hms_db.hms_tbl");
         Mockito.when(view1.isSupportedHmsTable()).thenReturn(true);
         Mockito.when(view1.getDlaType()).thenReturn(DLAType.HIVE);
+        Mockito.when(view1.getReadTable()).thenReturn(view1);
         Mockito.when(view1.getUpdateTime()).thenReturn(NOW);
         Mockito.when(view1.getDatabase()).thenReturn(db);
         Mockito.when(view1.getSupportedSysTables()).thenReturn(PartitionsSysTable.HIVE_SUPPORTED_SYS_TABLES);
@@ -212,6 +215,7 @@ public class HmsQueryCacheTest extends AnalyzeCheckTestBase {
         Mockito.when(view2.getViewText()).thenReturn("SELECT * FROM hms_db.hms_view1");
         Mockito.when(view2.isSupportedHmsTable()).thenReturn(true);
         Mockito.when(view2.getDlaType()).thenReturn(DLAType.HIVE);
+        Mockito.when(view2.getReadTable()).thenReturn(view2);
         Mockito.when(view2.getUpdateTime()).thenReturn(NOW);
         Mockito.when(view2.getDatabase()).thenReturn(db);
         Mockito.when(view2.getSupportedSysTables()).thenReturn(PartitionsSysTable.HIVE_SUPPORTED_SYS_TABLES);

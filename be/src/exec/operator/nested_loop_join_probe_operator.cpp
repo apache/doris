@@ -18,12 +18,14 @@
 #include "exec/operator/nested_loop_join_probe_operator.h"
 
 #include <memory>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/column/column_filter_helper.h"
+#include "core/column/column_nullable.h"
 #include "exec/operator/operator.h"
 
 namespace doris {
@@ -376,6 +378,36 @@ void NestedLoopJoinProbeLocalState::_process_left_child_block(
     }
 }
 
+void NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(Block& output,
+                                                                   const Block& probe,
+                                                                   const Block& build) {
+    const size_t rows = probe.rows();
+    const size_t probe_columns = probe.columns();
+    for (size_t i = 0; i < probe_columns; ++i) {
+        auto column = probe.get_by_position(i).column->convert_to_full_column_if_const();
+        if (output.get_by_position(i).type->is_nullable() && !column->is_nullable()) {
+            column = make_nullable(column);
+        }
+        output.replace_by_position(i, std::move(column));
+    }
+    for (size_t i = probe_columns; i < output.columns(); ++i) {
+        const auto scalar =
+                build.get_by_position(i - probe_columns).column->convert_to_full_column_if_const();
+        // The cleared destination can retain a batch-sized buffer. Reuse it to avoid
+        // reserving a fresh buffer while the old one is still live.
+        auto destination = output.mutate_column_scoped(i);
+        auto& column = destination.mutable_column();
+        if (column->is_nullable() && !scalar->is_nullable()) {
+            auto& nullable = assert_cast<ColumnNullable&>(*column);
+            nullable.get_nested_column().insert_many_from(*scalar, 0, rows);
+            nullable.get_null_map_column().get_data().resize_fill(
+                    nullable.get_nested_column().size(), 0);
+        } else {
+            column->insert_many_from(*scalar, 0, rows);
+        }
+    }
+}
+
 NestedLoopJoinProbeOperatorX::NestedLoopJoinProbeOperatorX(ObjectPool* pool, const TPlanNode& tnode,
                                                            int operator_id,
                                                            const DescriptorTbl& descs)
@@ -422,6 +454,28 @@ Status NestedLoopJoinProbeOperatorX::push(doris::RuntimeState* state, Block* blo
     COUNTER_UPDATE(local_state._probe_rows_counter, block->rows());
     COUNTER_SET(local_state._memory_used_counter, block->allocated_bytes());
     SCOPED_PEAK_MEM(&local_state.estimate_memory_usage());
+    const auto& build_blocks = local_state._shared_state->build_blocks;
+    const auto rows = block->rows();
+    if (_join_op == TJoinOp::CROSS_JOIN && !_is_mark_join && _join_conjuncts.empty() &&
+        build_blocks.size() == 1 && build_blocks.front().rows() == 1 && rows > 0 &&
+        std::cmp_less_equal(rows, state->batch_size()) &&
+        block->columns() == _num_probe_side_columns &&
+        build_blocks.front().columns() == _num_build_side_columns &&
+        local_state._join_block.columns() == _num_probe_side_columns + _num_build_side_columns) {
+        // One build row preserves the probe order and cardinality, so the output can share
+        // the probe columns without copying them through the nested-loop join.
+        SCOPED_TIMER(local_state._loop_join_timer);
+        DCHECK_EQ(local_state._join_block.rows(), 0);
+        {
+            SCOPED_TIMER(local_state._output_temp_blocks_timer);
+            NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(
+                    local_state._join_block, *block, build_blocks.front());
+        }
+        local_state._shared_state->left_side_eos = eos;
+        local_state._matched_rows_done = eos;
+        local_state._need_more_input_data = !eos;
+        return Status::OK();
+    }
     local_state._cur_probe_row_visited_flags.resize(block->rows());
     std::fill(local_state._cur_probe_row_visited_flags.begin(),
               local_state._cur_probe_row_visited_flags.end(), 0);

@@ -43,6 +43,7 @@ public class CompoundPredicate extends Predicate {
 
     private CompoundPredicate() {
         // use for serde only
+        printSqlInParens = true;
     }
 
     public CompoundPredicate(Operator op, Expr e1, Expr e2) {

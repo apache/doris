@@ -84,11 +84,14 @@ class AggregateFunctionSum<T, TResult, Data> final
           UnaryExpression,
           NullableAggregateFunction {
 public:
+    static constexpr bool supports_null_free_streaming_serialize = is_decimalv3(T);
     using ResultDataType = typename PrimitiveTypeTraits<TResult>::DataType;
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     using ColVecResult = typename PrimitiveTypeTraits<TResult>::ColumnType;
 
     String get_name() const override { return "sum"; }
+
+    bool supports_streaming_agg_run_serialization() const override { return is_decimal(TResult); }
 
     AggregateFunctionSum(const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionSum<T, TResult, Data>>(

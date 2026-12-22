@@ -42,6 +42,7 @@ suite("dotted_key_escape_v1_execution", "p0,nonConcurrent") {
             def ordinary = sql "select id,padding from dotted_key_escape_v1_reads order by id"
             def versions = sql_return_maparray("show partitions from dotted_key_escape_v1_reads")
                     .collect { it.VisibleVersion }
+            // enable_variant_v2 must stay true once set: reads, writes and ALTERs of an escaped table fail
             setFeConfigTemporary([enable_variant_v2:false]) {
                 for (def projection : ['v', 'w', "v['a.b']", "v['a']['b']", "v['a%2Eb']", "v['a']"]) {
                     test {
@@ -50,30 +51,34 @@ suite("dotted_key_escape_v1_execution", "p0,nonConcurrent") {
                     }
                 }
                 assertEquals(ordinary, sql("select id,padding from dotted_key_escape_v1_reads order by id"))
-                test {
-                    sql "insert into dotted_key_escape_v1_reads(id,v) values (100,parse_to_variant('${json}'))"
-                    exception "requires enable_variant_v2=true"
+                for (def statement : [
+                        "insert into dotted_key_escape_v1_reads(id,v) values (100,parse_to_variant('${json}'))",
+                        "alter table dotted_key_escape_v1_reads add column extra int default '7'"]) {
+                    test {
+                        sql statement
+                        exception "requires enable_variant_v2=true"
+                    }
                 }
                 assertEquals(versions, sql_return_maparray("show partitions from dotted_key_escape_v1_reads")
                         .collect { it.VisibleVersion })
                 // Maintenance selects V2 from the persisted schema, independently of FE config.
                 trigger_and_wait_compaction("dotted_key_escape_v1_reads", "full")
-                // Changing a value type forces a physical rewrite even with light schema enabled.
-                sql "alter table dotted_key_escape_v1_reads modify column padding bigint default '0'"
-                waitForSchemaChangeDone {
-                    sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
-                    time 600
-                }
-                sql "alter table dotted_key_escape_v1_reads add column extra int default '7'"
-                waitForSchemaChangeDone {
-                    sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
-                    time 600
-                }
-                sql "alter table dotted_key_escape_v1_reads drop column extra"
-                waitForSchemaChangeDone {
-                    sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
-                    time 600
-                }
+            }
+            // Changing a value type forces a physical rewrite even with light schema enabled.
+            sql "alter table dotted_key_escape_v1_reads modify column padding bigint default '0'"
+            waitForSchemaChangeDone {
+                sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
+                time 600
+            }
+            sql "alter table dotted_key_escape_v1_reads add column extra int default '7'"
+            waitForSchemaChangeDone {
+                sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
+                time 600
+            }
+            sql "alter table dotted_key_escape_v1_reads drop column extra"
+            waitForSchemaChangeDone {
+                sql "show alter table column where TableName='dotted_key_escape_v1_reads' order by CreateTime desc limit 1"
+                time 600
             }
             assertEquals(before, decode(sql("select id,v from dotted_key_escape_v1_reads order by id")))
             assertEquals(before, decode(sql("select id,w from dotted_key_escape_v1_reads order by id")))
@@ -112,8 +117,13 @@ suite("dotted_key_escape_v1_execution", "p0,nonConcurrent") {
         }
         assertEquals(before, decode(sql("select id,v from dotted_key_escape_v1_rowstore where id=1")))
         sql "drop table if exists dotted_key_escape_v1_legacy"
-        sql """create table dotted_key_escape_v1_legacy(id int,v variant) duplicate key(id)
-            distributed by hash(id) buckets 1 properties("replication_num"="1","variant_escape_dots_in_keys"="false")"""
+        sql "drop table if exists dotted_key_escape_v1_new_legacy"
+        sql "set debug_variant_enable_doc_mode = false"
+        // a V1 table, which executes as the config says
+        setFeConfigTemporary([enable_variant_v2:false]) {
+            sql """create table dotted_key_escape_v1_legacy(id int,v variant) duplicate key(id)
+                distributed by hash(id) buckets 1 properties("replication_num"="1","variant_escape_dots_in_keys"="false")"""
+        }
         def legacyJson = '{"nested":{"key":7},"pct%":4}'
         sql "insert into dotted_key_escape_v1_legacy values (1,parse_to_variant('${legacyJson}'))"
         def legacy = decode(sql("select id,v from dotted_key_escape_v1_legacy order by id"))
@@ -123,7 +133,9 @@ suite("dotted_key_escape_v1_execution", "p0,nonConcurrent") {
             sql "insert into dotted_key_escape_v1_legacy values (2,'${legacyJson}')"
             assertEquals(new groovy.json.JsonSlurper().parseText(legacyJson),
                     decode(sql("select id,v from dotted_key_escape_v1_legacy where id=2"))[0][1])
-            sql "create table if not exists dotted_key_escape_v1_new_legacy like dotted_key_escape_v1_legacy"
+            // CREATE TABLE LIKE follows the config, and the V1 source replays as V1
+            sql "create table dotted_key_escape_v1_new_legacy like dotted_key_escape_v1_legacy"
+            sql "drop table dotted_key_escape_v1_new_legacy"
         }
     }
 }

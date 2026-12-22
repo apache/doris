@@ -1430,6 +1430,11 @@ std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
         _current_file_description == std::nullopt || _data_reader.reader == nullptr) {
         return std::nullopt;
     }
+    // A cached false granule could hide matching rows from another TVF source. Decline
+    // the digest before lookup so neither serial readers nor split children publish a bitmap.
+    if (_current_file_description->bypass_shared_cache) {
+        return std::nullopt;
+    }
     // Condition cache is populated by file readers after evaluating file-local row-level
     // conjuncts. Metadata pruning can skip row groups/pages, but it does not produce a per-row
     // survivor bitmap that can safely populate the cache.
@@ -1756,7 +1761,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                                 file_format_to_string(_format));
 }
 
-std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range) {
+std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range,
+                                                             TFileType::type system_type) {
     auto file_description = std::make_unique<io::FileDescription>();
     file_description->path = range.path;
     file_description->file_size = range.__isset.file_size ? range.file_size : -1;
@@ -1766,9 +1772,7 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
     if (range.__isset.fs_name) {
         file_description->fs_name = range.fs_name;
     }
-    if (range.__isset.file_cache_admission) {
-        file_description->file_cache_admission = range.file_cache_admission;
-    }
+    file_description->set_cache_policy(range, system_type);
     return file_description;
 }
 
@@ -1826,7 +1830,15 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         return Status::OK();
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    // Schema-only readers can prepare a split without initializing a filesystem. Preserve
+    // the range's storage type in that case so remote TVFs still bypass shared caches.
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_system_properties != nullptr) {
+        system_type = _system_properties->system_type;
+    } else if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    _current_task->data_file = create_file_description(options.current_range, system_type);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;
@@ -2076,6 +2088,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
         DORIS_CHECK(options.cache != nullptr);
         Status create_status = Status::OK();
 
+        bool missing_vector = false;
         bool decoded_cache_hit = false;
         _deletion_vector = options.cache->get<DeletionVector>(
                 desc.key,
@@ -2086,6 +2099,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                                                    desc, _io_ctx.get());
                     create_status = dv_reader.open();
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2110,6 +2124,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
                                    file_cache_stats.num_peer_io_total);
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2124,6 +2139,18 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     return deletion_vector.release();
                 },
                 &decoded_cache_hit);
+        if (missing_vector && desc.format == DeleteFileDesc::Format::PAIMON) {
+            // V2 normally reads the vector first. Only a NOT_FOUND from the actual data
+            // reader may let the scanner skip this split. Never skip a live file on a DV error.
+            bool eos = false;
+            Status data_status = create_next_reader(&eos);
+            if (_data_reader.reader != nullptr) {
+                static_cast<void>(close_current_reader());
+            }
+            if (data_status.is<ErrorCode::NOT_FOUND>()) {
+                return data_status;
+            }
+        }
         RETURN_IF_ERROR(create_status);
         COUNTER_UPDATE(decoded_cache_hit ? _profile.decoded_dv_cache_hit_count
                                          : _profile.decoded_dv_cache_miss_count,

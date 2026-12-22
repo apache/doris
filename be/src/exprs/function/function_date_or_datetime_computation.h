@@ -773,6 +773,24 @@ struct DateTimeOp {
 
     static ToType execute(const ValueType0& from, const ValueType1& delta,
                           FunctionContext* context) {
+        if constexpr (std::is_same_v<Transform, AddMinutesImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMinutesImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^62 + 5 minutes
+            // to seconds wraps to 300, so the later calendar range check cannot catch it.
+            constexpr Int64 minute_span = static_cast<Int64>(DATE_MAX_DAYNR) * 24 * 60;
+            if (delta <= -minute_span || delta >= minute_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+        if constexpr (std::is_same_v<Transform, AddMillisecondsImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMillisecondsImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^61 + 1000 ms
+            // to microseconds wraps to one second, so the later calendar check cannot catch it.
+            constexpr Int64 millisecond_span = static_cast<Int64>(DATE_MAX_DAYNR) * 86400 * 1000;
+            if (delta <= -millisecond_span || delta >= millisecond_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
         // Date add/sub needs the session zone; diff and extract transforms take two arguments.
         if constexpr (std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>> ||
                       std::is_same_v<Transform, SubtractYearsImpl<TYPE_TIMESTAMPTZ>>) {

@@ -116,6 +116,10 @@ public:
         return bucket_find(bucket_idx, hash);
 #endif
     }
+
+    // The input contains native 32-bit hashes and can be unaligned.
+    void find_uint32_batch(const uint8_t* values, size_t rows, uint8_t* matches) const noexcept;
+
     // Same as above with convenience of hashing the key.
     bool find(const StringRef& key) const noexcept {
         if (key.data) {

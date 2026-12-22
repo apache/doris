@@ -75,6 +75,16 @@ Status AnnIndexColumnWriter::init() {
     build_parameter.quantizer = FaissBuildParameter::string_to_quantizer(quantizer);
     build_parameter.pq_m = std::stoi(get_or_default(properties, PQ_M, "8"));
     build_parameter.pq_nbits = std::stoi(get_or_default(properties, PQ_NBITS, "8"));
+    const bool is_ivf = build_parameter.index_type == FaissBuildParameter::IndexType::IVF ||
+                        build_parameter.index_type == FaissBuildParameter::IndexType::IVF_ON_DISK;
+    if (is_ivf && properties.find(NLIST) == properties.end()) {
+        _ivf_cluster_rows = std::stoll(get_or_default(properties, IVF_CLUSTER_ROWS,
+                                                      std::to_string(DEFAULT_IVF_CLUSTER_ROWS)));
+    }
+    if (_ivf_cluster_rows > 0) {
+        // Placeholder until finish() knows the segment's row count.
+        build_parameter.ivf_nlist = 1;
+    }
 
     faiss_index->build(build_parameter);
 
@@ -82,9 +92,11 @@ Status AnnIndexColumnWriter::init() {
 
     LOG_INFO(
             "Create a new faiss index, index_type {} dim {} metric_type {} max_degree {}, "
-            "ef_construction {}, quantizer {}",
+            "ef_construction {}, quantizer {}, nlist {}, ivf_cluster_rows {}",
             index_type, build_parameter.dim, metric_type, build_parameter.max_degree,
-            build_parameter.ef_construction, quantizer);
+            build_parameter.ef_construction, quantizer,
+            _ivf_cluster_rows > 0 ? "adaptive" : std::to_string(build_parameter.ivf_nlist),
+            _ivf_cluster_rows);
 
     return Status::OK();
 }
@@ -202,8 +214,22 @@ Status AnnIndexColumnWriter::finish() {
         return _index_file_writer->delete_index(_index_meta);
     }
 
-    const Int64 min_train_rows = _vector_index->get_min_train_rows();
     const Int64 configured_min_rows = cast_set<Int64>(config::ann_index_build_min_segment_rows);
+    if (_num_rows_in_index_file != 0 && _num_rows_in_index_file < configured_min_rows) {
+        LOG_INFO(
+                "Skip ANN index build: insufficient non-empty vectors, index_id={}, "
+                "index_name={}, rows_in_index_file={}, configured_min_rows={}",
+                _index_meta->index_id(), _index_meta->index_name(), _num_rows_in_index_file,
+                configured_min_rows);
+        _release_build_resources();
+        return _index_file_writer->delete_index(_index_meta);
+    }
+
+    if (_ivf_cluster_rows > 0 && _num_rows_in_index_file > 0) {
+        RETURN_IF_ERROR(_apply_adaptive_nlist());
+    }
+
+    const Int64 min_train_rows = _vector_index->get_min_train_rows();
     const Int64 effective_min_rows = std::max(min_train_rows, configured_min_rows);
     // An all-empty segment has a complete, empty index and requires no training.
     if (_num_rows_in_index_file != 0 && _num_rows_in_index_file < effective_min_rows) {
@@ -219,6 +245,34 @@ Status AnnIndexColumnWriter::finish() {
     }
 
     return _build_and_save(min_train_rows, effective_min_rows);
+}
+
+int64_t AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t num_vectors, int64_t cluster_rows,
+                                                 int64_t max_nlist) {
+    DCHECK_GT(cluster_rows, 0);
+    const int64_t per_list = std::max<int64_t>(1, cluster_rows);
+    const int64_t nlist = (num_vectors + per_list / 2) / per_list;
+    return std::clamp<int64_t>(nlist, 1, std::max<int64_t>(1, max_nlist));
+}
+
+Status AnnIndexColumnWriter::_apply_adaptive_nlist() {
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(_vector_index.get());
+    DORIS_CHECK(faiss_index != nullptr);
+    const int64_t nlist = adaptive_ivf_nlist(_num_rows_in_index_file, _ivf_cluster_rows,
+                                             config::ann_index_ivf_max_nlist);
+    try {
+        faiss_index->rebuild_ivf_with_nlist(cast_set<int>(nlist));
+    } catch (const std::exception& e) {
+        return Status::InternalError("Failed to rebuild IVF index with nlist {}: {}", nlist,
+                                     e.what());
+    }
+    LOG_INFO(
+            "Adaptive IVF nlist: index_id={}, index_name={}, rows={}, ivf_cluster_rows={}, "
+            "nlist={}, "
+            "avg_vectors_per_list={}",
+            _index_meta->index_id(), _index_meta->index_name(), _num_rows_in_index_file,
+            _ivf_cluster_rows, nlist, _num_rows_in_index_file / nlist);
+    return Status::OK();
 }
 
 Status AnnIndexColumnWriter::_build_and_save(Int64 min_train_rows, Int64 effective_min_rows) {

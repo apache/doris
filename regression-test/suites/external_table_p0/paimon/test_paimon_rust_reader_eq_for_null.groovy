@@ -366,6 +366,21 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         assertFalse(jniProfile.contains("PaimonRustReader"), "JNI leg must not use the rust reader")
 
         sql """set enable_paimon_rust_reader=true"""
+        // Keep the non-null literal as EQ_FOR_NULL all the way to the Rust converter.
+        def previousRules = sql("select @@disable_nereids_expression_rules")[0][0]
+        String literalQuery = "select * from t_eq_null where a <=> 1 order by a, b"
+        try {
+            sql "set disable_nereids_expression_rules='NULL_SAFE_EQUAL_TO_EQUAL'"
+            sql "set enable_paimon_rust_reader=false"
+            def expected = sql(literalQuery)
+            sql "set enable_paimon_rust_reader=true"
+            def actual = sql(literalQuery)
+            assertEquals([[1, 1], [1, 2]].toString(), actual.toString())
+            assertEquals(expected.toString(), actual.toString())
+            assertTrue(counterValues(profileTextOf(literalQuery), "RustPredicatesApplied").any { it > 0 })
+        } finally {
+            sql "set disable_nereids_expression_rules='${previousRules}'"
+        }
         def rustResults = testQueries.collect { query -> sql(query) }
         // The rust leg must actually run the rust reader: its profile carries
         // the PaimonRustReader timer group, which only the rust reader creates.

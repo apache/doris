@@ -28,7 +28,8 @@ AggFnEvaluator* create_mock_agg_fn_evaluator(ObjectPool& pool, VExprContextSPtrs
 
 AggFnEvaluator* create_agg_fn(ObjectPool& pool, const std::string& agg_fn_name,
                               const DataTypes& args_types, DataTypePtr result_type,
-                              bool result_nullable, bool is_window_function = false);
+                              bool result_nullable, bool is_window_function = false,
+                              bool enable_aggregate_function_null_v2 = false);
 
 class MockAggFnEvaluator : public AggFnEvaluator {
 public:

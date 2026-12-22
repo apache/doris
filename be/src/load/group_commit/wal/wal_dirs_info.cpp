@@ -62,10 +62,14 @@ void WalDirInfo::set_estimated_wal_bytes(size_t increase_estimated_wal_bytes,
     _estimated_wal_bytes -= decrease_estimated_wal_bytes;
 }
 
+static size_t available_wal_bytes(size_t limit, size_t used, size_t estimated_wal_bytes) {
+    int64_t available = limit - used - estimated_wal_bytes;
+    return available > 0 ? available : 0;
+}
+
 size_t WalDirInfo::available() {
     std::unique_lock wlock(_lock);
-    int64_t available = _limit - _used - _estimated_wal_bytes;
-    return available > 0 ? available : 0;
+    return available_wal_bytes(_limit, _used, _estimated_wal_bytes);
 }
 
 Status WalDirInfo::update_wal_dir_limit(size_t limit) {
@@ -109,10 +113,17 @@ void WalDirInfo::update_wal_dir_estimated_wal_bytes(size_t increase_estimated_wa
 }
 
 std::string WalDirInfo::get_wal_dir_info_string() {
-    return "[" + _wal_dir + ": limit " + std::to_string(_limit) + " Bytes, used " +
-           std::to_string(_used) + " Bytes, estimated wal bytes " +
-           std::to_string(_estimated_wal_bytes) + " Bytes, available " +
-           std::to_string(available()) + " Bytes.]";
+    std::shared_lock rlock(_lock);
+    const size_t limit = _limit;
+    const size_t used = _used;
+    const size_t estimated_wal_bytes = _estimated_wal_bytes;
+    rlock.unlock();
+
+    const size_t available = available_wal_bytes(limit, used, estimated_wal_bytes);
+    return "[" + _wal_dir + ": limit " + std::to_string(limit) + " Bytes, used " +
+           std::to_string(used) + " Bytes, estimated wal bytes " +
+           std::to_string(estimated_wal_bytes) + " Bytes, available " + std::to_string(available) +
+           " Bytes.]";
 }
 
 Status WalDirsInfo::add(const std::string& wal_dir, size_t limit, size_t used,

@@ -544,6 +544,8 @@ public class ConnectContext {
         context.setEnv(env);
         context.setDatabase(currentDb);
         context.setCurrentUserIdentity(currentUserIdentity);
+        // Procedure statements must retain grants supplied by the login role mapping.
+        context.setAuthenticatedRoles(authenticatedRoles);
         context.setProcedureExec(exec);
         context.setConnectAttributes(connectAttributes);
         return context;

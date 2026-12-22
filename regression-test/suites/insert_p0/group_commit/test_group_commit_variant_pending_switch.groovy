@@ -26,13 +26,17 @@ suite("test_group_commit_variant_pending_switch", "nonConcurrent") {
     def backend = (sql_return_maparray "SHOW BACKENDS").find { it.BackendId.toString() == backendId.toString() }
     def waitingTxn = new URL("http://${backend.Host}:${backend.BrpcPort}/vars/group_commit_test_waiting_txn")
     def point = "GroupCommitTable.wait_for_second_request"
+    // A column of serialize type V1 executes as enable_variant_v2 says, so switching the config moves its
+    // loads to another queue. A table with a column of serialize type V2 needs the config to stay true.
     for (def layouts : [[false, true], [true, false], [false, false], [true, true]]) {
         def (initiallyV2, nextV2) = layouts
-        setFeConfigTemporary([enable_variant_v2: initiallyV2]) {
+        setFeConfigTemporary([enable_variant_v2: false]) {
             sql "DROP TABLE IF EXISTS test_group_commit_variant_pending_switch"
             sql """CREATE TABLE test_group_commit_variant_pending_switch (id INT, v VARIANT)
                    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
                    PROPERTIES ("replication_num"="1", "group_commit_interval_ms"="1000")"""
+        }
+        setFeConfigTemporary([enable_variant_v2: initiallyV2]) {
             def load = { int id ->
                 def response
                 streamLoad {

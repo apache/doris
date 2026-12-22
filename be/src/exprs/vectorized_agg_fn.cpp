@@ -23,6 +23,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <memory>
 #include <ostream>
 #include <string_view>
@@ -45,6 +46,7 @@
 #include "exprs/aggregate/aggregate_function_state_union.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "util/defer_op.h"
 
 static constexpr int64_t BE_VERSION_THAT_SUPPORT_NULLABLE_CHECK = 8;
 
@@ -316,6 +318,28 @@ Status AggFnEvaluator::streaming_agg_serialize_to_column(Block* block, MutableCo
                                                          const size_t num_rows, Arena& arena) {
     RETURN_IF_ERROR(_calc_argument_columns(block));
     _function->streaming_agg_serialize_to_column(_agg_columns.data(), dst, num_rows, arena);
+    return Status::OK();
+}
+
+Status AggFnEvaluator::streaming_agg_serialize_runs(Block* block, const IColumn::Selector& starts,
+                                                    IColumn& dst) {
+    RETURN_IF_ERROR(_calc_argument_columns(block));
+    const bool has_null = std::ranges::any_of(
+            _agg_columns, [](const IColumn* column) { return column->has_null(); });
+    Arena arena;
+    // Keep one state live when the hash table already bypasses insertion for memory pressure.
+    auto* place = arena.aligned_alloc(_function->size_of_data(), _function->align_of_data());
+    _function->create(place);
+    Defer destroy([&] { _function->destroy(place); });
+    for (size_t run = 0; run < starts.size(); ++run) {
+        if (run != 0) {
+            _function->reset(place);
+        }
+        const size_t end = run + 1 == starts.size() ? block->rows() : starts[run + 1];
+        _function->add_batch_range(starts[run], end - 1, place, _agg_columns.data(), arena,
+                                   has_null);
+        _function->serialize_without_key_to_column(place, dst);
+    }
     return Status::OK();
 }
 

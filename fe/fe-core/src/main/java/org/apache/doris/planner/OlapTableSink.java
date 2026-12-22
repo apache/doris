@@ -19,7 +19,6 @@ package org.apache.doris.planner;
 
 import org.apache.doris.alter.SchemaChangeHandler;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotDescriptor;
@@ -155,10 +154,8 @@ public class OlapTableSink extends DataSink {
 
     public void init(TUniqueId loadId, long txnId, long dbId, long loadChannelTimeoutS, int sendBatchParallelism,
             boolean loadToSingleTablet, boolean isStrictMode, long txnExpirationS) throws AnalysisException {
-        if (dstTable.isVariantValuesIndexExecutionDisabled()) {
-            throw new AnalysisException(InvertedIndexUtil.VARIANT_VALUES_INDEX_REQUIRES_V2);
-        }
-        PropertyAnalyzer.requireVariantV2ForEscape(dstTable.getVariantEscapeDotsInKeys());
+        PropertyAnalyzer.requireVariantV2ForTable(dstTable);
+        PropertyAnalyzer.requireVariantEscapeStorageSupport(dstTable.getVariantEscapeDotsInKeys());
         TOlapTableSink tSink = new TOlapTableSink();
         tSink.setLoadId(loadId);
         tSink.setTxnId(txnId);
@@ -708,7 +705,7 @@ public class OlapTableSink extends DataSink {
             Map<Integer, Integer> bucketUseCounts = new HashMap<>();
             // Receiver channels are keyed by index, so keep one sequence per index receiver BE.
             Map<Long, Map<Long, AdaptiveIndexBucketAssignment>> indexReceiverAssignments = new HashMap<>();
-            Map<Long, String> sinkAssignments = LOG.isInfoEnabled() ? new HashMap<>() : null;
+            Map<Long, String> sinkAssignments = LOG.isDebugEnabled() ? new HashMap<>() : null;
             for (Long sinkBackendId : rotatedSinkBackendIds) {
                 int bucketSeq = selectLeastUsedBucketSeq(
                         openedBeToBucketSeqs.get(sinkBackendId), bucketUseCounts, baseTabletIndex);
@@ -742,7 +739,7 @@ public class OlapTableSink extends DataSink {
                 }
             }
             if (sinkAssignments != null) {
-                LOG.info("Adaptive random bucket plan partition={}, baseTabletIndex={}, targetBucketNum={}, "
+                LOG.debug("Adaptive random bucket plan partition={}, baseTabletIndex={}, targetBucketNum={}, "
                                 + "sinkBackendIds={}, rotatedSinkBackendIds={}, beToBucketSeqs={}, "
                                 + "selectedBucketSeqs={}, openedBeToBucketSeqs={}, sinkAssignments={}",
                         partition.getId(), baseTabletIndex, targetBucketNum, orderedSinkBackendIds,
@@ -789,8 +786,8 @@ public class OlapTableSink extends DataSink {
                 index.setBucketBeId(indexAssignment.getBucketBeId());
                 index.setLocalBucketSeqs(new ArrayList<>(indexAssignment.getLocalBucketSeqs()));
             }
-            if (LOG.isInfoEnabled()) {
-                LOG.info("Adaptive random bucket apply partition={}, bucketBeId={}, loadTabletIdx={}, "
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Adaptive random bucket apply partition={}, bucketBeId={}, loadTabletIdx={}, "
                                 + "localBucketSeqs={}, indexAssignments={}",
                         partition.getId(), assignment.getBucketBeId(), assignment.getLoadTabletIdx(),
                         assignment.getLocalBucketSeqs(), assignment.getIndexAssignments());
