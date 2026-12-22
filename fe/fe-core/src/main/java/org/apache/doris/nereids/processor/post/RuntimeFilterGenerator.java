@@ -396,6 +396,11 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         for (int i = 0; i < hashJoinConjuncts.size(); i++) {
             EqualPredicate equalTo = JoinUtils.swapEqualToForChildrenOrder(
                     (EqualPredicate) hashJoinConjuncts.get(i), join.left().getOutputSet());
+            // A decoupled filter has no conjunct on its builder (exprOrder = -1), so it cannot
+            // derive null_aware and would discard NULLs that match under <=>.
+            if (equalTo instanceof NullSafeEqual) {
+                continue;
+            }
             Expression probeExpr = equalTo.left();
             Expression buildExpr = equalTo.right();
             if (buildExpr.getInputSlots().size() != 1) {

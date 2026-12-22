@@ -152,6 +152,36 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     }
 
     @Test
+    void testNullSafeJoinDoesNotDropNullsAtUnionExchange() throws Exception {
+        createTable("create table if not exists rf_nullable (id int not null, k int null)"
+                + " duplicate key(id) distributed by hash(id) buckets 3 properties('replication_num'='1')");
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean decoupled = session.enableDecoupledRuntimeFilter;
+        long minRows = session.minDecoupledRfTargetRows;
+        try {
+            session.enableDecoupledRuntimeFilter = true;
+            session.minDecoupledRfTargetRows = 0;
+            String sql = "select b.k from lineorder join [broadcast] rf_nullable b on lo_custkey = b.id"
+                    + " join [shuffle] (select lo_partkey as k from lineorder union all select cast(null as int)) u"
+                    + " on b.k %s u.k where b.id > 0";
+            // Ordinary equality can still filter the right subtree using the lower join's build.
+            TranslatedPlan ordinary = translate(String.format(sql, "="));
+            Assertions.assertTrue(ordinary.exchangeTargets().stream()
+                    .anyMatch(target -> target.filter.expr_order == -1));
+
+            // The constant NULL arm of the union must reach the null-safe join.
+            TranslatedPlan nullSafe = translate(String.format(sql, "<=>"));
+            Assertions.assertTrue(nullSafe.exchangeTargets().stream()
+                    .anyMatch(target -> target.filter.isNullAware()));
+            Assertions.assertTrue(nullSafe.filters.getNereidsRuntimeFilter().stream()
+                    .noneMatch(filter -> filter.getExprOrder() == -1));
+        } finally {
+            session.enableDecoupledRuntimeFilter = decoupled;
+            session.minDecoupledRfTargetRows = minRows;
+        }
+    }
+
+    @Test
     void testNotInOptionBindsExchangeInputBelowAggregate() {
         SessionVariable session = connectContext.getSessionVariable();
         int phase = session.aggPhase;

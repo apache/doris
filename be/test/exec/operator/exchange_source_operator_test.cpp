@@ -783,6 +783,36 @@ TEST_F(ExchangeRuntimeFilterTest, DisabledFilterDoesNotPruneRows) {
     EXPECT_TRUE(_local_state->_runtime_filter_conjuncts.empty());
 }
 
+TEST_F(ExchangeRuntimeFilterTest, NullSafeInFilterKeepsNullMatchAndPrunesOtherKeys) {
+    _tbl._slot_desc_map[9]->_type = make_nullable(std::make_shared<DataTypeInt64>());
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    _desc.__set_null_aware(true);
+    _op->_runtime_filter_descs = {_desc};
+    ASSERT_NO_FATAL_FAILURE(init_mock_receiver(false));
+
+    // The standard RF for B.k <=> u.k is built from the UNION ALL output (7, NULL).
+    auto* state = _runtime_states[0].get();
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(RuntimeFilterProducer::create(state->get_query_ctx(), &_desc, &producer).ok());
+    ASSERT_TRUE(producer->init(2).ok());
+    auto keys = ColumnHelper::create_nullable_column<DataTypeInt64>({7, 0}, {0, 1});
+    ASSERT_TRUE(producer->insert(std::move(keys), 0).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    ASSERT_TRUE(producer->_send_to_local_targets(state, producer.get(), true).ok());
+    ASSERT_TRUE(_local_state->open(state).ok());
+
+    feed({0, 7, 8});
+    _recvr->_block.get_by_position(1) = {
+            ColumnHelper::create_nullable_column<DataTypeInt64>({0, 7, 8}, {1, 0, 0}),
+            make_nullable(std::make_shared<DataTypeInt64>()), "key"};
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+    ASSERT_EQ(block.rows(), 2);
+    EXPECT_TRUE(block.get_by_position(1).column->is_null_at(0));
+    EXPECT_EQ(block.get_by_position(0).column->get_int(1), 70);
+}
+
 TEST_F(ExchangeRuntimeFilterTest, NullableProbeKeys) {
     _tbl._slot_desc_map[9]->_type = make_nullable(std::make_shared<DataTypeInt64>());
     ASSERT_NO_FATAL_FAILURE(init_op());
