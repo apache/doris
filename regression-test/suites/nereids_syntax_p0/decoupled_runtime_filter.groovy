@@ -128,6 +128,41 @@ suite("decoupled_runtime_filter") {
     """
     logger.info("Explain with low threshold: ${explainLow}")
 
+    // A filter built from b.k for the upper join must not discard the matching NULL in c.
+    sql "drop table if exists drf_nullable"
+    sql """
+        create table drf_nullable (id int not null, k int null)
+        duplicate key(id) distributed by hash(id) buckets 1
+        properties("replication_num"="1")
+    """
+    sql "insert into drf_nullable values (1, NULL), (2, 7), (3, 8), (4, 9)"
+    sql "analyze table drf_nullable with sync"
+    sql "set disable_join_reorder=true"
+    sql "set min_decoupled_rf_target_rows=0"
+    sql "set decoupled_rf_ndv_ratio_threshold=1.0"
+    sql "set runtime_filter_type='IN'"
+    sql "set enable_runtime_filter_prune=false"
+
+    def nullSafeJoin = """
+        select a.k1, b.k, c.k
+        from drf_t1 a join drf_nullable b on a.k1 = b.id
+        join drf_nullable c on b.k <=> c.k
+        where b.id <= 2
+    """
+    sql "set enable_decoupled_runtime_filter=false"
+    order_qt_null_safe_off nullSafeJoin
+    order_qt_no_null_off "${nullSafeJoin} and b.id = 2"
+
+    sql "set enable_decoupled_runtime_filter=true"
+    order_qt_null_safe_on nullSafeJoin
+    order_qt_no_null_on "${nullSafeJoin} and b.id = 2"
+    order_qt_equal """
+        select a.k1, b.k, c.k
+        from drf_t1 a join drf_nullable b on a.k1 = b.id
+        join drf_nullable c on b.k = c.k
+        where b.id <= 2
+    """
+
     // Reset
     sql "set decoupled_rf_ndv_ratio_threshold=0.5"
     sql "set enable_decoupled_runtime_filter=false"
