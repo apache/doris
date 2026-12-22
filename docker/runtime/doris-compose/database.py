@@ -174,27 +174,27 @@ class DBManager(object):
         try:
             # Keep the original UUID path for deployments without a parent prefix.
             root_path = str(uuid.uuid4())
-            parent = cloud_store_config.get("DORIS_CLOUD_PREFIX", "").strip().strip("/")
+            parent = cloud_store_config.get("DORIS_CLOUD_PREFIX", "")
             if parent:
                 root_path = f"{parent}/doris_docker_env_sql_{root_path}"
-            create_vault_sql = f"""
+            create_vault_sql = """
             CREATE STORAGE VAULT IF NOT EXISTS default_vault
             PROPERTIES (
                 "type" = "S3",
-                "s3.access_key" = "{cloud_store_config['DORIS_CLOUD_AK']}",
-                "s3.secret_key" = "{cloud_store_config['DORIS_CLOUD_SK']}",
-                "s3.endpoint" = "{cloud_store_config['DORIS_CLOUD_ENDPOINT']}",
-                "s3.bucket" = "{cloud_store_config['DORIS_CLOUD_BUCKET']}",
-                "s3.region" = "{cloud_store_config['DORIS_CLOUD_REGION']}",
-                "s3.root.path" = "{root_path}",
-                "provider" = "{cloud_store_config['DORIS_CLOUD_PROVIDER']}",
+                "s3.access_key" = %(DORIS_CLOUD_AK)s,
+                "s3.secret_key" = %(DORIS_CLOUD_SK)s,
+                "s3.endpoint" = %(DORIS_CLOUD_ENDPOINT)s,
+                "s3.bucket" = %(DORIS_CLOUD_BUCKET)s,
+                "s3.region" = %(DORIS_CLOUD_REGION)s,
+                "s3.root.path" = %(root_path)s,
+                "provider" = %(DORIS_CLOUD_PROVIDER)s,
                 "s3_validity_check" = "false",
                 "use_path_style" = "false"
             );
             """
             # create hk storage vault from beijing cost 14s
             self._reset_conn(read_timeout=20)
-            self._exec_query(create_vault_sql)
+            self._exec_query(create_vault_sql, params=dict(cloud_store_config, root_path=root_path))
             LOG.info("Created storage vault 'default_vault'")
 
             # Set as default storage vault
@@ -275,12 +275,12 @@ class DBManager(object):
         self.be_states = be_states
 
     # return rows, and each row is a record map
-    def _exec_query(self, sql, retries=3):
+    def _exec_query(self, sql, retries=3, params=None):
         self._prepare_conn()
         for attempt in range(retries):
             try:
                 with self.conn.cursor() as cursor:
-                    cursor.execute(sql)
+                    cursor.execute(sql, params)
                     fields = [field_md[0] for field_md in cursor.description
                               ] if cursor.description else []
                     return [

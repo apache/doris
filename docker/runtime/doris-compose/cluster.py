@@ -22,7 +22,7 @@ import hashlib
 import jsonpickle
 import os
 import os.path
-import string
+import re
 import uuid
 import utils
 import time
@@ -460,6 +460,9 @@ class Node(object):
                 pos = env.find('=')
                 if pos == -1:
                     raise Exception(f"env '{env}' error format, should be like 'name=value'")
+                # Cloud storage and mode are resolved together before saving.
+                if self.cluster.is_cloud and env[:pos] in ("DORIS_CLOUD_PREFIX", "SQL_MODE_NODE_MGR"):
+                    continue
                 envs[env[:pos]] = env[pos+1:]
 
         return envs
@@ -522,11 +525,16 @@ class Node(object):
             volumes.append("{}:{}/coverage".format(self.cluster.coverage_dir,
                                                    DOCKER_DORIS_PATH))
 
+        envs = self.docker_env()
+        if self.cluster.is_cloud and "DORIS_CLOUD_PREFIX" in envs:
+            # Compose interpolates even quoted YAML values. Keep metadata and SQL literal.
+            envs["DORIS_CLOUD_PREFIX"] = envs["DORIS_CLOUD_PREFIX"].replace("$", "$$")
+
         content = {
             "cap_add": ["SYS_ADMIN"],
             "privileged": "true",
             "container_name": self.service_name(),
-            "environment": self.docker_env(),
+            "environment": envs,
             "image": self.get_image(),
             "ulimits": {
                 "core": -1,
@@ -672,9 +680,7 @@ class FE(Node):
         # Create instance when using external MS cluster, and pass cloud store config
         if self.cluster.external_ms_cluster:
             envs["AUTO_CREATE_INSTANCE"] = 1
-            envs.update(self.cluster.cloud_store_config)
-            if not self.cluster.sql_mode_node_mgr:
-                envs["DORIS_CLOUD_PREFIX"] = self.cluster.instance_storage_prefix()
+            envs.update(self.cluster.cloud_store_env(create_instance=True))
         if self.cluster.is_cloud:
             envs["CLOUD_UNIQUE_ID"] = self.cloud_unique_id()
             envs["INSTANCE_ID"] = self.cluster.instance_id
@@ -873,9 +879,7 @@ class MS(CLOUD):
     def docker_env(self):
         envs = super().docker_env()
         envs["INSTANCE_ID"] = self.cluster.instance_id
-        envs.update(self.cluster.cloud_store_config)
-        if not self.cluster.sql_mode_node_mgr:
-            envs["DORIS_CLOUD_PREFIX"] = self.cluster.instance_storage_prefix()
+        envs.update(self.cluster.cloud_store_env(create_instance=True))
         return envs
 
 
@@ -927,8 +931,7 @@ class FDB(Node):
 
     def docker_env(self):
         envs = super().docker_env()
-        for key, value in self.cluster.cloud_store_config.items():
-            envs[key] = value
+        envs.update(self.cluster.cloud_store_env())
         return envs
 
     def expose_sub_dirs(self):
@@ -964,13 +967,8 @@ class Cluster(object):
         self.env = env
         self.coverage_dir = coverage_dir
         self.cloud_store_config = dict(cloud_store_config or {})
-        if is_cloud:
-            # --cloud-config has already been merged into cloud.ini. An empty
-            # optional key must not shadow a prefix supplied via --env.
-            self.cloud_store_config["DORIS_CLOUD_PREFIX"] = self.storage_parent()
-            if not sql_mode_node_mgr:
-                # Persist the same prefix for all nodes before the first save.
-                self.instance_storage_prefix()
+        self.sql_mode_node_mgr = sql_mode_node_mgr
+        self._prepare_cloud_storage()
         self.external_ms_cluster = external_ms_cluster
         self.instance_id = instance_id
         if not self.instance_id:
@@ -986,7 +984,6 @@ class Cluster(object):
         if self.remote_master_fe:
             # preserve fe id = 1 for the remote master:fe
             self.groups[Node.TYPE_FE].next_id = 2
-        self.sql_mode_node_mgr = sql_mode_node_mgr
         self.be_metaservice_endpoint = be_metaservice_endpoint
         self.be_cluster_id = be_cluster_id
         self.tde_ak = tde_ak
@@ -996,24 +993,47 @@ class Cluster(object):
         self.tde_aliyun_ak = tde_aliyun_ak
         self.tde_aliyun_sk = tde_aliyun_sk
 
-    def storage_parent(self):
-        key = "DORIS_CLOUD_PREFIX"
-        # A slash-only path is empty and must not shadow the --env prefix.
-        trim_chars = string.whitespace + "/"
-        parent = self.cloud_store_config.get(key, "").strip(trim_chars)
-        if parent:
-            return parent
-        env_prefix = get_env_value(reversed(getattr(self, "env", None) or []), key)
-        return (env_prefix or "").strip(trim_chars)
+    def _prepare_cloud_storage(self):
+        if not self.is_cloud:
+            return
+        # Match the last-wins semantics of --env. The startup scripts use 0/1
+        # to decide whether to create an HTTP instance or leave it to SQL.
+        env = getattr(self, "env", None) or []
+        mode = get_env_value(reversed(env), "SQL_MODE_NODE_MGR")
+        if mode is not None and mode != ("1" if self.sql_mode_node_mgr else "0"):
+            raise ValueError("--env SQL_MODE_NODE_MGR conflicts with --sql-mode-node-mgr")
 
-    def instance_storage_prefix(self):
-        # Older cluster metadata does not contain a generated prefix.
-        if not hasattr(self, "_instance_storage_prefix"):
-            parent = self.storage_parent()
+        def normalize(value):
+            return re.sub(r"^[\s/]+|[\s/]+$", "", value or "")
+
+        key = "DORIS_CLOUD_PREFIX"
+        # --cloud-config is already merged into cloud.ini. Empty parents fall back to --env.
+        parent = normalize(self.cloud_store_config.get(key))
+        if not parent:
+            parent = normalize(get_env_value(reversed(env), key))
+
+        prefix = getattr(self, "_instance_storage_prefix", None)
+        if not self.sql_mode_node_mgr and not prefix:
             child = "doris_docker_env_{}_{}_{}".format(
                 self.name, time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:8])
-            self._instance_storage_prefix = f"{parent}/{child}" if parent else child
-        return self._instance_storage_prefix
+            prefix = f"{parent}/{child}" if parent else child
+        # S3URI strips the query and fragment, including any child and filename after them.
+        if any("#" in path or "?" in path for path in (parent, prefix or "")):
+            raise ValueError("DORIS_CLOUD_PREFIX cannot contain '#' or '?'")
+        self.cloud_store_config[key] = parent
+        if not self.sql_mode_node_mgr:
+            self._instance_storage_prefix = prefix
+
+    def cloud_store_env(self, create_instance=False):
+        env = self.cloud_store_config.copy()
+        if create_instance and not self.sql_mode_node_mgr:
+            # Legacy metadata may be rendered directly before its first save.
+            if not getattr(self, "_instance_storage_prefix", None):
+                self._prepare_cloud_storage()
+            env["DORIS_CLOUD_PREFIX"] = self._instance_storage_prefix
+        else:
+            env.pop("DORIS_CLOUD_PREFIX", None)
+        return env
 
     @staticmethod
     def new(name, image, is_cloud, is_root_user, fe_config, be_config,
@@ -1201,6 +1221,9 @@ class Cluster(object):
         self._save_compose()
 
     def _save_meta(self):
+        # jsonpickle restores legacy clusters without calling __init__. Allocate
+        # their missing child before writing metadata, not during Compose rendering.
+        self._prepare_cloud_storage()
         with open(Cluster._get_meta_file(self.name), "w") as f:
             f.write(jsonpickle.dumps(self, indent=2))
 

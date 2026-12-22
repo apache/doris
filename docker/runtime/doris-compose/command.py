@@ -1054,7 +1054,7 @@ class UpCommand(Command):
                 )
             key = item[:pos].strip()
             value = item[pos + 1:].strip()
-            if not key or not value:
+            if not key or (not value and key != "DORIS_CLOUD_PREFIX"):
                 raise Exception(
                     "cloud config override '{}' error format, should be like 'name=value'".
                     format(item)
