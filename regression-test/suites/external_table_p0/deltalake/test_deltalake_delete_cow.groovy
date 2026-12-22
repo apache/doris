@@ -132,26 +132,48 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         reference("set spark.sql.parquet.outputTimestampType=INT96")
         sql "set time_zone='America/Los_Angeles'"
         sql "alter catalog delta_delete_cow set properties ('enable.mapping.timestamp_tz'='true')"
-        for (String mapping in ["none", "id"]) {
+        for (String mapping in ["none", "name", "id"]) {
             String name = "fold_" + mapping
             String uri = "${warehouse}/m4_cow/${name}"
             String target = "delta.`${uri}`"
             sql "drop table if exists ${name}"
-            reference("""create table ${target} (id int, ts timestamp, nested struct<t:timestamp>, wall timestamp_ntz)
+            reference("""create table ${target} (id int, ts timestamp, nested struct<t:timestamp>,
+                         times array<timestamp>, events map<string,timestamp>, wall timestamp_ntz)
                          using delta tblproperties ('delta.enableDeletionVectors'='false',
                          'delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='${mapping}')""")
             reference("""insert into ${target} select /*+ coalesce(1) */ id, ts, named_struct('t',ts),
+                         array(ts), map('k',ts),
                          cast('2024-11-03 01:30:00.654321' as timestamp_ntz) from values
                          (1,timestamp_micros(1730622600123456L)), (2,timestamp_micros(1730626200123456L)),
                          (3,timestamp_micros(1730626200123456L)) as src(id,ts)""")
             sql "refresh catalog delta_delete_cow"
-            String projection = "select id,unix_micros(ts),unix_micros(nested.t),cast(wall as string) from"
+            String projection = """select id,unix_micros(ts),unix_micros(nested.t),unix_micros(times[0]),
+                                   unix_micros(events['k']),cast(wall as string) from"""
             def initial = reference("${projection} ${target} order by id")
-            String firstInstant = "ts = cast('2024-11-03 01:30:00.123456-07:00' as timestamptz(6))"
-            sql "delete from ${name} where ${firstInstant} or id=3"
+            String firstInstant = "cast('2024-11-03 01:30:00.123456-07:00' as timestamptz(6))"
+            assertSparkDorisResultEquals(reference("select id from ${target} where unix_micros(nested.t)=1730622600123456"),
+                    sql("select id from ${name} where nested.t = ${firstInstant}"))
+            sql "delete from ${name} where ts = ${firstInstant} or id=3"
             assertEquals(initial.findAll { it[0] == 2 }, reference("${projection} ${target} order by id"))
             assertEquals(initial.findAll { it[0] != 2 },
                     reference("${projection} table_changes_by_path('${uri}',2,2) where _change_type='delete' order by id"))
         }
+
+        // A DELETE by id never projects ts during row selection. The rewrite must still
+        // keep both instants even when ordinary reads expose wall-clock DATETIME values.
+        sql "alter catalog delta_delete_cow set properties ('enable.mapping.timestamp_tz'='false')"
+        sql "drop table if exists fold_by_id"
+        String foldUri = "${warehouse}/m4_cow/fold_by_id"
+        String fold = "delta.`${foldUri}`"
+        reference("""create table ${fold} (id int, ts timestamp) using delta
+                     tblproperties ('delta.enableDeletionVectors'='false', 'delta.enableChangeDataFeed'='true')""")
+        reference("""insert into ${fold} select /*+ coalesce(1) */ id, timestamp_micros(us) from values
+                     (1,1730622600123456L), (2,1730626200123456L), (3,1730626200123456L) as src(id,us)""")
+        sql "refresh catalog delta_delete_cow"
+        def beforeFold = reference("select id,unix_micros(ts) from ${fold} order by id")
+        sql "delete from fold_by_id where id=3"
+        assertEquals(beforeFold.take(2), reference("select id,unix_micros(ts) from ${fold} order by id"))
+        assertEquals(beforeFold.drop(2), reference("""select id,unix_micros(ts)
+                from table_changes_by_path('${foldUri}',2,2) where _change_type='delete'"""))
     }
 }

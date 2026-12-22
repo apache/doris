@@ -52,6 +52,45 @@ void clear_parquet_field_ids(std::vector<ColumnDefinition>& columns) {
     }
 }
 
+// NONE has no schema dictionary, and ID must trust the footer IDs even after a rename.
+// A projected TIMESTAMPTZ (including a CoW rewrite column) identifies an instant even
+// when Spark wrote INT96 without a UTC annotation. Never round-trip it through local time:
+// the two occurrences of 01:30 during a DST rollback would become indistinguishable.
+bool projects_delta_instant(const ColumnDefinition& column) {
+    return remove_nullable(column.type)->get_primitive_type() == TYPE_TIMESTAMPTZ ||
+           std::ranges::any_of(column.children, projects_delta_instant);
+}
+
+ColumnDefinition* delta_file_field(const ColumnDefinition& projected,
+                                   std::vector<ColumnDefinition>& fields,
+                                   TableColumnMappingMode mode) {
+    const auto* match = mode == TableColumnMappingMode::BY_FIELD_ID
+                                ? find_column_by_field_id(projected, fields, false)
+                                : find_column_by_name(projected, fields);
+    return match == nullptr ? nullptr : &fields[match - fields.data()];
+}
+
+void mark_delta_instants(const ColumnDefinition& projected, ColumnDefinition& file,
+                         TableColumnMappingMode mode) {
+    const auto type = remove_nullable(projected.type)->get_primitive_type();
+    const auto file_type = remove_nullable(file.type)->get_primitive_type();
+    if (type == TYPE_TIMESTAMPTZ && file_type == TYPE_DATETIMEV2) {
+        file.timestamp_is_adjusted_to_utc = true;
+    } else if (type == TYPE_STRUCT && file_type == TYPE_STRUCT) {
+        for (const auto& child : projected.children) {
+            if (auto* match = delta_file_field(child, file.children, mode)) {
+                mark_delta_instants(child, *match, mode);
+            }
+        }
+    } else if ((type == TYPE_ARRAY || type == TYPE_MAP) && file_type == type) {
+        // Collection wrappers have structural positions, independent of names and field IDs.
+        DORIS_CHECK_LE(projected.children.size(), file.children.size());
+        for (size_t i = 0; i < projected.children.size(); ++i) {
+            mark_delta_instants(projected.children[i], file.children[i], mode);
+        }
+    }
+}
+
 } // namespace
 
 Status DeltaReader::prepare_split(const SplitReadOptions& options) {
@@ -174,15 +213,10 @@ Status DeltaReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     const bool mapping_varbinary = _scan_params != nullptr &&
                                    _scan_params->__isset.enable_mapping_varbinary &&
                                    _scan_params->enable_mapping_varbinary;
-    auto parquet_reader = std::make_unique<parquet::ParquetReader>(
+    *reader = std::make_unique<parquet::ParquetReader>(
             _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
             _global_rowid_context, mapping_timestamp_tz, mapping_varbinary,
             _runtime_state->timezone(), false, _parquet_profile_cache);
-    // Spark's Delta INT96 values are instants. In Los Angeles two instants can both be 01:30
-    // on a fall-back day. Decoding through DATETIMEV2 loses the offset before a predicate or
-    // DELETE rewrite sees it. TIMESTAMP_NTZ uses INT64 and retains its wall-clock annotation.
-    parquet_reader->set_int96_as_instant(true);
-    *reader = std::move(parquet_reader);
     return Status::OK();
 }
 
@@ -193,9 +227,12 @@ Status DeltaReader::annotate_file_schema(std::vector<ColumnDefinition>* file_sch
         return Status::OK();
     }
     const auto mode = mapping_mode();
+    const bool by_id =
+            mode == TableColumnMappingMode::BY_FIELD_ID &&
+            _scan_params->__isset.deltalake_column_mapping_mode &&
+            _scan_params->deltalake_column_mapping_mode == TDeltaLakeColumnMappingMode::ID;
     if (mode == TableColumnMappingMode::BY_FIELD_ID) {
-        if (_scan_params->__isset.deltalake_column_mapping_mode &&
-            _scan_params->deltalake_column_mapping_mode == TDeltaLakeColumnMappingMode::ID) {
+        if (by_id) {
             // A file containing ID 3 has no value for ID 7, even if both have the same name.
             // Spark rejects an entirely untagged footer when the scan requests a field by ID.
             if (!std::ranges::any_of(*file_schema, has_data_field_id) &&
@@ -220,11 +257,23 @@ Status DeltaReader::annotate_file_schema(std::vector<ColumnDefinition>* file_sch
             }
             RETURN_IF_ERROR(
                     annotate_file_schema_from_history(_scan_params, _split_schema_id, file_schema));
-            // The request carries these markers into Parquet. Keep the mapper's file block in
-            // sync, e.g. for an INT96 instant beside a Variant inside a mapped struct.
             for (auto& column : *file_schema) {
                 if (has_timestamp_semantics(column)) {
                     RETURN_IF_ERROR(apply_file_timestamp_semantics(&column));
+                }
+            }
+        }
+    }
+    if (by_id || mode == TableColumnMappingMode::BY_NAME) {
+        for (const auto& column : _projected_columns) {
+            if (column.is_partition_key || column.is_synthesized ||
+                !projects_delta_instant(column)) {
+                continue;
+            }
+            if (auto* file = delta_file_field(column, *file_schema, mode)) {
+                mark_delta_instants(column, *file, mode);
+                if (has_timestamp_semantics(*file)) {
+                    RETURN_IF_ERROR(apply_file_timestamp_semantics(file));
                 }
             }
         }

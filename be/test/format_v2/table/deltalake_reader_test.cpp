@@ -753,6 +753,61 @@ TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(DeltaReaderTest, InstantProjectionMatchesRenamedFieldsWithoutReusingDroppedIds) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::ID);
+    scan_params.__set_enable_mapping_timestamp_tz(true);
+    auto instant = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false, 0, 6);
+    auto ts = typed_column(7, "renamed", instant);
+    auto root =
+            typed_column(1, "new_root",
+                         std::make_shared<DataTypeStruct>(DataTypes {ts.type}, Strings {ts.name}));
+    root.children = {ts};
+    columns = {root, typed_column(10, "reused", instant)};
+    auto old = typed_column(3, "renamed", create_datetimev2(6));
+    auto original = typed_column(7, "original", create_datetimev2(6));
+    auto physical =
+            typed_column(1, "old_root",
+                         std::make_shared<DataTypeStruct>(DataTypes {old.type, original.type},
+                                                          Strings {old.name, original.name}));
+    physical.children = {old, original};
+    std::vector<ColumnDefinition> fields {physical,
+                                          typed_column(9, "reused", create_datetimev2(6))};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_TRUE(reader.annotate_file_schema(&fields).ok());
+    const auto& type = assert_cast<const DataTypeStruct&>(*remove_nullable(fields[0].type));
+    EXPECT_TRUE(type.get_element(0)->equals(*old.type));
+    EXPECT_TRUE(type.get_element(1)->equals(*ts.type));
+    EXPECT_EQ(fields[0].children[1].timestamp_is_adjusted_to_utc, true);
+    EXPECT_FALSE(fields[0].children[0].timestamp_is_adjusted_to_utc.has_value());
+    EXPECT_FALSE(fields[1].timestamp_is_adjusted_to_utc.has_value());
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, InstantProjectionPreservesLocalAndVirtualTimestamps) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::NONE);
+    scan_params.__set_enable_mapping_timestamp_tz(true);
+    auto instant = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false, 0, 6);
+    columns = {typed_column(1, "ts", instant), typed_column(2, "wall", create_datetimev2(6)),
+               typed_column(3, "part", instant), typed_column(4, "_commit_timestamp", instant)};
+    columns[2].is_partition_key = true;
+    columns[3].is_synthesized = true;
+    std::vector<ColumnDefinition> fields {
+            typed_column(2, "TS", create_datetimev2(6)),
+            typed_column(1, "wall", create_datetimev2(6)),
+            typed_column(3, "part", create_datetimev2(6)),
+            typed_column(4, "_commit_timestamp", create_datetimev2(6))};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_TRUE(reader.annotate_file_schema(&fields).ok());
+    EXPECT_TRUE(remove_nullable(fields[0].type)->equals(*instant));
+    for (size_t i = 1; i < fields.size(); ++i) {
+        EXPECT_FALSE(fields[i].timestamp_is_adjusted_to_utc.has_value());
+        EXPECT_EQ(remove_nullable(fields[i].type)->get_primitive_type(), TYPE_DATETIMEV2);
+    }
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(DeltaReaderTest, TimestampNtzPreservesWallClockAcrossSessionZones) {
     columns = {typed_column(0, "tsntz", std::make_shared<DataTypeDateTimeV2>(6))};
     for (const auto* zone : {"UTC", "Asia/Shanghai", "America/Los_Angeles"}) {

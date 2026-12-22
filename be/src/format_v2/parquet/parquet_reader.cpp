@@ -445,20 +445,17 @@ int timestamp_tz_scale(const ParquetTypeDescriptor& type_descriptor) {
     }
 }
 
-bool should_map_to_timestamp_tz(const ParquetColumnSchema& column_schema, bool int96_as_instant) {
+bool should_map_to_timestamp_tz(const ParquetColumnSchema& column_schema) {
     const auto& type_descriptor = column_schema.type_descriptor;
-    // INT96 carries no UTC annotation. Only an explicit table contract makes it an instant.
-    // Inferring this from a catalog option alone would double-convert ordinary Parquet reads.
-    if (type_descriptor.physical_type == tparquet::Type::INT96) {
-        return int96_as_instant;
-    }
+    // INT96 has no instant annotation. Reinterpreting it here disagrees with FE schema inference
+    // and makes the table-level cast apply the session timezone a second time.
     return type_descriptor.is_timestamp && type_descriptor.timestamp_is_adjusted_to_utc;
 }
 
-DataTypePtr apply_timestamp_tz_mapping(ParquetColumnSchema* column_schema, bool int96_as_instant) {
+DataTypePtr apply_timestamp_tz_mapping(ParquetColumnSchema* column_schema) {
     DORIS_CHECK(column_schema != nullptr);
     if (column_schema->kind == ParquetColumnSchemaKind::PRIMITIVE) {
-        if (should_map_to_timestamp_tz(*column_schema, int96_as_instant)) {
+        if (should_map_to_timestamp_tz(*column_schema)) {
             const bool nullable =
                     column_schema->type != nullptr && column_schema->type->is_nullable();
             const auto scale = timestamp_tz_scale(column_schema->type_descriptor);
@@ -472,7 +469,7 @@ DataTypePtr apply_timestamp_tz_mapping(ParquetColumnSchema* column_schema, bool 
     std::vector<DataTypePtr> child_types;
     child_types.reserve(column_schema->children.size());
     for (auto& child : column_schema->children) {
-        child_types.push_back(apply_timestamp_tz_mapping(child.get(), int96_as_instant));
+        child_types.push_back(apply_timestamp_tz_mapping(child.get()));
     }
 
     if (column_schema->kind == ParquetColumnSchemaKind::LIST) {
@@ -602,7 +599,7 @@ void apply_timestamp_tz_mapping_in_variants(ParquetColumnSchema* column_schema) 
     if (column_schema->kind == ParquetColumnSchemaKind::VARIANT) {
         // Shredded Variant timestamps always represent instants, even when the surrounding table
         // did not request catalog-level TIMESTAMPTZ mapping for ordinary Parquet columns.
-        apply_timestamp_tz_mapping(column_schema, false);
+        apply_timestamp_tz_mapping(column_schema);
         return;
     }
     for (auto& child : column_schema->children) {
@@ -795,7 +792,7 @@ Status ParquetReader::init(RuntimeState* state) {
                 });
         if (_enable_mapping_timestamp_tz) {
             for (auto& column_schema : _state->file_schema) {
-                apply_timestamp_tz_mapping(column_schema.get(), _int96_as_instant);
+                apply_timestamp_tz_mapping(column_schema.get());
             }
         }
     }
