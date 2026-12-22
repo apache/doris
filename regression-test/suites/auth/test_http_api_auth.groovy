@@ -27,14 +27,15 @@ suite("test_http_api_auth", "docker") {
         assertEquals(expectedCode, json.code)
     }
 
-    // ========== Test Scenario 1: enable_all_http_auth = false ==========
-    // enable_all_http_auth is not a mutable config, so the disabled path can only be exercised
-    // by starting a cluster with it turned off in fe.conf.
-    def authOffOptions = new ClusterOptions()
-    authOffOptions.cloudMode = false  // 存算一体模式
-    authOffOptions.feConfigs += ['enable_all_http_auth=false']
+    // Exercise the production default instead of the regression cluster's legacy client setting.
+    def strict = new ClusterOptions()
+    strict.cloudMode = false
+    [strict.feConfigs, strict.beConfigs].each { configs ->
+        configs.remove("enable_ops_http_basic_auth=true")
+        configs.add("http_token=ops-test")
+    }
 
-    docker(authOffOptions) {
+    docker(strict) {
         def fe = cluster.getFeByIndex(1)
         def be = cluster.getBeByIndex(1)
         def feHost = fe.host + ":" + fe.httpPort
@@ -72,28 +73,59 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // The assertions above hold no matter how the flag is set, so on their own they would
-        // still pass if this cluster's startup override were ignored or misspelled. This one
-        // depends on the flag: /api/show_runtime_info gates its whole auth block on
-        // enable_all_http_auth, so with the flag off an anonymous caller gets the payload, and
-        // the default-on block below proves the same request is rejected when it is on.
         httpTest {
             endpoint feHost
             uri "/api/show_runtime_info"
             op "get"
+            basicAuthorization "root", ""
+            check { code, body -> checkJsonCode(body, 401) }
+        }
+        httpTest {
+            endpoint feHost
+            uri "/api/show_runtime_info?token=ops-test"
+            op "get"
             check { code, body ->
-                assertEquals(200, code)
                 checkJsonCode(body, 0)
-                assertTrue("${body}".contains("thread_cnt"))
+                assertTrue(body.contains("thread_cnt"))
             }
+        }
+        httpTest {
+            endpoint beHost
+            uri "/api/compaction/run_status"
+            op "get"
+            basicAuthorization "root", ""
+            check { code, body -> assertEquals(403, code) }
+        }
+        httpTest {
+            endpoint beHost
+            uri "/api/compaction/run_status?token=ops-test"
+            op "get"
+            check { code, body -> assertEquals(200, code) }
         }
     }
 
-    // ========== enable_all_http_auth = true (the default) ==========
+    // In compatibility mode both credentials work; permissions are still enforced.
     def options = new ClusterOptions()
     options.cloudMode = false  // 存算一体模式
 
+    options.feConfigs += ['http_token=ops-test']
+    options.beConfigs += ['http_token=ops-test']
     docker(options) {
+        def be = cluster.getBeByIndex(1)
+        def beHost = be.host + ":" + be.httpPort
+        httpTest {
+            endpoint beHost
+            uri "/api/compaction/run_status"
+            op "get"
+            basicAuthorization "root", ""
+            check { code, body -> assertEquals(200, code) }
+        }
+        httpTest {
+            endpoint beHost
+            uri "/api/compaction/run_status?token=ops-test"
+            op "get"
+            check { code, body -> assertEquals(200, code) }
+        }
         // Get FE HTTP address from cluster
         def fe = cluster.getFeByIndex(1)
         def feHost = fe.host + ":" + fe.httpPort
@@ -154,10 +186,13 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // ========== Test Scenario 3: The flag actually took effect ==========
-
-        // Counterpart of the auth-off block's request: with the flag on, the same anonymous
-        // request to /api/show_runtime_info must be rejected.
+        // An operations token works even in compatibility mode, but anonymous access does not.
+        httpTest {
+            endpoint feHost
+            uri "/api/show_runtime_info?token=ops-test"
+            op "get"
+            check { code, body -> checkJsonCode(body, 0) }
+        }
         httpTest {
             endpoint feHost
             uri "/api/show_runtime_info"

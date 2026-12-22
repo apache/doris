@@ -26,16 +26,19 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.InternalHttpsUtils;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.httpv2.HttpTokenManager;
 import org.apache.doris.httpv2.controller.BaseController;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.exception.BadRequestException;
 import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.master.MetaHelper;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import io.netty.handler.codec.http.QueryStringDecoder;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.commons.codec.digest.DigestUtils;
@@ -77,6 +80,7 @@ public class RestBaseController extends BaseController {
     protected static final String TXN_OPERATION_KEY = "txn_operation";
     protected static final String SINGLE_REPLICA_KEY = "single_replica";
     protected static final String FORWARD_MASTER_UT_TEST = "forward_master_ut_test";
+    private static final String OPS_TOKEN_AUTHENTICATED = RestBaseController.class.getName() + ".opsToken";
     private static final String PARAM_LIMIT = "limit";
     private static final String PARAM_OFFSET = "offset";
     private static final Logger LOG = LogManager.getLogger(RestBaseController.class);
@@ -111,6 +115,46 @@ public class RestBaseController extends BaseController {
             // Converted to a stable bad-request response below.
         }
         throw new BadRequestException("Param " + parameterName + " should be a non-negative integer");
+    }
+
+    /**
+     * Returns false only when the caller must run its legacy authentication and privilege checks.
+     * A supplied token is authoritative, including when empty or expired. Never install a synthetic
+     * root identity or forward a node-local credential to another FE.
+     */
+    protected boolean checkOpsToken(HttpServletRequest request) {
+        // getParameter() also consumes form bodies needed intact for legacy forwarding.
+        List<String> tokens;
+        try {
+            tokens = new QueryStringDecoder(Strings.nullToEmpty(request.getQueryString()), false)
+                    .parameters().get("token");
+        } catch (IllegalArgumentException e) {
+            throw new BadRequestException("Invalid query encoding");
+        }
+        if (tokens == null && Config.enable_ops_http_basic_auth) {
+            return false;
+        }
+        if (tokens == null || tokens.size() != 1 || !HttpTokenManager.getInstance().verify(tokens.get(0))) {
+            throw new UnauthorizedException("incorrect token");
+        }
+        ConnectContext.remove();
+        request.setAttribute(OPS_TOKEN_AUTHENTICATED, Boolean.TRUE);
+        return true;
+    }
+
+    protected boolean checkOpsAdmin(HttpServletRequest request, HttpServletResponse response) {
+        if (checkOpsToken(request)) {
+            return true;
+        }
+        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
+        checkGlobalAuth(authInfo.userIdentity, PrivPredicate.ADMIN);
+        return false;
+    }
+
+    private static void requireForwardableCredential(HttpServletRequest request) {
+        if (Boolean.TRUE.equals(request.getAttribute(OPS_TOKEN_AUTHENTICATED))) {
+            throw new BadRequestException("Use the target FE directly with its own http_token");
+        }
     }
 
     public ActionAuthorizationInfo executeCheckPassword(HttpServletRequest request,
@@ -209,6 +253,7 @@ public class RestBaseController extends BaseController {
         if (env.isMaster()) {
             return null;
         }
+        requireForwardableCredential(request);
         env.checkReadyOrThrow();
         return redirectTo(request, new TNetworkAddress(env.getMasterHost(), env.getMasterHttpPort()));
     }
@@ -277,19 +322,21 @@ public class RestBaseController extends BaseController {
     }
 
     public Object redirectToHttps(HttpServletRequest request) {
+        requireForwardableCredential(request);
         String serverName = request.getServerName();
         String uri = request.getRequestURI();
         String query = request.getQueryString();
         query = query == null ? "" : query;
         String newUrl = "https://" + NetUtils.getHostPortInAccessibleFormat(serverName, Config.https_port) + uri + "?"
                 + query;
-        LOG.info("redirect to new url: {}", newUrl);
+        LOG.info("redirect to HTTPS: {}", uri);
         RedirectView redirectView = new RedirectView(newUrl);
         redirectView.setStatusCode(HttpStatus.TEMPORARY_REDIRECT);
         return redirectView;
     }
 
     public Object forwardToMaster(HttpServletRequest request) {
+        requireForwardableCredential(request);
         try {
             return forwardToMaster(request, (Object) getRequestBody(request));
         } catch (Exception e) {
@@ -331,6 +378,7 @@ public class RestBaseController extends BaseController {
     }
 
     protected Object forwardToMaster(HttpServletRequest request, @Nullable Object body, String method) {
+        requireForwardableCredential(request);
         try {
             Env env = Env.getCurrentEnv();
             String redirectUrl = null;

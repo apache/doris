@@ -34,7 +34,7 @@ class ExecEnv;
 enum class DeleteBitmapActionType { COUNT_LOCAL = 1, COUNT_MS = 2, COUNT_AGG_CACHE = 3 };
 
 /// This action is used for viewing the delete bitmap status
-class DeleteBitmapAction : public HttpHandlerWithAuth {
+class DeleteBitmapAction : public OpsHttpHandler {
 public:
     DeleteBitmapAction(DeleteBitmapActionType ctype, ExecEnv* exec_env, BaseStorageEngine& engine,
                        TPrivilegeHier::type hier, TPrivilegeType::type ptype);

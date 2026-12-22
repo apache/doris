@@ -28,7 +28,7 @@ class HttpRequest;
 class ExecEnv;
 class StorageEngine;
 
-class CheckTabletSegmentAction : public HttpHandlerWithAuth {
+class CheckTabletSegmentAction : public OpsHttpHandler {
 public:
     CheckTabletSegmentAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                              TPrivilegeType::type type);

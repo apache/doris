@@ -100,21 +100,17 @@ void ConfigAction::handle_update_config(HttpRequest* req) {
         msg = "Now only support to set a single config once, via 'config_name=new_value', and with "
               "an optional parameter 'persist'.";
     } else {
-        bool need_persist = false;
-        if (req->params()->find(PERSIST_PARAM)->second.compare("true") == 0) {
-            need_persist = true;
-        }
+        const bool need_persist = req->param(PERSIST_PARAM) == "true";
         for (const auto& [key, value] : *req->params()) {
             if (key == PERSIST_PARAM) {
                 continue;
             }
             s = config::set_config(key, value, need_persist);
             if (s.ok()) {
-                LOG(INFO) << "set_config " << key << "=" << value
-                          << " success. persist: " << need_persist;
+                LOG(INFO) << "set_config " << key << " success. persist: " << need_persist;
             } else {
-                LOG(WARNING) << "set_config " << key << "=" << value << " failed";
-                msg = absl::Substitute("set $0=$1 failed, reason: $2.", key, value, s.to_string());
+                LOG(WARNING) << "set_config " << key << " failed";
+                msg = absl::Substitute("set $0 failed, reason: $1.", key, s.to_string());
             }
             std::string status(s.ok() ? "OK" : "BAD");
             rapidjson::Value result;

@@ -66,7 +66,9 @@ public class BackendsAction extends RestBaseController {
 
     @RequestMapping(path = "/api/backends", method = {RequestMethod.GET})
     public Object getBackends(HttpServletRequest request, HttpServletResponse response) {
-        executeCheckPassword(request, response);
+        if (!checkOpsToken(request)) {
+            executeCheckPassword(request, response);
+        }
 
         boolean needAlive = false;
         String isAlive = request.getParameter(IS_ALIVE);

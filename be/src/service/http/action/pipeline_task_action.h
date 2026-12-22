@@ -24,27 +24,27 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class PipelineTaskAction : public HttpHandlerWithAuth {
+class PipelineTaskAction : public OpsHttpHandler {
 public:
-    PipelineTaskAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    PipelineTaskAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~PipelineTaskAction() override = default;
 
     void handle(HttpRequest* req) override;
 };
 
-class LongPipelineTaskAction : public HttpHandlerWithAuth {
+class LongPipelineTaskAction : public OpsHttpHandler {
 public:
-    LongPipelineTaskAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    LongPipelineTaskAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~LongPipelineTaskAction() override = default;
 
     void handle(HttpRequest* req) override;
 };
 
-class QueryPipelineTaskAction : public HttpHandlerWithAuth {
+class QueryPipelineTaskAction : public OpsHttpHandler {
 public:
-    QueryPipelineTaskAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    QueryPipelineTaskAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~QueryPipelineTaskAction() override = default;
 

@@ -28,9 +28,9 @@ namespace doris {
 class HttpRequest;
 class ExecEnv;
 
-class FileCacheAction : public HttpHandlerWithAuth {
+class FileCacheAction : public OpsHttpHandler {
 public:
-    FileCacheAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    FileCacheAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~FileCacheAction() override = default;
 

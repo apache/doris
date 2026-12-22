@@ -32,7 +32,7 @@ class ExecEnv;
 class StorageEngine;
 class HttpRequest;
 
-class RestoreTabletAction : public HttpHandlerWithAuth {
+class RestoreTabletAction : public OpsHttpHandler {
 public:
     RestoreTabletAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                         TPrivilegeType::type type);

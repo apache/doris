@@ -30,7 +30,6 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.QueryStatisticsFormatter;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.mysql.privilege.Auth;
@@ -507,10 +506,12 @@ public class QueryProfileAction extends RestBaseController {
     @RequestMapping(path = "/current_queries", method = RequestMethod.GET)
     public Object currentQueries(HttpServletRequest request, HttpServletResponse response,
             @RequestParam(value = IS_ALL_NODE_PARA, required = false, defaultValue = "true") boolean isAllNode) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        boolean localToken = checkOpsAdmin(request, response);
+        if (localToken && isAllNode && request.getParameter(IS_ALL_NODE_PARA) != null) {
+            return ResponseEntityBuilder.badRequest("Use is_all_node=false with a node-local http_token");
+        }
 
-        if (isAllNode) {
+        if (isAllNode && !localToken) {
             // Get current queries from all FE
             String httpPath = "/rest/v2/manager/query/current_queries";
             Map<String, String> arguments = Maps.newHashMap();
@@ -561,10 +562,12 @@ public class QueryProfileAction extends RestBaseController {
     public Object killQuery(HttpServletRequest request, HttpServletResponse response,
             @PathVariable("query_id") String queryId,
             @RequestParam(value = IS_ALL_NODE_PARA, required = false, defaultValue = "true") boolean isAllNode) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        boolean localToken = checkOpsAdmin(request, response);
+        if (localToken && isAllNode && request.getParameter(IS_ALL_NODE_PARA) != null) {
+            return ResponseEntityBuilder.badRequest("Use is_all_node=false with a node-local http_token");
+        }
 
-        if (isAllNode) {
+        if (isAllNode && !localToken) {
             // Get current queries from all FE
             String httpPath = "/rest/v2/manager/query/kill/" + queryId;
             Map<String, String> arguments = Maps.newHashMap();

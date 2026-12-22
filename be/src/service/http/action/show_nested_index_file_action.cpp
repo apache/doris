@@ -38,7 +38,7 @@ using namespace ErrorCode;
 
 ShowNestedIndexFileAction::ShowNestedIndexFileAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                                      TPrivilegeType::type ptype)
-        : HttpHandlerWithAuth(exec_env, hier, ptype) {}
+        : OpsHttpHandler(exec_env, hier, ptype) {}
 
 // show the nested inverted index file in the tablet
 Status ShowNestedIndexFileAction::_handle_show_nested_index_file(HttpRequest* req,

@@ -52,10 +52,10 @@ class CloudStorageEngine;
 //
 // POST /api/peer_cache?op=reset_cooldown&tablet_id=12345
 //   Reset cooldown state for a tablet.
-class PeerCacheAction : public HttpHandlerWithAuth {
+class PeerCacheAction : public OpsHttpHandler {
 public:
     PeerCacheAction(ExecEnv* exec_env, CloudStorageEngine& engine)
-            : HttpHandlerWithAuth(exec_env), _engine(engine) {}
+            : OpsHttpHandler(exec_env), _engine(engine) {}
 
     ~PeerCacheAction() override = default;
 

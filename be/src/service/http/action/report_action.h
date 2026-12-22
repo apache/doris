@@ -24,7 +24,7 @@ namespace doris {
 
 // use in regression test, just for test.
 
-class ReportAction : public HttpHandlerWithAuth {
+class ReportAction : public OpsHttpHandler {
 public:
     ReportAction(ExecEnv* exec_env, TPrivilegeHier::type hier, TPrivilegeType::type type,
                  const std::string& report_name);

@@ -23,7 +23,7 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class ResetRPCChannelAction : public HttpHandlerWithAuth {
+class ResetRPCChannelAction : public OpsHttpHandler {
 public:
     explicit ResetRPCChannelAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                    TPrivilegeType::type type);

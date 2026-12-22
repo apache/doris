@@ -59,7 +59,7 @@ struct CompactionScoresAccessor {
 };
 
 // topn, sync
-class CompactionScoreAction : public HttpHandlerWithAuth {
+class CompactionScoreAction : public OpsHttpHandler {
 public:
     explicit CompactionScoreAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                    TPrivilegeType::type type, TabletManager* tablet_mgr);

@@ -105,7 +105,9 @@ namespace config {
 // Dir of custom config file
 DECLARE_String(custom_config_dir);
 
-// Operations HTTP token for node-local http_token rotation endpoints.
+// Opt in to password authentication for operations endpoints during migration.
+DECLARE_Bool(enable_ops_http_basic_auth);
+// Node-local operations HTTP token.
 DECLARE_String(http_token);
 
 // Dir of jdbc drivers

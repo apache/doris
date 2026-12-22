@@ -66,7 +66,9 @@ namespace doris::config {
 // Dir of custom config file
 DEFINE_String(custom_config_dir, "${DORIS_HOME}/conf");
 
-// Operations HTTP token for node-local http_token rotation endpoints.
+// Opt in to password authentication for operations endpoints during migration.
+DEFINE_Bool(enable_ops_http_basic_auth, "false");
+// Node-local operations HTTP token.
 DEFINE_String(http_token, "");
 
 // Dir of jdbc drivers

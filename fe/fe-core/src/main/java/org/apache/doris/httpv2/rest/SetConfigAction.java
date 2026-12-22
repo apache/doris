@@ -57,8 +57,7 @@ public class SetConfigAction extends RestBaseController {
 
     @RequestMapping(path = "/api/_set_config", method = RequestMethod.GET)
     protected Object set_config(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         boolean needPersist = false;
         boolean resetPersist = true;
@@ -66,6 +65,7 @@ public class SetConfigAction extends RestBaseController {
         Map<String, String[]> tempConfigs = request.getParameterMap();
         Map<String, String[]> configs = Maps.newHashMap();
         configs.putAll(tempConfigs);
+        configs.remove("token");
         if (configs.containsKey(PERSIST_PARAM)) {
             String[] val = configs.remove(PERSIST_PARAM);
             if (val.length == 1 && val[0].equals("true")) {
@@ -79,6 +79,11 @@ public class SetConfigAction extends RestBaseController {
             }
         }
 
+        return ResponseEntityBuilder.ok(applyConfigs(configs, needPersist, resetPersist));
+    }
+
+    public static SetConfigEntity applyConfigs(Map<String, String[]> configs, boolean needPersist,
+            boolean resetPersist) {
         Map<String, String> setConfigs = Maps.newHashMap();
         List<ErrConfig> errConfigs = Lists.newArrayList();
 
@@ -117,7 +122,7 @@ public class SetConfigAction extends RestBaseController {
             }
         }
 
-        return ResponseEntityBuilder.ok(new SetConfigEntity(setConfigs, errConfigs, persistMsg));
+        return new SetConfigEntity(setConfigs, errConfigs, persistMsg);
     }
 
     @Setter

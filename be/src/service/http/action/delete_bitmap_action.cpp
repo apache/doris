@@ -56,7 +56,7 @@ using namespace ErrorCode;
 DeleteBitmapAction::DeleteBitmapAction(DeleteBitmapActionType ctype, ExecEnv* exec_env,
                                        BaseStorageEngine& engine, TPrivilegeHier::type hier,
                                        TPrivilegeType::type ptype)
-        : HttpHandlerWithAuth(exec_env, hier, ptype),
+        : OpsHttpHandler(exec_env, hier, ptype),
           _engine(engine),
           _delete_bitmap_action_type(ctype) {}
 

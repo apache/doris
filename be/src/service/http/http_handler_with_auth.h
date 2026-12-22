@@ -53,9 +53,22 @@ public:
     }
 
 protected:
+    int check_auth(HttpRequest* req);
+
     ExecEnv* _exec_env;
     TPrivilegeHier::type _hier = TPrivilegeHier::GLOBAL;
     TPrivilegeType::type _type = TPrivilegeType::ADMIN;
+};
+
+// Operational handlers require a node-local token even when enable_all_http_auth is off.
+class OpsHttpHandler : public HttpHandlerWithAuth {
+public:
+    using HttpHandlerWithAuth::HttpHandlerWithAuth;
+    int on_header(HttpRequest* req) final;
+
+protected:
+    // Only operations invoked by FE with the heartbeat credential may opt in.
+    virtual bool accepts_fe_token() const { return false; }
 };
 
 } // namespace doris

@@ -31,7 +31,9 @@ public:
 
     // Verifies `?token=` in on_header before receiving the request body.
     // Returns 0 on success; sends 403 JSON reply and returns -1 on failure.
-    int on_header(HttpRequest* req) override;
+    int on_header(HttpRequest* req) override { return check_http_token(req); }
+
+    static int check_http_token(HttpRequest* req);
 };
 
 } // namespace doris

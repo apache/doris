@@ -210,12 +210,12 @@ static rapidjson::Value jsonfy_tablet_compaction_score(
 
 CompactionScoreAction::CompactionScoreAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                              TPrivilegeType::type type, TabletManager* tablet_mgr)
-        : HttpHandlerWithAuth(exec_env, hier, type),
+        : OpsHttpHandler(exec_env, hier, type),
           _accessor(std::make_unique<LocalCompactionScoreAccessor>(tablet_mgr)) {}
 
 CompactionScoreAction::CompactionScoreAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                              TPrivilegeType::type type, CloudTabletMgr& tablet_mgr)
-        : HttpHandlerWithAuth(exec_env, hier, type),
+        : OpsHttpHandler(exec_env, hier, type),
           _accessor(std::make_unique<CloudCompactionScoresAccessor>(tablet_mgr)) {}
 
 void CompactionScoreAction::handle(HttpRequest* req) {

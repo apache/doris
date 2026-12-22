@@ -18,7 +18,6 @@
 package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.common.Version;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import com.google.common.collect.Maps;
@@ -42,8 +41,7 @@ public class FeVersionInfoAction extends RestBaseController {
 
     @RequestMapping(path = "/api/fe_version_info", method = RequestMethod.GET)
     protected Object profile(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         Map<String, Object> feVersionInfo = Maps.newHashMap();
         feVersionInfo.put("dorisBuildVersionPrefix", Version.DORIS_BUILD_VERSION_PREFIX);

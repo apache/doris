@@ -22,6 +22,8 @@
 
 #include "runtime/cluster_info.h"
 #include "service/http/http_channel.h"
+#include "service/http/http_handler_with_http_token.h"
+#include "service/http/http_headers.h"
 #include "service/http/utils.h"
 #include "util/client_cache.h"
 #include "util/thrift_rpc_helper.h"
@@ -36,19 +38,25 @@ HttpHandlerWithAuth::HttpHandlerWithAuth(ExecEnv* exec_env, TPrivilegeHier::type
                                          TPrivilegeType::type type)
         : _exec_env(exec_env), _hier(hier), _type(type) {}
 
-int HttpHandlerWithAuth::on_header(HttpRequest* req) {
-    //if u return value isn't 0,u should `send_reply`,Avoid requesting links that never return.
-    TCheckAuthRequest auth_request;
-    TCheckAuthResult auth_result;
-    AuthInfo auth_info;
-
-    if (!config::enable_all_http_auth) {
-        return 0;
+int OpsHttpHandler::on_header(HttpRequest* req) {
+    // An explicit token takes precedence. Do not pass credentials to config updates.
+    if (!req->params()->contains("token") && req->header("token").empty()) {
+        const bool internal = !req->header(HttpHeaders::AUTH_TOKEN).empty();
+        if (internal ? accepts_fe_token() : config::enable_ops_http_basic_auth) {
+            return check_auth(req);
+        }
     }
+    int result = HttpHandlerWithHttpToken::check_http_token(req);
+    req->params()->erase("token");
+    return result;
+}
 
-    // When enable_all_http_auth is true, even NONE type APIs require authentication
-    // (enable_all_http_auth means "enable authentication for ALL HTTP APIs")
-    // Note: This overrides the default behavior where NONE type APIs bypass auth
+int HttpHandlerWithAuth::on_header(HttpRequest* req) {
+    return config::enable_all_http_auth ? check_auth(req) : 0;
+}
+
+int HttpHandlerWithAuth::check_auth(HttpRequest* req) {
+    AuthInfo auth_info;
 
     if (!parse_basic_auth(*req, &auth_info)) {
         LOG(WARNING) << "parse basic authorization failed"
@@ -59,23 +67,21 @@ int HttpHandlerWithAuth::on_header(HttpRequest* req) {
         return -1;
     }
 
-    // check auth by token
-    if (auth_info.token != "") {
+    if (!auth_info.token.empty()) {
 #ifdef BE_TEST
-        if (auth_info.token == "valid_token") {
-            return 0;
+        const bool valid = auth_info.token == "valid_token";
 #else
-        if (_exec_env->check_auth_token(auth_info.token)) {
-            return 0;
+        const bool valid = _exec_env->check_auth_token(auth_info.token);
 #endif
-        } else {
-            LOG(WARNING) << "invalid auth token, request: " << req->debug_string();
-            HttpChannel::send_error(req, HttpStatus::BAD_REQUEST);
-            return -1;
+        if (valid) {
+            return 0;
         }
+        LOG(WARNING) << "invalid auth token, request: " << req->debug_string();
+        HttpChannel::send_error(req, HttpStatus::BAD_REQUEST);
+        return -1;
     }
 
-    // check auth by user/password
+    TCheckAuthRequest auth_request;
     auth_request.user = auth_info.user;
     auth_request.passwd = auth_info.passwd;
     auth_request.__set_cluster(auth_info.cluster);
@@ -88,6 +94,7 @@ int HttpHandlerWithAuth::on_header(HttpRequest* req) {
         return -1;
     }
 
+    TCheckAuthResult auth_result;
 #ifndef BE_TEST
     TNetworkAddress master_addr = _exec_env->cluster_info()->master_fe_addr;
     if (master_addr.hostname.empty() || master_addr.port == 0) {
@@ -110,13 +117,9 @@ int HttpHandlerWithAuth::on_header(HttpRequest* req) {
         }
     }
 #else
-    if (auth_request.user == "root" && auth_request.passwd.empty()) {
-        auth_result.status.status_code = TStatusCode::type::OK;
-        auth_result.status.error_msgs.clear();
-    } else {
-        auth_result.status.status_code = TStatusCode::type::ANALYSIS_ERROR;
-        auth_result.status.error_msgs.clear();
-    }
+    auth_result.status.status_code = auth_request.user == "root" && auth_request.passwd.empty()
+                                             ? TStatusCode::type::OK
+                                             : TStatusCode::type::ANALYSIS_ERROR;
 #endif
     Status status(Status::create(auth_result.status));
     if (!status.ok()) {

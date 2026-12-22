@@ -381,6 +381,10 @@ public class Config extends ConfigBase {
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_all_http_auth = true;
 
+    @ConfField(description = "Allow legacy password and existing session authentication on operations HTTP APIs "
+            + "during migration. Does not enable anonymous access or apply to token rotation.")
+    public static boolean enable_ops_http_basic_auth = false;
+
     @ConfField(description = "Whether to enable FE unified TLS configuration. When enabled, protocols not listed in "
             + "tls_excluded_protocols will use TLS implementation.")
     public static boolean enable_tls = false;
@@ -3473,7 +3477,7 @@ public class Config extends ConfigBase {
     public static String deploy_mode = "";
 
     @ConfField(sensitive = true,
-            description = "Operations HTTP token for node-local http_token rotation endpoints.")
+            description = "Node-local token for operations HTTP APIs and token rotation.")
     public static volatile String http_token = "";
 
     // compatibily with elder version.

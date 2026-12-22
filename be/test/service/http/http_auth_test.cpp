@@ -21,12 +21,15 @@
 #include <string>
 
 #include "common/config.h"
+#include "service/http/action/compaction_profile_action.h"
+#include "service/http/action/config_action.h"
 #include "service/http/ev_http_server.h"
 #include "service/http/http_channel.h"
 #include "service/http/http_handler.h"
 #include "service/http/http_handler_with_auth.h"
 #include "service/http/http_headers.h"
 #include "service/http/http_request.h"
+#include "service/http/http_token_manager.h"
 #include "service/http/utils.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
@@ -66,6 +69,54 @@ public:
 
     std::string messages;
 };
+
+static int authenticate_ops(HttpHandler& handler, const char* token, const char* basic,
+                            const char* internal = "") {
+    auto* ev_req = evhttp_request_new(nullptr, nullptr);
+    HttpRequest req(ev_req);
+    if (token != nullptr) {
+        req.params()->emplace("token", token);
+    }
+    req.set_header(HttpHeaders::AUTHORIZATION, basic);
+    req.set_header(HttpHeaders::AUTH_TOKEN, internal);
+    int result = handler.on_header(&req);
+    if (result == 0) {
+        EXPECT_FALSE(req.params()->contains("token"));
+        evhttp_request_free(ev_req);
+    }
+    return result;
+}
+
+static void check_ops_mode(HttpHandler& action, HttpHandler& show, bool compatibility) {
+    test::set_config(config::enable_ops_http_basic_auth, compatibility);
+    const char* root = "Basic cm9vdDo=";
+    EXPECT_EQ(0, authenticate_ops(action, "ops-secret", ""));
+    EXPECT_EQ(compatibility ? 0 : -1, authenticate_ops(action, nullptr, root));
+    EXPECT_EQ(-1, authenticate_ops(action, nullptr, "Basic cm9vdDp4"));
+    EXPECT_EQ(-1, authenticate_ops(action, nullptr, ""));
+    EXPECT_EQ(-1, authenticate_ops(action, "", root));
+    EXPECT_EQ(-1, authenticate_ops(action, "wrong", root));
+    EXPECT_EQ(-1, authenticate_ops(action, nullptr, "", "valid_token"));
+    EXPECT_EQ(0, authenticate_ops(show, nullptr, "", "valid_token"));
+    EXPECT_EQ(-1, authenticate_ops(show, nullptr, "", "wrong"));
+    EXPECT_EQ(0, authenticate_ops(show, "ops-secret", ""));
+}
+
+TEST_F(HttpAuthTest, OpsTokenAndBasicCompatibility) {
+    EXPECT_FALSE(config::enable_ops_http_basic_auth);
+    auto& manager = HttpTokenManager::instance();
+    manager.reset_for_test("ops-secret");
+    Defer restore {[&]() { manager.reset_for_test(config::http_token); }};
+    CompactionProfileAction action(nullptr, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
+    ConfigAction show(SHOW_CONFIG, nullptr);
+    for (bool global_auth : {false, true}) {
+        test::set_config(config::enable_all_http_auth, global_auth);
+        check_ops_mode(action, show, false);
+        check_ops_mode(action, show, true);
+    }
+    manager.reset_for_test("");
+    EXPECT_EQ(-1, authenticate_ops(action, "ops-secret", ""));
+}
 
 TEST_F(HttpAuthTest, disable_auth) {
     EXPECT_FALSE(config::enable_all_http_auth);

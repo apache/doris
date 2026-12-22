@@ -18,7 +18,6 @@
 package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.catalog.Env;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import jakarta.servlet.http.HttpServletRequest;
@@ -39,8 +38,7 @@ public class MetaReplayerCheckAction extends RestBaseController {
 
     @RequestMapping(path = "/api/_meta_replay_state", method = RequestMethod.GET)
     public Object execute(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         Map<String, String> resultMap = Env.getCurrentEnv().getMetaReplayState().getInfo();
 
