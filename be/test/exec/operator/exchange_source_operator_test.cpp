@@ -17,6 +17,8 @@
 
 #include "exec/operator/exchange_source_operator.h"
 
+#include <gen_cpp/data.pb.h>
+#include <gen_cpp/segment_v2.pb.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -24,6 +26,7 @@
 #include <mutex>
 #include <thread>
 
+#include "agent/be_exec_version_manager.h"
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
@@ -1103,6 +1106,40 @@ TEST_F(ExchangeRuntimeFilterTest, MatchingBitDoesNotBypassUntrackedLocalFilter) 
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
     ASSERT_EQ(block.rows(), 1);
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, RemoteQueueOnlySkipsFramesWithAppliedFilter) {
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
+    auto* state = _runtime_states[0].get();
+    ASSERT_TRUE(_local_state->open(state).ok());
+    auto input = ColumnHelper::create_block<DataTypeInt64>({10, 20}, {1, 2});
+    auto unmarked = std::make_unique<PBlock>();
+    size_t raw_bytes = 0;
+    size_t compressed_bytes = 0;
+    int64_t compress_time = 0;
+    ASSERT_TRUE(input.serialize(BeExecVersionManager::get_newest_version(), unmarked.get(),
+                                &raw_bytes, &compressed_bytes, &compress_time,
+                                segment_v2::CompressionTypePB::NO_COMPRESSION)
+                        .ok());
+    ASSERT_FALSE(unmarked->has_applied_runtime_filters());
+    auto marked = std::make_unique<PBlock>(*unmarked);
+    marked->set_applied_runtime_filters(1);
+    auto& receiver = _local_state->stream_recvr;
+    ASSERT_TRUE(receiver->add_block(std::move(marked), 0, 0, 0, nullptr, 0, 0).ok());
+    ASSERT_TRUE(receiver->add_block(std::move(unmarked), 0, 0, 1, nullptr, 0, 0).ok());
+    receiver->remove_sender(0, 0, Status::OK());
+
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    EXPECT_TRUE(ColumnHelper::block_equal(output, input));
+    ASSERT_TRUE(_op->get_block_after_projects(state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ(output.get_by_position(1).column->get_int(0), 2);
+    ASSERT_TRUE(_local_state->close(state).ok());
+    check_already_applied_rows(*_local_state, 2);
 }
 
 TEST_F(ExchangeRuntimeFilterTest, BitForFilterZeroDoesNotSkipFilterOne) {
