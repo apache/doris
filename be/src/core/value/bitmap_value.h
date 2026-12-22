@@ -1192,9 +1192,8 @@ private:
             uint32_t cookie = decode_fixed32_le(reinterpret_cast<const uint8_t*>(portable_buf));
             if (cookie == roaring::internal::SERIAL_COOKIE_NO_RUNCONTAINER) {
                 if (portable_max_bytes < 2 * sizeof(uint32_t) ||
-                    decode_fixed32_le(reinterpret_cast<const uint8_t*>(portable_buf +
-                                                                       sizeof(uint32_t))) >
-                            (1U << 16)) [[unlikely]] {
+                    decode_fixed32_le(reinterpret_cast<const uint8_t*>(
+                            portable_buf + sizeof(uint32_t))) > (1U << 16)) [[unlikely]] {
                     throw std::runtime_error("malformed portable roaring bitmap");
                 }
             }
@@ -2753,8 +2752,7 @@ private:
     // (stored BITMAP columns) keep the historical LOG(ERROR) / INTERNAL_ERROR behavior and
     // skip the strict roaring content checks for compatibility and scan-path cost.
     bool _deserialize(const char* src, size_t* bytes_read = nullptr,
-                      size_t max_bytes = std::numeric_limits<size_t>::max(),
-                      bool bounded = false) {
+                      size_t max_bytes = std::numeric_limits<size_t>::max(), bool bounded = false) {
         reset();
         // Only deserialize(src, size) passes a finite max_bytes. Zero means that caller
         // has an empty buffer, which is a malformed row. Unbounded callers pass SIZE_MAX,
@@ -2886,10 +2884,12 @@ private:
                 // Bounded SET already returns NULL for that pair. A SET_V2 copy of the
                 // same pair must too, instead of keeping a single 7. Stored columns
                 // still deduplicate: deserialize(src) of these bytes stays {7}.
+                // Sort the decoded array in place: addMany does not need the original
+                // order, and a second vector would add 8 bytes per member on every
+                // valid large SET_V2 row.
                 if (bounded) {
-                    std::vector<uint64_t> ordered(values);
-                    std::sort(ordered.begin(), ordered.end());
-                    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+                    std::sort(values.begin(), values.end());
+                    if (std::adjacent_find(values.begin(), values.end()) != values.end()) {
                         return false;
                     }
                 }

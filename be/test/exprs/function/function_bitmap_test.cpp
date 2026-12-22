@@ -468,8 +468,7 @@ TEST(function_bitmap_test, function_bitmap_from_base64_copy_allocation_failure) 
 TEST(function_bitmap_test, function_bitmap_from_base64_map_node_bad_alloc) {
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("Roaring64Map.read.emplace_bad_alloc");
-    Defer cleanup {
-            [] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
+    Defer cleanup {[] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
 
     InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR};
     BitmapValue distinct_keys({1, 65538});
@@ -589,8 +588,8 @@ TEST(function_bitmap_test, function_bitmap_from_base64_empty_block) {
     // Non-nullable empty input column.
     {
         auto input_type = std::make_shared<DataTypeString>();
-        Block block({{ColumnString::create(), input_type, "input"},
-                     {nullptr, result_type, "result"}});
+        Block block(
+                {{ColumnString::create(), input_type, "input"}, {nullptr, result_type, "result"}});
         auto function = SimpleFunctionFactory::instance().get_function(
                 "bitmap_from_base64", {block.get_by_position(0)}, result_type);
         ASSERT_NE(function, nullptr);

@@ -2474,7 +2474,8 @@ TEST(BitmapValueTest, deserialize_with_size_limit_rejects_duplicate_high_key_bef
     const std::string distinct_payload = make_bitmap64_v2(1);
     try {
         static_cast<void>(decoded.deserialize(distinct_payload.data(), distinct_payload.size()));
-        ADD_FAILURE() << "distinct second key must reach read_roaring and report allocation failure";
+        ADD_FAILURE()
+                << "distinct second key must reach read_roaring and report allocation failure";
     } catch (const Exception& e) {
         EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
     }
@@ -2509,6 +2510,20 @@ TEST(BitmapValueTest, deserialize_with_size_limit_set_and_large_set_v2_boundarie
     EXPECT_EQ(decoded.cardinality(), kLargeSize);
     EXPECT_TRUE(decoded.contains(uint64_t(1) << 33));
     EXPECT_TRUE(decoded.contains(uint64_t(32) + (uint64_t(1) << 33)));
+
+    // Unique SET_V2 values need not be sorted. The bounded reader sorts in place
+    // to find duplicates, then addMany still has to keep every member.
+    std::string unsorted_set_v2 = large_set_v2;
+    for (uint32_t i = 0; i < kLargeSize; ++i) {
+        encode_fixed64_le(
+                reinterpret_cast<uint8_t*>(unsorted_set_v2.data() + 5 + i * sizeof(uint64_t)),
+                uint64_t(kLargeSize - 1 - i) + (uint64_t(1) << 33));
+    }
+    BitmapValue unsorted;
+    EXPECT_TRUE(unsorted.deserialize(unsorted_set_v2.data(), unsorted_set_v2.size()));
+    EXPECT_EQ(unsorted.cardinality(), kLargeSize);
+    EXPECT_TRUE(unsorted.contains(uint64_t(1) << 33));
+    EXPECT_TRUE(unsorted.contains(uint64_t(32) + (uint64_t(1) << 33)));
 
     // Truncated by 1 byte must be rejected.
     BitmapValue truncated;
@@ -2674,8 +2689,7 @@ TEST(BitmapValueTest, roaring64map_read_reports_bad_alloc_on_bounded_path) {
 
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("Roaring64Map.read.emplace_bad_alloc");
-    Defer cleanup {
-            [] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
+    Defer cleanup {[] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
 
     const std::vector<std::string> payloads = {b32_payload, b64_payload};
     for (const std::string& payload : payloads) {
@@ -2779,8 +2793,7 @@ TEST(BitmapValueTest, roaring64map_three_arg_read_defaults_strict_for_finite_bou
     // Unbounded one-arg read keeps propagating std::bad_alloc (not MEM_ALLOC_FAILED).
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("Roaring64Map.read.emplace_bad_alloc");
-    Defer cleanup {
-            [] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
+    Defer cleanup {[] { DebugPoints::instance()->remove("Roaring64Map.read.emplace_bad_alloc"); }};
     const std::string ok_payload =
             std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}});
     EXPECT_THROW(static_cast<void>(detail::Roaring64Map::read(ok_payload.data())), std::bad_alloc);
@@ -2863,8 +2876,7 @@ TEST(BitmapValueTest, deserialize_unbounded_keeps_inconsistent_roaring) {
         EXPECT_EQ(stored.to_string(), stored_values);
     };
 
-    check(std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}, {0, {2}}}),
-          "1,2");
+    check(std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {1}}, {0, {2}}}), "1,2");
     check(std::string(1, BitmapTypeCode::BITMAP32) + portable_roaring({{0, {5, 3}}}), "5,3");
 
     const std::string one = portable_roaring({{0, {1}}});
