@@ -17,7 +17,7 @@
 
 
 // K = 0 (extreme-only): an append-only changelog with no outer join selects it automatically, and
-// the state column keeps an empty list plus the current extreme. A retraction breaks the premise
+// the state column keeps the current extreme and its count. Retracting the extreme is unsafe
 // and falls back; that half runs on a merge-on-write table with an explicit K = 0, because a
 // predicate DELETE on a changelog-enabled DUP table cannot produce row-level events.
 suite("test_ivm_agg_minmax_topk_2") {
@@ -83,7 +83,7 @@ suite("test_ivm_agg_minmax_topk_2") {
     order_qt_after_multi_insert """SELECT category, min_score, max_score FROM ivm_topk_2_mv"""
     ivm_hidden_qt("order_state_after_multi_insert", """SELECT * FROM ivm_topk_2_mv""")
 
-    // ---- explicit K = 0 on a merge-on-write table: a retraction must fall back ----
+    // ---- explicit K = 0 on a merge-on-write table: deleting the minimum must fall back ----
     sql """
         CREATE TABLE ivm_topk_2_mow_t (
             id BIGINT NOT NULL,
