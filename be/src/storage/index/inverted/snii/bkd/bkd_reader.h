@@ -19,7 +19,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <vector>
 
@@ -68,19 +67,14 @@ struct BkdQueryScratch {
 class BkdReader {
 public:
     // Validates section extents and the full bkd_index before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
-    // `doc_id_end` is the segment's row count. A query that meets a leaf doc id at or past it
-    // fails with INVERTED_INDEX_FILE_CORRUPTED instead of returning a row the segment does not have.
+    // `doc_id_end` is the indexed column's row count. A query that meets a leaf doc id at or past
+    // it fails with INVERTED_INDEX_FILE_CORRUPTED instead of returning a row that does not exist.
     static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
-    // Reads all of bkd_data, at most 1 MiB at a time, and compares it with `expected`, the container
-    // directory's crc32c, because a flipped leaf byte can still decode to wrong rows. A mismatch
-    // returns INVERTED_INDEX_FILE_CORRUPTED, and a failed read or a status other than OK from
-    // `before_read`, called before each read, is returned as it is. A nonzero `cache_block_size`
-    // keeps every read inside one block of that size, counted from the start of the file, so each
-    // file cache block is read from the copy that a leaf read inside it would use.
-    Status check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read,
-                             uint64_t cache_block_size) const;
+    // Reads all of bkd_data and compares its crc32c with `expected`. A mismatch or a failed read
+    // returns INVERTED_INDEX_FILE_CORRUPTED.
+    Status check_data_crc32c(uint32_t expected) const;
 
     ~BkdReader() = default;
 

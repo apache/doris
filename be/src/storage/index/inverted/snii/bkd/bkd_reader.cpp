@@ -383,23 +383,21 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32
     return Status::OK();
 }
 
-// Streams bkd_data through crc32c in bounded chunks of tracked memory.
-Status BkdReader::check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read,
-                                    uint64_t cache_block_size) const {
+Status BkdReader::check_data_crc32c(uint32_t expected) const {
     constexpr uint64_t kChunkBytes = 1U << 20;
     DorisVector<uint8_t> chunk(static_cast<size_t>(std::min(sections_.data_length, kChunkBytes)));
     uint32_t crc = 0;
-    for (uint64_t done = 0; done < sections_.data_length;) {
-        RETURN_IF_ERROR(before_read());
-        const uint64_t offset = sections_.data_offset + done;
-        uint64_t limit = std::min(sections_.data_length - done, kChunkBytes);
-        if (cache_block_size != 0) {
-            limit = std::min(limit, cache_block_size - offset % cache_block_size);
+    for (uint64_t done = 0; done < sections_.data_length; done += chunk.size()) {
+        chunk.resize(static_cast<size_t>(std::min(sections_.data_length - done, kChunkBytes)));
+        // The unreadable bytes may lie outside the leaves the query needs, so this counts as a
+        // damaged index, which a predicate survives by row by row evaluation.
+        if (const Status status =
+                    file_->read_into(sections_.data_offset + done, chunk.data(), chunk.size());
+            !status.ok()) {
+            return bkd_reader_corrupted(
+                    fmt::format("cannot read bkd_data: {}", status.to_string_no_stack()));
         }
-        const auto length = static_cast<size_t>(limit);
-        RETURN_IF_ERROR(file_->read_into(offset, chunk.data(), length));
-        crc = crc32c_extend(crc, Slice(chunk.data(), length));
-        done += length;
+        crc = crc32c_extend(crc, Slice(chunk.data(), chunk.size()));
     }
     if (crc != expected) {
         return bkd_reader_corrupted("bkd_data does not match its crc32c");

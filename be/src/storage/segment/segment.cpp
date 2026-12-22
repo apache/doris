@@ -1020,7 +1020,8 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
         // placeholder because the publish version is not known when the segment is written.
         if (read_options.version.first == read_options.version.second) {
             *column_reader = std::make_shared<ConstantColumnReader>(
-                    Field::create_field<TYPE_BIGINT>(read_options.version.second), col.type());
+                    Field::create_field<TYPE_BIGINT>(read_options.version.second), col.type(),
+                    num_rows());
             return Status::OK();
         }
         if (!_column_meta_accessor->has_column_uid(col_uid)) {
@@ -1062,7 +1063,7 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
                         read_options.commit_tso.to_string());
             }
             *column_reader = std::make_shared<ConstantColumnReader>(
-                    Field::create_field<TYPE_BIGINT>(end_tso), col.type());
+                    Field::create_field<TYPE_BIGINT>(end_tso), col.type(), num_rows());
             return Status::OK();
         }
         if (!_column_meta_accessor->has_column_uid(col_uid)) {
@@ -1083,8 +1084,8 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
         const auto item_type = col.type() == FieldType::OLAP_FIELD_TYPE_ARRAY
                                        ? col.get_sub_column(0).type()
                                        : FieldType::OLAP_FIELD_TYPE_NONE;
-        *column_reader =
-                std::make_shared<ConstantColumnReader>(std::move(field), col.type(), item_type);
+        *column_reader = std::make_shared<ConstantColumnReader>(std::move(field), col.type(),
+                                                                num_rows(), item_type);
         return Status::OK();
     }
 

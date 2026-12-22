@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "common/factory_creator.h"
@@ -32,12 +34,10 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
-    // `rows_of_segment` comes from the segment footer and bounds the leaf doc ids, so a damaged
-    // index cannot move it.
+    // `num_rows` is the indexed column's own row count, and every doc id in the index is below it.
     SniiBkdIndexReader(const TabletIndex* index_meta,
-                       const std::shared_ptr<IndexFileReader>& index_file_reader,
-                       uint64_t rows_of_segment)
-            : InvertedIndexReader(index_meta, index_file_reader, rows_of_segment) {}
+                       const std::shared_ptr<IndexFileReader>& index_file_reader, uint64_t num_rows)
+            : InvertedIndexReader(index_meta, index_file_reader, num_rows) {}
     ~SniiBkdIndexReader() override = default;
 
     Status new_iterator(std::unique_ptr<IndexIterator>* iterator) override;
@@ -56,21 +56,23 @@ private:
     // Resolves the opened index, from the searcher cache when the query allows
     // it. `uncached` owns the reader when caching is off, `cache_handle` owns it
     // otherwise; either way *searcher points at whichever is alive.
-    // `*bkd_data_checked` tells whether the query relies on the bkd_data check.
     Status _get_searcher(const IndexQueryContextPtr& context,
                          InvertedIndexCacheHandle* cache_handle,
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
-                         const ::doris::snii::bkd::BkdSearcher** searcher, bool* bkd_data_checked);
+                         const ::doris::snii::bkd::BkdSearcher** searcher);
+
+    // Checks bkd_data against its crc32c until it passes once for this reader or for `searcher`,
+    // because a damaged leaf can still decode to wrong rows. Skips a remote file and one above
+    // snii_bkd_data_crc_check_max_bytes.
+    Status _check_bkd_data(const ::doris::snii::bkd::BkdSearcher& searcher);
 
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.
     static Status _encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
                                       const Field& query_value, std::string* out);
 
-    // Shared by the opens of this segment's index, so concurrent opens check bkd_data once and
-    // later opens skip a check that passed, also when the searcher cache is off and every query
-    // opens the index again.
-    ::doris::snii::bkd::BkdDataCheck _bkd_data_check;
+    std::mutex _bkd_data_check_mutex;
+    std::atomic<bool> _bkd_data_passed {false};
 };
 
 } // namespace doris::segment_v2

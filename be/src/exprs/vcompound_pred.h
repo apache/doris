@@ -30,7 +30,6 @@
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
-#include "storage/index/index_query_context.h"
 #include "storage/index/inverted/query/scoring/collection_similarity.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "util/defer_op.h"
@@ -300,7 +299,7 @@ public:
                     !st.ok()) {
                     LOG(ERROR) << "expr:" << child->expr_name()
                                << " evaluate_inverted_index error:" << st.to_string();
-                    if (!child_status_allows_row_fallback(query_context.get(), st)) {
+                    if (!inverted_index_status_allows_row_fallback(st)) {
                         return st;
                     }
                     all_pass = false;
@@ -332,7 +331,7 @@ public:
                     !st.ok()) {
                     LOG(ERROR) << "expr:" << child->expr_name()
                                << " evaluate_inverted_index error:" << st.to_string();
-                    if (!child_status_allows_row_fallback(query_context.get(), st)) {
+                    if (!inverted_index_status_allows_row_fallback(st)) {
                         return st;
                     }
                     all_pass = false;
@@ -592,17 +591,6 @@ public:
     }
 
 private:
-    // Whether an AND or OR evaluates a child row by row after its index read returned `status`. A
-    // child that got the query's cancel reason, such as INVERTED_INDEX_FILE_CORRUPTED after another
-    // index of the query failed, returns it instead, or a scored compound would fail as incomplete
-    // and mark this healthy segment unhealthy.
-    static bool child_status_allows_row_fallback(const segment_v2::IndexQueryContext* query_context,
-                                                 const Status& status) {
-        return inverted_index_status_allows_row_fallback(status) &&
-               (query_context == nullptr ||
-                !segment_v2::is_query_cancel_reason(query_context->runtime_state, status));
-    }
-
     template <typename ExecuteChild>
     Status _execute_raw_compound(size_t num_values, uint8_t* matches,
                                  ExecuteChild&& execute_child) const {
