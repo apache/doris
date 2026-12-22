@@ -34,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "core/column/column_nullable.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
@@ -62,6 +63,7 @@
 #include "format_v2/parquet/reader/variant_column_reader.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_reader.h"
+#include "runtime/thread_context.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
 #include "util/faststring.h"
@@ -1042,7 +1044,8 @@ TEST(ParquetV2NativeDecoderTest, BooleanDictionaryAcrossPagesAndPlainFallback) {
                 FilterMap filter;
                 ASSERT_TRUE(filter.init(selected.data(), selected.size(), false).ok());
                 ColumnSelectVector selection;
-                ASSERT_TRUE(selection.init({6, 0}, 6, nullptr, &filter, 0).ok());
+                const std::array<uint16_t, 2> runs {6, 0};
+                ASSERT_TRUE(selection.init(runs, 6, nullptr, &filter, 0).ok());
                 const auto status = reader.materialize_values(column, *type.get_serde(), context,
                                                               state, selection);
                 ASSERT_TRUE(status.ok()) << status;
@@ -1058,13 +1061,15 @@ TEST(ParquetV2NativeDecoderTest, BooleanDictionaryAcrossPagesAndPlainFallback) {
     }
 }
 
-std::vector<uint8_t> serialize_plain_int32_page(const std::vector<int32_t>& values) {
+std::vector<uint8_t> serialize_plain_int32_page(const std::vector<int32_t>& values,
+                                                int32_t declared_rows = -1) {
     tparquet::PageHeader header;
     header.type = tparquet::PageType::DATA_PAGE;
     header.__set_compressed_page_size(values.size() * sizeof(int32_t));
     header.__set_uncompressed_page_size(values.size() * sizeof(int32_t));
     header.__isset.data_page_header = true;
-    header.data_page_header.__set_num_values(values.size());
+    header.data_page_header.__set_num_values(declared_rows < 0 ? static_cast<int32_t>(values.size())
+                                                               : declared_rows);
     header.data_page_header.__set_encoding(tparquet::Encoding::PLAIN);
     header.data_page_header.__set_definition_level_encoding(tparquet::Encoding::RLE);
     header.data_page_header.__set_repetition_level_encoding(tparquet::Encoding::RLE);
@@ -4188,6 +4193,96 @@ void check_fixed_width_filter_across_pages(bool shifted_index) {
         EXPECT_EQ(row_filter, (IColumn::Filter {0, 1, 1, 1}));
         EXPECT_EQ(projected->get_data(), (ColumnInt32::Container {11, 30, 31}));
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, FilteredPagesCheckCountsBeforeAdvancing) {
+    // The first predicate selected only row five. Row four of this column must
+    // never shift into row five if adjacent page counts happen to cancel out.
+    for (bool malformed : {false, true}) {
+        auto bytes = serialize_plain_int32_page({0, 0, 0, 0}, malformed ? 5 : 4);
+        auto middle = serialize_plain_int32_page({9, 0, 0, 0});
+        auto last = serialize_plain_int32_page({0, 0, 0, 0}, malformed ? 3 : 4);
+        bytes.insert(bytes.end(), middle.begin(), middle.end());
+        bytes.insert(bytes.end(), last.begin(), last.end());
+        tparquet::ColumnChunk chunk;
+        chunk.meta_data.__set_type(tparquet::Type::INT32);
+        chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+        chunk.meta_data.__set_num_values(12);
+        chunk.meta_data.__set_total_compressed_size(bytes.size());
+        chunk.meta_data.__set_data_page_offset(0);
+        chunk.meta_data.__set_encodings({tparquet::Encoding::PLAIN});
+        NativeFieldSchema field;
+        field.physical_type = tparquet::Type::INT32;
+        field.data_type = std::make_shared<DataTypeInt32>();
+        field.parquet_schema.__set_type(tparquet::Type::INT32);
+        field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+        auto ranges = ::doris::RowRanges::create_single(0, 12);
+        auto file = std::make_shared<NativeDecoderMemoryFileReader>(bytes);
+        auto native = std::make_unique<ScalarColumnReader<false, false>>(ranges, 12, chunk, nullptr,
+                                                                         nullptr, nullptr);
+        ASSERT_TRUE(
+                native->init(file, &field, bytes.size(), nullptr, "", ParquetReaderCompat {}, true)
+                        .ok());
+        ParquetColumnSchema schema;
+        schema.name = "value";
+        schema.type = field.data_type;
+        NativeColumnReader reader(schema, schema.type, schema.type, nullptr, {});
+        reader._native_reader = std::move(native);
+        reader._row_group_rows = 12;
+        auto projected = ColumnInt32::create();
+        IColumn::Filter row_filter;
+        int64_t rows = 0;
+        bool used = false;
+        DirectPredicateExecutionKind kind = DirectPredicateExecutionKind::NONE;
+        std::array<uint8_t, 12> mask {};
+        mask[5] = 1;
+        const auto status = reader.read_with_fixed_width_filter(
+                12, mask.data(), false, {create_int32_raw_comparison(0, "gt", TExprOpcode::GT, 0)},
+                0, projected.get(), &row_filter, &rows, &used, &kind);
+        if (malformed) {
+            EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+            EXPECT_TRUE(projected->empty());
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_TRUE(used);
+            EXPECT_EQ(rows, 12);
+            EXPECT_EQ(row_filter, (IColumn::Filter {0}));
+            EXPECT_TRUE(projected->empty());
+        }
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseLeafTracksPhysicalRowsAndNullRuns) {
+    constexpr size_t rows = 65535;
+    std::vector<uint8_t> mask(rows, 0);
+    for (size_t i = 12; i < rows; i += 2048) mask[i] = 1;
+    FilterMap filter;
+    ASSERT_TRUE(filter.init(mask.data(), rows, false).ok());
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "sparse-leaf");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto charged = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    const auto start = charged();
+    {
+        tparquet::ColumnChunk chunk;
+        auto ranges = ::doris::RowRanges::create_single(0, rows);
+        ScalarColumnReader<false, false> reader(ranges, rows, chunk, nullptr, nullptr, nullptr);
+        auto& runs = reader._null_run_lengths;
+        auto& selection = reader._select_vector;
+        const auto before = charged();
+        runs.assign(rows, 1);
+        EXPECT_EQ(charged() - before, runs.capacity() * sizeof(uint16_t));
+        const auto after_runs = charged();
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(selection.init(runs, rows, nullptr, &filter, 0).ok());
+            EXPECT_EQ(selection.num_filtered(), rows - 32);
+            EXPECT_EQ(charged() - after_runs,
+                      selection._data_map.capacity() * sizeof(ColumnSelectVector::DataReadType));
+        }
+    }
+    EXPECT_EQ(charged(), start);
 }
 
 TEST(ParquetV2NativeDecoderTest, FixedWidthFilterSkipsEmptyPageFragments) {

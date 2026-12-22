@@ -2062,8 +2062,6 @@ protected:
     std::shared_ptr<ConditionCacheContext> _condition_cache_ctx;
     std::optional<std::pair<int64_t, int64_t>> _condition_cache_source_range;
     std::shared_ptr<ConditionCacheSplitContext> _condition_cache_split_context;
-    bool _condition_cache_split_participating = false;
-    bool _condition_cache_split_invalid = false;
     bool _condition_cache_initialized = false;
     int64_t _condition_cache_hit_count = 0;
     bool _current_reader_reached_eof = false;

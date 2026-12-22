@@ -4377,12 +4377,14 @@ TEST_F(NewParquetReaderTest, RespectsConfiguredBatchSize) {
 
 TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
     write_condition_cache_parquet_file(_file_path);
-    for (int batch : {257, 512, 4096}) {
+    for (int batch : {257, 512, 1152, 4096}) {
         for (int threshold : {-1, 256, 3590, 4070}) {
             auto bits = std::make_shared<std::vector<bool>>(2, false);
             auto tracker =
                     MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
-            auto fine = FineFilter::create(0, 2, tracker);
+            // Exercise an uncovered prefix and suffix. Both must reach the predicate.
+            const int base = threshold == -1 ? 1 : 0;
+            auto fine = FineFilter::create(base, threshold <= 256 ? 1 : 2, tracker);
             ASSERT_TRUE(fine);
             for (bool hit : {false, true}) {
                 auto io_ctx = std::make_shared<io::IOContext>();
@@ -4409,6 +4411,7 @@ TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
                     Block block = build_file_block(schema);
                     size_t rows = 0;
                     ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    ASSERT_LE(rows, static_cast<size_t>(batch));
                     if (rows) {
                         const auto& c = nullable_nested_column<ColumnInt32>(block, 0);
                         for (size_t i = 0; i < rows; ++i) {
@@ -4425,11 +4428,26 @@ TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
                 auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
                 ASSERT_NE(counter, nullptr);
                 if (batch == 257 && threshold == 256) {
-                    // [256,384) straddles the batch boundary. Rows 257..383 must survive.
-                    EXPECT_EQ(fine->keep[2], 0xff);
+                    // [256,264) straddles the batch boundary. Rows 257..263 must survive.
+                    EXPECT_EQ(fine->keep[32], 0xff);
                     EXPECT_EQ(counter->value(), hit ? 256 : 0);
                 }
-                if (hit && threshold == 4070) EXPECT_GT(counter->value(), 0);
+                // With a 1152-row cap, the last 2048-row range is shorter than two batches.
+                if (hit && batch == 1152 && threshold == 4070) {
+                    auto* batches = profile.get_counter("TotalBatches");
+                    ASSERT_NE(batches, nullptr);
+                    EXPECT_EQ(batches->value(), 1);
+                }
+                if (hit && batch == 512 && (threshold == -1 || threshold == 4070)) {
+                    // All rows in the dense case. Only the final granule in the sparse case.
+                    auto* batches = profile.get_counter("TotalBatches");
+                    ASSERT_NE(batches, nullptr);
+                    EXPECT_EQ(batches->value(), threshold == -1 ? 8 : 1);
+                }
+                if (hit && threshold == 4070) {
+                    // In the last coarse granule only IDs 4071..4095 need a predicate check.
+                    EXPECT_EQ(counter->value(), 2048 - 25);
+                }
                 if (threshold == -1 || (batch == 4096 && threshold == 3590)) {
                     EXPECT_EQ(counter->value(), 0);
                     for (size_t j = 0; j < fine->bytes; ++j) EXPECT_EQ(fine->keep[j], 0xff);

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -55,6 +56,7 @@
 #include "format_v2/parquet/reader/native_column_reader.h"
 #include "format_v2/parquet/reader/row_position_column_reader.h"
 #include "runtime/runtime_state.h"
+#include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -63,15 +65,19 @@ namespace doris::format::parquet {
 namespace detail {
 
 // One writer per complete 2048-row granule. Leave bytes crossing a batch
-// boundary untouched. Each byte covers eight groups of 16 rows.
+// boundary untouched. Each bit represents one physical row.
+constexpr int64_t SPARSE_RATIO = 16;
+
 void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
                        int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
-    constexpr int sparse_ratio = 16;
-    if (selected_rows * sparse_ratio >= rows) return;
+    if (selected_rows * SPARSE_RATIO >= rows) return;
     constexpr int64_t coarse = ConditionCacheContext::GRANULE_SIZE;
     constexpr int64_t width = FineFilter::BYTE_ROWS;
-    const auto first = std::max((group_start + coarse - 1) / coarse * (coarse / width),
-                                (start + width - 1) / width);
+    const auto ceil_div = [](int64_t value, int64_t divisor) {
+        return value / divisor + (value % divisor != 0);
+    };
+    const auto first =
+            std::max(ceil_div(group_start, coarse) * (coarse / width), ceil_div(start, width));
     const auto end = std::min((group_start + group_rows) / coarse * (coarse / width),
                               (start + rows) / width);
     if (first >= end || first < fine.first_byte ||
@@ -82,34 +88,66 @@ void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows
         const auto row = start + selection.get_index(i);
         const auto byte = row / width;
         if (byte >= first && byte < end) {
-            fine.keep[byte - fine.first_byte] |= 1u << (row / FineFilter::ROWS % 8);
+            fine.keep[byte - fine.first_byte] |= 1u << (row % width);
         }
     }
 }
 
-// The bitmap is a prefilter. All present rows still pass through the
-// original predicates. A group outside the cached span always survives.
-uint16_t select_cached_groups(const FineFilter& fine, int64_t first_row, uint16_t count,
-                              SelectionVector* selection) {
-    constexpr int grain = FineFilter::ROWS;
-    // The first and last group may be partial. Missing coverage always keeps candidates.
-    uint16_t kept = 0;
-    for (int pos = 0; pos < count;) {
-        const auto row = first_row + pos;
-        const auto index = row / FineFilter::BYTE_ROWS - fine.first_byte;
-        const auto end = std::min<int64_t>(count, pos + grain - row % grain);
-        if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
-            (fine.keep[index] & (1u << (row / grain % 8)))) {
-            if (kept == pos) {
-                kept = static_cast<uint16_t>(end);
-            } else {
-                for (int i = pos; i < end; ++i)
-                    selection->set_index(kept++, static_cast<uint16_t>(i));
+static const FineFilter* cached_fine_filter(const ConditionCacheContext* ctx) {
+    return ctx && ctx->is_hit ? ctx->fine.get() : nullptr;
+}
+
+// FineFilter covers whole coarse granules, so every word is complete.
+constexpr int64_t WORD_BYTES = sizeof(uint64_t);
+constexpr int64_t WORD_ROWS = FineFilter::BYTE_ROWS * WORD_BYTES;
+static_assert(ConditionCacheContext::GRANULE_SIZE % WORD_ROWS == 0);
+
+// Join only consecutive sparse batches. A zero result lets the caller skip
+// the first empty batch without asking any column to decode a mixed span.
+static int64_t cached_batch_rows(const FineFilter& fine, int64_t first_row, int64_t remaining,
+                                 int64_t batch) {
+    const int64_t limit =
+            std::min<int64_t>({remaining, 8 * batch, std::numeric_limits<uint16_t>::max()});
+    if (limit <= batch) return batch;
+    for (int64_t start = 0; start < limit; start += batch) {
+        const int64_t end = std::min(start + batch, limit);
+        int64_t kept = 0;
+        for (int64_t pos = start; pos < end;) {
+            const auto row = first_row + pos;
+            const auto index = row / WORD_ROWS - fine.first_byte / WORD_BYTES;
+            if (index < 0 || std::cmp_greater_equal(index, fine.bytes / WORD_BYTES)) {
+                return std::max(batch, start);
             }
+            const auto offset = row % WORD_ROWS;
+            const auto length = std::min(WORD_ROWS - offset, end - pos);
+            const auto word = decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
+            kept += std::popcount((word >> offset) & (UINT64_MAX >> (WORD_ROWS - length)));
+            if (kept * SPARSE_RATIO >= batch) return std::max(batch, start);
+            pos += length;
         }
-        pos = static_cast<int>(end);
+        if (!kept) return start;
     }
-    return kept;
+    return limit;
+}
+
+// Uncovered words keep every row. Clip both ends to the current physical
+// batch before translating file bits into batch-local selection indices.
+static uint16_t select_cached_rows(const FineFilter& fine, int64_t first_row, uint16_t count,
+                                   SelectionVector* selection) {
+    int64_t index = first_row / WORD_ROWS - fine.first_byte / WORD_BYTES;
+    int64_t offset = first_row % WORD_ROWS;
+    size_t kept = 0;
+    for (int64_t pos = 0; pos < count; ++index) {
+        const auto length = std::min(WORD_ROWS - offset, count - pos);
+        const auto word = index < 0 || std::cmp_greater_equal(index, fine.bytes / WORD_BYTES)
+                                  ? UINT64_MAX
+                                  : decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
+        const auto mask = (word >> offset) & (UINT64_MAX >> (WORD_ROWS - length));
+        kept = selection->append_mask(kept, pos, mask);
+        pos += length;
+        offset = 0;
+    }
+    return static_cast<uint16_t>(kept);
 }
 
 std::vector<size_t> order_adaptive_predicates(
@@ -1904,9 +1942,6 @@ Status ParquetScanScheduler::skip_current_row_group_rows(int64_t rows) {
     if (rows == 0) {
         return Status::OK();
     }
-    if (_scan_profile.range_gap_skipped_rows != nullptr) {
-        COUNTER_UPDATE(_scan_profile.range_gap_skipped_rows, rows);
-    }
     for (const auto& column_reader : _current_predicate_columns | std::views::values) {
         RETURN_IF_ERROR(column_reader->skip(rows));
     }
@@ -3006,10 +3041,9 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
-    if (_condition_cache_ctx && _condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+    if (const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get())) {
         const auto start = _current_row_group_first_row + _current_row_group_rows_read;
-        *selected_rows = detail::select_cached_groups(*_condition_cache_ctx->fine, start,
-                                                      *selected_rows, selection);
+        *selected_rows = detail::select_cached_rows(*fine, start, *selected_rows, selection);
         update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
                                    batch_rows - *selected_rows);
         if (*selected_rows == 0) {
@@ -3420,8 +3454,9 @@ Status ParquetScanScheduler::read_next_batch(
 
         if (_current_row_group_rows_read < current_range.start) {
             // Skip filtered rows according to row group level pruning.
-            RETURN_IF_ERROR(skip_current_row_group_rows(current_range.start -
-                                                        _current_row_group_rows_read));
+            const int64_t gap = current_range.start - _current_row_group_rows_read;
+            update_counter_if_not_null(_scan_profile.range_gap_skipped_rows, gap);
+            RETURN_IF_ERROR(skip_current_row_group_rows(gap));
         }
         DORIS_CHECK(_current_row_group_rows_read == current_range.start + _current_range_rows_read);
         const int64_t remaining_rows = current_range.length - _current_range_rows_read;
@@ -3434,10 +3469,32 @@ Status ParquetScanScheduler::read_next_batch(
 
         const int64_t row_cap = append_row_id_ranges ? _batch_size - static_cast<int64_t>(*rows)
                                                      : predicate_batch_rows;
-        const int64_t batch_rows = std::min<int64_t>(row_cap, remaining_rows);
-        const int64_t physical_rows_read = batch_rows;
         const int64_t batch_first_file_row =
                 _current_row_group_first_row + _current_row_group_rows_read;
+        int64_t batch_rows = std::min(row_cap, remaining_rows);
+        // The non-lazy path returns before applying the bitmap in read_filter_columns().
+        const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
+        if (fine && row_cap == _batch_size && !_pending_request && !_active_request->row_ids &&
+            !_active_request->conjuncts.empty() && _active_request->delete_conjuncts.empty() &&
+            _active_request->count_star_placeholder_columns.empty() &&
+            predicate_conjunct_schedule(*_active_request).supports_lazy_materialization) {
+            const auto span = detail::cached_batch_rows(*fine, batch_first_file_row, remaining_rows,
+                                                        batch_rows);
+            if (span == 0) {
+                RETURN_IF_ERROR(skip_current_row_group_rows(batch_rows));
+                _current_range_rows_read += batch_rows;
+                _raw_rows_read += batch_rows;
+                update_counter_if_not_null(_scan_profile.raw_rows_read, batch_rows);
+                update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
+                                           batch_rows);
+                if (!_current_non_predicate_columns.empty()) {
+                    update_counter_if_not_null(_scan_profile.lazy_read_filtered_rows, batch_rows);
+                }
+                continue;
+            }
+            batch_rows = span;
+        }
+        const int64_t physical_rows_read = batch_rows;
         size_t batch_output_rows = 0;
         RETURN_IF_ERROR(read_current_row_group_batch(file_context, file_schema, batch_rows,
                                                      *_active_request, batch_first_file_row,

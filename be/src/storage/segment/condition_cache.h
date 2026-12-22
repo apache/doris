@@ -22,13 +22,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <roaring/roaring.hh>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -47,8 +48,8 @@ namespace doris {
 // Optional source-local Parquet hint. A set bit means "must check", including
 // every unknown or partial range. The coarse result remains authoritative.
 struct FineFilter {
-    static constexpr int ROWS = 16;
-    static constexpr int BYTE_ROWS = ROWS * 8;
+    static constexpr int BYTE_ROWS = 8;                  // One bit per file row.
+    static constexpr size_t MAX_BYTES = 2 * 1024 * 1024; // 8192 coarse granules per source.
     int64_t first_byte;
     size_t bytes;
     std::unique_ptr<uint8_t[]> keep;
@@ -81,15 +82,24 @@ struct ConditionCacheContext {
 };
 
 // Coordinates condition-cache MISS results produced by row-group children of one BE-local source
-// split. The entry is published only after every child contributes the same source-level key.
+// split. An empty parent key prevents publication when the source was not cacheable.
 struct ConditionCacheSplitContext {
-    explicit ConditionCacheSplitContext(size_t child_count) : remaining_children(child_count) {}
+    explicit ConditionCacheSplitContext(size_t child_count, std::string key = {})
+            : remaining_children(child_count), parent_key(std::move(key)) {}
+
+    // Existing borrowers retain their buffer until they finish. Stop lending it
+    // as soon as this source can no longer publish a complete miss.
+    void invalidate() {
+        std::shared_ptr<FineFilter> discarded;
+        std::lock_guard guard(lock);
+        valid = false;
+        discarded = std::move(fine);
+    }
 
     std::mutex lock;
     size_t remaining_children = 0;
     bool valid = true;
-    bool cache_hit_seen = false;
-    std::optional<std::string> encoded_key;
+    const std::string parent_key;
     int64_t base_granule = 0;
     std::vector<bool> merged_filter_result;
     std::shared_ptr<FineFilter> fine;
@@ -152,6 +162,8 @@ public:
         int64_t start_offset = 0;
         int64_t size = 0;
         uint8_t format_version = 0;
+        // Publication policy only. Pending and ready readers share the encoded key.
+        bool may_have_fine = true;
 
         [[nodiscard]] std::string encode() const {
             std::string key = path;
@@ -193,6 +205,14 @@ public:
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
                 int64_t base_granule = 0, std::shared_ptr<FineFilter> fine = nullptr);
 
+    // Skip even the temporary builder when the hint alone would exceed its budget.
+    // Publication rechecks the complete entry against the current capacity.
+    bool can_build_fine(size_t count) {
+        constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
+        return count > 0 && count <= FineFilter::MAX_BYTES / width &&
+               count <= fine_entry_limit() / width;
+    }
+
     // Publishers may run in parallel. Only a resize needs exclusive access.
     int64_t adjust_capacity_weighted(double weight) override {
         std::lock_guard guard(_resize_guard);
@@ -205,6 +225,9 @@ public:
     }
 
 private:
+    size_t fine_entry_limit() { return get_capacity() / _shards / 4; }
+
+    std::array<std::mutex, 64> _publish_locks;
     std::shared_mutex _resize_guard;
     const uint32_t _shards;
 };
