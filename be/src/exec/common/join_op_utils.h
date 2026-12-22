@@ -18,7 +18,7 @@
 #pragma once
 
 // Lightweight join-op level types split out of join_utils.h so that
-// exec/pipeline/dependency.h (which holds JoinOpVariants / AsofIndexVariant
+// exec/pipeline/shared_state.h (which holds JoinOpVariants / AsofIndexVariant
 // members by value) does not have to see the hash-table machinery.
 // Everything here depends only on thrift enums and std containers.
 

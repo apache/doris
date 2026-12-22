@@ -95,6 +95,7 @@
 #include "exec/operator/union_source_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/shared_state.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_profile.h"
@@ -677,17 +678,16 @@ Status PipelineXSinkLocalState<SharedState>::init(RuntimeState* state, LocalSink
             ADD_TIMER(_common_profile, profile::PENDING_FINISH_DEPENDENCY);
     constexpr auto is_fake_shared = std::is_same_v<SharedState, FakeSharedState>;
     if constexpr (!is_fake_shared) {
-        if (info.shared_state_map.find(_parent->dests_id().front()) !=
-            info.shared_state_map.end()) {
+        if (auto it = info.shared_state_map.find(_parent->dests_id().front());
+            it != info.shared_state_map.end()) {
+            const auto& [shared_state, dependencies] = it->second;
+            _shared_state = shared_state->template cast<SharedState>();
             if constexpr (std::is_same_v<LocalExchangeSharedState, SharedState>) {
-                DCHECK(info.shared_state_map.at(_parent->dests_id().front()).second.size() == 1);
+                DCHECK_EQ(dependencies.size(), 1);
+                _dependency = dependencies.front().get();
+            } else {
+                _dependency = dependencies[info.task_idx].get();
             }
-            _dependency = info.shared_state_map.at(_parent->dests_id().front())
-                                  .second[std::is_same_v<LocalExchangeSharedState, SharedState>
-                                                  ? 0
-                                                  : info.task_idx]
-                                  .get();
-            _shared_state = _dependency->shared_state()->template cast<SharedState>();
         } else {
             if constexpr (std::is_same_v<LocalExchangeSharedState, SharedState>) {
                 DCHECK(false);

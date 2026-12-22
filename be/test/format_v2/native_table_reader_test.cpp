@@ -129,40 +129,40 @@ std::vector<int32_t> native_reader_projection_ids(
 }
 
 TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
     target.children.push_back({.index = 1});
-    target.children.push_back({.index = 2, .project_all_children = false});
+    target.children.push_back({.index = 2, .mode = ProjectionMode::PARTIAL});
     target.children.back().children.push_back({.index = 20});
 
-    LocalColumnIndex source {.index = 10, .project_all_children = false};
-    source.children.push_back({.index = 2, .project_all_children = false});
+    LocalColumnIndex source {.index = 10, .mode = ProjectionMode::PARTIAL};
+    source.children.push_back({.index = 2, .mode = ProjectionMode::PARTIAL});
     source.children.back().children.push_back({.index = 21});
     source.children.push_back({.index = 3});
 
     ASSERT_TRUE(merge_local_column_index(&target, source).ok());
-    ASSERT_FALSE(target.project_all_children);
+    ASSERT_FALSE(target.is_full());
     ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), native_reader_projection_ids(target.children));
-    ASSERT_FALSE(target.children[1].project_all_children);
+    ASSERT_FALSE(target.children[1].is_full());
     ASSERT_EQ(std::vector<int32_t>({20, 21}),
               native_reader_projection_ids(target.children[1].children));
-    ASSERT_TRUE(target.children[2].project_all_children);
+    ASSERT_TRUE(target.children[2].is_full());
 
     LocalColumnIndex full_source {.index = 10};
     full_source.children.push_back({.index = 4});
     full_source.children.back().timestamp_is_adjusted_to_utc = true;
     ASSERT_TRUE(merge_local_column_index(&target, full_source).ok());
-    ASSERT_TRUE(target.project_all_children);
+    ASSERT_TRUE(target.is_full());
     // The full projection makes selection-only children redundant, but child 4 carries semantics.
     ASSERT_EQ(std::vector<int32_t>({4}), native_reader_projection_ids(target.children));
     ASSERT_TRUE(target.children.back().timestamp_is_adjusted_to_utc.has_value());
     EXPECT_TRUE(*target.children.back().timestamp_is_adjusted_to_utc);
 
     LocalColumnIndex full_target {.index = 10};
-    LocalColumnIndex semantic_source {.index = 10, .project_all_children = false};
+    LocalColumnIndex semantic_source {.index = 10, .mode = ProjectionMode::PARTIAL};
     semantic_source.children.push_back({.index = 5});
     semantic_source.children.back().timestamp_is_adjusted_to_utc = false;
     ASSERT_TRUE(merge_local_column_index(&full_target, semantic_source).ok());
-    ASSERT_TRUE(full_target.project_all_children);
+    ASSERT_TRUE(full_target.is_full());
     ASSERT_EQ(std::vector<int32_t>({5}), native_reader_projection_ids(full_target.children));
     ASSERT_TRUE(full_target.children[0].timestamp_is_adjusted_to_utc.has_value());
     EXPECT_FALSE(*full_target.children[0].timestamp_is_adjusted_to_utc);
@@ -176,7 +176,7 @@ TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates)
 // reader would decode a TIMESTAMP_LTZ as a plain DATETIMEV2, disagreeing with the file block
 // column the table reader built from the same table format's schema.
 TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
     target.children.push_back({.index = 1});
     target.children.push_back({.index = 2});
     target.children.back().timestamp_is_adjusted_to_utc = true;
@@ -188,7 +188,7 @@ TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull
     full_source.children.back().timestamp_is_adjusted_to_utc = false;
 
     ASSERT_TRUE(merge_local_column_index(&target, full_source).ok());
-    EXPECT_TRUE(target.project_all_children);
+    EXPECT_TRUE(target.is_full());
     // Child 1 selected nothing beyond what the full projection already takes, so it goes; the two
     // that name a semantic stay.
     ASSERT_EQ(std::vector<int32_t>({2, 3}), native_reader_projection_ids(target.children));
@@ -201,14 +201,14 @@ TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull
 // The same rule one level down: a child kept only because something below it names a semantic must
 // keep the path to it, and nothing else.
 TEST(LocalColumnIndexTest, MergeKeepsOnlyThePathToANestedTimestampSemantic) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
-    target.children.push_back({.index = 1, .project_all_children = false});
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
+    target.children.push_back({.index = 1, .mode = ProjectionMode::PARTIAL});
     target.children.back().children.push_back({.index = 11});
     target.children.back().children.push_back({.index = 12});
     target.children.back().children.back().timestamp_is_adjusted_to_utc = true;
 
     ASSERT_TRUE(merge_local_column_index(&target, LocalColumnIndex {.index = 10}).ok());
-    EXPECT_TRUE(target.project_all_children);
+    EXPECT_TRUE(target.is_full());
     ASSERT_EQ(std::vector<int32_t>({1}), native_reader_projection_ids(target.children));
     ASSERT_EQ(std::vector<int32_t>({12}),
               native_reader_projection_ids(target.children[0].children));
@@ -217,13 +217,13 @@ TEST(LocalColumnIndexTest, MergeKeepsOnlyThePathToANestedTimestampSemantic) {
 }
 
 TEST(LocalColumnIndexTest, FindsProjectedChildren) {
-    LocalColumnIndex projection {.index = 10, .project_all_children = false};
+    LocalColumnIndex projection {.index = 10, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
     projection.children.push_back({.index = 2});
 
     EXPECT_TRUE(is_full_projection(nullptr));
     EXPECT_FALSE(is_full_projection(&projection));
-    EXPECT_TRUE(is_partial_projection(&projection));
+    EXPECT_TRUE(is_pruned_projection(&projection));
     ASSERT_NE(find_child_projection(&projection, 2), nullptr);
     EXPECT_EQ(find_child_projection(&projection, 2)->local_id(), 2);
     EXPECT_EQ(find_child_projection(&projection, 3), nullptr);
@@ -254,7 +254,7 @@ TEST(LocalColumnIndexTest, ProjectColumnDefinitionMatchesChildrenByLocalId) {
             a_child,
             b_child,
     };
-    LocalColumnIndex projection {.index = 5, .project_all_children = false};
+    LocalColumnIndex projection {.index = 5, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
 
     ColumnDefinition projected_field;
@@ -291,7 +291,7 @@ TEST(LocalColumnIndexTest, ProjectColumnDefinitionKeepsFileChildOrder) {
             std::make_shared<DataTypeStruct>(DataTypes {int_type, string_type}, Strings {"a", "b"});
     field.children = {a_child, b_child};
 
-    LocalColumnIndex projection {.index = 5, .project_all_children = false};
+    LocalColumnIndex projection {.index = 5, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
     projection.children.push_back({.index = 0});
 
@@ -7740,6 +7740,64 @@ TEST(NativeTableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault)
 
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);
+}
+
+TEST(NativeTableReaderTest, PrunesRowGroupBesidePresenceOnlyStruct) {
+    const doris::test::ScopedTempDirectory dir("table_reader_test");
+    const auto path = (dir.path() / "presence.parquet").string();
+    const auto ids = build_int32_array({1, 2, 42, 43});
+    // Only the last parent is null. The predicate skips the first two rows as one group.
+    const auto parents = arrow::StructArray::Make(
+            {ids}, {arrow::field("old", arrow::int32(), false)}, arrow::Buffer::FromString("\x07"));
+    ASSERT_TRUE(parents.ok()) << parents.status();
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), false),
+                                 arrow::field("s", (*parents)->type(), true)});
+    auto table = arrow::Table::Make(schema, {ids, *parents});
+    auto out = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(out.ok()) << out.status();
+    PARQUET_THROW_NOT_OK(
+            ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *out, 2));
+    ASSERT_TRUE((*out)->Close().ok());
+
+    const auto number = std::make_shared<DataTypeInt32>();
+    auto added = make_table_column(2, "added", number);
+    added.default_expr = VExprContext::create_shared(
+            VLiteral::create_shared(added.type, Field::create_field<TYPE_INT>(7)));
+    auto parent = make_table_column(
+            1, "s", std::make_shared<DataTypeStruct>(DataTypes {added.type}, Strings {"added"}));
+    parent.children = {added};
+    std::vector<ColumnDefinition> columns {make_table_column(0, "id", number), parent};
+    set_name_identifiers(&columns);
+    RuntimeProfile profile("presence");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    NativeTableReader reader;
+    const auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 40));
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {predicate},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    ASSERT_TRUE(reader.prepare_split(build_split_options(path)).ok());
+    Block block = build_table_block(columns);
+    bool eos = false;
+    const auto status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 2);
+    expect_int32_column_values(*block.get_by_position(0).column, {42, 43});
+    const auto& result = block.get_by_position(1).get_nullable_column();
+    EXPECT_FALSE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+    const auto& tuple = assert_cast<const ColumnStruct&>(result.get_nested_column());
+    const auto& child = assert_cast<const ColumnNullable&>(tuple.get_column(0));
+    EXPECT_FALSE(child.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(child.get_nested_column()).get_element(0), 7);
+    ASSERT_TRUE(reader.close().ok());
+    const auto* pruned = profile.get_counter("RowGroupsFilteredByMinMax");
+    ASSERT_NE(pruned, nullptr);
+    EXPECT_EQ(pruned->value(), 1);
 }
 
 TEST(NativeTableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) {

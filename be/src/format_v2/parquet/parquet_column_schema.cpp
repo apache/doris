@@ -314,7 +314,7 @@ Status apply_variant_schema_override(const NativeFieldSchema& native_schema,
         return Status::InvalidArgument("Variant schema override local id {} does not match {}",
                                        override.local_id(), field->local_id);
     }
-    if (override.project_all_children) {
+    if (override.is_full()) {
         if (field->kind == ParquetColumnSchemaKind::VARIANT) {
             return Status::OK();
         }

@@ -38,6 +38,7 @@
 #include "exec/operator/operator_helper.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
+#include "exec/pipeline/shared_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_agg_fn_evaluator.h"
 #include "testutil/mock/mock_descriptors.h"
@@ -271,7 +272,6 @@ struct BucketedAggOperatorTest : public testing::Test {
         for (int i = 0; i < NUM_INSTANCES; ++i) {
             auto sink_dep = std::make_shared<Dependency>(SOURCE_OPERATOR_ID, 0,
                                                          "BUCKETED_AGG_SINK_DEPENDENCY");
-            sink_dep->set_shared_state(shared_state.get());
             shared_state->sink_deps.push_back(sink_dep);
         }
         shared_state->create_source_dependencies(NUM_INSTANCES, SOURCE_OPERATOR_ID, 0,

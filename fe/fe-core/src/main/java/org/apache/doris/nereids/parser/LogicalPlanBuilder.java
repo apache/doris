@@ -63,11 +63,11 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
 import org.apache.doris.dictionary.LayoutType;
 import org.apache.doris.info.TableRefInfo;
-import org.apache.doris.info.TableValuedFunctionRefInfo;
 import org.apache.doris.job.common.IntervalUnit;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
@@ -124,6 +124,7 @@ import org.apache.doris.nereids.DorisParser.AlterTableClauseContext;
 import org.apache.doris.nereids.DorisParser.AlterTableContext;
 import org.apache.doris.nereids.DorisParser.AlterTableDropRollupContext;
 import org.apache.doris.nereids.DorisParser.AlterViewContext;
+import org.apache.doris.nereids.DorisParser.AlterViewDialectContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadGroupContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadPolicyContext;
 import org.apache.doris.nereids.DorisParser.ArithmeticBinaryContext;
@@ -678,6 +679,7 @@ import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterViewDialectCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeDatabaseCommand;
@@ -2266,6 +2268,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ctx.cols == null ? Lists.newArrayList() : visitSimpleColumnDefs(ctx.cols));
         }
         return new AlterViewCommand(info);
+    }
+
+    @Override
+    public LogicalPlan visitAlterViewDialect(AlterViewDialectContext ctx) {
+        List<String> nameParts = visitMultipartIdentifier(ctx.name);
+        if (nameParts.size() > 3) {
+            throw new AnalysisException("nameParts in alter view should be [ctl.][db.]tbl");
+        }
+        return new AlterViewDialectCommand(new TableNameInfo(nameParts),
+                ctx.operation.getType() == DorisParser.ADD
+                        ? ConnectorViewDialectChange.Operation.ADD : ConnectorViewDialectChange.Operation.MODIFY,
+                getOriginSql(ctx.query()));
     }
 
     @Override
@@ -9166,13 +9180,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         String alias = visitTableAlias(ctx.tableAlias());
         Map<String, String> params = visitPropertyItemList(ctx.properties);
 
-        TableValuedFunctionRefInfo tableValuedFunctionRefInfo = null;
-        try {
-            tableValuedFunctionRefInfo = new TableValuedFunctionRefInfo(tvfName, alias, params);
-        } catch (org.apache.doris.common.AnalysisException e) {
-            throw new AnalysisException(e.getDetailMessage());
-        }
-        return new DescribeCommand(tableValuedFunctionRefInfo);
+        return new DescribeCommand(tvfName, alias, params);
     }
 
     @Override

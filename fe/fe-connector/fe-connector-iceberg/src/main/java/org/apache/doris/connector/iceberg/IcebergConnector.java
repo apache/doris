@@ -931,6 +931,13 @@ public class IcebergConnector implements Connector {
         if (catalogProps.viewDialectModeEnabled()) {
             capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
         }
+        // SUPPORTS_VIEW_DIALECT_WRITE: ALTER VIEW ... ADD/MODIFY DIALECT, only for an HMS catalog in dialect mode,
+        // whose commit compares the view's metadata location (see IcebergViewDialectWriter). Decided from the catalog's
+        // properties alone, so a catalog whose Hive configuration disables Iceberg's metastore lock declares it too,
+        // and the write itself refuses that catalog (IcebergConnectorMetadata.alterViewDialect).
+        if (catalogProps.viewDialectWritesEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE);
+        }
         return capabilities;
     }
 
