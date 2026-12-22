@@ -34,13 +34,25 @@ suite("test_mod") {
         SELECT * from test_mod order by 1;
     """
 
-    qt_pmod_bigint_bounds """
-        SELECT pmod(k1, 9223372036854775807), pmod(-k1, -9223372036854775808)
-        FROM test_mod WHERE k1 = 1 ORDER BY 1;
+    sql "set enable_fold_constant_by_be = true"
+    def foldedBounds = """
+        SELECT pmod(1, 9223372036854775807), pmod(-1, -9223372036854775808)
     """
+    qt_pmod_bigint_bounds foldedBounds
+    // Keep both 1 and 5 so constant propagation cannot replace the input column.
+    check_sqls_result_equal("""
+        SELECT pmod(k1, 9223372036854775807), pmod(-k1, -9223372036854775808)
+        FROM test_mod WHERE k1 > 0 ORDER BY k1
+    """, """
+        ${foldedBounds}
+        UNION ALL
+        SELECT pmod(5, 9223372036854775807), pmod(-5, -9223372036854775808)
+        ORDER BY 1
+    """)
+    sql "set enable_fold_constant_by_be = false"
 
     qt_nullable_double_mod """
-        SELECT k1, mod(x, 2.0), pmod(x, -2.0), mod(x, y), pmod(x, y)
+        SELECT k1, mod(x, CAST(2.0 AS DOUBLE)), pmod(x, -2.0), mod(x, y), pmod(x, y)
         FROM (
             SELECT k1, CAST(IF(k1 = 1, NULL, IF(k1 < 0, -5.5, 5.5)) AS DOUBLE) AS x,
                    CAST(IF(k1 = 5, 0, -2 * k3) AS DOUBLE) AS y

@@ -258,6 +258,36 @@ TEST(function_arithmetic_test, mod_and_pmod_null_payload_and_zero_divisor_test) 
         return func->execute(fn_utils.get_fn_ctx(), out_block, {0, 1}, 2, out_block.rows());
     };
 
+    // Exercise FLOAT through the factory. The raw fmod kernels never see a nullable column.
+    {
+        auto type = std::make_shared<DataTypeFloat32>();
+        auto nullable = make_nullable(type);
+        auto values = ColumnHelper::create_column<DataTypeFloat32>(
+                {5.5f, std::numeric_limits<float>::quiet_NaN()});
+        ColumnPtr left =
+                ColumnNullable::create(values, ColumnHelper::create_column<DataTypeUInt8>({0, 1}));
+        ColumnPtr right =
+                ColumnConst::create(ColumnHelper::create_column<DataTypeFloat32>({2.0f}), 2);
+        Block block;
+        ASSERT_TRUE(run_binary("fmod", left, nullable, right, type, nullable, block).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        const auto& data = assert_cast<const ColumnFloat32&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_FLOAT_EQ(data[0], 1.5f);
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_FLOAT_EQ(data[1], 0.0f);
+        EXPECT_TRUE(std::isnan(assert_cast<const ColumnFloat32&>(*values).get_data()[1]));
+
+        ColumnPtr zero = ColumnConst::create(ColumnFloat32::create(1, 0.0f), 2);
+        ASSERT_TRUE(run_binary("mod", left, nullable, zero, type, nullable, block).ok());
+        const auto& zeros = assert_cast<const ColumnNullable&>(*block.get_by_position(2).column);
+        EXPECT_TRUE(zeros.only_null());
+        const auto& out = assert_cast<const ColumnFloat32&>(zeros.get_nested_column()).get_data();
+        EXPECT_FLOAT_EQ(out[0], 0.0f);
+        EXPECT_FLOAT_EQ(out[1], 0.0f);
+        EXPECT_TRUE(std::isnan(assert_cast<const ColumnFloat32&>(*values).get_data()[1]));
+    }
+
     for (const std::string func_name : {"mod", "pmod"}) {
         // Masked INT64_MIN under NULL with constant divisor -1 must not fail FPE check, and
         // shared input storage must remain untouched.
@@ -540,6 +570,33 @@ static Status run_int_div(ColumnPtr left_col, DataTypePtr left_type, ColumnPtr r
     out_block.insert({nullptr, nullable_int64_type, "result"});
     FunctionUtils fn_utils(nullable_int64_type, {left_type, right_type}, false);
     return func->execute(fn_utils.get_fn_ctx(), out_block, {0, 1}, 2, out_block.rows());
+}
+
+TEST(function_arithmetic_test, int_divide_two_constants_test) {
+    auto nullable = make_nullable(std::make_shared<DataTypeInt64>());
+    auto constant = [](int64_t value, uint8_t is_null = 0) -> ColumnPtr {
+        return ColumnConst::create(
+                ColumnHelper::create_nullable_column<DataTypeInt64>({value}, {is_null}), 4096);
+    };
+    auto check = [&](ColumnPtr a, ColumnPtr b, bool is_null, int64_t quotient) {
+        Block block;
+        ASSERT_TRUE(run_int_div(a, nullable, b, nullable, block).ok());
+        const auto& result = block.get_by_position(2).column;
+        ASSERT_TRUE(is_column_const(*result));
+        EXPECT_EQ(result->size(), 4096);
+        const auto& value = assert_cast<const ColumnConst&>(*result).get_data_column();
+        ASSERT_EQ(value.size(), 1);
+        EXPECT_EQ(value.is_null_at(0), is_null);
+        EXPECT_EQ(assert_cast<const ColumnNullable&>(value).get_nested_column().get_int(0),
+                  quotient);
+    };
+    const auto min = std::numeric_limits<int64_t>::min();
+    ASSERT_NO_FATAL_FAILURE(check(constant(42), constant(7), false, 6));
+    ASSERT_NO_FATAL_FAILURE(check(constant(-15), constant(7), false, -2));
+    ASSERT_NO_FATAL_FAILURE(check(constant(42), constant(0), true, 0));
+    ASSERT_NO_FATAL_FAILURE(check(constant(min), constant(-1), true, 0));
+    ASSERT_NO_FATAL_FAILURE(check(constant(min, 1), constant(-1), true, 0));
+    ASSERT_NO_FATAL_FAILURE(check(constant(42), constant(7, 1), true, 0));
 }
 
 TEST(function_arithmetic_test, int_divide_constant_divisor_test) {

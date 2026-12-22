@@ -23,6 +23,7 @@
 #include <limits>
 #include <utility>
 
+#include "core/column/column_const.h"
 #include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -57,8 +58,8 @@ public:
     bool use_default_implementation_for_nulls() const override { return false; }
 
     // Keep DIV and its parents out of fragment-open evaluation in unused IF branches.
-    // The execution wrapper can still evaluate two constant arguments on one row.
-    bool is_use_default_implementation_for_constants() const override { return false; }
+    // Handle two constants below without building a temporary block for every batch.
+    bool use_default_implementation_for_constants() const override { return false; }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
@@ -78,9 +79,17 @@ public:
 
         const auto a = View::create(left.column);
         const auto b = View::create(right.column);
-        if (b.is_const) {
-            // The default constant wrapper handles the two-constant case.
-            DCHECK(!a.is_const);
+        if (a.is_const && b.is_const) {
+            // A constant is stored in one row. Guard both invalid divisions before evaluating it.
+            const Arg x = a.value_at(0);
+            const Arg y = b.value_at(0);
+            const bool is_null = y == 0 || (y == -1 && x == std::numeric_limits<Arg>::min());
+            const Arg quotient = is_null ? Arg {} : x / y;
+            auto value = ColumnNullable::create(ColumnType::create(1, quotient),
+                                                ColumnUInt8::create(1, is_null));
+            block.replace_by_position(result,
+                                      ColumnConst::create(std::move(value), input_rows_count));
+        } else if (b.is_const) {
             block.replace_by_position(result,
                                       vector_constant(left, a, b.value_at(0), lhs.has_null));
         } else {

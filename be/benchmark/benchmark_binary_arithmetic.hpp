@@ -30,6 +30,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -263,6 +264,73 @@ void run_nullable_scalar(benchmark::State& state, const char* name, Block& block
     }
     state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
 }
+
+// Keep a second reference as a scan block would. Compare a clean batch with one
+// NULL in 4096 rows, where copying the whole input costs the most per NULL.
+ColumnPtr sparse_bench_input(ColumnPtr values, bool one_null) {
+    auto mask = ColumnUInt8::create(kBinaryArithmeticRows, 0);
+    if (one_null) {
+        mask->get_data()[kBinaryArithmeticRows / 2] = 1;
+    }
+    return ColumnNullable::create(std::move(values), std::move(mask));
+}
+
+void BM_shared_format_number(benchmark::State& state) {
+    const auto input = sparse_bench_input(make_double_bench_column(0x6006), state.range(0));
+    Block block;
+    block.insert({input, make_nullable(std::make_shared<DataTypeFloat64>()), "x"});
+    run_nullable_scalar(state, "format_number", block,
+                        make_nullable(std::make_shared<DataTypeString>()));
+}
+
+void BM_shared_months_between(benchmark::State& state) {
+    auto type = make_nullable(std::make_shared<DataTypeDateV2>());
+    auto make_date = [&] {
+        return sparse_bench_input(
+                ColumnDateV2::create(kBinaryArithmeticRows, ColumnDateV2::default_value()),
+                state.range(0));
+    };
+    const auto lhs = make_date();
+    const auto rhs = make_date();
+    const auto round =
+            sparse_bench_input(ColumnUInt8::create(kBinaryArithmeticRows, 1), state.range(0));
+    Block block;
+    block.insert({lhs, type, "lhs"});
+    block.insert({rhs, type, "rhs"});
+    block.insert({round, make_nullable(std::make_shared<DataTypeBool>()), "round_off"});
+    run_nullable_scalar(state, "months_between", block,
+                        make_nullable(std::make_shared<DataTypeFloat64>()));
+}
+
+void BM_shared_float_mod(benchmark::State& state) {
+    auto type = std::make_shared<DataTypeFloat32>();
+    auto nullable = make_nullable(type);
+    const auto left =
+            sparse_bench_input(ColumnFloat32::create(kBinaryArithmeticRows, 5.5f), state.range(0));
+    BinaryArithmeticRunner runner(
+            "fmod", left, nullable,
+            ColumnConst::create(ColumnFloat32::create(1, 2.0f), kBinaryArithmeticRows), type,
+            nullable);
+    for ([[maybe_unused]] auto _ : state) {
+        runner.run_once(kBinaryArithmeticRows);
+    }
+    state.SetItemsProcessed(state.iterations() * kBinaryArithmeticRows);
+}
+
+void BM_two_constant_div(benchmark::State& state) {
+    auto type = std::make_shared<DataTypeInt64>();
+    Block block;
+    block.insert(
+            {ColumnConst::create(ColumnInt64::create(1, 42), kBinaryArithmeticRows), type, "a"});
+    block.insert(
+            {ColumnConst::create(ColumnInt64::create(1, 7), kBinaryArithmeticRows), type, "b"});
+    run_nullable_scalar(state, "int_divide", block, make_nullable(type));
+}
+
+BENCHMARK(BM_shared_format_number)->Arg(0)->Arg(1);
+BENCHMARK(BM_shared_months_between)->Arg(0)->Arg(1);
+BENCHMARK(BM_shared_float_mod)->Arg(0)->Arg(1);
+BENCHMARK(BM_two_constant_div);
 
 // Keep concatenation cheap to isolate the cost of checking five nullable arguments.
 void BM_nullable_export_set(benchmark::State& state) {

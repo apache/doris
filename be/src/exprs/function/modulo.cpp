@@ -58,7 +58,7 @@ template <typename Impl>
 class FunctionMod : public IFunction {
     static constexpr bool result_is_decimal = Impl::result_is_decimal;
     static constexpr bool handles_nulls =
-            is_int(Impl::DataTypeA::PType) || Impl::DataTypeA::PType == TYPE_DOUBLE;
+            is_int(Impl::DataTypeA::PType) || is_float_or_double(Impl::DataTypeA::PType);
 
 public:
     static constexpr auto name = Impl::name;
@@ -71,7 +71,7 @@ public:
 
     bool use_default_implementation_for_nulls() const override { return !handles_nulls; }
 
-    // FLOAT and decimal kernels still require sanitized input.
+    // Only decimal kernels still require sanitized input.
     bool need_replace_null_data_to_default() const override { return !handles_nulls; }
 
     size_t get_number_of_arguments() const override { return 2; }
@@ -418,6 +418,11 @@ struct ModNumericImpl {
             const auto& mask = *a.null_map;
             if constexpr (DataTypeA::PType == TYPE_DOUBLE) {
                 Impl::apply_masked(a.data.get_data(), divisor, out.data(), mask.data(), size);
+            } else if constexpr (DataTypeA::PType == TYPE_FLOAT) {
+                // A masked NaN must produce a hidden zero even when the divisor is NaN.
+                for (size_t i = 0; i < size; ++i) {
+                    out[i] = mask[i] ? 0.0f : Impl::apply_nonzero(a.data[i], divisor);
+                }
             } else {
                 for (size_t i = 0; i < size; ++i) {
                     out[i] = Impl::apply_nonzero(mask[i] ? ArgA {} : a.data[i], divisor);

@@ -2281,15 +2281,19 @@ TEST(VTimestampFunctionsTest, months_between_null_payload_test) {
                 assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
         EXPECT_FALSE(res.is_null_at(0));
         EXPECT_DOUBLE_EQ(res_data[0], 1.0);
+        // Substituting 1970-01-01 for only the masked date preserves the other operand.
         EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_DOUBLE_EQ(res_data[1], -600.0);
         EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_DOUBLE_EQ(res_data[2], 600.0);
         EXPECT_TRUE(res.is_null_at(3));
         // The hidden true flag must become false. Whole months would hide rounding.
         EXPECT_NEAR(res_data[3], 2.0 + 14.0 / 31.0, 1e-12);
         EXPECT_TRUE(res.is_null_at(4));
+        EXPECT_DOUBLE_EQ(res_data[4], 0.0);
         EXPECT_FALSE(res.is_null_at(5));
         EXPECT_NEAR(res_data[5], 2.0 + 14.0 / 31.0, 1e-12);
-        // Shared nested input column must be preserved via COW.
+        // The shared date column still contains the original invalid month.
         EXPECT_EQ(assert_cast<const ColumnDateV2&>(*date1_nested).get_data()[1].month(), 15);
     }
 

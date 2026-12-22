@@ -4613,8 +4613,7 @@ TEST(function_string_test, function_format_number_null_payload_test) {
         return func->execute(nullptr, block, {0}, 1, block.rows());
     };
 
-    // Mixed NULL batch replaces masked doubles with 0.0 before formatting (avoiding 287-byte
-    // formatting of masked 1e300) and preserves shared input storage via COW.
+    // Format a masked value as 0.0 without modifying the shared input containing 1e300.
     {
         auto nested = ColumnHelper::create_column<DataTypeFloat64>({1000.0, 1e300, -1239.0, 0.0});
         ColumnPtr input_col = ColumnNullable::create(
@@ -4638,7 +4637,19 @@ TEST(function_string_test, function_format_number_null_payload_test) {
         EXPECT_DOUBLE_EQ(assert_cast<const ColumnFloat64&>(*nested).get_data()[1], 1e300);
     }
 
-    // All-NULL constant and non-const batches.
+    // A nullable batch can have no NULLs. Keep the nullable result on the clean path.
+    {
+        Block block;
+        block.insert(
+                {ColumnHelper::create_nullable_column<DataTypeFloat64>({1000.0, 1239.0}, {0, 0}),
+                 nullable_double_type, "x"});
+        ASSERT_TRUE(run_format_number(block, nullable_string_type).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_FALSE(res.has_null());
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).to_string(), "1.24K");
+    }
+
+    // All-NULL constant.
     {
         Block block;
         block.insert(
