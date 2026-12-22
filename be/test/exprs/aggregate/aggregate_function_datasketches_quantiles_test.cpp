@@ -126,6 +126,33 @@ TEST_F(DataSketchesQuantilesTest, EmptyAndReset) {
     EXPECT_FALSE(result(place));
 }
 
+TEST_F(DataSketchesQuantilesTest, RestoreFirstPartialInPlace) {
+    AggregateFunctionGuard dst(fn.get());
+    AggregateFunctionGuard src(fn.get());
+    AggregateFunctionGuard scratch(fn.get());
+    auto merge_partial = [&] {
+        fn->reset(scratch.data());
+        const auto bytes = serialize(src.data());
+        BufferReadable reader(StringRef(bytes.data(), bytes.size()));
+        fn->deserialize_and_merge(dst.data(), scratch.data(), reader, arena);
+        EXPECT_FALSE(reader.has_remaining());
+    };
+
+    merge_partial();
+    EXPECT_FALSE(result(dst.data()));
+    add(src.data(), image(128, 4), 0.5, "EXCLUSIVE");
+    merge_partial();
+    // Only the destination should own the first sketch.
+    EXPECT_FALSE(result(scratch.data()));
+    EXPECT_EQ(result(dst.data()), 3);
+    fn->reset(src.data());
+    merge_partial();
+    EXPECT_EQ(result(dst.data()), 3);
+    add(src.data(), image(64, 4, 5), 0.5, "EXCLUSIVE");
+    merge_partial();
+    EXPECT_EQ(result(dst.data()), 5);
+}
+
 TEST_F(DataSketchesQuantilesTest, MixedPrecisionAcrossExchange) {
     const auto small = image(2, 2);
     const auto large = image(128, 256, 3);
@@ -246,6 +273,11 @@ TEST_F(DataSketchesQuantilesTest, RejectMismatchedParameters) {
     add(place, image(128, 4));
     add(partial.data(), image(2, 1), 0.5, "EXCLUSIVE");
     EXPECT_THROW(fn->merge(place, partial.data(), arena), Exception);
+    AggregateFunctionGuard scratch(fn.get());
+    const auto bytes = serialize(partial.data());
+    BufferReadable reader(StringRef(bytes.data(), bytes.size()));
+    EXPECT_THROW(fn->deserialize_and_merge(place, scratch.data(), reader, arena), Exception);
+    EXPECT_EQ(result(place), 2);
     fn->reset(partial.data());
     add(partial.data(), image(2, 1), 0.9);
     EXPECT_THROW(fn->merge(place, partial.data(), arena), Exception);

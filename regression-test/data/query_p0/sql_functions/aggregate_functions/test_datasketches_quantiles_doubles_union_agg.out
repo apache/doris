@@ -46,3 +46,6 @@
 -- !mixed_k --
 1	1000
 
+-- !weighted_mixed_k --
+10	1000	10
+

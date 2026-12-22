@@ -296,6 +296,16 @@ public:
         state.inclusive = flags & INCLUSIVE;
     }
 
+    void deserialize_and_merge(AggregateDataPtr __restrict place, AggregateDataPtr __restrict rhs,
+                               BufferReadable& buf, Arena& arena) const override {
+        // Restore the first partial in place instead of copying its sketch from a temporary state.
+        if (!data(place).sketch) {
+            deserialize(place, buf, arena);
+            return;
+        }
+        IAggregateFunctionDataHelper::deserialize_and_merge(place, rhs, buf, arena);
+    }
+
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
         const auto& state = data(place);
         if (!state.sketch) {

@@ -114,6 +114,17 @@ suite("test_datasketches_quantiles_doubles_union_agg") {
         FROM (SELECT unhex('${compressed}') sk UNION ALL SELECT unhex('${compact512}')) t
     """
 
+    // Two retained 10s of weight 4 outweigh three exact 1000s of weight 1.
+    // Ignoring weights would give a median of 1000. The three exact items fit below 2*k.
+    def eightTens = "02030818020000000800000000000000" + ten * 4
+    def threeThousands = header + "0300000000000000" + thousand * 5
+    qt_weighted_mixed_k """
+        SELECT /*+ SET_VAR(agg_phase=2) */ ds_quantiles_doubles_estimate(sk, 0.5),
+               ds_quantiles_doubles_estimate(sk, 0.75),
+               ds_quantiles_doubles_estimate(sk, 0.5, 'EXCLUSIVE')
+        FROM (SELECT unhex('${eightTens}') sk UNION ALL SELECT unhex('${threeThousands}')) t
+    """
+
     def expectFailure = { statement, reason ->
         test {
             sql statement
