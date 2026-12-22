@@ -365,7 +365,9 @@ public class NodeAction extends RestBaseController {
             try {
                 headers = ImmutableMap.of(AUTH_TOKEN_HEADER, backendAuthToken());
             } catch (UserException exception) {
-                return ResponseEntityBuilder.serviceUnavailable("Cannot acquire backend authentication token");
+                LOG.warn("Failed to acquire the cluster token for the BE configuration fan-out", exception);
+                return ResponseEntityBuilder.serviceUnavailable(
+                        "Cannot read backend configuration: the master FE is unreachable.");
             }
 
             List<Pair<String, Integer>> hostPorts = requestedClusterNodes(requestBody, getBeList(), "BE");
@@ -1090,8 +1092,7 @@ public class NodeAction extends RestBaseController {
             try {
                 String response = HttpUtils.doPost(url,
                         ImmutableMap.of(AUTH_TOKEN_HEADER, clusterToken), null);
-                JsonObject jsonObject = JsonParser.parseString(response).getAsJsonArray()
-                        .get(0).getAsJsonObject();
+                JsonObject jsonObject = JsonParser.parseString(response).getAsJsonObject();
                 String status = jsonObject.get("status").getAsString();
                 if (!status.equals("OK")) {
                     addFailedConfig(configName, configValue, NetUtils
