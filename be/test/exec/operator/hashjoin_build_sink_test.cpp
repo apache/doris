@@ -928,8 +928,9 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofUnseenNullableDirectHeads) {
     sink->_asof_build_side_expr = std::make_shared<VExprContext>(
             VSlotRef::create_shared(1, 1, -1, std::make_shared<DataTypeDateTimeV2>(), "t"));
 
-    // After skipping the NULL payloads, a single computed outlier can widen
-    // the direct range from one to 8,000,001. Do not execute the expression here.
+    // A real NULL caps the direct directory even if the final expression produces
+    // a far-away key. Only the known non-NULL row and the pending row need entries.
+    sink->_is_null_safe_eq_join = {false};
     constexpr size_t rows = 40000;
     std::vector<int32_t> keys(rows, 0);
     std::vector<uint8_t> nulls(rows, 1);
@@ -941,9 +942,20 @@ TEST_F(HashJoinBuildSinkTest, ReserveAsofUnseenNullableDirectHeads) {
     auto pending = ColumnHelper::create_block<DataTypeInt32>({108000000});
     const auto reserve =
             sink->get_asof_reserve_mem_size(prefix, rows + 1, std::array {0}, &bounds, &pending);
-    const size_t heads = hash_join_table_calc_bucket_size(rows + 2) + 2;
-    EXPECT_GE(reserve + heads * sizeof(uint32_t), 8000004U * sizeof(uint32_t));
+    EXPECT_EQ(reserve, estimate_asof_index_bytes<uint64_t>(2, 2, false, rows + 1));
     EXPECT_EQ(std::get<PrimaryKeyBounds<UInt32>>(bounds).scanned_rows, rows);
+
+    // A NULL confined to the mock row does not cap the range. The same unseen
+    // expression can now select 8,000,001 keys without being evaluated here.
+    std::fill(keys.begin() + 1, keys.end(), 100000000);
+    std::fill(nulls.begin() + 1, nulls.end(), 0);
+    MutableBlock unmasked(Block {
+            {ColumnHelper::create_nullable_column<DataTypeInt32>(keys, nulls), key_type, "k"}});
+    const auto unmasked_reserve =
+            sink->get_asof_reserve_mem_size(unmasked, rows + 1, std::array {0}, nullptr, &pending);
+    const size_t heads = hash_join_table_calc_bucket_size(rows + 2) + 2;
+    EXPECT_GE(unmasked_reserve + heads * sizeof(uint32_t), 8000004U * sizeof(uint32_t));
+
     // A computed first batch has no prefix to consult.
     MutableBlock no_prefix;
     auto first = ColumnHelper::create_block<DataTypeInt32>({100000000, 108000000});
