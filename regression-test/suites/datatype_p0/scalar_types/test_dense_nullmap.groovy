@@ -181,6 +181,19 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
         """
         sql "INSERT INTO test_dense_nullmap_decimal VALUES (1, 12.34, -1234567890.12), (2, NULL, 0.01)"
+        sql "DROP TABLE IF EXISTS test_dense_nullmap_scalars"
+        sql """
+            CREATE TABLE test_dense_nullmap_scalars (
+                id INT NOT NULL, ip4 IPV4 NULL, ip6 IPV6 NOT NULL, u UUID NULL, ts TIMESTAMPTZ(3) NULL
+            ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "storage_format" = "V3")
+        """
+        sql """
+            INSERT INTO test_dense_nullmap_scalars VALUES
+                (1, '192.0.2.23', '2001:db8::7', '00112233-4455-6677-8899-aabbccddeeff',
+                 '2024-01-02 03:04:05.123 +02:00'),
+                (2, NULL, '::1', NULL, NULL)
+        """
         sql "DROP TABLE IF EXISTS test_dense_nullmap_objects"
         sql """
             CREATE TABLE test_dense_nullmap_objects (
@@ -309,21 +322,25 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
 
         // One ordinal entry pointing at a checksummed data page. Only the footer
         // is needed: a physical scan must validate metadata without decoding values.
-        def checkedPage = { int type, int tag, int value ->
-            byte[] bytes = [8, type, 16, 0, 58, 8, 8, 0, 16, 1, 24, 0, tag, value] as byte[]
+        def checkedPage = { int type, List typedFooter ->
+            byte[] bytes = ([8, type, 16, 0] + typedFooter) as byte[]
             def buffer = java.nio.ByteBuffer.allocate(bytes.length + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
             buffer.put(bytes).putInt(bytes.length)
             def crc = new java.util.zip.CRC32C()
             crc.update(buffer.array(), 0, buffer.position())
             return buffer.putInt((int) crc.value).array()
         }
-        def offsetPage = { int tail -> checkedPage(1, 32, tail) } // next_array_item_ordinal
         // All length-delimited fields below fit in one byte.
         def field = { int tag, List bytes -> [tag, bytes.size()] + bytes }
+        def dataFooter = { int tag, int value -> field(0x3a, [8, 0, 16, 1, 24, 0, tag, value]) }
+        def offsetPage = { int tail -> checkedPage(1, dataFooter(32, tail)) } // next_array_item_ordinal
         def oneRow = { List column -> [8, 1] + field(0x12, column) + [0x18, 1] }
         def emptyPage = offsetPage(0)
-        def pointer = field(0x0a, [8, 0, 16, emptyPage.length])
-        def ordinal = field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, 1])))
+        def ordinalFor = { byte[] page ->
+            def pointer = field(0x0a, [8, 0, 16, page.length])
+            field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, 1])))
+        }
+        def ordinal = ordinalFor(emptyPage)
         def emptyInt = field(0x52, [0x18, 5, 0x28, 6, 0x38, 1, 0x58, 0])
         def noCompression = [0x30, 2]
         def offsetStream = field(0x52, [0x18, 8, 0x28, 6, 0x58, 1] + noCompression + ordinal)
@@ -343,10 +360,32 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         // wrapper (10), but the wrapper also permits compact fallback pages.
         def legacy = scalar + noCompression + [0x38, 1]
         def wrapped = [0x18, 5, 0x28, 10, 0x38, 1, 0xf0, 1, 6] + noCompression + ordinal
-        inspectFooter(oneRow(legacy), "Dense NULL page", checkedPage(1, 40, 1), scan)
-        inspectFooter(oneRow(wrapped), "Dense NULL page", checkedPage(3, 40, 1), scan)
-        def compact = inspectFooter(oneRow(wrapped), null, checkedPage(1, 40, 0), scan)
+        inspectFooter(oneRow(legacy), "Dense NULL page", checkedPage(1, dataFooter(40, 1)), scan)
+        inspectFooter(oneRow(wrapped), "invalid data page", checkedPage(3, dataFooter(40, 1)), scan)
+        def compactPage = checkedPage(1, dataFooter(40, 0))
+        def compact = inspectFooter(oneRow(wrapped), null, compactPage, scan)
         assertTrue(compact.contains("dense_null_pages=0"), compact)
+
+        // Wrapped VARCHAR (17) with DICT (5). Both pointers have valid CRCs, so
+        // the inspector must distinguish page roles without reading any values.
+        def adaptiveDict = [0x18, 17, 0x28, 10, 0x38, 1, 0xf0, 1, 5] + noCompression
+        def dictionary = { int codec -> checkedPage(3, field(0x4a, [8, codec])) }
+        def checkDict = { byte[] data, byte[] dict, String reason ->
+            def ref = field(0x4a, [8, data.length, 16, dict.length])
+            byte[] prefix = (data.toList() + dict.toList()) as byte[]
+            inspectFooter(oneRow(adaptiveDict + ordinalFor(data) + ref), reason, prefix, scan)
+        }
+        inspectFooter(oneRow(adaptiveDict + ordinal), "missing dictionary page", compactPage, scan)
+        inspectFooter(oneRow([0x18, 17, 0x28, 5] + noCompression + ordinal), null, compactPage, scan)
+        checkDict(dictionary(2), dictionary(2), "invalid data page")
+        checkDict(checkedPage(1, []), dictionary(2), "invalid data page")
+        for (def invalid in [compactPage, checkedPage(3, []), checkedPage(3, field(0x4a, [])),
+                             dictionary(3), dictionary(5)]) { // PREFIX and DICT cannot supply words
+            checkDict(compactPage, invalid, "invalid dictionary page")
+        }
+        for (def codec in [2, 8, 9]) { // PLAIN, PLAIN_V2, PLAIN_V3
+            checkDict(compactPage, dictionary(codec), null)
+        }
         inspectFooter(oneRow(scalar), "unknown compression type", emptyPage, scan)
         inspectFooter(oneRow(scalar + noCompression + field(0x42, [8, 0])),
                       "invalid column index type", emptyPage, scan)
@@ -436,6 +475,20 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         for (def expected in ["[0] 12.34", "[1] NULL", "[0] -1234567890.12", "[1] 0.01"]) {
             assertTrue(values.readLines().any { it.trim() == expected }, values)
         }
+
+        def scalars = segmentFiles("test_dense_nullmap_scalars")
+        assertEquals(1, scalars.size())
+        def scalarScan = dump(scalars[0], scan)
+        assertTrue(scalarScan.contains("Version: 2") && scalarScan.contains("Columns Checked: 5"), scalarScan)
+        for (def type in ["IPV4", "IPV6", "UUID", "TIMESTAMPTZ"]) {
+            assertTrue(scalarScan.contains("type=" + type + ","), scalarScan)
+        }
+        def scalarRows = dump(scalars[0], ["--rows=-1"]).readLines().collect { it.trim() }
+        assertEquals(["[0] 1", "[0] 192.0.2.23", "[0] 2001:db8::7",
+                      "[0] 00112233-4455-6677-8899-aabbccddeeff", "[0] 2024-01-02 01:04:05.123+00:00"],
+                     scalarRows.findAll { it.startsWith("[0] ") })
+        assertEquals(["[1] 2", "[1] NULL", "[1] ::1", "[1] NULL", "[1] NULL"],
+                     scalarRows.findAll { it.startsWith("[1] ") })
 
         def objects = segmentFiles("test_dense_nullmap_objects")
         assertEquals(1, objects.size())

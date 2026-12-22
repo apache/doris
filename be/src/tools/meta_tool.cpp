@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <cctz/time_zone.h>
 #include <crc32c/crc32c.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
@@ -429,6 +430,14 @@ std::string get_field_type_string(doris::FieldType type) {
         return "DATETIMEV2";
     case doris::FieldType::OLAP_FIELD_TYPE_TIMESTAMP_NS:
         return "TIMESTAMP_NS";
+    case doris::FieldType::OLAP_FIELD_TYPE_TIMESTAMPTZ:
+        return "TIMESTAMPTZ";
+    case doris::FieldType::OLAP_FIELD_TYPE_IPV4:
+        return "IPV4";
+    case doris::FieldType::OLAP_FIELD_TYPE_IPV6:
+        return "IPV6";
+    case doris::FieldType::OLAP_FIELD_TYPE_UUID:
+        return "UUID";
     case doris::FieldType::OLAP_FIELD_TYPE_BOOL:
         return "BOOLEAN";
     case doris::FieldType::OLAP_FIELD_TYPE_STRUCT:
@@ -615,12 +624,22 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
                     data_type.to_string(column, row, DataTypeSerDe::get_default_format_options());
             return format_binary_value(StringRef(bytes));
         }
+        case FieldType::OLAP_FIELD_TYPE_TIMESTAMPTZ: {
+            // The standalone inspector has no session time zone. Render the stored instant in UTC.
+            const auto utc = cctz::utc_time_zone();
+            auto options = DataTypeSerDe::get_default_format_options();
+            options.timezone = &utc;
+            return data_type.to_string(column, row, options);
+        }
+        case FieldType::OLAP_FIELD_TYPE_IPV4:
+        case FieldType::OLAP_FIELD_TYPE_IPV6:
+        case FieldType::OLAP_FIELD_TYPE_UUID:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL64:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL128I:
         case FieldType::OLAP_FIELD_TYPE_DECIMAL256:
-            // The column holds a scaled integer of the declared width, not always Int128.
+            // Use the logical type, including the declared width and scale for decimals.
             return data_type.to_string(column, row, DataTypeSerDe::get_default_format_options());
         default:
             return "<unsupported type>";
@@ -645,7 +664,9 @@ struct PageChecksumScanResult {
     bool checksum_ok = false;
     bool footer_size_ok = false;
     bool footer_ok = false;
+    bool has_data_footer = false;
     bool dense_null = false;
+    EncodingTypePB dict_encoding = UNKNOWN_ENCODING;
     std::optional<uint64_t> next_array_item_ordinal;
     uint32_t actual_checksum = 0;
     uint32_t expected_checksum = 0;
@@ -767,6 +788,9 @@ PageChecksumScanResult check_page_checksum(const FileReaderSPtr& file_reader, ui
                                footer.has_type() && footer.has_uncompressed_size();
             if (result.footer_ok) {
                 result.page_type = footer.type();
+                result.has_data_footer = footer.has_data_page_footer();
+                // A missing dictionary footer or encoding yields UNKNOWN_ENCODING.
+                result.dict_encoding = footer.dict_page_footer().encoding();
                 const auto& data = footer.data_page_footer();
                 result.dense_null = data.is_dense_null();
                 if (footer.type() == DATA_PAGE && data.has_next_array_item_ordinal()) {
@@ -1144,14 +1168,18 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
         if (!page.readable) {
             ++unreadable_pages;
         } else if (page.ok()) {
-            // A valid CRC cannot make a dense page readable by an unwrapped codec.
-            // The converse is legal: an adaptive column can fall back to compact pages.
-            if (page.dense_null &&
-                (page.page_type != DATA_PAGE || column_meta.encoding() != ADAPTIVE_DENSE_NULLS)) {
+            // An ordinal can point at a checksummed dictionary instead of a data page.
+            // Check the role even for compact fallback pages in an adaptive column.
+            if (page.page_type != DATA_PAGE || !page.has_data_footer) {
+                return Status::Corruption("invalid data page at {} for column {} (page type={})",
+                                          pp.offset, column_meta.column_id(),
+                                          PageTypePB_Name(page.page_type));
+            }
+            // A compact reader would interpret this bitmap as NULL runs.
+            if (page.dense_null && column_meta.encoding() != ADAPTIVE_DENSE_NULLS) {
                 return Status::Corruption(
-                        "Dense NULL page at {} incompatible with column {} "
-                        "(page type={}, encoding={})",
-                        pp.offset, column_meta.column_id(), PageTypePB_Name(page.page_type),
+                        "Dense NULL page at {} incompatible with column {} (encoding={})",
+                        pp.offset, column_meta.column_id(),
                         get_encoding_string(column_meta.encoding()));
             }
             ++valid_pages;
@@ -1189,10 +1217,16 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
             dict_unreadable = true;
         } else if (!page.ok()) {
             dict_bad = true;
-        } else if (page.dense_null) {
-            // Even a wrapped column stores its dictionary without row slots.
-            return Status::Corruption("Dense NULL page at {} used as dictionary for column {}",
-                                      dict_page.offset, column_meta.column_id());
+        } else if (page.page_type != DICTIONARY_PAGE || page.dense_null ||
+                   (page.dict_encoding != PLAIN_ENCODING &&
+                    page.dict_encoding != PLAIN_ENCODING_V2 &&
+                    page.dict_encoding != PLAIN_ENCODING_V3)) {
+            // A compact data page also has a clear dense flag. Only binary plain decoders
+            // expose dictionary words; a registered value codec such as DICT does not.
+            return Status::Corruption(
+                    "invalid dictionary page at {} for column {} (page type={}, encoding={})",
+                    dict_page.offset, column_meta.column_id(), PageTypePB_Name(page.page_type),
+                    EncodingTypePB_Name(page.dict_encoding));
         }
     }
 
@@ -1605,6 +1639,13 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
             // An empty item stream has no data pages to decompress. Otherwise
             // reject unknown codecs just as FileColumnIterator::init does.
             if (num_segment_rows != 0) {
+                // Even if later pages fall back to plain values, the writer emits the
+                // dictionary needed by the earlier codeword pages.
+                if (column_meta.encoding() == ADAPTIVE_DENSE_NULLS &&
+                    encoding->encoding() == DICT_ENCODING && !column_meta.has_dict_page()) {
+                    return Status::Corruption("missing dictionary page for adaptive column {}",
+                                              column_meta.column_id());
+                }
                 BlockCompressionCodec* codec = nullptr;
                 RETURN_IF_ERROR(get_block_compression_codec(column_meta.compression(), &codec));
             }
