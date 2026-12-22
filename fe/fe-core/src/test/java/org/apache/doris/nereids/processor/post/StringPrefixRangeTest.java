@@ -83,7 +83,8 @@ class StringPrefixRangeTest {
     @Test
     void distinguishNecessaryAndEquivalentRanges() {
         check(new Like(slot, new VarcharLiteral("abc%%%")), "abc", "abd", false);
-        check(new StartsWith(slot, new VarcharLiteral("a%_")), "a%_", "a%" + (char) 96, false);
+        // starts_with retains the residual predicate to preserve pre-index segment ZoneMap pruning.
+        check(new StartsWith(slot, new VarcharLiteral("a%_")), "a%_", "a%" + (char) 96, true);
         check(new Like(slot, new VarcharLiteral("abc%tail")), "abc", "abd", true);
         check(new Like(slot, new VarcharLiteral("ab_")), "ab", "ac", true);
         check(new Like(slot, new VarcharLiteral("é%")), "é", "ê", false);
@@ -133,7 +134,7 @@ class StringPrefixRangeTest {
     void keepLikeForGramIndex() {
         Mockito.when(table.hasGramIndex(key)).thenReturn(true);
         check(new Like(slot, new VarcharLiteral("needle%")), "needle", "needlf", true);
-        check(new StartsWith(slot, new VarcharLiteral("needle")), "needle", "needlf", false);
+        check(new StartsWith(slot, new VarcharLiteral("needle")), "needle", "needlf", true);
     }
 
     @Test
