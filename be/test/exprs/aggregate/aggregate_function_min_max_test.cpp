@@ -329,7 +329,6 @@ TEST(SingleValueDataColumnTest, CompareCopyAndSerialize) {
               Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_INT>(1)}));
 }
 
-
 void register_aggregate_function_minmax(AggregateFunctionSimpleFactory& factory);
 
 TEST(SingleValueDataColumnTest, FileValueByScalarKeyOwnsAndPreservesWireFormat) {
@@ -366,11 +365,11 @@ TEST(SingleValueDataColumnTest, FileValueByScalarKeyOwnsAndPreservesWireFormat) 
     const DataTypes file_input {file_type};
     auto any = factory.get("any", file_input, nullptr, false, -1);
     ASSERT_NE(any, nullptr);
-    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMinData>(
-                      "min", file_input, nullptr, false, {}),
+    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMinData>("min", file_input,
+                                                                               nullptr, false, {}),
               nullptr);
-    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMaxData>(
-                      "max", file_input, nullptr, false, {}),
+    EXPECT_EQ(create_aggregate_function_single_value<AggregateFunctionMaxData>("max", file_input,
+                                                                               nullptr, false, {}),
               nullptr);
     auto any_state = std::make_unique<char[]>(any->size_of_data());
     const IColumn* columns[] = {source.get()};
