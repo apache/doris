@@ -33,22 +33,15 @@ import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
-import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
-import org.apache.doris.nereids.analyzer.Scope;
-import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.LogicalProperties;
-import org.apache.doris.nereids.properties.OrderKey;
-import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
-import org.apache.doris.nereids.trees.expressions.Exists;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
-import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -60,11 +53,10 @@ import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertEx
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.trees.plans.logical.LogicalQualify;
-import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -337,46 +329,27 @@ public class PositionDeleteRowLevelDmlTransformTest {
     }
 
     @Test
-    public void rejectOnlyBoundHiddenLocatorsInUserExpressions() {
+    public void boundTargetScanReceivesLocatorBeforeProjection() {
         PluginDrivenExternalTable table = deleteTarget();
-        Column hidden = new Column(Column.ICEBERG_ROWID_COL, ScalarType.BIGINT);
-        hidden.setIsVisible(false);
-        SlotReference locator = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
-                hidden, ImmutableList.of("b"));
-        SlotReference visible = slot(table, Column.ICEBERG_ROWID_COL).withQualifier(ImmutableList.of("b"));
-        LogicalEmptyRelation input = new LogicalEmptyRelation(new RelationId(0), ImmutableList.of(locator));
-        UnboundSlot user = new UnboundSlot("b", Column.ICEBERG_ROWID_COL);
-        LogicalPlan projection = new LogicalProject<>(ImmutableList.of(user), input);
-        LogicalPlan subquery = new LogicalFilter<>(ImmutableSet.of(new EqualTo(
-                new IntegerLiteral(1), new ScalarSubquery(projection))), input);
-        CascadesContext context = Mockito.mock(CascadesContext.class);
-        Mockito.when(context.getStatementContext()).thenReturn(new StatementContext());
-        Mockito.when(context.getConnectContext()).thenReturn(new ConnectContext());
-        ExpressionAnalyzer hiddenScope = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(locator)),
-                context, true, true);
-        ExpressionAnalyzer visibleScope = new ExpressionAnalyzer(null, new Scope(ImmutableList.of(visible)),
-                context, true, true);
-        UnboundOneRowRelation noFrom = new UnboundOneRowRelation(StatementScopeIdGenerator.newRelationId(),
-                ImmutableList.of(user));
-        for (Plan plan : ImmutableList.of(projection, subquery,
-                new LogicalFilter<>(ImmutableSet.of(new Exists(noFrom, false)), input),
-                new LogicalQualify<>(ImmutableSet.of(new EqualTo(user, new IntegerLiteral(1))), input),
-                new LogicalFilter<>(ImmutableSet.of(new EqualTo(user, new IntegerLiteral(1))), input),
-                new LogicalSort<>(ImmutableList.of(new OrderKey(user, true, true)), input))) {
-            Plan guarded = ExternalRowLevelDeletePlanBuilder.guardUserQuery(plan, context);
-            Expression expression = guarded.getExpressions().get(0);
-            if (expression instanceof Exists exists) {
-                expression = exists.getQueryPlan().getExpressions().get(0);
-            } else if (plan == subquery) {
-                expression = ((ScalarSubquery) expression.child(1)).getQueryPlan().getExpressions().get(0);
-            }
-            Expression reference = expression instanceof EqualTo ? expression.child(0) : expression;
-            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    () -> hiddenScope.analyze(reference));
-            Assertions.assertTrue(error.getMessage().contains(Column.ICEBERG_ROWID_COL), error::getMessage);
-            Assertions.assertEquals(visible, visibleScope.analyze(reference));
-        }
-        Assertions.assertEquals(locator, hiddenScope.analyze(user));
+        Mockito.when(table.getName()).thenReturn("t");
+        Mockito.when(table.connectorSupportedWriteOperations()).thenReturn(EnumSet.of(WriteOperation.DELETE));
+        Column locator = new Column(Column.ICEBERG_ROWID_COL, ScalarType.BIGINT);
+        locator.setIsVisible(false);
+        Mockito.doReturn(ImmutableList.of(locator)).when(table).getSyntheticWriteColumns();
+        SlotReference id = slot(table, "id");
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, ImmutableList.of("db"),
+                ImmutableList.of(), Optional.empty(), Optional.empty(), Optional.empty(),
+                Optional.of(ImmutableList.of(id)));
+        RowLevelDmlArgs args = RowLevelDmlArgs.forDelete(table, ImmutableList.of("db", "t"), null,
+                false, ImmutableList.of(), scan);
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(new StatementContext());
+        LogicalPlan sink = transform.synthesize(context, args, RowLevelDmlOp.DELETE);
+        LogicalFileScan target = (LogicalFileScan) sink.child(0).child(0);
+        Assertions.assertEquals(2, target.getOutput().size());
+        Assertions.assertEquals(id, target.getOutput().get(0));
+        Assertions.assertEquals(Column.ICEBERG_ROWID_COL, target.getOutput().get(1).getName());
+        Assertions.assertSame(locator, ((SlotReference) target.getOutput().get(1)).getOriginalColumn().orElseThrow());
     }
 
     @ParameterizedTest
