@@ -70,7 +70,7 @@ final class StringPrefixRange {
         // LIKE uses the default backslash escape. Leave escaped patterns and explicit ESCAPE
         // to the matcher. starts_with treats all characters, including '%' and '_', literally.
         int end = pattern.length();
-        boolean exact = true;
+        boolean exact = false;
         if (predicate instanceof Like) {
             end = 0;
             while (end < pattern.length() && pattern.charAt(end) != '%' && pattern.charAt(end) != '_') {
@@ -111,12 +111,15 @@ final class StringPrefixRange {
         Expression lt = TypeCoercionUtils.processComparisonPredicate(
                 new LessThan(slot, new VarcharLiteral(upper))).withInferred(true);
 
-        // CHAR padding and MoW primary-key markers require a residual check. NGram bloom
-        // filters and SNII gram indexes need LIKE even when its range is equivalent:
-        // a preceding IN can exhaust the scan-key budget before reaching this column.
-        if (exact && !result.isOverflow() && slot.getDataType().isVarcharType() && !table.isUniqKeyMergeOnWrite()
-                && !(predicate instanceof Like && (table.hasIndexOfType(IndexType.NGRAM_BF)
-                        || table.hasGramIndex(slot.getOriginalColumn().get())))) {
+        // Keep starts_with so Segment::new_iterator preserves pre-index expr ZoneMap pruning
+        // on cold segments before loading the short-key index. CHAR padding and MoW primary-key
+        // markers require a residual check. NGram bloom filters and SNII gram indexes need LIKE
+        // even when its range is equivalent: a preceding IN can exhaust the scan-key budget
+        // before reaching this column.
+        if (predicate instanceof Like && exact && !result.isOverflow() && slot.getDataType().isVarcharType()
+                && !table.isUniqKeyMergeOnWrite()
+                && !table.hasIndexOfType(IndexType.NGRAM_BF)
+                && !table.hasGramIndex(slot.getOriginalColumn().get())) {
             return ExpressionUtils.and(ge, lt);
         }
         return ExpressionUtils.and(predicate, ge, lt);
