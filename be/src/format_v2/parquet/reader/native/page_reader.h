@@ -20,7 +20,6 @@
 #include <gen_cpp/parquet_types.h>
 #include <stdint.h>
 
-#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -28,6 +27,7 @@
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "storage/cache/page_cache.h"
 #include "util/block_compression.h"
@@ -51,26 +51,46 @@ struct Slice;
 
 namespace doris::format::parquet::native {
 
-// One scan thread owns the pins for both predicate and lazy readers of a row group.
-// The same physical leaf may have a reader in each stage, hence one handle per visit.
+struct ParquetPagePinBudget {
+    // Failed probes count too, so a cold suffix cannot cause unbounded work.
+    size_t remaining_bytes = 8 * 1024 * 1024;
+    size_t remaining_probes = 128;
+};
+
 class ParquetPagePins {
 public:
+    explicit ParquetPagePins(ParquetPagePinBudget& budget) : _budget(budget) {}
     bool try_pin_chunk(StoragePageCache& cache, const std::string& file_key, int64_t offset,
                        int64_t end);
-    bool take(uint64_t end, uint64_t offset, PageCacheHandle* handle, tparquet::PageHeader* header,
-              uint32_t* header_size);
+    bool take(uint64_t end, uint64_t offset, PageCacheHandle* handle);
+    void release_before(uint64_t end, uint64_t offset);
+
+    // Each stage is scheduled once. Report speculative work separately from demand reads.
+    struct Statistics {
+        int64_t header_decode_ns = 0;
+        int64_t probes = 0;
+        int64_t abandoned_pages = 0;
+        int64_t fallback_chunks = 0;
+        int64_t skipped_bytes = 0;
+    };
+    const Statistics& statistics() const { return _stats; }
 
 private:
-    struct Page {
-        PageCacheHandle handle;
-        tparquet::PageHeader header;
-        uint32_t header_size = 0;
-    };
-    std::multimap<std::pair<uint64_t, uint64_t>, Page> _pages;
-    // Limit speculative cache pressure even for wide projections and tiny pages. Failed
-    // probes also consume the lookup budget so a cold tail cannot trigger unbounded work.
-    size_t _remaining_bytes = 8 * 1024 * 1024;
-    size_t _remaining_probes = 128;
+    // Keep only tracked descriptors. Thrift statistics can be larger than the page body.
+    using Pages = DorisMap<std::pair<uint64_t, uint64_t>, PageCacheHandle>;
+    bool _probe_chunk(StoragePageCache& cache, const std::string& file_key, int64_t offset,
+                      int64_t end, Pages& pending);
+    Pages _pages;
+    ParquetPagePinBudget& _budget;
+    Statistics _stats;
+};
+
+// A predicate on s.a and a deferred projection of s have independent cursors.
+// Neither reader may take or discard the other's handles, even for identical offsets.
+struct RowGroupPagePins {
+    ParquetPagePinBudget budget;
+    ParquetPagePins predicate {budget};
+    ParquetPagePins output {budget};
 };
 
 // Session-level options for parquet page reading/caching.
@@ -310,6 +330,10 @@ public:
 
 private:
     void _reset_page() {
+        // An OffsetIndex can jump over pages without ever parsing their headers.
+        if (_page_read_ctx.pins) {
+            _page_read_ctx.pins->release_before(_end_offset, _offset);
+        }
         // Page advancement ends payload/level borrows; dictionary data has already been copied.
         // Header lookup can be disabled for the next page, so it cannot clear the old handle.
         _page_cache_handle = PageCacheHandle();

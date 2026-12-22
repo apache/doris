@@ -135,6 +135,9 @@ public:
 
     Cache::Handle* lookup(const CacheKey& key) { return _cache->lookup(key); }
 
+    Cache::Handle* probe(const CacheKey& key) { return _cache->probe(key); }
+    void promote(Cache::Handle* handle) { _cache->promote(handle); }
+
     MOCK_FUNCTION void release(Cache::Handle* handle) { _cache->release(handle); }
 
     MOCK_FUNCTION void* value(Cache::Handle* handle) { return _cache->value(handle); }

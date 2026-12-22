@@ -246,6 +246,16 @@ void ParquetProfile::init(RuntimeProfile* profile) {
                                                               TUnit::BYTES, parquet_profile, 1);
     predicate_compaction_count = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "PredicateCompactionCount",
                                                               TUnit::UNIT, parquet_profile, 1);
+    page_cache_probe.header_decode_ns =
+            ADD_CHILD_TIMER_WITH_LEVEL(profile, "PageCacheProbeHeaderTime", parquet_profile, 1);
+    page_cache_probe.probes = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "PageCacheProbePages",
+                                                           TUnit::UNIT, parquet_profile, 1);
+    page_cache_probe.abandoned_pages = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "PageCacheProbeAbandonedPages", TUnit::UNIT, parquet_profile, 1);
+    page_cache_probe.fallback_chunks = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "PageCacheProbeFallbackChunks", TUnit::UNIT, parquet_profile, 1);
+    page_cache_probe.skipped_bytes = ADD_CHILD_COUNTER_WITH_LEVEL(
+            profile, "PageCacheProbeSkippedBytes", TUnit::BYTES, parquet_profile, 1);
     predicate_alignment_columns = ADD_CHILD_COUNTER_WITH_LEVEL(profile, "PredicateAlignmentColumns",
                                                                TUnit::UNIT, parquet_profile, 1);
     fixed_width_predicate_direct_batches = ADD_CHILD_COUNTER_WITH_LEVEL(
@@ -432,6 +442,7 @@ ParquetScanProfile ParquetProfile::scan_profile() const {
             .predicate_compaction_time = predicate_compaction_time,
             .predicate_compaction_bytes = predicate_compaction_bytes,
             .predicate_compaction_count = predicate_compaction_count,
+            .page_cache_probe = page_cache_probe,
             .predicate_alignment_columns = predicate_alignment_columns,
             .fixed_width_predicate_direct_batches = fixed_width_predicate_direct_batches,
             .fixed_width_predicate_direct_rows = fixed_width_predicate_direct_rows,

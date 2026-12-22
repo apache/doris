@@ -574,6 +574,94 @@ TEST_F(CacheTest, UsageLRUK) {
     ASSERT_EQ(896, cache.get_usage());
 }
 
+TEST_F(CacheTest, AbandonedProbeReturnsColdAndDemandWinsEitherReleaseOrder) {
+    init_number_cache(2);
+    Insert(1, 10, 1);
+    Insert(2, 20, 1);
+    std::string second;
+    auto* abandoned = cache()->probe(EncodeKey(&second, 2));
+    ASSERT_NE(abandoned, nullptr);
+    cache()->release(abandoned);
+    Insert(3, 30, 1);
+    EXPECT_EQ(-1, Lookup(2));
+    EXPECT_EQ(10, Lookup(1));
+
+    std::string first;
+    const auto key = EncodeKey(&first, 1);
+    for (bool release_probe_first : {true, false}) {
+        init_number_cache(2);
+        Insert(1, 10, 1);
+        Insert(2, 20, 1);
+        auto* probe = cache()->probe(key);
+        ASSERT_NE(probe, nullptr);
+        auto* demand = cache()->lookup(key);
+        ASSERT_NE(demand, nullptr);
+        cache()->release(release_probe_first ? probe : demand);
+        cache()->release(release_probe_first ? demand : probe);
+        Insert(3, 30, 1);
+        EXPECT_EQ(10, Lookup(1));
+        EXPECT_EQ(-1, Lookup(2));
+    }
+}
+
+TEST_F(CacheTest, PromoteOnlyRetainedObject) {
+    init_number_cache(2);
+    Insert(1, 10, 1);
+    Insert(2, 20, 1);
+    std::string first;
+    const auto key = EncodeKey(&first, 1);
+    auto* probe = cache()->probe(key);
+    ASSERT_NE(probe, nullptr);
+    cache()->promote(probe);
+    cache()->release(probe);
+    Insert(3, 30, 1);
+    EXPECT_EQ(-1, Lookup(2));
+    probe = cache()->probe(key);
+    ASSERT_NE(probe, nullptr);
+    Insert(1, 11, 1);
+    Insert(4, 40, 1);
+    cache()->promote(probe);
+    cache()->release(probe);
+    Insert(5, 50, 1);
+    EXPECT_EQ(-1, Lookup(1));
+    EXPECT_EQ(40, Lookup(4));
+}
+
+TEST_F(CacheTest, ColdProbeDoesNotHideStaleEntriesDuringLazyPruning) {
+    for (auto priority : {CachePriority::NORMAL, CachePriority::DURABLE}) {
+        LRUCache cache(LRUCacheType::NUMBER);
+        cache.set_capacity(2);
+        CacheKey recent("new");
+        insert_number_LRUCache(cache, CacheKey("old"), 1, 1, priority);
+        insert_number_LRUCache(cache, recent, 2, 1, priority);
+        auto* probe = cache.probe(recent, recent.hash(recent.data(), recent.size(), 0));
+        ASSERT_NE(probe, nullptr);
+        cache.release(probe);
+        auto stale = [](const LRUHandle* entry) { return entry->key() == CacheKey("old"); };
+        EXPECT_EQ(cache.prune_if(stale, true).pruned_count, 1);
+    }
+}
+
+TEST_F(CacheTest, ProbePreservesLruKVisitsAndDemandCounters) {
+    LRUCache cache(LRUCacheType::SIZE, true);
+    cache.set_capacity(1050);
+    CacheKey resident("100");
+    CacheKey first("200");
+    insert_LRUCache(cache, resident, 600, CachePriority::NORMAL);
+    insert_LRUCache(cache, first, 400, CachePriority::NORMAL);
+    insert_LRUCache(cache, CacheKey("300"), 400, CachePriority::NORMAL);
+    const auto history = cache._visits_lru_cache_list;
+    ASSERT_EQ(history.size(), 2);
+    EXPECT_EQ(cache.probe(first, first.hash(first.data(), first.size(), 0)), nullptr);
+    EXPECT_EQ(cache._visits_lru_cache_list, history);
+    auto* probe = cache.probe(resident, resident.hash(resident.data(), resident.size(), 0));
+    ASSERT_NE(probe, nullptr);
+    EXPECT_EQ(cache.get_lookup_count(), 0);
+    cache.promote(probe);
+    EXPECT_EQ(cache.get_lookup_count(), 1);
+    cache.release(probe);
+}
+
 TEST_F(CacheTest, OversizedLruKInsertPreservesVisitsHistory) {
     LRUCache cache(LRUCacheType::SIZE, true);
     cache.set_capacity(1050);

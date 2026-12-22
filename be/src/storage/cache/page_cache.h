@@ -166,6 +166,9 @@ public:
     // Return true if entry is found, otherwise return false.
     bool lookup(const CacheKey& key, PageCacheHandle* handle, segment_v2::PageTypePB page_type);
 
+    // Call promote() on consumption. Destruction alone abandons the probe.
+    bool probe(const CacheKey& key, PageCacheHandle* handle, segment_v2::PageTypePB page_type);
+
     // Insert a page with key into this cache.
     // Given handle will be set to valid reference.
     // This function is thread-safe, and when two clients insert two same key
@@ -250,6 +253,7 @@ public:
     }
 
     LRUCachePolicy* cache() const { return _cache; }
+    void promote() { _cache->promote(_handle); }
     Slice data() const;
 
     template <typename T>

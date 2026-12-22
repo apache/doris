@@ -54,7 +54,7 @@ struct FileScanRequest;
 namespace doris::format::parquet {
 
 namespace native {
-class ParquetPagePins;
+struct RowGroupPagePins;
 } // namespace native
 
 struct ParquetFileContext;
@@ -322,11 +322,12 @@ private:
             int row_group_idx, const tparquet::RowGroup& row_group_metadata,
             ParquetLocalReadAhead* local_read_ahead);
 
+    enum class PrefetchStage { PREDICATE, OUTPUT };
     Status prefetch_current_row_group_columns(
             ParquetFileContext& file_context,
             const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
             const format::FileScanRequest& request,
-            const std::vector<format::LocalColumnIndex>& scan_columns, bool* prefetched);
+            const std::vector<format::LocalColumnIndex>& scan_columns, PrefetchStage stage);
 
     Status read_current_row_group_batch(
             ParquetFileContext& file_context,
@@ -351,7 +352,7 @@ private:
     // Readers retain pointers into this immutable row-group map, so it must outlive both maps below.
     std::unordered_map<int, tparquet::OffsetIndex> _current_offset_indexes;
     // Page readers borrow this row-group state, just like the offset indexes above.
-    std::shared_ptr<native::ParquetPagePins> _current_page_pins;
+    std::shared_ptr<native::RowGroupPagePins> _current_page_pins;
     // The logical request remains immutable across the file. This row-group copy owns only the
     // physical projections used by readers and deferred prefetch.
     std::unique_ptr<format::FileScanRequest> _current_row_group_request;

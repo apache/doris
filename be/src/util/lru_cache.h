@@ -188,6 +188,11 @@ public:
     // longer needed.
     virtual Handle* lookup(const CacheKey& key) = 0;
 
+    // A probe owns a normal reference but does not record demand. Promote once on
+    // use. Otherwise release returns an exclusively probed entry to the cold end.
+    virtual Handle* probe(const CacheKey& key) { return nullptr; }
+    virtual void promote(Handle* handle) {}
+
     // Release a mapping returned by a previous Lookup().
     // REQUIRES: handle must not have been released yet.
     // REQUIRES: handle must have been returned by a method on *this.
@@ -255,7 +260,8 @@ struct LRUHandle {
     size_t charge;
     size_t key_length;
     size_t total_size; // Entry charge, used to limit cache capacity, LRUCacheType::SIZE including key length.
-    bool in_cache; // Whether entry is in the cache.
+    bool in_cache;   // Whether entry is in the cache.
+    bool probe_only; // No demand access since removal from the eviction list.
     uint32_t refs;
     uint32_t hash; // Hash of key(); used for fast sharding and comparisons
     CachePriority priority = CachePriority::NORMAL;
@@ -354,6 +360,8 @@ public:
     Cache::Handle* insert(const CacheKey& key, uint32_t hash, void* value, size_t charge,
                           CachePriority priority = CachePriority::NORMAL);
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
+    Cache::Handle* probe(const CacheKey& key, uint32_t hash);
+    void promote(Cache::Handle* handle);
     void release(Cache::Handle* handle);
     void update_charge(Cache::Handle* handle, size_t charge);
     void erase(const CacheKey& key, uint32_t hash);
@@ -428,6 +436,8 @@ public:
     Handle* insert(const CacheKey& key, void* value, size_t charge,
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override;
+    Handle* probe(const CacheKey& key) override;
+    void promote(Handle* handle) override;
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override;
     void erase(const CacheKey& key) override;

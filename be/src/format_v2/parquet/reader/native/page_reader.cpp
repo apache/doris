@@ -46,18 +46,34 @@ static constexpr size_t INIT_PAGE_HEADER_SIZE = 128;
 
 bool ParquetPagePins::try_pin_chunk(StoragePageCache& cache, const std::string& file_key,
                                     int64_t offset, int64_t end) {
-    // A hot first page says nothing about the tail. Stage handles locally so a missing
-    // dictionary, hole or trailing compatibility padding leaves the original prefetch intact.
-    decltype(_pages) pending;
-    size_t remaining = _remaining_bytes;
+    if (offset < 0 || end <= offset) {
+        return false;
+    }
+    Pages pending;
+    if (!_probe_chunk(cache, file_key, offset, end, pending)) {
+        _stats.abandoned_pages += pending.size();
+        ++_stats.fallback_chunks;
+        return false;
+    }
+    _stats.skipped_bytes += end - offset;
+    _pages.merge(pending);
+    return true;
+}
+
+bool ParquetPagePins::_probe_chunk(StoragePageCache& cache, const std::string& file_key,
+                                   int64_t offset, int64_t end, Pages& pending) {
+    // A hot first page says nothing about the tail. Roll back all tentative handles
+    // on a missing dictionary, a hole, or trailing compatibility padding.
+    size_t remaining = _budget.remaining_bytes;
     while (offset < end) {
-        if (_remaining_probes == 0 || remaining == 0) {
+        if (_budget.remaining_probes == 0 || remaining == 0 || config::disable_storage_page_cache) {
             return false;
         }
-        --_remaining_probes;
+        --_budget.remaining_probes;
+        ++_stats.probes;
         PageCacheHandle handle;
-        if (!cache.lookup({file_key, cast_set<size_t>(end), offset}, &handle,
-                          segment_v2::DATA_PAGE)) {
+        if (!cache.probe({file_key, cast_set<size_t>(end), offset}, &handle,
+                         segment_v2::DATA_PAGE)) {
             return false;
         }
         const Slice data = handle.data();
@@ -65,39 +81,48 @@ bool ParquetPagePins::try_pin_chunk(StoragePageCache& cache, const std::string& 
             return false;
         }
         remaining -= data.size;
-        auto& page = pending.emplace(std::make_pair(end, offset), Page {})->second;
-        page.handle = std::move(handle);
-        // Cached payloads can be decompressed. Only the serialized size locates the
-        // next key on disk, including for files without an OffsetIndex.
-        page.header_size = cast_set<uint32_t>(data.size);
-        if (!deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(data.data), &page.header_size,
-                                    true, &page.header)
-                     .ok() ||
-            page.header_size == 0 || page.header.compressed_page_size < 0) {
-            return false;
+        // Cached payloads may be decompressed. Use the serialized size to locate
+        // the next key, then discard variable-length min/max statistics immediately.
+        int64_t span;
+        {
+            SCOPED_RAW_TIMER(&_stats.header_decode_ns);
+            tparquet::PageHeader header;
+            auto header_size = cast_set<uint32_t>(data.size);
+            if (!deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(data.data), &header_size,
+                                        true, &header)
+                         .ok() ||
+                header_size == 0 || header.compressed_page_size < 0) {
+                return false;
+            }
+            span = static_cast<int64_t>(header_size) + header.compressed_page_size;
         }
-        const int64_t span =
-                static_cast<int64_t>(page.header_size) + page.header.compressed_page_size;
         if (span > end - offset) {
             return false;
         }
+        pending.emplace(std::make_pair(end, offset), std::move(handle));
         offset += span;
     }
-    _pages.merge(pending);
-    _remaining_bytes = remaining;
+    _budget.remaining_bytes = remaining;
     return true;
 }
 
-bool ParquetPagePins::take(uint64_t end, uint64_t offset, PageCacheHandle* handle,
-                           tparquet::PageHeader* header, uint32_t* header_size) {
+void ParquetPagePins::release_before(uint64_t end, uint64_t offset) {
+    auto it = _pages.lower_bound({end, 0});
+    while (it != _pages.end() && it->first.first == end && it->first.second < offset) {
+        it = _pages.erase(it);
+    }
+}
+
+bool ParquetPagePins::take(uint64_t end, uint64_t offset, PageCacheHandle* handle) {
+    // A dictionary may already have been read before prefetch was scheduled.
+    release_before(end, offset);
     auto it = _pages.find({end, offset});
     if (it == _pages.end()) {
         return false;
     }
-    *handle = std::move(it->second.handle);
-    *header = std::move(it->second.header);
-    *header_size = it->second.header_size;
+    *handle = std::move(it->second);
     _pages.erase(it);
+    handle->promote();
     return true;
 }
 
@@ -246,70 +271,61 @@ void PageReader<IN_COLLECTION, OFFSET_INDEX>::_update_sequential_row_range() {
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 Status PageReader<IN_COLLECTION, OFFSET_INDEX>::_try_cached_header(bool* loaded) {
     *loaded = false;
-    uint32_t real_header_size = 0;
-    // Try a header-only lookup in the page cache. Cached pages store
-    // header + optional v2 levels + uncompressed payload, so we can
-    // parse the page header directly from the cached bytes and avoid
-    // a file read for the header.
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
-        PageCacheHandle handle;
-        // Consume the retained entry directly even if the cache key was erased after
-        // scheduling. The handle keeps the payload alive until the decoder advances.
-        const bool pinned = _page_read_ctx.pins &&
-                            _page_read_ctx.pins->take(_end_offset, _offset, &handle,
-                                                      &_cur_page_header, &real_header_size);
-        if (pinned ||
-            StoragePageCache::instance()->lookup(make_page_cache_key(static_cast<int64_t>(_offset)),
-                                                 &handle, segment_v2::DATA_PAGE)) {
-            _page_cache_handle = std::move(handle);
-            Slice s = _page_cache_handle.data();
-            SCOPED_RAW_TIMER(&_page_statistics.decode_header_time);
-            if (!pinned) {
-                real_header_size = cast_set<uint32_t>(s.size);
-                // Thrift does not clear absent optional fields when reusing an output object.
-                _cur_page_header = tparquet::PageHeader {};
-                RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(s.data),
-                                                       &real_header_size, true, &_cur_page_header));
-            }
-            RETURN_IF_ERROR(_validate_page_header(real_header_size));
-            // Index reconciliation needs this page's disk size on cache hits as well as cold reads.
-            _serialized_page_size = _cur_page_header.compressed_page_size;
-            _reconcile_offset_index_location(_offset, real_header_size);
-            _update_sequential_row_range();
-            if (_cur_page_header.type == tparquet::PageType::DATA_PAGE ||
-                _cur_page_header.type == tparquet::PageType::DATA_PAGE_V2) {
-                ++_page_statistics.data_page_read_counter;
-            }
-            // Increment page cache counters for a true cache hit on header+payload
-            _page_statistics.page_cache_hit_counter += 1;
-            // Detect whether the cached payload is compressed or decompressed and record
-            bool is_cache_payload_decompressed = should_cache_decompressed(
-                    &_cur_page_header, _metadata, _page_read_ctx.data_page_v2_always_compressed);
-
-            if (is_cache_payload_decompressed) {
-                _page_statistics.page_cache_decompressed_hit_counter += 1;
-            } else {
-                _page_statistics.page_cache_compressed_hit_counter += 1;
-            }
-
-            _is_cache_payload_decompressed = is_cache_payload_decompressed;
-
-            // Save header bytes for later use (e.g., to insert updated cache entries)
-            _header_buf.assign(s.data, s.data + real_header_size);
-            _last_header_size = real_header_size;
-            _page_statistics.parse_page_header_num++;
-            _offset += real_header_size;
-            _next_header_offset = _offset + _serialized_page_size;
-            _state = HEADER_PARSED;
-            *loaded = true;
+    // Disabling cache lookups must not strand a pin that already replaced remote
+    // prefetch. Consume it even after a config change or explicit key erasure.
+    PageCacheHandle handle;
+    if (!_page_read_ctx.pins || !_page_read_ctx.pins->take(_end_offset, _offset, &handle)) {
+        if (!_page_read_ctx.enable_parquet_file_page_cache || config::disable_storage_page_cache ||
+            StoragePageCache::instance() == nullptr) {
             return Status::OK();
-        } else {
-            _page_statistics.page_cache_missing_counter += 1;
-            // Clear any existing cache handle on miss to avoid holding stale handle
+        }
+        if (!StoragePageCache::instance()->lookup(
+                    make_page_cache_key(static_cast<int64_t>(_offset)), &handle,
+                    segment_v2::DATA_PAGE)) {
+            ++_page_statistics.page_cache_missing_counter;
             _page_cache_handle = PageCacheHandle();
+            return Status::OK();
         }
     }
+    _page_cache_handle = std::move(handle);
+    Slice s = _page_cache_handle.data();
+    SCOPED_RAW_TIMER(&_page_statistics.decode_header_time);
+    auto real_header_size = cast_set<uint32_t>(s.size);
+    // Thrift does not clear absent optional fields when reusing an output object.
+    _cur_page_header = tparquet::PageHeader {};
+    RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(s.data),
+                                           &real_header_size, true, &_cur_page_header));
+    RETURN_IF_ERROR(_validate_page_header(real_header_size));
+    // Index reconciliation needs this page's disk size on cache hits as well as cold reads.
+    _serialized_page_size = _cur_page_header.compressed_page_size;
+    _reconcile_offset_index_location(_offset, real_header_size);
+    _update_sequential_row_range();
+    if (_cur_page_header.type == tparquet::PageType::DATA_PAGE ||
+        _cur_page_header.type == tparquet::PageType::DATA_PAGE_V2) {
+        ++_page_statistics.data_page_read_counter;
+    }
+    // Increment page cache counters for a true cache hit on header+payload
+    _page_statistics.page_cache_hit_counter += 1;
+    // Detect whether the cached payload is compressed or decompressed and record
+    bool is_cache_payload_decompressed = should_cache_decompressed(
+            &_cur_page_header, _metadata, _page_read_ctx.data_page_v2_always_compressed);
+
+    if (is_cache_payload_decompressed) {
+        _page_statistics.page_cache_decompressed_hit_counter += 1;
+    } else {
+        _page_statistics.page_cache_compressed_hit_counter += 1;
+    }
+
+    _is_cache_payload_decompressed = is_cache_payload_decompressed;
+
+    // Save header bytes for later use (e.g., to insert updated cache entries)
+    _header_buf.assign(s.data, s.data + real_header_size);
+    _last_header_size = real_header_size;
+    _page_statistics.parse_page_header_num++;
+    _offset += real_header_size;
+    _next_header_offset = _offset + _serialized_page_size;
+    _state = HEADER_PARSED;
+    *loaded = true;
     return Status::OK();
 }
 

@@ -77,6 +77,7 @@
 #include "format_v2/file_reader.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
+#include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/native/block_split_bloom_filter.h"
 #include "format_v2/parquet/reader/native/page_reader.h"
@@ -1493,7 +1494,8 @@ void write_table(
         int64_t row_group_size, bool enable_dictionary = false, bool enable_page_index = false,
         bool enable_statistics = true,
         std::optional<::parquet::Encoding::type> encoding = std::nullopt,
-        ::parquet::ParquetDataPageVersion page_version = ::parquet::ParquetDataPageVersion::V2) {
+        ::parquet::ParquetDataPageVersion page_version = ::parquet::ParquetDataPageVersion::V2,
+        int64_t page_size = 0) {
     auto file_result = arrow::io::FileOutputStream::Open(file_path);
     ASSERT_TRUE(file_result.ok()) << file_result.status();
     std::shared_ptr<arrow::io::FileOutputStream> out = *file_result;
@@ -1501,6 +1503,9 @@ void write_table(
     ::parquet::WriterProperties::Builder builder;
     builder.version(::parquet::ParquetVersion::PARQUET_2_6);
     builder.data_page_version(page_version);
+    if (page_size > 0) {
+        builder.data_pagesize(page_size);
+    }
     builder.compression(::parquet::Compression::UNCOMPRESSED);
     if (enable_dictionary) {
         builder.enable_dictionary();
@@ -2234,7 +2239,14 @@ void use_schema_order_positions(format::FileScanRequest* request,
 class ParquetScanTest : public testing::Test {
 protected:
     void check_required_date_before_sibling_filter(bool dictionary);
-    enum class RemoteScan { ROW_ID, RESIDENT, COLD_TAIL, CONDITION_MISS };
+    enum class RemoteScan {
+        ROW_ID,
+        RESIDENT,
+        COLD_TAIL,
+        CONDITION_MISS,
+        DISABLE_AFTER_PIN,
+        FILTERED
+    };
     void check_remote_prefetch(RemoteScan mode);
     void check_remote_scan(RemoteScan mode, const std::vector<int32_t>& ids,
                            const std::string& cache_path);
@@ -3320,29 +3332,85 @@ TEST_F(ParquetScanTest, PinDictionaryAndDataByDiskOffsetWithinBudget) {
     const StoragePageCache::CacheKey second_key(_file_path, end, second);
     cache_test_page(second_key, data.data(), data.size());
 
-    format::parquet::native::ParquetPagePins pins;
+    format::parquet::native::RowGroupPagePins group;
+    auto& pins = group.predicate;
     EXPECT_FALSE(pins.try_pin_chunk(cache, _file_path, 0, end));
     cache_test_page(first_key, dict.data(), dict.size());
-    pins._remaining_bytes = dict.size() + data.size() - 1;
+    group.budget.remaining_bytes = dict.size() + data.size() - 1;
     EXPECT_FALSE(pins.try_pin_chunk(cache, _file_path, 0, end));
     EXPECT_TRUE(pins._pages.empty());
-    ++pins._remaining_bytes;
-    pins._remaining_probes = 1;
+    ++group.budget.remaining_bytes;
+    group.budget.remaining_probes = 1;
     EXPECT_FALSE(pins.try_pin_chunk(cache, _file_path, 0, end));
     EXPECT_TRUE(pins._pages.empty());
-    pins._remaining_probes = 2;
+    group.budget.remaining_probes = 2;
     ASSERT_TRUE(pins.try_pin_chunk(cache, _file_path, 0, end));
-    EXPECT_EQ(pins._remaining_bytes, 0);
+    EXPECT_EQ(group.budget.remaining_bytes, 0);
     EXPECT_EQ(pins._pages.size(), 2);
     cache.erase(first_key, segment_v2::DATA_PAGE);
     cache.erase(second_key, segment_v2::DATA_PAGE);
     PageCacheHandle handle;
-    uint32_t len = 0;
-    EXPECT_TRUE(pins.take(end, 0, &handle, &header, &len));
-    EXPECT_EQ(header.type, tparquet::PageType::DICTIONARY_PAGE);
-    EXPECT_TRUE(pins.take(end, second, &handle, &header, &len));
-    EXPECT_EQ(header.type, tparquet::PageType::DATA_PAGE);
+    ASSERT_TRUE(pins.take(end, 0, &handle));
+    ASSERT_EQ(handle.data().size, dict.size());
+    EXPECT_EQ(memcmp(handle.data().data, dict.data(), dict.size()), 0);
+    ASSERT_TRUE(pins.take(end, second, &handle));
+    ASSERT_EQ(handle.data().size, data.size());
+    EXPECT_EQ(memcmp(handle.data().data, data.data(), data.size()), 0);
     EXPECT_TRUE(pins._pages.empty());
+}
+
+TEST_F(ParquetScanTest, OffsetIndexReleasesSkippedPagesWithoutTakingOutputPins) {
+    using namespace format::parquet::native;
+    ScopedStoragePageCache isolated;
+    auto& cache = *StoragePageCache::instance();
+    tparquet::PageHeader header;
+    header.__set_type(tparquet::PageType::DATA_PAGE);
+    header.__set_compressed_page_size(4);
+    header.__set_uncompressed_page_size(4);
+    const auto bytes = serialize_test_page(header, {1, 2, 3, 4});
+    const size_t end = bytes.size() * 3;
+    tparquet::OffsetIndex index;
+    for (size_t i = 0; i < 3; ++i) {
+        tparquet::PageLocation location;
+        location.__set_offset(i * bytes.size());
+        location.__set_first_row_index(i);
+        location.__set_compressed_page_size(bytes.size());
+        index.page_locations.push_back(location);
+        cache_test_page({_file_path, end, location.offset}, bytes.data(), bytes.size());
+    }
+    RowGroupPagePins group;
+    ASSERT_TRUE(group.output.try_pin_chunk(cache, _file_path, 0, end));
+    PageCacheHandle handle;
+    EXPECT_FALSE(group.predicate.take(end, 0, &handle));
+    ASSERT_TRUE(group.predicate.try_pin_chunk(cache, _file_path, 0, end));
+    EXPECT_EQ(group.budget.remaining_probes, 122);
+    tparquet::ColumnMetaData metadata;
+    ParquetPageReadContext ctx(true, _file_path);
+    ctx.pins = &group.predicate;
+    PageReader<false, true> reader(nullptr, nullptr, 0, end, 3, metadata, ctx, &index);
+    ASSERT_TRUE(reader.next_page().ok());
+    ASSERT_TRUE(reader.next_page().ok());
+    EXPECT_EQ(group.predicate._pages.size(), 1);
+    EXPECT_EQ(group.output._pages.size(), 3);
+    auto& policy = *cache._data_page_cache;
+    const auto initial = policy.get_usage();
+    policy._cache->set_capacity(0);
+    EXPECT_EQ(policy.get_usage(), initial);
+    group.output.release_before(end, 2 * bytes.size());
+    EXPECT_EQ(policy.get_usage(), initial / 3);
+    ASSERT_TRUE(group.output.take(end, 2 * bytes.size(), &handle));
+    ASSERT_TRUE(group.predicate.take(end, 2 * bytes.size(), &handle));
+    EXPECT_EQ(memcmp(handle.data().data, bytes.data(), bytes.size()), 0);
+    handle = PageCacheHandle();
+    EXPECT_EQ(policy.get_usage(), 0);
+}
+
+TEST_F(ParquetScanTest, DisableStorageCacheAfterSchedulingFinishesPinnedPages) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_prefetch(RemoteScan::DISABLE_AFTER_PIN));
+}
+
+TEST_F(ParquetScanTest, RemoteDictionaryPredicateAndDeferredOutputSurviveEviction) {
+    ASSERT_NO_FATAL_FAILURE(check_remote_prefetch(RemoteScan::FILTERED));
 }
 
 TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
@@ -3364,11 +3432,24 @@ TEST_F(ParquetScanTest, WarmPagesWithoutConditionHitKeepPrefetch) {
 void ParquetScanTest::check_remote_prefetch(RemoteScan mode) {
     // Use multiple cache blocks so an eager chunk read cannot hide inside one demand read.
     const bool row_id = mode == RemoteScan::ROW_ID;
-    std::vector<int32_t> ids(row_id ? 1024 * 1024 : 768 * 1024);
+    const bool filtered = mode == RemoteScan::FILTERED;
+    std::vector<int32_t> ids(filtered ? 2 * 1024 * 1024 : (row_id ? 1024 * 1024 : 768 * 1024));
     std::iota(ids.begin(), ids.end(), 0);
-    auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
-                                    {build_int32_array(ids)});
-    ASSERT_NO_FATAL_FAILURE(write_table(_file_path, table, ids.size()));
+    if (filtered) {
+        std::vector<int32_t> keys(ids.size());
+        std::transform(ids.begin(), ids.end(), keys.begin(), [](int32_t id) { return id % 8; });
+        auto table = arrow::Table::Make(arrow::schema({arrow::field("key", arrow::int32(), false),
+                                                       arrow::field("id", arrow::int32(), false)}),
+                                        {build_int32_array(keys), build_int32_array(ids)});
+        // Several dictionary-encoded predicate pages and plain fallback output pages per group.
+        ASSERT_NO_FATAL_FAILURE(write_table(_file_path, table, ids.size() / 2, true, false, true,
+                                            std::nullopt, ::parquet::ParquetDataPageVersion::V2,
+                                            96 * 1024));
+    } else {
+        auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
+                                        {build_int32_array(ids)});
+        ASSERT_NO_FATAL_FAILURE(write_table(_file_path, table, ids.size()));
+    }
 
     auto* env = ExecEnv::GetInstance();
     auto* old_factory = env->file_cache_factory();
@@ -3410,12 +3491,14 @@ void ParquetScanTest::check_remote_prefetch(RemoteScan mode) {
 
 void prime_chunk_pages(const format::parquet::ParquetFileContext& context,
                        const io::FileReaderSPtr& local, bool cold_tail,
-                       std::vector<StoragePageCache::CacheKey>& keys) {
+                       std::vector<StoragePageCache::CacheKey>& keys, size_t group = 0,
+                       size_t column = 0) {
     // Prime only the Page Cache. For this uncompressed, required INT column the
     // serialized page is exactly the header and payload the native cache holds.
-    ASSERT_EQ(context.native_metadata->to_thrift().row_groups.size(), 1);
-    const auto& chunk = context.native_metadata->to_thrift().row_groups[0].columns[0].meta_data;
-    const int64_t start = chunk.data_page_offset;
+    const auto& chunk =
+            context.native_metadata->to_thrift().row_groups.at(group).columns.at(column).meta_data;
+    const int64_t start = chunk.__isset.dictionary_page_offset ? chunk.dictionary_page_offset
+                                                               : chunk.data_page_offset;
     const int64_t end = start + chunk.total_compressed_size;
     std::vector<uint8_t> bytes(chunk.total_compressed_size);
     size_t read = 0;
@@ -3475,6 +3558,61 @@ void check_prefetch_and_evict(const CountingParquetRemoteReader& remote,
     }
 }
 
+void verify_filtered_remote_scan(
+        format::parquet::ParquetScanScheduler& scheduler,
+        format::parquet::ParquetFileContext& context,
+        const std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>>& schema,
+        const io::FileReaderSPtr& local, const CountingParquetRemoteReader& remote,
+        const format::FileScanRequest& request, size_t row_count) {
+    const auto& groups = context.native_metadata->to_thrift().row_groups;
+    ASSERT_EQ(groups.size(), 2);
+    Block block;
+    block.insert({schema[0]->type->create_column(), schema[0]->type, "key"});
+    block.insert({schema[1]->type->create_column(), schema[1]->type, "id"});
+    const auto before = remote.remote_bytes.load();
+    size_t total = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        ASSERT_TRUE(groups[g].columns[0].meta_data.__isset.dictionary_page_offset);
+        std::vector<StoragePageCache::CacheKey> predicate;
+        std::vector<StoragePageCache::CacheKey> output;
+        ASSERT_NO_FATAL_FAILURE(prime_chunk_pages(context, local, false, predicate, g, 0));
+        ASSERT_NO_FATAL_FAILURE(prime_chunk_pages(context, local, false, output, g, 1));
+        bool opened = false;
+        ASSERT_TRUE(scheduler.open_next_row_group(context, schema, request, &opened).ok());
+        ASSERT_TRUE(opened);
+        ASSERT_FALSE(scheduler._current_merge_range_active);
+        ASSERT_TRUE(scheduler._current_predicate_prefetched);
+        ASSERT_FALSE(scheduler._current_non_predicate_prefetched);
+        ASSERT_FALSE(scheduler._current_dictionary_filters.empty());
+        check_prefetch_and_evict(remote, predicate, true);
+        bool first = true;
+        while (scheduler._current_range_idx < scheduler._current_selected_ranges.size()) {
+            size_t rows = 0;
+            bool eof = false;
+            auto status = scheduler.read_next_batch(context, schema, &block, &rows, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_FALSE(eof);
+            ASSERT_GT(rows, 0);
+            if (first) {
+                ASSERT_TRUE(scheduler._current_non_predicate_prefetched);
+                ASSERT_FALSE(scheduler._current_page_pins->output._pages.empty());
+                check_prefetch_and_evict(remote, output, true);
+                first = false;
+            }
+            const auto& values = int32_data_column(*block.get_by_position(1).column);
+            ASSERT_EQ(values.size(), rows);
+            for (size_t i = 0; i < rows; ++i, ++total) {
+                ASSERT_EQ(values.get_element(i), (total / 2) * 8 + 6 + total % 2);
+            }
+            block.clear_column_data();
+        }
+        scheduler.reset_current_row_group();
+        EXPECT_EQ(total, (g + 1) * row_count / 8);
+    }
+    EXPECT_EQ(remote.dryrun_bytes.load(), 0);
+    EXPECT_EQ(remote.remote_bytes.load() - before, 0);
+}
+
 void ParquetScanTest::check_remote_scan(RemoteScan mode, const std::vector<int32_t>& ids,
                                         const std::string& cache_path) {
     using namespace format::parquet;
@@ -3499,39 +3637,73 @@ void ParquetScanTest::check_remote_scan(RemoteScan mode, const std::vector<int32
     std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
     ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
     auto request = std::make_shared<format::FileScanRequest>();
-    request->non_predicate_columns = {field_projection(0)};
-    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    const bool filtered = mode == RemoteScan::FILTERED;
+    format::FileScanRequestBuilder builder(request.get());
+    if (filtered) {
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        request->predicate_only_columns.push_back(format::LocalColumnId(0));
+        auto conjunct = create_int32_function_conjunct(0, "gt", TExprOpcode::GT, 5, false);
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        request->conjuncts.push_back(conjunct);
+    }
+    Defer close([&] {
+        for (const auto& conjunct : request->conjuncts) {
+            conjunct->close();
+        }
+    });
+    ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(filtered ? 1 : 0)).ok());
     if (row_id) {
         request->row_ids = {0};
     }
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RowGroupScanPlan plan;
     ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
                                         &plan, &state.timezone_obj(), &state, &context)
                         .ok());
     std::optional<ScopedStoragePageCache> isolated;
+    RuntimeProfile runtime_profile("scan");
+    ParquetProfile profile;
+    profile.init(&runtime_profile);
     ParquetScanScheduler scheduler;
+    scheduler.set_scan_profile(profile.scan_profile());
     scheduler.set_plan(std::make_shared<RowGroupScanPlan>(std::move(plan)));
     scheduler.set_scan_request(request);
     scheduler.set_runtime_state(&state);
     scheduler.set_timezone(&state.timezone_obj());
     if (!row_id) {
         ASSERT_TRUE(context.native_page_cache_enabled);
-        isolated.emplace();
-        std::vector<StoragePageCache::CacheKey> keys;
-        ASSERT_NO_FATAL_FAILURE(
-                prime_chunk_pages(context, local, mode == RemoteScan::COLD_TAIL, keys));
+        isolated.emplace(256 * 1024 * 1024);
         auto ctx = std::make_shared<ConditionCacheContext>();
         ctx->is_hit = mode != RemoteScan::CONDITION_MISS;
         ctx->filter_result = std::make_shared<std::vector<bool>>(
                 ids.size() / ConditionCacheContext::GRANULE_SIZE, true);
         scheduler.set_condition_cache_context(ctx);
+        if (filtered) {
+            ASSERT_NO_FATAL_FAILURE(verify_filtered_remote_scan(scheduler, context, schema, local,
+                                                                *remote, *request, ids.size()));
+            EXPECT_EQ(profile.page_cache_probe.fallback_chunks->value(), 0);
+            return;
+        }
+        std::vector<StoragePageCache::CacheKey> keys;
+        ASSERT_NO_FATAL_FAILURE(
+                prime_chunk_pages(context, local, mode == RemoteScan::COLD_TAIL, keys));
         const size_t before = remote->remote_bytes.load();
         bool opened = false;
         ASSERT_TRUE(scheduler.open_next_row_group(context, schema, *request, &opened).ok());
         ASSERT_TRUE(opened);
         ASSERT_FALSE(scheduler._current_merge_range_active);
-        check_prefetch_and_evict(*remote, keys, mode == RemoteScan::RESIDENT);
+        const bool resident = mode == RemoteScan::RESIDENT || mode == RemoteScan::DISABLE_AFTER_PIN;
+        check_prefetch_and_evict(*remote, keys, resident);
+        const auto& probes = profile.page_cache_probe;
+        EXPECT_EQ(probes.probes->value(), ctx->is_hit ? keys.size() : 0);
+        EXPECT_EQ(probes.abandoned_pages->value(),
+                  mode == RemoteScan::COLD_TAIL ? keys.size() - 1 : 0);
+        EXPECT_EQ(probes.fallback_chunks->value(), mode == RemoteScan::COLD_TAIL ? 1 : 0);
+        EXPECT_EQ(probes.skipped_bytes->value(), resident ? keys[0].fsize - keys[0].offset : 0);
+        if (mode == RemoteScan::DISABLE_AFTER_PIN) {
+            test::set_config(config::disable_storage_page_cache, true);
+        }
         ASSERT_NO_FATAL_FAILURE(verify_cached_values(scheduler, context, schema, ids));
         EXPECT_EQ(remote->remote_bytes.load() - before, remote->dryrun_bytes.load());
         RecordProperty("prefetch_bytes", std::to_string(remote->dryrun_bytes.load()));
