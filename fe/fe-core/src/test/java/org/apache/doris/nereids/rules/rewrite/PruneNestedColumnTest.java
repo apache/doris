@@ -1191,12 +1191,17 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
 
     @Test
     public void testUnionAllKeepsSharedStructType() throws Exception {
-        // The second consumer needs only k. Reading items.OFFSET for the first
-        // would let the producer drop v, but the UNION literal still has both fields.
-        assertColumn("with c as (select items from nested_array_tbl)"
-                        + " select cardinality(u.items) from (select items from c union all"
-                        + " select cast(array(named_struct('k', 1, 'v', 2)) as array<struct<k:int,v:int>>)) u"
-                        + " union all select element_at(c.items[1], 'k') from c",
+        String query = "with c as (select items from nested_array_tbl)"
+                + " select cardinality(u.items) from (select items from c union all"
+                + " select cast(array(named_struct('k', 1, 'v', 2)) as array<struct<k:int,v:int>>)) u"
+                + " union all select ";
+        // Both consumers need lengths. Reading only offsets preserves the two-field item type.
+        assertColumn(query + "cardinality(c.items) from c", "array<struct<k:int,v:int>>",
+                ImmutableList.of(metaPath("items", "OFFSET")), ImmutableList.of());
+
+        // Reading k alone would drop v from the shared producer. The UNION literal
+        // still has both fields, so the producer must keep the original item type.
+        assertColumn(query + "element_at(c.items[1], 'k') from c",
                 "array<struct<k:int,v:int>>", ImmutableList.of(path("items")), ImmutableList.of());
     }
 

@@ -60,6 +60,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -103,7 +104,8 @@ public class NestedColumnPruning implements CustomRewriter {
             collector.setSkipMetaPath(
                     jobContext.getCascadesContext().isMaterializedViewRewritePlanFragment());
             Map<Slot, List<CollectAccessPathResult>> slotToAccessPaths = collector.collect(plan, statementContext);
-            Map<Integer, AccessPathInfo> slotToResult = pruneDataType(slotToAccessPaths);
+            Map<Integer, AccessPathInfo> slotToResult
+                    = pruneDataType(slotToAccessPaths, collector.getUnionArrayInputs());
 
             if (!slotToResult.isEmpty()) {
                 Map<Integer, AccessPathInfo> slotIdToPruneType = Maps.newLinkedHashMap();
@@ -213,7 +215,7 @@ public class NestedColumnPruning implements CustomRewriter {
     }
 
     private static Map<Integer, AccessPathInfo> pruneDataType(
-            Map<Slot, List<CollectAccessPathResult>> slotToAccessPaths) {
+            Map<Slot, List<CollectAccessPathResult>> slotToAccessPaths, Set<Integer> unionArrayInputs) {
         Map<Integer, AccessPathInfo> result = new LinkedHashMap<>();
         Map<Slot, DataTypeAccessTree> slotIdToAllAccessTree = new LinkedHashMap<>();
         Map<Slot, DataTypeAccessTree> slotIdToPredicateAccessTree = new LinkedHashMap<>();
@@ -289,6 +291,13 @@ public class NestedColumnPruning implements CustomRewriter {
             Slot slot = kv.getKey();
             DataTypeAccessTree accessTree = kv.getValue();
             DataType prunedDataType = accessTree.pruneDataType().orElse(slot.getDataType());
+            // Offsets alone preserve the item type. A second consumer can select one struct
+            // field and narrow the shared slot, leaving it incompatible with a UNION literal.
+            int slotId = slot.getExprId().asInt();
+            if (unionArrayInputs.contains(slotId) && !prunedDataType.equals(slot.getDataType())) {
+                prunedDataType = slot.getDataType();
+                allAccessPaths.put(slotId, Pair.of(ColumnAccessPathType.DATA, ImmutableList.of(slot.getName())));
+            }
             List<ColumnAccessPath> allPaths = buildColumnAccessPaths(slot, allAccessPaths);
             if (shouldSkipAccessInfo(slot, prunedDataType, allPaths)) {
                 continue;

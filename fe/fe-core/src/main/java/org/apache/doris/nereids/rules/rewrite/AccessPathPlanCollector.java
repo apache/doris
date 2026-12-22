@@ -49,9 +49,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
-import org.apache.doris.nereids.types.ArrayType;
-import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.VariantType;
 
@@ -60,6 +57,7 @@ import com.google.common.collect.Multimap;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,7 +69,14 @@ import java.util.TreeSet;
 public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementContext> {
     private Multimap<Integer, CollectAccessPathResult> allSlotToAccessPaths = LinkedHashMultimap.create();
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
+    // UNION ALL forwards array metadata, but all branches must keep the same item type.
+    // Follow slot renames and shared CTEs until the scan has all consumers' paths.
+    private final Set<Integer> unionArrayInputs = new HashSet<>();
     private boolean skipMetaPath;
+
+    Set<Integer> getUnionArrayInputs() {
+        return unionArrayInputs;
+    }
 
     public void setSkipMetaPath(boolean skipMetaPath) {
         this.skipMetaPath = skipMetaPath;
@@ -99,6 +104,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
+            if (unionArrayInputs.contains(generatorOutput.getExprId().asInt())) {
+                for (Slot input : function.getInputSlots()) {
+                    unionArrayInputs.add(input.getExprId().asInt());
+                }
+            }
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(
                     generatorOutput.getExprId().asInt());
             if (function instanceof Explode || function instanceof ExplodeOuter) {
@@ -279,6 +289,9 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             } else if (output instanceof Alias && output.child(0) instanceof Slot
                     && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
                 Slot innerSlot = (Slot) output.child(0);
+                if (unionArrayInputs.contains(output.getExprId().asInt())) {
+                    unionArrayInputs.add(innerSlot.getExprId().asInt());
+                }
                 Collection<CollectAccessPathResult> outerSlotAccessPaths = allSlotToAccessPaths.get(
                         output.getExprId().asInt());
                 for (CollectAccessPathResult outerSlotAccessPath : outerSlotAccessPaths) {
@@ -372,6 +385,9 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 int outerSlotId = outerSlot.getExprId().asInt();
                 int innerSlotId = slots.getValue().getExprId().asInt();
                 allSlotToAccessPaths.putAll(innerSlotId, allSlotToAccessPaths.get(outerSlotId));
+                if (unionArrayInputs.contains(outerSlotId)) {
+                    unionArrayInputs.add(innerSlotId);
+                }
             }
         }
         return null;
@@ -388,25 +404,23 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
         for (int i = 0; i < union.getOutputs().size(); i++) {
             NamedExpression output = union.getOutputs().get(i);
-            // Only array expansion needs this propagation. For example, storage MAX
-            // must compare string values before LENGTH can use the result's offset.
-            if (!output.getDataType().isArrayType()) {
+            // A bare CTE consumer can return a struct or map containing the array
+            // that another consumer expands. It needs the complete value.
+            if (!(output.getDataType() instanceof NestedColumnPrunable)) {
                 continue;
             }
             Collection<CollectAccessPathResult> paths = allSlotToAccessPaths.get(output.getExprId().asInt());
-            // UNION ALL can forward a column's own NULL or OFFSET metadata. A nested
-            // path could change the branch type and leave a complex literal incompatible.
-            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && !paths.isEmpty()
-                    && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
-                            && path.getPath().size() == 2)
-                    && !canPruneStructFields(output.getDataType());
+            // Only forward root array metadata. DISTINCT compares the actual values.
+            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && output.getDataType().isArrayType()
+                    && !paths.isEmpty() && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
+                            && path.getPath().size() == 2);
             for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
                 SlotReference input = inputs.get(i);
                 if (!metadataOnly || !input.getDataType().equals(output.getDataType())) {
-                    // A bare CTE consumer has no Project to request the value for us.
                     exprCollector.collect(input);
                     continue;
                 }
+                unionArrayInputs.add(input.getExprId().asInt());
                 for (CollectAccessPathResult path : paths) {
                     CollectorContext metadata = new CollectorContext(context, false);
                     metadata.setType(ColumnAccessPathType.META);
@@ -419,19 +433,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             child.accept(this, context);
         }
         return null;
-    }
-
-    // A second CTE consumer can request a single struct field. Combined with OFFSET,
-    // that can narrow the producer even though the UNION output keeps its original type.
-    // NestedColumnPruning can remove fields in array items and map values, but never in keys.
-    private static boolean canPruneStructFields(DataType type) {
-        if (type instanceof ArrayType) {
-            return canPruneStructFields(((ArrayType) type).getItemType());
-        }
-        if (type instanceof MapType) {
-            return canPruneStructFields(((MapType) type).getValueType());
-        }
-        return type.isStructType();
     }
 
     @Override

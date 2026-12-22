@@ -635,12 +635,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         Expression argument = arraySort.getArgument(0);
         if ((argument instanceof Lambda)) {
             Lambda lambda = (Lambda) argument;
-            // A comparator may inspect only array lengths, while array_sort still returns every element.
-            // Propagate the result access path through the source expression to preserve its payload.
-            CollectorContext resultContext = copyContext(context);
-            collectArrayPathInLambda(lambda, context);
-            return continueCollectAccessPath(
-                    lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
+            // The comparator decides the order before the caller can inspect the result.
+            // Even an IS NULL check on a sorted element can require actual comparison values.
+            collectArrayPathInLambda(lambda, new CollectorContext(context.statementContext, context.bottomFilter));
+            return continueCollectAccessPath(lambda.getLambdaArgument(0).getArrayExpression(), context);
         }
         return visit(arraySort, context);
     }

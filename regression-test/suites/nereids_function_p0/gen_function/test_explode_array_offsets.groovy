@@ -40,7 +40,14 @@ suite("test_explode_array_offsets", "unnest") {
     sql "set enable_query_cache = false"
     sql "set enable_profile = true"
     sql "set profile_level = 2"
-    def profiles = new ProfileAction(context)
+    // Profiles are local to the FE serving this JDBC connection. The configured
+    // HTTP endpoint can belong to another FE in a multi-FE cluster.
+    def queryFrontend = sql_return_maparray("SHOW FRONTENDS").find {
+        it.CurrentConnected?.toString()?.equalsIgnoreCase("Yes")
+    }
+    assertNotNull(queryFrontend, "Cannot locate the FE running the count queries")
+    def profiles = new ProfileAction(context,
+            new InetSocketAddress(queryFrontend.Host.toString(), queryFrontend.HttpPort.toString().toInteger()))
     def scanBytes = { String token ->
         def profile = profiles.getProfileBySql(token, ["UncompressedBytesRead"])
         // A merged profile can repeat per-instance counters. This table has one tablet.
