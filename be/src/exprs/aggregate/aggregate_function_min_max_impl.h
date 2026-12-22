@@ -149,9 +149,9 @@ AggregateFunctionPtr create_aggregate_function_single_value(const String& name,
                 AggregateFunctionsSingleValue<Data<SingleValueDataColumn>>>(
                 argument_types, result_is_nullable, attr);
     case PrimitiveType::TYPE_FILE:
-        if constexpr (Data<SingleValueDataComplexType>::IS_ANY) {
+        if constexpr (Data<SingleValueDataColumn>::IS_ANY) {
             return creator_without_type::create_unary_arguments<
-                    AggregateFunctionsSingleValue<Data<SingleValueDataComplexType>>>(
+                    AggregateFunctionsSingleValue<Data<SingleValueDataColumn>>>(
                     argument_types, result_is_nullable, attr);
         }
         return nullptr;
