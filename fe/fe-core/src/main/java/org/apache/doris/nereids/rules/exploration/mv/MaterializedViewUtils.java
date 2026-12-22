@@ -69,9 +69,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -86,6 +88,7 @@ import java.util.stream.Collectors;
  * The common util for materialized view
  */
 public class MaterializedViewUtils {
+    private static final int MAX_OPTION_CHOICES = 128;
 
     /**
      * Get related base table info which materialized view plan column reference,
@@ -724,20 +727,8 @@ public class MaterializedViewUtils {
             } catch (IllegalArgumentException e) {
                 throw new AnalysisException(e.getMessage(), e);
             }
-            rejectAnalyzerOptions(hasAnalyzerInBranch(options, fold));
+            rejectAnalyzerOptions(anyChoiceHasAnalyzerOptions(options, fold));
         }
-    }
-
-    // The saved definition retains unselected branches. Only their result expressions can supply options.
-    private static boolean hasAnalyzerInBranch(Expression expression, Function<Expression, Expression> fold) {
-        Optional<List<Expression>> results = expression instanceof Coalesce
-                ? Optional.of(expression.children()) : ExpressionUtils.getCaseWhenLikeBranchResults(expression);
-        if (results.isPresent()) {
-            return results.get().stream().anyMatch(result ->
-                    hasAnalyzerOptions(fold.apply(result)) || hasAnalyzerInBranch(result, fold));
-        }
-        // Look through wrappers such as CAST or CONCAT for nested choices.
-        return expression.children().stream().anyMatch(child -> hasAnalyzerInBranch(child, fold));
     }
 
     private static void rejectAnalyzerOptions(boolean hasOptions) {
@@ -750,14 +741,39 @@ public class MaterializedViewUtils {
     /** Check bound predicates and original SEARCH arguments, including filters pruned before slot binding. */
     public static boolean containsAnalyzerOptions(StatementContext statementContext) {
         return statementContext.hasSearchAnalyzerOptions() || statementContext.getSearchOptionExpressions().stream()
-                .anyMatch(options -> hasAnalyzerOptions(options, ExpressionUtils::foldConstantArgument));
+                .anyMatch(options -> anyChoiceHasAnalyzerOptions(options, ExpressionUtils::foldConstantArgument));
     }
 
-    private static boolean hasAnalyzerOptions(Expression options, Function<Expression, Expression> fold) {
-        // An IF or CASE may choose a different branch when the materialized view is refreshed.
-        return ExpressionUtils.getCaseWhenLikeBranchResults(options)
-                .map(branches -> branches.stream().anyMatch(branch -> hasAnalyzerOptions(branch, fold)))
-                .orElseGet(() -> hasAnalyzerOptions(fold.apply(options)));
+    // An IF, CASE or COALESCE anywhere in the argument may choose another value at refresh or load,
+    // so try each choice in the complete argument. Too many combinations count as options.
+    private static boolean anyChoiceHasAnalyzerOptions(Expression options, Function<Expression, Expression> fold) {
+        Deque<Expression> pending = new ArrayDeque<>();
+        pending.push(options);
+        int expanded = 0;
+        while (!pending.isEmpty()) {
+            Expression candidate = pending.pop();
+            Optional<Expression> choice = candidate.collectFirst(
+                    node -> getChoiceResults((Expression) node).isPresent());
+            if (!choice.isPresent()) {
+                if (hasAnalyzerOptions(fold.apply(candidate))) {
+                    return true;
+                }
+                continue;
+            }
+            if (++expanded > MAX_OPTION_CHOICES) {
+                return true;
+            }
+            Expression node = choice.get();
+            for (Expression result : getChoiceResults(node).get()) {
+                pending.push(candidate.rewriteDownShortCircuit(e -> e == node ? result : e));
+            }
+        }
+        return false;
+    }
+
+    private static Optional<List<Expression>> getChoiceResults(Expression expression) {
+        return expression instanceof Coalesce
+                ? Optional.of(expression.children()) : ExpressionUtils.getCaseWhenLikeBranchResults(expression);
     }
 
     private static boolean hasAnalyzerOptions(Expression value) {

@@ -17,6 +17,12 @@
 
 package org.apache.doris.nereids.rules.exploration.mv;
 
+import org.apache.doris.alter.AlterJobV2.JobState;
+import org.apache.doris.alter.AlterJobV2Factory;
+import org.apache.doris.alter.RollupJobV2;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -30,6 +36,7 @@ import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.utframe.TestWithFeService;
@@ -37,6 +44,7 @@ import org.apache.doris.utframe.TestWithFeService;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Collections;
 
 class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
@@ -213,6 +221,52 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     }
 
     @Test
+    void loadRejectsRollupFilterThatRebindsToMatchOptions() throws Exception {
+        createTable("CREATE TABLE rollup_docs (id INT, body STRING, "
+                + "INDEX idx_body (body) USING INVERTED PROPERTIES('parser' = 'standard')) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        String signature = "match_any(STRING, STRING, STRING)";
+        createFunction("CREATE ALIAS FUNCTION " + signature + " WITH PARAMETER(x, y, z) AS "
+                + "starts_with(concat(x, y, z), 'app')");
+        String insert = "INSERT INTO rollup_docs VALUES (1, 'app')";
+        try {
+            createMv("CREATE MATERIALIZED VIEW rollup_alias AS SELECT id AS doc_id FROM rollup_docs "
+                    + "WHERE match_any(body, 'app', '{\"search_analyzer\":\"standard\"}')");
+            planInsert(insert);
+        } finally {
+            executeSql("DROP FUNCTION IF EXISTS " + signature);
+        }
+        // Creation stores the expanded alias. Replay parses the saved SQL again and now binds MATCH options.
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer")
+                .getTableOrMetaException("rollup_docs");
+        table.getIndexMetaByIndexId(table.getIndexIdByName("rollup_alias")).parseStmt();
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> planInsert(insert));
+        Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+    }
+
+    @Test
+    void pendingRollupReplayCancelsFilterThatRebindsToMatchOptions() throws Exception {
+        long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer").getId();
+        String sql = "CREATE MATERIALIZED VIEW pending_alias AS SELECT id AS doc_id FROM docs WHERE " + MATCH;
+        RollupJobV2 job = AlterJobV2Factory.createRollupJobV2("", 1, dbId, 1, "docs", 1, 1, 1, "docs",
+                "pending_alias", new ArrayList<>(), null, 1, 1, KeysType.DUP_KEYS, (short) 1,
+                new OriginStatement(sql, 0), null);
+        Assertions.assertEquals(JobState.PENDING, job.getJobState());
+        try {
+            job.gsonPostProcess();
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+    }
+
+    private void planInsert(String sql) {
+        StatementContext statement = createStatementCtx(sql);
+        LogicalPlan plan = ((InsertIntoTableCommand) new NereidsParser().parseSingle(sql)).getLogicalQuery();
+        new NereidsPlanner(statement).planWithLock(plan, PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
+    }
+
+    @Test
     void replayPreservesLegacyFilterWithoutBackendConstantFolding() throws Exception {
         String sql = "CREATE MATERIALIZED VIEW sync_mv AS SELECT id AS doc_id FROM docs "
                 + "WHERE SEARCH('body:app', regexp_replace('{XXX}', 'XXX', ''))";
@@ -282,6 +336,40 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
         String dynamic = "SEARCH('body:app', IF(CURRENT_DATE() < DATE '2099-01-01', '{}', " + optIn + "))";
         AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> validateAsync(dynamic));
         Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+    }
+
+    @Test
+    void asyncSearchTriesEachChoiceInTheCompleteOptions() throws Exception {
+        String choice = "IF(CURRENT_DATE() < DATE '2099-01-01', 'mode', %s)";
+        String wrapped = "SEARCH('body:app', CONCAT('{\"', " + choice + ", '\":\"standard\"}'))";
+        validateAsync(String.format(wrapped, "'default_operator'"));
+        String optIn = String.format(wrapped, "'search_analyzer'");
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> validateAsync(optIn));
+        Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+        assertRewriteHook(false, "SELECT id FROM docs WHERE " + optIn);
+        String nested = String.format(wrapped, "COALESCE(NULL, " + String.format(choice, "'search_analyzer'") + ")");
+        assertRewriteHook(false, "SELECT id FROM docs WHERE " + nested);
+        assertRewriteHook(true, "SELECT id FROM docs WHERE " + String.format(wrapped, "'default_operator'"));
+        assertSyncAnalyzerRejected(wrapped.replace("CURRENT_DATE() < DATE '2099-01-01'", "TRUE")
+                .replace("%s", "'search_analyzer'"));
+    }
+
+    @Test
+    void unfoldableChangingOptionsAreRejectedAtBinding() {
+        // Options that the FE cannot fold, such as ELT over today's date, never reach the view check.
+        String predicate = "SEARCH('body:app', CONCAT('{\"', ELT(LEAST(DAYOFMONTH(CURRENT_DATE()), 1), "
+                + "'mode', 'search_analyzer'), '\":\"standard\"}'))";
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> validateAsync(predicate));
+        Assertions.assertTrue(error.getMessage().contains("constant JSON string"), error.getMessage());
+    }
+
+    @Test
+    void tooManyOptionChoicesCountAsOptions() {
+        String options = "'{}'";
+        for (int i = 1; i <= 8; i++) {
+            options = "CONCAT(IF(CURRENT_DATE() < DATE '2099-01-0" + i + "', ' ', ''), " + options + ")";
+        }
+        assertRewriteHook(false, "SELECT id FROM docs WHERE SEARCH('body:app', " + options + ")");
     }
 
     @Test

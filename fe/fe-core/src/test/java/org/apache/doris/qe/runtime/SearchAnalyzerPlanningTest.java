@@ -17,12 +17,19 @@
 
 package org.apache.doris.qe.runtime;
 
+import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
+import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
@@ -37,8 +44,13 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TExprNodeType;
+import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
+import org.apache.doris.thrift.TStreamLoadPutRequest;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -270,6 +282,52 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
             registry.dropUdf(null, name, alias.getArgTypes(), false);
             registry.dropUdfByDb(otherDb);
         }
+    }
+
+    @Test
+    void directStreamLoadRejectsAnalyzerOptions() throws Exception {
+        // A VARCHAR file column needs no cast, so the WHERE slot keeps the indexed table column.
+        createTable("CREATE TABLE load_docs(id INT, body VARCHAR(64), INDEX idx(body) USING INVERTED "
+                + "PROPERTIES('parser'='standard')) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("analyzer_planning");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("load_docs");
+        new NereidsStreamLoadPlanner(db, table, streamLoadTask("body MATCH 'app'")).plan(new TUniqueId(1, 2));
+        NereidsStreamLoadPlanner planner = new NereidsStreamLoadPlanner(db, table,
+                streamLoadTask(String.format(MATCH, "standard")));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> planner.plan(new TUniqueId(1, 3)));
+        Assertions.assertTrue(error.getMessage().contains("not supported in load"), error.getMessage());
+    }
+
+    private static NereidsStreamLoadTask streamLoadTask(String where) throws UserException {
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest();
+        request.setLoadId(new TUniqueId(1, 2));
+        request.setTxnId(3);
+        request.setFileType(TFileType.FILE_STREAM);
+        request.setFormatType(TFileFormatType.FORMAT_CSV_PLAIN);
+        request.setCompressType(TFileCompressType.UNKNOWN);
+        request.setWhere(where);
+        return NereidsStreamLoadTask.fromTStreamLoadPutRequest(request);
+    }
+
+    @Test
+    void matchCacheSkipsLookupLimitedByDatabasePrivilege() throws Exception {
+        String user = "analyzer_table_reader";
+        String predicate = "match_any(body, 'app', '{\"search_analyzer\":\"standard\"}')";
+        addUser(user, true);
+        grantPriv("GRANT SELECT_PRIV ON analyzer_planning.docs TO '" + user + "'@'%'");
+        UserIdentity previous = connectContext.getCurrentUserIdentity();
+        try {
+            useUser(user);
+            // A database grant would show this reader a same-name alias that the cached plan never saw.
+            Assertions.assertFalse(plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow()
+                    .supportSqlCache());
+        } finally {
+            connectContext.setCurrentUserIdentity(previous);
+        }
+        Assertions.assertTrue(plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow()
+                .supportSqlCache());
     }
 
     @Test

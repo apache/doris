@@ -49,6 +49,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.DbUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -939,6 +940,8 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
             ConnectContext ctx = ConnectContextUtil.getDummyCtx(db.getFullName());
             try {
                 command.analyzeDefinition(ctx);
+                // A dropped alias can make the saved SQL bind to MATCH options. Cancel instead of building it.
+                MaterializedViewUtils.checkAnalyzerOptions(ctx.getStatementContext());
             } finally {
                 ctx.cleanup();
             }
