@@ -60,7 +60,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                 ? parseTrustedProxyNetworks(Config.proxy_protocol_networks) : List.of();
         if (Config.enable_proxy_protocol && trustedProxyNetworks.isEmpty()) {
             LOG.warn("enable_proxy_protocol is true but proxy_protocol_networks is empty. "
-                    + "MySQL connections with PROXY protocol headers will be rejected.");
+                    + "MySQL PROXY protocol headers will be accepted without checking the peer address.");
         }
     }
 
@@ -135,9 +135,11 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             if (Config.enable_proxy_protocol) {
                 MysqlChannel mysqlChannel = context.getMysqlChannel();
                 SocketAddress peerAddress = connection.getPeerAddress();
-                boolean trustedProxy = isTrustedProxy(peerAddress);
+                boolean checkProxyPeer = !trustedProxyNetworks.isEmpty();
+                boolean trustedProxy = checkProxyPeer && isTrustedProxy(peerAddress);
                 ProxyProtocolResult result = ProxyProtocolHandler.handle(mysqlChannel);
-                if (result.pType != ProtocolType.NOT_PROXY_PROTOCOL && !trustedProxy) {
+                boolean hasProxyHeader = result.pType != ProtocolType.NOT_PROXY_PROTOCOL;
+                if (hasProxyHeader && checkProxyPeer && !trustedProxy) {
                     String message = "Proxy protocol header is not accepted from "
                             + mysqlChannel.getRemoteHostPortString();
                     LOG.warn("Proxy protocol header rejected from untrusted TCP peer {}", peerAddress);
@@ -145,7 +147,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                     MysqlProto.sendResponsePacket(context);
                     throw new AfterConnectedException(message);
                 }
-                if (trustedProxy) {
+                if (hasProxyHeader || trustedProxy) {
                     // A colocated proxy is ineligible for local password recovery without a forwarded address, too.
                     mysqlChannel.markProxiedConnection();
                 }

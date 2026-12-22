@@ -3326,9 +3326,9 @@ public class Config extends ConfigBase {
     public static boolean enable_proxy_protocol = false;
 
     @ConfField(description = "Trusted TCP peer IP addresses or CIDR networks for the MySQL PROXY protocol, "
-            + "separated by semicolons. An empty list trusts nobody. This setting is read at startup when "
-            + "enable_proxy_protocol is true. Connections from listed peers are ineligible for local "
-            + "password recovery, including when no header is received.")
+            + "separated by semicolons. An empty list disables the peer address check. This setting is read at startup "
+            + "when enable_proxy_protocol is true. Connections with a PROXY header or from listed peers are ineligible "
+            + "for local password recovery.")
     public static String proxy_protocol_networks = "";
 
     @ConfField(description = "Profile async collect expire time. After the query is completed, if the profile is not "

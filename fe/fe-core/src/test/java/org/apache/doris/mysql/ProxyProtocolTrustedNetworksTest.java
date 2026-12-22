@@ -75,11 +75,16 @@ class ProxyProtocolTrustedNetworksTest {
     }
 
     @Test
-    void emptyAllowlistRejectsProxyHeaderWithoutAddress() throws Exception {
+    void emptyAllowlistAcceptsHeadersAndMarksConnectionsAsProxied() throws Exception {
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
-            handleConnection("198.51.100.7", "PROXY UNKNOWN\r\n");
-            Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
-            mysql.verify(() -> MysqlProto.negotiate(context), Mockito.never());
+            TestChannel forwarded = handleConnection("198.51.100.7", HEADER);
+            Assertions.assertEquals(FORWARDED_IP, forwarded.getRemoteIp());
+            Assertions.assertTrue(forwarded.isProxiedConnection());
+
+            TestChannel unknown = handleConnection("127.0.0.1", "PROXY UNKNOWN\r\n");
+            Assertions.assertEquals("127.0.0.1", unknown.getRemoteIp());
+            Assertions.assertTrue(unknown.isProxiedConnection());
+            mysql.verify(() -> MysqlProto.negotiate(context), Mockito.times(2));
         }
     }
 
