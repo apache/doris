@@ -354,7 +354,8 @@ under the License.
         <jaxws-api.version>2.3.0</jaxws-api.version>
         <RoaringBitmap.version>0.8.13</RoaringBitmap.version>
         <hudi-spark.version>hudi-spark3.4.x</hudi-spark.version>
-        <hive.version>3.1.3</hive.version>
+        <!-- Hive 4.2 requires Java 21. Keep the JDK 17 build off the affected 4.1.0 release. -->
+        <hive.version>4.0.1</hive.version>
         <hive.common.version>2.3.9</hive.common.version>
         <mapreduce.client.version>2.10.1</mapreduce.client.version>
         <calcite.version>1.33.0</calcite.version>
@@ -1004,16 +1005,8 @@ under the License.
                     </exclusion>
                 </exclusions>
             </dependency>
-            <!-- Hive-UDF compatibility. User JAVA_UDF jars may declare a symbol class extending
-                 org.apache.hadoop.hive.ql.exec.UDF; regression-test/java-udf-src/pom.xml compiles
-                 against this exact artifact at scope=provided, i.e. the base classes are deliberately
-                 NOT bundled in the user jar and the host must supply them.
-                 The `core` classifier is the unshaded jar: it carries only org/apache/hadoop and
-                 org/apache/hive, no caffeine/fastutil/guava, so it shadows nothing on the classpath.
-                 The wildcard exclusion is load-bearing, not tidiness: a classifier shares its
-                 artifact's pom, so without it hive-exec's 29 non-optional dependencies follow it
-                 onto the consumer's classpath, including a second SLF4J binding. A consumer that
-                 genuinely needs those must re-declare them deliberately. -->
+            <!-- The core classifier shares a POM with the full Hive engine. Keep only the
+                 API classes consumed by the UDF modules and declare their dependencies locally. -->
             <dependency>
                 <groupId>org.apache.hive</groupId>
                 <artifactId>hive-exec</artifactId>
