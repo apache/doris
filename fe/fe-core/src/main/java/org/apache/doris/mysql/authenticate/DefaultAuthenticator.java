@@ -90,8 +90,11 @@ public class DefaultAuthenticator implements Authenticator {
             Env.getCurrentEnv().getAuth().checkPasswordForUserIdentity(request.getUserIdentity(),
                     nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity);
         } else {
+            boolean proxiedConnection = Boolean.TRUE.equals(
+                    request.getProperties().get(NativePasswordResolver.PROXIED_CONNECTION_PROPERTY));
             Env.getCurrentEnv().getAuth().checkPassword(request.getUserName(), request.getRemoteIp(),
-                    nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity);
+                    nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity,
+                    proxiedConnection);
         }
     }
 

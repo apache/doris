@@ -190,8 +190,13 @@ public class Auth implements Writable {
      */
     public void checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
             List<UserIdentity> currentUser) throws AuthenticationException {
+        checkPassword(remoteUser, remoteHost, remotePasswd, randomString, currentUser, false);
+    }
+
+    public void checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
+            List<UserIdentity> currentUser, boolean proxiedConnection) throws AuthenticationException {
         if ((ROOT_USER.equals(remoteUser) || ADMIN_USER.equals(remoteUser)) && Config.skip_localhost_auth_check
-                && "127.0.0.1".equals(remoteHost)) {
+                && !proxiedConnection && "127.0.0.1".equals(remoteHost)) {
             // in case user forget password.
             if (remoteUser.equals(ROOT_USER)) {
                 currentUser.add(UserIdentity.ROOT);

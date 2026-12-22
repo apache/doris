@@ -52,11 +52,12 @@ public class DefaultAuthenticatorTest {
         // mock auth
         new Expectations() {
             {
-                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any, (List<UserIdentity>) any);
+                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any,
+                        (List<UserIdentity>) any, anyBoolean);
                 minTimes = 0;
                 result = new Delegate() {
                     void fakeCheckPassword(String remoteUser, String remoteHost, byte[] remotePasswd,
-                            byte[] randomString, List<UserIdentity> currentUser) {
+                            byte[] randomString, List<UserIdentity> currentUser, boolean proxiedConnection) {
                         UserIdentity userIdentity = new UserIdentity(USER_NAME, IP);
                         currentUser.add(userIdentity);
                     }
@@ -78,7 +79,8 @@ public class DefaultAuthenticatorTest {
     public void testAuthenticateFailed() throws IOException, AuthenticationException {
         new Expectations() {
             {
-                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any, (List<UserIdentity>) any);
+                auth.checkPassword(anyString, anyString, (byte[]) any, (byte[]) any,
+                        (List<UserIdentity>) any, anyBoolean);
                 minTimes = 0;
                 result = new AuthenticationException("exception");
             }
