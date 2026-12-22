@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.processor.post.PlanPostProcessor;
@@ -36,6 +37,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
@@ -291,7 +293,8 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         return requiredOutputSlots;
     }
 
-    private void collectProjectAndScanInputs(Plan plan, Set<Slot> requiredMaterializedSlots) {
+    @VisibleForTesting
+    static void collectProjectAndScanInputs(Plan plan, Set<Slot> requiredMaterializedSlots) {
         if (plan instanceof PhysicalProject) {
             PhysicalProject<?> project = (PhysicalProject<?>) plan;
             for (NamedExpression projectExpr : project.getProjects()) {
@@ -300,6 +303,19 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
                     continue;
                 }
                 requiredMaterializedSlots.addAll(projectExpr.getInputSlots());
+            }
+        } else if (plan instanceof PhysicalFileScan
+                && ((PhysicalFileScan) plan).getTable() instanceof PluginDrivenExternalTable) {
+            PluginDrivenExternalTable table = (PluginDrivenExternalTable) ((PhysicalFileScan) plan).getTable();
+            if (table.supportsTopNLazyMaterialize()) {
+                // Different splits can share a file and row ID but supply different partition values.
+                Set<String> pathKeys = table.getKnownPathPartitionKeys();
+                for (Slot slot : plan.getOutput()) {
+                    Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
+                    if (column.isPresent() && pathKeys.contains(column.get().getName())) {
+                        requiredMaterializedSlots.add(slot);
+                    }
+                }
             }
         } else if (plan instanceof PhysicalCatalogRelation) {
             PhysicalCatalogRelation relation = (PhysicalCatalogRelation) plan;
