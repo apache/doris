@@ -69,6 +69,7 @@
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/common.h"
+#include "storage/segment/dense_nullmap.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/page_pointer.h"
 #include "storage/storage_engine.h"
@@ -78,6 +79,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "storage/types.h"
+#include "util/bitmap.h"
 #include "util/block_compression.h"
 #include "util/coding.h"
 #include "util/mem_info.h"
@@ -400,6 +402,8 @@ std::string get_field_type_string(doris::FieldType type) {
         return "INT";
     case doris::FieldType::OLAP_FIELD_TYPE_BIGINT:
         return "BIGINT";
+    case doris::FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT:
+        return "UNSIGNED_BIGINT";
     case doris::FieldType::OLAP_FIELD_TYPE_LARGEINT:
         return "LARGEINT";
     case doris::FieldType::OLAP_FIELD_TYPE_FLOAT:
@@ -558,6 +562,9 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
         case FieldType::OLAP_FIELD_TYPE_BIGINT: {
             return std::to_string(column.get_int(row));
         }
+        case FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT:
+            // ARRAY and MAP starts are physical offsets without a logical SerDe.
+            return std::to_string(assert_cast<const ColumnOffset64&>(column).get_element(row));
         case FieldType::OLAP_FIELD_TYPE_LARGEINT: {
             // LargeInt is stored as Int128
             const StringRef& data = column.get_data_at(row);
@@ -584,7 +591,6 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
             }
             return "<invalid double>";
         }
-        case FieldType::OLAP_FIELD_TYPE_DATE:
         case FieldType::OLAP_FIELD_TYPE_DATEV2: {
             const StringRef& data = column.get_data_at(row);
             if (data.size == sizeof(uint32_t)) {
@@ -631,6 +637,8 @@ std::string format_column_value(const doris::IColumn& column, size_t row,
             options.timezone = &utc;
             return data_type.to_string(column, row, options);
         }
+        // Legacy DATE is unpacked into VecDateTimeValue, not a four-byte DATEV2.
+        case FieldType::OLAP_FIELD_TYPE_DATE:
         case FieldType::OLAP_FIELD_TYPE_IPV4:
         case FieldType::OLAP_FIELD_TYPE_IPV6:
         case FieldType::OLAP_FIELD_TYPE_UUID:
@@ -664,14 +672,10 @@ struct PageChecksumScanResult {
     bool checksum_ok = false;
     bool footer_size_ok = false;
     bool footer_ok = false;
-    bool has_data_footer = false;
-    bool dense_null = false;
-    EncodingTypePB dict_encoding = UNKNOWN_ENCODING;
-    std::optional<uint64_t> next_array_item_ordinal;
+    PageFooterPB footer;
     uint32_t actual_checksum = 0;
     uint32_t expected_checksum = 0;
     uint32_t footer_size = 0;
-    PageTypePB page_type = UNKNOWN_PAGE_TYPE;
     std::string error;
 
     bool ok() const {
@@ -782,21 +786,10 @@ PageChecksumScanResult check_page_checksum(const FileReaderSPtr& file_reader, ui
         Status footer_status = read_file_exact(file_reader, footer_offset, footer_buffer.data(),
                                                footer_buffer.size());
         if (footer_status.ok()) {
-            PageFooterPB footer;
-            result.footer_ok = footer.ParseFromArray(footer_buffer.data(),
-                                                     static_cast<int>(footer_buffer.size())) &&
-                               footer.has_type() && footer.has_uncompressed_size();
-            if (result.footer_ok) {
-                result.page_type = footer.type();
-                result.has_data_footer = footer.has_data_page_footer();
-                // A missing dictionary footer or encoding yields UNKNOWN_ENCODING.
-                result.dict_encoding = footer.dict_page_footer().encoding();
-                const auto& data = footer.data_page_footer();
-                result.dense_null = data.is_dense_null();
-                if (footer.type() == DATA_PAGE && data.has_next_array_item_ordinal()) {
-                    result.next_array_item_ordinal = data.next_array_item_ordinal();
-                }
-            }
+            result.footer_ok =
+                    result.footer.ParseFromArray(footer_buffer.data(),
+                                                 static_cast<int>(footer_buffer.size())) &&
+                    result.footer.has_type() && result.footer.has_uncompressed_size();
         }
     }
 
@@ -949,7 +942,7 @@ void print_page_checksum_result(uint64_t page_index, const PageChecksumScanResul
               << " checksum_ok=" << (result.checksum_ok ? "true" : "false")
               << " footer_size=" << result.footer_size
               << " footer_ok=" << (result.footer_ok ? "true" : "false")
-              << " page_type=" << PageTypePB_Name(result.page_type);
+              << " page_type=" << PageTypePB_Name(result.footer.type());
     if (!result.error.empty()) {
         std::cout << " error=" << result.error;
     }
@@ -1109,17 +1102,80 @@ Status scan_page_crc_range() {
     return Status::OK();
 }
 
+// CRC covers the page bytes, not the ordinal range or collection that references them.
+Status validate_data_page_footer(const ColumnMetaPB& column, const PageChecksumScanResult& page,
+                                 uint64_t first, uint64_t end, uint64_t num_rows,
+                                 std::optional<uint64_t> items, uint64_t* previous_item_end) {
+    const auto& footer = page.footer;
+    const auto& data = footer.data_page_footer();
+    // An ordinal can point at a checksummed dictionary instead of a data page.
+    if (footer.type() != DATA_PAGE || !footer.has_data_page_footer()) {
+        return Status::Corruption("invalid data page at {} for column {} (page type={})",
+                                  page.offset, column.column_id(), PageTypePB_Name(footer.type()));
+    }
+    // Compact fallback pages may exceed the dense row limit (e.g. a long NULL run).
+    if (data.is_dense_null()) {
+        // A compact reader would interpret this bitmap as NULL runs.
+        if (column.encoding() != ADAPTIVE_DENSE_NULLS) {
+            return Status::Corruption(
+                    "Dense NULL page at {} incompatible with column {} (encoding={})", page.offset,
+                    column.column_id(), get_encoding_string(column.encoding()));
+        }
+        RETURN_IF_ERROR(validate_dense_page_rows(data.num_values()));
+        // A stored bitmap is raw or smaller (LZ4), and is part of the uncompressed body.
+        if (data.nullmap_size() > BitmapSize(data.num_values()) ||
+            data.nullmap_size() > footer.uncompressed_size()) {
+            return Status::Corruption("invalid dense NULL map size {} at {} for column {}",
+                                      data.nullmap_size(), page.offset, column.column_id());
+        }
+    }
+    // The next index key (or the row-count sentinel) is exclusive. A repeated
+    // page pointer can have a valid CRC but cannot cover two different ranges.
+    if (first >= end || end > num_rows || !data.has_first_ordinal() ||
+        data.first_ordinal() != first || data.num_values() != end - first) {
+        return Status::Corruption(
+                "invalid ordinal range at {} for column {}: expected [{}, {}), got start={} "
+                "count={}",
+                page.offset, column.column_id(), first, end, data.first_ordinal(),
+                data.num_values());
+    }
+    // At a page boundary the collection reader takes the next offset from this
+    // footer. Empty collections may give consecutive pages the same end.
+    if (items) {
+        const uint64_t next = data.next_array_item_ordinal();
+        if (!data.has_next_array_item_ordinal() || next < *previous_item_end || next > *items) {
+            return Status::Corruption(
+                    "invalid offset page end at {} for column {}: expected [{}, {}]", page.offset,
+                    column.column_id(), *previous_item_end, *items);
+        }
+        *previous_item_end = next;
+    }
+    return Status::OK();
+}
+
 // Keep the forensic scan linear so every counter and printed example follows page order.
 // NOLINTNEXTLINE(readability-function-size)
 Status print_column_page_checksums(const ColumnMetaPB& column_meta, const OrdinalIndexPB* index,
                                    const FileReaderSPtr& file_reader, uint64_t num_rows,
-                                   int indent_level) {
+                                   int indent_level, std::optional<uint64_t> items) {
     std::string indent(indent_level * 2, ' ');
     // Physical pages are independent of logical iteration. An empty element stream
     // can own a dictionary without an ordinal index, and a VARIANT root can own both.
     std::optional<OrdinalIndexReader> ordinal_index;
     int num_pages = 0;
     if (index != nullptr) {
+        // A direct root is checked as data below. For an indirect root the
+        // reader parses the entries but a missing typed footer defaults to zero entries.
+        const auto& root = index->root_page();
+        if (!root.is_root_data_page()) {
+            const auto page = scan_page_checksum(file_reader, PagePointer(root.root_page()));
+            const auto& index_footer = page.footer.index_page_footer();
+            if (!page.ok() || page.footer.type() != INDEX_PAGE ||
+                index_footer.type() != IndexPageFooterPB::LEAF || !index_footer.has_num_entries()) {
+                return Status::Corruption("invalid ordinal index page at {} for column {}: {}",
+                                          page.offset, column_meta.column_id(), page.error);
+            }
+        }
         doris::OlapReaderStatistics stats;
         ordinal_index.emplace(file_reader, num_rows, *index);
         Status status = ordinal_index->load(false, false, &stats);
@@ -1129,6 +1185,11 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
             return status;
         }
         num_pages = ordinal_index->num_data_pages();
+        // Even locally consistent keys 1,2 leave row zero unreachable.
+        if (num_rows != 0 && (num_pages == 0 || ordinal_index->get_first_ordinal(0) != 0)) {
+            return Status::Corruption("ordinal index does not cover row zero for column {}",
+                                      column_meta.column_id());
+        }
     }
 
     constexpr uint64_t s3_part_size = 5 * 1024 * 1024;
@@ -1145,6 +1206,7 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
     uint64_t previous_end = 0;
     bool have_previous = false;
     int bad_examples = 0;
+    uint64_t previous_item_end = 0;
 
     std::cout << indent << "Page checksum scan:" << std::endl;
     for (int i = 0; i < num_pages; ++i) {
@@ -1168,22 +1230,11 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
         if (!page.readable) {
             ++unreadable_pages;
         } else if (page.ok()) {
-            // An ordinal can point at a checksummed dictionary instead of a data page.
-            // Check the role even for compact fallback pages in an adaptive column.
-            if (page.page_type != DATA_PAGE || !page.has_data_footer) {
-                return Status::Corruption("invalid data page at {} for column {} (page type={})",
-                                          pp.offset, column_meta.column_id(),
-                                          PageTypePB_Name(page.page_type));
-            }
-            // A compact reader would interpret this bitmap as NULL runs.
-            if (page.dense_null && column_meta.encoding() != ADAPTIVE_DENSE_NULLS) {
-                return Status::Corruption(
-                        "Dense NULL page at {} incompatible with column {} (encoding={})",
-                        pp.offset, column_meta.column_id(),
-                        get_encoding_string(column_meta.encoding()));
-            }
+            RETURN_IF_ERROR(validate_data_page_footer(column_meta, page, iter.first_ordinal(),
+                                                      ordinal_index->get_first_ordinal(i + 1),
+                                                      num_rows, items, &previous_item_end));
             ++valid_pages;
-            dense_null_pages += page.dense_null;
+            dense_null_pages += page.footer.data_page_footer().is_dense_null();
         } else {
             ++bad_pages;
         }
@@ -1213,20 +1264,21 @@ Status print_column_page_checksums(const ColumnMetaPB& column_meta, const Ordina
                   << " actual=" << page.actual_checksum << " expect=" << page.expected_checksum
                   << " footer_size=" << page.footer_size
                   << " footer_ok=" << (page.footer_ok ? "true" : "false") << std::endl;
+        const auto dict_encoding = page.footer.dict_page_footer().encoding();
         if (!page.readable) {
             dict_unreadable = true;
         } else if (!page.ok()) {
             dict_bad = true;
-        } else if (page.page_type != DICTIONARY_PAGE || page.dense_null ||
-                   (page.dict_encoding != PLAIN_ENCODING &&
-                    page.dict_encoding != PLAIN_ENCODING_V2 &&
-                    page.dict_encoding != PLAIN_ENCODING_V3)) {
+        } else if (page.footer.type() != DICTIONARY_PAGE ||
+                   page.footer.data_page_footer().is_dense_null() ||
+                   (dict_encoding != PLAIN_ENCODING && dict_encoding != PLAIN_ENCODING_V2 &&
+                    dict_encoding != PLAIN_ENCODING_V3)) {
             // A compact data page also has a clear dense flag. Only binary plain decoders
             // expose dictionary words; a registered value codec such as DICT does not.
             return Status::Corruption(
                     "invalid dictionary page at {} for column {} (page type={}, encoding={})",
-                    dict_page.offset, column_meta.column_id(), PageTypePB_Name(page.page_type),
-                    EncodingTypePB_Name(page.dict_encoding));
+                    dict_page.offset, column_meta.column_id(), PageTypePB_Name(page.footer.type()),
+                    EncodingTypePB_Name(dict_encoding));
         }
     }
 
@@ -1492,12 +1544,16 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
             return Status::Corruption("invalid last offset page for column {} at {}: {}",
                                       meta.column_id(), last.page().offset, page.error);
         }
-        if (page.next_array_item_ordinal != items) {
+        const auto& data = page.footer.data_page_footer();
+        // The terminal offset must account for every item, even without a full scan.
+        if (page.footer.type() != DATA_PAGE || !data.has_next_array_item_ordinal() ||
+            data.next_array_item_ordinal() != items) {
             return Status::Corruption(
                     "invalid terminal offset for column {}: expected {} items, got {}",
                     meta.column_id(), items,
-                    page.next_array_item_ordinal ? std::to_string(*page.next_array_item_ordinal)
-                                                 : "missing");
+                    data.has_next_array_item_ordinal()
+                            ? std::to_string(data.next_array_item_ordinal())
+                            : "missing");
         }
     }
     if (rows.count == 0 || items == 0 || rows.count == num_rows) {
@@ -1532,7 +1588,8 @@ Status get_element_range(const ColumnMetaPB& meta, int offset_idx,
 // NOLINTNEXTLINE(readability-function-size)
 Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
                          const FileReaderSPtr& file_reader, uint64_t num_segment_rows,
-                         ColumnReadRange rows, int indent_level) {
+                         ColumnReadRange rows, int indent_level,
+                         std::optional<uint64_t> offset_items = std::nullopt) {
     std::string indent(indent_level * 2, ' ');
     std::string column_name;
     if (column_meta.has_column_path_info() && column_meta.column_path_info().has_path()) {
@@ -1652,7 +1709,8 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
         }
         if (ordinal != nullptr || column_meta.has_dict_page()) {
             RETURN_IF_ERROR(print_column_page_checksums(column_meta, ordinal, file_reader,
-                                                        num_segment_rows, indent_level));
+                                                        num_segment_rows, indent_level,
+                                                        offset_items));
         }
     }
     if (FLAGS_check_only && !is_scalar_type(field_type)) {
@@ -1718,8 +1776,13 @@ Status print_column_meta(const doris::segment_v2::ColumnMetaPB& column_meta,
                         "selected range exceeds row count of child {} of column {}", i,
                         column_meta.column_id());
             }
-            RETURN_IF_ERROR(
-                    print_column_meta(child, file_reader, child_rows, range, indent_level + 1));
+            // Only the offset stream indexes parent rows into the flattened items.
+            const auto items =
+                    element_columns != 0 && i == element_columns
+                            ? std::optional<uint64_t>(column_meta.children_columns(0).num_rows())
+                            : std::nullopt;
+            RETURN_IF_ERROR(print_column_meta(child, file_reader, child_rows, range,
+                                              indent_level + 1, items));
         }
         return Status::OK();
     }

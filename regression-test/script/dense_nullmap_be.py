@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Own a BE or regression process group until shutdown or suite completion."""
+"""Own a BE, SQL client or regression process group until shutdown or command completion."""
 
 import ctypes
 import os
@@ -56,16 +56,20 @@ def main():
     if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
 
-    suite = sys.argv[1:2] == ["--suite"]
-    command = sys.argv[2:] if suite else ["output/be/bin/start_be.sh", "--daemon"]
+    sql = sys.argv[1:2] == ["--sql"]
+    run_to_exit = sql or sys.argv[1:2] == ["--suite"]
+    command = sys.argv[2:] if run_to_exit else ["output/be/bin/start_be.sh", "--daemon"]
     launcher = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        if suite:
-            # Either the suite finishes or the shell closes the only writer.
+        if run_to_exit:
+            # A connected SQL client can stall waiting for the FE to read BE config.
+            deadline = time.monotonic() + 30 if sql else None
             # Leave the leader waitable until the process group is cleaned up.
             while not select.select([sys.stdin], [], [], 0.1)[0]:
                 if os.waitid(os.P_PID, launcher.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                     break
+                if deadline is not None and time.monotonic() >= deadline:
+                    sys.exit("Startup SQL timed out")
         else:
             sys.stdin.buffer.read()
     finally:
@@ -73,7 +77,7 @@ def main():
         # Its unreaped PID pins the group even if the daemon already exited.
         os.killpg(launcher.pid, signal.SIGKILL)
         launcher.wait(timeout=30)
-        reap_children(None if suite else Path("output/be/bin/be.pid"))
+        reap_children(None if run_to_exit else Path("output/be/bin/be.pid"))
     sys.exit(launcher.returncode)
 
 

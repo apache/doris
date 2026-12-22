@@ -97,7 +97,7 @@ echo $$ > leader
         self.run_daemon(False, replace_pid=True)
 
 
-    def run_launcher(self, mode):
+    def run_launcher(self, mode, *, omit_query=False, omit_heartbeat=False):
         # Exercise the real shell, supervisor, lock and process groups. Only
         # the cluster endpoints and the regression command are stand-ins.
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,8 +109,10 @@ echo $$ > leader
             (root / "output/be/lib").mkdir()
             (root / "output/fe/conf").mkdir(parents=True)
             (root / "regression-conf.groovy").touch()
-            (root / "output/be/conf/be.conf").write_text("heartbeat_service_port=9050\n")
-            (root / "output/fe/conf/fe.conf").write_text("query_port=9030\n")
+            (root / "output/be/conf/be.conf").write_text(
+                "" if omit_heartbeat else "heartbeat_service_port=9050\n"
+            )
+            (root / "output/fe/conf/fe.conf").write_text("" if omit_query else "query_port=9030\n")
             (root / "output/be/lib/doris_be").symlink_to(shutil.which("sleep"))
 
             def stub(name, body):
@@ -130,6 +132,11 @@ echo $! > output/be/bin/be.pid
 if [[ -s output/be/bin/be.pid ]]; then echo "pid=$(cat output/be/bin/be.pid),"; fi
 """)
             stub("mysql", """
+[[ $2 == -P9030 ]]
+if [[ $MODE == cancel_config && $* == *CONFIG* ]] ||
+   [[ $MODE == cancel_readiness && -s output/be/bin/be.pid && $* == *BACKENDS* ]]; then
+    sleep 30 & echo "$$ $!" > blocked; wait
+fi
 if [[ $* == *CONFIG* ]]; then echo 'Value: false'; exit; fi
 echo 'BackendId: 10
 Host: 127.0.0.1
@@ -156,32 +163,48 @@ esac
                 cwd=tmp, env=env
             ) as proc:
                 try:
-                    if mode == "cancel":
+                    cancel = mode.startswith("cancel")
+                    if cancel:
                         deadline = time.monotonic() + 10
                         while not (root / "blocked").exists() or not (root / "blocked").stat().st_size:
                             self.assertIsNone(proc.poll())
                             self.assertLess(time.monotonic(), deadline)
                             time.sleep(0.02)
                         proc.terminate()  # Only the launcher receives TERM.
-                    self.assertEqual({"ok": 0, "fail": 7, "cancel": 143}[mode],
-                                     proc.wait(timeout=5 if mode == "cancel" else 15))
+                    self.assertEqual(143 if cancel else {"ok": 0, "fail": 7}[mode],
+                                     proc.wait(timeout=5 if cancel else 15))
                 finally:
                     if proc.poll() is None:
                         proc.kill()
                 pids = (root / "daemons").read_text().split()
-                if mode == "cancel":
+                if cancel:
                     pids += (root / "blocked").read_text().split()
                 for pid in pids:
                     self.assertFalse(Path(f"/proc/{pid}").exists(), pid)
                 self.assertFalse((root / "output/be/bin/be.pid").exists())
                 with (root / "output/be/conf/be.conf").open() as conf:
                     fcntl.flock(conf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if mode in ("cancel_config", "cancel_readiness"):
+                    self.assertFalse((root / "calls").exists())
+                    return
                 phases = ["write", "reopen"] if mode == "ok" else ["write"]
                 self.assertEqual([f"{phase} {root}/regression-conf.groovy" for phase in phases],
                                  (root / "calls").read_text().splitlines())
 
     def test_launcher_reopens_with_absolute_config(self):
         self.run_launcher("ok")
+
+    def test_launcher_default_query_port(self):
+        self.run_launcher("ok", omit_query=True)
+
+    def test_launcher_default_heartbeat_port(self):
+        self.run_launcher("ok", omit_heartbeat=True)
+
+    def test_launcher_cancel_config(self):
+        self.run_launcher("cancel_config")
+
+    def test_launcher_cancel_readiness(self):
+        self.run_launcher("cancel_readiness")
 
     def test_launcher_stops_on_suite_failure(self):
         self.run_launcher("fail")

@@ -320,12 +320,12 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
             rejectFooter([0x12, wrongType.size()] + wrongType + [0x18, 0], "invalid outer NULL stream")
         }
 
-        // One ordinal entry pointing at a checksummed data page. Only the footer
-        // is needed: a physical scan must validate metadata without decoding values.
-        def checkedPage = { int type, List typedFooter ->
-            byte[] bytes = ([8, type, 16, 0] + typedFooter) as byte[]
-            def buffer = java.nio.ByteBuffer.allocate(bytes.length + 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            buffer.put(bytes).putInt(bytes.length)
+        // Most physical checks need only a footer; index and value reads also need a body.
+        def checkedPage = { int type, List typedFooter, List body = [] ->
+            byte[] bytes = ([8, type, 16, body.size()] + typedFooter) as byte[]
+            def buffer = java.nio.ByteBuffer.allocate(body.size() + bytes.length + 8)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buffer.put(body as byte[]).put(bytes).putInt(bytes.length)
             def crc = new java.util.zip.CRC32C()
             crc.update(buffer.array(), 0, buffer.position())
             return buffer.putInt((int) crc.value).array()
@@ -336,9 +336,9 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         def offsetPage = { int tail -> checkedPage(1, dataFooter(32, tail)) } // next_array_item_ordinal
         def oneRow = { List column -> [8, 1] + field(0x12, column) + [0x18, 1] }
         def emptyPage = offsetPage(0)
-        def ordinalFor = { byte[] page ->
-            def pointer = field(0x0a, [8, 0, 16, page.length])
-            field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, 1])))
+        def ordinalFor = { byte[] page, int pos = 0, boolean direct = true ->
+            def pointer = field(0x0a, [8, pos, 16, page.length])
+            field(0x42, [8, 1] + field(0x3a, field(0x0a, pointer + [16, direct ? 1 : 0])))
         }
         def ordinal = ordinalFor(emptyPage)
         def emptyInt = field(0x52, [0x18, 5, 0x28, 6, 0x38, 1, 0x58, 0])
@@ -365,6 +365,99 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
         def compactPage = checkedPage(1, dataFooter(40, 0))
         def compact = inspectFooter(oneRow(wrapped), null, compactPage, scan)
         assertTrue(compact.contains("dense_null_pages=0"), compact)
+
+        // The physical scan checks the footer, not the slot array. The two
+        // three-byte varints below encode 65536 and 65537 respectively.
+        def adaptiveInt = [0x18, 5, 0x28, 10, 0x38, 1, 0xf0, 1, 2] + noCompression
+        def checkCount = { List countBytes, int denseFlag, int mapSize, List body, String reason ->
+            def typed = field(0x3a, [8, 0, 16] + countBytes + [24, mapSize, 40, denseFlag])
+            def data = checkedPage(1, typed, body)
+            def rows = countBytes == [0] ? [1] : countBytes
+            inspectFooter([8, 1] + field(0x12, adaptiveInt + ordinalFor(data)) + [24] + rows,
+                          reason, data, scan)
+        }
+        checkCount([0], 1, 0, [], "Invalid dense NULL page row count 0")
+        checkCount([128, 128, 4], 1, 0, [], null)
+        checkCount([129, 128, 4], 1, 0, [], "Invalid dense NULL page row count 65537")
+        checkCount([129, 128, 4], 0, 0, [], null)
+        checkCount([1], 1, 2, [0, 0], "invalid dense NULL map size")
+        checkCount([1], 1, 1, [], "invalid dense NULL map size")
+
+        // A one-slot PLAIN page is valid on its own, but cannot cover two rows.
+        def intPage = { int first ->
+            checkedPage(1, field(0x3a, [8, first, 16, 1, 24, 0, 40, 1]), [1, 0, 0, 0, 42, 0, 0, 0])
+        }
+        def single = intPage(0)
+        def inline = { List col, int rows -> [8, 1] + field(0x12, col) + [24, rows] }
+        inspectFooter(inline(adaptiveInt + ordinalFor(single), 2), "invalid ordinal range", single, scan)
+
+        // Ordinal keys are length-prefixed big-endian uint64, followed by
+        // (offset, size) varints. All pointers in these tiny files fit in one byte.
+        def indexed = { List pages, List keys, List refs, int role = 2, boolean typed = true ->
+            def bytes = []
+            def pointers = pages.collect { page ->
+                def pointer = [bytes.size(), page.length]
+                bytes.addAll(page.toList())
+                pointer
+            }
+            def entries = []
+            keys.eachWithIndex { key, i ->
+                entries.addAll([8, 0, 0, 0, 0, 0, 0, 0, key] + pointers[refs[i]])
+            }
+            def indexPage = checkedPage(role, typed ? field(0x42, [8, keys.size(), 16, 1]) : [], entries)
+            def index = ordinalFor(indexPage, bytes.size(), false)
+            return [index, (bytes + indexPage.toList()) as byte[]]
+        }
+        def checkIndex = { List stream, int rows, String reason ->
+            inspectFooter(inline(adaptiveInt + stream[0], rows), reason, stream[1], scan)
+        }
+        checkIndex(indexed([], [], []), 1, "does not cover row zero")
+        checkIndex(indexed([], [], [], 1), 1, "invalid ordinal index page")
+        checkIndex(indexed([], [], [], 2, false), 1, "invalid ordinal index page")
+        checkIndex(indexed([intPage(1), intPage(2)], [1, 2], [0, 1]), 3, "does not cover row zero")
+        checkIndex(indexed([single], [0, 1], [0, 0]), 2, "invalid ordinal range")
+        checkIndex(indexed([single, intPage(1)], [0, 1], [0, 1]), 2, null)
+
+        // One item total. Keep the terminal offset correct while varying
+        // intermediate ends, including equal ends for empty collections.
+        def checkEnds = { List ends, String reason ->
+            def pages = []
+            ends.eachWithIndex { next, i ->
+                def extra = next == null ? [] : [32, next]
+                pages.add(checkedPage(1, field(0x3a, [8, i, 16, 1, 24, 0] + extra)))
+            }
+            def keys = (0..<ends.size()).toList()
+            def (index, bytes) = indexed(pages, keys, keys)
+            def stream = field(0x52, [24, 8, 40, 6, 88, ends.size()] + noCompression + index)
+            def element = field(0x52, adaptiveInt + [88, 1] + ordinalFor(single, bytes.length))
+            byte[] prefix = (bytes.toList() + single.toList()) as byte[]
+            for (def col in [[24, 19] + element + stream, [24, 20] + element + element + stream]) {
+                inspectFooter(inline(col, ends.size()), reason, prefix, scan)
+            }
+        }
+        checkEnds([1, 1], null)
+        checkEnds([2, 1], "invalid offset page end")
+        checkEnds([null, 1], "invalid offset page end")
+        checkEnds([1, 0, 1], "invalid offset page end")
+
+        // Real PLAIN cells in an external V3 directory, without changing the
+        // FE's date conversion policy. DATE takes three bytes, DATEV2 four.
+        def packedDate = (2024 << 9) | (2 << 5) | 29
+        def dateBytes = [packedDate & 255, (packedDate >> 8) & 255, packedDate >> 16]
+        def dateBody = [1, 0, 0, 0] + dateBytes
+        def datePage = checkedPage(1, dataFooter(40, 0), dateBody)
+        def dateV2Page = checkedPage(1, dataFooter(40, 0), dateBody + [0])
+        def dateMeta = { int id, int type, List index ->
+            [8, id, 16, id, 24, type, 40, 2, 56, 1, 88, 1] + noCompression + index
+        }
+        def dateV1Meta = dateMeta(0, 14, ordinalFor(datePage))
+        def dateV2Meta = dateMeta(1, 28, ordinalFor(dateV2Page, datePage.length))
+        def datePages = datePage.toList() + dateV2Page.toList()
+        def directory = [8, 2, 24, 1, 88, datePages.size()] +
+                field(0x62, [8, 0, 16, dateV1Meta.size()]) + field(0x62, [8, 1, 16, dateV2Meta.size()])
+        def dates = inspectFooter(directory, null, (datePages + dateV1Meta + dateV2Meta) as byte[], ["--rows=1"])
+        assertEquals(["[0] 2024-02-29", "[0] " + packedDate],
+                     dates.readLines().collect { it.trim() }.findAll { it.startsWith("[0] ") })
 
         // Wrapped VARCHAR (17) with DICT (5). Both pointers have valid CRCs, so
         // the inspector must distinguish page roles without reading any values.
@@ -457,8 +550,13 @@ suite("test_dense_nullmap", "p0,nonConcurrent") {
                 "UNKNOWN", dense, "BIT_SHUFFLE", plain,
                 "UNKNOWN", dense, dense, "BIT_SHUFFLE", plain
             ])
-            // Only ARRAY elements and MAP keys/values use two-digit integers in this fixture.
+            // The flattened values alone cannot distinguish which parent was empty.
             assertEquals(1, files.size())
+            def starts = dump(files[0], ["--rows=-1"]).split(/(?m)^ *=== /)
+                    .findAll { it.contains("type=UNSIGNED_BIGINT,") }
+                    .collect { section -> section.readLines().collect { it.trim() }.findAll { it.startsWith("[") } }
+            assertEquals([["[0] 0", "[1] 0", "[2] 3"], ["[0] 0", "[1] 0", "[2] 2"]], starts)
+            // Only ARRAY elements and MAP keys/values use two-digit integers in this fixture.
             def elements = { List options ->
                 dump(files[0], options).findAll(/(?m)^ +\[\d+\] (\d\d)$/) { line, value -> value.toInteger() }
             }
