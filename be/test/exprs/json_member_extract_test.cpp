@@ -43,6 +43,25 @@
 namespace doris {
 namespace {
 
+// Value equality alone cannot detect a disabled optimization: the unfused path
+// returns the same rows. Count executions of the extraction child in each tree.
+class CountingJsonExtract final : public VectorizedFnCall {
+public:
+    using VectorizedFnCall::VectorizedFnCall;
+
+    Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result) const override {
+        ++executions;
+        return VectorizedFnCall::execute_column_impl(context, block, selector, count, result);
+    }
+
+    mutable size_t executions = 0;
+};
+
+size_t json_extract_calls(const VExprSPtr& expr) {
+    return static_cast<const CountingJsonExtract&>(*expr->children()[0]).executions;
+}
+
 VExprSPtr json_member_expr(const std::string& path, bool file_local,
                            const std::string& function = "jsonb_extract", bool strict = false,
                            DataTypePtr target = std::make_shared<DataTypeString>()) {
@@ -77,7 +96,7 @@ VExprSPtr json_member_expr(const std::string& path, bool file_local,
     node.__set_is_nullable(true);
     node.__set_fn(fn);
     node.__set_num_children(2);
-    auto extract = VectorizedFnCall::create_shared(node);
+    auto extract = std::make_shared<CountingJsonExtract>(node);
     auto slot = VSlotRef::create_shared(0, 0, -1, make_nullable(text), "doc");
     extract->add_child(cast(json, slot, strict));
     extract->add_child(VLiteral::create_shared(text, Field::create_field<TYPE_STRING>(path)));
@@ -146,6 +165,8 @@ TEST(JsonMemberExtractTest, MatchesJsonbForMixedRows) {
                 reference->execute_column(&ref_ctx, &block, nullptr, block.rows(), expected).ok());
         ColumnPtr actual;
         ASSERT_TRUE(expr->execute_column(&ctx, &block, nullptr, block.rows(), actual).ok());
+        EXPECT_EQ(json_extract_calls(expr), 0U);
+        EXPECT_EQ(json_extract_calls(reference), 1U);
         for (size_t i = 0; i < block.rows(); ++i) {
             EXPECT_EQ(direct->compare_at(i, i, *expected, 1), 0) << i;
             EXPECT_EQ(actual->compare_at(i, i, *expected, 1), 0) << i;
@@ -211,6 +232,8 @@ TEST(JsonMemberExtractTest, ReusesOuterCastForTypedMembers) {
                     ref->execute_column(&ref_ctx, &block, nullptr, block.rows(), expected).ok());
             ColumnPtr actual;
             ASSERT_TRUE(expr->execute_column(&ctx, &block, nullptr, block.rows(), actual).ok());
+            EXPECT_EQ(json_extract_calls(expr), 0U);
+            EXPECT_EQ(json_extract_calls(ref), 1U);
             ASSERT_FALSE(actual->is_null_at(0));
             for (size_t i = 0; i < block.rows(); ++i) {
                 EXPECT_EQ(actual->compare_at(i, i, *expected, 1), 0) << i;
