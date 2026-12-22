@@ -696,6 +696,9 @@ Status VExpr::create_expr_tree(const TExpr& texpr, VExprContextSPtr& ctx) {
     int node_idx = 0;
     VExprSPtr e;
     Status status = create_tree_from_thrift(texpr.nodes, &node_idx, e, ctx);
+    if (status.ok() && texpr.__isset.file_scan_conjunct_id) {
+        ctx->set_file_scan_conjunct_id(texpr.file_scan_conjunct_id);
+    }
     if (status.ok() && node_idx + 1 != texpr.nodes.size()) {
         status = Status::InternalError(
                 "Expression tree only partially reconstructed. Not all thrift nodes were "

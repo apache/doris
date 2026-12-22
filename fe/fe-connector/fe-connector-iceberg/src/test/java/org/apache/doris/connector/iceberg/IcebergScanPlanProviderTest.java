@@ -2163,6 +2163,21 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void streamingRangesProveOnlyPartitionInputs() throws Exception {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("p").build();
+        Table table = createTable("streaming", PART_SCHEMA, spec);
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/data.parquet", 512, null, "p=1")).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorExpression filter = new ConnectorAnd(List.of(eqInt("id", 7), eqInt("p", 1)));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(new IcebergTableHandle("db1", "streaming"),
+                Collections.emptyList()).filter(Optional.of(filter)).build();
+        List<ConnectorScanRange> ranges = drain(provider.streamSplits(emptySession(), request));
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(Set.of(1), ranges.get(0).getPartitionEnforcedConjuncts());
+    }
+
+    @Test
     public void planScanUnpushablePredicateScansAllFiles() {
         Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
         table.newAppend()

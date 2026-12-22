@@ -61,6 +61,11 @@ public class PluginDrivenScanNodeScanProviderSelectionTest {
     @Test
     public void mixedNativeRangesKeepParquetScannerContract() {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        Connector connector = Mockito.mock(Connector.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(connector.getScanPlanProvider(handle)).thenReturn(Mockito.mock(ConnectorScanPlanProvider.class));
+        Deencapsulation.setField(node, "connector", connector);
+        Deencapsulation.setField(node, "currentHandle", handle);
         TFileScanRangeParams params = new TFileScanRangeParams();
         Deencapsulation.setField(node, "params", params);
         ConnectorScanRange scanRange = Mockito.mock(ConnectorScanRange.class);

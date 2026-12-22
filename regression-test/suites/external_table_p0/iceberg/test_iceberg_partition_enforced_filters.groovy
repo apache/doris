@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_iceberg_partition_enforced_filters",
         "p0,external,iceberg,external_docker,external_docker_iceberg") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))) {
@@ -24,6 +26,8 @@ suite("test_iceberg_partition_enforced_filters",
     String restPort = context.config.otherConfigs.get("iceberg_rest_uri_port")
     String minioPort = context.config.otherConfigs.get("iceberg_minio_port")
     def oldBatch = sql("show variables like 'enable_external_table_batch_mode'")[0][1]
+    def oldProfile = sql("select @@enable_profile")[0][0]
+    def oldLevel = sql("select @@profile_level")[0][0]
     def oldBatchSize = sql("show variables like 'num_files_in_batch_mode'")[0][1]
 
     spark_iceberg_multi """
@@ -113,7 +117,18 @@ suite("test_iceberg_partition_enforced_filters",
                 assertEquals("30", sums[0][0].toString())
             }
         }
+        // The old month file still needs ts. Only the day files can drop that physical input.
+        sql "set enable_profile = true"
+        sql "set profile_level = 2"
+        String token = "partition_filters_${UUID.randomUUID()}"
+        def rows = sql "select /* ${token} */ amount from ${db}.transformed where ${wholeDay} order by amount"
+        assertEquals(["10", "30", "40"], rows.collect { it[0].toString() })
+        String profile = new ProfileAction(context).getProfileBySql(token, ["IcebergSkippedFilterColumns"])
+        def skipped = profile =~ /IcebergSkippedFilterColumns:\s*([0-9,]+)/
+        assertTrue(skipped.findAll().any { Long.parseLong(it[1].replace(",", "")) > 0 }, profile)
     } finally {
+        sql "set enable_profile = ${oldProfile}"
+        sql "set profile_level = ${oldLevel}"
         sql "set enable_external_table_batch_mode = ${oldBatch}"
         sql "set num_files_in_batch_mode = ${oldBatchSize}"
     }

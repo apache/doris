@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
@@ -31,6 +32,9 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TFileScanSlotInfo;
+import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -128,6 +132,34 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
             Assertions.assertEquals(mixed ? List.of(cast, plain) : List.of(cast), conjuncts);
             Assertions.assertEquals(mixed ? List.of(input, output) : List.of(output), desc.getAllSlotIds());
         }
+    }
+
+    @Test
+    public void onlyProvedFilterInputsCarryAConsumerId() throws Exception {
+        List<Expr> planned = planConjuncts("cast(code as int) = 5 and id = 1");
+        Expr cast = planned.stream().filter(PluginDrivenScanNode::containsCastExpr).findFirst().get();
+        Expr plain = planned.stream().filter(expr -> !PluginDrivenScanNode.containsCastExpr(expr)).findFirst().get();
+        PluginDrivenScanNode node = nodeWith(new ArrayList<>(List.of(cast, plain)), false);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        node.indexPartitionFilters(filter.get());
+        SlotId input = plain.getInputSlotRef().iterator().next().getSlotId();
+        SlotId other = cast.getInputSlotRef().iterator().next().getSlotId();
+        node.setFilterOnlySlots(Set.of(input, other));
+        TFileScanRangeParams params = new TFileScanRangeParams().setRequiredSlots(List.of(
+                new TFileScanSlotInfo().setSlotId(input.asInt()), new TFileScanSlotInfo().setSlotId(other.asInt())));
+        Deencapsulation.setField(node, "params", params);
+        Deencapsulation.setField(node, "desc", new TupleDescriptor(new TupleId(1)));
+        Deencapsulation.setField(node, "pushDownCountSlotIds", Collections.emptyList());
+        Deencapsulation.setField(node, "pushDownAggNoGroupingOp", TPushAggOp.NONE);
+        Mockito.doReturn(false).when(node).useTopnFilter();
+        TPlanNode thrift = new TPlanNode().setConjuncts(List.of(
+                ExprToThriftVisitor.treeToThrift(cast), ExprToThriftVisitor.treeToThrift(plain)));
+        node.toThrift(thrift);
+        Assertions.assertFalse(thrift.getConjuncts().get(0).isSetFileScanConjunctId());
+        Assertions.assertTrue(thrift.getConjuncts().get(1).isSetFileScanConjunctId());
+        Assertions.assertEquals(0, thrift.getConjuncts().get(1).getFileScanConjunctId());
+        Assertions.assertTrue(params.getRequiredSlots().get(0).isSetFilterConjunctId());
+        Assertions.assertFalse(params.getRequiredSlots().get(1).isSetFilterConjunctId());
     }
 
     @Test

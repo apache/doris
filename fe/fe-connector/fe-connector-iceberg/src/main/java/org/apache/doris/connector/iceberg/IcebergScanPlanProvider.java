@@ -657,7 +657,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             return new IcebergStreamingSplitSource(tasks, table, scan.snapshot(), scanSchema, formatVersion,
                     partitioned, orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
                     iceHandle.getRewriteFileScope(), iceHandle, readControl, requiresRowId(columns),
-                    request.getScanContext(), request.allBackendsSupport("native-avro-reader"));
+                    request.getScanContext(), request.allBackendsSupport("native-avro-reader"), filter);
         } catch (RuntimeException e) {
             throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
         }
@@ -878,7 +878,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
                 UnaryOperator<String> uriNormalizer, long sliceSize, long coarseSplitSize, Set<String> rewriteScope,
                 IcebergTableHandle handle, ManifestReadControl readControl, boolean requiresRowId,
-                ConnectorScanContext scanContext, boolean supportsAvro) {
+                ConnectorScanContext scanContext, boolean supportsAvro, Optional<ConnectorExpression> filter) {
             this.tasks = tasks;
             this.readControl = readControl;
             this.scanContext = scanContext;
@@ -896,6 +896,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             this.handle = handle;
             this.requiresRowId = requiresRowId;
             this.supportsAvro = supportsAvro;
+            if (partitioned && filter.isPresent()) {
+                scratch.partitionFilters = new IcebergPartitionFilterEvaluator(scanSchema, zone, filter.get());
+            }
         }
 
         @Override
