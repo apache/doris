@@ -51,6 +51,8 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.algebra.Limit;
+import org.apache.doris.nereids.trees.plans.algebra.TopN;
 import org.apache.doris.nereids.trees.plans.algebra.Union;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
@@ -399,12 +401,24 @@ class FileScanStatsTest {
         new Group(null, expression, null);
         RequestPropertyDeriver deriver = new RequestPropertyDeriver(ctx, PhysicalProperties.ANY);
         Statistics unknown = calculator.computeCatalogRelation(build);
-        Mockito.when(right.getStatistics()).thenReturn(unknown);
-        Assertions.assertEquals(1, deriver.getRequestChildrenPropertyList(expression).size());
+        ctx.getSessionVariable().setBroadcastRowCountLimit(1_000_000);
+        Limit limit = Mockito.mock(Limit.class);
+        TopN topN = Mockito.mock(TopN.class);
+        Mockito.when(limit.getLimit()).thenReturn(50_000_000L);
+        Mockito.when(topN.getLimit()).thenReturn(50_000_000L);
+        for (Statistics stats : List.of(unknown, calculator.computeLimit(limit, unknown),
+                calculator.computeTopN(topN, unknown))) {
+            Mockito.when(right.getStatistics()).thenReturn(stats);
+            List<List<PhysicalProperties>> choices = deriver.getRequestChildrenPropertyList(expression);
+            Assertions.assertEquals(1, choices.size());
+            Assertions.assertNotEquals(PhysicalProperties.REPLICATED, choices.get(0).get(1));
+        }
         PhysicalFileScan known = historicalScan(1);
         Mockito.when(known.getOutput()).thenReturn(List.of(projected));
         Statistics small = calculator.computeCatalogRelation(known);
-        Mockito.when(right.getStatistics()).thenReturn(small);
-        Assertions.assertEquals(2, deriver.getRequestChildrenPropertyList(expression).size());
+        Statistics limited = calculator.computeLimit(limit, small);
+        Mockito.when(right.getStatistics()).thenReturn(limited);
+        Assertions.assertTrue(deriver.getRequestChildrenPropertyList(expression).stream()
+                .anyMatch(pair -> pair.get(1).equals(PhysicalProperties.REPLICATED)));
     }
 }

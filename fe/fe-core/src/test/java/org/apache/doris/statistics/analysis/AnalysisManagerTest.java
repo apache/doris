@@ -59,6 +59,7 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.ScheduleType;
+import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TQueryColumn;
@@ -1275,6 +1276,42 @@ public class AnalysisManagerTest {
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(2L)));
         // A report which counts rows of a removed partition is stale as a whole.
         Assertions.assertFalse(AnalysisManager.reportCountsCurrentPartitions(table, ImmutableList.of(1L, 2L)));
+    }
+
+    @Test
+    public void failedFinalFlushStillReportsAsyncFailure() throws Exception {
+        AnalysisManager manager = new AnalysisManager();
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            EditLog log = Mockito.mock(EditLog.class);
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getAnalysisManager()).thenReturn(manager);
+            Mockito.when(env.getEditLog()).thenReturn(log);
+            AnalysisInfo job = new AnalysisInfoBuilder().setJobId(1).setState(AnalysisState.RUNNING)
+                    .setAnalysisType(AnalysisType.FUNDAMENTALS).setScheduleType(ScheduleType.ONCE)
+                    .setJobType(JobType.SYSTEM).build();
+            BaseAnalysisTask task = Mockito.mock(ExternalAnalysisTask.class);
+            task.info = new AnalysisInfoBuilder(job).setTaskId(2).setJobColumns(new HashSet<>()).build();
+            manager.constructJob(job, List.of(task));
+            manager.replayCreateAnalysisJob(job);
+            manager.analysisJobIdToTaskMap.put(job.jobId, Map.of(2L, task));
+            job.recordCollectionTime("k", "2025-01-01 00:00:00", ZoneOffset.UTC, 7);
+            task.job = Mockito.spy(task.job);
+            Mockito.doThrow(new RuntimeException("final insert failed")).when(task.job).flushBuffer();
+            Mockito.doAnswer(invocation -> {
+                task.job.appendBuf(task, List.of(Mockito.mock(ColStatsData.class)));
+                return null;
+            }).when(task).execute();
+
+            new AnalysisTaskWrapper(Mockito.mock(AnalysisTaskExecutor.class), task).run();
+
+            Assertions.assertEquals(AnalysisState.FAILED, task.info.state);
+            Assertions.assertEquals(AnalysisState.FAILED, manager.findJobInfo(job.jobId).state);
+            Assertions.assertTrue(job.message.contains("final insert failed"));
+            Mockito.verify(log).logCreateAnalysisJob(job);
+            Assertions.assertFalse(manager.analysisJobIdToTaskMap.containsKey(job.jobId));
+            Assertions.assertNull(job.collectionTime("k"));
+        }
     }
 
     @Test

@@ -1714,12 +1714,12 @@ public class AnalysisManager implements Writable {
         idToAnalysisJob.put(jobInfo.jobId, job);
     }
 
-    public void removeJob(long id) {
-        AnalysisJob job = idToAnalysisJob.remove(id);
-        // Dropped or evicted jobs skip terminal cleanup in updateTaskStatus. Only async jobs
-        // register tasks here. Sync jobs still need the times for updateTableStats after deregistration.
-        if (job != null && analysisJobIdToTaskMap.remove(id) != null) {
-            job.getJobInfo().clearCollectionTimes();
+    void removeJob(AnalysisInfo job) {
+        idToAnalysisJob.remove(job.jobId);
+        // A failed final flush deregisters before the wrapper reports FAILED. Keep the tasks
+        // for updateTaskStatus unless history is gone. Sync jobs never register a task map.
+        if (!analysisJobInfoMap.containsKey(job.jobId) && analysisJobIdToTaskMap.remove(job.jobId) != null) {
+            job.clearCollectionTimes();
         }
     }
 

@@ -71,6 +71,12 @@ public class Statistics {
 
     public Statistics(double rowCount, int widthInJoinCluster,
             Map<Expression, ColumnStatistic> expressionToColumnStats, double deltaRowCount, boolean isFromHbo) {
+        this(rowCount, widthInJoinCluster, expressionToColumnStats, deltaRowCount, isFromHbo, false);
+    }
+
+    Statistics(double rowCount, int widthInJoinCluster, Map<Expression, ColumnStatistic> expressionToColumnStats,
+            double deltaRowCount, boolean isFromHbo, boolean unknownSnapshotRowCount) {
+        this.unknownSnapshotRowCount = unknownSnapshotRowCount;
         this.rowCount = rowCount;
         this.widthInJoinCluster = widthInJoinCluster;
         this.expressionToColumnStats = expressionToColumnStats;
@@ -101,11 +107,12 @@ public class Statistics {
 
     public Statistics withRowCount(double rowCount) {
         return new Statistics(rowCount, widthInJoinCluster, new HashMap<>(expressionToColumnStats),
-                0, isFromHbo);
+                0, isFromHbo, unknownSnapshotRowCount);
     }
 
     public Statistics withExpressionToColumnStats(Map<Expression, ColumnStatistic> expressionToColumnStats) {
-        return new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats, 0, isFromHbo);
+        return new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats,
+                0, isFromHbo, unknownSnapshotRowCount);
     }
 
     /**
@@ -113,7 +120,7 @@ public class Statistics {
      */
     public Statistics withRowCountAndEnforceValid(double rowCount) {
         Statistics statistics = new Statistics(rowCount, widthInJoinCluster,
-                expressionToColumnStats, 0, isFromHbo);
+                expressionToColumnStats, 0, isFromHbo, unknownSnapshotRowCount);
         statistics.enforceValid();
         return statistics;
     }
@@ -189,8 +196,7 @@ public class Statistics {
             return this;
         }
         double newCount = rowCount * notNullSel + numNull;
-        return new Statistics(newCount, widthInJoinCluster, new HashMap<>(expressionToColumnStats),
-                0, isFromHbo);
+        return withRowCount(newCount);
     }
 
     public Statistics addColumnStats(Expression expression, ColumnStatistic columnStatistic) {

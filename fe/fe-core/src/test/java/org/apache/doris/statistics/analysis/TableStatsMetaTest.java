@@ -59,20 +59,26 @@ class TableStatsMetaTest {
         job.clearCollectionTimes();
         TableStatsMeta replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(meta), TableStatsMeta.class);
         ColStatsMeta column = replayed.findColumnStatsMeta(BASE_INDEX_NAME, "col1");
-        Assertions.assertFalse(column.collectedBefore(local, nineUtc));
-        Assertions.assertFalse(column.collectedBefore(local, nineUtc + 3_600_999));
-        Assertions.assertTrue(column.collectedBefore(local, nineUtc + 3_601_000));
-        Assertions.assertFalse(column.collectedBefore("2025-01-01 01:00:00", nineUtc + 3_601_000));
+        Assertions.assertNull(column.collectionBefore(local, nineUtc));
+        Assertions.assertNull(column.collectionBefore(local, nineUtc + 3_600_999));
+        ColStatsMeta.CollectionTime first = column.collectionBefore(local, nineUtc + 3_601_000);
+        Assertions.assertNotNull(first);
+        Assertions.assertNull(column.collectionBefore("2025-01-01 01:00:00", nineUtc + 3_601_000));
 
-        Assertions.assertTrue(column.matchesField(local, 7));
-        Assertions.assertFalse(column.matchesField(local, 8));
+        // Publish a later result between the freshness check and the field check on the same column.
         job = analyzeJob();
+        job.recordCollectionTime("col1", "2025-01-01 11:00:00", ZoneOffset.UTC, 7);
+        replayed.update(job, null);
+        Assertions.assertNull(column.collectionBefore(local, Long.MAX_VALUE));
+        Assertions.assertTrue(first.matchesField(7));
+        Assertions.assertFalse(first.matchesField(8));
+
         job.recordCollectionTime("col1", local, ZoneOffset.ofHours(8), 7);
         replayed.update(job, null);
-        Assertions.assertTrue(column.collectedBefore(local, nineUtc));
+        Assertions.assertNotNull(column.collectionBefore(local, nineUtc));
         job.recordCollectionTime("col1", "2025-11-02 01:30:00", ZoneId.of("America/New_York"), 7);
         replayed.update(job, null);
-        Assertions.assertFalse(column.collectedBefore("2025-11-02 01:30:00", Long.MAX_VALUE));
+        Assertions.assertNull(column.collectionBefore("2025-11-02 01:30:00", Long.MAX_VALUE));
     }
 
     @Test
@@ -81,7 +87,7 @@ class TableStatsMetaTest {
         // while the cached row still contained a manual override.
         ColStatsMeta old = GsonUtils.GSON.fromJson("{\"updateTime\":1000,\"rowCount\":100}", ColStatsMeta.class);
         Assertions.assertEquals(100, old.rowCount);
-        Assertions.assertFalse(old.collectedBefore("2025-01-01 00:00:00", Long.MAX_VALUE));
+        Assertions.assertNull(old.collectionBefore("2025-01-01 00:00:00", Long.MAX_VALUE));
     }
 
     private OlapTable mockOlapTable() {

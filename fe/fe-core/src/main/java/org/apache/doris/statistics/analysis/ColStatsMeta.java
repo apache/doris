@@ -22,6 +22,7 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 
 import com.google.gson.annotations.SerializedName;
+import org.jetbrains.annotations.Nullable;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -46,7 +47,7 @@ public class ColStatsMeta {
     volatile CollectionTime collectionTime;
 
     /** The cached SQL DATETIME and its instant, published together for one column. */
-    static final class CollectionTime {
+    public static final class CollectionTime {
         private static final DateTimeFormatter FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
                 .withResolverStyle(ResolverStyle.STRICT);
 
@@ -77,18 +78,18 @@ public class ColStatsMeta {
                 return null;
             }
         }
+
+        public boolean matchesField(int id) {
+            return id > 0 && fieldId == id;
+        }
     }
 
-    public boolean matchesField(String cachedTime, int fieldId) {
-        CollectionTime time = collectionTime;
-        return time != null && time.local.equals(cachedTime) && fieldId > 0 && time.fieldId == fieldId;
-    }
-
-    /** Cache refresh and metadata replay are independent. Only compare matching results. */
-    public boolean collectedBefore(String cachedTime, long sourceMillis) {
+    /** Return the same immutable record for both checks, even if ANALYZE publishes a new one. */
+    @Nullable
+    public CollectionTime collectionBefore(String cachedTime, long sourceMillis) {
         CollectionTime time = collectionTime;
         return time != null && cachedTime != null && cachedTime.equals(time.local)
-                && time.millis > 0 && time.millis / 1000 < sourceMillis / 1000;
+                && time.millis > 0 && time.millis / 1000 < sourceMillis / 1000 ? time : null;
     }
 
     @SerializedName("method")

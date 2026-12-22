@@ -103,11 +103,13 @@ record FileScanStats(long rowCount, boolean useColumnCache, ConnectorSnapshotSta
         }
         if (!cached.isUnKnown) {
             ColStatsMeta analyzed = meta == null ? null : meta.findColumnStatsMeta(tableName, slot.getName());
-            if (analyzed == null || !analyzed.collectedBefore(cached.updatedTime, estimate.sourceTimestampMillis())) {
+            ColStatsMeta.CollectionTime collected = analyzed == null ? null
+                    : analyzed.collectionBefore(cached.updatedTime, estimate.sourceTimestampMillis());
+            if (collected == null) {
                 return column.build();
             }
             // ANALYZE is keyed by name. A rename can give an unrelated field the same name.
-            if (!analyzed.matchesField(cached.updatedTime, source.getUniqueId())) {
+            if (!collected.matchesField(source.getUniqueId())) {
                 cached = ColumnStatistic.UNKNOWN;
             }
         }
