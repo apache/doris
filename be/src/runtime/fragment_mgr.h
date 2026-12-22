@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "common/status.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "runtime/query_context.h"
+#include "runtime/recursive_cte_round.h"
 #include "service/http/rest_monitor_iface.h"
 #include "util/countdown_latch.h"
 #include "util/hash_util.hpp" // IWYU pragma: keep
@@ -73,7 +75,7 @@ public:
     using ApplyFunction = std::function<Status(phmap::flat_hash_map<Key, Value>&)>;
     ConcurrentContextMap();
     Value find(const Key& query_id);
-    void insert(const Key& query_id, std::shared_ptr<ValueType>);
+    bool insert(const Key& query_id, std::shared_ptr<ValueType>);
     void clear();
     bool erase(const Key& query_id);
     size_t num_items() const {
@@ -185,10 +187,12 @@ public:
 
     Status rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& guard,
                           const TUniqueId& query_id, int fragment,
-                          PRerunFragmentParams_Opcode stage);
+                          PRerunFragmentParams_Opcode stage,
+                          const std::optional<RecursiveCteRound>& target_round = std::nullopt);
 
     Status reset_global_rf(const TUniqueId& query_id,
-                           const google::protobuf::RepeatedField<int32_t>& filter_ids);
+                           const google::protobuf::RepeatedField<int32_t>& filter_ids,
+                           const std::optional<RecursiveCteRound>& target_round = std::nullopt);
 
 private:
     struct BrpcItem {
@@ -245,7 +249,9 @@ private:
         FinishCallback finish_callback;
         // Hold query_ctx to prevent it from being destroyed while rerunnable fragments exist.
         std::shared_ptr<QueryContext> query_ctx;
-        // Monotonically increasing stage counter, stamps runtime filter RPCs.
+        // Last successfully published PFC data stage, not a controller-local round.
+        std::map<int32_t, uint32_t> completed_rounds;
+        bool rebuild_in_progress = false;
         uint32_t stage = 0;
     };
     std::mutex _rerunnable_params_lock;
