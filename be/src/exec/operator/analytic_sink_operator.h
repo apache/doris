@@ -24,7 +24,7 @@
 #include "core/custom_allocator.h"
 #include "exec/operator/analytic_spill.h"
 #include "exec/operator/operator.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 
 namespace doris {
 class AnalyticSinkOperatorX;

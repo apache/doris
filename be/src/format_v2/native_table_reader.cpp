@@ -1204,13 +1204,6 @@ bool same_physical_scan_layout(const FileScanRequest& lhs, const FileScanRequest
 
 } // namespace
 
-std::optional<uint64_t> NativeTableReader::_current_predicate_snapshot_digest() const {
-    // CSV, ORC and JNI never consume adaptive predicate keys. In particular, preparing 10,000
-    // CSV files must not hash the same multi-MiB Bloom filter 10,000 times.
-    return _data_reader.reader->uses_predicate_snapshot_digest() ? _predicate_snapshot->digest()
-                                                                 : std::nullopt;
-}
-
 Status TableReaderRuntime::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
@@ -1251,7 +1244,8 @@ Status NativeTableReader::refresh_conjuncts(
         // this newest snapshot directly, so no pending request is needed.
         return Status::OK();
     }
-    if (!_data_reader.reader->supports_scan_request_refresh()) {
+    auto update_filters = _data_reader.reader->runtime_filter_updater();
+    if (!update_filters) {
         return Status::OK();
     }
 
@@ -1271,7 +1265,7 @@ Status NativeTableReader::refresh_conjuncts(
                                           : &_file_scan_request->non_predicate_positions));
     refreshed_request->output_bindings = _data_reader.output_bindings;
     refreshed_request->row_ids = _row_ids;
-    refreshed_request->predicate_snapshot_digest = _current_predicate_snapshot_digest();
+    refreshed_request->predicate_snapshot = _predicate_snapshot;
     // A refresh does not prove that every future runtime filter has arrived. Keep carrier values
     // available whenever the split started with pending filters.
     if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
@@ -1301,7 +1295,7 @@ Status NativeTableReader::refresh_conjuncts(
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);
         SCOPED_TIMER(_profile.file_reader_refresh_timer);
-        RETURN_IF_ERROR(_data_reader.reader->queue_scan_request(refreshed_request));
+        RETURN_IF_ERROR(update_filters(refreshed_request));
     }
     _file_scan_request = std::move(refreshed_request);
     return Status::OK();
@@ -1628,7 +1622,6 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
 Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    _current_split_pruned = false;
     _all_runtime_filters_applied_for_split = options.all_runtime_filters_applied;
     _condition_cache_digest_covers_current_split = options.condition_cache_digest.has_value();
     if (options.condition_cache_digest.has_value()) {
@@ -1654,11 +1647,12 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     _row_ids = options.row_ids;
     _remaining_table_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    RETURN_IF_ERROR(_evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts,
-                                                        &_current_split_pruned));
-    if (_current_split_pruned) {
+    bool pruned = false;
+    RETURN_IF_ERROR(
+            _evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts, &pruned));
+    if (pruned) {
         COUNTER_UPDATE(_profile.runtime_filter_partition_pruned_range_counter, 1);
-        return Status::OK();
+        return Status::SplitPruned();
     }
     // A table-level row count is only equivalent to scanning the split when no row predicate is
     // active and no predicate can arrive later. The metadata path can return several batches for
@@ -1713,9 +1707,6 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (_current_split_pruned) {
-        return Status::OK();
-    }
     auto system_type = TFileType::FILE_LOCAL;
     if (_scan_params != nullptr && _scan_params->__isset.file_type) {
         system_type = _scan_params->file_type;
@@ -1749,7 +1740,7 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
 // NOLINTNEXTLINE(readability-function-size)
 Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSplit& source_split) {
     SCOPED_TIMER(_profile.total_timer);
-    if (!FileReaderFactory::supports_physical_splits(_format) || _current_split_pruned ||
+    if (!FileReaderFactory::supports_physical_splits(_format) ||
         _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
         return std::nullopt;
     }
@@ -2137,7 +2128,6 @@ Status TableReaderRuntime::abort_split() {
     SCOPED_TIMER(_profile.close_timer);
     _remaining_table_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    _current_split_pruned = false;
     return Status::OK();
 }
 Status TableReaderRuntime::close() {
@@ -2159,10 +2149,6 @@ void NativeTableReader::set_batch_size(size_t batch_size) {
     }
 }
 
-bool NativeTableReader::current_split_pruned() const {
-    return _current_split_pruned;
-}
-
 bool NativeTableReader::current_split_uses_aggregate_pushdown() const {
     return _current_split_uses_aggregate_pushdown || _metadata_aggregate_result.has_value();
 }
@@ -2182,7 +2168,6 @@ Status NativeTableReader::abort_split() {
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
-    _current_split_pruned = false;
     return Status::OK();
 }
 
@@ -2340,12 +2325,12 @@ Status NativeTableReader::_prepare_file_mapping() {
     TableFileMappingPlan plan {.schema = std::move(file_schema), .options = _mapper_options};
     plan.options.mode = TableColumnMappingMode::BY_NAME;
     RETURN_IF_ERROR(plan_file_mapping(&plan));
+    if (_file_semantics.uuid == UuidRepresentation::FROM_TABLE) {
+        RETURN_IF_ERROR(TableColumnMapper::bind_output_types(
+                FileValueRepresentation::UUID, _projected_columns, &plan.schema, plan.options));
+    }
     _data_reader.file_schema = std::move(plan.schema);
     _mapper_options = plan.options;
-    // Ordinary default-only STRUCT outputs need the same parent-presence capability as
-    // missing delete keys. Derive it per reader so the next split cannot inherit it.
-    _mapper_options.enable_nullability_only_projection =
-            _data_reader.reader->supports_nullability_only_projection();
 
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -2369,7 +2354,7 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     TableColumnMapper::collect_output_bindings(_data_reader.file_schema, file_request);
     _data_reader.output_bindings = file_request->output_bindings;
     file_request->row_ids = _row_ids;
-    file_request->predicate_snapshot_digest = _current_predicate_snapshot_digest();
+    file_request->predicate_snapshot = _predicate_snapshot;
     _constant_pruning_safe_filter_count =
             std::min(_constant_pruning_safe_filter_count,
                      file_request->constant_pruning_safe_table_filter_count);
@@ -2399,6 +2384,25 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     return Status::OK();
 }
 
+static bool contains_empty_struct(const DataTypePtr& type) {
+    const auto nested = remove_nullable(type);
+    switch (nested->get_primitive_type()) {
+    case TYPE_STRUCT: {
+        const auto& children = assert_cast<const DataTypeStruct&>(*nested).get_elements();
+        return children.empty() || std::ranges::any_of(children, contains_empty_struct);
+    }
+    case TYPE_ARRAY:
+        return contains_empty_struct(assert_cast<const DataTypeArray&>(*nested).get_nested_type());
+    case TYPE_MAP: {
+        const auto& map = assert_cast<const DataTypeMap&>(*nested);
+        return contains_empty_struct(map.get_key_type()) ||
+               contains_empty_struct(map.get_value_type());
+    }
+    default:
+        return false;
+    }
+}
+
 Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
     _data_reader.file_block_layout.clear();
     _data_reader.block_template.clear();
@@ -2416,6 +2420,16 @@ Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
 
         ColumnDefinition projected_field;
         RETURN_IF_ERROR(project_column_definition(*field, projection, &projected_field));
+        if (_format == FileFormat::ORC) {
+            // Block construction precedes reader open. ColumnStruct requires at least one child,
+            // while a pure COUNT(*) slot only needs to carry the surviving row count.
+            if (request.is_unused_count_star_placeholder(file_column_id)) {
+                projected_field.type = std::make_shared<DataTypeUInt8>();
+            } else if (contains_empty_struct(projected_field.type)) {
+                return Status::NotSupported("Cannot materialize empty ORC STRUCT in column {}",
+                                            field->name);
+            }
+        }
         _data_reader.file_block_layout[block_position.value()] = {
                 .file_column_id = file_column_id,
                 .name = projected_field.name,
@@ -2975,7 +2989,8 @@ bool NativeTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) 
     // must be enough for the upper MIN/MAX aggregate without evaluating default expressions or
     // virtual columns.
     return std::ranges::all_of(_data_reader.column_mapper->mappings(), [&](const auto& mapping) {
-        return mapping.file_local_id.has_value() &&
+        // BLOB mappings contain physical descriptors, so their MIN/MAX is not the FILE result.
+        return mapping.file_local_id.has_value() && !mapping.requires_blob_materialization &&
                mapping.virtual_column_type == TableVirtualColumnType::INVALID &&
                mapping.default_expr == nullptr && mapping.file_type != nullptr &&
                mapping.table_type != nullptr && _can_push_down_minmax_for_mapping(mapping);
@@ -3302,6 +3317,13 @@ Status NativeTableReader::_materialize_mapping_column(const ColumnMapping& mappi
                                                       Block* current_block, const size_t rows,
                                                       ColumnPtr* column,
                                                       bool take_projection_result) {
+    if (mapping.requires_blob_materialization) {
+        // Preserve the physical source until fill_virtual_columns(). The placeholder
+        // already has the public table type, so physical binary values never escape upstream.
+        *column = mapping.table_type->create_column_const_with_default_value(rows)
+                          ->convert_to_full_column_if_const();
+        return Status::OK();
+    }
     if (!mapping.is_trivial && mapping.file_local_id.has_value() &&
         !mapping.child_mappings.empty()) {
         DCHECK(mapping.projection != nullptr);
@@ -3932,11 +3954,11 @@ Status NativeTableReader::build_aggregate_projection(const ColumnMapping& mappin
     DORIS_CHECK(mapping.file_local_id.has_value());
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
     projection->children.clear();
-    projection->project_all_children = true;
+    projection->mode = ProjectionMode::FULL;
     if (mapping.child_mappings.empty()) {
         return Status::OK();
     }
-    projection->project_all_children = false;
+    projection->mode = ProjectionMode::PARTIAL;
     for (const auto& child_mapping : mapping.child_mappings) {
         if (!child_mapping.file_local_id.has_value()) {
             continue;
@@ -3958,7 +3980,7 @@ Status NativeTableReader::_insert_aggregate_projection_value(const LocalColumnIn
         nullable_column->get_null_map_data().push_back(0);
         return Status::OK();
     }
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_full() || projection.children.empty()) {
         column->insert(value);
         return Status::OK();
     }

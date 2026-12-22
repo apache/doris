@@ -669,16 +669,49 @@ public class HiveConnectorMetadataSiblingDelegationTest {
     }
 
     @Test
-    public void foreignHandleSchemaUnchangedWhenSiblingDeclaresNoInheritableCapability() {
-        // A sibling declaring an EMPTY capability set leaves the inherited subset empty -> the sibling schema is
-        // returned untouched -> no marker is stamped. The sibling-declares-only-catalog-wide-capabilities case
-        // takes the same branch and is pinned in
+    public void foreignHandleSchemaInheritsNoCapabilityWhenSiblingDeclaresNone() {
+        // A sibling declaring an EMPTY capability set contributes no capability: the gateway still rebuilds the
+        // schema to name its owner (foreignHandleSchemaCarriesTheOwnersSchemaCachePolicy below), but stamps no
+        // marker. The sibling-declares-only-catalog-wide-capabilities case is pinned in
         // foreignHandleSchemaReflectsOnlyThePerTableResolvedCapabilitySubset above.
-        // MUTATION: dropping the isEmpty() early-return and rebuilding the schema unconditionally -> red here.
         HiveConnectorMetadata md = withSibling(); // RecordingSiblingConnector declares no capabilities
         schemasFromBothOverloads(md).forEach((overload, schema) -> Assertions.assertTrue(
                 schema.getTableCapabilities().isEmpty(),
                 overload + ": nothing inherited when the sibling declares no capabilities"));
+    }
+
+    @Test
+    public void foreignHandleSchemaCarriesTheOwnersSchemaCachePolicy() {
+        // fe-core keeps a delegated table's schema by the policy on its Delegation, entry by entry: a policy <= 0
+        // is not retained, and a positive one is that entry's TTL unless the catalog sets one. An iceberg-on-HMS
+        // table thus follows meta.cache.iceberg.table.* as it does in an iceberg catalog, while the hive tables
+        // next to it keep the catalog's TTL. Iceberg cannot be created through this catalog, so naming it as the
+        // owner must still not render its full CREATE DDL.
+        // MUTATION: naming the owner only for DELEGATED_ENGINES (paimon) -> the iceberg schemas carry none -> red
+        // on both overloads; DESC then stays stale for the catalog's schema TTL after an external schema change.
+        for (OptionalLong ttl : Arrays.asList(OptionalLong.of(0L), OptionalLong.of(-1L), OptionalLong.of(60L),
+                OptionalLong.empty())) {
+            HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(),
+                    new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED,
+                    handle -> new SiblingConnector("iceberg", new CapabilityDeclaringSiblingConnector(
+                            EnumSet.of(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL), ttl)));
+            schemasFromBothOverloads(md).forEach((overload, schema) -> {
+                Assertions.assertEquals(new ConnectorTableSchema.Delegation("iceberg", ttl), schema.getDelegation(),
+                        overload + ": the iceberg owner and its schema-cache TTL " + ttl + " must reach fe-core");
+                Assertions.assertTrue(schema.getTableCapabilities().isEmpty(),
+                        overload + ": an engine that cannot be created here must not render the full CREATE DDL");
+                Assertions.assertEquals("sibling-generation", schema.getWriteMetadataIdentity(),
+                        overload + ": naming the owner must not discard the sibling's write-generation fence");
+            });
+        }
+
+        // A sibling without a policy is named too, with none, so its tables keep the catalog's schema TTL.
+        HiveConnectorMetadata hudi = new HiveConnectorMetadata(null, HiveTestProperties.minimal(),
+                new FakeConnectorContext(), SUPPLIER_MUST_NOT_BE_USED,
+                handle -> new SiblingConnector("hudi", siblingConnector));
+        schemasFromBothOverloads(hudi).forEach((overload, schema) -> Assertions.assertEquals(
+                new ConnectorTableSchema.Delegation("hudi", OptionalLong.empty()), schema.getDelegation(),
+                overload + ": a sibling without a schema-cache policy leaves the catalog's TTL in charge"));
     }
 
     // ============== per-statement sibling-metadata funnel (HMS heterogeneous gateway) ==============
@@ -798,18 +831,32 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         }
     }
 
-    /** A sibling {@link Connector} declaring a fixed capability set; its metadata returns a marker-less schema. */
+    /**
+     * A sibling {@link Connector} declaring a fixed capability set and schema-cache TTL override; its metadata
+     * returns a marker-less schema.
+     */
     private static final class CapabilityDeclaringSiblingConnector implements Connector {
         private final Set<ConnectorCapability> caps;
+        private final OptionalLong schemaCacheTtlSecond;
         private final RecordingSiblingMetadata metadata = new RecordingSiblingMetadata();
 
         CapabilityDeclaringSiblingConnector(Set<ConnectorCapability> caps) {
+            this(caps, OptionalLong.empty());
+        }
+
+        CapabilityDeclaringSiblingConnector(Set<ConnectorCapability> caps, OptionalLong schemaCacheTtlSecond) {
             this.caps = caps;
+            this.schemaCacheTtlSecond = schemaCacheTtlSecond;
         }
 
         @Override
         public Set<ConnectorCapability> getCapabilities() {
             return caps;
+        }
+
+        @Override
+        public OptionalLong schemaCacheTtlSecondOverride() {
+            return schemaCacheTtlSecond;
         }
 
         @Override

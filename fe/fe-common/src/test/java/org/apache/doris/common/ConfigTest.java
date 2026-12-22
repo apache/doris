@@ -468,6 +468,8 @@ public class ConfigTest {
 
     @ParameterizedTest
     @CsvSource({
+            "grpc_connect_timeout_ms, -1, 1",
+            "grpc_connect_timeout_ms, 0, 1",
             "min_clone_task_timeout_sec, 0, 1",
             "max_clone_task_timeout_sec, 0, 1",
             "try_commit_lock_timeout_seconds, -1, 0",

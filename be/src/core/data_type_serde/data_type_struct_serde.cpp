@@ -91,8 +91,8 @@ Status decode_struct_orc_values(const DataTypeSerDeSPtrs& elem_serdes_ptrs, ICol
         auto child_view = orc_serde_utils::make_child_orc_view(
                 orc_view, file_child_type, selected_child_type, orc_struct->fields[selected_idx],
                 orc_view.rows, orc_view.selected_rows);
-        RETURN_IF_ERROR(orc_serde_utils::read_orc_child_column(elem_serdes_ptrs[selected_idx],
-                                                               child_column, child_view));
+        RETURN_IF_ERROR(orc_serde_utils::read_orc_column(elem_serdes_ptrs[selected_idx],
+                                                         child_column, child_view));
         struct_column.get_column_ptr(static_cast<size_t>(selected_idx)) = std::move(child_column);
     }
     return Status::OK();

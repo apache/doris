@@ -543,4 +543,61 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
     }
 }
 
+TEST_F(ThreadMemTrackerMgrTest, NestedLimiterSwitchMovesConsumerStackWithoutCopying) {
+    auto outer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Outer");
+    auto inner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Inner");
+    auto consumer = std::make_shared<MemTracker>("UT-Consumer");
+    std::unique_ptr<ThreadContext> thread_context = std::make_unique<ThreadContext>();
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(outer);
+    thread_context->attach_task(rc);
+
+    auto* mgr = thread_context->thread_mem_tracker_mgr.get();
+    ASSERT_TRUE(mgr->push_consumer_tracker(consumer.get()));
+    const auto* orig_data = mgr->_consumer_tracker_stack.data();
+    ASSERT_NE(orig_data, nullptr);
+
+    mgr->attach_limiter_tracker(inner);
+    EXPECT_TRUE(mgr->_consumer_tracker_stack.empty());
+    ASSERT_FALSE(mgr->_last_attach_snapshots_stack.empty());
+    EXPECT_EQ(mgr->_last_attach_snapshots_stack.back().consumer_tracker_stack.data(), orig_data);
+    mgr->detach_limiter_tracker();
+
+    ASSERT_EQ(mgr->_consumer_tracker_stack.size(), 1);
+    EXPECT_EQ(mgr->_consumer_tracker_stack[0], consumer.get());
+    EXPECT_EQ(mgr->_consumer_tracker_stack.data(), orig_data);
+
+    mgr->pop_consumer_tracker();
+    thread_context->detach_task();
+}
+
+TEST_F(ThreadMemTrackerMgrTest, RepeatedLimiterSwitchReusesInnerConsumerStack) {
+    auto outer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Outer");
+    auto inner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "UT-Inner");
+    auto consumer = std::make_shared<MemTracker>("UT-Consumer");
+    std::unique_ptr<ThreadContext> thread_context = std::make_unique<ThreadContext>();
+    auto rc = ResourceContext::create_shared();
+    rc->memory_context()->set_mem_tracker(outer);
+    thread_context->attach_task(rc);
+
+    auto* mgr = thread_context->thread_mem_tracker_mgr.get();
+    ASSERT_TRUE(mgr->_consumer_tracker_stack.empty());
+    MemTracker* const* inner_data = nullptr;
+    // Like consecutive tablet writes: each switches limiter and pushes one consumer
+    // while the outer stack is empty. Only the first switch may allocate.
+    for (int i = 0; i < 3; ++i) {
+        mgr->attach_limiter_tracker(inner);
+        ASSERT_TRUE(mgr->push_consumer_tracker(consumer.get()));
+        if (i == 0) {
+            inner_data = mgr->_consumer_tracker_stack.data();
+        }
+        EXPECT_EQ(mgr->_consumer_tracker_stack.data(), inner_data);
+        mgr->pop_consumer_tracker();
+        mgr->detach_limiter_tracker();
+        EXPECT_TRUE(mgr->_consumer_tracker_stack.empty());
+        EXPECT_EQ(mgr->_consumer_tracker_stack.data(), inner_data);
+    }
+    thread_context->detach_task();
+}
+
 } // end namespace doris

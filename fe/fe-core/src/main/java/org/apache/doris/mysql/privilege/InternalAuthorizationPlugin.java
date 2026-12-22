@@ -39,6 +39,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * The privilege model Doris ships with: users, roles and {@code GRANT} statements.
@@ -73,6 +74,11 @@ public class InternalAuthorizationPlugin implements AuthorizationPlugin {
     @Override
     public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
             AccessRequirement requirement, AccessContext context) throws AccessDeniedException {
+        checkPrivilege(subject, resource, requirement, context, null);
+    }
+
+    void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource, AccessRequirement requirement,
+            AccessContext context, UnaryOperator<String> tableNameKey) throws AccessDeniedException {
         UserIdentity currentUser = AccessTranslation.userIdentityOf(subject, context);
         PrivPredicate wanted = AccessTranslation.privPredicateOf(requirement);
         switch (resource.getKind()) {
@@ -97,8 +103,7 @@ public class InternalAuthorizationPlugin implements AuthorizationPlugin {
             case TABLE: {
                 AuthorizedResource.Table table = (AuthorizedResource.Table) resource;
                 refuseUnless(auth.checkGlobalPriv(currentUser, wanted)
-                                || auth.checkTblPriv(currentUser, table.getCatalog(), table.getDatabase(),
-                                        table.getTable(), wanted),
+                                || checkTablePriv(currentUser, table, wanted, tableNameKey),
                         subject, resource, requirement);
                 return;
             }
@@ -143,6 +148,14 @@ public class InternalAuthorizationPlugin implements AuthorizationPlugin {
                 throw new IllegalStateException("the built-in privilege model has no answer for resource kind "
                         + resource.getKind());
         }
+    }
+
+    private boolean checkTablePriv(UserIdentity user, AuthorizedResource.Table table, PrivPredicate wanted,
+            UnaryOperator<String> tableNameKey) {
+        if (tableNameKey == null) {
+            return auth.checkTblPriv(user, table.getCatalog(), table.getDatabase(), table.getTable(), wanted);
+        }
+        return auth.checkTblPriv(user, table.getCatalog(), table.getDatabase(), table.getTable(), wanted, tableNameKey);
     }
 
     private void refuseUnless(boolean allowed, AuthorizedSubject subject, AuthorizedResource resource,

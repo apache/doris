@@ -79,6 +79,9 @@ Status VSortedRunMerger::prepare(
                         supplier, _ordering_expr, _is_asc_order, _nulls_first, ready_checker));
             }
         }
+    } catch (const doris::Exception& e) {
+        // The cursor fetches its first block here. Preserve the supplier's error, e.g. a memory limit.
+        return e.to_status();
     } catch (const std::exception& e) {
         return Status::Cancelled(e.what());
     }
