@@ -52,6 +52,7 @@ import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.UploadPartRequest;
@@ -398,6 +399,26 @@ public class S3ObjStorageTest {
         Mockito.when(mockClient.deleteObjects(Mockito.any(DeleteObjectsRequest.class))).thenReturn(mockResp);
         Status status = storage.deleteObjects("s3://bucket/folder/");
         Assertions.assertEquals(Status.OK, status);
+    }
+
+    @Test
+    public void testDeleteObjects_partialFailureStopsPagination() {
+        ListObjectsV2Response page = ListObjectsV2Response.builder()
+                .contents(S3Object.builder().key("folder/first.txt").lastModified(Instant.now()).size(1L).build(),
+                        S3Object.builder().key("folder/second.txt").lastModified(Instant.now()).size(1L).build())
+                .isTruncated(true).nextContinuationToken("next").build();
+        Mockito.when(mockClient.listObjectsV2(Mockito.any(ListObjectsV2Request.class)))
+                .thenReturn(page, ListObjectsV2Response.builder().isTruncated(false).build());
+        Mockito.when(mockClient.deleteObjects(Mockito.any(DeleteObjectsRequest.class)))
+                .thenReturn(DeleteObjectsResponse.builder()
+                        .deleted(DeletedObject.builder().key("folder/first.txt").build())
+                        .errors(S3Error.builder().key("folder/second.txt").code("AccessDenied").build())
+                        .build());
+
+        Status status = storage.deleteObjects("s3://bucket/folder/");
+        Assertions.assertEquals(Status.ErrCode.COMMON_ERROR, status.getErrCode());
+        Assertions.assertTrue(status.getErrMsg().contains("1 of 2"));
+        Mockito.verify(mockClient).listObjectsV2(Mockito.any(ListObjectsV2Request.class));
     }
 
     @Test
