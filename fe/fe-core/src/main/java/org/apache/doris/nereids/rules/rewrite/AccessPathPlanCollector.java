@@ -402,8 +402,12 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     // Storage compares keys and sequences and aggregates values before evaluating the SQL expressions.
     private static boolean requiresStorageData(OlapTable table, KeysType keysType, Column column) {
-        if (!column.isVisible() || keysType == KeysType.AGG_KEYS) {
+        if (!column.isVisible()) {
             return true;
+        }
+        if (keysType == KeysType.AGG_KEYS) {
+            // REPLACE selects by row order; REPLACE_IF_NOT_NULL also needs the null map, not the payload.
+            return column.isKey() || !column.getAggregationType().isReplaceFamily();
         }
         if (keysType != KeysType.UNIQUE_KEYS) {
             return false;

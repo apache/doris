@@ -16,6 +16,9 @@
 // under the License.
 
 suite("merge_column_pruning") {
+    // Both rowsets must be visible before comparing the two scan modes.
+    sql "SET insert_visible_timeout_return_mode = 'error'"
+
     sql "DROP TABLE IF EXISTS mcp_mor"
     sql """
         CREATE TABLE mcp_mor (k VARCHAR(16), k2 INT, v VARCHAR(16), seq BIGINT)
@@ -38,20 +41,39 @@ suite("merge_column_pruning") {
 
     sql "DROP TABLE IF EXISTS mcp_agg"
     sql """
-        CREATE TABLE mcp_agg (k VARCHAR(16), k2 INT, v VARCHAR(16) MAX, n INT SUM)
+        CREATE TABLE mcp_agg (
+            k VARCHAR(16), k2 INT, v VARCHAR(16) MAX, n INT SUM,
+            arr ARRAY<STRING> REPLACE, txt STRING REPLACE,
+            kept STRING REPLACE_IF_NOT_NULL, marker INT REPLACE
+        )
         AGGREGATE KEY(k, k2) DISTRIBUTED BY HASH(k) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
     """
     // MAX must compare the strings before LENGTH is evaluated. 'zzz' wins over 'aaaa'.
-    sql "INSERT INTO mcp_agg VALUES ('aa', 1, 'zzz', 1), ('bb', 1, 'x', NULL)"
-    sql "INSERT INTO mcp_agg VALUES ('aa', 1, 'aaaa', 2), ('aa', 2, 'yy', 3)"
-    def agg = "length(k), k2 IS NULL, length(v), n IS NULL FROM mcp_agg ORDER BY 1, 2, 3, 4"
+    // The newer row replaces arr, txt and marker, but its NULL must not replace kept.
+    sql """
+        INSERT INTO mcp_agg VALUES
+            ('aa', 1, 'zzz', 1, ['old'], 'old', 'keep', 1),
+            ('bb', 1, 'x', NULL, NULL, NULL, NULL, NULL)
+    """
+    sql """
+        INSERT INTO mcp_agg VALUES
+            ('aa', 1, 'aaaa', 2, ['new', 'items'], 'longer', NULL, NULL),
+            ('aa', 2, 'yy', 3, [], '', 'y', 2)
+    """
+    def agg = """length(k), k2 IS NULL, length(v), n IS NULL,
+                 cardinality(arr), length(txt), length(kept), marker IS NULL
+                 FROM mcp_agg ORDER BY 1, 2, 3, 4, 5, 6, 7, 8"""
     explain {
         sql "SELECT ${agg}"
         notContains "k.OFFSET"
         notContains "k2.NULL"
         notContains "v.OFFSET"
         notContains "n.NULL"
+        contains "arr.OFFSET"
+        contains "txt.OFFSET"
+        contains "kept.OFFSET"
+        contains "marker.NULL"
     }
     check_sqls_result_equal("SELECT ${agg}", "SELECT /*+ SET_VAR(enable_prune_nested_column=false) */ ${agg}")
 }

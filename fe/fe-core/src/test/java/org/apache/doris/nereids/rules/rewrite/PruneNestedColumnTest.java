@@ -217,7 +217,9 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 + "properties ('replication_num'='1', 'enable_unique_key_merge_on_write'='false', "
                 + "'sequence_mapping.seq'='v')");
         createTable("create table agg_tbl(k varchar(20), k2 int, v varchar(20) max, n int sum, "
-                + "s struct<a: string, b: int> replace) aggregate key(k, k2) distributed by hash(k) buckets 1 "
+                + "s struct<a: string, b: int> replace, arr array<string> replace, txt string replace, "
+                + "kept string replace_if_not_null, marker int replace) "
+                + "aggregate key(k, k2) distributed by hash(k) buckets 1 "
                 + "properties ('replication_num'='1')");
         createTable("create table mow_tbl(k varchar(20), v string, seq bigint) "
                 + "unique key(k) distributed by hash(k) buckets 1 "
@@ -246,11 +248,21 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
-    public void testAggregateValueAccessPaths() throws Exception {
+    public void testAggregateValueAccessPaths() {
         assertNoAccessPaths(rewriteAndFindScanSlot("select length(v) from agg_tbl", "v", false));
         assertNoAccessPaths(rewriteAndFindScanSlot("select n is null from agg_tbl", "n", false));
+    }
+
+    @Test
+    public void testReplaceValueAccessPaths() throws Exception {
+        String plan = getSQLPlanOrErrorMsg("explain select cardinality(arr), length(txt), length(kept), "
+                + "marker is null from agg_tbl");
+        Assertions.assertTrue(plan.contains("arr.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("txt.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("kept.OFFSET"), plan);
+        Assertions.assertTrue(plan.contains("marker.NULL"), plan);
         assertColumn("select length(element_at(s, 'a')) from agg_tbl", "struct<a:text>",
-                ImmutableList.of(path("s", "a")), ImmutableList.of());
+                ImmutableList.of(metaPath("s", "a", "OFFSET")), ImmutableList.of());
     }
 
     @Test
