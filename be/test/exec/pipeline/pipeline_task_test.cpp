@@ -23,11 +23,13 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/spill_utils.h"
@@ -50,6 +52,18 @@
 #include "util/defer_op.h"
 
 namespace doris {
+
+TEST(DependencyTest, RejectNullTaskRegardlessOfReadiness) {
+    auto dep = Dependency::create_shared(1, 1, "test");
+    ASSERT_FALSE(dep->ready());
+    EXPECT_THROW(static_cast<void>(dep->is_blocked_by(nullptr)), Exception);
+    EXPECT_TRUE(dep->_blocked_task.empty());
+
+    dep->set_ready();
+    ASSERT_TRUE(dep->ready());
+    EXPECT_THROW(static_cast<void>(dep->is_blocked_by(nullptr)), Exception);
+    EXPECT_TRUE(dep->_blocked_task.empty());
+}
 
 static void empty_function(RuntimeState*, Status*) {}
 
@@ -308,16 +322,46 @@ TEST_F(PipelineTaskTest, TEST_OPEN) {
         std::vector<TScanRangeParams> scan_range;
         int sender_id = 0;
         TDataSink tsink;
-        EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
+        ASSERT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
         EXPECT_EQ(task->_exec_state, PipelineTask::State::RUNNABLE);
     }
     {
-        EXPECT_TRUE(task->_open().ok());
+        ASSERT_TRUE(task->_open().ok());
         EXPECT_FALSE(task->_read_dependencies.empty());
         EXPECT_FALSE(task->_write_dependencies.empty());
         EXPECT_FALSE(task->_finish_dependencies.empty());
         EXPECT_TRUE(task->_opened);
     }
+
+    // Only the task should keep these dependencies alive once the local states release them.
+    auto& source = _runtime_state->get_local_state(task->_source->operator_id())
+                           ->cast<DummyOperatorLocalState>();
+    auto& sink = _runtime_state->get_sink_local_state()->cast<DummySinkLocalState>();
+    std::weak_ptr<Dependency> read = source._tmp_dependency;
+    std::weak_ptr<Dependency> write = sink._tmp_dependency;
+    std::weak_ptr<Dependency> finish = sink._finish_dependency;
+    std::weak_ptr<Dependency> filter = source._filter_dependency;
+    source._tmp_dependency.reset();
+    sink._tmp_dependency.reset();
+    sink._finish_dependency.reset();
+    source._filter_dependency.reset();
+    ASSERT_FALSE(read.expired());
+    ASSERT_FALSE(write.expired());
+    ASSERT_FALSE(finish.expired());
+    ASSERT_FALSE(filter.expired());
+    ASSERT_FALSE(task->_execution_dependencies.empty());
+    EXPECT_EQ(task->_execution_dependencies.front(), _query_ctx->get_execution_dependency());
+    EXPECT_EQ(task->_memory_sufficient_dependency, _query_ctx->get_memory_sufficient_dependency());
+
+    // The query retains this dependency, but its waiter must not retain the task.
+    ASSERT_TRUE(task->_wait_to_start());
+    task.reset();
+    EXPECT_TRUE(read.expired());
+    EXPECT_TRUE(write.expired());
+    EXPECT_TRUE(finish.expired());
+    EXPECT_TRUE(filter.expired());
+    _query_ctx->get_execution_dependency()->set_ready();
+    EXPECT_EQ(_task_scheduler->submit_count(), 0);
 }
 
 TEST_F(PipelineTaskTest, TEST_EXECUTE) {
@@ -667,7 +711,7 @@ TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
     EXPECT_TRUE(task->prepare(scan_range, sender_id, tsink).ok());
     task->_wake_up_early = true;
     auto dep = std::make_shared<Dependency>(0, 0, "test_dep", false);
-    task->_execution_dependencies.push_back(dep.get());
+    task->_execution_dependencies.push_back(dep);
     EXPECT_EQ(dep->is_blocked_by(task), dep.get());
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
 
