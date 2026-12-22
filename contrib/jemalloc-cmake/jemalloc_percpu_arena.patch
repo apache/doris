@@ -1,4 +1,4 @@
-jemalloc 5.4.0 - upstream per-CPU arena mapping
+jemalloc 5.4.0 - upstream per-CPU arena selection
 
 Source: https://github.com/jemalloc/jemalloc/pull/2996
 fad15aaf64ccdb2626ef77cce83ed9c6b37ead0a Refactor per-CPU arena helpers
@@ -6,7 +6,11 @@ Author: Slobodan Predolac <spredolac@fb.com>
 62b1a27903a8e3db92d488f1ceaa157ba0f77494 Map per-CPU arenas through a boot-time table
 Author: Slobodan Predolac <spredolac@fb.com>
 
-Generated with git diff 5.4.0 62b1a279 -- . ":!msvc"
+Source: https://github.com/jemalloc/jemalloc/pull/3006
+c42af462cda52fe8124cd3a4d9fc4bb8d62fcb0f Remove last-thread shortcut from per-CPU arena selection
+Author: Slobodan Predolac <spredolac@fb.com>
+
+Generated against 5.4.0 by applying #2996 and then c42af462.
 MSVC project files are omitted. Apply from the extracted release root with patch -p1.
 
 diff --git a/Makefile.in b/Makefile.in
@@ -30,7 +34,7 @@ index 3f60c062..bf7a8648 100644
  	$(srcroot)test/unit/ph.c \
  	$(srcroot)test/unit/prng.c \
 diff --git a/include/jemalloc/internal/arena.h b/include/jemalloc/internal/arena.h
-index 43692671..ed6546ff 100644
+index 43692671..97bcc2de 100644
 --- a/include/jemalloc/internal/arena.h
 +++ b/include/jemalloc/internal/arena.h
 @@ -33,29 +33,6 @@
@@ -63,7 +67,21 @@ index 43692671..ed6546ff 100644
  /*
   * When allocation_size >= oversize_threshold, use the dedicated huge arena
   * (unless have explicitly spicified arena index).  0 disables the feature.
-@@ -180,9 +157,6 @@ struct arena_s {
+@@ -99,13 +76,6 @@ struct arena_s {
+ 	/* Next bin shard for binding new threads. Synchronization: atomic. */
+ 	atomic_u_t binshard_next;
+ 
+-	/*
+-	 * When percpu_arena is enabled, to amortize the cost of reading /
+-	 * updating the current CPU id, track the most recent thread accessing
+-	 * this arena, and only read CPU if there is a mismatch.
+-	 */
+-	tsdn_t *last_thd;
+-
+ 	/* Synchronization: internal. */
+ 	arena_stats_t stats;
+ 
+@@ -180,9 +150,6 @@ struct arena_s {
  extern ssize_t opt_dirty_decay_ms;
  extern ssize_t opt_muzzy_decay_ms;
  
@@ -74,7 +92,7 @@ index 43692671..ed6546ff 100644
  
  extern emap_t arena_emap_global;
 diff --git a/include/jemalloc/internal/arena_inlines.h b/include/jemalloc/internal/arena_inlines.h
-index f09c6491..aae2c3e6 100644
+index f09c6491..fc951f9f 100644
 --- a/include/jemalloc/internal/arena_inlines.h
 +++ b/include/jemalloc/internal/arena_inlines.h
 @@ -12,6 +12,7 @@
@@ -85,15 +103,22 @@ index f09c6491..aae2c3e6 100644
  #include "jemalloc/internal/prof.h"
  #include "jemalloc/internal/rtree.h"
  #include "jemalloc/internal/safety_check.h"
-@@ -127,7 +128,7 @@ arena_choose_impl(tsd_t *tsd, arena_t *arena, bool internal) {
+@@ -127,14 +128,12 @@ arena_choose_impl(tsd_t *tsd, arena_t *arena, bool internal) {
  	 */
  	if (have_percpu_arena && PERCPU_ARENA_ENABLED(opt_percpu_arena)
  	    && !internal
 -	    && (arena_ind_get(ret) < percpu_arena_ind_limit(opt_percpu_arena))
-+	    && (arena_ind_get(ret) < percpu_arena_ind_limit())
- 	    && (ret->last_thd != tsd_tsdn(tsd))) {
+-	    && (ret->last_thd != tsd_tsdn(tsd))) {
++	    && (arena_ind_get(ret) < percpu_arena_ind_limit())) {
  		unsigned ind = percpu_arena_choose();
  		if (arena_ind_get(ret) != ind) {
+ 			percpu_arena_update(tsd, ind);
+ 			ret = tsd_arena_get(tsd);
+ 		}
+-		ret->last_thd = tsd_tsdn(tsd);
+ 	}
+ 
+ 	return ret;
 diff --git a/include/jemalloc/internal/jemalloc_internal_inlines_a.h b/include/jemalloc/internal/jemalloc_internal_inlines_a.h
 index 747fc79d..abbb10b2 100644
 --- a/include/jemalloc/internal/jemalloc_internal_inlines_a.h
@@ -485,7 +510,7 @@ index 00000000..daeda6ce
 +
 +#endif /* JEMALLOC_INTERNAL_PERCPU_ARENA_H */
 diff --git a/src/arena.c b/src/arena.c
-index f2678bfb..c7a9cdcc 100644
+index f2678bfb..ed1084fe 100644
 --- a/src/arena.c
 +++ b/src/arena.c
 @@ -28,14 +28,6 @@ JEMALLOC_DIAGNOSTIC_DISABLE_SPURIOUS
@@ -503,6 +528,14 @@ index f2678bfb..c7a9cdcc 100644
  ssize_t opt_dirty_decay_ms = DIRTY_DECAY_MS_DEFAULT;
  ssize_t opt_muzzy_decay_ms = MUZZY_DECAY_MS_DEFAULT;
  
+@@ -1500,7 +1492,6 @@ arena_new(tsdn_t *tsdn, unsigned ind, const arena_config_t *config) {
+ 	        <= (uintptr_t)arena + arena_size);)
+ 	atomic_store_u(&arena->nthreads[0], 0, ATOMIC_RELAXED);
+ 	atomic_store_u(&arena->nthreads[1], 0, ATOMIC_RELAXED);
+-	arena->last_thd = NULL;
+ 
+ 	if (config_stats) {
+ 		if (arena_stats_init(tsdn, &arena->stats)) {
 diff --git a/src/conf.c b/src/conf.c
 index 13a11768..2cd8f71c 100644
 --- a/src/conf.c
@@ -903,7 +936,7 @@ index 00000000..2f92f791
 +	    test_sparse_cpu_ids_use_affinity_rank);
 +}
 diff --git a/test/unit/percpu_arena_resume.c b/test/unit/percpu_arena_resume.c
-index 6023d3fa..ea7da541 100644
+index 6023d3fa..be775614 100644
 --- a/test/unit/percpu_arena_resume.c
 +++ b/test/unit/percpu_arena_resume.c
 @@ -10,7 +10,7 @@ TEST_BEGIN(test_thread_arena_resume_percpu) {
@@ -915,3 +948,81 @@ index 6023d3fa..ea7da541 100644
  	/* Bypass the tcache so every allocation and free hits the arena. */
  	const int flags = MALLOCX_TCACHE_NONE;
  
+@@ -74,8 +74,75 @@ TEST_BEGIN(test_thread_arena_resume_percpu) {
+ }
+ TEST_END
+ 
++static void *
++percpu_arena_migrate_worker(void *arg) {
++	unsigned *cpus = (unsigned *)arg;
++
++	expect_false(os_cpu_set_affinity((int)cpus[0]),
++	    "Could not pin to first CPU");
++	/* Force the allocation through arena_choose() on a tcache refill. */
++	expect_d_eq(mallctl("thread.tcache.flush", NULL, NULL, NULL, 0), 0,
++	    "Unexpected mallctl() failure");
++	unsigned first_arena = percpu_arena_choose();
++	void *first = mallocx(1024, 0);
++	expect_ptr_not_null(first, "Unexpected mallocx() failure");
++
++	unsigned actual;
++	size_t sz = sizeof(actual);
++	expect_d_eq(mallctl("arenas.lookup", (void *)&actual, &sz,
++	    (void *)&first, sizeof(first)), 0, "Unexpected mallctl() failure");
++	expect_u_eq(actual, first_arena,
++	    "Allocation should come from the first CPU's arena");
++	dallocx(first, 0);
++	/* Make the post-migration allocation refill the tcache as well. */
++	expect_d_eq(mallctl("thread.tcache.flush", NULL, NULL, NULL, 0), 0,
++	    "Unexpected mallctl() failure");
++
++	expect_false(os_cpu_set_affinity((int)cpus[1]),
++	    "Could not pin to second CPU");
++	for (unsigned i = 0; i < 1000 && os_cpu_current() != (int)cpus[1];
++	    i++) {
++		os_cpu_yield();
++	}
++	expect_d_eq(os_cpu_current(), (int)cpus[1],
++	    "Thread did not migrate to the second CPU");
++
++	unsigned second_arena = percpu_arena_choose();
++	expect_u_ne(second_arena, first_arena,
++	    "Distinct CPUs should select distinct per-CPU arenas");
++	void *second = mallocx(1024, 0);
++	expect_ptr_not_null(second, "Unexpected mallocx() failure");
++	sz = sizeof(actual);
++	expect_d_eq(mallctl("arenas.lookup", (void *)&actual, &sz,
++	    (void *)&second, sizeof(second)), 0, "Unexpected mallctl() failure");
++	expect_u_eq(actual, second_arena,
++	    "Allocation should come from the second CPU's arena");
++	dallocx(second, 0);
++	return NULL;
++}
++
++TEST_BEGIN(test_thread_arena_follows_cpu) {
++	test_skip_if(!have_percpu_arena
++	    || !PERCPU_ARENA_ENABLED(opt_percpu_arena) || !opt_tcache);
++
++	unsigned available[2];
++	unsigned ncpus = os_cpu_affinity_cpus(available, 2);
++	test_skip_if(ncpus < 2);
++
++	int current_cpu = os_cpu_current();
++	test_skip_if(current_cpu < 0);
++	unsigned cpus[2] = {(unsigned)current_cpu,
++	    available[0] == (unsigned)current_cpu ? available[1] : available[0]};
++
++	/* Use a worker so that changing affinity does not affect later tests. */
++	thd_t thd;
++	thd_create(&thd, percpu_arena_migrate_worker, cpus);
++	thd_join(thd, NULL);
++}
++TEST_END
++
+ int
+ main(void) {
+-	return test(
+-	    test_thread_arena_resume_percpu);
++	return test(test_thread_arena_resume_percpu,
++	    test_thread_arena_follows_cpu);
+ }

@@ -21,7 +21,12 @@ The second patch backports [jemalloc #2996](https://github.com/jemalloc/jemalloc
 from upstream commits `fad15aaf` and `62b1a279`. Its boot-time mapping keeps CPU
 IDs within the automatic arena range, including CPUs added after startup.
 This also protects the dedicated arena used at the 64 MiB oversize threshold.
-Remove this patch once the release includes both commits.
+
+It also backports [jemalloc #3006](https://github.com/jemalloc/jemalloc/pull/3006)
+from upstream commit `c42af462`. When selecting a per-CPU arena, jemalloc checks
+the current CPU even if the same thread last used the arena. This lets a thread
+that moved to another CPU pick the new CPU's arena on a thread cache refill.
+Remove the per-CPU patch once the release includes both upstream fixes.
 
 To restore the previous oversize allocation policy, change only
 `oversize_threshold:67108864` to `oversize_threshold:0` and restart the service.
