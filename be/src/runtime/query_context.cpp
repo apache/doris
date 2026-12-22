@@ -93,7 +93,7 @@ std::shared_ptr<QueryContext> QueryContext::create(TUniqueId query_id, ExecEnv* 
                                                    QuerySource query_type) {
     auto ctx = QueryContext::create_shared(query_id, exec_env, query_options, coord_addr,
                                            is_nereids, current_connect_fe, query_type);
-    ctx->init_query_task_controller();
+    ctx->_resource_ctx->set_task_controller(QueryTaskController::create(ctx));
     return ctx;
 }
 
@@ -110,9 +110,9 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
     _init_resource_context();
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_mem_tracker());
     _query_watcher.start();
-    _execution_dependency = Dependency::create_unique(-1, -1, "ExecutionDependency", false);
+    _execution_dependency = Dependency::create_shared(-1, -1, "ExecutionDependency", false);
     _memory_sufficient_dependency =
-            Dependency::create_unique(-1, -1, "MemorySufficientDependency", true);
+            Dependency::create_shared(-1, -1, "MemorySufficientDependency", true);
 
     _runtime_filter_mgr = std::make_unique<RuntimeFilterMgr>(true);
 
@@ -237,17 +237,6 @@ void QueryContext::_init_query_mem_tracker() {
 void QueryContext::_init_resource_context() {
     _resource_ctx = ResourceContext::create_shared();
     _init_query_mem_tracker();
-}
-
-void QueryContext::init_query_task_controller() {
-    _resource_ctx->set_task_controller(QueryTaskController::create(shared_from_this()));
-    _resource_ctx->task_controller()->set_task_id(_query_id);
-    _resource_ctx->task_controller()->set_fe_addr(current_connect_fe);
-    _resource_ctx->task_controller()->set_query_type(_query_options.query_type);
-#ifndef BE_TEST
-    _exec_env->runtime_query_statistics_mgr()->register_resource_context(print_id(_query_id),
-                                                                         _resource_ctx);
-#endif
 }
 
 void QueryContext::record_spill_data_dir(SpillDataDir* data_dir) {

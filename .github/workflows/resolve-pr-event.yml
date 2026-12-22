@@ -42,7 +42,7 @@ jobs:
       check_large_files: ${{ steps.event.outputs.check_large_files }}
     steps:
       - name: Checkout trusted event resolver
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -52,7 +52,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Download event hints from the triggering run
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pull-request-event
           path: ${{ runner.temp }}/pull-request-event
@@ -71,7 +71,7 @@ jobs:
       - name: Preserve GitHub API failure diagnostics
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: github-api-errors-resolve-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/review-github-diagnostics/*.json

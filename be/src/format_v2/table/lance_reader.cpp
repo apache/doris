@@ -211,9 +211,6 @@ Status LanceTableReader::prepare_split(const SplitReadOptions& options) {
     _runtime_filter_cache = options.cache;
 
     RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     // COUNT(*)/COUNT(1) with no filter is served from Lance metadata. The base class already set
     // _remaining_table_level_count from the split's table_level_row_count, so skip opening any
     // dataset scanner; get_block() synthesizes the counted rows.

@@ -197,6 +197,17 @@ public final class StorageAdapter {
         return selected;
     }
 
+    // A registered resource can retain provider aliases that the legacy FE mode parser rejects.
+    // Resolve them on the resource snapshot only, leaving inline storage properties unchanged.
+    public static void canonicalizeS3ResourceProvider(Map<String, String> properties) {
+        if (properties.containsKey(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE)) {
+            FileSystemProperties binding = manager().bindPrimary(withHadoopConfigDir(properties));
+            binding.toBackendProperties()
+                    .map(props -> props.toMap().get(S3ResourceCompat.Env.CREDENTIALS_PROVIDER_TYPE))
+                    .ifPresent(mode -> properties.put(S3ResourceCompat.CREDENTIALS_PROVIDER_TYPE, mode));
+        }
+    }
+
     /**
      * Binds the primary provider for the raw user properties, mirroring the legacy
      * {@code StorageProperties.createPrimary}.

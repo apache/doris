@@ -21,10 +21,12 @@
 #include <memory>
 #include <vector>
 
+#include "common/exception.h"
 #include "cpp/sync_point.h"
 #include "io/io_common.h"
 #include "storage/olap_common.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
+#include "util/faststring.h"
 
 namespace doris::segment_v2 {
 
@@ -134,21 +136,33 @@ Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
         pos += static_cast<uint64_t>(footer.column_meta_entries(i).length());
     }
     const auto size = static_cast<uint64_t>(footer.column_meta_entries(col_id).length());
+    faststring buf;
+    RETURN_IF_ERROR(read_meta_range(file_reader, p, col_id, pos, size, &buf, stats, source_io_ctx));
+    if (!out_meta->ParseFromArray(buf.data(), static_cast<int>(buf.size()))) {
+        return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
+    }
+    return Status::OK();
+}
+
+Status ExternalColMetaUtil::read_meta_range(const io::FileReaderSPtr& file_reader,
+                                            const ExternalMetaPointers& p, uint32_t col_id,
+                                            uint64_t pos, uint64_t size, faststring* buf,
+                                            OlapReaderStatistics* stats,
+                                            const io::IOContext* source_io_ctx) {
     if (!ExternalColMetaUtil::is_valid_meta_slice(pos, size, p)) {
         return Status::Corruption(
                 "invalid ColumnMetaPB bounds: col_id={}, pos={}, size={}, region_start={}, "
                 "region_end={}",
                 col_id, pos, size, p.region_start, p.region_end);
     }
-    if (size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (size > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         return Status::Corruption("ColumnMetaPB size too large to allocate: {}", size);
     }
-    std::string buf;
-    buf.resize(static_cast<size_t>(size));
+    RETURN_IF_CATCH_EXCEPTION(buf->resize(static_cast<size_t>(size)));
     size_t meta_read = 0;
     io::IOContext io_ctx = create_ext_meta_io_context(source_io_ctx, stats);
     auto read_status =
-            file_reader->read_at(pos, Slice(buf.data(), buf.size()), &meta_read, &io_ctx);
+            file_reader->read_at(pos, Slice(buf->data(), buf->size()), &meta_read, &io_ctx);
     TEST_SYNC_POINT_CALLBACK("ExternalColMetaUtil::read_col_meta:read_status", &read_status);
     if (read_status.is<ErrorCode::NOT_FOUND>()) {
         // The footer already identified this column's metadata. A missing object at this point
@@ -159,9 +173,6 @@ Status ExternalColMetaUtil::read_col_meta(const io::FileReaderSPtr& file_reader,
     RETURN_IF_ERROR(read_status);
     if (meta_read != size) {
         return Status::Corruption("short read ColumnMetaPB: expect={}, actual={}", size, meta_read);
-    }
-    if (!out_meta->ParseFromArray(buf.data(), static_cast<int>(buf.size()))) {
-        return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
     }
     return Status::OK();
 }

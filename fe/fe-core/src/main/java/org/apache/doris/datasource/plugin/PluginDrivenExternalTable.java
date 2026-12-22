@@ -958,8 +958,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
     /**
      * Whether the connector serves this catalog's views through {@link ConnectorMetadata#getViewMetadata}
      * ({@link ConnectorCapability#SUPPORTS_VIEW_METADATA}). Without it a view is its single stored definition
-     * ({@code getViewDefinition}), which may supply a default database for bare table names. Outside an external
-     * view expansion every read asks the connector (see {@link #getViewMetadata()}).
+     * ({@code getViewDefinition}), which may supply a default database for bare table names. Binding shares
+     * that definition across references to the same view in the statement.
      * Within a statement the first answer for the catalog holds, so that every phase of planning takes the same path.
      */
     public boolean usesViewMetadata() {
@@ -980,6 +980,11 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * connector, as before.
      */
     public ConnectorViewMetadata getViewMetadata() {
+        return getViewMetadata(false);
+    }
+
+    /** Binding must use the same declared positions for every reference, even for a standalone stored view. */
+    public ConnectorViewMetadata getViewMetadata(boolean forBinding) {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
@@ -992,7 +997,8 @@ public class PluginDrivenExternalTable extends ExternalTable {
                     ConnectorViewMetadata.Kind.LEGACY, dbName, getRemoteName(),
                     readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
                             () -> metadata.getViewDefinition(session, dbName, getRemoteName())));
-            return statement == null || !statement.inExternalViewExpansion() ? storedDefinition.get()
+            return statement == null || (!forBinding && !statement.inExternalViewExpansion())
+                    ? storedDefinition.get()
                     : statement.getOrLoadExternalView(session, dbName, getRemoteName(), storedDefinition);
         }
         Supplier<ConnectorViewMetadata> snapshot = () -> withPluginContextClassLoader(metadata,

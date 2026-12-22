@@ -598,9 +598,11 @@ public:
         sanity_check_simple();
     }
 
-    int compare_at(size_t n, size_t m, const IColumn& rhs_,
-                   int /*nan_direction_hint*/) const override {
-        const ColumnStr<T>& rhs = assert_cast<const ColumnStr<T>&>(rhs_);
+    int compare_at(size_t n, size_t m, const IColumn& rhs, int nan_direction_hint) const override {
+        return compare_at(n, m, assert_cast<const ColumnStr<T>&>(rhs), nan_direction_hint);
+    }
+
+    int compare_at(size_t n, size_t m, const ColumnStr<T>& rhs, int /*nan_direction_hint*/) const {
         return memcmp_small_allow_overflow15(chars.data() + offset_at(n), size_at(n),
                                              rhs.chars.data() + rhs.offset_at(m), rhs.size_at(m));
     }

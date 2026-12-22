@@ -24,7 +24,7 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/common/agg_utils.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 

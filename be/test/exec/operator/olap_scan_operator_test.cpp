@@ -343,7 +343,7 @@ TEST_F(OlapScanOperatorTsoPruningTest, EmptyWindowSkipsScannersAndSignalsEos) {
 
     EXPECT_TRUE(_local_state->_scanners.empty());
     EXPECT_TRUE(_local_state->_eos);
-    EXPECT_EQ(_local_state->_scan_dependency->is_blocked_by(nullptr), nullptr);
+    EXPECT_TRUE(_local_state->_scan_dependency->ready());
     EXPECT_EQ(_local_state->_rowsets_pruned_by_tso_counter->value(), 2);
     EXPECT_EQ(_local_state->_segments_pruned_by_tso_counter->value(), 5);
     EXPECT_EQ(_local_state->_tablets_pruned_by_tso_counter->value(), 1);
@@ -362,7 +362,7 @@ TEST_F(OlapScanOperatorTsoPruningTest, EmptyBootstrapDoesNotStartMinDeltaScanner
 
     EXPECT_TRUE(_local_state->_scanners.empty());
     EXPECT_TRUE(_local_state->_eos);
-    EXPECT_EQ(_local_state->_scan_dependency->is_blocked_by(nullptr), nullptr);
+    EXPECT_TRUE(_local_state->_scan_dependency->ready());
     EXPECT_EQ(_local_state->_rowsets_pruned_by_tso_counter->value(), 1);
     EXPECT_EQ(_local_state->_segments_pruned_by_tso_counter->value(), 2);
     EXPECT_EQ(_local_state->_tablets_pruned_by_tso_counter->value(), 1);
