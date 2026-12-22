@@ -1011,6 +1011,8 @@ final class DeltaKernelCompat {
             result.outputs.add(outputKey(new Path(file.getFilePath()).toUri()));
         });
         changeFiles.values().forEach(file -> result.outputs.add(outputKey(new Path(file.getFilePath()).toUri())));
+        boolean trackedDv = reports.rewriteSchema() == null && supportsRowTracking(base);
+        long watermark = trackedDv ? DeltaLakeDeleteConflictChecker.highWatermark(base) : -1;
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
             result.checkCancelled();
@@ -1038,9 +1040,13 @@ final class DeltaKernelCompat {
                 result.sourcePartitions.put(path, stringMap(add.getPartitionValues()));
             }
             if (change.isSetDvUuidEncoded()) {
-                if (supportsRowTracking(base)
-                        && (add.getBaseRowId().isEmpty() || add.getDefaultRowCommitVersion().isEmpty())) {
-                    throw new DorisConnectorException("Missing Delta row identity for DV update: " + path);
+                if (trackedDv) {
+                    // DV updates retain the source's entire physical row ID range, including deleted rows.
+                    long first = add.getBaseRowId().orElse(-1L);
+                    if (first < 0 || add.getDefaultRowCommitVersion().orElse(-1L) < 0
+                            || change.getSourceNumRecords() - 1 > watermark - first) {
+                        throw new DorisConnectorException("Invalid Delta row identity for DV update: " + path);
+                    }
                 }
                 try {
                     result.updateVector(add, change);

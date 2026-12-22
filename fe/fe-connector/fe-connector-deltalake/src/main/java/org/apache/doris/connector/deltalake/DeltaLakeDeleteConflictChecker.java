@@ -194,7 +194,7 @@ final class DeltaLakeDeleteConflictChecker {
         return next;
     }
 
-    private static long highWatermark(Snapshot snapshot) throws IOException {
+    static long highWatermark(Snapshot snapshot) throws IOException {
         var config = snapshot.getDomainMetadata(ROW_TRACKING);
         return config.isPresent() ? parseWatermark(config.get(), snapshot.getVersion()) : -1;
     }

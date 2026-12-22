@@ -40,6 +40,7 @@ import io.delta.kernel.transaction.DataLayoutSpec;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.ByteBuffer;
@@ -76,6 +77,10 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
     private TDeltaLakeCommitData second;
 
     private void fixture() throws Exception {
+        fixture(50, 1, 99);
+    }
+
+    private void fixture(long baseId, long commitVersion, long watermark) throws Exception {
         table = warehouse.resolve("db/t");
         location = table.toUri().toString();
         DeltaKernelCompat.createTable(runtime.engine, location, DATA, DataLayoutSpec.noDataLayout(),
@@ -92,9 +97,10 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
                         "modificationTime", 7, "baseRowId", 0, "defaultRowCommitVersion", 1,
                         "tags", Map.of("test", "keep"), "deletionVector", old, "stats", STATS)),
                 Map.of("add", Map.of("path", B, "size", 42, "partitionValues", Map.of(), "dataChange", true,
-                        "modificationTime", 8, "baseRowId", 50, "defaultRowCommitVersion", 1, "stats", STATS)),
+                        "modificationTime", 8, "baseRowId", baseId, "defaultRowCommitVersion", commitVersion,
+                        "stats", STATS)),
                 Map.of("domainMetadata", Map.of("domain", "delta.rowTracking", "removed", false,
-                        "configuration", "{\"rowIdHighWaterMark\":99}")));
+                        "configuration", "{\"rowIdHighWaterMark\":" + watermark + "}")));
         base = latest();
         targets = Map.of(A, target(A).setExistingDeletionVector(new TDeltaLakeDeletionVectorDesc()
                         .setInlineData(OLD).setSizeInBytes(OLD.length).setCardinality(1)),
@@ -444,6 +450,21 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         Assertions.assertFalse(Files.exists(vector));
         Assertions.assertEquals(42, Files.size(original));
         Assertions.assertFalse(Files.exists(version(2)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "-1, 1, 99", "50, -1, 99", "50, 1, 98", "9223372036854775807, 1, 9223372036854775807"
+    })
+    void rejectsInvalidTrackedVectorSourceBeforeCommit(long baseId, long commitVersion, long watermark)
+            throws Exception {
+        fixture(baseId, commitVersion, watermark);
+        var txn = transaction(base);
+        receive(txn);
+        var error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertTrue(error.getMessage().contains("row identity"), error::getMessage);
+        Assertions.assertFalse(Files.exists(version(2)));
+        Assertions.assertFalse(Files.exists(vector));
     }
 
     @Test
