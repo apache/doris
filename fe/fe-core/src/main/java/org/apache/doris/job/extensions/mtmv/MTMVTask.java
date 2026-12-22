@@ -63,7 +63,6 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionState;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
-import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.MTMVRefreshContext;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
@@ -325,12 +324,6 @@ public class MTMVTask extends AbstractTask {
     // that name then describes a partition that is gone; the id is how that is told apart from a partition
     // this task rebuilt itself, whose rows are there and whose state is still the one it started with.
     private transient Map<String, Long> capturedPartitionIds = Maps.newHashMap();
-    private transient boolean hasAppliedPolicyObservation = false;
-    private transient String appliedPolicySignature = "";
-    private transient Map<BaseTableInfo, Set<String>> appliedPolicyColumns = Collections.emptyMap();
-    private transient Map<BaseTableInfo, Long> appliedPolicyTableSchemaVersions = Collections.emptyMap();
-    private transient String plannedPolicySignature = "";
-    private transient boolean startedWithoutPolicyBaseline = false;
     // How many partitions this refresh rebuilt because the criterion demanded it, which a strict
     // INCREMENTAL request reports so that "the request was incremental but the work was not" is visible.
     @SerializedName("irp")
@@ -390,7 +383,6 @@ public class MTMVTask extends AbstractTask {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
-        startedWithoutPolicyBaseline = !mtmv.hasMaterializedPolicyBaseline();
         try {
             MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
         } catch (UserException e) {
@@ -443,13 +435,11 @@ public class MTMVTask extends AbstractTask {
             mtmv.alignPartitionStates();
             // Decided after the sync and the alignment, because the escalation it can take reads the
             // partition states and only then is the partition set they describe final.
-            this.plannedPolicySignature = queryAnalysis.getPolicySignature();
             List<RefreshAttemptType> attempts = buildAttempts(request, queryAnalysis.containsOneRowRelation());
             MTMVRefreshContext refreshContext = buildRefreshContext(tableIfs);
             boolean disablePartitionRefresh = false;
             failureStage = IvmRefreshFailureStage.EXECUTION_FAILED.name();
             for (RefreshAttemptType attemptType : attempts) {
-                resetAppliedPolicyObservation();
                 switch (attemptType) {
                     case IVM:
                         AttemptResultType ivmResult = executeIvmAttempt(refreshContext, request, ctx, tableIfs);
@@ -618,23 +608,6 @@ public class MTMVTask extends AbstractTask {
 
     private List<RefreshAttemptType> buildAttempts(RefreshRequest request, boolean containsOneRowRelation)
             throws JobException {
-        if (mtmv.hasMaterializedPolicyBaseline()
-                && !mtmv.isPolicySignatureMatched(this.plannedPolicySignature)) {
-            boolean canEscalateToComplete = request.refreshMode == RefreshMode.COMPLETE
-                    || request.refreshMode == RefreshMode.AUTO
-                    || (!request.explicitPartitions && request.allowFallback);
-            if (!canEscalateToComplete) {
-                throw new JobException("Owner data policy changed for MV " + mtmv.getName()
-                        + "; cannot perform " + request.refreshMode
-                        + " refresh. Use COMPLETE, AUTO, or FALLBACK.");
-            }
-            if (mtmv.isIvm() && request.refreshMode != RefreshMode.COMPLETE) {
-                fallingBack = givingUpTheIncrementalAttemptIsAFallback();
-            }
-            LOG.info("Owner data policy changed for mv={}, taskId={}; escalating to COMPLETE refresh.",
-                    mtmv.getName(), getTaskId());
-            return Lists.newArrayList(RefreshAttemptType.COMPLETE);
-        }
         // A schema-level invalidation is not a set of dirty partitions: it means every partition, including
         // the ones partition sync has not created yet, and no per-partition requirement can express that.
         // IVM only -- a non-IVM MV reaches the same effect through its cleared snapshot, which its own
@@ -973,11 +946,10 @@ public class MTMVTask extends AbstractTask {
             try {
                 executePartitionBasedRefresh(refreshContext, RefreshMode.PARTITIONS, ctx, toRebuild);
             } catch (JobException e) {
-                // The partition rebuild can encounter an expired stream offset, an incompatible layout,
-                // or a mid-refresh owner policy drift. All require a whole-MV rebuild. Other failures
-                // still fail the attempt.
+                // The partition rebuild can encounter an expired stream offset or an incompatible layout.
+                // Both require a whole-MV rebuild. Other failures still fail the attempt.
                 String detail = Util.getRootCauseMessage(e);
-                Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(e)
+                Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(detail)
                         .filter(IvmFailureReason::requiresCompleteRefresh);
                 if (reason.isEmpty()) {
                     throw e;
@@ -1076,20 +1048,13 @@ public class MTMVTask extends AbstractTask {
                         MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
                 try {
                     setupComputeGroup(ivmConnectContext);
-                    String expectedPolicySig = (mtmv.hasMaterializedPolicyBaseline()
-                            || !plannedPolicySignature.isEmpty()) ? plannedPolicySignature : null;
                     IvmIncrRefreshContext ivmIncrRefreshContext = new IvmIncrRefreshContext(mtmv,
                             ivmConnectContext,
                             getRefreshAuditStmt(RefreshMode.INCREMENTAL, Sets.newHashSet(incrementalScope)),
                             this::recordQueryId,
-                            createRefreshConsumer(signatureRef),
-                            expectedPolicySig);
+                            createRefreshConsumer(signatureRef));
                     mtmv.validateIvmRefreshStart(mtmvSchemaChangeVersion);
-                    IvmIncrRefreshResult result = ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
-                    if (result.isSuccess()) {
-                        recordAppliedPolicy(ivmConnectContext.getStatementContext());
-                    }
-                    return result;
+                    return ivmIncrRefreshManager.doRefresh(ivmIncrRefreshContext);
                 } finally {
                     closeExecutionContext(ivmConnectContext);
                 }
@@ -1470,8 +1435,10 @@ public class MTMVTask extends AbstractTask {
                     partitionPlan.partitions);
             return true;
         } catch (JobException e) {
-            Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(e)
-                    .filter(IvmFailureReason::requiresCompleteRefresh);
+            Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(
+                    Util.getRootCauseMessage(e))
+                    .filter(candidate -> candidate == IvmFailureReason.PLAN_SIGNATURE_MISMATCH
+                            || candidate == IvmFailureReason.CHANGELOG_BROKEN);
             if (reason.isEmpty()) {
                 throw e;
             }
@@ -1480,11 +1447,9 @@ public class MTMVTask extends AbstractTask {
                 failureStage = reasonName;
                 throw e;
             }
-            if (mtmv.isIvm()) {
-                ivmFallbackReason = reasonName;
-                fallingBack = true;
-            }
-            LOG.warn("Partition refresh fell back for mv={}, reason={}, taskId={}. "
+            ivmFallbackReason = reasonName;
+            fallingBack = true;
+            LOG.warn("IVM partition refresh fell back for mv={}, reason={}, taskId={}. "
                     + "Continuing with COMPLETE refresh.",
                     mtmv.getName(), reasonName, getTaskId());
             return false;
@@ -1876,9 +1841,6 @@ public class MTMVTask extends AbstractTask {
         mtmvCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(mtmvCtx);
         statementContext.setMtmvRefreshTargetId(mtmv.getId());
-        if (refreshMode == RefreshMode.PARTITIONS && mtmv.hasMaterializedPolicyBaseline()) {
-            statementContext.setExpectedIncrementalPolicySignature(plannedPolicySignature);
-        }
         statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         statementContext.setIvmRewriteContext(rewriteContext);
         for (Entry<MvccTableInfo, MvccSnapshot> entry : snapshots.entrySet()) {
@@ -1894,7 +1856,6 @@ public class MTMVTask extends AbstractTask {
             MTMVPlanUtil.executeCommand(mtmvCtx, command, statementContext,
                     getRefreshAuditStmt(refreshMode, refreshPartitionNames),
                     createRefreshConsumer(signatureRef));
-            recordAppliedPolicy(statementContext);
         } finally {
             try {
                 recordQueryId(DebugUtil.printId(mtmvCtx.queryId()));
@@ -1986,87 +1947,6 @@ public class MTMVTask extends AbstractTask {
         // the session's group, which the user never chose for it.
         ComputeGroupBindingUtil.checkComputeGroupBeforeTask(ctx.getCurrentUserIdentity(),
                 declaredComputeGroup.orElse(null));
-    }
-
-    private void resetAppliedPolicyObservation() {
-        hasAppliedPolicyObservation = false;
-        appliedPolicySignature = "";
-        appliedPolicyColumns = Collections.emptyMap();
-        appliedPolicyTableSchemaVersions = Collections.emptyMap();
-    }
-
-    private boolean hasUnrecordedPolicyDependency(StatementContext statementContext) {
-        if (statementContext == null || this.relation == null) {
-            return false;
-        }
-        Set<BaseTableInfo> knownTables = this.relation.getBaseTables();
-        Set<BaseTableInfo> knownViews = this.relation.getBaseViews();
-        for (TableIf table : statementContext.getTables().values()) {
-            while (table instanceof org.apache.doris.catalog.OlapTableWrapper) {
-                table = ((org.apache.doris.catalog.OlapTableWrapper) table).getOriginTable();
-            }
-            if (table == null || table.getId() == mtmv.getId()
-                    || table.getDatabase() == null || table.getDatabase().getCatalog() == null) {
-                continue;
-            }
-            BaseTableInfo info = new BaseTableInfo(table);
-            boolean known = (knownTables != null && knownTables.contains(info))
-                    || (knownViews != null && knownViews.contains(info));
-            if (!known) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void recordAppliedPolicy(StatementContext statementContext) {
-        String sig = statementContext == null ? "" : statementContext.getAppliedDataPolicySignature();
-        if (!MTMVPolicySignature.isRewriteDisallowed(sig) && hasUnrecordedPolicyDependency(statementContext)) {
-            sig = MTMVPolicySignature.NON_REUSABLE_SIGNATURE;
-        }
-        MTMVPolicySignature snapshot = statementContext == null ? null : statementContext.getAppliedDataPolicy();
-        Map<BaseTableInfo, Set<String>> cols = (snapshot == null || MTMVPolicySignature.isRewriteDisallowed(sig))
-                ? Collections.emptyMap() : snapshot.getReferencedColumns();
-        Map<BaseTableInfo, Long> versions = (snapshot == null || MTMVPolicySignature.isRewriteDisallowed(sig))
-                ? Collections.emptyMap() : snapshot.getTableSchemaVersions();
-        if (!hasAppliedPolicyObservation) {
-            hasAppliedPolicyObservation = true;
-            appliedPolicySignature = sig;
-            appliedPolicyColumns = cols;
-            appliedPolicyTableSchemaVersions = versions;
-        } else if (!Objects.equals(appliedPolicySignature, sig)) {
-            appliedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
-            appliedPolicyColumns = Collections.emptyMap();
-            appliedPolicyTableSchemaVersions = Collections.emptyMap();
-        }
-    }
-
-    public boolean hasAppliedPolicyObservation() {
-        return hasAppliedPolicyObservation;
-    }
-
-    public boolean isStartedWithoutPolicyBaseline() {
-        return startedWithoutPolicyBaseline;
-    }
-
-    public String getAppliedPolicySignature() {
-        return appliedPolicySignature;
-    }
-
-    public Map<BaseTableInfo, Set<String>> getAppliedPolicyColumns() {
-        return appliedPolicyColumns;
-    }
-
-    public Map<BaseTableInfo, Long> getAppliedPolicyTableSchemaVersions() {
-        return appliedPolicyTableSchemaVersions;
-    }
-
-    public MTMVTaskRefreshMode getRefreshMode() {
-        return refreshMode;
-    }
-
-    public Set<String> getCompletedPartitions() {
-        return completedPartitions;
     }
 
     private void recordQueryId(String queryId) {

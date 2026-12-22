@@ -38,31 +38,23 @@ public class IvmIncrRefreshContext {
     private final String auditStmt;
     private final Consumer<String> queryIdConsumer;
     private final Consumer<StmtExecutor> executorConsumer;
-    private final String expectedPolicySignature;
 
     public IvmIncrRefreshContext(MTMV mtmv, ConnectContext connectContext, IvmRewriteResult rewriteResult,
             boolean includeExhaustedStreams) {
-        this(mtmv, connectContext, rewriteResult, includeExhaustedStreams, null, null, null, null);
+        this(mtmv, connectContext, rewriteResult, includeExhaustedStreams, null, null, null);
     }
 
     public IvmIncrRefreshContext(MTMV mtmv, ConnectContext connectContext,
             String auditStmt, Consumer<String> queryIdConsumer,
             Consumer<StmtExecutor> executorConsumer) {
-        this(mtmv, connectContext, auditStmt, queryIdConsumer, executorConsumer, null);
-    }
-
-    public IvmIncrRefreshContext(MTMV mtmv, ConnectContext connectContext,
-            String auditStmt, Consumer<String> queryIdConsumer,
-            Consumer<StmtExecutor> executorConsumer, String expectedPolicySignature) {
         this(mtmv, connectContext, null, false,
                 Objects.requireNonNull(auditStmt, "auditStmt can not be null"),
-                Objects.requireNonNull(queryIdConsumer, "queryIdConsumer can not be null"),
-                executorConsumer, expectedPolicySignature);
+                Objects.requireNonNull(queryIdConsumer, "queryIdConsumer can not be null"), executorConsumer);
     }
 
     private IvmIncrRefreshContext(MTMV mtmv, ConnectContext connectContext, IvmRewriteResult rewriteResult,
             boolean includeExhaustedStreams, String auditStmt, Consumer<String> queryIdConsumer,
-            Consumer<StmtExecutor> executorConsumer, String expectedPolicySignature) {
+            Consumer<StmtExecutor> executorConsumer) {
         this.mtmv = Objects.requireNonNull(mtmv, "mtmv can not be null");
         this.connectContext = Objects.requireNonNull(connectContext, "connectContext can not be null");
         this.rewriteResult = rewriteResult;
@@ -70,7 +62,6 @@ public class IvmIncrRefreshContext {
         this.auditStmt = auditStmt;
         this.queryIdConsumer = queryIdConsumer;
         this.executorConsumer = executorConsumer;
-        this.expectedPolicySignature = expectedPolicySignature;
     }
 
     public MTMV getMtmv() {
@@ -100,10 +91,6 @@ public class IvmIncrRefreshContext {
 
     public Consumer<StmtExecutor> getExecutorConsumer() {
         return executorConsumer;
-    }
-
-    public String getExpectedPolicySignature() {
-        return expectedPolicySignature;
     }
 
     @Override

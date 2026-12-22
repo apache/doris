@@ -18,7 +18,6 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.changelog.ChangelogUtils;
-import org.apache.doris.common.util.Util;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -35,30 +34,14 @@ public final class IvmFailureClassifier {
             "IVM fallback: delete on non-deterministic row_id";
     public static final String MV_PARTITION_NOT_FOUND_MSG = "no partition for this tuple";
     public static final String PLAN_SIGNATURE_MISMATCH_MSG_PREFIX = "IVM layout signature mismatch for mv=";
-    public static final String POLICY_SIGNATURE_MISMATCH_MSG_PREFIX =
-            "Owner data policy changed during refresh for MV ";
 
     private IvmFailureClassifier() {
-    }
-
-    public static Optional<IvmFailureReason> classifyExecutionFailure(Throwable throwable) {
-        Throwable cur = throwable;
-        while (cur != null) {
-            if (cur instanceof IvmException) {
-                return Optional.of(((IvmException) cur).getFailureReason());
-            }
-            cur = cur.getCause();
-        }
-        return classifyExecutionFailure(Util.getRootCauseMessage(throwable));
     }
 
     public static Optional<IvmFailureReason> classifyExecutionFailure(String detail) {
         Objects.requireNonNull(detail, "detail can not be null");
         if (detail.contains(PLAN_SIGNATURE_MISMATCH_MSG_PREFIX)) {
             return Optional.of(IvmFailureReason.PLAN_SIGNATURE_MISMATCH);
-        }
-        if (detail.contains(POLICY_SIGNATURE_MISMATCH_MSG_PREFIX)) {
-            return Optional.of(IvmFailureReason.POLICY_SIGNATURE_MISMATCH);
         }
         if (detail.contains(MIN_MAX_BOUNDARY_MSG_PREFIX)) {
             return Optional.of(IvmFailureReason.MIN_MAX_BOUNDARY_HIT);

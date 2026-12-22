@@ -31,7 +31,6 @@ import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
-import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskRefreshMode;
 import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.EnvInfo;
@@ -46,7 +45,6 @@ import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionState;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPlanUtil;
-import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
@@ -84,10 +82,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -148,19 +143,6 @@ public class MTMV extends OlapTable {
     private Map<String, String> sessionVariables;
     @SerializedName(value = "own")
     private UserIdentity owner;
-    // Canonical signature of owner row-filter/column-mask policies that materialized the current MV rows.
-    // Empty means no policies; "MIXED" means partitions were materialized under differing policies;
-    // "NON_REUSABLE" means the policy depends on nondeterministic or alias functions.
-    @SerializedName(value = "psig")
-    private String materializedPolicySignature = "";
-    // Base-table columns referenced by the applied owner policies (used to invalidate on policy-only column DDL).
-    @SerializedName(value = "pcol")
-    private Map<BaseTableInfo, Set<String>> materializedPolicyColumns;
-    // True once any refresh has materialized rows (including partial writes); distinguishes an unbuilt
-    // MV whose first refresh failed before writing from an MV with a real empty-policy baseline.
-    // Boxed so Gson deserialization distinguishes an explicit false in new images from an absent field in legacy ones.
-    @SerializedName(value = "mpb")
-    private Boolean hasMaterializedPolicyBaseline;
 
     // For deserialization
     public MTMV() {
@@ -191,7 +173,6 @@ public class MTMV extends OlapTable {
         this.envInfo = new EnvInfo(-1L, -1L);
         this.sessionVariables = params.sessionVariables;
         this.owner = params.owner != null ? params.owner : UserIdentity.ADMIN;
-        this.hasMaterializedPolicyBaseline = Boolean.FALSE;
         mvRwLock = new ReentrantReadWriteLock(true);
     }
 
@@ -215,101 +196,6 @@ public class MTMV extends OlapTable {
 
     public UserIdentity getOwner() {
         return owner != null ? owner : UserIdentity.ADMIN;
-    }
-
-    public String getMaterializedPolicySignature() {
-        readMvLock();
-        try {
-            return materializedPolicySignature;
-        } finally {
-            readMvUnlock();
-        }
-    }
-
-    public boolean hasMaterializedPolicyBaseline() {
-        readMvLock();
-        try {
-            return Boolean.TRUE.equals(hasMaterializedPolicyBaseline);
-        } finally {
-            readMvUnlock();
-        }
-    }
-
-    public boolean isPolicySignatureMatched(String currentPolicySignature) {
-        readMvLock();
-        try {
-            String normalizedCurrent = MTMVPolicySignature.normalizeSignature(currentPolicySignature);
-            if (MTMVPolicySignature.isRewriteDisallowed(materializedPolicySignature)
-                    || MTMVPolicySignature.isRewriteDisallowed(normalizedCurrent)) {
-                return false;
-            }
-            return materializedPolicySignature.equals(normalizedCurrent);
-        } finally {
-            readMvUnlock();
-        }
-    }
-
-    public void markPolicyBaselineMixed() {
-        EditLogItem editLogItem;
-        writeMvLock();
-        try {
-            if (MTMVPolicySignature.isMixed(this.materializedPolicySignature)
-                    && Boolean.TRUE.equals(this.hasMaterializedPolicyBaseline)) {
-                return;
-            }
-            this.materializedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
-            this.materializedPolicyColumns = null;
-            this.hasMaterializedPolicyBaseline = true;
-            invalidateRewriteCache();
-            // Journal via existing ALTER_PROPERTY with an empty property map so older FEs replay
-            // it as a safe no-op rather than decoding an unknown MTMVAlterOpType enum as null.
-            AlterMTMV alterMTMV = new AlterMTMV(
-                    new TableNameInfo(getQualifiedDbName(), getName()),
-                    MTMVAlterOpType.ALTER_PROPERTY);
-            alterMTMV.setMvProperties(Collections.emptyMap());
-            alterMTMV.setMaterializedPolicySignature(this.materializedPolicySignature);
-            editLogItem = submitAlterLog(alterMTMV);
-        } finally {
-            writeMvUnlock();
-        }
-        editLogItem.await();
-    }
-
-    public boolean policyReferencesAnyColumn(BaseTableInfo baseTableInfo, Set<String> changedColumns) {
-        if (baseTableInfo == null || CollectionUtils.isEmpty(changedColumns)) {
-            return false;
-        }
-        readMvLock();
-        try {
-            if (MapUtils.isEmpty(materializedPolicyColumns)) {
-                return false;
-            }
-            Set<String> policyCols = materializedPolicyColumns.get(baseTableInfo);
-            if (CollectionUtils.isEmpty(policyCols)) {
-                return false;
-            }
-            for (String changed : changedColumns) {
-                if (changed != null && policyCols.contains(changed.toLowerCase(Locale.ROOT))) {
-                    return true;
-                }
-            }
-            return false;
-        } finally {
-            readMvUnlock();
-        }
-    }
-
-    private static Map<BaseTableInfo, Set<String>> copyPolicyColumns(Map<BaseTableInfo, Set<String>> columns) {
-        if (MapUtils.isEmpty(columns)) {
-            return null;
-        }
-        Map<BaseTableInfo, Set<String>> copy = new LinkedHashMap<>();
-        for (Entry<BaseTableInfo, Set<String>> entry : columns.entrySet()) {
-            if (entry.getKey() != null && !CollectionUtils.isEmpty(entry.getValue())) {
-                copy.put(entry.getKey(), new LinkedHashSet<>(entry.getValue()));
-            }
-        }
-        return copy.isEmpty() ? null : copy;
     }
 
     public MTMVStatus getStatus() {
@@ -545,23 +431,6 @@ public class MTMV extends OlapTable {
                 return false;
             }
             if (isReplay) {
-                if (alterMTMV.getHasMaterializedPolicyBaseline() != null) {
-                    this.hasMaterializedPolicyBaseline = alterMTMV.getHasMaterializedPolicyBaseline();
-                    if (alterMTMV.getMaterializedPolicySignature() != null) {
-                        this.materializedPolicySignature = alterMTMV.getMaterializedPolicySignature();
-                    }
-                    this.materializedPolicyColumns = copyPolicyColumns(alterMTMV.getMaterializedPolicyColumns());
-                } else if (alterMTMV.getMaterializedPolicySignature() != null) {
-                    this.materializedPolicySignature = alterMTMV.getMaterializedPolicySignature();
-                    this.materializedPolicyColumns = copyPolicyColumns(alterMTMV.getMaterializedPolicyColumns());
-                    this.hasMaterializedPolicyBaseline = true;
-                } else if (task.getStatus() == TaskStatus.SUCCESS) {
-                    // Replay of a successful refresh from an older leader that did not serialize mpb/psig:
-                    // that refresh ran as ADMIN without owner policies, so clear any stale policy signature.
-                    this.materializedPolicySignature = "";
-                    this.materializedPolicyColumns = null;
-                    this.hasMaterializedPolicyBaseline = true;
-                }
                 if (alterMTMV.getIvmInfo() != null) {
                     // Replay the final IVM state; ADD_TASK does not change schemaChangeVersion.
                     ivmInfo = new IvmInfo(alterMTMV.getIvmInfo());
@@ -588,45 +457,8 @@ public class MTMV extends OlapTable {
                 }
             }
             boolean publishCache = false;
-            String activePolicySignature = this.materializedPolicySignature;
             if (task.getStatus() == TaskStatus.SUCCESS) {
-                if (!isReplay) {
-                    if (task.hasAppliedPolicyObservation()) {
-                        boolean fullRewriteBaseline = task.getRefreshMode() == MTMVTaskRefreshMode.COMPLETE
-                                && (mvPartitionInfo.getPartitionType() == MTMVPartitionType.SELF_MANAGE
-                                || (task.getCompletedPartitions() != null
-                                && task.getCompletedPartitions().containsAll(getPartitionNames())));
-                        boolean initialSuccess = !Boolean.TRUE.equals(this.hasMaterializedPolicyBaseline)
-                                || task.isStartedWithoutPolicyBaseline();
-                        String taskPolicySig = MTMVPolicySignature.normalizeSignature(
-                                task.getAppliedPolicySignature());
-                        if (!MTMVPolicySignature.isRewriteDisallowed(taskPolicySig)
-                                && hasPolicyTableSchemaChanged(task.getAppliedPolicyTableSchemaVersions())) {
-                            taskPolicySig = MTMVPolicySignature.MIXED_SIGNATURE;
-                        }
-                        if (fullRewriteBaseline || initialSuccess) {
-                            this.materializedPolicySignature = taskPolicySig;
-                            this.materializedPolicyColumns = MTMVPolicySignature.isRewriteDisallowed(taskPolicySig)
-                                    ? null : copyPolicyColumns(task.getAppliedPolicyColumns());
-                        } else {
-                            if (MTMVPolicySignature.isMixed(activePolicySignature)
-                                    || MTMVPolicySignature.isMixed(taskPolicySig)
-                                    || !Objects.equals(activePolicySignature, taskPolicySig)) {
-                                this.materializedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
-                                this.materializedPolicyColumns = null;
-                            }
-                        }
-                        this.hasMaterializedPolicyBaseline = true;
-                    }
-                    // Always journal the current policy baseline on SUCCESS (including no-op refreshes)
-                    // so followers distinguish a new leader from an older leader that omits mpb/psig.
-                    alterMTMV.setHasMaterializedPolicyBaseline(Boolean.TRUE.equals(this.hasMaterializedPolicyBaseline));
-                    alterMTMV.setMaterializedPolicySignature(this.materializedPolicySignature);
-                    alterMTMV.setMaterializedPolicyColumns(copyPolicyColumns(this.materializedPolicyColumns));
-                }
-                activePolicySignature = this.materializedPolicySignature;
-                publishCache = !MTMVPolicySignature.isRewriteDisallowed(activePolicySignature)
-                        && needUpdateCache && cacheGeneration == rewriteCacheGeneration && !isDropped;
+                publishCache = needUpdateCache && cacheGeneration == rewriteCacheGeneration && !isDropped;
                 // A successful refresh can restore a changed definition, including after several
                 // partial refreshes. Discard caches and builds from the previous snapshot coverage.
                 invalidateRewriteCache();
@@ -638,20 +470,6 @@ public class MTMV extends OlapTable {
                     updateIvmPlanSignature(refreshedIvmPlanSignature, task.getTaskId(), IvmRefreshMethod.COMPLETE);
                 }
             } else {
-                if (!isReplay && task.hasAppliedPolicyObservation()) {
-                    String taskPolicySig = MTMVPolicySignature.normalizeSignature(task.getAppliedPolicySignature());
-                    if (!Boolean.TRUE.equals(this.hasMaterializedPolicyBaseline)
-                            || MTMVPolicySignature.isMixed(taskPolicySig)
-                            || !Objects.equals(activePolicySignature, taskPolicySig)) {
-                        this.materializedPolicySignature = MTMVPolicySignature.MIXED_SIGNATURE;
-                        this.materializedPolicyColumns = null;
-                        this.hasMaterializedPolicyBaseline = true;
-                        alterMTMV.setHasMaterializedPolicyBaseline(this.hasMaterializedPolicyBaseline);
-                        alterMTMV.setMaterializedPolicySignature(this.materializedPolicySignature);
-                        alterMTMV.setMaterializedPolicyColumns(null);
-                        invalidateRewriteCache();
-                    }
-                }
                 this.status.setRefreshState(MTMVRefreshState.FAIL);
             }
             this.jobInfo.addHistoryTask(task);
@@ -672,14 +490,10 @@ public class MTMV extends OlapTable {
                 // Publish only after the refreshed partitions have been recorded. A partial
                 // refresh may restore NORMAL while other partitions still use the old definition.
                 MTMVCacheManager manager = Env.getCurrentEnv().getMtmvCacheManager();
-                if (mtmvCacheWithGuard != null
-                        && Objects.equals(MTMVPolicySignature.normalizeSignature(
-                                mtmvCacheWithGuard.getPolicySignature()), activePolicySignature)) {
+                if (mtmvCacheWithGuard != null) {
                     manager.put(this.id, true, cacheWithValidOutputPredicates(mtmvCacheWithGuard));
                 }
-                if (mtmvCacheWithoutGuard != null
-                        && Objects.equals(MTMVPolicySignature.normalizeSignature(
-                                mtmvCacheWithoutGuard.getPolicySignature()), activePolicySignature)) {
+                if (mtmvCacheWithoutGuard != null) {
                     manager.put(this.id, false, cacheWithValidOutputPredicates(mtmvCacheWithoutGuard));
                 }
             }
@@ -808,12 +622,6 @@ public class MTMV extends OlapTable {
             // result for them buys nothing. A change that leaves the maintained set alone owes nothing
             // either.
             if (isReplay) {
-                if (alterMTMV.getMaterializedPolicySignature() != null) {
-                    this.materializedPolicySignature = alterMTMV.getMaterializedPolicySignature();
-                    this.materializedPolicyColumns = copyPolicyColumns(alterMTMV.getMaterializedPolicyColumns());
-                    this.hasMaterializedPolicyBaseline = true;
-                    invalidateRewriteCache();
-                }
                 // The property change itself is applied above. Nothing else on this path has to run for a
                 // replay: the state, the version and the snapshot a whole-MV invalidation moves come back
                 // from the status record that precedes this one, through MTMV#alterStatus, and this
@@ -1060,17 +868,10 @@ public class MTMV extends OlapTable {
 
         while (true) {
             long cacheGeneration;
-            String expectedPolicySignature;
             MTMVCache cached;
             readMvLock();
             try {
                 cacheGeneration = rewriteCacheGeneration;
-                expectedPolicySignature = materializedPolicySignature;
-                if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySignature)) {
-                    throw new org.apache.doris.nereids.exceptions.AnalysisException(
-                            "MTMV " + getName() + " cannot participate in transparent rewrite under policy state "
-                                    + expectedPolicySignature);
-                }
                 cached = manager.isEnabled() ? manager.getIfPresent(this.id, guarded) : null;
                 if (cached == null && statementContext != null) {
                     cached = statementContext.getQueryLocalMtmvCache(this.id, guarded, cacheGeneration);
@@ -1084,15 +885,9 @@ public class MTMV extends OlapTable {
             MTMVCache generated = createRewriteCache(connectionContext, false, guarded);
             readMvLock();
             try {
-                if (cacheGeneration != rewriteCacheGeneration
-                        || !Objects.equals(expectedPolicySignature, materializedPolicySignature)) {
-                    // Someone invalidated or refreshed between our snapshot and now; drop the stale build and retry.
+                if (cacheGeneration != rewriteCacheGeneration) {
+                    // Someone invalidated between our snapshot and now; drop the stale build and retry.
                     continue;
-                }
-                if (!Objects.equals(MTMVPolicySignature.normalizeSignature(generated.getPolicySignature()),
-                        expectedPolicySignature)) {
-                    throw new org.apache.doris.nereids.exceptions.AnalysisException(
-                            "MTMV " + getName() + " owner data policy changed since last refresh");
                 }
                 MTMVCache published = cacheWithValidOutputPredicates(generated);
                 if (manager.isEnabled()) {
@@ -1990,13 +1785,9 @@ public class MTMV extends OlapTable {
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
             boolean addSessionVarGuard) {
-        ConnectContext cacheCtx = MTMVPlanUtil.createMTMVContext(
-                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
-        if (Config.isCloudMode()) {
-            getComputeGroup().ifPresent(cacheCtx::setCloudCluster);
-        }
         return MTMVCache.from(this.getQuerySql(),
-                cacheCtx,
+                MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
+                        UserIdentity.ADMIN),
                 true, needLock, currentContext, addSessionVarGuard);
     }
 
@@ -2133,31 +1924,7 @@ public class MTMV extends OlapTable {
     }
 
     public boolean canBeCandidate() {
-        readMvLock();
-        try {
-            return !MTMVPolicySignature.isRewriteDisallowed(materializedPolicySignature)
-                    && getStatus().canBeCandidate();
-        } finally {
-            readMvUnlock();
-        }
-    }
-
-    private static boolean hasPolicyTableSchemaChanged(Map<BaseTableInfo, Long> plannedVersions) {
-        if (MapUtils.isEmpty(plannedVersions)) {
-            return false;
-        }
-        for (Entry<BaseTableInfo, Long> entry : plannedVersions.entrySet()) {
-            try {
-                TableIf table = MTMVUtil.getTable(entry.getKey());
-                if (table instanceof OlapTable
-                        && ((OlapTable) table).getBaseSchemaVersion() != entry.getValue()) {
-                    return true;
-                }
-            } catch (Exception e) {
-                return true;
-            }
-        }
-        return false;
+        return getStatus().canBeCandidate();
     }
 
     public void readMvLock() {
@@ -2250,13 +2017,6 @@ public class MTMV extends OlapTable {
             owner = UserIdentity.ADMIN;
         } else {
             owner.setIsAnalyzed();
-        }
-        if (materializedPolicySignature == null) {
-            materializedPolicySignature = "";
-        }
-        if (hasMaterializedPolicyBaseline == null) {
-            hasMaterializedPolicyBaseline = status != null
-                    && status.getRefreshState() == MTMVRefreshState.SUCCESS;
         }
         if (ivmInfo == null) {
             // Created with the MV as well; this covers an image that carries the member as null.

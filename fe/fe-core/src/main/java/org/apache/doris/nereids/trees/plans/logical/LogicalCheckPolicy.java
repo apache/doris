@@ -25,15 +25,12 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalView;
-import org.apache.doris.mtmv.MTMVPolicySignature;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
-import org.apache.doris.nereids.analyzer.UnboundSlot;
-import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -45,7 +42,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
-import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -64,8 +60,6 @@ import com.google.common.collect.ImmutableList;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -164,49 +158,14 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             return RelatedPolicy.NO_POLICY;
         }
         TableIf table = getPolicyTable(logicalPlan);
-        Optional<Expression> mvRefreshFilter = cascadesContext.getStatementContext()
-                .getMvRefreshPredicates()
-                .filter(predicates -> predicates.containsKey(table))
-                .map(predicates -> ExpressionUtils.or(predicates.get(table)));
-        RelatedPolicy userPolicy = findUserPolicy(
-                logicalPlan, table, cascadesContext, statementContext, validatedPolicy);
-        if (!mvRefreshFilter.isPresent()) {
-            return userPolicy;
+        Optional<Map<TableIf, Set<Expression>>> mvRefreshPredicates = cascadesContext.getStatementContext()
+                .getMvRefreshPredicates();
+        if (mvRefreshPredicates.isPresent()) {
+            return findPolicyByMvRefresh(mvRefreshPredicates.get(), table);
         }
-        if (userPolicy.dataMaskProjects.isPresent()) {
-            rejectMaskedPartitionKey(mvRefreshFilter.get(), userPolicy.dataMaskProjects.get(),
-                    cascadesContext.getConnectContext().getCurrentUserIdentity());
+        if (statementContext.getMtmvRefreshTargetId() != -1L) {
+            return RelatedPolicy.NO_POLICY;
         }
-        Expression combinedFilter = userPolicy.rowPolicyFilter
-                .map(policyFilter -> ExpressionUtils.and(mvRefreshFilter.get(), policyFilter))
-                .orElseGet(mvRefreshFilter::get);
-        return new RelatedPolicy(Optional.of(combinedFilter), userPolicy.dataMaskProjects);
-    }
-
-    private static void rejectMaskedPartitionKey(Expression mvRefreshFilter,
-            List<NamedExpression> dataMaskProjects, UserIdentity userIdentity) {
-        Set<String> maskedCols = new LinkedHashSet<>();
-        for (NamedExpression expr : dataMaskProjects) {
-            if (expr instanceof Alias) {
-                maskedCols.add(expr.getName().toLowerCase(Locale.ROOT));
-            }
-        }
-        if (maskedCols.isEmpty()) {
-            return;
-        }
-        Set<Slot> filterSlots = mvRefreshFilter.collect(Slot.class::isInstance);
-        for (Slot slot : filterSlots) {
-            if (maskedCols.contains(slot.getName().toLowerCase(Locale.ROOT))) {
-                throw new AnalysisException("Cannot refresh partitioned materialized view because partition column '"
-                        + slot.getName() + "' has a column mask policy for user '"
-                        + userIdentity.getQualifiedUser() + "'");
-            }
-        }
-    }
-
-    private RelatedPolicy findUserPolicy(LogicalPlan logicalPlan, TableIf table,
-            CascadesContext cascadesContext, StatementContext statementContext,
-            DataPolicyContext validatedPolicy) {
         ConnectContext connectContext = cascadesContext.getConnectContext();
         AccessControllerManager accessManager = connectContext.getEnv().getAccessManager();
         UserIdentity currentUserIdentity = connectContext.getCurrentUserIdentity();
@@ -237,9 +196,6 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
 
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         boolean hasDataMask = false;
-        boolean hasNonReusablePolicyExpr = false;
-        Map<String, String> appliedMasks = null;
-        Set<String> policyReferencedCols = null;
         // One question for the whole relation rather than one per column: that is what the contract offers
         // and why - a source answering over the network would otherwise be reached once per column.
         Set<String> outputColumns = new LinkedHashSet<>();
@@ -277,19 +233,6 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
                 );
                 dataMasks.add(alias);
                 hasDataMask = true;
-                if (appliedMasks == null) {
-                    appliedMasks = new LinkedHashMap<>();
-                }
-                appliedMasks.put(slot.getName().toLowerCase(Locale.ROOT), dataMaskPolicy.get().getMaskSql());
-                if (policyReferencedCols == null) {
-                    policyReferencedCols = new LinkedHashSet<>();
-                }
-                policyReferencedCols.add(slot.getName().toLowerCase(Locale.ROOT));
-                collectPolicyColumnNames(childOfAlias, policyReferencedCols);
-                if (childOfAlias.containsType(UnboundVariable.class)
-                        || childOfAlias.containsType(SubqueryExpr.class)) {
-                    hasNonReusablePolicyExpr = true;
-                }
             } else {
                 dataMasks.add(slot);
             }
@@ -307,47 +250,11 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             sqlCacheContext.get().setRowFilterPolicy(ctlName, dbName, tableName, rowPolicies);
         }
 
-        boolean hasRowPolicy = !CollectionUtils.isEmpty(rowPolicies);
-        Expression mergedRowPolicy = hasRowPolicy ? mergeRowPolicy(rowPolicies, nereidsParser) : null;
-        if (hasRowPolicy || hasDataMask) {
-            if (mergedRowPolicy != null) {
-                if (policyReferencedCols == null) {
-                    policyReferencedCols = new LinkedHashSet<>();
-                }
-                collectPolicyColumnNames(mergedRowPolicy, policyReferencedCols);
-                if (mergedRowPolicy.containsType(UnboundVariable.class)
-                        || mergedRowPolicy.containsType(SubqueryExpr.class)) {
-                    hasNonReusablePolicyExpr = true;
-                }
-            }
-            MTMVPolicySignature appliedDataPolicy = statementContext.getOrCreateAppliedDataPolicy();
-            appliedDataPolicy.recordTablePolicy(
-                    table, ctlName, dbName, tableName, rowPolicies, appliedMasks, policyReferencedCols);
-            if (hasNonReusablePolicyExpr) {
-                appliedDataPolicy.markNonReusable();
-            }
-        } else if (statementContext.getMtmvRefreshTargetId() != -1L || statementContext.isForceRecordTmpPlan()) {
-            // Record empty observations on MTMV refresh/cache paths so self-joins that observe differing
-            // policies across repeated scans of the same table are marked inconsistent (MIXED).
-            statementContext.getOrCreateAppliedDataPolicy().recordTablePolicy(
-                    table, ctlName, dbName, tableName, Collections.emptyList(), Collections.emptyMap(),
-                    Collections.emptySet());
-        }
-
         return new RelatedPolicy(
-                Optional.ofNullable(mergedRowPolicy),
+                Optional.ofNullable(CollectionUtils.isEmpty(rowPolicies)
+                        ? null : mergeRowPolicy(rowPolicies, nereidsParser)),
                 hasDataMask ? Optional.of(dataMasks.build()) : Optional.empty()
         );
-    }
-
-    private static void collectPolicyColumnNames(Expression expr, Set<String> target) {
-        Set<UnboundSlot> slots = expr.collect(UnboundSlot.class::isInstance);
-        for (UnboundSlot slot : slots) {
-            List<String> nameParts = slot.getNameParts();
-            if (!nameParts.isEmpty()) {
-                target.add(nameParts.get(nameParts.size() - 1).toLowerCase(Locale.ROOT));
-            }
-        }
     }
 
     /**
@@ -377,6 +284,14 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
             table = ((OlapTableWrapper) table).getOriginTable();
         }
         return table;
+    }
+
+    private RelatedPolicy findPolicyByMvRefresh(Map<TableIf, Set<Expression>> mvRefreshPredicates,
+            TableIf table) {
+        if (mvRefreshPredicates.containsKey(table)) {
+            return new RelatedPolicy(Optional.of(ExpressionUtils.or(mvRefreshPredicates.get(table))), Optional.empty());
+        }
+        return RelatedPolicy.NO_POLICY;
     }
 
     private Expression mergeRowPolicy(List<RowFilterSpec> policies, NereidsParser nereidsParser) {

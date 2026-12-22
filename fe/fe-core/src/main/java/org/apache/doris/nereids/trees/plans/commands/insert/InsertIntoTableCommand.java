@@ -42,10 +42,6 @@ import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.dictionary.Dictionary;
 import org.apache.doris.load.loadv2.LoadJob;
 import org.apache.doris.load.loadv2.LoadStatistic;
-import org.apache.doris.mtmv.MTMVPolicySignature;
-import org.apache.doris.mtmv.ivm.IvmException;
-import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
-import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.CascadesContext;
@@ -320,9 +316,8 @@ public class InsertIntoTableCommand extends Command
             // plan defaults and partition fields against the table version that triggered the retry.
             ctx.getStatementContext().resetConnectorStatementScope();
             // A retry rebuilds the logical query from scratch, so the previous attempt's revoked partition-policy
-            // proofs and applied policy observations must not bleed into this attempt's planning.
+            // proofs must not block this attempt's collect/preload/lock planning.
             ctx.getStatementContext().beginPartitionPolicyReplan();
-            ctx.getStatementContext().resetAppliedDataPolicy();
             if (ctx.getStatementContext().getMtmvRefreshTargetId() != -1L) {
                 ctx.getStatementContext().setPrivChecked(false);
             }
@@ -543,19 +538,6 @@ public class InsertIntoTableCommand extends Command
         try {
             stmtExecutor.setPlanner(planner);
             stmtExecutor.checkBlockRules();
-            // Validate expected MTMV policy signature before creating an executor or registering
-            // an InsertLoadJob so rejected refreshes leave no pending load entry.
-            StatementContext stmtCtx = ctx == null ? null : ctx.getStatementContext();
-            String expectedPolicySig = stmtCtx == null ? null : stmtCtx.getExpectedIncrementalPolicySignature();
-            if (expectedPolicySig != null) {
-                String actualPolicySig = stmtCtx.getAppliedDataPolicySignature();
-                if (MTMVPolicySignature.isRewriteDisallowed(expectedPolicySig)
-                        || MTMVPolicySignature.isRewriteDisallowed(actualPolicySig)
-                        || !Objects.equals(expectedPolicySig, actualPolicySig)) {
-                    throw new IvmException(IvmFailureReason.POLICY_SIGNATURE_MISMATCH,
-                            IvmFailureClassifier.POLICY_SIGNATURE_MISMATCH_MSG_PREFIX + targetTableIf.getName());
-                }
-            }
             Optional<PhysicalSink<?>> plan = (planner.getPhysicalPlan()
                     .<PhysicalSink<?>>collect(PhysicalSink.class::isInstance)).stream()
                     .findAny();

@@ -373,17 +373,6 @@ public class InsertOverwriteTableCommand extends Command
                             + " queryId: {}", ctx.getQueryIdentifier());
                 }
                 failBetweenTheTwoHalvesOfAnOverwrite(targetTable);
-                // Fence transparent rewrite durably before replacing live MV partitions if the executing
-                // write plan ran under a different owner data policy than the MV's published baseline.
-                if (targetTable instanceof MTMV
-                        && ctx.getStatementContext() != null
-                        && ctx.getStatementContext().getMtmvRefreshTargetId() == targetTable.getId()) {
-                    MTMV targetMtmv = (MTMV) targetTable;
-                    String actualPolicySig = ctx.getStatementContext().getAppliedDataPolicySignature();
-                    if (!targetMtmv.isPolicySignatureMatched(actualPolicySig)) {
-                        targetMtmv.markPolicyBaselineMixed();
-                    }
-                }
                 // The publication below is a lambda, so the partitions it replaces need a name that is final:
                 // partitionNames is assigned on more than one path above.
                 final List<String> replacedPartitionNames = partitionNames;
