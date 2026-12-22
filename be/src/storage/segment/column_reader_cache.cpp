@@ -212,7 +212,7 @@ Status ColumnReaderCache::get_column_reader(int32_t col_uid,
 Status ColumnReaderCache::get_path_column_reader(int32_t col_uid, PathInData relative_path,
                                                  std::shared_ptr<ColumnReader>* column_reader,
                                                  OlapReaderStatistics* stats,
-                                                 const SubcolumnColumnMetaInfo::Node* node_hint,
+                                                 std::optional<int32_t> footer_ordinal,
                                                  const io::IOContext* source_io_ctx) {
     // Attempt to find in cache first
     if (auto cached = _lookup({col_uid, relative_path})) {
@@ -251,7 +251,7 @@ Status ColumnReaderCache::get_path_column_reader(int32_t col_uid, PathInData rel
     auto* vreader = static_cast<VariantColumnReader*>(variant_column_reader.get());
     Status st = vreader->create_path_reader(relative_path, opts, _accessor, *footer_pb_shared,
                                             _file_reader, _num_rows, &path_reader, stats,
-                                            source_io_ctx);
+                                            footer_ordinal, source_io_ctx);
     if (st.is<ErrorCode::NOT_FOUND>()) {
         *column_reader = nullptr;
         return st;

@@ -229,8 +229,8 @@ Status HierarchicalDataIterator::add_stream(int32_t col_uid,
     CHECK(node);
     ColumnIteratorUPtr it;
     std::shared_ptr<ColumnReader> column_reader;
-    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(col_uid, node->path, &column_reader,
-                                                                stats, node, io_ctx));
+    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
+            col_uid, node->path, &column_reader, stats, node->data.footer_ordinal, io_ctx));
     RETURN_IF_ERROR(column_reader->new_iterator(&it, nullptr));
     SubstreamIterator reader(node->data.file_column_type->create_column(), std::move(it),
                              node->data.file_column_type);

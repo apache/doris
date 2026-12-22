@@ -254,8 +254,8 @@ public:
     Status create_path_reader(const PathInData& relative_path, const ColumnReaderOptions& opts,
                               ColumnMetaAccessor* accessor, const SegmentFooterPB& footer,
                               const io::FileReaderSPtr& file_reader, uint64_t num_rows,
-                              std::shared_ptr<ColumnReader>* out,
-                              OlapReaderStatistics* stats = nullptr,
+                              std::shared_ptr<ColumnReader>* out, OlapReaderStatistics* stats,
+                              std::optional<int32_t> footer_ordinal,
                               const io::IOContext* source_io_ctx = nullptr);
 
     // Try create a ColumnReader from externalized meta (path -> ColumnMetaPB bytes) if present.
