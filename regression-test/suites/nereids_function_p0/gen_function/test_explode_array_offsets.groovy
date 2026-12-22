@@ -44,8 +44,9 @@ suite("test_explode_array_offsets", "unnest") {
     def scanBytes = { String token ->
         def profile = profiles.getProfileBySql(token, ["UncompressedBytesRead"])
         // A merged profile can repeat per-instance counters. This table has one tablet.
-        def bytes = (profile =~ /UncompressedBytesRead:\s*([\d.]+)\s*(B|KB)\b/).collect {
-            (it[1] as BigDecimal) * (it[2] == "KB" ? 1024 : 1)
+        // The FE formats the decimal separator using its JVM locale (e.g. 64,00 B).
+        def bytes = (profile =~ /UncompressedBytesRead:\s*(\d+(?:[.,]\d+)?)\s*(B|KB)\b/).collect {
+            (it[1].replace(',', '.') as BigDecimal) * (it[2] == "KB" ? 1024 : 1)
         }
         assertFalse(bytes.isEmpty(), "Missing scan byte count for ${token}")
         return bytes.max()

@@ -1175,6 +1175,21 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
     }
 
     @Test
+    public void testUnionAllForwardsArrayMetadataToBothConsumers() throws Exception {
+        // Both CTE references are below the same UNION ALL. No other consumer can
+        // supply the producer's OFFSET path if the union fails to forward it.
+        String cte = "with c as (select indexes from nested_array_tbl) select ";
+        String from = " from (select indexes from c union all select indexes from c) u";
+        assertColumn(cte + "cardinality(u.indexes)" + from, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "OFFSET")), ImmutableList.of());
+
+        // The union output has no catalog column. Keep its NULL request until
+        // each input can check the nullability of the underlying array column.
+        assertColumn(cte + "u.indexes is null" + from, "array<bigint>",
+                ImmutableList.of(metaPath("indexes", "NULL")), ImmutableList.of());
+    }
+
+    @Test
     public void testUnionAllKeepsSharedStructType() throws Exception {
         // The second consumer needs only k. Reading items.OFFSET for the first
         // would let the producer drop v, but the UNION literal still has both fields.

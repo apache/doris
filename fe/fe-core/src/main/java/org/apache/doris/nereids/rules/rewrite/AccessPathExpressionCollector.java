@@ -152,14 +152,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             return null;
         }
         if (dataType instanceof NestedColumnPrunable) {
-            // A META path ending in NULL directly on the slot means "read the slot's null map".
-            // Check the physical column's nullability (via getOriginalColumn), NOT the slot's
-            // nullability which may be synthetic (e.g. from outer join). If the physical column
-            // has no null map or is unknown, suppress this path.
-            // (Field-level null paths like [s, field, NULL] were already validated upstream.)
+            // A root NULL path needs a physical null map. UNION ALL first records it
+            // on the logical array output, then visits each input slot with that path.
             if (context.type == ColumnAccessPathType.META
                     && isUnderIsNull(context.accessPathBuilder.accessPath)
-                    && !hasPhysicalNullMap(slotReference)) {
+                    && !canCollectNullPath(slotReference)) {
                 return null;
             }
             context.accessPathBuilder.addPrefix(slotReference.getName().toLowerCase(Locale.ROOT));
@@ -176,7 +173,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 // For META NULL paths, suppress when the physical column has no null map.
                 if (context.type == ColumnAccessPathType.META
                         && isUnderIsNull(context.accessPathBuilder.accessPath)
-                        && !hasPhysicalNullMap(slotReference)) {
+                        && !canCollectNullPath(slotReference)) {
                     return null;
                 }
                 context.accessPathBuilder.addPrefix(slotReference.getName());
@@ -200,7 +197,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // Only NULL paths need the null-map check; OFFSET paths don't depend on nullability.
         if (!(dataType instanceof NestedColumnPrunable) && !dataType.isStringLikeType()
                 && isUnderIsNull(context.accessPathBuilder.accessPath)
-                && hasPhysicalNullMap(slotReference)) {
+                && canCollectNullPath(slotReference)) {
             context.accessPathBuilder.addPrefix(slotReference.getName());
             ImmutableList<String> path = ImmutableList.copyOf(context.accessPathBuilder.accessPath);
             int slotId = slotReference.getExprId().asInt();
@@ -1029,15 +1026,14 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     /**
-     * Check whether the physical column backing a SlotReference has a null map on disk.
-     * Uses the catalog Column's isAllowNull, not the slot's nullable() which may be
-     * inflated by outer join (via withNullable(true)). Returns false when the slot has
-     * no physical column (conservative: assume no null map).
+     * An outer join can make a physical NOT NULL column look nullable. Use its catalog
+     * nullability when available. An array output of UNION ALL has no original column.
+     * Keep its logical NULL request until the collector checks the physical inputs.
      */
-    private static boolean hasPhysicalNullMap(SlotReference slot) {
+    private static boolean canCollectNullPath(SlotReference slot) {
         return slot.getOriginalColumn()
                 .map(Column::isAllowNull)
-                .orElse(false);
+                .orElse(slot.getDataType().isArrayType());
     }
 
     // if the map type is changed, we can not prune the type, because the map type need distinct the keys,

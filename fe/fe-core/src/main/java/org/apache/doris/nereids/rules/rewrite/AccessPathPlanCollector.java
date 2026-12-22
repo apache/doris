@@ -388,6 +388,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
         for (int i = 0; i < union.getOutputs().size(); i++) {
             NamedExpression output = union.getOutputs().get(i);
+            // Only array expansion needs this propagation. For example, storage MAX
+            // must compare string values before LENGTH can use the result's offset.
+            if (!output.getDataType().isArrayType()) {
+                continue;
+            }
             Collection<CollectAccessPathResult> paths = allSlotToAccessPaths.get(output.getExprId().asInt());
             // UNION ALL can forward a column's own NULL or OFFSET metadata. A nested
             // path could change the branch type and leave a complex literal incompatible.
