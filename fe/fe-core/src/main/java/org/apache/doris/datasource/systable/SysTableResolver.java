@@ -17,12 +17,17 @@
 
 package org.apache.doris.datasource.systable;
 
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.metacache.NameCacheValue;
 import org.apache.doris.info.TableValuedFunctionRefInfo;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 
 import java.util.Optional;
 
@@ -37,8 +42,80 @@ public final class SysTableResolver {
     private SysTableResolver() {
     }
 
+    @FunctionalInterface
+    public interface TableLookup<E extends Exception> {
+        TableIf lookup(String tableName) throws E;
+    }
+
     public static Optional<SysTable> resolveType(TableIf table, String tableNameWithSysTableName) {
         return table.findSysTable(tableNameWithSysTableName);
+    }
+
+    /**
+     * Resolve a table name that may refer either to a literal table (including one containing {@code $})
+     * or to an external system table ({@code <base>$<sys_table>}), without invalidating a hot
+     * table-name cache on routine system-table probes.
+     */
+    public static <E extends Exception> ResolvedTable resolveTable(
+            DatabaseIf<?> db, String tableName, TableLookup<E> requiredLookup) throws E {
+        Pair<String, String> nameParts = SysTable.getTableNameWithSysTableName(tableName);
+        if (Strings.isNullOrEmpty(nameParts.first) || Strings.isNullOrEmpty(nameParts.second)) {
+            return ResolvedTable.literal(requiredLookup.lookup(tableName));
+        }
+        if (!(db instanceof ExternalDatabase)
+                || !((ExternalDatabase<?>) db).shouldUseCachedSnapshotSysTableResolution()) {
+            TableIf literal = db.getTableNullable(tableName);
+            if (literal != null) {
+                return ResolvedTable.literal(literal);
+            }
+            return ResolvedTable.sysTable(requiredLookup.lookup(nameParts.first));
+        }
+        ExternalDatabase<?> extDb = (ExternalDatabase<?>) db;
+        NameCacheValue snapshotBefore = extDb.peekCachedTableNamesSnapshot();
+        TableIf cachedLiteral = extDb.getTableFromSnapshotNullable(tableName, false);
+        if (cachedLiteral != null) {
+            return ResolvedTable.literal(cachedLiteral);
+        }
+        TableIf baseTable;
+        try {
+            baseTable = requiredLookup.lookup(nameParts.first);
+        } catch (Exception e) {
+            NameCacheValue snapshotAfterFailure = extDb.peekCachedTableNamesSnapshot();
+            if (snapshotAfterFailure != null && snapshotAfterFailure != snapshotBefore) {
+                TableIf refreshedLiteral = extDb.getTableFromSnapshotNullable(tableName, false);
+                if (refreshedLiteral != null) {
+                    return ResolvedTable.literal(refreshedLiteral);
+                }
+            }
+            throw e;
+        }
+        NameCacheValue snapshotAfter = extDb.peekCachedTableNamesSnapshot();
+        if (snapshotAfter == null) {
+            // Mode 0/1 base lookup hit the warm object cache while tableNames remained cold; load tableNames once.
+            TableIf loadedLiteral = extDb.getTableFromSnapshotNullable(tableName, true);
+            if (loadedLiteral != null) {
+                return ResolvedTable.literal(loadedLiteral);
+            }
+            return ResolvedTable.sysTable(baseTable);
+        }
+        if (snapshotAfter != snapshotBefore) {
+            // Base lookup loaded or refreshed tableNames; give a literal '$' table in the new snapshot precedence.
+            TableIf loadedLiteral = extDb.getTableFromSnapshotNullable(tableName, false);
+            if (loadedLiteral != null) {
+                return ResolvedTable.literal(loadedLiteral);
+            }
+            return ResolvedTable.sysTable(baseTable);
+        }
+        if (resolveType(baseTable, tableName).isPresent()) {
+            return ResolvedTable.sysTable(baseTable);
+        }
+        // Snapshot was warm and unchanged, and suffix is not a valid sys table on baseTable: allow one normal
+        // miss-refresh in case a literal '$' table sharing baseTable's prefix was newly created remotely.
+        TableIf literal = db.getTableNullable(tableName);
+        if (literal != null) {
+            return ResolvedTable.literal(literal);
+        }
+        return ResolvedTable.sysTable(baseTable);
     }
 
     /**
@@ -102,6 +179,32 @@ public final class SysTableResolver {
             ((TvfSysTable) type).createFunction(ctlName, dbName, tableNameWithSysTableName);
         }
         return true;
+    }
+
+    public static final class ResolvedTable {
+        private final TableIf table;
+        private final boolean sysTableReference;
+
+        private ResolvedTable(TableIf table, boolean sysTableReference) {
+            this.table = Preconditions.checkNotNull(table, "table is null");
+            this.sysTableReference = sysTableReference;
+        }
+
+        public static ResolvedTable literal(TableIf table) {
+            return new ResolvedTable(table, false);
+        }
+
+        public static ResolvedTable sysTable(TableIf baseTable) {
+            return new ResolvedTable(baseTable, true);
+        }
+
+        public TableIf getTable() {
+            return table;
+        }
+
+        public boolean isSysTableReference() {
+            return sysTableReference;
+        }
     }
 
     public static final class SysTablePlan {

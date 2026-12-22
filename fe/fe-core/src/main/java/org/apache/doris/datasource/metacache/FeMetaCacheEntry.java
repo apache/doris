@@ -177,6 +177,10 @@ public class FeMetaCacheEntry<K, V> {
         return name;
     }
 
+    public boolean isEffectiveEnabled() {
+        return effectiveEnabled;
+    }
+
     public V get(K key) {
         if (loader == null) {
             throw new UnsupportedOperationException(String.format(

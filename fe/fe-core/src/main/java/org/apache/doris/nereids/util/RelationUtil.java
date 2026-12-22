@@ -23,7 +23,6 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
-import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.datasource.systable.SysTableResolver;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -134,23 +133,19 @@ public class RelationUtil {
                     "Database [" + dbName + "] does not exist."
                             + (origin.map(loc -> "(" + loc + ")").orElse("")))
             );
-            TableIf tbl = db.getTableNullable(tableName);
-            if (tbl != null) {
-                return Pair.of(db, tbl);
-            }
-            Pair<String, String> tableNameWithSysTableName
-                    = SysTable.getTableNameWithSysTableName(tableName);
-            TableIf baseTable = db.getTableOrException(tableNameWithSysTableName.first,
-                    s -> new AnalysisException(
-                            "Table [" + tableName + "] does not exist in database [" + dbName + "]."
-                                    + (origin.map(loc -> "(" + loc + ")").orElse("")))
+            SysTableResolver.ResolvedTable resolved = SysTableResolver.resolveTable(
+                    db,
+                    tableName,
+                    name -> db.getTableOrException(name,
+                            s -> new AnalysisException(
+                                    "Table [" + tableName + "] does not exist in database [" + dbName + "]."
+                                            + (origin.map(loc -> "(" + loc + ")").orElse(""))))
             );
-            if (!Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
-                if (!SysTableResolver.validateForQuery(baseTable, catalogName, dbName, tableName)) {
-                    throw new AnalysisException("Unknown sys table '" + tableName + "'");
-                }
+            if (resolved.isSysTableReference()
+                    && !SysTableResolver.validateForQuery(resolved.getTable(), catalogName, dbName, tableName)) {
+                throw new AnalysisException("Unknown sys table '" + tableName + "'");
             }
-            return Pair.of(db, baseTable);
+            return Pair.of(db, resolved.getTable());
         } catch (Throwable e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
