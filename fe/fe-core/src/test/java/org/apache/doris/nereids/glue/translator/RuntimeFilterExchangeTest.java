@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.glue.translator;
 
+import org.apache.doris.analysis.JoinOperator;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.nereids.datasets.ssb.SSBTestBase;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -309,6 +310,36 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
                 .anyMatch(filter -> recursiveNodes.contains(filter.getBuilderNode())
                         && filter.toThrift().planId_to_target_expr.containsKey(scan.getId().asInt())));
         plan.checkExchangeBindings();
+    }
+
+    @Test
+    void testOuterJoinExpansionBindsRightReceiverInput() {
+        SessionVariable session = connectContext.getSessionVariable();
+        boolean expand = session.expandRuntimeFilterByInnerJoin;
+        try {
+            session.expandRuntimeFilterByInnerJoin = true;
+            TranslatedPlan plan = translate("select l.lo_orderdate, r.lo_partkey from lineorder l"
+                    + " left join [shuffle] lineorder r on l.lo_orderdate = r.lo_partkey"
+                    + " join [shuffle] customer on l.lo_orderdate = c_custkey");
+            HashJoinNode outerJoin = plan.nodes.values().stream().filter(HashJoinNode.class::isInstance)
+                    .map(HashJoinNode.class::cast).filter(join -> join.getJoinOp() == JoinOperator.LEFT_OUTER_JOIN)
+                    .findFirst().orElseThrow();
+            PlanNode receiver = outerJoin.getChild(1);
+            ExchangeTarget right = plan.exchangeTargets().stream()
+                    .filter(target -> target.exchange == receiver)
+                    .filter(target -> "c_custkey".equals(target.filter.src_expr.nodes.get(0).label))
+                    .findFirst().orElseThrow();
+            SlotDescriptor input = receiver.getTupleIds().stream()
+                    .flatMap(id -> plan.context.getTupleDesc(id).getSlots().stream())
+                    .filter(slot -> "lo_partkey".equals(slot.getLabel())).findFirst().orElseThrow();
+            List<TExprNode> expr = right.filter.planId_to_target_expr.get(right.exchange.getId().asInt()).nodes;
+            Assertions.assertEquals(1, expr.size());
+            Assertions.assertEquals(TExprNodeType.SLOT_REF, expr.get(0).node_type);
+            Assertions.assertEquals(input.getId().asInt(), expr.get(0).slot_ref.slot_id);
+            plan.checkExchangeBindings();
+        } finally {
+            session.expandRuntimeFilterByInnerJoin = expand;
+        }
     }
 
     @Test

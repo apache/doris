@@ -22,9 +22,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/block/block.h"
@@ -343,7 +345,8 @@ protected:
                     TPartitionType::type partition_type = TPartitionType::UNPARTITIONED,
                     int offset = 0, int limit = -1, bool projection = false,
                     TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
-                    int filter_id = 0) {
+                    int filter_id = 0,
+                    TMinMaxRuntimeFilterType::type bounds = TMinMaxRuntimeFilterType::MIN_MAX) {
         auto key_expr = slot_expr(9);
         key_expr.nodes[0].__set_is_nullable(_tbl._slot_desc_map[9]->type()->is_nullable());
         _desc = TRuntimeFilterDescBuilder(filter_id, key_expr)
@@ -354,6 +357,9 @@ protected:
                         // An unrelated target must not be used for this receiver.
                         .add_planId_to_target_expr(99, slot_expr(777))
                         .build();
+        if (filter_type == TRuntimeFilterType::MIN_MAX) {
+            _desc.__set_min_max_type(bounds);
+        }
         TExchangeNode exchange;
         exchange.__set_partition_type(partition_type);
         exchange.__set_offset(offset);
@@ -442,6 +448,32 @@ protected:
         }
         _recvr->_block = ColumnHelper::create_block<DataTypeInt64>(payload, keys);
         _recvr->set_eos(eos);
+    }
+
+    void check_single_predicate(RuntimeFilterType type, const std::vector<int64_t>& expected) {
+        auto* state = _runtime_states[0].get();
+        auto consumers = state->global_runtime_filter_mgr()->get_consume_filters(0);
+        ASSERT_EQ(consumers.size(), 1);
+        ASSERT_EQ(consumers.front()->_wrapper->get_real_type(), type);
+        ASSERT_TRUE(_local_state->open(state).ok());
+        Block block;
+        bool eos = false;
+        feed({1, 2, 3, 4, 5});
+        ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+        ASSERT_EQ(_local_state->_runtime_filter_conjuncts.size(), 1);
+        ASSERT_EQ(block.rows(), expected.size());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            EXPECT_EQ(block.get_by_position(1).column->get_int(row), expected[row]);
+        }
+        ASSERT_TRUE(block.applied_runtime_filters().test(0));
+
+        feed({1, 5});
+        _recvr->_block.set_applied_runtime_filters(block.applied_runtime_filters());
+        block.clear_column_data();
+        ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
+        EXPECT_EQ(block.rows(), 2);
+        ASSERT_TRUE(_local_state->close(state).ok());
+        check_already_applied_rows(*_local_state, 2);
     }
 
     VDataStreamMgr _stream_mgr;
@@ -1202,6 +1234,39 @@ TEST_F(ExchangeRuntimeFilterTest, RemoteQueueOnlySkipsFramesWithAppliedFilter) {
     EXPECT_EQ(output.get_by_position(1).column->get_int(0), 2);
     ASSERT_TRUE(_local_state->close(state).ok());
     check_already_applied_rows(*_local_state, 2);
+}
+
+TEST_F(ExchangeRuntimeFilterTest, MinAloneCompletesFilter) {
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true, TPartitionType::UNPARTITIONED, 0, -1, false,
+                                       TRuntimeFilterType::MIN_MAX, 0,
+                                       TMinMaxRuntimeFilterType::MIN));
+    ASSERT_NO_FATAL_FAILURE(init_mock_receiver(false));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2, 4}));
+    ASSERT_NO_FATAL_FAILURE(check_single_predicate(RuntimeFilterType::MIN_FILTER, {2, 3, 4, 5}));
+}
+
+TEST_F(ExchangeRuntimeFilterTest, MaxAloneCompletesFilter) {
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true, TPartitionType::UNPARTITIONED, 0, -1, false,
+                                       TRuntimeFilterType::MIN_MAX, 0,
+                                       TMinMaxRuntimeFilterType::MAX));
+    ASSERT_NO_FATAL_FAILURE(init_mock_receiver(false));
+    ASSERT_NO_FATAL_FAILURE(publish_filter({2, 4}));
+    ASSERT_NO_FATAL_FAILURE(check_single_predicate(RuntimeFilterType::MAX_FILTER, {1, 2, 3, 4}));
+}
+
+TEST_F(ExchangeRuntimeFilterTest, AdaptiveFilterCompletesAfterSwitchToBloom) {
+    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true, TRuntimeFilterType::IN_OR_BLOOM));
+    auto options = TQueryOptionsBuilder().set_runtime_filter_max_in_num(1).build();
+    auto build_query = generate_one_query(options);
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(RuntimeFilterProducer::create(build_query.get(), &_desc, &producer).ok());
+    ASSERT_EQ(producer->wrapper()->get_real_type(), RuntimeFilterType::IN_FILTER);
+    ASSERT_TRUE(producer->init(2).ok());
+    ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt64>({2, 4}), 0).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    ASSERT_TRUE(
+            producer->_send_to_local_targets(_runtime_states[0].get(), producer.get(), true).ok());
+    ASSERT_NO_FATAL_FAILURE(check_single_predicate(RuntimeFilterType::BLOOM_FILTER, {2, 4}));
 }
 
 TEST_F(ExchangeRuntimeFilterTest, SkippedMaxBoundDoesNotMarkMinMaxComplete) {
