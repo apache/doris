@@ -74,6 +74,10 @@ public class PreparedStatementContext {
         return sqlHash;
     }
 
+    public long getAuditSqlMode() {
+        return auditSqlMode;
+    }
+
     public boolean isEmptyCursorOpen() {
         return emptyCursorOpen;
     }
