@@ -373,6 +373,28 @@ class DeltaLakeDeleteConflictCheckerTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void rewriteCanAllocateTheLastRowId() throws Exception {
+        seed(true, 0, Long.MAX_VALUE - 1);
+        rewrite(base).commit();
+        Assertions.assertEquals(Long.MAX_VALUE, actions(2, "add").get(0).get("baseRowId").asLong());
+        Assertions.assertEquals(Long.MAX_VALUE, DeltaLakeDeleteConflictChecker.highWatermark(latest()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rewriteRejectsExhaustedRowIdsOnEveryAttempt(boolean concurrent) throws Exception {
+        seed(true, 0, concurrent ? 3 : Long.MAX_VALUE);
+        var txn = rewrite(base);
+        if (concurrent) {
+            log(2, info(2), tracked(OTHER, "b", Long.MAX_VALUE - 1, 2), domain(Long.MAX_VALUE));
+        }
+        var failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertTrue(failure.getMessage().contains("row ID allocation overflow"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(version(concurrent ? 3 : 2)));
+        Assertions.assertFalse(Files.exists(table.resolve("p=a/" + name(QUERY, 1))));
+    }
+
+    @Test
     void rowTrackingRetriesAllocateNewDefaultsAboveTheLatestWatermark() throws Exception {
         seed(true);
         var txn = rewrite(base);

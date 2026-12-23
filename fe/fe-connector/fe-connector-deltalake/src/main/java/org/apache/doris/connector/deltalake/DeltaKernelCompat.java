@@ -1210,6 +1210,18 @@ final class DeltaKernelCompat {
             if (removals != null) {
                 checkAppendOnly(snapshot.getMetadata(), true);
             }
+            if (removals instanceof DeleteFiles && !files.isEmpty() && supportsRowTracking(snapshot)) {
+                // Kernel allocates a fresh default range for each CoW data file, even with materialized
+                // row IDs. A retry can start above a newer watermark than the original DELETE scan.
+                long watermark = DeltaLakeDeleteConflictChecker.highWatermark(snapshot);
+                try {
+                    for (TDeltaLakeCommitData file : files) {
+                        watermark = Math.addExact(watermark, file.getRowCount());
+                    }
+                } catch (ArithmeticException e) {
+                    throw new DorisConnectorException("Delta DELETE row ID allocation overflow", e);
+                }
+            }
             Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
                     .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
             Row state = txn.getTransactionState(engine);
