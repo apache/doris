@@ -36,9 +36,12 @@
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_timestamp_ns.h"
+#include "exprs/short_circuit_evaluation_expr.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vliteral.h"
 
 namespace doris {
 
@@ -94,9 +97,9 @@ public:
     }
 
     Status execute_column_impl(VExprContext* /*context*/, const Block* /*block*/,
-                               const Selector* /*selector*/, size_t /*count*/,
+                               const Selector* selector, size_t count,
                                ColumnPtr& result_column) const override {
-        result_column = _column;
+        result_column = filter_column_with_selector(_column, selector, count);
         return Status::OK();
     }
 
@@ -509,6 +512,49 @@ TEST_F(VConditionExprCoalesceTest, TimeStampNs) {
 }
 
 class VConditionExprIfTest : public ::testing::Test {};
+
+TEST_F(VConditionExprIfTest, ShortCircuitPreservesUniformConstantBranch) {
+    auto if_expr = ShortCircuitIfExpr::create_shared(
+            make_function_node("if", TPrimitiveType::STRING, /*is_nullable=*/true));
+    auto string_type = std::make_shared<DataTypeString>();
+    auto cond =
+            ColumnNullable::create(make_bool_column({1, 0, 1, 1}), make_bool_column({0, 0, 1, 0}));
+    if_expr->add_child(std::make_shared<MockChildVExpr>(
+            std::move(cond), make_nullable(std::make_shared<DataTypeUInt8>())));
+    if_expr->add_child(
+            VLiteral::create_shared(string_type, Field::create_field<TYPE_STRING>("yes")));
+    if_expr->add_child(VLiteral::create_shared(make_nullable(string_type), Field()));
+
+    VExprContext context(if_expr);
+    ColumnPtr result;
+    for (const Selector& selector : {Selector {0, 3}, Selector {1, 2}}) {
+        auto st =
+                if_expr->execute_column_impl(&context, nullptr, &selector, selector.size(), result);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        ASSERT_EQ(result->size(), selector.size());
+        ASSERT_TRUE(is_column_const(*result));
+        const auto& value = assert_cast<const ColumnConst&>(*result).get_data_column();
+        ASSERT_EQ(value.size(), 1);
+        ASSERT_TRUE(value.is_nullable());
+        EXPECT_EQ(value.is_null_at(0), selector.front() == 1);
+        if (selector.front() == 0) {
+            EXPECT_EQ(value.get_data_at(0).to_string(), "yes");
+        }
+    }
+
+    Selector mixed {2, 3, 1};
+    auto st = if_expr->execute_column_impl(&context, nullptr, &mixed, mixed.size(), result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(result->size(), mixed.size());
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_EQ(result->get_data_at(1).to_string(), "yes");
+    EXPECT_TRUE(result->is_null_at(2));
+
+    Selector empty;
+    st = if_expr->execute_column_impl(&context, nullptr, &empty, empty.size(), result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(result->size(), 0);
+}
 
 // Same shape as `IF(NULLIF(b, p), f, b)`: NULLIF wraps b's column itself as the nested
 // column of its Nullable(Boolean) result. IF treats a NULL condition as false; that

@@ -204,6 +204,14 @@ Status ShortCircuitIfExpr::execute_column_impl(VExprContext* context, const Bloc
                                               &false_executor_selector,
                                               false_executor_selector.size(), false_column));
 
+    if (count > 0 && (true_self_selector.empty() || false_self_selector.empty())) {
+        const auto& selected = true_self_selector.empty() ? false_column : true_column;
+        if (is_column_const(*selected)) {
+            result_column = _data_type->is_nullable() ? make_nullable(selected) : selected;
+            return Status::OK();
+        }
+    }
+
     result_column = dispatch_fill_columns(true_column, true_self_selector, false_column,
                                           false_self_selector, count);
     return Status::OK();
