@@ -235,6 +235,11 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
         if (!(request instanceof WriteRecordRequest write)) {
             return null;
         }
+        // A filtered after image must not leave a committed delete behind.
+        Map<String, String> props = write.getStreamLoadProps();
+        if (props != null && Double.parseDouble(props.getOrDefault("max_filter_ratio", "0")) > 0) {
+            return null;
+        }
         Function<String, Set<String>> fetchKeys =
                 table -> SchemaChangeManager.fetchTargetKeys(write, table);
         return table -> targetKeyCache.computeIfAbsent(table, fetchKeys);

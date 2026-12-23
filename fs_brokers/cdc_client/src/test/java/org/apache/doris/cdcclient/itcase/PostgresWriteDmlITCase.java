@@ -97,6 +97,7 @@ class PostgresWriteDmlITCase {
                                 "doris_target_db",
                                 mock)) {
 
+            mock.setSchemaKeys("id", "name");
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
 
@@ -107,10 +108,18 @@ class PostgresWriteDmlITCase {
                 st.execute("DELETE FROM t_user WHERE id = 2");
             }
 
-            List<String> binlog = harness.writeBinlogUntil(splits, 3, Duration.ofSeconds(90));
-            assertThat(binlog).hasSize(3);
             // DEFAULT omits the before image for an update that keeps the primary key.
-            assertThat(mock.schemaRequestCount()).isEqualTo("FULL".equals(identity) ? 1 : 0);
+            boolean full = "FULL".equals(identity);
+            int expected = full ? 4 : 3;
+            List<String> binlog = harness.writeBinlogUntil(splits, expected, Duration.ofSeconds(90));
+            assertThat(binlog).hasSize(expected);
+            assertThat(mock.schemaRequestCount()).isEqualTo(full ? 1 : 0);
+            if (full) {
+                JsonNode before = MAPPER.readTree(binlog.get(1));
+                assertThat(before.get("id").asInt()).isEqualTo(1);
+                assertThat(before.get("name").asText()).isEqualTo("alice");
+                assertThat(before.get(Constants.DORIS_DELETE_SIGN).asInt()).isEqualTo(1);
+            }
 
             Map<Integer, JsonNode> byId = indexById(binlog);
             assertThat(byId).containsKeys(1, 2, 4);

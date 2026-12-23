@@ -228,7 +228,13 @@ public class SchemaChangeManager {
                             request.getJobId(),
                             table);
         } catch (IOException e) {
-            throw new CdcClientException("Failed to fetch target keys for " + db + "." + table, e);
+            String message =
+                    String.format(
+                            "Failed to fetch target keys for %s.%s. Reason: %s",
+                            db, table, ExceptionUtils.getRootCauseMessage(e));
+            CdcClientException error = new CdcClientException(message);
+            error.addSuppressed(e);
+            throw error;
         }
         if (!schema.hasNonNull("keysType")) {
             LOG.warn(

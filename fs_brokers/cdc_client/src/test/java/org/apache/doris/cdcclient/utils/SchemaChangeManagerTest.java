@@ -265,8 +265,8 @@ class SchemaChangeManagerTest {
         assertThat(SchemaChangeManager.fetchTargetKeys(request, "dup")).isEmpty();
         assertThatThrownBy(() -> SchemaChangeManager.fetchTargetKeys(request, "failed"))
                 .isInstanceOf(CdcClientException.class)
-                .hasMessageContaining("target_db.failed")
-                .hasCauseInstanceOf(IOException.class);
+                .satisfies(error -> assertThat(ExceptionUtils.getRootCauseMessage(error))
+                        .contains("target_db.failed", "schema unavailable"));
     }
 
     @Test

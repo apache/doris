@@ -203,6 +203,18 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     @Test
+    void excludedTargetKeyWritesOnlyAfter() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of("table.t1.exclude_columns", "name"));
+        decoder.setTargetKeyProvider(table -> Set.of("id", "name"));
+        var rows = decoder.deserialize(Map.of(), update(row(1, "B", "1.00"), row(1, "C", "1.00")))
+                .getRecords();
+        assertEquals(1, rows.size());
+        JsonNode after = MAPPER.readTree(rows.get(0));
+        assertFalse(after.has("name"));
+        assertEquals(0, after.get(DELETE_SIGN).asInt());
+    }
+
+    @Test
     void updateWithoutFullSourceKeyWritesOnlyAfter() throws Exception {
         DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
         Struct before = row(1, "B", "1.00");

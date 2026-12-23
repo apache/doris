@@ -152,7 +152,8 @@ public class DebeziumJsonDeserializer
         Schema valueSchema = record.valueSchema();
         if (Envelope.Operation.DELETE.equals(op)
                 || (Envelope.Operation.UPDATE.equals(op)
-                        && shouldDeleteOnUpdate(value, record.keySchema(), tableName))) {
+                        && shouldDeleteOnUpdate(
+                                value, record.keySchema(), tableName, excludeColumns))) {
             String deleteRow = extractBeforeRow(value, valueSchema, excludeColumns);
             if (StringUtils.isNotEmpty(deleteRow)) {
                 rows.add(deleteRow);
@@ -169,7 +170,8 @@ public class DebeziumJsonDeserializer
         return rows;
     }
 
-    private boolean shouldDeleteOnUpdate(Struct value, Schema sourceKey, String table) {
+    private boolean shouldDeleteOnUpdate(
+            Struct value, Schema sourceKey, String table, Set<String> excludeColumns) {
         if (targetKeyProvider == null || sourceKey == null || sourceKey.fields().isEmpty()) {
             return false;
         }
@@ -188,6 +190,9 @@ public class DebeziumJsonDeserializer
         }
         boolean changed = false;
         for (String key : keys) {
+            if (excludeColumns.contains(key)) {
+                return false;
+            }
             if (before.schema().field(key) == null || after.schema().field(key) == null) {
                 if (warnedMissingKeyTables.add(table)) {
                     LOG.warn(
