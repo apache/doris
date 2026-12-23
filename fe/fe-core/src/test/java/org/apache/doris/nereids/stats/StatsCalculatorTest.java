@@ -35,13 +35,17 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
@@ -55,8 +59,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnion;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -754,6 +761,54 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testWidenedProjectKeepsSkew() {
+        SlotReference v = new SlotReference("v", IntegerType.INSTANCE);
+        IntegerLiteral zero = new IntegerLiteral(0);
+        ColumnStatistic column = new ColumnStatisticBuilder(100_000).setNdv(1_000)
+                .setMinValue(0).setMaxValue(999).setHotValues(Map.of(zero, 0.9f)).build();
+        Statistics input = new Statistics(100_000, Map.of(v, column));
+        Alias key = new Alias(new Cast(v, BigIntType.INSTANCE), "k");
+        LogicalProject<Plan> project = new LogicalProject<>(List.of(key), new DummyPlan());
+        Statistics projected = new StatsCalculator(null).computeProject(project, input);
+        Assertions.assertEquals(Map.of(new BigIntLiteral(0), 0.9f),
+                projected.findColumnStatistics(key.toSlot()).getHotValues());
+        Assertions.assertEquals(90_000, new FilterEstimation().estimate(
+                new EqualTo(key.toSlot(), new BigIntLiteral(0)), projected).getRowCount(), 0.01);
+        Cast narrowed = new Cast(key.toSlot(), IntegerType.INSTANCE);
+        Assertions.assertNull(ExpressionEstimation.estimate(narrowed, projected).getHotValues());
+    }
+
+    @Test
+    public void testUnionHotValuesIgnoreNullRows() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        List<List<SlotReference>> outputs = List.of(List.of(a), List.of(b));
+        List<Plan> children = List.of(new DummyPlan(), new DummyPlan());
+        LogicalUnion union = new LogicalUnion(Qualifier.ALL, List.of(a), outputs, List.of(), true, children);
+        LogicalRecursiveUnion<Plan, Plan> recursive = new LogicalRecursiveUnion<>(
+                "cte", Qualifier.ALL, List.of(a), outputs, children);
+        Map<Literal, Float> hotValues = new HashMap<>();
+        hotValues.put(new IntegerLiteral(0), 0.905f);
+        for (int i = 1; i <= 9; i++) {
+            hotValues.put(new IntegerLiteral(i), 0.01f);
+        }
+        ColumnStatistic nulls = new ColumnStatisticBuilder(999_000).setNumNulls(999_000).setNdv(0).build();
+        ColumnStatistic values = new ColumnStatisticBuilder(1_000).setNdv(11).setMinValue(0).setMaxValue(10)
+                .setHotValues(hotValues).build();
+        List<Statistics> inputs = List.of(new Statistics(999_000, Map.of(a, nulls)),
+                new Statistics(1_000, Map.of(b, values)));
+        StatsCalculator calculator = new StatsCalculator(null);
+        for (Statistics result : List.of(calculator.computeUnion(union, inputs),
+                calculator.computeRecursiveCte(recursive, inputs))) {
+            Assertions.assertEquals(5, new FilterEstimation().estimate(
+                    new EqualTo(a, new IntegerLiteral(10)), result).getRowCount(), 0.001);
+            Assertions.assertEquals(hotValues, result.findColumnStatistics(a).getHotValues());
+        }
+        List<Statistics> allNull = List.of(inputs.get(0), new Statistics(999_000, Map.of(b, nulls)));
+        Assertions.assertNull(calculator.computeUnion(union, allNull).findColumnStatistics(a).getHotValues());
+    }
+
+    @Test
     public void testUnionSkew() {
         double rowCount = 100;
         Pair<Expression, ArrayList<SlotReference>> pair1 = StatsTestUtil.instance.createExpr("ia");
@@ -782,6 +837,23 @@ public class StatsCalculatorTest {
         ColumnStatistic iaStatsOut = outputStats.findColumnStatistics(ia);
         Assertions.assertEquals(3, iaStatsOut.getHotValues().size());
         Assertions.assertTrue(containsHotValue(iaStatsOut, "1"));
+    }
+
+    @Test
+    public void testUnionHotValueWeights() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        LogicalUnion union = new LogicalUnion(Qualifier.ALL, List.of(a), List.of(List.of(a), List.of(b)),
+                List.of(), true, List.of(new DummyPlan(), new DummyPlan()));
+        IntegerLiteral key = new IntegerLiteral(1);
+        ColumnStatistic left = new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(80)
+                .setHotValues(Map.of(key, 0.75f)).build();
+        ColumnStatistic right = new ColumnStatisticBuilder(100).setNdv(2).setNumNulls(20)
+                .setHotValues(Map.of(key, 0.25f)).build();
+        Statistics result = new StatsCalculator(null).computeUnion(union,
+                List.of(new Statistics(100, Map.of(a, left)), new Statistics(100, Map.of(b, right))));
+        // 15 of the 20 non-NULL rows on the left, plus 20 of 80 on the right.
+        Assertions.assertEquals(0.35f, result.findColumnStatistics(a).getHotValues().get(key));
     }
 
     private boolean containsHotValue(ColumnStatistic columnStatistic, String value) {

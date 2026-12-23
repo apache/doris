@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.NumericLiteralExpr;
-import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
@@ -134,8 +133,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             if (columnStatistic.getHotValues() != null
                     && !(expression instanceof SlotReference || expression instanceof Literal
                             || expression instanceof Alias || expression instanceof NonNullable
-                            || (expression instanceof Cast && expression.child(0).getDataType().isStringLikeType()
-                                    && expression.getDataType().isDateLikeType()))) {
+                            || (expression instanceof Cast && canCastHotValues((Cast) expression)))) {
                 return new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build();
             }
             return columnStatistic;
@@ -215,43 +213,33 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
         if (stats != null) {
             return stats;
         }
-        ColumnStatistic childColStats = estimate(cast.child(), context);
-        return castMinMax(childColStats, cast.getDataType());
-    }
-
-    private ColumnStatistic castMinMax(ColumnStatistic colStats, DataType targetType) {
-        // cast str to date/datetime
-        if (colStats.minExpr instanceof StringLiteral
-                && colStats.maxExpr instanceof StringLiteral
-                && targetType.isDateLikeType()) {
-            try {
-                Literal min = (Literal) Literal.of(colStats.minExpr.getStringValue()).checkedCastTo(targetType);
-                Literal max = (Literal) Literal.of(colStats.maxExpr.getStringValue()).checkedCastTo(targetType);
-                return new ColumnStatisticBuilder(colStats)
-                        .setMinValue(min.getDouble()).setMinExpr(min.toLegacyLiteral())
-                        .setMaxValue(max.getDouble()).setMaxExpr(max.toLegacyLiteral())
-                        .setHotValues(castDateHotValues(colStats.getHotValues(), targetType))
-                        .build();
-            } catch (AnalysisException e) {
-                // An invalid date bound makes the converted range unknown.
-            }
-        }
-        // cast numeric to numeric
-        if (colStats.minExpr instanceof NumericLiteralExpr && colStats.maxExpr instanceof NumericLiteralExpr) {
-            if (targetType.isNumericType()) {
-                return colStats;
-            }
+        ColumnStatistic child = estimate(cast.child(), context);
+        DataType target = cast.getDataType();
+        boolean convertKeys = canCastHotValues(cast);
+        boolean preserveRange = target.isNumericType()
+                && ((child.minExpr instanceof NumericLiteralExpr && child.maxExpr instanceof NumericLiteralExpr)
+                        || convertKeys);
+        if (preserveRange && child.getHotValues() == null) {
+            return child;
         }
 
-        // cast other date types, set min/max infinity
-        ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats);
-        builder.setMinExpr(null).setMinValue(Double.NEGATIVE_INFINITY)
-                .setMaxExpr(null).setMaxValue(Double.POSITIVE_INFINITY)
-                .setHotValues(null);
-        return builder.build();
+        ColumnStatisticBuilder builder = new ColumnStatisticBuilder(child);
+        if (!preserveRange) {
+            // Even ordered, parseable string endpoints can exclude dates written in another format.
+            builder.setMinExpr(null).setMinValue(Double.NEGATIVE_INFINITY)
+                    .setMaxExpr(null).setMaxValue(Double.POSITIVE_INFINITY);
+        }
+        return builder.setHotValues(convertKeys ? castHotValues(child.getHotValues(), target) : null).build();
     }
 
-    private Map<Literal, Float> castDateHotValues(Map<Literal, Float> hotValues, DataType targetType) {
+    private static boolean canCastHotValues(Cast cast) {
+        DataType source = cast.child().getDataType();
+        DataType target = cast.getDataType();
+        return (source.isStringLikeType() && target.isDateLikeType())
+                || (source.isIntegralType() && target.isIntegralType() && source.isInjectiveCastTo(target));
+    }
+
+    private Map<Literal, Float> castHotValues(Map<Literal, Float> hotValues, DataType targetType) {
         if (hotValues == null || hotValues.isEmpty()) {
             return null;
         }

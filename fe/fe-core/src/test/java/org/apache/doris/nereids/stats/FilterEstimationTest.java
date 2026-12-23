@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -2193,7 +2194,7 @@ class FilterEstimationTest {
     }
 
     @Test
-    public void testDateTimeHotValueScale() {
+    public void testDateTimeHotValueScale() throws Exception {
         DateTimeV2Type type = DateTimeV2Type.of(1);
         assertHotValueEstimates("2020-01-01 00:00:00.1 :0.75 ;2020-01-01 00:00:00.2 :0.25",
                 new DateTimeV2Literal(type, "2020-01-01 00:00:00.1"),
@@ -2201,20 +2202,23 @@ class FilterEstimationTest {
     }
 
     @Test
-    public void testDecimalHotValueScale() {
+    public void testDecimalHotValueScale() throws Exception {
         DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 12);
         assertHotValueEstimates("1.123456789001 :0.75 ;1.123456789002 :0.25",
                 new DecimalV3Literal(type, new BigDecimal("1.123456789001")),
                 new DecimalV3Literal(type, new BigDecimal("1.123456789002")));
     }
 
-    private void assertHotValueEstimates(String encoded, Literal first, Literal second) {
+    private void assertHotValueEstimates(String encoded, Literal first, Literal second) throws Exception {
         SlotReference slot = new SlotReference("v", first.getDataType());
-        Map<Literal, Float> hotValues = StatisticsUtil.getHotValues(encoded, slot.getDataType().toCatalogDataType());
+        Type type = slot.getDataType().toCatalogDataType();
+        Map<Literal, Float> hotValues = StatisticsUtil.getHotValues(encoded, type);
         Assertions.assertEquals(Map.of(first, 0.75f, second, 0.25f), hotValues);
 
         ColumnStatistic column = new ColumnStatisticBuilder(1_000).setNdv(2).setHotValues(hotValues)
-                .setMinValue(first.getDouble()).setMaxValue(second.getDouble()).build();
+                .setMinValue(StatisticsUtil.convertToDouble(type, first.getStringValue()))
+                .setMaxValue(StatisticsUtil.convertToDouble(type, second.getStringValue()))
+                .build();
         Statistics input = new StatisticsBuilder().setRowCount(1_000).putColumnStatistics(slot, column).build();
         FilterEstimation estimator = new FilterEstimation();
         Assertions.assertEquals(750, estimator.estimate(new EqualTo(slot, first), input).getRowCount());
@@ -2275,6 +2279,25 @@ class FilterEstimationTest {
         column.setHotValues(Map.of(hot, 0.5f, new StringLiteral("invalid-date"), 0.25f));
         input = new StatisticsBuilder().setRowCount(100_000).putColumnStatistics(slot, column.build()).build();
         Assertions.assertNull(ExpressionEstimation.estimate(cast, input).getHotValues());
+    }
+
+    @Test
+    public void testCastMixedDateTimeFormats() {
+        SlotReference slot = new SlotReference("s", StringType.INSTANCE);
+        StringLiteral noon = new StringLiteral("2020-01-01 12:00:00");
+        StringLiteral compact = new StringLiteral("20200101000000");
+        ColumnStatistic column = new ColumnStatisticBuilder(100_000).setNdv(2)
+                .setMinExpr(noon.toLegacyLiteral()).setMaxExpr(compact.toLegacyLiteral())
+                .setHotValues(Map.of(noon, 0.25f, compact, 0.75f)).build();
+        Statistics input = new StatisticsBuilder().setRowCount(100_000).putColumnStatistics(slot, column).build();
+        DateTimeV2Type type = DateTimeV2Type.of(0);
+        Cast cast = new Cast(slot, type);
+        DateTimeV2Literal midnight = new DateTimeV2Literal(type, "2020-01-01 00:00:00");
+        FilterEstimation estimator = new FilterEstimation();
+        Assertions.assertEquals(75_000, estimator.estimate(new EqualTo(cast, midnight), input).getRowCount());
+        DateTimeV2Literal missing = new DateTimeV2Literal(type, "2020-01-01 06:00:00");
+        Assertions.assertEquals(75_000, estimator.estimate(
+                new InPredicate(cast, List.of(midnight, missing)), input).getRowCount());
     }
 
     @Test
@@ -2352,6 +2375,54 @@ class FilterEstimationTest {
         statsBuilder.putColumnStatistics(slotA, iaStats).setRowCount(rowCount);
         Statistics stats = new FilterEstimation().estimate(expr, statsBuilder.build());
         Assertions.assertEquals(2, stats.findColumnStatistics(slotA).getHotValues().size());
+    }
+
+    @Test
+    public void testColdValueAfterNot() {
+        SlotReference v = new SlotReference("v", IntegerType.INSTANCE);
+        SlotReference x = new SlotReference("x", IntegerType.INSTANCE);
+        IntegerLiteral zero = new IntegerLiteral(0);
+        Map<Literal, Float> hotValues = new HashMap<>();
+        hotValues.put(zero, 0.999f);
+        for (int i = 1; i <= 9; i++) {
+            hotValues.put(new IntegerLiteral(i), 0.0001f);
+        }
+        ColumnStatistic column = new ColumnStatisticBuilder(1_000_000).setNdv(11)
+                .setMinValue(0).setMaxValue(10).setHotValues(hotValues).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1_000_000).putColumnStatistics(v, column)
+                .putColumnStatistics(x, new ColumnStatisticBuilder().setNdv(1).setMinValue(0).setMaxValue(0).build())
+                .build();
+        FilterEstimation estimator = new FilterEstimation();
+        Not nonzero = new Not(new EqualTo(v, zero));
+        Or predicate = new Or(new EqualTo(v, new IntegerLiteral(10)), new EqualTo(x, new IntegerLiteral(-1)));
+        Assertions.assertEquals(100, estimator.estimate(new And(nonzero, predicate), input).getRowCount(), 0.1);
+        Statistics survivors = estimator.estimate(nonzero, input);
+        Assertions.assertEquals(100, estimator.estimate(new EqualTo(v, new IntegerLiteral(1)), survivors)
+                .getRowCount(), 0.1);
+        Assertions.assertEquals(0.0001f, column.getHotValues().get(new IntegerLiteral(1)));
+    }
+
+    @Test
+    public void testHotFrequenciesAfterFilteringNullableColumn() {
+        SlotReference v = new SlotReference("v", IntegerType.INSTANCE);
+        IntegerLiteral zero = new IntegerLiteral(0);
+        IntegerLiteral one = new IntegerLiteral(1);
+        IntegerLiteral two = new IntegerLiteral(2);
+        ColumnStatistic column = new ColumnStatisticBuilder(1_200).setNdv(3).setNumNulls(200)
+                .setMinValue(0).setMaxValue(2).setHotValues(Map.of(zero, 0.5f, one, 0.25f, two, 0.25f)).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1_200).putColumnStatistics(v, column).build();
+        FilterEstimation estimator = new FilterEstimation();
+        Statistics uniform = new StatisticsBuilder().setRowCount(1_200)
+                .putColumnStatistics(v, new ColumnStatisticBuilder(column).setHotValues(null).build()).build();
+        Statistics nonzero = estimator.estimate(new Not(new EqualTo(v, zero)), uniform);
+        Assertions.assertNull(nonzero.findColumnStatistics(v).getHotValues());
+
+        for (Expression predicate : List.of(new InPredicate(v, List.of(one, two)), new GreaterThan(v, zero),
+                new Not(new InPredicate(v, List.of(zero))))) {
+            Statistics survivors = estimator.estimate(predicate, input);
+            Assertions.assertEquals(500, survivors.getRowCount(), 0.01);
+            Assertions.assertEquals(Map.of(one, 0.5f, two, 0.5f), survivors.findColumnStatistics(v).getHotValues());
+        }
     }
 
     @Test

@@ -51,11 +51,15 @@ suite("cold_value_selectivity") {
         contains "stats=1,120, projects="
     }
 
-    sql "DROP STATS cold_value_selectivity"
-    sql "ANALYZE TABLE cold_value_selectivity(v) WITH SYNC WITH HOT VALUE"
-    explain {
-        sql "OPTIMIZED PLAN SELECT id FROM cold_value_selectivity WHERE v = 2"
-        contains "stats=40, projects="
+    // On small tables forced sampling uses the linear template, which collects no hot values.
+    def forceSample = sql("SHOW VARIABLES LIKE 'force_sample_analyze'")[0][1].toBoolean()
+    if (!forceSample) {
+        sql "DROP STATS cold_value_selectivity"
+        sql "ANALYZE TABLE cold_value_selectivity(v) WITH SYNC WITH HOT VALUE"
+        explain {
+            sql "OPTIMIZED PLAN SELECT id FROM cold_value_selectivity WHERE v = 2"
+            contains "stats=40, projects="
+        }
     }
 
     order_qt_cold_value_result """
