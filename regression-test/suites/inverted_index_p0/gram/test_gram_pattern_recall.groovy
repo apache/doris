@@ -31,23 +31,32 @@ suite("test_gram_pattern_recall", "p0") {
     sql "DROP TABLE IF EXISTS test_gram_pattern_recall"
     def schemes = [dense: ["dense", false], sparse: ["sparse", false],
                    dense_lc: ["dense", true], sparse_lc: ["sparse", true]]
+    def prefix = "gram_recall_${UUID.randomUUID().toString().replace('-', '')}"
+    def cleanup = {
+        sql "DROP TABLE IF EXISTS test_gram_pattern_recall_engines"
+        sql "DROP TABLE IF EXISTS test_gram_pattern_recall"
+        schemes.keySet().each { name ->
+            sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${prefix}_${name}"
+            sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${prefix}_${name}_tok"
+        }
+    }
+    onFail { cleanup() }
+
     schemes.each { name, properties ->
-        sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_recall_${name}"
-        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_recall_${name}_tok"
-        sql """CREATE INVERTED INDEX TOKENIZER gram_recall_${name}_tok PROPERTIES (
+        sql """CREATE INVERTED INDEX TOKENIZER ${prefix}_${name}_tok PROPERTIES (
             "type"="ngram", "mode"="${properties[0]}", "min_gram"="3",
             "lower_case"="${properties[1]}")"""
-        sql """CREATE INVERTED INDEX ANALYZER gram_recall_${name}
-            PROPERTIES ("tokenizer"="gram_recall_${name}_tok")"""
-        waitAnalyzerReady("gram_recall_${name}")
+        sql """CREATE INVERTED INDEX ANALYZER ${prefix}_${name}
+            PROPERTIES ("tokenizer"="${prefix}_${name}_tok")"""
+        waitAnalyzerReady("${prefix}_${name}")
     }
     sql """CREATE TABLE test_gram_pattern_recall (
         id INT,
         dense VARCHAR(128), sparse VARCHAR(128), dense_lc VARCHAR(128), sparse_lc VARCHAR(128),
-        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="gram_recall_dense"),
-        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="gram_recall_sparse"),
-        INDEX idx_dense_lc (dense_lc) USING INVERTED PROPERTIES ("analyzer"="gram_recall_dense_lc"),
-        INDEX idx_sparse_lc (sparse_lc) USING INVERTED PROPERTIES ("analyzer"="gram_recall_sparse_lc")
+        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense"),
+        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="${prefix}_sparse"),
+        INDEX idx_dense_lc (dense_lc) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense_lc"),
+        INDEX idx_sparse_lc (sparse_lc) USING INVERTED PROPERTIES ("analyzer"="${prefix}_sparse_lc")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -117,10 +126,10 @@ suite("test_gram_pattern_recall", "p0") {
     sql """CREATE TABLE test_gram_pattern_recall_engines (
         id INT,
         dense VARCHAR(128), sparse VARCHAR(128), dense_lc VARCHAR(128), sparse_lc VARCHAR(128),
-        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="gram_recall_dense"),
-        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="gram_recall_sparse"),
-        INDEX idx_dense_lc (dense_lc) USING INVERTED PROPERTIES ("analyzer"="gram_recall_dense_lc"),
-        INDEX idx_sparse_lc (sparse_lc) USING INVERTED PROPERTIES ("analyzer"="gram_recall_sparse_lc")
+        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense"),
+        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="${prefix}_sparse"),
+        INDEX idx_dense_lc (dense_lc) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense_lc"),
+        INDEX idx_sparse_lc (sparse_lc) USING INVERTED PROPERTIES ("analyzer"="${prefix}_sparse_lc")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -170,14 +179,6 @@ suite("test_gram_pattern_recall", "p0") {
         assertTrue(count > 0, "${label} matches no row even without the index")
     }
 
-    // The policies live cluster-wide and the cluster is shared, so a suite that leaves
-    // its own behind eats into the instance-wide policy limit for everyone else.
-    sql "DROP TABLE IF EXISTS test_gram_pattern_recall_engines"
-    sql "DROP TABLE IF EXISTS test_gram_pattern_recall"
-    schemes.each { name, properties ->
-        sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_recall_${name}"
-        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_recall_${name}_tok"
-    }
+    cleanup()
     sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_recall_invalid_tokenizer"
-
 }

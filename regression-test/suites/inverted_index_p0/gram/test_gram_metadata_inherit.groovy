@@ -27,19 +27,26 @@ suite("test_gram_metadata_inherit", "p0") {
     }
 
     sql "DROP TABLE IF EXISTS test_gram_metadata_inherit"
-    ['dense', 'sparse'].each { name ->
-        sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_inherit_${name}"
-        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_inherit_${name}_tok"
+    def prefix = "gram_inherit_${UUID.randomUUID().toString().replace('-', '')}"
+    def cleanup = {
+        sql "DROP TABLE IF EXISTS test_gram_inherit_stopped"
+        sql "DROP TABLE IF EXISTS test_gram_metadata_inherit"
+        ['dense', 'sparse'].each { name ->
+            sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${prefix}_${name}"
+            sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${prefix}_${name}_tok"
+        }
     }
-    sql """CREATE INVERTED INDEX TOKENIZER gram_inherit_dense_tok PROPERTIES (
+    onFail { cleanup() }
+
+    sql """CREATE INVERTED INDEX TOKENIZER ${prefix}_dense_tok PROPERTIES (
         "type"="ngram", "mode"="dense", "min_gram"="3")"""
-    sql """CREATE INVERTED INDEX TOKENIZER gram_inherit_sparse_tok PROPERTIES (
+    sql """CREATE INVERTED INDEX TOKENIZER ${prefix}_sparse_tok PROPERTIES (
         "type"="ngram", "mode"="sparse", "min_gram"="4", "max_gram"="8",
         "density"="1.0")"""
     ['dense', 'sparse'].each { name ->
-        sql """CREATE INVERTED INDEX ANALYZER gram_inherit_${name}
-            PROPERTIES ("tokenizer"="gram_inherit_${name}_tok")"""
-        waitAnalyzerReady("gram_inherit_${name}")
+        sql """CREATE INVERTED INDEX ANALYZER ${prefix}_${name}
+            PROPERTIES ("tokenizer"="${prefix}_${name}_tok")"""
+        waitAnalyzerReady("${prefix}_${name}")
     }
 
     sql """CREATE TABLE test_gram_metadata_inherit (
@@ -47,8 +54,8 @@ suite("test_gram_metadata_inherit", "p0") {
         dense VARCHAR(128),
         sparse VARCHAR(128),
         tag VARCHAR(32),
-        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="gram_inherit_dense"),
-        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="gram_inherit_sparse")
+        INDEX idx_dense (dense) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense"),
+        INDEX idx_sparse (sparse) USING INVERTED PROPERTIES ("analyzer"="${prefix}_sparse")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -163,7 +170,7 @@ suite("test_gram_metadata_inherit", "p0") {
         id INT,
         msg VARCHAR(128),
         tag VARCHAR(32),
-        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="gram_inherit_dense")
+        INDEX idx_msg (msg) USING INVERTED PROPERTIES ("analyzer"="${prefix}_dense")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true",
                 "inverted_index_storage_format"="SNII")"""
@@ -231,14 +238,5 @@ suite("test_gram_metadata_inherit", "p0") {
     }
     sql "sync"
     checkStopped("after")
-    sql "DROP TABLE IF EXISTS test_gram_inherit_stopped"
-
-    // The policies live cluster-wide and the cluster is shared, so a suite that leaves
-    // its own behind eats into the instance-wide policy limit for everyone else.
-    sql "DROP TABLE IF EXISTS test_gram_metadata_inherit"
-    ['dense', 'sparse'].each { name ->
-        sql "DROP INVERTED INDEX ANALYZER IF EXISTS gram_inherit_${name}"
-        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS gram_inherit_${name}_tok"
-    }
-
+    cleanup()
 }
