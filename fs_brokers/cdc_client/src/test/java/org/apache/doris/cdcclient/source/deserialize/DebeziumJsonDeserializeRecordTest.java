@@ -217,18 +217,23 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     @Test
-    void negativeScaleDecimalsEmitPlainJsonWithoutChangingFractionalScale() throws Exception {
+    void decimalsEmitPlainJsonWithoutChangingFractionalScale() throws Exception {
         Schema decimal = Decimal.builder(-2).optional().build();
+        Schema small = Decimal.builder(10).optional().build();
         Schema decimalRow = SchemaBuilder.struct()
                 .name("numeric_boundary.Value")
                 .field("amount", decimal)
                 .field("fraction", Decimal.builder(4).build())
+                .field("small", small)
+                .field("small_values", SchemaBuilder.array(small).build())
                 .field("values", SchemaBuilder.array(decimal).build())
                 .optional()
                 .build();
         Struct after = new Struct(decimalRow)
                 .put("amount", new BigDecimal("1.24E+4"))
                 .put("fraction", new BigDecimal("12.3450"))
+                .put("small", new BigDecimal("1E-10"))
+                .put("small_values", java.util.Arrays.asList(new BigDecimal("-1E-10"), null))
                 .put("values", java.util.Arrays.asList(
                         new BigDecimal("1.24E+4"), new BigDecimal("-1.24E+4"),
                         new BigDecimal("0E+2"), null));
@@ -237,6 +242,8 @@ class DebeziumJsonDeserializeRecordTest {
             String json = deserializeJson(operation, after);
             assertEquals("12400", MAPPER.readTree(json).get("amount").asText());
             assertTrue(json.contains("\"fraction\":12.3450"), json);
+            assertTrue(json.contains("\"small\":0.0000000001"), json);
+            assertTrue(json.contains("\"small_values\":[-0.0000000001,null]"), json);
             assertTrue(json.contains("\"values\":[12400,-12400,0,null]"), json);
         }
     }

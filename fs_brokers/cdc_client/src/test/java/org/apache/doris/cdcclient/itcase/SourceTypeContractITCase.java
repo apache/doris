@@ -455,7 +455,7 @@ class SourceTypeContractITCase {
             statement.execute("SET search_path TO " + schema);
             statement.execute(
                     "CREATE TABLE t (id INT PRIMARY KEY,n NUMERIC,d38 NUMERIC(38,6),d39"
-                            + " NUMERIC(39,6),d65 NUMERIC(65,6),scale_over NUMERIC(2,4),neg"
+                            + " NUMERIC(39,6),d65 NUMERIC(65,6),scale_over NUMERIC(2,10),neg"
                             + " NUMERIC(4,-2))");
             String max38 = "9".repeat(32) + ".999999";
             String max39 = "9".repeat(33) + ".999999";
@@ -470,14 +470,14 @@ class SourceTypeContractITCase {
                             + max39
                             + ","
                             + max65
-                            + ",0.0099,12350),"
+                            + ",0.0000000099,12350),"
                             + "(3,-0.0000000000000000000000000001,-"
                             + max38
                             + ",-"
                             + max39
                             + ",-"
                             + max65
-                            + ",-0.0099,-12350),"
+                            + ",-0.0000000099,-12350),"
                             + "(4,NULL,NULL,NULL,NULL,NULL,NULL),"
                             + "(5,1.234567890123,NULL,NULL,NULL,NULL,149),"
                             + "(6,-1.234567890123,NULL,NULL,NULL,NULL,150),"
@@ -497,7 +497,7 @@ class SourceTypeContractITCase {
                 harness.enterBinlog(splits);
                 statement.execute(
                         "ALTER TABLE t ADD COLUMN neg_added NUMERIC(4,-2),"
-                                + "ADD COLUMN scale_over_added NUMERIC(2,4)");
+                                + "ADD COLUMN scale_over_added NUMERIC(2,10)");
                 statement.execute(
                         "INSERT INTO t SELECT id+100,n,d38,d39,d65,scale_over,neg,neg,scale_over"
                                 + " FROM t WHERE id<100");
@@ -517,6 +517,11 @@ class SourceTypeContractITCase {
                 evidence.set("ddls", MAPPER.valueToTree(harness.executedDdls()));
                 evidence.put("history", harness.committedTableSchemas());
                 save("pg_numeric_boundaries", evidence);
+                // Numeric comparisons alone also accept exponent notation in STRING targets.
+                checks.assertThat(snapshot).anyMatch(row -> row.contains("\"scale_over\":0.0000000099"));
+                checks.assertThat(incremental)
+                        .anyMatch(row -> row.contains("\"scale_over\":-0.0000000099")
+                                && row.contains("\"scale_over_added\":-0.0000000099"));
                 checkNumericRows(checks, snapshot, evidence.path("sourceSnapshot"), "snapshot");
                 checkNumericRows(
                         checks, incremental, evidence.path("sourceIncremental"), "incremental");

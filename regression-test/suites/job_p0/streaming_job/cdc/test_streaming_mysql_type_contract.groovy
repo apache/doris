@@ -39,7 +39,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
         sql """CREATE TABLE test_cdc_db.cdc_type_contract_mysql (
                 id INT PRIMARY KEY, doc JSON, amount DECIMAL(20,6),
                 event_time DATETIME(6), unsigned_value BIGINT UNSIGNED,
-                p38 DECIMAL(38,6), p39 DECIMAL(39,6), u37 DECIMAL(37,6) UNSIGNED,
+                p38 DECIMAL(38,6), p39 DECIMAL(39,6), small_p39 DECIMAL(39,10), u37 DECIMAL(37,6) UNSIGNED,
                 u38 DECIMAL(38,6) UNSIGNED, time_default DATETIME,
                 c85 CHAR(85) CHARACTER SET utf8mb4, c86 CHAR(86) CHARACTER SET utf8mb4,
                 v21844 VARCHAR(21844), v21845 VARCHAR(21845), flag TINYINT(1)) DEFAULT CHARSET=latin1"""
@@ -49,7 +49,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 (1,'{"v":1}',12345678901234.123456,'2026-01-02 03:04:05.123456',18446744073709551615)"""
         sql """UPDATE test_cdc_db.cdc_type_contract_mysql SET
                 p38=99999999999999999999999999999999.999999,
-                p39=999999999999999999999999999999999.999999,
+                p39=999999999999999999999999999999999.999999, small_p39=0.0000000001,
                 u37=9999999999999999999999999999999.999999,
                 u38=99999999999999999999999999999999.999999,
                 time_default='2026-01-02 03:04:05',c85=REPEAT('中',85),c86=REPEAT('文',86),
@@ -74,7 +74,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
 
         qt_snapshot_boundaries """SELECT
                 p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
-                p39='999999999999999999999999999999999.999999',
+                p39='999999999999999999999999999999999.999999', small_p39='0.0000000001',
                 u37=CAST('9999999999999999999999999999999.999999' AS DECIMAL(38,6)),
                 u38='99999999999999999999999999999999.999999',CAST(time_default AS STRING),
                 char_length(c85),length(c85),char_length(c86),length(c86),
@@ -120,15 +120,16 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                     ADD COLUMN added_doc JSON, ADD COLUMN added_amount DECIMAL(20,6),
                     ADD COLUMN added_event_time DATETIME(6), ADD COLUMN added_unsigned_value BIGINT UNSIGNED,
                     ADD COLUMN added_p38 DECIMAL(38,6), ADD COLUMN added_p39 DECIMAL(39,6),
-                    ADD COLUMN added_time_default DATETIME,
+                    ADD COLUMN added_small_p39 DECIMAL(39,10), ADD COLUMN added_time_default DATETIME,
                     ADD COLUMN added_flag TINYINT(1), ADD COLUMN added_tiny_u TINYINT(1) UNSIGNED"""
             sql """INSERT INTO test_cdc_db.cdc_type_contract_mysql
                     (id,doc,amount,event_time,unsigned_value,added_doc,added_amount,added_event_time,added_unsigned_value,
-                     added_p38,added_p39,added_time_default,added_flag,added_tiny_u) VALUES
+                     added_p38,added_p39,small_p39,added_small_p39,added_time_default,added_flag,added_tiny_u) VALUES
                     (2,'{"v":2}',-2.500000,'2026-02-03 04:05:06.654321',18446744073709551614,
                      '{"v":2}',-2.500000,'2026-02-03 04:05:06.654321',18446744073709551614,
                      -99999999999999999999999999999999.999999,
-                     -999999999999999999999999999999999.999999,'2026-02-03 04:05:06',0,255)"""
+                     -999999999999999999999999999999999.999999,-0.0000000001,-0.0000000001,
+                     '2026-02-03 04:05:06',0,255)"""
         }
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_mysql WHERE id=2")[0][0] == 1 }
         qt_added_types """SELECT column_name, lower(column_type) FROM information_schema.columns
@@ -141,7 +142,8 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 FROM cdc_type_contract_mysql WHERE id IN (1,2) ORDER BY id"""
         qt_incremental_boundaries """SELECT
                 added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
-                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING)
+                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING),
+                small_p39='-0.0000000001',added_small_p39='-0.0000000001'
                 FROM cdc_type_contract_mysql WHERE id=2"""
     } finally {
         sql "DROP JOB IF EXISTS WHERE jobname='mysql_type_contract_tvf_job'"
