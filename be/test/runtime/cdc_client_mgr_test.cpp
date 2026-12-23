@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -54,7 +55,7 @@ std::optional<std::string> snapshot_env(const char* name) {
 }
 
 ssize_t read_cdc_pipe_byte(int fd, char* byte) {
-    // A missing handshake must fail the test even if the shell still holds the pipe open.
+    // A missing handshake must fail the test even if the helper keeps the pipe open.
     pollfd pipe_fd {.fd = fd, .events = POLLIN, .revents = 0};
     // SIGCHLD can interrupt poll even with SA_RESTART. Keep the original deadline.
     const auto deadline = MonotonicMillis() + 5000;
@@ -70,6 +71,35 @@ ssize_t read_cdc_pipe_byte(int fd, char* byte) {
     ssize_t count;
     RETRY_ON_EINTR(count, read(fd, byte, 1));
     return count;
+}
+
+// The test runner is multithreaded. Use only async-signal-safe operations after fork().
+[[noreturn]] void run_cdc_signal_child(int phase_fd, int report_fd) {
+    // Block SIGTERM before reporting readiness and override any inherited SIG_IGN. A signal
+    // from the stale generation must still be pending when the parent writes the phase byte.
+    sigset_t mask;
+    sigfillset(&mask);
+    struct sigaction action {};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = [](int) {};
+    char phase = 0;
+    sigset_t pending;
+    if (sigprocmask(SIG_SETMASK, &mask, nullptr) != 0 ||
+        sigaction(SIGTERM, &action, nullptr) != 0 || write(report_fd, "R", 1) != 1 ||
+        read(phase_fd, &phase, 1) != 1 || sigpending(&pending) != 0) {
+        _exit(1);
+    }
+    const bool early = sigismember(&pending, SIGTERM) == 1;
+    if (write(report_fd, early ? "S" : "A", 1) != 1 || early) {
+        _exit(1);
+    }
+
+    // Atomically unblock only SIGTERM so a stop() between A and pselect() still wakes us.
+    // Bound the wait in case the test process exits before calling stop().
+    sigdelset(&mask, SIGTERM);
+    const timespec timeout {.tv_sec = 5, .tv_nsec = 0};
+    const int result = pselect(0, nullptr, nullptr, nullptr, &timeout, &mask);
+    _exit(result == -1 && errno == EINTR && write(report_fd, "T", 1) == 1 ? 0 : 1);
 }
 
 void reap_direct_child_if_present(pid_t pid) {
@@ -269,7 +299,12 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
     sigaddset(&default_signals, SIGCHLD);
     ASSERT_EQ(posix_spawnattr_setsigmask(&attr, &no_signals), 0);
     ASSERT_EQ(posix_spawnattr_setsigdefault(&attr, &default_signals), 0);
-    ASSERT_EQ(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF), 0);
+    // Give the launcher and its helper a private process group before either can run.
+    // A timeout may occur before the parent has even received the helper PID.
+    ASSERT_EQ(posix_spawnattr_setpgroup(&attr, 0), 0);
+    ASSERT_EQ(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF |
+                                                      POSIX_SPAWN_SETPGROUP),
+              0);
 
     // Keep the launcher alive until the helper exits. Otherwise a test running as PID 1 or a
     // subreaper adopts the orphan and waitpid(helper_pid) no longer reports ECHILD.
@@ -284,7 +319,7 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
             nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
     ASSERT_EQ(posix_spawn(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
-    ASSERT_GT(launcher, 0);
+    ASSERT_GT(launcher, 1);
     Defer cleanup_launcher {[&]() {
         // EOF releases the helper even on a fatal assertion. Its parent collects it before exiting.
         close(phase_pipe[1]);
@@ -301,7 +336,14 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
             ASSERT_EQ(reaped, 0) << "waitpid failed, errno=" << errno;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        reap_direct_child_if_present(launcher);
+        // A stopped helper cannot observe EOF. The unreaped launcher pins the group ID.
+        // Collect the launcher and, on PID 1 or a subreaper, its adopted helper as well.
+        ASSERT_EQ(kill(-launcher, SIGKILL), 0);
+        pid_t reaped;
+        do {
+            RETRY_ON_EINTR(reaped, waitpid(-launcher, nullptr, 0));
+        } while (reaped > 0);
+        EXPECT_EQ(errno, ECHILD);
         FAIL() << "CDC launcher did not exit after the phase pipe closed";
     }};
     close(pid_pipe[1]);
@@ -727,45 +769,20 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
     Defer restore_pipe_action {[&]() { sigaction(SIGPIPE, &old_pipe_action, nullptr); }};
 
-    posix_spawn_file_actions_t actions;
-    ASSERT_EQ(posix_spawn_file_actions_init(&actions), 0);
-    Defer destroy_actions {[&]() { posix_spawn_file_actions_destroy(&actions); }};
-    ASSERT_EQ(posix_spawn_file_actions_adddup2(&actions, report_pipe[1], STDOUT_FILENO), 0);
-    ASSERT_EQ(posix_spawn_file_actions_adddup2(&actions, phase_pipe[0], STDIN_FILENO), 0);
-    ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, report_pipe[0]), 0);
-    ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, report_pipe[1]), 0);
-    ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, phase_pipe[0]), 0);
-    ASSERT_EQ(posix_spawn_file_actions_addclose(&actions, phase_pipe[1]), 0);
-
-    // Give the child its own signal environment instead of the inherited one: all of the suites run
-    // in one process, so any case that leaves SIGTERM ignored or blocked behind it decides whether
-    // this child can act on the signal at all. A non-interactive shell silently refuses to trap a
-    // signal that was ignored on entry, and a blocked one is never delivered; both leave the report
-    // below empty, which is indistinguishable from the forced kill. SIGTERM therefore starts at its
-    // default disposition and unblocked.
-    posix_spawnattr_t attr;
-    ASSERT_EQ(posix_spawnattr_init(&attr), 0);
-    Defer destroy_attr {[&]() { posix_spawnattr_destroy(&attr); }};
-    sigset_t no_signals;
-    sigemptyset(&no_signals);
-    sigset_t default_signals;
-    sigemptyset(&default_signals);
-    sigaddset(&default_signals, SIGTERM);
-    ASSERT_EQ(posix_spawnattr_setsigmask(&attr, &no_signals), 0);
-    ASSERT_EQ(posix_spawnattr_setsigdefault(&attr, &default_signals), 0);
-    ASSERT_EQ(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF), 0);
-
-    // The shell reports S if the stale identity signals it. It acknowledges the phase change with
-    // A only after processing the first phase, then reports T for the intentional stop().
-    // Forking sleep after A can stall the trap past stop()'s grace period. Use the pipe instead.
-    pid_t pid = 0;
-    char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"),
-                          const_cast<char*>("trap 'printf S' TERM; printf R; "
-                                            "IFS= read -r phase; trap 'printf T; exit 0' TERM; "
-                                            "printf A; IFS= read -r phase"),
-                          nullptr};
-    char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&pid, "/bin/sh", &actions, &attr, argv, envp), 0);
+    // A library's fork hook can start a thread in the child before fork() returns. Block
+    // SIGTERM here so those threads inherit the mask and cannot consume the child's signal.
+    sigset_t term;
+    sigemptyset(&term);
+    sigaddset(&term, SIGTERM);
+    sigset_t old_mask;
+    ASSERT_EQ(pthread_sigmask(SIG_BLOCK, &term, &old_mask), 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        close(report_pipe[0]);
+        close(phase_pipe[1]);
+        run_cdc_signal_child(phase_pipe[0], report_pipe[1]);
+    }
+    EXPECT_EQ(pthread_sigmask(SIG_SETMASK, &old_mask, nullptr), 0);
     ASSERT_GT(pid, 0);
     close(report_pipe[1]);
     report_pipe[1] = -1;
@@ -811,8 +828,7 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
 
     char handled = 0;
     EXPECT_EQ(read_cdc_pipe_byte(report_pipe[0], &handled), 1)
-            << "the published child was collected without reporting the SIGTERM trap: it either "
-               "never got to run it, or was not scheduled inside the grace window";
+            << "the published child was collected without acknowledging SIGTERM";
     EXPECT_EQ(handled, 'T') << "stop() fell through the grace window to the forced kill";
 }
 
