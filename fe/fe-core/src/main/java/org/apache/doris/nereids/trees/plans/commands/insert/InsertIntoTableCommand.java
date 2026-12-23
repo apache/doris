@@ -124,6 +124,8 @@ public class InsertIntoTableCommand extends Command
 
     private final AtomicBoolean isCancelled = new AtomicBoolean(false);
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
+    // Only the execution thread records this outcome for audit. A late cancel must not hide a completed INSERT.
+    private boolean cancelledBeforePlanning;
 
     private LogicalPlan originLogicalQuery;
     private Optional<LogicalPlan> logicalQuery;
@@ -268,10 +270,12 @@ public class InsertIntoTableCommand extends Command
      */
     public void runWithUpdateInfo(ConnectContext ctx, StmtExecutor executor,
                                   LoadStatistic loadStatistic) throws Exception {
+        cancelledBeforePlanning = false;
         // Consume a cancellation that arrived while this invocation was queued
         // (cancel-before-run) and reset the flag, so a reused command instance
         // (server-side prepared INSERT) can execute again after a cancelled run.
         if (isCancelled.getAndSet(false)) {
+            cancelledBeforePlanning = true;
             LOG.info("insert is cancelled before execution, queryId: {}",
                     ctx.getQueryIdentifier());
             return;
@@ -777,6 +781,7 @@ public class InsertIntoTableCommand extends Command
 
     private void runInternal(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (isCancelled.get()) {
+            cancelledBeforePlanning = true;
             LOG.info("insert is cancelled before execution, queryId: {}",
                     ctx.getQueryIdentifier());
             return;
@@ -976,7 +981,7 @@ public class InsertIntoTableCommand extends Command
     /** Return the original SELECT digest for auditing, before write-side casts and defaults are added. */
     public Optional<String> getSelectDigest() {
         // WARM UP SELECT and dictionary loads also use this command's execution path.
-        if (type != PlanType.INSERT_INTO_TABLE_COMMAND) {
+        if (type != PlanType.INSERT_INTO_TABLE_COMMAND || cancelledBeforePlanning) {
             return Optional.empty();
         }
         // A WITH clause preceding INSERT already wraps the source query.

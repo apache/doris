@@ -22,11 +22,16 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mysql.MysqlCommand;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
@@ -174,6 +179,15 @@ public class AuditLogHelperTest {
         }
     }
 
+    private ConnectContext createSlowInsertContext(boolean internal) {
+        ConnectContext ctx = Mockito.spy(createMockContext(false, internal));
+        Mockito.doReturn(System.currentTimeMillis() - Config.sql_digest_generation_threshold_ms - 1)
+                .when(ctx).getStartTime();
+        ctx.changeDefaultCatalog("internal");
+        ctx.setDatabase("db1");
+        return ctx;
+    }
+
     @ParameterizedTest
     @CsvSource({
             "OK,  ,        false, true",
@@ -188,11 +202,7 @@ public class AuditLogHelperTest {
     })
     public void testInsertSelectAuditDigest(QueryState.MysqlStateType localState, String proxyStatus,
             boolean internal, boolean expectDigest) {
-        ConnectContext ctx = Mockito.spy(createMockContext(false, internal));
-        Mockito.doReturn(System.currentTimeMillis() - Config.sql_digest_generation_threshold_ms - 1)
-                .when(ctx).getStartTime();
-        ctx.changeDefaultCatalog("internal");
-        ctx.setDatabase("db1");
+        ConnectContext ctx = createSlowInsertContext(internal);
         try {
             ctx.setThreadLocalInfo();
             if (localState == QueryState.MysqlStateType.ERR) {
@@ -218,6 +228,59 @@ public class AuditLogHelperTest {
             Assertions.assertFalse(event.isQuery);
             Assertions.assertEquals("INSERT", event.stmtType);
             Assertions.assertEquals(queries, MetricRepo.COUNTER_QUERY_ALL.getValue());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testCancelledInsertAndSuccessfulEmptyRetry() throws Exception {
+        ConnectContext ctx = createSlowInsertContext(false);
+        try {
+            ctx.setThreadLocalInfo();
+            NereidsParser parser = new NereidsParser();
+            String select = "SELECT a FROM src WHERE 1 = 0";
+            String sql = "INSERT INTO dst " + select;
+            InsertIntoTableCommand insert = Mockito.spy((InsertIntoTableCommand) parser.parseSingle(sql));
+            LogicalPlanAdapter parsed = LogicalPlanAdapter.of(insert);
+            StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+            Mockito.when(executor.getSummaryProfile()).thenReturn(Mockito.mock(SummaryProfile.class));
+            ctx.setExecutor(executor);
+            insert.cancel();
+            insert.run(ctx, executor);
+            Mockito.verify(insert, Mockito.never()).initPlan(ctx, executor);
+            AuditEvent cancelled = auditAndCapture(ctx, sql, parsed);
+            Assertions.assertEquals("OK", cancelled.state);
+            Assertions.assertTrue(cancelled.sqlDigest.isEmpty());
+
+            // Reuse the same command. The planner proves the source empty, so no transaction is needed.
+            AbstractInsertExecutor emptyInsert = Mockito.mock(AbstractInsertExecutor.class);
+            Mockito.when(emptyInsert.requiresTransaction()).thenReturn(false);
+            Mockito.doReturn(emptyInsert).when(insert).initPlan(ctx, executor);
+            insert.run(ctx, executor);
+            Mockito.verify(emptyInsert).onSkipExecution();
+            insert.cancel(); // A cancellation after completion cannot change this execution's digest.
+            Mockito.when(executor.getPendingCancelReason()).thenReturn(Status.CANCELLED);
+            AuditEvent completed = auditAndCapture(ctx, sql, parsed);
+            Assertions.assertEquals("OK", completed.state);
+            Assertions.assertEquals(DigestUtils.md5Hex(parser.parseSingle(select).toDigest()), completed.sqlDigest);
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testPrepareInsertSelectHasNoDigest() {
+        ConnectContext ctx = createSlowInsertContext(false);
+        try {
+            ctx.setThreadLocalInfo();
+            ctx.setCommand(MysqlCommand.COM_STMT_PREPARE);
+            String sql = "INSERT INTO dst SELECT a FROM src";
+            StatementBase parsed = new NereidsParser().parseSQL(sql).get(0);
+            ctx.getState().setNoop();
+            AuditEvent event = auditAndCapture(ctx, sql, parsed);
+            Assertions.assertEquals("OK", event.state);
+            Assertions.assertTrue(event.sqlDigest.isEmpty());
         } finally {
             ConnectContext.remove();
         }
