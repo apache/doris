@@ -248,6 +248,9 @@ Status GroupJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* block,
             RETURN_IF_ERROR(local._filter_helper->send_filter_size(
                     state, shared->build_block.rows() - 1, local._finish_dependency));
             local._filter_size_sent = true;
+            // An empty build can finish probing before global filter sizes arrive.
+            // Keep the build alive to publish its contribution after synchronization.
+            local._finish_dependency->require_finish_after_downstream_closes();
         }
         shared->set_ready_to_read();
     }
