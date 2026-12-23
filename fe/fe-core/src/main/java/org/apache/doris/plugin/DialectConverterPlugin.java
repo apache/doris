@@ -49,10 +49,34 @@ public interface DialectConverterPlugin {
     }
 
     /**
+     * Selection priority among active plugins for the same dialect (higher runs first).
+     * External and custom plugins default to 0; built-in fallback plugins use negative priorities.
+     */
+    default int priority() {
+        return 0;
+    }
+
+    /**
+     * Whether this plugin is actively configured to handle conversion during the SQL text rewrite
+     * phase ({@link #convertSql(String, SessionVariable)}) rather than {@link #parseSqlWithDialect}.
+     *
+     * <p>Plugins that rewrite SQL text via {@code convertSql} should override this method to return
+     * {@code true} whenever active so that lower-priority parse-phase plugins (such as embedded
+     * converters) are skipped across all parse and reparse paths—including Follower-to-Master
+     * forwarding and prepared-statement plan refresh—preventing already-rewritten Doris SQL from
+     * being reinterpreted as the source dialect.
+     */
+    default boolean handlesViaSqlRewrite(SessionVariable sessionVariable) {
+        return false;
+    }
+
+    /**
      * <pre>
      * Parse sql with dialect.
-     * Fallback to next dialect plugin if this method returns null, empty string or any exception throws.
-     * If all plugins fail to parse (returns null, empty string or any exception throws),
+     * Fallback to next dialect plugin if this method returns null, empty list or throws a non-fatal
+     * exception. Throwing {@link org.apache.doris.nereids.exceptions.DialectConversionException}
+     * fails closed and stops fallback.
+     * If all plugins fail to parse without a fail-closed exception,
      * Nereids parser will fallback to invoke {@link org.apache.doris.nereids.parser.NereidsParser#parseSQL(String)}.
      * Use Dialect.getByName(sessionVariable.getSqlDialect()) to extract the dialect parameter.
      * </pre>

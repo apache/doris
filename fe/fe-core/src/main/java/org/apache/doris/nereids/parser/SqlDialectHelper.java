@@ -35,15 +35,44 @@ import javax.annotation.Nullable;
 public class SqlDialectHelper {
     private static final Logger LOG = LogManager.getLogger(SqlDialectHelper.class);
 
+    /** Outcome of SQL text conversion before parsing. */
+    public static final class ConversionResult {
+        private final String sql;
+        private final boolean converted;
+
+        public ConversionResult(String sql, boolean converted) {
+            this.sql = sql;
+            this.converted = converted;
+        }
+
+        public String getSql() {
+            return sql;
+        }
+
+        public boolean isConverted() {
+            return converted;
+        }
+    }
+
     /**
-     * Convert SQL statement based on current SQL dialect
+     * Convert SQL statement based on current SQL dialect.
      *
      * @param originStmt original SQL statement
      * @param sessionVariable session variable containing dialect settings
      * @return converted SQL statement, or original statement if conversion fails
      */
     public static String convertSqlByDialect(String originStmt, SessionVariable sessionVariable) {
-        String convertedStmt = originStmt;
+        return convertSqlByDialectWithResult(originStmt, sessionVariable).getSql();
+    }
+
+    /**
+     * Convert SQL statement based on current SQL dialect and report whether a plugin rewrote it.
+     *
+     * @param originStmt original SQL statement
+     * @param sessionVariable session variable containing dialect settings
+     * @return conversion result carrying the SQL string and whether a text-rewrite plugin succeeded
+     */
+    public static ConversionResult convertSqlByDialectWithResult(String originStmt, SessionVariable sessionVariable) {
         @Nullable Dialect sqlDialect = Dialect.getByName(sessionVariable.getSqlDialect());
         if (sqlDialect != null && sqlDialect != Dialect.DORIS) {
             PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
@@ -52,15 +81,14 @@ public class SqlDialectHelper {
                 try {
                     String convertedSql = plugin.convertSql(originStmt, sessionVariable);
                     if (StringUtils.isNotEmpty(convertedSql)) {
-                        convertedStmt = convertedSql;
-                        break;
+                        return new ConversionResult(convertedSql, true);
                     }
-                } catch (Throwable throwable) {
+                } catch (Exception exception) {
                     LOG.warn("Convert sql with dialect {} failed, plugin: {}, sql: {}, use origin sql.",
-                            sqlDialect, plugin.getClass().getSimpleName(), originStmt, throwable);
+                            sqlDialect, plugin.getClass().getSimpleName(), originStmt, exception);
                 }
             }
         }
-        return convertedStmt;
+        return new ConversionResult(originStmt, false);
     }
 }

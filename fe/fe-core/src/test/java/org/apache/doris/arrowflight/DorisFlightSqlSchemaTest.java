@@ -490,10 +490,10 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     void schemaConvertsDialectBeforeParsing() {
         String query = "dialect_only_query";
         try (MockedStatic<SqlDialectHelper> converter = Mockito.mockStatic(SqlDialectHelper.class)) {
-            converter.when(() -> SqlDialectHelper.convertSqlByDialect(Mockito.eq(query), Mockito.any()))
-                    .thenReturn("SELECT id FROM schema_input");
+            converter.when(() -> SqlDialectHelper.convertSqlByDialectWithResult(Mockito.eq(query), Mockito.any()))
+                    .thenReturn(new SqlDialectHelper.ConversionResult("SELECT id FROM schema_input", true));
             Assertions.assertEquals("id", schema(query).getFields().get(0).getName());
-            converter.verify(() -> SqlDialectHelper.convertSqlByDialect(Mockito.eq(query), Mockito.any()));
+            converter.verify(() -> SqlDialectHelper.convertSqlByDialectWithResult(Mockito.eq(query), Mockito.any()));
         }
     }
 
@@ -785,8 +785,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         boolean retry = session.retryOriginSqlOnConvertFail;
         String query = "SELECT id FROM schema_input";
         try (MockedStatic<SqlDialectHelper> converter = Mockito.mockStatic(SqlDialectHelper.class)) {
-            converter.when(() -> SqlDialectHelper.convertSqlByDialect(Mockito.eq(query), Mockito.any()))
-                    .thenReturn("SELECT FROM");
+            converter.when(() -> SqlDialectHelper.convertSqlByDialectWithResult(Mockito.eq(query), Mockito.any()))
+                    .thenReturn(new SqlDialectHelper.ConversionResult("SELECT FROM", true));
             session.retryOriginSqlOnConvertFail = true;
             Assertions.assertEquals("id", schema(query).getFields().get(0).getName());
             Assertions.assertSame(session, flightContext.getSessionVariable());
