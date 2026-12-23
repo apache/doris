@@ -4094,19 +4094,23 @@ TEST_F(ParquetScanTest, PredicateOnlyDictionaryIntNullPredicatesUseDefinitionLev
 TEST_F(ParquetScanTest, DefinitionOnlyDatePredicatePreservesConversionSemantics) {
     for (const bool dictionary : {false, true}) {
         write_required_invalid_date_pair_parquet_file(_file_path, dictionary);
-        for (const bool strict : {false, true}) {
+        for (const auto& [session_strict, request_strict] :
+             {std::pair {false, false}, std::pair {false, true}, std::pair {true, false},
+              std::pair {true, true}}) {
             SCOPED_TRACE(testing::Message()
-                         << "dictionary=" << dictionary << ", strict=" << strict);
+                         << "dictionary=" << dictionary << ", session_strict=" << session_strict
+                         << ", request_strict=" << request_strict);
             RuntimeProfile profile("profile");
             auto reader = create_reader(0, -1, &profile);
             TQueryOptions options;
-            options.__set_enable_strict_cast(strict);
+            options.__set_enable_strict_cast(session_strict);
             RuntimeState state {options, TQueryGlobals()};
             ASSERT_TRUE(reader->init(&state).ok());
 
             std::vector<format::ColumnDefinition> schema;
             ASSERT_TRUE(reader->get_schema(&schema).ok());
             auto request = std::make_shared<format::FileScanRequest>();
+            request->require_strict_conversion = request_strict;
             format::FileScanRequestBuilder request_builder(request.get());
             ASSERT_TRUE(request_builder.add_predicate_column(format::LocalColumnId(0)).ok());
             ASSERT_TRUE(request_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
@@ -4121,7 +4125,7 @@ TEST_F(ParquetScanTest, DefinitionOnlyDatePredicatePreservesConversionSemantics)
             size_t rows = 0;
             bool eof = false;
             const auto status = reader->get_block(&block, &rows, &eof);
-            if (strict) {
+            if (session_strict || request_strict) {
                 EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
             } else {
                 ASSERT_TRUE(status.ok()) << status;
@@ -4133,6 +4137,63 @@ TEST_F(ParquetScanTest, DefinitionOnlyDatePredicatePreservesConversionSemantics)
             }
             conjunct->close();
         }
+    }
+}
+
+TEST_F(ParquetScanTest, StrictDateConversionIsLocalToTheScanRequest) {
+    arrow::Date32Builder builder;
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append(2932896).ok()); // 9999-12-31
+    ASSERT_TRUE(builder.Append(2932897).ok()); // +10000-01-01
+    std::shared_ptr<arrow::Array> dates;
+    ASSERT_TRUE(builder.Finish(&dates).ok());
+    auto table = arrow::Table::Make(arrow::schema({arrow::field("d", arrow::date32())}), {dates});
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    for (const bool dictionary : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "dictionary=" << dictionary);
+        write_table(_file_path, table, 3, dictionary);
+        const auto metadata = ::parquet::ParquetFileReader::OpenFile(_file_path)->metadata();
+        ASSERT_EQ(metadata->RowGroup(0)->ColumnChunk(0)->has_dictionary_page(), dictionary);
+
+        auto read = [&](bool request_strict, bool include_invalid) {
+            auto reader = create_reader();
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->non_predicate_columns = {field_projection(0)};
+            if (request_strict) {
+                request->require_strict_conversion = true;
+            }
+            if (!include_invalid) {
+                request->row_ids = {0, 1};
+            }
+            ASSERT_TRUE(reader->open(request).ok());
+            Block block = build_file_block(schema);
+            size_t rows = 0;
+            bool eof = false;
+            const auto status = reader->get_block(&block, &rows, &eof);
+            EXPECT_FALSE(state.enable_strict_mode());
+            if (request_strict && include_invalid) {
+                EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+                return;
+            }
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows, include_invalid ? 3 : 2);
+            const auto& date = block.get_by_position(0);
+            EXPECT_TRUE(date.column->is_null_at(0));
+            EXPECT_EQ(date.type->to_string(*date.column, 1), "9999-12-31");
+            if (include_invalid) {
+                EXPECT_TRUE(date.column->is_null_at(2));
+            }
+        };
+
+        // An unselected dictionary entry must not fail the scan. A failed strict read must
+        // not turn a subsequent default request sharing this RuntimeState into a strict one.
+        read(true, false);
+        read(true, true);
+        read(false, true);
     }
 }
 
