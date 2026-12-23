@@ -63,6 +63,7 @@ import java.util.stream.Collectors;
 
 final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private static final String SCHEMA_MAPPING = "deltalake.schema_mapping";
+    private static final String DELETE_READ = "deltalake.delete_read";
     private static final long DEFAULT_SPLIT_SIZE = 128L << 20;
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeStatisticsCache statistics;
@@ -147,7 +148,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
             Optional<ConnectorExpression> filter, boolean countPushdown) {
         streamingCount = false;
-        if (DeltaLakeStatementScope.deleteScan(session, (DeltaLakeTableHandle) handle, runtime) != null) {
+        // A target needs the complete candidate map. For sources, asynchronous split producers
+        // updating contains_native_parquet can clobber the shared Thrift isset bit for strict_mode.
+        if (DeltaLakeStatementScope.isDeleteStatement(session)) {
             return -1;
         }
         DeltaLakeSystemTable systemTable = ((DeltaLakeTableHandle) handle).kind().systemTable;
@@ -585,6 +588,12 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             }
             Snapshot snapshot = delta.snapshot(runtime);
             Map<String, String> properties = new HashMap<>();
+            if (DeltaLakeStatementScope.isDeleteStatement(session)) {
+                if (!columns.contains(DeltaLakeDeleteScan.Locator.INSTANCE)) {
+                    DeltaKernelCompat.validateDeleteReadSchema(snapshot);
+                }
+                properties.put(DELETE_READ, "true");
+            }
             properties.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, "parquet");
             properties.put("deltalake.snapshot_version", String.valueOf(snapshot.getVersion()));
             if (delta.kind() == DeltaLakeTableKind.CHANGES) {
@@ -610,6 +619,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     @Override
     public void populateScanLevelParams(TFileScanRangeParams params, Map<String, String> properties) {
         DeltaLakeSchemaBuilder.applyMapping(params, properties.get(SCHEMA_MAPPING));
+        if (properties.containsKey(DELETE_READ)) {
+            params.setStrictMode(true);
+        }
     }
 
     @Override

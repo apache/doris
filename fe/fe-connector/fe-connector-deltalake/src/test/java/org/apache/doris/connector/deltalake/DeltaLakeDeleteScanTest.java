@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.scan.ConnectorColumnCategory;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import io.delta.kernel.expressions.Column;
@@ -211,6 +212,45 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             var props = DeltaLakeSchemaBuilder.build("t", base, runtime.properties).getProperties();
             Assertions.assertFalse(props.containsKey(ConnectorTableSchema.PARTITION_COLUMNS_KEY));
             Assertions.assertTrue(props.get(ConnectorTableSchema.SHOW_PARTITION_CLAUSE_KEY).contains("`p,q`"));
+        }
+    }
+
+    @Test
+    void sourceScansUseStrictConversionOnlyWithinTheDeleteStatement() throws Exception {
+        var target = new DeltaLakeTableHandle("db", "orders", create());
+        var source = tableWithLogPath();
+        var batch = Map.of("enable_external_table_batch_mode", "true", "num_files_in_batch_mode", "1");
+        var delete = new TestingConnectorSession("a-b", batch);
+        var select = new TestingConnectorSession("c-d", batch);
+        DeltaLakeStatementScope.beginDelete(delete, target, runtime, target.snapshot(runtime));
+        try (var c = connector()) {
+            var scan = c.getScanPlanProvider(source);
+            Assertions.assertEquals(-1, scan.streamingSplitEstimate(delete, source, Optional.empty(), false));
+            Assertions.assertTrue(scan.streamingSplitEstimate(select, source, Optional.empty(), false) > 0);
+            for (var session : List.of(delete, select)) {
+                var properties = scan.getScanNodeProperties(session, source, List.of(), Optional.empty());
+                var params = new TFileScanRangeParams();
+                scan.populateScanLevelParams(params, properties);
+                Assertions.assertEquals(session == delete, params.isSetStrictMode());
+                Assertions.assertEquals(session == delete, params.isStrictMode());
+                Assertions.assertNull(DeltaLakeStatementScope.deleteScan(session, source, runtime));
+            }
+        }
+    }
+
+    @Test
+    void rejectGlobalRowIdPrefixOnAnotherTableReadByDelete() throws Exception {
+        var schema = DATA.add("__DORIS_GLOBAL_ROWID_COL__source", StringType.STRING);
+        DeltaKernelCompat.createTable(runtime.engine, location, schema, DataLayoutSpec.noDataLayout(), Map.of(), null);
+        var source = new DeltaLakeTableHandle("db", "regions", latest());
+        var target = tableWithLogPath();
+        var delete = new TestingConnectorSession("a-b");
+        DeltaLakeStatementScope.beginDelete(delete, target, runtime, target.snapshot(runtime));
+        try (var c = connector()) {
+            var scan = c.getScanPlanProvider(source);
+            var error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> scan.getScanNodeProperties(delete, source, List.of(), Optional.empty()));
+            Assertions.assertTrue(error.getMessage().contains("conflicts with the Doris global row ID"));
         }
     }
 

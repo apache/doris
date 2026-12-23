@@ -163,6 +163,36 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
             }
         }
 
+        // A source predicate determines the target IDs even though it has no row locator.
+        sql "set enable_strict_cast=false"
+        for (boolean dv in [false, true]) {
+            String orders = dv ? "orders_dv" : "orders_cow"
+            String target = "delta.`${warehouse}/m4_cow/${orders}`"
+            sql "drop table if exists ${orders}"
+            reference("""create table ${target} (id int) using delta tblproperties
+                         ('delta.enableDeletionVectors'='${dv}', 'delta.enableChangeDataFeed'='true')""")
+            reference("insert into ${target} values (1),(2),(3)")
+            sql "refresh catalog delta_delete_cow"
+            for (boolean join in [true, false]) {
+                def deleteSql = { String src, String predicate ->
+                    join ? "delete from ${orders} a using ${src} b where a.id=b.id and ${predicate}" :
+                            "delete from ${orders} where id in (select b.id from ${src} b where ${predicate})"
+                }
+                test {
+                    sql deleteSql("date_survivor", "b.d is null")
+                    exception "Parquet DATE value is out of range"
+                }
+                test {
+                    sql deleteSql("global_id_name", "lower(b.${userField})='west'")
+                    exception "conflicts with the Doris global row ID"
+                }
+            }
+            quickTest("source_abort_${orders}", "select max(version) from `${orders}\$history`")
+            // A source that only needs the ID must still work without decoding the unrelated DATE.
+            sql "delete from ${orders} a using date_survivor b where a.id=b.id and b.id=1"
+            quickTest("source_keep_${orders}", "select id from ${orders} order by id")
+        }
+
         // The same file first acquires a DV, then gets rewritten with that DV applied.
         for (String mapping in ["none", "name", "id"]) {
             String name = "unicode_${mapping}"

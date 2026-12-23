@@ -90,6 +90,20 @@
 -- !date_abort_date_event --
 1
 
+-- !source_abort_orders_cow --
+1
+
+-- !source_keep_orders_cow --
+2
+3
+
+-- !source_abort_orders_dv --
+1
+
+-- !source_keep_orders_dv --
+2
+3
+
 -- !unicode_dv_none --
 1
 

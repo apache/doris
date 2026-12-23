@@ -318,9 +318,12 @@ void DeltaReader::configure_mapper_options(TableColumnMapperOptions* options) co
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
-    // A failed conversion must never select a row for DELETE or become a persisted NULL
-    // in a survivor or change event. Pure CoW rewrites may need neither tracking nor positions.
-    file_request->require_strict_conversion = _is_rewrite || delta.__isset.original_file_path;
+    // A USING or subquery source has no locator. A lossy conversion there can still select
+    // the wrong target rows, for example when an out-of-range DATE becomes NULL.
+    const bool strict_scan = _scan_params != nullptr && _scan_params->__isset.strict_mode &&
+                             _scan_params->strict_mode;
+    file_request->require_strict_conversion =
+            strict_scan || _is_rewrite || delta.__isset.original_file_path;
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
     if (_rewrite_tracking) {

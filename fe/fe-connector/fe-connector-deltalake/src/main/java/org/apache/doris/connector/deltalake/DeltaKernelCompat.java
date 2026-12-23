@@ -577,9 +577,16 @@ final class DeltaKernelCompat {
                     snapshot.getMetadata(), snapshot.getPath());
             MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(snapshot.getMetadata());
         }
+        validateDeleteReadSchema(snapshot);
+        if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
+            throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
+                    + DeltaLakeDeleteScan.ROW_ID);
+        }
+    }
+
+    static void validateDeleteReadSchema(Snapshot snapshot) {
         // PluginDrivenScanNode recognizes the logical prefix, and TableColumnMapper checks physical
-        // names before field IDs. A CoW rewrite can otherwise replace a real field with NULL even
-        // when the DELETE predicate never references it.
+        // names before field IDs. A collision can change a source predicate or corrupt a CoW survivor.
         for (var element : new SchemaIterable(snapshot.getSchema())) {
             StructField field = element.getField();
             if (field.getName().startsWith(GLOBAL_ROW_ID_PREFIX)
@@ -587,10 +594,6 @@ final class DeltaKernelCompat {
                 throw new DorisConnectorException("Delta DELETE column " + element.getNamePath()
                         + " conflicts with the Doris global row ID");
             }
-        }
-        if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
-            throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
-                    + DeltaLakeDeleteScan.ROW_ID);
         }
     }
 

@@ -338,6 +338,29 @@ protected:
     std::vector<ColumnDefinition> columns {table_column(0, "id")};
 };
 
+TEST_F(DeltaReaderTest, StrictSourceScanNeedsNoLocatorAndDoesNotChangeTheSession) {
+    for (bool strict : {false, true}) {
+        scan_params.__set_strict_mode(strict);
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        reader.set_batch_size(1);
+        ASSERT_TRUE(reader.prepare_split(split(table_params())).ok());
+        Block block;
+        block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+        bool eos = false;
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        ASSERT_FALSE(eos);
+        ASSERT_NE(nullptr, reader._file_scan_request);
+        EXPECT_EQ(strict, reader._file_scan_request->require_strict_conversion);
+        EXPECT_FALSE(reader._row_id_output.has_value());
+        if (strict) {
+            EXPECT_FALSE(reader._should_enable_condition_cache(*reader._file_scan_request));
+        }
+        EXPECT_FALSE(state.enable_strict_mode());
+        EXPECT_TRUE(reader.close().ok());
+    }
+}
+
 TEST_F(DeltaReaderTest, ChangeFeedKeepsBothDirectionsOfVectorDifferencesAndPreservesCachedBitmaps) {
     deltalake::DeltaReader reader;
     ASSERT_TRUE(init(&reader).ok());

@@ -130,13 +130,20 @@ final class DeltaLakeStatementScope {
         return target.scan();
     }
 
+    private static DeleteTarget deleteTarget(ConnectorSession session) {
+        return session == null ? null
+                : session.getStatementScope().getIfPresent(DELETE_NAMESPACE + ":" + session.getQueryId());
+    }
+
+    // USING and subqueries also select rows for deletion, including reads of other tables and old versions.
+    static boolean isDeleteStatement(ConnectorSession session) {
+        return deleteTarget(session) != null;
+    }
+
     static DeltaLakeDeleteScan deleteScan(ConnectorSession session, DeltaLakeTableHandle handle,
             DeltaLakeRuntime runtime) {
-        if (session == null || handle.isTimeTravel()) {
-            return null;
-        }
-        DeleteTarget target = session.getStatementScope().getIfPresent(DELETE_NAMESPACE + ":" + session.getQueryId());
-        if (target == null || !target.table().tableId().equals(handle.getTableId())) {
+        DeleteTarget target = deleteTarget(session);
+        if (target == null || handle.isTimeTravel() || !target.table().tableId().equals(handle.getTableId())) {
             return null;
         }
         return target.table().location().equals(memo(session).location(session, handle, runtime))
