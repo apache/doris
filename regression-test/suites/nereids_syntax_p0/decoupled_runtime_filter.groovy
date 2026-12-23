@@ -50,6 +50,7 @@ suite("decoupled_runtime_filter") {
     sql "insert into drf_t3 values (2, 1000), (3, 2000), (4, 3000), (5, 4000);"
 
     // Test 1: Correctness - decoupled RF should not change query results.
+    sql "set enable_sql_cache=false"
     sql "set enable_decoupled_runtime_filter=false"
     order_qt_baseline """
         select t1.k1, t2.k2, t3.k3, t1.v1, t2.v2, t3.v3
@@ -141,6 +142,7 @@ suite("decoupled_runtime_filter") {
     sql "set min_decoupled_rf_target_rows=0"
     sql "set decoupled_rf_ndv_ratio_threshold=1.0"
     sql "set runtime_filter_type='IN'"
+    sql "set runtime_filter_max_in_num=1024"
     sql "set enable_runtime_filter_prune=false"
 
     def nullSafeJoin = """
