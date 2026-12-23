@@ -481,10 +481,15 @@ Status PipelineTask::execute(bool* done) {
     if (!fragment_context) {
         return Status::InternalError("Fragment already finished! Query: {}", print_id(_query_id));
     }
+    int64_t time_spent = 0;
     ThreadCpuStopWatch cpu_time_stop_watch;
     cpu_time_stop_watch.start();
     SCOPED_ATTACH_TASK(_state);
     Defer running_defer {[&]() {
+        // A blocked task returns before the resubmit path below.
+        if (_exec_state == State::BLOCKED) {
+            _update_revocable_size();
+        }
         int64_t delta_cpu_time = cpu_time_stop_watch.elapsed_time();
         _task_cpu_timer->update(delta_cpu_time);
         fragment_context->get_query_ctx()->resource_ctx()->cpu_context()->update_cpu_cost_ms(
@@ -511,17 +516,12 @@ Status PipelineTask::execute(bool* done) {
         // first load missed it but _is_pending_finish() observed the forced signal,
         // the second load must see it so both operators are terminated.
         if (_wake_up_early) {
+            _revocable_size = 0;
             THROW_IF_ERROR(_root->terminate(_state));
             THROW_IF_ERROR(_sink->terminate(_state));
         }
     }};
-    RETURN_IF_ERROR(_execute(fragment_context.get()));
-    _update_revocable_size();
-    return Status::OK();
-}
 
-Status PipelineTask::_execute(PipelineFragmentContext* fragment_context) {
-    int64_t time_spent = 0;
     const auto query_id = _state->query_id();
     // If this task is already EOS and block is empty (which means we already output all blocks),
     // just return here.
@@ -754,6 +754,7 @@ Status PipelineTask::_execute(PipelineFragmentContext* fragment_context) {
     }
 
     RETURN_IF_ERROR(_state->get_query_ctx()->get_pipe_exec_scheduler()->submit(shared_from_this()));
+    _update_revocable_size();
     return Status::OK();
 }
 

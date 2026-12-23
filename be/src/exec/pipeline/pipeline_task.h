@@ -223,7 +223,6 @@ private:
     void _init_profile();
     Status _open();
     Status _prepare();
-    Status _execute(PipelineFragmentContext* fragment_context);
 
     // Operator `op` try to reserve memory before executing. Return false if reserve failed
     // otherwise return true.
