@@ -101,6 +101,15 @@ public class IvmDeltaRewriteHelper {
             return caseInsensitiveByName.get(name);
         }
 
+        public Slot getOrThrow(String name) {
+            Slot slot = get(name);
+            if (slot == null) {
+                throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                        "IVM failed to find slot: " + name);
+            }
+            return slot;
+        }
+
         public Set<String> exactNames() {
             return exactByName.keySet();
         }
@@ -321,15 +330,15 @@ public class IvmDeltaRewriteHelper {
     }
 
     private LogicalProject<?> makeDeleteSignProject(IvmDeltaRewriteResult result, IvmIncrRefreshContext ctx) {
-        List<Slot> output = result.plan.getOutput();
+        SlotNameIndex outputByName = indexOutputsByName(result.plan.getOutput());
         List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
-            Slot slot = findSlotByName(output, colName);
+            Slot slot = outputByName.getOrThrow(colName);
             outputs.add(colName.equals(slot.getName()) ? slot : new Alias(slot, colName));
         }
-        Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
+        Slot sequenceSlot = outputByName.get(Column.SEQUENCE_COL);
         outputs.add(sequenceSlot != null ? sequenceSlot
                 : new Alias(IvmUtil.getCommonHiddenSlotDefault(Column.SEQUENCE_COL,
                         DataType.fromCatalogType(ctx.getMtmv().getColumn(Column.SEQUENCE_COL).getType())),
@@ -641,14 +650,15 @@ public class IvmDeltaRewriteHelper {
      * mapped back so the normalized plan's row-id, where it has one, keeps evaluating to the row lsn.
      */
     List<NamedExpression> remapDeltaScanOutputs(LogicalOlapScan originalScan, Plan deltaScanPlan) {
+        SlotNameIndex deltaOutputByName = indexOutputsByName(deltaScanPlan.getOutput());
         ImmutableList.Builder<NamedExpression> remappedOutputs =
                 ImmutableList.builderWithExpectedSize(originalScan.getOutput().size());
         for (Slot originalSlot : originalScan.getOutput()) {
-            Slot deltaSlot = findSlotByNameOrNull(deltaScanPlan.getOutput(), originalSlot.getName());
+            Slot deltaSlot = deltaOutputByName.get(originalSlot.getName());
             if (deltaSlot != null) {
                 remappedOutputs.add(new Alias(originalSlot.getExprId(), deltaSlot, originalSlot.getName()));
             } else if (Column.ROW_LSN_COL.equals(originalSlot.getName())) {
-                Slot streamLsnSlot = findSlotByName(deltaScanPlan.getOutput(), Column.STREAM_LSN_COL);
+                Slot streamLsnSlot = deltaOutputByName.getOrThrow(Column.STREAM_LSN_COL);
                 remappedOutputs.add(new Alias(originalSlot.getExprId(), streamLsnSlot, originalSlot.getName()));
             } else if (originalSlot.getName().startsWith(Column.HIDDEN_COLUMN_PREFIX)) {
                 remappedOutputs.add(new Alias(originalSlot.getExprId(),

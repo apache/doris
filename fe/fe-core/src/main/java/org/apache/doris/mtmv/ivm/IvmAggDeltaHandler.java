@@ -432,12 +432,11 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
-                if (deltaKey == null || !mvKey.getDataType().equals(deltaKey.getDataType())) {
-                    // Skip the extra identity predicate when the MV stores the key under a
-                    // narrower/coerced type (for example STRING stored as VARCHAR(65533), which
-                    // can truncate long values on insert while row-id is computed from the full
-                    // value); the row-id conjunct still matches the group.
+                Slot directDeltaKey = findDeltaGroupKeyByExprId(delta, identityKey);
+                Slot deltaKey = directDeltaKey != null
+                        ? directDeltaKey
+                        : findDeltaKeyByLineageOrName(delta, identityKey, rewriteResult, mvKey);
+                if (deltaKey == null) {
                     continue;
                 }
                 conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
@@ -450,21 +449,18 @@ class IvmAggDeltaHandler {
     }
 
     /**
-     * Resolves the delta-side key slot for an identity key by slot identity first (both
-     * live in the same normalized plan, so same-named keys such as l.id / r.id match their
-     * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
-     * have distinct names.
+     * Resolves the delta-side key slot when an identity key does not directly share an ExprId with
+     * a delta group key: follows projected alias lineage first (skipping only when the MV stores
+     * the projected key under a different/coerced type such as STRING -> VARCHAR(65533)), then
+     * falls back to the name-keyed lookup for legacy callers whose keys have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
-        Slot direct = findDeltaGroupKeyByExprId(delta, identityKey);
-        if (direct != null) {
-            return direct;
-        }
+    private Slot findDeltaKeyByLineageOrName(DeltaPlanParts delta, Slot identityKey,
+            IvmRewriteResult rewriteResult, Slot mvKey) {
         Slot originKey = rewriteResult == null ? null : rewriteResult.getIdentityKeySource(identityKey.getExprId());
         if (originKey != null) {
             Slot resolved = findDeltaGroupKeyByExprId(delta, originKey);
             if (resolved != null) {
-                return resolved;
+                return mvKey.getDataType().equals(resolved.getDataType()) ? resolved : null;
             }
         }
         return findDeltaKeyByName(delta, identityKey.getName());

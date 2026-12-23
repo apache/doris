@@ -24,6 +24,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -964,22 +965,41 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan leftScan = buildScanForTable(1L, "l");
         LogicalOlapScan rightScan = buildScanForTable(2L, "r");
         Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
         Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
         LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
-                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftId, rightId)),
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftName, rightName)),
                 leftScan, rightScan, JoinReorderContext.EMPTY);
         Alias sumLower = new Alias(new Sum(leftId), "sum(id)");
         Alias sumUpper = new Alias(new Sum(rightId), "sum(ID)");
         LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
-                ImmutableList.of(leftId),
-                ImmutableList.of(leftId, sumLower, sumUpper),
+                ImmutableList.of(leftName),
+                ImmutableList.of(leftName, sumLower, sumUpper),
                 true, Optional.empty(), joinInput);
+        Alias leftTotal = new Alias(new Add(sumLower.toSlot(), new BigIntLiteral(1L)), "left_total");
+        Alias rightTotal = new Alias(new Add(sumUpper.toSlot(), new BigIntLiteral(1L)), "right_total");
+        LogicalProject<LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>>> project = new LogicalProject<>(
+                ImmutableList.of(leftName, leftTotal, rightTotal), agg);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(project.getOutput()), project);
 
-        PlanBundle bundle = normalizeAggPlan(agg);
-        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        ConnectContext connectContext = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalizedSink = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
+        Plan normalizedRoot = normalizedSink.child(0);
+        List<String> stateCarrierNames = normalizedRoot.getOutput().stream()
+                .map(Slot::getName)
+                .filter(name -> IvmUtil.isIvmAggStateColumn(name, "SUM"))
+                .collect(Collectors.toList());
+        Assertions.assertEquals(2, stateCarrierNames.size(),
+                "derived aggregate outputs must materialize two distinct ordinal state carriers: " + stateCarrierNames);
+
+        MTMV mtmv = buildMtmvFromPlan(normalizedRoot.getOutput());
         Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
-                bundle.normalizedPlan, bundle.rewriteResult,
-                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+                normalizedRoot, rewriteResult,
+                IvmRewriteContext.incremental(mtmv), connectContext);
         LogicalProject<?> applyProject = (LogicalProject<?>) rewritten.collectFirst(
                 node -> node instanceof LogicalProject
                         && ((LogicalProject<?>) node).getProjects().stream()
@@ -997,6 +1017,13 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 .findFirst().orElseThrow();
         Assertions.assertNotEquals(lowerExpr, upperExpr,
                 "distinct intermediate aggregate outputs differing only in case must not collide");
+
+        LogicalProject<?> topProject = (LogicalProject<?>) rewritten;
+        List<String> topOutputNames = topProject.getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topOutputNames.contains("left_total"));
+        Assertions.assertTrue(topOutputNames.contains("right_total"));
+        Assertions.assertTrue(topOutputNames.containsAll(stateCarrierNames));
     }
 
     @Test
@@ -1174,6 +1201,48 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 .count();
         Assertions.assertEquals(0L, nonRowIdConjuncts,
                 "narrowed MV key type must skip identity conjunct and rely on row-id: "
+                        + applyJoin.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testFullKeysKeepsDirectIdentityConjunctWhenMvKeyTypeDiffersFromDeltaKey() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(nameSlot),
+                ImmutableList.of(nameSlot, countAlias),
+                true, Optional.empty(), scan);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(agg.getOutput()), agg);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setUseFullKeys(true);
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalizedSink = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
+        Plan normalizedRoot = normalizedSink.child(0);
+
+        // Simulate MV storing bare STRING group key "name" as VARCHAR(65533).
+        List<Slot> narrowedMvSlots = normalizedRoot.getOutput().stream()
+                .map(slot -> "name".equals(slot.getName())
+                        ? new SlotReference(slot.getExprId(), slot.getName(),
+                                VarcharType.createVarcharType(65533), slot.nullable(), slot.getQualifier())
+                        : slot)
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(narrowedMvSlots);
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedRoot, rewriteResult,
+                IvmRewriteContext.incremental(mtmv), connectContext);
+        LogicalJoin<?, ?> applyJoin = (LogicalJoin<?, ?>) rewritten.collectFirst(LogicalJoin.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing apply join"));
+        long nonRowIdConjuncts = applyJoin.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .filter(condition -> !condition.toSql().contains(Column.IVM_ROW_ID_COL))
+                .count();
+        Assertions.assertEquals(1L, nonRowIdConjuncts,
+                "direct bare group key must retain its identity conjunct across STRING -> VARCHAR(65533): "
                         + applyJoin.getHashJoinConjuncts());
     }
 
