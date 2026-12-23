@@ -148,6 +148,17 @@ suite("test_tvf_topn_lazy_mat", "p0,external") {
         //id   | name  | value | active | score 
         sql """ set topn_lazy_materialization_threshold=1024; """
          
+        def partitioned = """HDFS("uri" = "${parquet_uri}", "hadoop.username" = "doris",
+                                  "format" = "parquet", "path_partition_keys" = "file_id")"""
+        explain {
+            sql "select id, upper(file_id) from ${partitioned} order by id limit 5"
+            notContains("VMaterializeNode")
+        }
+        explain {
+            sql "select id, upper(file_id), upper(name) from ${partitioned} order by id limit 5"
+            contains("column_descs_lists[[`name` text NULL]]")
+        }
+
         for (String source : [tvf_parquet_1, tvf_orc_1]) {
             def projection = "id, upper(name) from ${source} order by id limit 5"
             explain {

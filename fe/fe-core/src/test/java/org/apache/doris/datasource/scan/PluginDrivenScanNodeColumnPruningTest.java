@@ -25,6 +25,8 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -121,6 +123,21 @@ public class PluginDrivenScanNodeColumnPruningTest {
         Assertions.assertEquals(1, selected.size(),
                 "only the queried column may be projected, got: " + selected);
         Assertions.assertSame(all.get("c2"), selected.get(0));
+    }
+
+    @Test
+    public void readerChecksIncludeOnlyTheEarlyAndDeferredProjection() {
+        Map<String, ConnectorColumnHandle> all = handles("id", "_pos", "required_value", "unused");
+        PluginDrivenScanNode node = nodeWith(all, slotFor("id"), slotFor(Column.GLOBAL_ROWID_COL + "t"));
+        TableIf table = Mockito.mock(TableIf.class);
+        node.setTopnLazyMaterializedFileSlots(List.of(
+                SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                        new Column("_pos", PrimitiveType.BIGINT), Collections.emptyList()),
+                SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), table,
+                        new Column("required_value", PrimitiveType.INT), "alias", Collections.emptyList())));
+
+        List<ConnectorColumnHandle> selected = Deencapsulation.invoke(node, "buildColumnHandles");
+        Assertions.assertEquals(List.of(all.get("id"), all.get("_pos"), all.get("required_value")), selected);
     }
 
     @Test
