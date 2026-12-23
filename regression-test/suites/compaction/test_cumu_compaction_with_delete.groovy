@@ -36,7 +36,7 @@ suite("test_cumu_compaction_with_delete", "nonConcurrent") {
         int cumuPoint = 0
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

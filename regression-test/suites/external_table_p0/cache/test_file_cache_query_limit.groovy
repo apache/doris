@@ -178,20 +178,12 @@ suite("test_file_cache_query_limit", "p0,external,nonConcurrent") {
         // Run file cache base test for setting the parameter file_cache_query_limit_bytes
         logger.info("========================= Start running file cache base test ========================")
 
-        // Clear file cache
-        command = ["curl", "-X", "POST", "${beHost}:${webserver_port}/api/file_cache?op=clear&sync=true"]
-        stringCommand = command.collect{it.toString()}
-        process = new ProcessBuilder(stringCommand as String[]).redirectErrorStream(true).start()
-
-        output = new StringBuilder()
-        errorOutput = new StringBuilder()
-        process.inputStream.eachLine{line -> output.append(line).append("\n")}
-        process.errorStream.eachLine{line -> errorOutput.append(line).append("\n")}
-
-        // Wait for process completion and check exit status
-        exitCode = process.waitFor()
-        logger.info("File cache clear command output: ${output.toString()}")
-        assertTrue(exitCode == 0, "File cache clear failed with exit code ${exitCode}. Error: ${errorOutput.toString()}")
+        def clearFileCache = {
+            def (code, response, err) = opsPost("http://${beHost}:${webserver_port}/api/file_cache?op=clear&sync=true")
+            logger.info("File cache clear command output: ${response}")
+            assertTrue(code == 0, "File cache clear failed with exit code ${code}. Error: ${err}")
+        }
+        clearFileCache()
 
         // brpc metrics will be updated at most 5 seconds
         def totalWaitTime = (fileCacheBackgroundMonitorIntervalMsResult[0][3].toLong() / 1000) as int
@@ -276,18 +268,7 @@ suite("test_file_cache_query_limit", "p0,external,nonConcurrent") {
         assertTrue(queryLimitBytes > 0 && queryLimitBytes < queryCacheCapacity,
                 FILE_CACHE_QUERY_LIMIT_BYTES_CHECK_FAILED_MSG)
 
-        // Clear file cache
-        process = new ProcessBuilder(stringCommand as String[]).redirectErrorStream(true).start()
-
-        output = new StringBuilder()
-        errorOutput = new StringBuilder()
-        process.inputStream.eachLine{line -> output.append(line).append("\n")}
-        process.errorStream.eachLine{line -> errorOutput.append(line).append("\n")}
-
-        // Wait for process completion and check exit status
-        exitCode = process.waitFor()
-        logger.info("File cache clear command output: ${output.toString()}")
-        assertTrue(exitCode == 0, "File cache clear failed with exit code ${exitCode}. Error: ${errorOutput.toString()}")
+        clearFileCache()
 
         // Poll until the file cache is fully cleared again.
         pollFileCacheMetric('normal_queue_curr_size', { it == 0.0 }, pollTimeoutSeconds)

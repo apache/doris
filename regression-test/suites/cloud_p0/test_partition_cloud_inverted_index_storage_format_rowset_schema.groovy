@@ -31,7 +31,7 @@ suite("test_partition_cloud_inverted_index_storage_format_rowset_schema", "p0, d
             def tablets = sql_return_maparray("SHOW TABLETS FROM ${tableName} PARTITION(${partitionName})")
             assertTrue(!tablets.isEmpty())
             def baseTablets = tablets.findAll { tablet ->
-                def tabletMeta = Http.GET(tablet.MetaUrl, true, false)
+                def tabletMeta = Http.opsGet(tablet.MetaUrl, true, false)
                 tabletMeta.schema.index?.any { index -> index.index_type == "INVERTED" }
             }
             assertEquals(1, baseTablets.size())
@@ -45,7 +45,7 @@ suite("test_partition_cloud_inverted_index_storage_format_rowset_schema", "p0, d
             assertEquals(expectedFormat, partitions[0].InvertedIndexStorageFormat)
 
             def tablet = getBaseTablet(tableName, partitionName)
-            def tabletMeta = Http.GET(tablet.MetaUrl, true, false)
+            def tabletMeta = Http.opsGet(tablet.MetaUrl, true, false)
             assertEquals(expectedFormat, tabletMeta.inverted_index_storage_format)
         }
 
@@ -54,10 +54,8 @@ suite("test_partition_cloud_inverted_index_storage_format_rowset_schema", "p0, d
             def backendIdToIp = [:]
             def backendIdToHttpPort = [:]
             getBackendIpHttpPort(backendIdToIp, backendIdToHttpPort)
-            def (code, out, err) = http_client("GET", String.format(
-                    "http://%s:%s/api/show_nested_index_file?tablet_id=%s",
-                    backendIdToIp.get(tablet.BackendId),
-                    backendIdToHttpPort.get(tablet.BackendId), tablet.TabletId))
+            def (code, out, err) = be_show_nested_index_file(backendIdToIp.get(tablet.BackendId),
+                    backendIdToHttpPort.get(tablet.BackendId), tablet.TabletId)
             logger.info("show_nested_index_file tablet=${tablet.TabletId}, code=${code}, out=${out}, err=${err}")
             assertEquals(0, code)
 

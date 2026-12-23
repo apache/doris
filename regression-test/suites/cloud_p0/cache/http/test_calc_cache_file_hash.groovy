@@ -39,7 +39,7 @@ suite("test_calc_cache_file_hash") {
     def httpAction = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

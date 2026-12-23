@@ -72,7 +72,7 @@ suite("test_backup_restore_reset_index_id", "backup_restore") {
 
     def query_tablet_schema_index_id = { indexName ->
         def metaUrl = sql_return_maparray("SHOW TABLETS FROM ${dbName}.${tableName}").get(0).MetaUrl
-        def (code, out, err) = curl("GET", metaUrl)
+        def (code, out, err) = opsGet(metaUrl)
         assertEquals(code, 0)
         def jsonMeta = parseJson(out.trim())
 
@@ -86,7 +86,7 @@ suite("test_backup_restore_reset_index_id", "backup_restore") {
 
     def query_rowset_schema_index_id = { indexName ->
         def metaUrl = sql_return_maparray("SHOW TABLETS FROM ${dbName}.${tableName}").get(0).MetaUrl
-        def (code, out, err) = curl("GET", metaUrl)
+        def (code, out, err) = opsGet(metaUrl)
         assertEquals(code, 0)
         def jsonMeta = parseJson(out.trim())
         assertTrue(jsonMeta.rs_metas.size() > 0)

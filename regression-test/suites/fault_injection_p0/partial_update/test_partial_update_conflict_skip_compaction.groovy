@@ -60,7 +60,7 @@ suite("test_partial_update_conflict_skip_compaction", "nonConcurrent") {
         }
 
         def metaUrl = sql_return_maparray("show tablets from ${table1};").get(0).MetaUrl
-        def (code, out, err) = curl("GET", metaUrl)
+        def (code, out, err) = opsGet(metaUrl)
         Assert.assertEquals(code, 0)
         def jsonMeta = parseJson(out.trim())
 
