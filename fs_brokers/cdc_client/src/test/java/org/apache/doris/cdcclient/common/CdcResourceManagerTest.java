@@ -82,7 +82,7 @@ class CdcResourceManagerTest {
         config.setProperty("cdc.sink.memory.ratio", "0.25");
         CdcResourceManager resources = new CdcResourceManager(heap, config);
         assertEquals(heap / 4, resources.getSinkByteLimit());
-        assertEquals(heap / 3, resources.getSnapshotQuotaBytes());
+        assertEquals((long) (heap * 0.4), resources.getSnapshotQuotaBytes());
         config.setProperty("cdc.snapshot.reader.memory.ratio", "0.375");
         resources = new CdcResourceManager(heap, config);
         assertEquals(heap / 4, resources.getSinkByteLimit());
@@ -114,13 +114,16 @@ class CdcResourceManagerTest {
                 IllegalArgumentException.class, () -> new CdcResourceManager(4096 * MIB, config));
     }
 
-    @Test
-    void fourGiBHeapSharesAllThreeSlotsAcrossSnapshots() {
-        CdcResourceManager resources = new CdcResourceManager(4096 * MIB, new Properties());
+    @ParameterizedTest
+    @CsvSource({"256,1", "4096,4", "8192,8", "16384,17", "32768,34"})
+    void defaultReaderSlotsAreSharedAcrossSnapshots(long heapMiB, int expectedSlots) {
+        long heap = heapMiB * MIB;
+        CdcResourceManager resources = new CdcResourceManager(heap, new Properties());
+        assertEquals(heap / 3, resources.getSinkByteLimit());
         try (var first = resources.newSnapshotQuota("first");
                 var next = resources.newSnapshotQuota("next")) {
             assertEquals(0, first.tryAcquireReaderSlots(0));
-            assertEquals(3, first.tryAcquireReaderSlots(16));
+            assertEquals(expectedSlots, first.tryAcquireReaderSlots(expectedSlots + 1));
             assertEquals(0, next.tryAcquireReaderSlots(1));
             first.close();
             assertEquals(1, next.tryAcquireReaderSlots(1));
