@@ -1199,12 +1199,15 @@ public class FrontendServiceImplTest {
             Assert.assertEquals(TStatusCode.ANALYSIS_ERROR, badToken.getStatus().getStatusCode());
             Assert.assertTrue(badToken.getStatus().getErrorMsgs().get(0).contains("Invalid token"));
 
+            // The authorized request resolves its workload group before looking up the table.
+            Env.getCurrentEnv().getWorkloadGroupMgr().checkWorkloadGroup();
             TStreamLoadPutResult authorized = impl.streamLoadPut(
                     groupCommitStreamLoadRequest("root", ROOT_PASSWORD, "missing_table"));
             TStatusCode authorizedStatus = authorized.getStatus().getStatusCode();
             Assert.assertTrue("authorized request should reach the missing-table check, but got " + authorizedStatus,
                     authorizedStatus == TStatusCode.NOT_FOUND || authorizedStatus == TStatusCode.ANALYSIS_ERROR);
-            Assert.assertTrue(authorized.getStatus().getErrorMsgs().get(0).contains("missing_table"));
+            String authorizedError = authorized.getStatus().getErrorMsgs().get(0);
+            Assert.assertTrue(authorizedError, authorizedError.contains("missing_table"));
         } finally {
             connectContext.setThreadLocalInfo();
             executeCommand("DROP USER IF EXISTS " + noLoadUser);
