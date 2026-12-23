@@ -11513,6 +11513,51 @@ TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEquali
     }
 }
 
+TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncryptedDeletes) {
+    for (const bool filters_ready : {true, false}) {
+        SCOPED_TRACE(filters_ready);
+        ShardedKVCache cache(1);
+        auto split = encrypted_avro_split(4, &cache);
+        split.all_runtime_filters_applied = filters_ready;
+        auto params = encrypted_avro_scan_params();
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO_ENCRYPTED);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_count");
+        const std::vector<ColumnDefinition> columns {
+                make_table_column(2, "payload", std::make_shared<DataTypeString>())};
+        iceberg::IcebergTableReader reader;
+        ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                 .conjuncts = {},
+                                 .format = FileFormat::AVRO,
+                                 .scan_params = &params,
+                                 .io_ctx = std::make_shared<io::IOContext>(),
+                                 .runtime_state = &state,
+                                 .scanner_profile = &profile,
+                                 .push_down_agg_type = TPushAggOp::NONE,
+                                 .push_down_count_columns = std::vector<GlobalIndex> {},
+                                 .count_star_projection_only = true})
+                            .ok());
+        const auto prepared = reader.prepare_split(split);
+        ASSERT_TRUE(prepared.ok()) << prepared;
+        EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+        bool eof = false;
+        size_t rows = 0;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            const auto status = reader.get_block(&block, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            rows += block.rows();
+            for (size_t i = 0; i < block.rows(); ++i) {
+                const auto& payload = block.get_by_position(0).column;
+                const auto size = payload->is_null_at(i) ? 0 : payload->get_data_at(i).size;
+                EXPECT_EQ(size, filters_ready ? 0 : 384 * 1024);
+            }
+        }
+        EXPECT_EQ(rows, 2);
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
 TEST(IcebergAvroEncryptionTest, WrongIndependentKeysCannotReuseDeleteCacheOrMetadataCount) {
     ShardedKVCache cache(1);
     auto split = encrypted_avro_split(7, &cache);

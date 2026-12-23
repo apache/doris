@@ -31,6 +31,8 @@ import org.apache.doris.thrift.TFileType;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
@@ -143,22 +145,26 @@ public class PluginDrivenScanNodePushdownFactsTest {
         Assertions.assertNull(parquetIdentity(Map.of("location.hadoop.setting", "hdfs"), Map.of()));
     }
 
-    @Test
-    public void nativeConnectorParamsPublishBothTransportsBeforeTheFirstRange() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = TFileFormatType.class, names = {"FORMAT_AVRO", "FORMAT_PARQUET_PME",
+            "FORMAT_AVRO_ENCRYPTED", "FORMAT_ORC_ENCRYPTED_DELETES"})
+    public void nativeConnectorParamsPublishBothTransportsBeforeTheFirstRange(TFileFormatType format)
+            throws Exception {
         for (TFileType first : List.of(TFileType.FILE_HDFS, TFileType.FILE_S3)) {
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
-            PluginDrivenScanNode node = nativeNode(provider, TFileFormatType.FORMAT_AVRO, Map.of());
-            Map<String, String> storage = Map.of("storage.setting", "object-store", "hadoop.setting", "hdfs");
+            PluginDrivenScanNode node = nativeNode(provider, format, Map.of());
+            Map<String, String> storage = Map.of("storage.setting", "object-store", "dfs.nameservices", "warehouse");
             Mockito.doAnswer(invocation -> {
                 TFileScanRangeParams params = invocation.getArgument(0);
                 params.putToProperties("reader.setting", "schema");
                 return null;
             }).when(provider).populateScanLevelParams(Mockito.any(), Mockito.any());
             node.prepareScanRangeParams(storage);
+            Assertions.assertTrue(node.params.isSetHdfsParams());
             Assertions.assertEquals("object-store", node.params.getProperties().get("storage.setting"));
             Assertions.assertEquals("schema", node.params.getProperties().get("reader.setting"));
             Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
-                    .anyMatch(conf -> "hadoop.setting".equals(conf.getKey()) && "hdfs".equals(conf.getValue())));
+                    .anyMatch(conf -> "dfs.nameservices".equals(conf.getKey()) && "warehouse".equals(conf.getValue())));
             Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
                     .noneMatch(conf -> "reader.setting".equals(conf.getKey())));
             Map<String, String> publishedProperties = Map.copyOf(node.params.getProperties());

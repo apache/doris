@@ -1371,10 +1371,12 @@ class CapturingEncryptionInitReader final : public format::NativeTableReader {
 public:
     Status init(format::TableReadOptions&& options) override {
         aggregate = options.push_down_agg_type;
+        projection_only = options.count_star_projection_only;
         return Status::OK();
     }
 
     TPushAggOp::type aggregate = TPushAggOp::type::NONE;
+    bool projection_only = false;
 };
 
 TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeScan) {
@@ -1398,7 +1400,7 @@ TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeSca
     FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
     parent._push_down_agg_type = TPushAggOp::type::COUNT;
     FileScanLocalState local_state(&state, &parent);
-    for (int marker : {0, 1, 2, 3, 4}) {
+    auto check = [&](int marker, bool projection_only) {
         const auto encrypted = marker >= 3 ? TFileFormatType::FORMAT_AVRO_ENCRYPTED
                                            : TFileFormatType::FORMAT_PARQUET_PME;
         TFileScanRangeParams params;
@@ -1408,6 +1410,7 @@ TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeSca
         auto* captured = reader.get();
         FileScannerV2 scanner(&state, &profile, std::move(reader));
         scanner._params = &params;
+        scanner._slot_id_to_global_index.emplace(1, format::GlobalIndex(0));
         scanner._local_state = &local_state;
         const auto range = range_with_format("iceberg", (marker == 2 || marker == 4)
                                                                 ? encrypted
@@ -1415,7 +1418,20 @@ TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeSca
         ASSERT_TRUE(scanner._init_table_reader(range).ok());
         EXPECT_EQ(marker == 0 ? TPushAggOp::type::COUNT : TPushAggOp::type::NONE,
                   captured->aggregate);
+        EXPECT_EQ(projection_only, captured->projection_only);
+    };
+    for (int marker : {0, 1, 2, 3, 4}) {
+        SCOPED_TRACE(marker);
+        parent._push_down_count_slot_ids.reset();
+        ASSERT_NO_FATAL_FAILURE(check(marker, false));
+        parent._push_down_count_slot_ids = std::vector<int32_t> {};
+        ASSERT_NO_FATAL_FAILURE(check(marker, marker != 0));
     }
+    parent._push_down_count_slot_ids = std::vector<int32_t> {1};
+    ASSERT_NO_FATAL_FAILURE(check(3, false));
+    parent._push_down_agg_type = TPushAggOp::NONE;
+    parent._push_down_count_slot_ids = std::vector<int32_t> {};
+    ASSERT_NO_FATAL_FAILURE(check(3, false));
 }
 
 class ErrorContextTableReader final : public format::NativeTableReader {
