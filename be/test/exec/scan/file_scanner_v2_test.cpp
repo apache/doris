@@ -1108,6 +1108,44 @@ TEST_F(AvroLoadSourceTest, ReorderedStructRetainsBytesAndIndependentAliases) {
               R"({"blob":0xAB00, "n":42})");
 }
 
+TEST_F(AvroLoadSourceTest, ReorderedStructKeepsLastMapValueWithoutChangingRawAlias) {
+    const auto path = (temp.path() / "reorder_map.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
+        {"name":"m","type":{"type":"map","values":"int"}},{"name":"blob","type":"bytes"}]}},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericRecord>();
+        auto& entries = record.fieldAt(0).value<::avro::GenericMap>().value();
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {1}));
+        entries.emplace_back("k", ::avro::GenericDatum(int32_t {2}));
+        record.fieldAt(1).value<std::vector<uint8_t>>() = {0xab, 0};
+        writer.write(datum);
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto map = make_nullable(
+            std::make_shared<DataTypeMap>(text, make_nullable(std::make_shared<DataTypeInt32>())));
+    const auto type = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {text, map}, Strings {"blob", "m"}));
+    Block output;
+    const auto status =
+            read_load_destinations(path, {type, text}, {.raw_source_position = 1}, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto fields = (*output.get_by_position(0).column)[0].get<TYPE_STRUCT>();
+    EXPECT_EQ(fields[0].get<TYPE_STRING>(), std::string("\xab\0", 2));
+    const auto entries = fields[1].get<TYPE_MAP>();
+    ASSERT_EQ(entries[0].get<TYPE_ARRAY>().size(), 1);
+    EXPECT_EQ(entries[0].get<TYPE_ARRAY>()[0].get<TYPE_STRING>(), "k");
+    EXPECT_EQ(entries[1].get<TYPE_ARRAY>()[0].get<TYPE_INT>(), 2);
+    EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(),
+              R"({"m":{"k":1, "k":2}, "blob":0xAB00})");
+}
+
 TEST_F(AvroLoadSourceTest, ReorderStructUnderArrayAndMapPreservesOffsets) {
     const auto path = (temp.path() / "containers.avro").string();
     const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",

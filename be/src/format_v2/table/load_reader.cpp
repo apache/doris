@@ -52,6 +52,15 @@ struct LoadProjection {
     DataTypePtr type;
     std::vector<LoadProjection> children;
 
+    bool reorders_fields() const {
+        for (size_t i = 0; i < children.size(); ++i) {
+            if (children[i].index != i || children[i].reorders_fields()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     ColumnPtr apply(const ColumnPtr& input) const {
         if (!type) {
             return input;
@@ -73,8 +82,13 @@ struct LoadProjection {
         }
         case TYPE_MAP: {
             const auto& map = assert_cast<const ColumnMap&>(input);
-            return ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
-                                     map.get_offsets_ptr());
+            // The text cast kept the last value of each key, while a typed cast can pass
+            // through an unchanged MAP. Normalize a separate wrapper to preserve other aliases.
+            auto projected =
+                    ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
+                                      map.get_offsets_ptr());
+            THROW_IF_ERROR(projected->deduplicate_keys());
+            return projected;
         }
         default: {
             const auto& record = assert_cast<const ColumnStruct&>(input);
@@ -137,10 +151,11 @@ bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProject
             !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
             return false;
         }
-        if (value.type) {
-            plan.type = std::make_shared<DataTypeMap>(a.get_key_type(), value.type);
-            plan.children.push_back(std::move(value));
-        }
+        // A permutation elsewhere in this record also bypasses the recursive text cast.
+        // Retain paths to unchanged maps so the projected view can normalize their keys.
+        plan.type =
+                value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
+        plan.children.push_back(std::move(value));
         break;
     }
     case TYPE_STRUCT:
@@ -497,7 +512,7 @@ struct LoadTableReader::AvroLoadState {
                 source.typed = true;
                 Binding binding {
                         .view = View::TYPED, .source = position, .argument_depth = node + 1};
-                if (plan.type) {
+                if (plan.type && plan.reorders_fields()) {
                     plan.index = position;
                     binding.projection = projections.size();
                     projections.push_back(std::move(plan));
