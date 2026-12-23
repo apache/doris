@@ -22,6 +22,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -55,6 +56,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
@@ -1067,6 +1070,111 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertTrue(matchedRightKey,
                 "embedded hidden key _ID_COL__ should prefer exact match r.ID over l.id: "
                         + join.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testFullKeysProjectedAliasLineageResolvesThroughNormalization() {
+        LogicalOlapScan leftScan = buildScanForTable(1L, "l");
+        LogicalOlapScan rightScan = buildScanForTable(2L, "r");
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftId, rightScan.getOutput().get(0))),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId, rightName),
+                ImmutableList.of(leftId, rightName, countAlias),
+                true, Optional.empty(), joinInput);
+
+        // Project l.id AS left_key, r.name AS ID, cnt: "ID" shares leftId's folded name but originates from rightName.
+        Alias leftKeyAlias = new Alias(leftId, "left_key");
+        Alias rightAsIdAlias = new Alias(rightName, "ID");
+        LogicalProject<LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>>> project = new LogicalProject<>(
+                ImmutableList.of(leftKeyAlias, rightAsIdAlias, countAlias.toSlot()), agg);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(project.getOutput()), project);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setUseFullKeys(true);
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalizedSink = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
+        Plan normalizedRoot = normalizedSink.child(0);
+        MTMV mtmv = buildMtmvFromPlan(normalizedRoot.getOutput());
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedRoot, rewriteResult,
+                IvmRewriteContext.incremental(mtmv), connectContext);
+        LogicalJoin<?, ?> applyJoin = (LogicalJoin<?, ?>) rewritten.collectFirst(LogicalJoin.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing apply join"));
+        LogicalProject<?> deltaTop = (LogicalProject<?>) applyJoin.right();
+        Slot deltaLeftId = deltaTop.getOutput().get(1);
+        Slot deltaRightName = deltaTop.getOutput().get(2);
+
+        boolean idPairedWithRightName = applyJoin.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .map(NullSafeEqual.class::cast)
+                .anyMatch(eq -> eq.left() instanceof Slot && eq.right() instanceof Slot
+                        && "ID".equals(((Slot) eq.left()).getName())
+                        && ((Slot) eq.right()).getExprId().equals(deltaRightName.getExprId()));
+        boolean idPairedWithLeftId = applyJoin.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .map(NullSafeEqual.class::cast)
+                .anyMatch(eq -> eq.left() instanceof Slot && eq.right() instanceof Slot
+                        && "ID".equals(((Slot) eq.left()).getName())
+                        && ((Slot) eq.right()).getExprId().equals(deltaLeftId.getExprId()));
+        Assertions.assertTrue(idPairedWithRightName,
+                "projected alias ID must join to its originating delta group key r.name: "
+                        + applyJoin.getHashJoinConjuncts());
+        Assertions.assertFalse(idPairedWithLeftId,
+                "projected alias ID must not cross-bind to l.id: " + applyJoin.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testFullKeysSkipsIdentityConjunctWhenMvKeyTypeDiffersFromDeltaKey() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(nameSlot),
+                ImmutableList.of(nameSlot, countAlias),
+                true, Optional.empty(), scan);
+
+        Alias labelAlias = new Alias(nameSlot, "label");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> project = new LogicalProject<>(
+                ImmutableList.of(labelAlias, countAlias.toSlot()), agg);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(project.getOutput()), project);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setUseFullKeys(true);
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalizedSink = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
+        Plan normalizedRoot = normalizedSink.child(0);
+
+        // Simulate MV storing STRING key column "label" as narrower VARCHAR(65533).
+        List<Slot> narrowedMvSlots = normalizedRoot.getOutput().stream()
+                .map(slot -> "label".equals(slot.getName())
+                        ? new SlotReference(slot.getExprId(), slot.getName(),
+                                VarcharType.createVarcharType(65533), slot.nullable(), slot.getQualifier())
+                        : slot)
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(narrowedMvSlots);
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedRoot, rewriteResult,
+                IvmRewriteContext.incremental(mtmv), connectContext);
+        LogicalJoin<?, ?> applyJoin = (LogicalJoin<?, ?>) rewritten.collectFirst(LogicalJoin.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing apply join"));
+        long nonRowIdConjuncts = applyJoin.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .filter(condition -> !condition.toSql().contains(Column.IVM_ROW_ID_COL))
+                .count();
+        Assertions.assertEquals(0L, nonRowIdConjuncts,
+                "narrowed MV key type must skip identity conjunct and rely on row-id: "
+                        + applyJoin.getHashJoinConjuncts());
     }
 
     private static final class AggRewriteResult {

@@ -433,7 +433,11 @@ class IvmAggDeltaHandler {
                     continue;
                 }
                 Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
-                if (deltaKey == null) {
+                if (deltaKey == null || !mvKey.getDataType().equals(deltaKey.getDataType())) {
+                    // Skip the extra identity predicate when the MV stores the key under a
+                    // narrower/coerced type (for example STRING stored as VARCHAR(65533), which
+                    // can truncate long values on insert while row-id is computed from the full
+                    // value); the row-id conjunct still matches the group.
                     continue;
                 }
                 conjuncts.add(new NullSafeEqual(mvKey, deltaKey));

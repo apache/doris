@@ -50,13 +50,13 @@ import org.apache.doris.nereids.types.DataType;
 import com.google.common.collect.ImmutableList;
 
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -70,24 +70,25 @@ public class IvmDeltaRewriteHelper {
 
     /**
      * Lookup index over a list of slots: prefers exact name match and falls back to a unique
-     * case-insensitive match, matching Doris's case-insensitive column-name semantics.
+     * case-insensitive match using {@link String#CASE_INSENSITIVE_ORDER}, matching Doris's
+     * catalog column-name equivalence without Unicode length-expanding folds.
      */
     public static final class SlotNameIndex {
         private final Map<String, Slot> exactByName = new LinkedHashMap<>();
-        private final Map<String, Slot> foldedByName = new HashMap<>();
-        private final Set<String> ambiguousFoldedNames = new HashSet<>();
+        private final Map<String, Slot> caseInsensitiveByName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        private final Set<String> ambiguousNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
 
         private SlotNameIndex(List<Slot> slots) {
             for (Slot slot : slots) {
-                exactByName.putIfAbsent(slot.getName(), slot);
-                String folded = foldSlotName(slot.getName());
-                if (ambiguousFoldedNames.contains(folded)) {
+                String slotName = slot.getName();
+                exactByName.putIfAbsent(slotName, slot);
+                if (ambiguousNames.contains(slotName)) {
                     continue;
                 }
-                Slot existing = foldedByName.putIfAbsent(folded, slot);
+                Slot existing = caseInsensitiveByName.putIfAbsent(slotName, slot);
                 if (existing != null) {
-                    foldedByName.remove(folded);
-                    ambiguousFoldedNames.add(folded);
+                    caseInsensitiveByName.remove(slotName);
+                    ambiguousNames.add(slotName);
                 }
             }
         }
@@ -97,16 +98,12 @@ public class IvmDeltaRewriteHelper {
             if (exact != null) {
                 return exact;
             }
-            return foldedByName.get(foldSlotName(name));
+            return caseInsensitiveByName.get(name);
         }
 
         public Set<String> exactNames() {
             return exactByName.keySet();
         }
-    }
-
-    private static String foldSlotName(String name) {
-        return name.toUpperCase(Locale.ROOT).toLowerCase(Locale.ROOT);
     }
 
     public Slot findSlotByName(List<Slot> slots, String name) {
@@ -119,14 +116,13 @@ public class IvmDeltaRewriteHelper {
     }
 
     Slot findSlotByNameOrNull(List<Slot> slots, String name) {
-        String targetFolded = foldSlotName(name);
         Slot caseInsensitiveMatch = null;
         boolean ambiguous = false;
         for (Slot slot : slots) {
             if (name.equals(slot.getName())) {
                 return slot;
             }
-            if (targetFolded.equals(foldSlotName(slot.getName()))) {
+            if (String.CASE_INSENSITIVE_ORDER.compare(name, slot.getName()) == 0) {
                 if (caseInsensitiveMatch == null) {
                     caseInsensitiveMatch = slot;
                 } else {
@@ -287,7 +283,7 @@ public class IvmDeltaRewriteHelper {
         for (int i = 0; i < outputs.size(); i++) {
             String expected = columnNames.get(i);
             String actual = outputs.get(i).getName();
-            if (!expected.equals(actual) && foldSlotName(expected).equals(foldSlotName(actual))) {
+            if (!expected.equals(actual) && String.CASE_INSENSITIVE_ORDER.compare(expected, actual) == 0) {
                 needsRename = true;
                 break;
             }

@@ -523,19 +523,23 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     }
 
     /**
-     * Materializes an unprojected identity key under a unique hidden key column name. The
-     * same helper is used by the project layer (where refresh and CREATE plans first drop a
-     * key) and by the sink (direct-child fallback), so both paths agree on hidden names.
-     *
-     * <p>Note: the returned alias owns a fresh ExprId, so a later delta rewrite cannot match
-     * the hidden column to the original key slot by identity; it resolves it through the
-     * hidden column name (see the agg handler's sanitized-name fallback).
+     * Records the originating group/key slot behind a derived alias or hidden key carrier so
+     * downstream aggregate apply joins can resolve it by slot identity before name fallback.
      */
     private void recordIdentityKeySource(ExprId derivedExprId, Slot parentKey) {
         Slot origin = identityKeySources.getOrDefault(parentKey.getExprId(), parentKey);
         identityKeySources.put(derivedExprId, origin);
     }
 
+    /**
+     * Materializes an unprojected identity key under a unique hidden key column name. The
+     * same helper is used by the project layer (where refresh and CREATE plans first drop a
+     * key) and by the sink (direct-child fallback), so both paths agree on hidden names.
+     *
+     * <p>Note: the returned alias owns a fresh ExprId; callers record its originating key via
+     * {@link #recordIdentityKeySource} so downstream delta rewrites resolve it by slot identity
+     * first and fall back to the sanitized embedded hidden column name only for legacy callers.
+     */
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
                 + IvmUtil.sanitizeIvmKeyName(keySlot.getName()) + "_COL__";

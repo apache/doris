@@ -188,6 +188,39 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testFindSlotByName_unicodeSharpSDoesNotCollideWithSs() {
+        Slot capitalSharpS = new SlotReference("ẞ", IntegerType.INSTANCE, true);
+        Slot doubleS = new SlotReference("ss", IntegerType.INSTANCE, true);
+        List<Slot> slots = ImmutableList.of(capitalSharpS, doubleS);
+
+        // Catalog equivalence (String.CASE_INSENSITIVE_ORDER / equalsIgnoreCase) maps ß to ẞ, not ss.
+        IvmDeltaRewriteHelper.SlotNameIndex index = helper.indexOutputsByName(slots);
+        Assertions.assertSame(capitalSharpS, helper.findSlotByName(slots, "ß"));
+        Assertions.assertSame(capitalSharpS, index.get("ß"));
+        Assertions.assertSame(doubleS, helper.findSlotByName(slots, "ss"));
+        Assertions.assertSame(doubleS, index.get("ss"));
+
+        Slot rowIdSlot = new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, true);
+        Slot dmlFactorSlot = new SlotReference(Column.IVM_DML_FACTOR_COL, TinyIntType.INSTANCE, false);
+        Slot seqSlot = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(205),
+                ImmutableList.of(capitalSharpS, doubleS, rowIdSlot, dmlFactorSlot, seqSlot));
+        IvmDeltaRewriteResult result = new IvmDeltaRewriteResult(deltaPlan, dmlFactorSlot, seqSlot, 1);
+
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getInsertedColumnNames())
+                .thenReturn(ImmutableList.of("ß", "ss", Column.IVM_ROW_ID_COL));
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(mtmv, newConnectContext(), null, false);
+
+        LogicalProject<?> finalized = (LogicalProject<?>) helper.finalizeQuery(
+                Pair.of(deltaPlan, ImmutableList.of()), result, ctx);
+        Alias sharpSAlias = (Alias) finalized.getProjects().get(0);
+        Assertions.assertEquals("ß", sharpSAlias.getName());
+        Assertions.assertEquals(capitalSharpS.getExprId(), ((Slot) sharpSAlias.child()).getExprId());
+        Assertions.assertEquals(doubleS.getExprId(), finalized.getProjects().get(1).getExprId());
+    }
+
+    @Test
     void testRebindSinkOutputsCaseInsensitive() {
         Slot childId = new SlotReference("id", IntegerType.INSTANCE, true);
         Slot childGrp = new SlotReference("grpkey", IntegerType.INSTANCE, true);
