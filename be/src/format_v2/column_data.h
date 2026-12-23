@@ -304,6 +304,8 @@ struct ColumnDefinition {
     bool is_synthesized = false;
     // File-local column kind. For table/global columns this remains DATA_COLUMN.
     ColumnType column_type = ColumnType::DATA_COLUMN;
+    // A static consumer of a filter-only slot. Output and mandatory columns have no such marker.
+    int32_t filter_conjunct_id = -1;
 
     bool has_identifier() const { return !identifier.is_null(); }
     bool has_identifier_field_id() const { return identifier.get_type() == TYPE_INT; }

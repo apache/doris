@@ -296,6 +296,9 @@ struct TFileScanSlotInfo {
     // Populated by FE from Column.getDefaultValue() or NULL literal.
     // This replaces the separate default_value_of_src_slot map in TFileScanRangeParams.
     4: optional Exprs.TExpr default_value_expr;
+    // One static consumer of a filter-only slot. Omitting the slot requires a proof for this
+    // consumer and no surviving consumer on the split.
+    5: optional i32 filter_conjunct_id;
 }
 
 // descirbe how to read file
@@ -1063,6 +1066,8 @@ struct TFileRangeDesc {
     16: optional bool file_cache_admission;
     // Target size for coalescing physical children; absent/nonpositive does not disable refinement.
     17: optional i64 target_split_size;
+    // Sorted static conjunct ids proven TRUE for every row in this file by its partition spec.
+    18: optional list<i32> partition_enforced_conjunct_ids;
 }
 
 struct TSplitSource {

@@ -24,6 +24,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TableScanParams;
@@ -105,6 +106,7 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
+import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -121,6 +123,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -214,6 +217,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     private Map<String, String> scanNodeProperties;
     // Maps filtered conjunct indices (after CAST removal) back to original conjunct indices
     private List<Integer> filteredToOriginalIndex;
+    private Set<SlotId> filterOnlySlots = Collections.emptySet();
+    private Set<SlotId> partitionFilterInputs;
+    // Frozen before split dispatch. The connector numbers only the predicates it received.
+    private Map<Expr, Integer> partitionFilterIds;
+    private Set<Integer> commonPartitionFilters = Collections.emptySet();
 
     // Memoized resolveScanProvider() result, keyed on currentHandle identity. See resolveScanProvider().
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
@@ -2042,6 +2050,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                         () -> scanProvider.planScan(connectorSession, request))),
                 () -> collectAndAppendConnectorScanProfiles(scanProvider));
 
+        // Only eager planning has the complete range list. A streaming prefix cannot prove a scan-wide filter.
+        if (remainingFilter.isPresent() && !ranges.isEmpty()) {
+            onPluginClassLoader(scanProvider, () -> {
+                if (scanProvider.supportsPartitionEnforcedFilters()) {
+                    trackPartitionFilters(ranges, remainingFilter.get());
+                }
+                return null;
+            });
+        }
+
         if (variantCompatibilityDeferred) {
             checkVariantBackendCompatibility(
                     plannedScanDecodesVariant(projectsComputeVariant(desc), countPushdown, ranges),
@@ -2433,7 +2451,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // The pre-pin streaming estimate is only a scheduling hint; the source reads the pinned handle.
         pinMvccSnapshot();
         pinRewriteFileScope();
-        queryFinishCleanup.bind(resolveScanProvider());
+        ConnectorScanPlanProvider provider = resolveScanProvider();
+        queryFinishCleanup.bind(provider);
+        if (remainingFilter.isPresent() && onPluginClassLoader(provider, provider::supportsPartitionEnforcedFilters)) {
+            indexPartitionFilters(remainingFilter.get());
+        }
         // Streaming sources enforce the same file-format admission as eager planning.
         return ConnectorScanRequest.builder(currentHandle, columns).filter(remainingFilter)
                 .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
@@ -2749,24 +2771,66 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         PluginDrivenSplit pluginSplit = (PluginDrivenSplit) split;
         ConnectorScanRange scanRange = pluginSplit.getConnectorScanRange();
 
-        TTableFormatFileDesc tableFormatFileDesc = new TTableFormatFileDesc();
-        tableFormatFileDesc.setTableFormatType(scanRange.getTableFormatType());
+        // Split producers restore their TCCL before range conversion; pin every range callback here
+        // so eager and batch conversion cannot resolve plugin helpers from the engine loader.
+        onPluginClassLoader(resolveScanProvider(), () -> {
+            TTableFormatFileDesc tableFormatFileDesc = new TTableFormatFileDesc();
+            tableFormatFileDesc.setTableFormatType(scanRange.getTableFormatType());
 
-        // Delegate format-specific Thrift construction to the connector SPI
-        scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
-            // Shared protection fences late encrypted files without changing a range's physical reader.
-            params.setFormatType(rangeDesc.getFormatType());
-        }
-        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET
-                || rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
-            // Mixed JNI/native scans must retain the Parquet contract after subsequent non-Parquet ranges.
-            params.setContainsNativeParquet(true);
-        }
+            // Delegate format-specific Thrift construction to the connector SPI
+            scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
+            if (partitionFilterIds != null) {
+                List<Integer> enforced = scanRange.getPartitionEnforcedConjuncts().stream()
+                        .filter(id -> !commonPartitionFilters.contains(id)).sorted().collect(Collectors.toList());
+                if (!enforced.isEmpty()) {
+                    rangeDesc.setPartitionEnforcedConjunctIds(enforced);
+                }
+            }
+            if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
+                // Shared protection fences late encrypted files without changing a range's physical reader.
+                params.setFormatType(rangeDesc.getFormatType());
+            }
+            if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET
+                    || rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
+                // Mixed JNI/native scans must retain the Parquet contract after subsequent non-Parquet ranges.
+                params.setContainsNativeParquet(true);
+            }
 
-        rangeDesc.setTableFormatParams(tableFormatFileDesc);
+            rangeDesc.setTableFormatParams(tableFormatFileDesc);
+            return null;
+        });
     }
 
+    @Override
+    protected void toThrift(TPlanNode planNode) {
+        super.toThrift(planNode);
+        if (partitionFilterIds == null) {
+            return;
+        }
+        Map<Integer, Integer> filterInputs = new HashMap<>();
+        for (int i = 0; i < planNode.getConjunctsSize(); i++) {
+            Expr predicate = conjuncts.get(i);
+            Integer id = partitionFilterIds.get(predicate);
+            if (id == null) {
+                continue;
+            }
+            planNode.getConjuncts().get(i).setFileScanConjunctId(id);
+            // One consumer must actually be proved on the split. BE checks all remaining consumers.
+            for (SlotRef ref : predicate.getInputSlotRef()) {
+                if (filterOnlySlots.contains(ref.getSlotId())) {
+                    filterInputs.putIfAbsent(ref.getSlotId().asInt(), id);
+                }
+            }
+        }
+        if (!filterInputs.isEmpty() && !useTopnFilter() && pushDownAggNoGroupingOp == TPushAggOp.NONE) {
+            params.getRequiredSlots().forEach(slot -> {
+                Integer id = filterInputs.get(slot.getSlotId());
+                if (id != null) {
+                    slot.setFilterConjunctId(id);
+                }
+            });
+        }
+    }
 
     @Override
     protected boolean isFileCacheAdmissionApplicable() {
@@ -2835,6 +2899,50 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         props.put(ScanNodePropertyKeys.SYNTHETIC_COUNT_STAR_ONLY, String.valueOf(countStarOnly));
     }
 
+    public void setFilterOnlySlots(Set<SlotId> slots) {
+        filterOnlySlots = slots;
+    }
+
+    void indexPartitionFilters(ConnectorExpression filter) {
+        int count = filteredToOriginalIndex == null ? conjuncts.size() : filteredToOriginalIndex.size();
+        // A single compound root can also convert to AND. Its children have no independent scan IDs.
+        if (count == 1 && filter instanceof ConnectorAnd) {
+            return;
+        }
+        Map<Expr, Integer> ids = new IdentityHashMap<>();
+        for (int i = 0; i < count; i++) {
+            ids.put(conjuncts.get(filteredToOriginalIndex == null ? i : filteredToOriginalIndex.get(i)), i);
+        }
+        partitionFilterIds = ids;
+    }
+
+    void trackPartitionFilters(List<ConnectorScanRange> ranges, ConnectorExpression filter) {
+        indexPartitionFilters(filter);
+        if (partitionFilterIds == null) {
+            return;
+        }
+        Set<Integer> common = new HashSet<>(ranges.get(0).getPartitionEnforcedConjuncts());
+        for (int i = 1; i < ranges.size() && !common.isEmpty(); i++) {
+            common.retainAll(ranges.get(i).getPartitionEnforcedConjuncts());
+        }
+        if (common.isEmpty()) {
+            return;
+        }
+        commonPartitionFilters = common;
+        int count = filteredToOriginalIndex == null ? conjuncts.size() : filteredToOriginalIndex.size();
+        ScanNodePropertiesResult properties = getOrLoadPropertiesResult();
+        Set<Integer> residuals = new HashSet<>();
+        partitionFilterInputs = new HashSet<>();
+        for (int i = 0; i < count; i++) {
+            if (common.contains(i)) {
+                int original = filteredToOriginalIndex == null ? i : filteredToOriginalIndex.get(i);
+                Expr.extractSlots(conjuncts.get(original), partitionFilterInputs);
+            } else if (!properties.hasConjunctTracking() || properties.getNotPushedConjunctIndices().contains(i)) {
+                residuals.add(i);
+            }
+        }
+        cachedPropertiesResult = ScanNodePropertiesResult.withPushdownTracking(properties.getProperties(), residuals);
+    }
 
     /**
      * Prunes pushed-down conjuncts using the structured result from
@@ -2849,6 +2957,19 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      */
     private void pruneConjunctsFromNodeProperties() {
         List<Expr> remaining = remainingConjunctsFromNodeProperties();
+        if (partitionFilterInputs != null && !filterOnlySlots.isEmpty()
+                && runtimeFilters.isEmpty() && !useTopnFilter()
+                && pushDownAggNoGroupingOp == TPushAggOp.NONE && !hasTopnLazyMaterializeSlot(desc.getSlots())) {
+            Set<SlotId> unused = partitionFilterInputs;
+            unused.retainAll(filterOnlySlots);
+            Set<SlotId> referenced = new HashSet<>();
+            remaining.forEach(expr -> Expr.extractSlots(expr, referenced));
+            unused.removeAll(referenced);
+            // Keep a physical driver for constant projections. updateRequiredSlots follows immediately.
+            if (desc.getSlots().stream().anyMatch(slot -> !unused.contains(slot.getId()))) {
+                desc.getSlots().removeIf(slot -> unused.contains(slot.getId()));
+            }
+        }
         conjuncts.clear();
         conjuncts.addAll(remaining);
     }

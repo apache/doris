@@ -469,8 +469,15 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
 }
 
 Status FileScannerV2::_filter_output_block(Block* block) {
-    return _append_current_file_path(_contextualize_output_filter_status(
-            Scanner::_filter_output_block(block), _get_current_format_type()));
+    if (!_split_conjuncts) {
+        return _append_current_file_path(_contextualize_output_filter_status(
+                Scanner::_filter_output_block(block), _get_current_format_type()));
+    }
+    const auto old_rows = block->rows();
+    auto status = VExprContext::filter_block(*_split_conjuncts, block, block->columns());
+    _counter.num_rows_unselected += old_rows - block->rows();
+    return _append_current_file_path(
+            _contextualize_output_filter_status(std::move(status), _get_current_format_type()));
 }
 
 bool FileScannerV2::_can_merge_padding_blocks(const Block& /*left*/, const Block& /*right*/) const {
@@ -979,6 +986,9 @@ Status FileScannerV2::_build_projected_columns(const format::ITableReader& table
         auto column = _build_table_column(it->second);
         column.is_synthesized =
                 slot_info.__isset.category && slot_info.category == TColumnCategory::SYNTHESIZED;
+        if (slot_info.__isset.filter_conjunct_id) {
+            column.filter_conjunct_id = slot_info.filter_conjunct_id;
+        }
         _has_variant_projection = _has_variant_projection || contains_variant_type(column.type);
         build_context.slot_desc = it->second;
         if (column.name.starts_with(BeConsts::GLOBAL_ROWID_COL)) {
@@ -1043,22 +1053,49 @@ format::ColumnDefinition FileScannerV2::_build_table_column(const SlotDescriptor
     return column;
 }
 
+void FileScannerV2::_refresh_split_conjuncts() {
+    const auto& ids = _current_range.partition_enforced_conjunct_ids;
+    if (_is_load || !_current_range.__isset.partition_enforced_conjunct_ids || ids.empty()) {
+        if (_split_conjuncts) {
+            _split_conjuncts.reset();
+            _predicate_snapshot.reset();
+        }
+        return;
+    }
+    // Rebuild from the full list on every split and RF refresh. A day partition may prove a
+    // bound that an older month partition still needs, even with the same number of predicates.
+    VExprContextSPtrs residuals;
+    residuals.reserve(_conjuncts.size());
+    for (const auto& conjunct : _conjuncts) {
+        const auto id = conjunct->file_scan_conjunct_id();
+        if (id < 0 || conjunct->root()->is_rf_wrapper() || conjunct->root()->is_topn_filter() ||
+            !std::ranges::binary_search(ids, id)) {
+            residuals.push_back(conjunct);
+        }
+    }
+    if (!_split_conjuncts || *_split_conjuncts != residuals) {
+        _split_conjuncts = std::move(residuals);
+        _predicate_snapshot.reset();
+    }
+}
+
 Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) {
     DORIS_CHECK(conjuncts != nullptr);
     conjuncts->clear();
+    _refresh_split_conjuncts();
     if (_is_load) {
         return Status::OK();
     }
-    conjuncts->reserve(_conjuncts.size());
-    for (const auto& conjunct : _conjuncts) {
+    const auto& active = _split_conjuncts ? *_split_conjuncts : _conjuncts;
+    conjuncts->reserve(active.size());
+    for (const auto& conjunct : active) {
         VExprSPtr root;
         RETURN_IF_ERROR(format::clone_table_expr_tree(conjunct->root(), &root));
         RETURN_IF_ERROR(rewrite_slot_refs_to_global_index(&root, _slot_id_to_global_index));
         conjuncts->push_back(VExprContext::create_shared(std::move(root)));
     }
-    // Ready RF payloads are immutable; only a new arrival replaces Scanner's conjunct set.
     // Keep one lazy key across source/physical splits, including transitions between formats.
-    if (_predicate_snapshot_rf_num != _applied_rf_num) {
+    if (!_predicate_snapshot || _predicate_snapshot_rf_num != _applied_rf_num) {
         _predicate_snapshot = std::make_shared<format::PredicateSnapshot>(*conjuncts);
         _predicate_snapshot_rf_num = _applied_rf_num;
     }

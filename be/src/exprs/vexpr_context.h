@@ -256,6 +256,9 @@ public:
 
     double execute_cost() const;
 
+    int32_t file_scan_conjunct_id() const { return _file_scan_conjunct_id; }
+    void set_file_scan_conjunct_id(int32_t id) { _file_scan_conjunct_id = id; }
+
     VExprSPtr root() { return _root; }
     void set_root(const VExprSPtr& expr) { _root = expr; }
     void set_index_context(std::shared_ptr<IndexExecContext> index_context) {
@@ -405,6 +408,8 @@ private:
 
     /// The expr tree this context is for.
     VExprSPtr _root;
+    // Only the whole predicate has a scan identity. A rewritten child cannot inherit its proof.
+    int32_t _file_scan_conjunct_id = -1;
 
     /// True if this context came from a Clone() call. Used to manage FunctionStateScope.
     bool _is_clone = false;

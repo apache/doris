@@ -223,6 +223,7 @@ Status VExprContext::clone(RuntimeState* state, VExprContextSPtr& new_ctx) {
     DCHECK(new_ctx.get() == nullptr);
 
     new_ctx = std::make_shared<VExprContext>(_root);
+    new_ctx->_file_scan_conjunct_id = _file_scan_conjunct_id;
     for (auto& _fn_context : _fn_contexts) {
         new_ctx->_fn_contexts.push_back(_fn_context->clone());
     }
