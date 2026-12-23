@@ -86,14 +86,9 @@ std::string delta_vector_prefix(size_t length) {
     return prefix;
 }
 
-Status delta_physical_rows(const TDeltaLakeDeleteTargetFile& source,
-                           const TFileScanRangeParams& params, RuntimeProfile* profile,
-                           io::IOContext* io_ctx, int64_t* count) {
-    if (source.__isset.num_records) {
-        *count = source.num_records;
-        return Status::OK();
-    }
-    // The hit count cannot distinguish a full deletion from a partial deletion.
+Status delta_footer_rows(const TDeltaLakeDeleteTargetFile& source,
+                         const TFileScanRangeParams& params, RuntimeProfile* profile,
+                         io::IOContext* io_ctx, int64_t* count) {
     io::FileSystemProperties properties {params.file_type, params.properties, params.hdfs_params,
                                          params.broker_addresses};
     io::FileDescription desc;
@@ -351,8 +346,10 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         const auto& path = current.key();
         auto& hits = current.mapped();
         const auto& source = _sink->delete_target_files.at(path);
-        int64_t count = 0;
-        RETURN_IF_ERROR(delta_physical_rows(source, params, _profile, &context.io_ctx, &count));
+        int64_t count = source.num_records;
+        if (!source.__isset.num_records) {
+            RETURN_IF_ERROR(delta_footer_rows(source, params, _profile, &context.io_ctx, &count));
+        }
         if (count <= 0 || hits.maximum() >= static_cast<uint64_t>(count)) {
             return Status::DataQualityError("Delta DELETE position outside {} rows in {}", count,
                                             path);
@@ -388,6 +385,18 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         report.__set_affected_rows(affected);
         const auto merged_count = affected + old_count;
         const int64_t survivors = count - merged_count;
+        // A low numRecords can turn a partial match into a whole-file removal. Only
+        // verify the footer when the log count would let us discard every remaining row.
+        if (survivors == 0 && source.__isset.num_records) {
+            int64_t physical_rows = 0;
+            RETURN_IF_ERROR(
+                    delta_footer_rows(source, params, _profile, &context.io_ctx, &physical_rows));
+            if (physical_rows != count) {
+                return Status::DataQualityError(
+                        "Delta DELETE numRecords {} differs from Parquet row count {} in {}", count,
+                        physical_rows, path);
+            }
+        }
         if (cow || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
             if (cow && (survivors > 0 || cdf)) {

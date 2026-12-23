@@ -215,18 +215,35 @@ TEST_F(VDeltaLakeDeleteWriterTest, MatchesSparkBytesAfterDiskAndInlineMergesWith
     EXPECT_TRUE(std::filesystem::exists(parquet));
 }
 
-TEST_F(VDeltaLakeDeleteWriterTest, FullRemovalCountsOnlyNewHitsAndDoesNotAllocateADv) {
+TEST_F(VDeltaLakeDeleteWriterTest, RejectsFalseFullRemovalWithPriorDeletes) {
     target("all", 3).__set_existing_deletion_vector(old());
     VDeltaLakeDeleteWriter writer(sink, exprs);
     ASSERT_TRUE(writer.open(&state, &profile).ok());
-    auto rows = input({{"all", 2}, {"all", 1}, {"all", 2}});
+    auto rows = input({{"all", 2}, {"all", 1}});
+    ASSERT_TRUE(writer.write_prepared_block(rows).ok());
+    auto status = writer.close(Status::OK());
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("numRecords"));
+    EXPECT_TRUE(reports().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+}
+
+TEST_F(VDeltaLakeDeleteWriterTest, FullRemovalCountsOnlyNewHitsAndDoesNotAllocateADv) {
+    target("all").__set_existing_deletion_vector(old());
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    std::vector<std::pair<std::string, int64_t>> hits {{"all", 2}};
+    for (int i = 1; i < 50; ++i) {
+        hits.emplace_back("all", i);
+    }
+    auto rows = input(hits);
     ASSERT_TRUE(writer.write_prepared_block(rows).ok());
     ASSERT_TRUE(writer.close(Status::OK()).ok());
     auto data = reports();
     ASSERT_EQ(1, data.size());
     EXPECT_EQ(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE, data[0].entry_type);
-    EXPECT_EQ(2, data[0].affected_rows);
-    EXPECT_EQ(3, data[0].source_num_records);
+    EXPECT_EQ(49, data[0].affected_rows);
+    EXPECT_EQ(50, data[0].source_num_records);
     EXPECT_FALSE(data[0].__isset.file_path);
     EXPECT_FALSE(data[0].__isset.dv_cardinality);
     EXPECT_TRUE(std::filesystem::is_empty(root));
@@ -248,12 +265,16 @@ TEST_F(VDeltaLakeDeleteWriterTest, CancellationBeforeEosDiscardsHitsWithoutOpeni
 TEST_F(VDeltaLakeDeleteWriterTest, RollsBeforeCrossingTheFileTargetAndPreservesWidePositions) {
     constexpr int64_t high = (1LL << 32) + 8;
     target("a", high + 2);
-    target("b", 1);
+    target("b");
     target("c");
     sink->__set_target_file_size_bytes(43);
     VDeltaLakeDeleteWriter writer(sink, exprs);
     ASSERT_TRUE(writer.open(&state, &profile).ok());
-    auto rows = input({{"a", high}, {"b", 0}, {"c", 1}, {"a", 1}});
+    std::vector<std::pair<std::string, int64_t>> hits {{"a", high}, {"c", 1}, {"a", 1}};
+    for (int i = 0; i < 50; ++i) {
+        hits.emplace_back("b", i);
+    }
+    auto rows = input(hits);
     ASSERT_TRUE(writer.write_prepared_block(rows).ok());
     ASSERT_TRUE(writer.close(Status::OK()).ok());
     auto data = reports();
@@ -727,13 +748,32 @@ TEST_F(VDeltaLakeCowWriterTest, TrackingRequiresBothNamesAndPhysicalDefaults) {
     EXPECT_TRUE(std::filesystem::is_empty(root));
 }
 
+TEST_F(VDeltaLakeCowWriterTest, RejectsFalseFullRemovalBeforeWritingChangeEvents) {
+    sink->__set_change_data_feed_enabled(true);
+    target("source", 2);
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"source", 0}, {"source", 1}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("numRecords"));
+    EXPECT_TRUE(reports().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+}
+
 TEST_F(VDeltaLakeCowWriterTest, ReopensAllRowsWithoutRevivingPriorDeletesAndRollsSurvivors) {
     target("source").__set_existing_deletion_vector(old());
     target("unaffected");
-    target("all", 2);
+    target("all");
     VDeltaLakeDeleteWriter writer(sink, exprs);
     ASSERT_TRUE(writer.open(&state, &profile).ok());
-    auto block = input({{"source", 7}, {"all", 0}, {"source", 49}, {"all", 1}, {"source", 7}});
+    std::vector<std::pair<std::string, int64_t>> hits {
+            {"source", 7}, {"source", 49}, {"source", 7}};
+    for (int i = 0; i < 50; ++i) {
+        hits.emplace_back("all", i);
+    }
+    auto block = input(hits);
     ASSERT_TRUE(writer.write_prepared_block(block).ok());
     auto status = writer.close(Status::OK());
     ASSERT_TRUE(status.ok()) << status;
@@ -762,7 +802,7 @@ TEST_F(VDeltaLakeCowWriterTest, ReopensAllRowsWithoutRevivingPriorDeletesAndRoll
     EXPECT_GT(outputs, 1);
     ASSERT_EQ(2, removed.size());
     EXPECT_EQ(2, removed.at("source"));
-    EXPECT_EQ(2, removed.at("all"));
+    EXPECT_EQ(50, removed.at("all"));
     std::vector<int64_t> expected;
     for (int64_t i = 1; i < 49; ++i) {
         if (i != 7) {
