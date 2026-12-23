@@ -54,7 +54,7 @@ import java.util.concurrent.ThreadPoolExecutor;
  * <p>
  * Supported statement types include but are not limited to:
  *   - Query statements (SELECT, SHOW, DESCRIBE, etc.)
- *   - Data manipulation (INSERT, UPDATE, DELETE, COPY, etc.)
+ *   - Data manipulation (INSERT, UPDATE, DELETE, etc.)
  *   - Data definition (CREATE, DROP, ALTER, etc.)
  *   - Session management (SET, USE, etc.)
  *   - Export statements
@@ -68,24 +68,12 @@ public class StatementSubmitter {
     private static final String JDBC_DRIVER = "org.mariadb.jdbc.Driver";
     private static final String DB_URL_PATTERN = "jdbc:mariadb://127.0.0.1:%d/%s";
 
-    private static final String[] copyResult = {"id", "state", "type", "msg", "loadedRows", "filterRows",
-            "unselectRows", "url"};
-
     private final ThreadPoolExecutor executor = ThreadPoolManager.newDaemonCacheThreadPoolThrowException(
                         Config.http_sql_submitter_max_worker_threads, "SQL submitter", true);
-
-    private ThreadPoolExecutor executorBlockPolicy = ThreadPoolManager.newDaemonCacheThreadPoolUseBlockedPolicy(
-            Config.cloud_copy_into_statement_submitter_threads_num, "SQL submitter with block policy", true);
 
     public Future<ExecutionResultSet> submit(StmtContext queryCtx) {
         Worker worker = new Worker(ConnectContext.get(), queryCtx);
         return executor.submit(worker);
-    }
-
-    public Future<ExecutionResultSet> submitBlock(StmtContext queryCtx) {
-        LOG.debug("submitBlock {}", queryCtx);
-        Worker worker = new Worker(ConnectContext.get(), queryCtx);
-        return executorBlockPolicy.submit(worker);
     }
 
     private static class Worker implements Callable<ExecutionResultSet> {
@@ -126,8 +114,7 @@ public class StatementSubmitter {
                         rs.close();
                         return new ExecutionResultSet(null);
                     }
-                    boolean isCopyStmt = isCopyStatement(rs);
-                    ExecutionResultSet resultSet = generateResultSet(rs, startTime, isCopyStmt);
+                    ExecutionResultSet resultSet = generateResultSet(rs, startTime);
                     rs.close();
                     return resultSet;
                 } else {
@@ -156,28 +143,6 @@ public class StatementSubmitter {
             }
         }
 
-        private boolean isCopyStatement(ResultSet rs) throws SQLException {
-            if (rs == null) {
-                return false;
-            }
-
-            ResultSetMetaData metaData = rs.getMetaData();
-            int colNum = metaData.getColumnCount();
-
-            if (colNum != copyResult.length) {
-                return false;
-            }
-
-            for (int i = 1; i <= colNum; i++) {
-                String columnName = metaData.getColumnName(i);
-                if (!copyResult[i - 1].equalsIgnoreCase(columnName)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
         /**
          * Result json sample:
          * {
@@ -194,7 +159,7 @@ public class StatementSubmitter {
          * "time" : 10
          * }
          */
-        private ExecutionResultSet generateResultSet(ResultSet rs, long startTime, boolean isCopyStmt)
+        private ExecutionResultSet generateResultSet(ResultSet rs, long startTime)
                 throws SQLException {
             Map<String, Object> result = Maps.newHashMap();
             result.put("type", TYPE_RESULT_SET);
@@ -203,26 +168,23 @@ public class StatementSubmitter {
             }
             ResultSetMetaData metaData = rs.getMetaData();
             int colNum = metaData.getColumnCount();
-            if (!isCopyStmt) {
-                // 1. metadata
-                List<Map<String, String>> metaFields = Lists.newArrayList();
-                // index start from 1
-                for (int i = 1; i <= colNum; ++i) {
-                    Map<String, String> field = Maps.newHashMap();
-                    field.put("name", metaData.getColumnName(i));
-                    field.put("type", metaData.getColumnTypeName(i));
-                    metaFields.add(field);
-                }
-                result.put("meta", metaFields);
+            // 1. metadata
+            List<Map<String, String>> metaFields = Lists.newArrayList();
+            // index start from 1
+            for (int i = 1; i <= colNum; ++i) {
+                Map<String, String> field = Maps.newHashMap();
+                field.put("name", metaData.getColumnName(i));
+                field.put("type", metaData.getColumnTypeName(i));
+                metaFields.add(field);
             }
+            result.put("meta", metaFields);
             // 2. data
             List<List<Object>> rows = Lists.newArrayList();
             long rowCount = 0;
-            Map<String, String> copyResultFields = Maps.newHashMap();
             while (rs.next() && rowCount < queryCtx.limit) {
                 List<Object> row = Lists.newArrayListWithCapacity(colNum);
                 // index start from 1
-                for (int i = 1; i <= colNum && (!isCopyStmt || i <= copyResult.length); ++i) {
+                for (int i = 1; i <= colNum; ++i) {
                     String type = rs.getMetaData().getColumnTypeName(i);
                     if ("DATE".equalsIgnoreCase(type) || "DATETIME".equalsIgnoreCase(type)
                             || "DATEV2".equalsIgnoreCase(type) || "DATETIMEV2".equalsIgnoreCase(type)
@@ -231,19 +193,11 @@ public class StatementSubmitter {
                     } else {
                         row.add(rs.getObject(i));
                     }
-                    if (isCopyStmt) {
-                        // ATTN: java.sql.SQLException: Wrong index position. Is 0 but must be in 1-7 range
-                        copyResultFields.put(copyResult[i - 1], rs.getString(i));
-                    }
                 }
                 rows.add(row);
                 rowCount++;
             }
-            if (!isCopyStmt) {
-                result.put("data", rows);
-            } else {
-                result.put("result", copyResultFields);
-            }
+            result.put("data", rows);
             result.put("time", (System.currentTimeMillis() - startTime));
             return new ExecutionResultSet(result);
         }

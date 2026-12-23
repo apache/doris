@@ -857,14 +857,6 @@ DEFINE_Int32(max_routine_load_thread_pool_size, "1024");
 // the timeout of condition variable wait in blocking_get and blocking_put
 DEFINE_mInt32(blocking_queue_cv_wait_timeout_ms, "1000");
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DEFINE_mInt32(max_memory_sink_batch_count, "20");
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DEFINE_mInt32(scan_context_gc_interval_min, "5");
-
 // es scroll keep-alive
 DEFINE_String(es_scroll_keepalive, "5m");
 
@@ -1215,8 +1207,8 @@ DEFINE_String(python_conda_root_path, "");
 DEFINE_String(python_venv_root_path, "${DORIS_HOME}/lib/udf/python");
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DEFINE_String(python_venv_interpreter_paths, "");
-// max python processes in global shared pool, each version can have up to this many processes
-// 0 means use CPU core count as default, otherwise use the specified value
+// Maximum total number of Python UDF processes across all function pools on this BE.
+// Values <= 0 use the CPU core count as the default.
 DEFINE_mInt32(max_python_process_num, "0");
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 // default is 10GB
@@ -1718,6 +1710,11 @@ DEFINE_mInt32(group_commit_queue_mem_limit, "67108864");
 // group_commit_wal_max_disk_limit=1024 or group_commit_wal_max_disk_limit=10% can be automatically identified.
 DEFINE_String(group_commit_wal_max_disk_limit, "10%");
 DEFINE_Bool(group_commit_wait_replay_wal_finish, "false");
+// Startup flag: require async group commit ACKs to wait for a shared WAL sync on this BE.
+DEFINE_Bool(group_commit_wal_sync_before_ack, "false");
+DEFINE_Int32(group_commit_wal_sync_max_threads, "8");
+DEFINE_Validator(group_commit_wal_sync_max_threads, [](int32_t value) { return value > 0; });
+
 // Max WAL count for one table before rejecting async group commit loads.
 // 0 means no limit.
 DEFINE_mInt32(group_commit_max_wal_num_per_table, "10");

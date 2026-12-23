@@ -41,7 +41,7 @@ done
 [[ $(HIVE2_PREBAKE_IMAGE_REPO=custom/two prebake_repository hive2) == custom/two ]]
 [[ $(HIVE3_PREBAKE_IMAGE_REPO=custom/three prebake_repository hive3) == custom/three ]]
 [[ $(ICEBERG_PREBAKE_IMAGE_REPO=custom/ice prebake_repository iceberg) == custom/ice ]]
-[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == dfd9f977dc6972bac890edf0a6a74e5ef9a193ea760343ba8b94390b2ec3ba33 ]]
+[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == 1e6f7a09d5e5427faff1b35d5f029bae95b5a471b8b1d67a4f89c87c40cd6b06 ]]
 [[ $(grep -Ec '^(export )?CONTAINER_UID="doris--"$' "$root/custom_settings.env") == 1 ]]
 if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; then exit 1; fi
 (
