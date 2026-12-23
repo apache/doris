@@ -447,8 +447,10 @@ public class MaterializedViewUtils {
     }
 
     /**
-     * Normalize output nullability of a union branch to match {@code targetOutputs} while keeping
-     * distinct ExprIds from {@code targetOutputs}.
+     * Narrow nullable outputs of a union branch to match non-nullable {@code targetOutputs} while
+     * keeping distinct ExprIds from {@code targetOutputs}. Non-nullable slots targeting nullable
+     * union outputs are preserved as bare slots because BE union sinks accept widening directly
+     * without losing scan-level runtime or TopN filter pushdown.
      */
     public static Plan normalizeUnionChildNullability(Plan childPlan, List<Slot> targetOutputs) {
         List<Slot> childOutputs = childPlan.getOutput();
@@ -460,13 +462,11 @@ public class MaterializedViewUtils {
         for (int i = 0; i < childOutputs.size(); i++) {
             Slot childSlot = childOutputs.get(i);
             Slot targetSlot = targetOutputs.get(i);
-            if (childSlot.nullable() == targetSlot.nullable()) {
-                normalizedProjects.add(childSlot);
-            } else {
+            if (childSlot.nullable() && !targetSlot.nullable()) {
                 needProject = true;
-                Expression adjusted = targetSlot.nullable()
-                        ? new Nullable(childSlot) : new NonNullable(childSlot);
-                normalizedProjects.add(new Alias(adjusted, childSlot.getName()));
+                normalizedProjects.add(new Alias(new NonNullable(childSlot), childSlot.getName()));
+            } else {
+                normalizedProjects.add(childSlot);
             }
         }
         if (!needProject) {

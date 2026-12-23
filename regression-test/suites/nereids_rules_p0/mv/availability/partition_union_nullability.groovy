@@ -24,6 +24,7 @@ suite("partition_union_nullability") {
     sql "DROP MATERIALIZED VIEW IF EXISTS mtmv_union_nullability_mv"
     sql "DROP TABLE IF EXISTS mtmv_union_nullability_fact"
     sql "DROP TABLE IF EXISTS mtmv_union_nullability_dim"
+    sql "DROP TABLE IF EXISTS mtmv_union_nullability_lookup"
 
     sql """
         CREATE TABLE mtmv_union_nullability_fact (
@@ -99,6 +100,15 @@ suite("partition_union_nullability") {
         (10, 3, '2026-02-03', 1),
         (11, 9, '2026-02-03', 1)
     """
+    sql """
+        CREATE TABLE mtmv_union_nullability_lookup (
+            metric INT NOT NULL
+        )
+        DUPLICATE KEY(metric)
+        DISTRIBUTED BY HASH(metric) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO mtmv_union_nullability_lookup VALUES (10), (20)"
     sql "SYNC"
 
     def unionQuery = """
@@ -115,17 +125,36 @@ suite("partition_union_nullability") {
         sql unionQuery
         contains "VUNION"
         contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "CBO."
     }
     order_qt_union_rewrite_not_in_rbo unionQuery
 
-    sql "SET pre_materialized_view_rewrite_strategy = TRY_IN_RBO"
+    // Exercise a parent hash join probing on a narrowed numeric column with a non-trivial null-rejecting
+    // filter over a block that contains both matched rows and unmatched (NULL) rows in the MV.
+    def probeQuery = """
+        SELECT /*+ USE_MV(mtmv_union_nullability_mv) */
+               f.event_date, f.row_id, d.metric
+        FROM mtmv_union_nullability_fact f
+        INNER JOIN mtmv_union_nullability_dim d ON f.dim_id = d.dim_id
+        INNER JOIN mtmv_union_nullability_lookup l ON d.metric = l.metric
+        WHERE f.event_date >= '2026-02-01'
+          AND f.event_date < '2026-02-04'
+          AND f.selected_flag = 1
+          AND d.metric > d.dim_id
+    """
+    order_qt_union_rewrite_probe_not_in_rbo probeQuery
+
+    sql "SET pre_materialized_view_rewrite_strategy = FORCE_IN_RBO"
     explain {
         sql unionQuery
         contains "VUNION"
         contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "RBO."
     }
-    order_qt_union_rewrite_try_in_rbo unionQuery
+    order_qt_union_rewrite_force_in_rbo unionQuery
+    order_qt_union_rewrite_probe_force_in_rbo probeQuery
 
     sql "SET enable_materialized_view_rewrite = false"
     order_qt_base_query unionQuery
+    order_qt_base_probe_query probeQuery
 }

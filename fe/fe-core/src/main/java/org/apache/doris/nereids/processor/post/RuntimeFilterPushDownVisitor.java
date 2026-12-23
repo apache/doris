@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalJoin;
@@ -248,6 +249,11 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
      * For numeric types, any single-slot expression is acceptable.
      */
     private boolean isScanAcceptableProbeExpr(Expression probeExpr, Slot scanSlot) {
+        // Never push NonNullable into scan-level runtime filters: the scan block may still contain
+        // NULLs from rows that a higher filter has not yet eliminated, which causes NonNullable to fail.
+        if (probeExpr.containsType(NonNullable.class)) {
+            return false;
+        }
         if (scanSlot.getDataType() instanceof NumericType) {
             return true;
         }
