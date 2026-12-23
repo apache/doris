@@ -321,8 +321,9 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
             temp_block.set_applied_runtime_filters(
                     local_state._probe_block.applied_runtime_filters());
         }
-        // Every right outer row retains a real build row, including unmatched rows.
-        if (_join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
+        // finish_probing() drains real build rows for right semi/anti and outer joins.
+        // During probing, a full outer join can also emit rows with NULL build keys.
+        if (!probing || _join_op == TJoinOp::INNER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
             temp_block.add_applied_runtime_filters(local_state._shared_state->build_filters);
         }
     }

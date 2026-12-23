@@ -31,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -848,9 +849,49 @@ TEST_F(HashJoinProbeOperatorTest, FullOuterJoin) {
              Field(), Field(), Field(), Field::create_field<TYPE_STRING>("b"), Field()});
 }
 
+class HashJoinBuildOnlyTest : public HashJoinProbeOperatorTest,
+                              public testing::WithParamInterface<std::tuple<TJoinOp::type, bool>> {
+};
+
+TEST_P(HashJoinBuildOnlyTest, KeepsOnlyCommonBuildFilters) {
+    const auto [join, common] = GetParam();
+    std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1}),
+                              ColumnHelper::create_block<DataTypeInt64>({2})};
+    build[0].set_applied_runtime_filters({3});
+    if (common) {
+        build[1].set_applied_runtime_filters({5});
+    }
+    // An empty probe isolates the full outer drain from any probe-derived batches.
+    const bool full = join == TJoinOp::FULL_OUTER_JOIN;
+    std::vector<Block> probe;
+    if (!full) {
+        probe.push_back(ColumnHelper::create_block<DataTypeInt64>({1}));
+        probe.front().set_applied_runtime_filters({8});
+    }
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(
+            run_test({join}, {TPrimitiveType::BIGINT}, {false}, {false}, build, probe, output));
+    ASSERT_EQ(output.rows(), full ? 2 : 1);
+    EXPECT_EQ(output.applied_runtime_filters().bits, common ? 1 : 0);
+    if (common) {
+        OperatorHelper::check_exchange_filter(output, full ? 1 : 0, {1, 2}, output.rows(),
+                                              output.rows());
+    } else {
+        OperatorHelper::check_exchange_filter(output, full ? 1 : 0, {1},
+                                              join == TJoinOp::RIGHT_ANTI_JOIN ? 0 : 1, 0);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(BuildOnly, HashJoinBuildOnlyTest,
+                         testing::Combine(testing::Values(TJoinOp::RIGHT_SEMI_JOIN,
+                                                          TJoinOp::RIGHT_ANTI_JOIN,
+                                                          TJoinOp::FULL_OUTER_JOIN),
+                                          testing::Bool()));
+
 TEST_F(HashJoinProbeOperatorTest, FullOuterJoinWithOnlyProbeDerivedRows) {
     std::vector<Block> build {ColumnHelper::create_block<DataTypeInt64>({1})};
     std::vector<Block> probe {ColumnHelper::create_block<DataTypeInt64>({1, 2})};
+    build.front().set_applied_runtime_filters({2});
     probe.front().set_applied_runtime_filters({5});
     Block output;
     ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::FULL_OUTER_JOIN},

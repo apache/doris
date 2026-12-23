@@ -1288,9 +1288,9 @@ Status NestedLoopJoinProbeOperatorX::pull(RuntimeState* state, Block* block, boo
             local_state._join_block.set_applied_runtime_filters(
                     local_state._child_block->applied_runtime_filters());
         }
-        // Right outer batches can mix matches and build-only rows. Both retain build keys,
-        // while preserve_probe_filters() only keeps probe bits for a batch of matches.
-        if (inner_or_cross || _join_op == TJoinOp::RIGHT_OUTER_JOIN) {
+        // Right semi/anti output only build rows. Right outer matches and unmatched
+        // rows also retain the build keys, even when they share a batch.
+        if (inner_or_cross || _join_op == TJoinOp::RIGHT_OUTER_JOIN || _is_right_semi_anti) {
             local_state._join_block.add_applied_runtime_filters(
                     local_state._shared_state->build_filters);
         }
