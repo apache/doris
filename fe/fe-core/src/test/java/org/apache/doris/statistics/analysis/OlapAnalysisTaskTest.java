@@ -1299,4 +1299,55 @@ public class OlapAnalysisTaskTest {
                 analyzeSqls.get(0));
         Assertions.assertTrue(loadSqls.get(0).contains("WHERE `id` = '30001--1-" + escapedCol + "'"), loadSqls.get(0));
     }
+
+    @Test
+    public void testDoSampleDoesNotReRenderDataSizeFunction() {
+        String specialCol = "s${scaleFactor}";
+        CatalogIf catalogIf = Mockito.mock(CatalogIf.class);
+        DatabaseIf databaseIf = Mockito.mock(DatabaseIf.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(catalogIf.getId()).thenReturn(0L);
+        Mockito.when(catalogIf.getName()).thenReturn("internal");
+        Mockito.when(databaseIf.getId()).thenReturn(10L);
+        Mockito.when(databaseIf.getFullName()).thenReturn("testDb");
+        Mockito.when(table.getId()).thenReturn(30001L);
+        Mockito.when(table.getName()).thenReturn("testTbl");
+        Mockito.when(table.getRowCount()).thenReturn(10L);
+        Mockito.when(table.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+
+        OlapAnalysisTask task = Mockito.spy(new OlapAnalysisTask());
+        task.catalog = catalogIf;
+        task.db = databaseIf;
+        task.tbl = table;
+        task.col = new Column(specialCol, Type.fromPrimitiveType(PrimitiveType.VARCHAR), true, null, null, null);
+        task.info = new AnalysisInfoBuilder()
+                .setCatalogId(0L)
+                .setDBId(10L)
+                .setTblId(30001L)
+                .setIndexId(-1L)
+                .setJobType(JobType.MANUAL)
+                .setAnalysisMethod(AnalysisMethod.SAMPLE)
+                .setSampleRows(100)
+                .setColName(specialCol)
+                .build();
+        task.tableSample = new TableSample(false, 100L);
+
+        Mockito.doReturn(new ResultRow(Lists.newArrayList("a", "z"))).when(task).collectMinMax();
+        Mockito.doReturn(new OlapAnalysisTask.SampleCollectInfo(
+                AnalyzeSampleAlgorithm.LINEAR, Pair.of(new ArrayList<>(), 10L)))
+                .when(task).getSampleCollectInfo(10L);
+
+        List<String> capturedSqls = new ArrayList<>();
+        Mockito.doAnswer(invocation -> {
+            capturedSqls.add(invocation.getArgument(0));
+            return null;
+        }).when(task).runQuery(Mockito.anyString());
+
+        task.doSample();
+
+        Assertions.assertEquals(1, capturedSqls.size());
+        Assertions.assertTrue(
+                capturedSqls.get(0).contains("SUM(LENGTH(" + SqlUtils.getIdentSql(specialCol) + "))"),
+                capturedSqls.get(0));
+    }
 }

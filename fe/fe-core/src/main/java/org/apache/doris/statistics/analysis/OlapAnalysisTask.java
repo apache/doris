@@ -140,9 +140,6 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         if (params.containsKey("subStringColName")) {
             params.put("subStringColName", resolveSqlFragment(params.get("subStringColName"), params));
         }
-        if (params.containsKey("dataSizeFunction")) {
-            params.put("dataSizeFunction", resolveSqlFragment(params.get("dataSizeFunction"), params));
-        }
         if (params.containsKey("ndvFunction")) {
             params.put("ndvFunction", resolveSqlFragment(params.get("ndvFunction"), params));
         }
