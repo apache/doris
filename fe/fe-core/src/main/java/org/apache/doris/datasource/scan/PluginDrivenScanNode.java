@@ -86,6 +86,7 @@ import org.apache.doris.datasource.split.PluginDrivenSplit;
 import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.datasource.split.SplitProducer;
 import org.apache.doris.datasource.split.SplitTaskCleanup;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
@@ -2820,6 +2821,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 return null;
             });
         }
+        if (format == TFileFormatType.FORMAT_PARQUET && params.isSetProperties()) {
+            setNativeS3CacheKey(params.getProperties());
+        }
+    }
+
+    private static void setNativeS3CacheKey(Map<String, String> properties) {
+        if (properties.getOrDefault("AWS_ENDPOINT", "").isEmpty()) {
+            return;
+        }
+        // Native readers get a flat map, separate from Hadoop's per-scheme configuration.
+        // Fingerprint the final S3 settings after credential overrides, excluding scan metadata.
+        Map<String, String> storage = new HashMap<>();
+        properties.forEach((key, value) -> {
+            if (key.startsWith("AWS_") || key.equals("provider") || key.equals("use_path_style")) {
+                storage.put(key, value);
+            }
+        });
+        properties.put(FsCacheKeys.FS_CACHE_KEY_PROPERTY, FsCacheKeys.fingerprintOf("s3", storage));
     }
 
     /**

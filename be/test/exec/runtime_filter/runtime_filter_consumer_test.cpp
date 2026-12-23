@@ -27,6 +27,7 @@
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exec/runtime_filter/runtime_int32_set.h"
+#include "runtime/thread_context.h"
 
 namespace doris {
 
@@ -89,7 +90,12 @@ TEST_F(RuntimeFilterConsumerTest, RemoteRetryPreservesPublishedSet) {
     ASSERT_TRUE(exprs.empty());
     request.set_stage(2);
     {
-        std::jthread retry([&] { EXPECT_TRUE(publish().ok()); });
+        // Either publisher can allocate the IN set on the first stage-2 delivery.
+        auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+        std::jthread retry([&] {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+            EXPECT_TRUE(publish().ok());
+        });
         EXPECT_TRUE(publish().ok());
     }
     auto set = std::dynamic_pointer_cast<RuntimeInt32Set>(filters[0]->_wrapper->hybrid_set());
