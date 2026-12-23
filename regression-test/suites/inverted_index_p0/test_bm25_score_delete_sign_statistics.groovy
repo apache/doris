@@ -23,6 +23,10 @@
 // rows; and after BUILD INDEX on rows loaded before the index existed. After the loads they are
 // also compared without the searcher cache.
 suite("test_bm25_score_delete_sign_statistics", "p0") {
+    // SEARCH needs the pushdown, which the fuzzy session variables of the pipelines may turn off.
+    sql "set enable_common_expr_pushdown = true"
+    sql "set enable_common_expr_pushdown_for_inverted_index = true"
+
     def scores = { String table ->
         def rows = sql """
             SELECT id, score()
