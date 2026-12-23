@@ -68,9 +68,11 @@ suite('test_compute_group_name_reconciliation', 'cloud_p0,docker') {
                 def bes = sql_return_maparray('SHOW BACKENDS')
                 def tags = bes.collect { parseJson(it.Tag) }
                 def groups = sql_return_maparray('SHOW COMPUTE GROUPS')
+                // The workload group checker creates normal independently of the backend checker.
                 tags.any { it.compute_group_id == id && it.compute_group_name == name } &&
                         !tags.any { removedIds.contains(it.compute_group_id) } &&
-                        groups.any { it.Name == name && it.BackendNum.toInteger() == 1 }
+                        groups.any { it.Name == name && it.BackendNum.toInteger() == 1 } &&
+                        sql_return_maparray("SHOW WORKLOAD GROUPS LIKE 'normal'").any { it.compute_group == name }
             }
             sql "USE @${name}"
         }
