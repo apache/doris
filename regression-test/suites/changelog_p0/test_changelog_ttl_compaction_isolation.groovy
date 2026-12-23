@@ -39,7 +39,7 @@ suite("test_changelog_ttl_compaction_isolation", "nonConcurrent") {
         for (def backend : sql_return_maparray("SHOW BACKENDS")) {
             for (def tablet : tablets) {
                 def url = "http://${backend.Host}:${backend.HttpPort}/api/meta/header/${tablet.TabletId}?byte_to_base64=true"
-                def (code, out, err) = curl("GET", url)
+                def (code, out, err) = opsGet(url)
                 assertEquals(0, code)
                 assertEquals(tablet.TabletId as long, parseJson(out).tablet_id as long)
             }
@@ -52,7 +52,7 @@ suite("test_changelog_ttl_compaction_isolation", "nonConcurrent") {
             // its old Rowsets; refresh those caches before asserting physical reclamation.
             for (def backend : sql_return_maparray("SHOW BACKENDS")) {
                 def url = "http://${backend.Host}:${backend.HttpPort}/api/compaction_score?sync_meta=true&top_n=0"
-                def (code, out, err) = curl("GET", url)
+                def (code, out, err) = opsGet(url)
                 assertEquals(0, code)
                 assertTrue(parseJson(out) instanceof List)
             }

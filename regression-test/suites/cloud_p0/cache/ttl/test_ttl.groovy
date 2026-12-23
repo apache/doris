@@ -178,8 +178,8 @@ suite("test_ttl", "nonConcurrent") {
                     }
                     def be = backends[primary]
                     try {
-                        def connection = Http.openConnection(
-                                "http://${be.Host}:${be.HttpPort}/api/meta/header/${id}")
+                        def connection = Http.opsRequest(
+                                "http://${be.Host}:${be.HttpPort}/api/meta/header/${id}").openConnection()
                         connection.connectTimeout = 5000
                         connection.readTimeout = 5000
                         try {

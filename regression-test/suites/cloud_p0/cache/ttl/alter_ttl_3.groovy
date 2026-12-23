@@ -49,7 +49,7 @@ suite("alter_ttl_3") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

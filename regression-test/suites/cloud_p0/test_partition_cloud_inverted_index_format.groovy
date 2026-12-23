@@ -40,7 +40,7 @@ suite("test_cloud_show_inverted_index_storage_format", "p0, docker") {
                         "SHOW TABLETS FROM ${tableName} PARTITION(${partition.PartitionName})")
                 assertTrue(!tablets.isEmpty())
                 tablets.each { tablet ->
-                    def tabletMeta = Http.GET(tablet.MetaUrl, true, false)
+                    def tabletMeta = Http.opsGet(tablet.MetaUrl, true, false)
                     assertEquals(expectedFormat, tabletMeta.inverted_index_storage_format)
                 }
             }
