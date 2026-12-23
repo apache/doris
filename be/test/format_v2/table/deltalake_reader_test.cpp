@@ -755,6 +755,26 @@ TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(DeltaReaderTest, UnmappedUnicodeChildRetainsPhysicalNameAndMatchesLogicalProjection) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::NONE);
+    auto child = table_column(1, "Étage");
+    auto field = typed_column(
+            0, "addr",
+            std::make_shared<DataTypeStruct>(DataTypes {child.type}, Strings {child.name}));
+    field.children = {child};
+    std::vector<ColumnDefinition> fields {field};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_TRUE(reader.annotate_file_schema(&fields).ok());
+    const auto& children = fields.front().children;
+    ASSERT_EQ(children.size(), 1);
+    EXPECT_EQ(children[0].name, "Étage");
+    EXPECT_EQ(find_column_by_name(table_column(1, "étage"), children), &children[0]);
+    EXPECT_EQ(find_column_by_name(child, children), &children[0]);
+    EXPECT_EQ(find_column_by_name(table_column(1, "etage"), children), nullptr);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(DeltaReaderTest, RewriteRejectsOutOfRangeDatesWithoutChangingQueryMode) {
     const auto path = (std::filesystem::temp_directory_path() /
                        ("delta_date_" + UniqueId::gen_uid().to_string() + ".parquet"))

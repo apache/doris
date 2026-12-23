@@ -90,6 +90,24 @@
 -- !date_abort_date_event --
 1
 
+-- !unicode_dv_none --
+1
+
+-- !unicode_cow_none --
+1
+
+-- !unicode_dv_name --
+1
+
+-- !unicode_cow_name --
+1
+
+-- !unicode_dv_id --
+1
+
+-- !unicode_cow_id --
+1
+
 -- !split_events_delete --
 1639
 

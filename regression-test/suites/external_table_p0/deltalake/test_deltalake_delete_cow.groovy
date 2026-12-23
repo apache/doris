@@ -163,6 +163,37 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
             }
         }
 
+        // The same file first acquires a DV, then gets rewritten with that DV applied.
+        for (String mapping in ["none", "name", "id"]) {
+            String name = "unicode_${mapping}"
+            String uri = "${warehouse}/m4_cow/${name}"
+            String target = "delta.`${uri}`"
+            sql "drop table if exists ${name}"
+            reference("""create table ${target} (id int, addr struct<city:string,`Étage`:int>) using delta
+                         tblproperties ('delta.enableDeletionVectors'='true','delta.enableChangeDataFeed'='true',
+                                        'delta.columnMapping.mode'='${mapping}')""")
+            reference("""insert into ${target} select /*+ coalesce(1) */ id,named_struct('city',city,'Étage',n)
+                         from values (1,'北京',7),(2,'北京',cast(null as int)),(3,'上海',9),(4,'上海',null)
+                         as orders(id,city,n)""")
+            sql "refresh catalog delta_delete_cow"
+            String fields = "id,addr.city,addr.`Étage`"
+            String snapshot = "select ${fields} from ${target} order by id"
+            def originalRows = reference(snapshot)
+            String read = "select id,struct_element(addr,'city'),struct_element(addr,'étage') from ${name} order by id"
+            assertSparkDorisResultEquals(originalRows, sql(read))
+            quickTest("unicode_dv_${mapping}", """delete from ${name} where struct_element(addr,'city')='北京'
+                        and struct_element(addr,'étage') is null""")
+            assertEquals(originalRows.findAll { it[0] != 2 }, reference(snapshot))
+            reference("alter table ${target} set tblproperties ('delta.enableDeletionVectors'='false')")
+            sql "refresh catalog delta_delete_cow"
+            quickTest("unicode_cow_${mapping}", "delete from ${name} where struct_element(addr,'étage')=7")
+            def kept = reference(snapshot)
+            assertEquals(originalRows.findAll { it[0] > 2 }, kept)
+            assertSparkDorisResultEquals(kept, sql(read))
+            assertEquals(originalRows.take(2), reference("""select ${fields} from table_changes_by_path('${uri}',2,4)
+                         where _change_type='delete' order by id"""))
+        }
+
         // Prior DV holes shift the in-memory row indices. Split by physical position across
         // batches, including the last row, and preserve the original identities of survivors.
         sql "drop table if exists split_events"

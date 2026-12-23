@@ -17,6 +17,9 @@
 
 #include "format_v2/table/deltalake_reader.h"
 
+#include <unicode/locid.h>
+#include <unicode/unistr.h>
+
 #include <algorithm>
 #include <limits>
 
@@ -41,6 +44,23 @@ bool has_data_field_id(const ColumnDefinition& column) {
     return column.column_type == ColumnType::DATA_COLUMN &&
            (column.has_identifier_field_id() ||
             std::ranges::any_of(column.children, has_data_field_id));
+}
+
+// The FE folds logical struct fields with Locale.ROOT. BY_NAME only folds ASCII in the BE.
+// Keep the physical spelling for the native reader and for CoW's full physical projection.
+void add_delta_name_aliases(std::vector<ColumnDefinition>& fields) {
+    for (auto& field : fields) {
+        if (std::ranges::any_of(field.name, [](unsigned char c) { return c >= 0x80; })) {
+            std::string folded;
+            icu::UnicodeString::fromUTF8(field.name)
+                    .toLower(icu::Locale::getRoot())
+                    .toUTF8String(folded);
+            if (folded != field.name) {
+                field.name_mapping.push_back(std::move(folded));
+            }
+        }
+        add_delta_name_aliases(field.children);
+    }
 }
 
 void clear_parquet_field_ids(std::vector<ColumnDefinition>& columns) {
@@ -268,6 +288,9 @@ Status DeltaReader::annotate_file_schema(std::vector<ColumnDefinition>* file_sch
                 }
             }
         }
+    }
+    if (mode == TableColumnMappingMode::BY_NAME) {
+        add_delta_name_aliases(*file_schema);
     }
     if (by_id || mode == TableColumnMappingMode::BY_NAME) {
         for (const auto& column : _projected_columns) {
