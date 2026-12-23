@@ -161,7 +161,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                 }
                 if (hasProxyHeader || trustedProxy) {
                     // A colocated proxy is ineligible for local password recovery without a forwarded address, too.
-                    mysqlChannel.markProxiedConnection();
+                    mysqlChannel.setProxyProtocol();
                 }
                 if (result.pType == ProtocolType.PROTOCOL_WITH_IP) {
                     mysqlChannel.setRemoteAddr(result.sourceIP, result.sourcePort);

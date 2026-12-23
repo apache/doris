@@ -67,7 +67,7 @@ class ProxyProtocolAuthenticationTest {
                     .orElseThrow(AssertionError::new);
             Assertions.assertTrue(authenticator.authenticate(directRequest).isSuccess());
 
-            channel.markProxiedConnection();
+            channel.setProxyProtocol();
             AuthenticateRequest proxiedRequest = authenticator.getPasswordResolver()
                     .resolveAuthenticateRequest(userName, context, channel, channel.getSerializer(), packet, handshake)
                     .orElseThrow(AssertionError::new);

@@ -87,14 +87,14 @@ public class MysqlChannel implements BytesChannel {
 
     // mysql flag CLIENT_MULTI_STATEMENTS
     private boolean clientMultiStatements;
-    private boolean proxiedConnection;
+    private boolean proxyProtocol;
 
-    public boolean isProxiedConnection() {
-        return proxiedConnection;
+    public boolean hasProxyProtocol() {
+        return proxyProtocol;
     }
 
-    public void markProxiedConnection() {
-        proxiedConnection = true;
+    public void setProxyProtocol() {
+        proxyProtocol = true;
     }
 
     private ConnectContext context;

@@ -20,6 +20,10 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -28,6 +32,7 @@
 #include "exec/operator/file_scan_operator.h"
 #include "exec/scan/file_scanner.h"
 #include "io/fs/local_file_system.h"
+#include "load/group_commit/group_commit_mgr.h"
 #include "runtime/cluster_info.h"
 #include "runtime/descriptors.h"
 #include "runtime/memory/mem_tracker.h"
@@ -382,6 +387,243 @@ TEST_F(WalManagerTest, read_block_fail_with_not_equal) {
     auto pos = msg.find("not equal");
     ASSERT_TRUE(pos != msg.npos);
     WARN_IF_ERROR(scanner->close(&_runtime_state), "fail to close scanner");
+}
+
+namespace wal_manager_test {
+class ScopedSyncPointProcessing {
+public:
+    ScopedSyncPointProcessing() : _sp(SyncPoint::get_instance()), _was_enabled(_sp->get_enable()) {
+        _sp->enable_processing();
+    }
+    ~ScopedSyncPointProcessing() {
+        if (!_was_enabled) {
+            _sp->disable_processing();
+        }
+    }
+    SyncPoint* operator->() const { return _sp; }
+
+private:
+    SyncPoint* _sp;
+    bool _was_enabled;
+};
+} // namespace wal_manager_test
+
+TEST_F(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = true;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal";
+    WalManager mgr(_env, "");
+    mgr._wal_dirs = {root.string()};
+
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::vector<io::Path> synced;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                synced.push_back(try_any_cast<io::Path>(args[0]));
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    ASSERT_TRUE(mgr._init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {store}));
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+
+    // Once created, subsequent startups do not resync the pre-existing parent directory.
+    synced.clear();
+    ASSERT_TRUE(mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+}
+
+TEST_F(WalManagerTest, PersistNestedWalRootBeforeUse) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = true;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    const auto base = std::filesystem::canonical(_wal_dir);
+    const auto parent = base / "nested";
+    const auto root = parent / "wal";
+    auto* mgr = _env->wal_mgr();
+    mgr->_wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
+    io::Path fail_at = base;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                auto st = dir == fail_at ? Status::IOError("directory sync failed") : Status::OK();
+                *try_any_cast_ret<Status>(args) = {st, true};
+            },
+            &guard);
+
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {base}));
+    EXPECT_TRUE(std::filesystem::is_directory(parent));
+    EXPECT_FALSE(std::filesystem::exists(root));
+
+    synced.clear();
+    fail_at = parent;
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {parent}));
+    EXPECT_TRUE(std::filesystem::is_directory(root));
+    EXPECT_FALSE(std::filesystem::exists(root / "tmp"));
+
+    synced.clear();
+    fail_at.clear();
+    mgr->_wal_dirs = {(root / ".").string()};
+    ASSERT_TRUE(mgr->_init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+}
+
+TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = true;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    const io::Path root = _wal_dir;
+    const auto db = root / "31";
+    const auto table = db / "47";
+    std::vector<io::Path> synced;
+    io::Path fail_at = db;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::mutex lock;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                std::lock_guard callback_lock(lock);
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                if (dir == fail_at) {
+                    *try_any_cast_ret<Status>(args) = {Status::IOError("directory sync failed"),
+                                                       true};
+                }
+            },
+            &guard);
+
+    auto create = [&](int64_t id) -> Status {
+        std::string label = "sync_at_creation";
+        LoadBlockQueue queue(UniqueId(), label, id, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                             false, 1000, 1024, DataTypes {});
+        std::vector<TSlotDescriptor> slots;
+        RETURN_IF_ERROR(queue.create_wal(31, 47, id, label, _env->wal_mgr(), slots, 0));
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        return queue.close_wal();
+    };
+    // mkdir succeeded but syncing the table entry failed. Retry must sync root and db again.
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db}));
+    fail_at = table;
+    synced.clear();
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db, table}));
+    EXPECT_TRUE(std::filesystem::is_empty(table));
+    std::string wal_path;
+    EXPECT_FALSE(_env->wal_mgr()->get_wal_path(800, wal_path).ok());
+    EXPECT_EQ(0, _env->wal_mgr()->get_wal_queue_size(47));
+
+    // Recreate the empty table directory under concurrent creators. Both must persist
+    // root/db/table entries at creation (plus LocalFileWriter::close() syncing table).
+    ASSERT_TRUE(std::filesystem::remove(table));
+    synced.clear();
+    fail_at.clear();
+    auto first = std::async(std::launch::async, create, 801);
+    auto second = std::async(std::launch::async, create, 802);
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(second.get().ok());
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), root));
+    EXPECT_EQ(2, std::count(synced.begin(), synced.end(), db));
+    EXPECT_EQ(4, std::count(synced.begin(), synced.end(), table));
+}
+
+TEST_F(WalManagerTest, DisabledWalSyncSkipsDirectorySyncAtCreation) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = false;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal_disabled";
+    WalManager init_mgr(_env, "");
+    init_mgr._wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                synced.push_back(try_any_cast<io::Path>(args[0]));
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    ASSERT_TRUE(init_mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+
+    std::string label = "disabled_create";
+    LoadBlockQueue queue(UniqueId(), label, 803, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                         false, 1000, 1024, DataTypes {});
+    std::vector<TSlotDescriptor> slots;
+    ASSERT_TRUE(queue.create_wal(32, 48, 803, label, _env->wal_mgr(), slots, 0).ok());
+    EXPECT_TRUE(synced.empty());
+    EXPECT_TRUE(queue.close_wal().ok());
+}
+
+TEST_F(WalManagerTest, PreExistingWalRootUnderSearchOnlyParent) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = true;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    const auto base = std::filesystem::canonical(_wal_dir);
+    const auto preexisting_root = base / "preexisting_wal";
+    const auto doris_dir = base / "doris";
+    const auto new_root = doris_dir / "wal";
+    ASSERT_TRUE(std::filesystem::create_directories(preexisting_root));
+    ASSERT_TRUE(std::filesystem::create_directories(doris_dir));
+
+    wal_manager_test::ScopedSyncPointProcessing sp;
+    std::vector<io::Path> synced;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                const auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                if (dir == base) {
+                    *try_any_cast_ret<Status>(args) = {
+                            Status::Error<ErrorCode::PERMISSION_DENIED>("permission denied"), true};
+                    return;
+                }
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    // Neither a pre-existing WAL root nor a newly created WAL dir under a pre-existing
+    // subdirectory should touch an external search-only (0711) ancestor directory.
+    WalManager preexisting_mgr(_env, preexisting_root.string());
+    ASSERT_TRUE(preexisting_mgr._init_wal_dirs().ok());
+    EXPECT_TRUE(synced.empty());
+
+    WalManager nested_mgr(_env, new_root.string());
+    ASSERT_TRUE(nested_mgr._init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {doris_dir}));
+    EXPECT_TRUE(std::filesystem::is_directory(new_root / "tmp"));
 }
 
 TEST_F(WalManagerTest, TestLastReplayWalFailedReason) {

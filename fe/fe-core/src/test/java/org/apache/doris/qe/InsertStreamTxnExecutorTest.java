@@ -17,15 +17,50 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
+import org.apache.doris.proto.InternalService;
+import org.apache.doris.proto.Types;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TDataSink;
+import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TOlapTableIndexTablets;
+import org.apache.doris.thrift.TOlapTableLocationParam;
+import org.apache.doris.thrift.TOlapTablePartition;
+import org.apache.doris.thrift.TOlapTablePartitionParam;
+import org.apache.doris.thrift.TOlapTableSink;
+import org.apache.doris.thrift.TPipelineFragmentParams;
+import org.apache.doris.thrift.TPipelineFragmentParamsList;
+import org.apache.doris.thrift.TPipelineInstanceParams;
+import org.apache.doris.thrift.TPlanFragment;
+import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStreamLoadPutRequest;
+import org.apache.doris.thrift.TTabletLocation;
+import org.apache.doris.thrift.TTxnParams;
+import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.GlobalTransactionMgrIface;
+import org.apache.doris.transaction.TransactionEntry;
 
 import com.google.common.collect.ImmutableMap;
-import org.junit.Assert;
-import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 public class InsertStreamTxnExecutorTest {
 
@@ -44,8 +79,73 @@ public class InsertStreamTxnExecutorTest {
 
             Backend selectedBackend = InsertStreamTxnExecutor.selectBackendForTxnLoad();
 
-            Assert.assertEquals(currentClusterBackend.getId(), selectedBackend.getId());
+            Assertions.assertEquals(currentClusterBackend.getId(), selectedBackend.getId());
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"20, 20, 1", "30, 10, 0"})
+    public void testAdaptiveBucketAtDispatch(long executionBe, long ownerBe, int bucket) throws Exception {
+        // BE 20 owns the second bucket. BE 30 owns neither and must route to a remote tablet.
+        Backend backend = createBackend(executionBe, "127.0.0.1", 9060);
+        SystemInfoService systemInfo = Mockito.mock(SystemInfoService.class);
+        Mockito.when(systemInfo.getBackendsByCurrentCluster()).thenReturn(ImmutableMap.of(executionBe, backend));
+        Mockito.when(systemInfo.selectBackendIdsByPolicy(Mockito.any(), Mockito.eq(1), Mockito.anyList()))
+                .thenReturn(Collections.singletonList(executionBe));
+        Database db = new Database(1L, "db");
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(table.getDatabase()).thenReturn(db);
+        Mockito.when(table.tryReadLock(1, TimeUnit.MINUTES)).thenReturn(true);
+        TransactionEntry entry = new TransactionEntry(new TTxnParams(), db, table);
+        TUniqueId loadId = new TUniqueId(1L, 2L);
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setDb("db").setTbl("tbl").setLoadId(loadId)
+                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN);
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        Mockito.when(proxy.execPlanFragmentsAsync(Mockito.any(), Mockito.any(TPipelineFragmentParamsList.class),
+                Mockito.eq(false))).thenReturn(CompletableFuture.completedFuture(
+                InternalService.PExecPlanFragmentResult.newBuilder()
+                        .setStatus(Types.PStatus.newBuilder().setStatusCode(TStatusCode.OK.getValue())).build()));
+        GlobalTransactionMgrIface txnMgr = Mockito.mock(GlobalTransactionMgrIface.class);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
+                MockedStatic<BackendServiceProxy> transport = Mockito.mockStatic(BackendServiceProxy.class);
+                MockedConstruction<NereidsStreamLoadPlanner> planners = Mockito.mockConstruction(
+                        NereidsStreamLoadPlanner.class, (planner, context) -> {
+                            Mockito.when(planner.plan(loadId)).thenReturn(adaptivePlan());
+                        })) {
+            env.when(Env::getCurrentEnv).thenReturn(Mockito.mock(Env.class));
+            env.when(Env::getCurrentSystemInfo).thenReturn(systemInfo);
+            env.when(Env::getCurrentGlobalTransactionMgr).thenReturn(txnMgr);
+            transport.when(BackendServiceProxy::getInstance).thenReturn(proxy);
+            new InsertStreamTxnExecutor(entry).beginTransaction(request);
+            ArgumentCaptor<TPipelineFragmentParamsList> plansCaptor =
+                    ArgumentCaptor.forClass(TPipelineFragmentParamsList.class);
+            Mockito.verify(proxy).execPlanFragmentsAsync(Mockito.any(), plansCaptor.capture(), Mockito.eq(false));
+            TOlapTableSink sink = plansCaptor.getValue().getParamsList().get(0)
+                    .getFragment().getOutputSink().getOlapTableSink();
+            TOlapTablePartition partition = sink.getPartition().getPartitions().get(0);
+            Assertions.assertTrue(sink.isSetEnableAdaptiveRandomBucket() && sink.isEnableAdaptiveRandomBucket());
+            Assertions.assertEquals(ownerBe, partition.getBucketBeId());
+            Assertions.assertEquals(bucket, partition.getLoadTabletIdx());
+            Assertions.assertEquals(Collections.singletonList(bucket), partition.getLocalBucketSeqs());
+            Assertions.assertEquals(ownerBe, partition.getIndexes().get(0).getBucketBeId());
+            Assertions.assertEquals(Collections.singletonList(bucket),
+                    partition.getIndexes().get(0).getLocalBucketSeqs());
+        }
+    }
+
+    private TPipelineFragmentParams adaptivePlan() {
+        TOlapTablePartition partition = new TOlapTablePartition().setId(4L).setNumBuckets(2).setLoadTabletIdx(0);
+        partition.addToIndexes(new TOlapTableIndexTablets(3L, Arrays.asList(100L, 101L)));
+        TOlapTableSink sink = new TOlapTableSink().setEnableAdaptiveRandomBucket(true)
+                .setPartition(new TOlapTablePartitionParam().setPartitions(Collections.singletonList(partition)))
+                .setLocation(new TOlapTableLocationParam().setTablets(Arrays.asList(
+                        new TTabletLocation(100L, Collections.singletonList(10L)),
+                        new TTabletLocation(101L, Collections.singletonList(20L)))));
+        TPipelineFragmentParams params = new TPipelineFragmentParams().setFragment(new TPlanFragment()
+                .setOutputSink(new TDataSink(TDataSinkType.OLAP_TABLE_SINK).setOlapTableSink(sink)));
+        params.addToLocalParams(new TPipelineInstanceParams().setFragmentInstanceId(new TUniqueId(1L, 3L))
+                .setPerNodeScanRanges(Collections.emptyMap()));
+        return params;
     }
 
     private Backend createBackend(long id, String host, int brpcPort) {

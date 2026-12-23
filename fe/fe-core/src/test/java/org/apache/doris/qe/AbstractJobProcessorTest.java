@@ -21,8 +21,6 @@ import org.apache.doris.common.Status;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
 import org.apache.doris.qe.runtime.PipelineExecutionTask;
-import org.apache.doris.qe.runtime.SingleFragmentPipelineTask;
-import org.apache.doris.thrift.TReportExecStatusParams;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -77,10 +75,6 @@ class AbstractJobProcessorTest {
         void setExecutionTask(PipelineExecutionTask executionTask) {
             this.executionTask = Optional.of(executionTask);
         }
-
-        @Override
-        protected void doProcessReportExecStatus(
-                TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {}
 
         @Override
         public void cancel(Status cancelReason) {}
