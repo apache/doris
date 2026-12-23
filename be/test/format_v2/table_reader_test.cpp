@@ -5029,9 +5029,10 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
     identity.clear();
     scan("ok.example", {.hit = true, .filters_ready = false});
     identity.assign(32, 'a');
-    // 4 KiB / four shards / four = 256 bytes per hint. The query could fund 512.
-    cache.get()->adjust_capacity_weighted(1.0 / 256);
-    ASSERT_EQ(cache.get()->get_capacity(), 4096);
+    // 2 KiB / four shards / four = 128 bytes per complete fine entry.
+    // Neither bitmap representation fits with the key and coarse charge.
+    cache.get()->adjust_capacity_weighted(1.0 / 512);
+    ASSERT_EQ(cache.get()->get_capacity(), 2048);
     small_cache = true;
     scan("small-cache.example");
     scan("small-cache.example", {.hit = true});
@@ -5135,14 +5136,18 @@ TEST(TableReaderTest, ConditionCacheFineFallsBackDuringResize) {
                 segment_v2::ConditionCache::ExternalCacheKey("resize", 1, 1, id, 0, 1, 1), coarse,
                 0, std::move(fine));
     };
+    const auto key_bytes = segment_v2::ConditionCache::ExternalCacheKey("resize", 1, 1, 1, 0, 1, 1)
+                                   .encode()
+                                   .size();
     cache.get()->adjust_capacity_weighted(0);
-    EXPECT_FALSE(cache.get()->can_build_fine(1));
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, tracker, key_bytes));
     cache.get()->adjust_capacity_weighted(1.0);
-    EXPECT_TRUE(cache.get()->can_build_fine(coarse->size()));
+    EXPECT_TRUE(cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes));
     // A busy resize lock must not stall publication of a coarse result.
     std::unique_lock guard(cache.get()->_resize_guard);
-    auto planner = std::async(std::launch::async,
-                              [&] { return cache.get()->can_build_fine(coarse->size()); });
+    auto planner = std::async(std::launch::async, [&] {
+        return cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes);
+    });
     EXPECT_EQ(planner.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     auto writer = std::async(std::launch::async, publish, 1);
     EXPECT_EQ(writer.wait_for(std::chrono::seconds(3)), std::future_status::ready);
@@ -5150,7 +5155,10 @@ TEST(TableReaderTest, ConditionCacheFineFallsBackDuringResize) {
     EXPECT_FALSE(planner.get());
     writer.get();
     cache.get()->adjust_capacity_weighted(0.1);
-    EXPECT_FALSE(cache.get()->can_build_fine(coarse->size()));
+    auto grouped = cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes);
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->bytes, coarse->size() * 16);
+    grouped.reset();
     publish(2);
     cache.get()->adjust_capacity_weighted(1.0);
     {
@@ -5197,19 +5205,39 @@ TEST(TableReaderTest, ConditionCacheFineSharesBuilderBudgetAcrossQueries) {
     ScopedConditionCacheForTest cache;
     auto first = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "first");
     auto second = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "second");
-    // Four 64 KiB builders fill the 256 KiB in-flight budget of this 1 MiB cache.
+    segment_v2::ConditionCache::ExternalCacheKey key("builder", 1, 1, 0, 0, 1, 1);
+    const auto key_bytes = key.encode().size();
+    // 256 exact granules fill the entry limit before the coarse/key/handle
+    // charge. Reserve the publishable grouped representation instead.
+    auto grouped = cache.get()->try_build_fine(0, 256, first, key_bytes);
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->bytes, 256 * 16);
+    grouped->keep[0] = 1;
+    auto coarse = std::make_shared<std::vector<bool>>(256, true);
+    cache.get()->insert(key, coarse, 0, std::move(grouped));
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.get()->lookup(key, &handle));
+    ASSERT_TRUE(handle.get_fine());
+    EXPECT_EQ(handle.get_fine()->bytes, 256 * 16);
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, first, 65536));
+
+    // Four 240-granule builders plus 64 granules occupy all 256 KiB of
+    // in-flight capacity. Each exact entry still fits its full entry budget.
     std::vector<std::shared_ptr<FineFilter>> held;
     for (int i = 0; i < 4; ++i) {
-        held.push_back(cache.get()->try_build_fine(i, 256, first));
+        held.push_back(cache.get()->try_build_fine(i, 240, first, key_bytes));
         ASSERT_TRUE(held.back());
+        EXPECT_EQ(held.back()->bytes, 240 * 256);
     }
-    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second));
+    held.push_back(cache.get()->try_build_fine(0, 64, second, key_bytes));
+    ASSERT_TRUE(held.back());
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second, key_bytes));
     held.pop_back();
-    EXPECT_TRUE(cache.get()->try_build_fine(0, 256, second));
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 64, second, key_bytes));
     cache.get()->reset_initial_capacity(0.5);
-    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second));
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second, key_bytes));
     held.clear();
-    EXPECT_TRUE(cache.get()->try_build_fine(0, 128, second));
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 120, second, key_bytes));
     EXPECT_EQ(first->consumption(), 0);
     EXPECT_EQ(second->consumption(), 0);
 }

@@ -2026,7 +2026,8 @@ Status TableReader::build_physical_splits(const FileScanSplit& source_split,
             if (cache) {
                 condition_cache_split_context->fine = cache->try_build_fine(
                         _condition_cache_ctx->base_granule, _condition_cache_ctx->num_granules,
-                        _runtime_state->query_mem_tracker());
+                        _runtime_state->query_mem_tracker(),
+                        condition_cache_split_context->parent_key.size());
             }
         }
     }

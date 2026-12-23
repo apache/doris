@@ -49,8 +49,10 @@ namespace doris {
 // Optional source-local Parquet hint. A set bit means "must check", including
 // every unknown or partial range. The coarse result remains authoritative.
 struct FineFilter {
-    static constexpr int BYTE_ROWS = 8;                  // One bit per file row.
-    static constexpr size_t MAX_BYTES = 2 * 1024 * 1024; // 8192 coarse granules per source.
+    static constexpr int BYTE_ROWS = 8; // Exact hint: one bit per file row.
+    static constexpr int GROUPED_ROWS = 16;
+    static constexpr size_t MAX_GRANULES = 8192;
+    int rows_per_bit = 1; // Fall back to the former 16-row granularity when exact does not fit.
     int64_t first_byte;
     size_t bytes;
     std::unique_ptr<uint8_t[]> keep;
@@ -58,6 +60,12 @@ struct FineFilter {
 
     static std::shared_ptr<FineFilter> create(int64_t base, size_t count,
                                               const std::shared_ptr<MemTrackerLimiter>& tracker);
+    // Reserve the charged workspace under cache resize protection; allocate its
+    // potentially large bitmap only after releasing the guard.
+    static std::shared_ptr<FineFilter> reserve(int64_t base, size_t count,
+                                               const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                               int rows_per_bit);
+    bool initialize();
     bool adds_pruning(const std::vector<bool>& coarse, int64_t base) const;
     void transfer_to(const std::shared_ptr<MemTrackerLimiter>& cache_tracker) {
         cache_tracker->consume(bytes);
@@ -209,17 +217,10 @@ public:
     void insert(const KeyType& key, std::shared_ptr<std::vector<bool>> filter_result,
                 int64_t base_granule = 0, std::shared_ptr<FineFilter> fine = nullptr);
 
-    // Skip even the temporary builder when the hint alone would exceed its budget.
-    // Publication rechecks the complete entry against the current capacity.
-    bool can_build_fine(size_t count) {
-        constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
-        std::shared_lock guard(_resize_guard, std::try_to_lock);
-        return guard.owns_lock() && count > 0 && count <= FineFilter::MAX_BYTES / width &&
-               count <= fine_entry_limit() / width;
-    }
-
+    // Admission and publication use the same complete-entry budget.
     std::shared_ptr<FineFilter> try_build_fine(int64_t base, size_t count,
-                                               const std::shared_ptr<MemTrackerLimiter>& query);
+                                               const std::shared_ptr<MemTrackerLimiter>& query,
+                                               size_t key_bytes);
 
     // Publishers may run in parallel. Only a resize needs exclusive access.
     int64_t adjust_capacity_weighted(double weight) override {
