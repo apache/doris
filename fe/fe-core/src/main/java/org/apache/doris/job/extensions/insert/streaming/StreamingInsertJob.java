@@ -32,6 +32,7 @@ import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.base.AbstractJob;
@@ -67,6 +68,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
@@ -453,7 +455,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 this.offsetProviderPersist = offsetProvider.getPersistInfo();
             }
         } catch (Exception ex) {
-            log.warn("init streaming insert job failed, sql: {}", getExecuteSql(), ex);
+            log.warn("init streaming insert job {} failed, sql: {}", getJobName(),
+                    NeedAuditEncryption.maskSqlForAudit(getExecuteSql()), ex);
             throw new RuntimeException(ex.getMessage());
         }
     }
@@ -601,13 +604,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             if (mergedSourceProperties != null) {
                 this.sourceProperties = mergedSourceProperties;
                 this.convertedSourceProperties = newConvertedSourceProperties;
-                logParts.add("source properties: " + alterJobCommand.getSourceProperties());
+                logParts.add("source properties: " + maskedForLog(alterJobCommand.getSourceProperties()));
             }
 
             // update target properties
             if (!alterJobCommand.getTargetProperties().isEmpty()) {
                 this.targetProperties.putAll(alterJobCommand.getTargetProperties());
-                logParts.add("target properties: " + alterJobCommand.getTargetProperties());
+                logParts.add("target properties: " + maskedForLog(alterJobCommand.getTargetProperties()));
             }
             log.info("Alter streaming job {}, {}", getJobId(), String.join(", ", logParts));
             logUpdateOperation();
@@ -1428,6 +1431,15 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                     targetDb);
         }
         return true;
+    }
+
+    /** Properties for the FE log: the values of sensitive keys, such as the source password, are masked. */
+    private static String maskedForLog(Map<String, String> properties) {
+        // PrintableMap on this branch does not mask JDBC URLs, which can contain credentials.
+        Map<String, String> display = new LinkedHashMap<>(properties);
+        display.replaceAll((key, value) -> DataSourceConfigKeys.JDBC_URL.equalsIgnoreCase(key)
+                ? PrintableMap.PASSWORD_MASK : value);
+        return new PrintableMap<>(display, "=", true, false, true, false).toString();
     }
 
     private String generateEncryptedSql() {
