@@ -725,7 +725,8 @@ TEST(BkdReaderTest, WideRangesBuildBothKindsOfContainer) {
     EXPECT_EQ(hits.cardinality(), points.size());
 }
 
-// A damaged leaf in the middle of one read is found like any other.
+// A damaged leaf in the middle of one read is found like any other, by its checksum or, in an index
+// without checksums, by the decoder.
 TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     std::vector<Point> points;
     for (uint32_t i = 0; i < 400; ++i) {
@@ -742,14 +743,17 @@ TEST(BkdReaderTest, DamagedWholeLeafHitIsReportedFromInsideARead) {
     Container damaged = opened.container;
     damaged.image[leaf_offset + leaf_length - 1] = 0xFF;
     CountingFileReader file(damaged.image);
-    std::unique_ptr<BkdReader> reader;
-    ASSERT_TRUE(BkdReader::open(&file, damaged.sections, &reader).ok());
-
     const std::vector<uint8_t> lower = sortable_bigint(0);
     const std::vector<uint8_t> upper = sortable_bigint(399);
-    roaring::Roaring hits;
-    const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
-    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    for (const bool has_leaf_crcs : {true, false}) {
+        SCOPED_TRACE(has_leaf_crcs ? "with checksums" : "without checksums");
+        damaged.sections.has_leaf_crcs = has_leaf_crcs;
+        std::unique_ptr<BkdReader> reader;
+        ASSERT_TRUE(BkdReader::open(&file, damaged.sections, &reader).ok());
+        roaring::Roaring hits;
+        const Status status = reader->range(Slice(lower), true, Slice(upper), true, &hits);
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << status;
+    }
 }
 
 // ---------------------------------------------------------------------------

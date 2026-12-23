@@ -263,7 +263,6 @@ TEST(BkdBuilderTest, RoundTripRebuildsEveryPointInOrder) {
     EXPECT_TRUE(splits_match_leaf_heads(reader, expected));
 }
 
-// Building with only required options must use the default leaf capacity.
 TEST(BkdBuilderTest, EveryLeafCarriesTheChecksumOfItsBlock) {
     std::vector<Point> points;
     for (uint32_t i = 0; i < 100; ++i) {
@@ -288,8 +287,17 @@ TEST(BkdBuilderTest, EveryLeafCarriesTheChecksumOfItsBlock) {
                   crc32c(Slice(built.data_bytes.data() + leaf.offset, end - leaf.offset)))
                 << "leaf " << i;
     }
+
+    // A failed open keeps the opened index, and a successful one drops its checksums.
+    EXPECT_FALSE(BkdIndexBlockReader::open(Slice(), built.data_bytes.size(), &reader).ok());
+    EXPECT_TRUE(reader.has_leaf_crcs());
+    ASSERT_TRUE(
+            BkdIndexBlockReader::open(Slice(built.index_bytes), built.data_bytes.size(), &reader)
+                    .ok());
+    EXPECT_FALSE(reader.has_leaf_crcs());
 }
 
+// Building with only required options must use the default leaf capacity.
 TEST(BkdBuilderTest, UntouchedOptionsUseTheDocumentedLeafCapacity) {
     BkdBuilderOptions options;
     options.bytes_per_dim = kBytesPerDim;

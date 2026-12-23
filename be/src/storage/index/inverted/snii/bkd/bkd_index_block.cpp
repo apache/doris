@@ -290,7 +290,10 @@ Status BkdIndexBlockReader::open(Slice framed, uint64_t data_length, BkdIndexBlo
 
     Slice payload;
     RETURN_IF_ERROR(read_section(framed, kBkdIndexSectionType, &payload));
-    return out->decode_payload(payload, data_length);
+    RETURN_IF_ERROR(out->decode_payload(payload, data_length));
+    // The new leaves have no checksums until read_leaf_crcs() loads them.
+    out->has_leaf_crcs_ = false;
+    return Status::OK();
 }
 
 Status BkdIndexBlockReader::read_leaf_crcs(Slice framed) {
