@@ -41,8 +41,23 @@
 #include "runtime/runtime_state.h"
 namespace doris {
 namespace {
-// A virtual slot can also wrap an index expression or a UDF. Functions that
-// opt out of constant evaluation (e.g. sleep) can have observable per-call effects.
+// Check whether an existing virtual slot's definition can share a result within a scan batch.
+// VirtualSlotRef::_init_column_reuse first requires a deterministic, non-blocking definition.
+// This helper then applies the following rules to the entire expression tree.
+//
+// - A nested virtual slot stores its definition outside children(). Use its prepared
+//   can_reuse_column() flag so an ineligible inner slot also disqualifies the outer slot.
+// - Reject MATCH and SEARCH. They can consume inverted-index results prepared for the
+//   current evaluation context.
+// - Each VectorizedFnCall must be a built-in that uses default constant evaluation.
+//   The arguments can be columns. This conservative rule excludes UDFs and built-ins
+//   such as sleep(1), where reusing the return value would skip the delay.
+// - All children must pass. Two REGEXP predicates that reference the same slot for
+//   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
+//   the entire definition ineligible even though trim itself passes.
+//
+// Eligibility alone does not guarantee a cache hit. VirtualColumnCache can select rows
+// from a full result, but a cached subset for [0, 2] cannot serve [2, 0] or the full batch.
 bool supports_virtual_column_reuse(const VExpr& expr) {
     if (expr.is_virtual_slot_ref()) {
         return assert_cast<const VirtualSlotRef&>(expr).can_reuse_column();
