@@ -4683,6 +4683,13 @@ TEST(MetaServiceHttpTest, RotateHttpTokenLifecycleAuthAndFailures) {
     EXPECT_FALSE(HttpTokenManager::instance().verify("token-D"));
     EXPECT_TRUE(HttpTokenManager::instance().verify("token-E"));
 
+    // A valid override cannot hide an invalid base token at startup or on reload.
+    write_file(base_conf, "http_token = ${\n");
+    write_file(custom_conf, "http_token = token-F\n");
+    EXPECT_EQ(send_req(brpc::HTTP_METHOD_POST, "rotate_http_token?token=token-E").first, 500);
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-F"));
+    write_file(base_conf, "http_token = token-base\n");
+
     // Empty configured token -> 400; unreadable config -> 500; state unchanged.
     fake_now_ms += 30 * 1000;
     write_file(custom_conf, "http_token =\n");

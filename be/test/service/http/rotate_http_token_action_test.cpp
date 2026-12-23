@@ -107,6 +107,15 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
         std::filesystem::remove_all(temp_dir, ec);
     }};
 
+    // A failed startup conversion must identify the field without printing its value.
+    write_text_file(custom_conf, "http_token = private-prefix-${\n");
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(config::init(custom_conf.c_str(), false, true, false));
+    const auto error = testing::internal::GetCapturedStderr();
+    EXPECT_NE(error.find("http_token"), std::string::npos);
+    EXPECT_EQ(error.find("private-prefix"), std::string::npos);
+    std::filesystem::remove(custom_conf);
+
     write_text_file(base_conf, "http_token = token-A\n");
     config::set_base_conf_path(base_conf.string());
     config::set_custom_conf_path(custom_conf.string());
@@ -232,6 +241,15 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
     EXPECT_FALSE(HttpTokenManager::instance().verify("token-C"));
     EXPECT_FALSE(HttpTokenManager::instance().verify("token-D"));
     EXPECT_TRUE(HttpTokenManager::instance().verify("token-E"));
+
+    // A valid override cannot hide an invalid base token at startup or on reload.
+    write_text_file(base_conf, "http_token = ${\n");
+    write_text_file(custom_conf, "http_token = token-F\n");
+    EXPECT_EQ(send_http_request(port, HttpMethod::POST, "/api/rotate_http_token?token=token-E")
+                      .status_code,
+              500);
+    EXPECT_FALSE(HttpTokenManager::instance().verify("token-F"));
+    write_text_file(base_conf, "http_token = token-base\n");
 
     // Empty config -> 400; unreadable directory -> 500; unconfigured empty runtime token -> 403.
     fake_now_ms.fetch_add(30 * 1000);

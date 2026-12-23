@@ -551,6 +551,12 @@ bool read_effective_string_config(const std::string& key, std::string* value, bo
             return false;
         }
         if (custom_exists) {
+            // Startup rejects an invalid base value even when the custom file overrides it.
+            std::string base_value;
+            bool base_found = false;
+            if (!props.get_or_default(key.c_str(), nullptr, base_value, &base_found)) {
+                return false;
+            }
             if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
                 !props.load(custom_path.c_str(), true)) {
                 return false;

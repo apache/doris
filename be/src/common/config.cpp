@@ -2505,6 +2505,7 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
     return out;
 }
 
+// A failed environment expansion can leave part of the HTTP token in raw_value.
 #define SET_FIELD(FIELD, TYPE, FILL_CONF_MAP, SET_TO_DEFAULT)                                  \
     if (strcmp((FIELD).type, #TYPE) == 0) {                                                    \
         TYPE new_value = TYPE();                                                               \
@@ -2512,6 +2513,9 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         std::string raw_value;                                                                 \
         if (!props.get_or_default((FIELD).name, ((SET_TO_DEFAULT) ? (FIELD).defval : nullptr), \
                                   new_value, &is_newval_set, raw_value)) {                     \
+            if (strcmp((FIELD).name, "http_token") == 0) {                                     \
+                raw_value = "******";                                                          \
+            }                                                                                  \
             std::cerr << "config field error: " << (FIELD).name << " = \"" << raw_value << '"' \
                       << std::endl;                                                            \
             return false;                                                                      \
@@ -2931,12 +2935,19 @@ Status read_effective_string_config(const std::string& key, std::string* value, 
         !props.load(base_path.c_str(), true)) {
         return Status::InternalError("Failed to read base config file");
     }
+    std::string raw_val;
     if (!custom_path.empty() && custom_path != base_path) {
         bool custom_exists = std::filesystem::exists(custom_path, ec);
         if (ec) {
             return Status::InternalError("Failed to stat custom config file");
         }
         if (custom_exists) {
+            // Startup rejects an invalid base value even when the custom file overrides it.
+            std::string base_value;
+            bool base_found = false;
+            if (!props.get_or_default(key.c_str(), nullptr, base_value, &base_found, raw_val)) {
+                return Status::InternalError("Failed to resolve base config value");
+            }
             if (!std::filesystem::is_regular_file(custom_path, ec) || ec ||
                 !props.load(custom_path.c_str(), true)) {
                 return Status::InternalError("Failed to read custom config file");
@@ -2944,7 +2955,6 @@ Status read_effective_string_config(const std::string& key, std::string* value, 
         }
     }
 
-    std::string raw_val;
     if (!props.get_or_default(key.c_str(), nullptr, *value, found, raw_val)) {
         value->clear();
         *found = false;

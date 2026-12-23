@@ -21,9 +21,13 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
 import org.apache.doris.common.ConfigException;
 import org.apache.doris.httpv2.HttpTokenManager;
+import org.apache.doris.httpv2.config.HttpToHttpsJettyConfig;
 import org.apache.doris.httpv2.entity.ResponseBody;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.eclipse.jetty.ee11.servlet.security.ConstraintSecurityHandler;
+import org.eclipse.jetty.ee11.webapp.WebAppContext;
+import org.eclipse.jetty.security.Constraint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -105,6 +109,27 @@ public class RotateHttpTokenActionTest {
         RequestMapping mapping = m.getAnnotation(RequestMapping.class);
         Assertions.assertArrayEquals(new String[] {"/api/rotate_http_token"}, mapping.path());
         Assertions.assertArrayEquals(new RequestMethod[] {RequestMethod.POST}, mapping.method());
+    }
+
+    @Test
+    public void testHttpsConstraintForRotation() throws Exception {
+        WebAppContext context = new WebAppContext();
+        new HttpToHttpsJettyConfig().configure(context);
+        ConstraintSecurityHandler handler = (ConstraintSecurityHandler) context.getSecurityHandler();
+        Assertions.assertTrue(handler.getConstraintMappings().stream().anyMatch(mapping ->
+                "/api/rotate_http_token".equals(mapping.getPathSpec()) && "POST".equals(mapping.getMethod())
+                        && mapping.getConstraint().getTransport() == Constraint.Transport.SECURE));
+    }
+
+    @Test
+    public void testResetAfterRemovingTokenOverride() throws Exception {
+        Files.writeString(customConf, "http_token = token-B\n");
+        Assertions.assertTrue(HttpTokenManager.getInstance().rotate(0).ok);
+        Files.delete(customConf);
+        Assertions.assertTrue(HttpTokenManager.getInstance().rotate(0).ok);
+        Files.writeString(customConf, "bad = " + "\\" + "u123\n");
+        ConfigBase.persistConfig(Collections.emptyMap(), true);
+        Assertions.assertEquals("token-A", ConfigBase.readEffectiveConfigValue("http_token"));
     }
 
     @Test

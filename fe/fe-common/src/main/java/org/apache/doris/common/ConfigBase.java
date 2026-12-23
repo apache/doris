@@ -645,15 +645,16 @@ public class ConfigBase {
             Properties customProps = new Properties();
             try (BufferedReader br = Files.newBufferedReader(Paths.get(customConfFile), Charset.defaultCharset())) {
                 customProps.load(br);
-                if ("http_token".equals(key)) {
-                    lastReadableCustomHttpToken = customProps.getProperty("http_token");
-                }
                 String customValue = resolvePropertyValue(customProps, key);
                 if (!customValue.isEmpty()) {
                     value = customValue;
                 }
             } catch (NoSuchFileException e) {
                 // Optional custom overlay does not exist.
+            }
+            if ("http_token".equals(key)) {
+                // A removed overlay must not be restored by a later reset.
+                lastReadableCustomHttpToken = customProps.getProperty(key);
             }
         }
         return value;
