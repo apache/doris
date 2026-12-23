@@ -340,6 +340,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         return true;
     }
 
+    @Override
+    public boolean supportsPartitionEnforcedFilters() {
+        return true;
+    }
+
     /**
      * The distinct scanned partitions among the just-planned ranges (FIX-L12) — restores legacy
      * {@code IcebergScanNode}'s {@code selectedPartitionNum = partitionMapInfos.size()} (keyed by
@@ -1061,6 +1066,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // a data file's consecutive byte-slices so partition JSON / identity map / delete carriers are computed
         // once per file, not per slice. The streaming source below holds its own.
         PerFileScratch scratch = new PerFileScratch();
+        if (partitioned && filter.isPresent()) {
+            scratch.partitionFilters = new IcebergPartitionFilterEvaluator(scanSchema, zone, filter.get());
+        }
         List<ConnectorScanRange> ranges = new ArrayList<>();
         try (SplitPlan plan = planFileScanTask(scan, session, table, filter, iceHandle, coarseSplitSize)) {
             for (FileScanTask task : plan.tasks) {
@@ -2075,6 +2083,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private List<Schema> retainedEqualitySchemas;
         private Iterator<Schema> remainingEqualitySchemas;
         private Map<Integer, Schema> visitedEqualitySchemas;
+        private IcebergPartitionFilterEvaluator partitionFilters;
+        private Set<Integer> enforced = Collections.emptySet();
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2195,6 +2205,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 .partitionSpecId(file.partitionSpecId)
                 .partitionDataJson(file.partitionDataJson)
                 .rawPartitionKey(file.rawPartitionKey)
+                .partitionEnforcedConjuncts(file.enforced)
                 .firstRowId(file.firstRowId)
                 .lastUpdatedSequenceNumber(file.lastUpdatedSequenceNumber)
                 .partitionValues(file.partitionValues)
@@ -2318,6 +2329,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         file.normalizedPath = normalizeFileLocation(dataFile, uriNormalizer);
         file.deleteCarriers = buildDeleteFiles(task, table, uriNormalizer, checkCancelled, encryptionBudget);
         file.encryption = encryption;
+        // A delete file can require a key even after the last SQL predicate on that key disappears.
+        if (file.partitionFilters != null) {
+            file.enforced = file.deleteCarriers.isEmpty()
+                    ? file.partitionFilters.enforced(task.spec(), dataFile.partition()) : Collections.emptySet();
+        }
         return file;
     }
 

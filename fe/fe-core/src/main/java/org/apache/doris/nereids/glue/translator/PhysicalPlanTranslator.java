@@ -3108,7 +3108,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private void updateScanSlotsMaterialization(ScanNode scanNode,
             Set<SlotId> requiredSlotIdSet, Set<SlotId> requiredByProjectSlotIdSet,
             PlanTranslatorContext context) {
-        Set<SlotId> requiredWithVirtualColumns = Sets.newHashSet(requiredSlotIdSet);
+        Set<SlotId> requiredWithVirtualColumns = Sets.newHashSet(requiredByProjectSlotIdSet);
         for (SlotDescriptor virtualSlot : scanNode.getTupleDesc().getSlots()) {
             Expr virtualColumn = virtualSlot.getVirtualColumn();
             if (virtualColumn == null) {
@@ -3123,11 +3123,18 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     .collect(Collectors.toSet());
             requiredWithVirtualColumns.addAll(virtualColumnInputSlotIds);
         }
+        if (scanNode instanceof PluginDrivenScanNode) {
+            PluginDrivenScanNode pluginScan = (PluginDrivenScanNode) scanNode;
+            preserveConnectorMustReadSlots(pluginScan, requiredWithVirtualColumns);
+            // Only predicate inputs outside the projection, virtual inputs and mandatory reads can disappear.
+            Set<SlotId> filterOnly = Sets.newHashSet(requiredSlotIdSet);
+            filterOnly.removeAll(requiredWithVirtualColumns);
+            pluginScan.setFilterOnlySlots(filterOnly);
+        }
+        requiredWithVirtualColumns.addAll(requiredSlotIdSet);
         if (scanNode instanceof OlapScanNode) {
             preserveStorageSemanticSlots((OlapScanNode) scanNode, requiredWithVirtualColumns, false);
             preserveExtraStorageKeySlots((OlapScanNode) scanNode, requiredWithVirtualColumns);
-        } else if (scanNode instanceof PluginDrivenScanNode) {
-            preserveConnectorMustReadSlots((PluginDrivenScanNode) scanNode, requiredWithVirtualColumns);
         }
         // Find the smallest column, for count(*) or other situation that slot is empty after prune
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());

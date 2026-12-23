@@ -628,8 +628,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     private boolean wouldRunSerialOnBe() {
         // Match BE ScanLocalState's external small-LIMIT rule before enlarging FE ranges.
-        return sessionVariable.enableAdaptivePipelineTaskSerialReadOnLimit && conjuncts.isEmpty()
-                && getLimit() > 0 && getLimit() <= sessionVariable.adaptivePipelineTaskSerialReadOnLimit;
+        return conjuncts.isEmpty() && hasSmallLimitForSerialRead();
+    }
+
+    protected boolean hasSmallLimitForSerialRead() {
+        return getLimit() > 0 && sessionVariable.enableAdaptivePipelineTaskSerialReadOnLimit
+                && getLimit() <= sessionVariable.adaptivePipelineTaskSerialReadOnLimit;
     }
 
     static boolean canSetBeSplitTarget(TFileRangeDesc rangeDesc, SessionVariable sessionVariable) {

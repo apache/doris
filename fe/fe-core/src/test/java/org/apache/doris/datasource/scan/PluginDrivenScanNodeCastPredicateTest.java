@@ -18,13 +18,25 @@
 package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
+import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TColumnCategory;
+import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -33,9 +45,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Guards how {@link PluginDrivenScanNode} keeps CAST predicates in Doris for a connector that cannot
@@ -89,6 +103,83 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
                 Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
         // ... and every conjunct must remain for Doris to evaluate.
         Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @Test
+    public void onlyCommonProofsPruneThePredicateAndItsLastInput() throws Exception {
+        List<Expr> planned = planConjuncts("cast(code as int) = 5 and id = 1");
+        Expr cast = planned.stream().filter(PluginDrivenScanNode::containsCastExpr).findFirst().get();
+        Expr plain = planned.stream().filter(expr -> !PluginDrivenScanNode.containsCastExpr(expr)).findFirst().get();
+        for (boolean mixed : List.of(true, false)) {
+            List<Expr> predicates = new ArrayList<>(List.of(cast, plain));
+            List<Integer> columns = readColumns(predicates, Set.of(0), mixed ? Set.of() : Set.of(0), -1);
+            Assertions.assertEquals(mixed ? List.of(cast, plain) : List.of(cast), predicates);
+            Assertions.assertEquals(mixed ? List.of(0, 1) : List.of(0), columns);
+        }
+    }
+
+    @Test
+    public void partialIntersectionUsesSentIndicesAfterCast() throws Exception {
+        List<Expr> predicates = new ArrayList<>(planConjuncts("cast(code as int) = 5 and a = 1 and b = 2 and c = 3"));
+        predicates.sort((left, right) -> Boolean.compare(PluginDrivenScanNode.containsCastExpr(right),
+                PluginDrivenScanNode.containsCastExpr(left)));
+        Assertions.assertTrue(PluginDrivenScanNode.containsCastExpr(predicates.get(0)));
+        List<Expr> original = List.copyOf(predicates);
+        // Only sent index 1 (original index 2) is guaranteed by both files.
+        Assertions.assertEquals(List.of(0, 1, 3), readColumns(predicates, Set.of(0, 1), Set.of(1, 2), -1));
+        Assertions.assertEquals(List.of(original.get(0), original.get(1), original.get(3)), predicates);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {8192, 10000, 10001})
+    public void lastFilterPreservesSmallLimitParallelism(int limit) throws Exception {
+        List<Expr> predicates = new ArrayList<>(planConjuncts("a = 1"));
+        Assertions.assertEquals(List.of(0), readColumns(predicates, Set.of(0), Set.of(0), limit));
+        Assertions.assertEquals(limit > 10000, predicates.isEmpty());
+    }
+
+    @Test
+    public void constantProjectionRetainsOnlyOneDriver() throws Exception {
+        List<Expr> predicates = new ArrayList<>(planConjuncts("a = 1 and b = 2"));
+        Assertions.assertEquals(List.of(0), readColumns(predicates, Set.of(0, 1), Set.of(0, 1), -1));
+        Assertions.assertTrue(predicates.isEmpty());
+    }
+
+    // Exercise the translator and final file-slot mapping, including the positions passed to BE.
+    private List<Integer> readColumns(List<Expr> predicates, Set<Integer> first, Set<Integer> second, int limit)
+            throws Exception {
+        PluginDrivenScanNode node = nodeWith(predicates, false);
+        TupleDescriptor desc = new TupleDescriptor(new TupleId(1));
+        List<Column> schema = new ArrayList<>();
+        for (Expr predicate : predicates) {
+            SlotDescriptor input = predicate.getInputSlotRef().iterator().next().getDesc();
+            desc.addSlot(input);
+            schema.add(input.getColumn());
+        }
+        Deencapsulation.setField(node, "desc", desc);
+        Deencapsulation.setField(node, "runtimeFilters", Collections.emptyList());
+        Deencapsulation.setField(node, "pushDownAggNoGroupingOp", TPushAggOp.NONE);
+        Deencapsulation.setField(node, "cachedPropertiesResult", ScanNodePropertiesResult.of(Collections.emptyMap()));
+        Mockito.doReturn(false).when(node).useTopnFilter();
+        Mockito.doReturn(Set.of()).when(node).mustReadColumnsFromConnector();
+        Mockito.doReturn(List.of()).when(node).getPathPartitionKeys();
+        Mockito.doReturn(schema).when(node).getPinnedFullSchema();
+        Mockito.doReturn(TColumnCategory.REGULAR).when(node).classifyColumn(Mockito.anyString(), Mockito.anyList());
+        node.params = new TFileScanRangeParams();
+        node.sessionVariable = new SessionVariable();
+        Mockito.doReturn((long) limit).when(node).getLimit();
+        Deencapsulation.invoke(new PhysicalPlanTranslator(), "updateScanSlotsMaterialization",
+                node, Set.copyOf(desc.getAllSlotIds()), Set.of(), new PlanTranslatorContext());
+        ConnectorScanRange left = Mockito.mock(ConnectorScanRange.class);
+        ConnectorScanRange right = Mockito.mock(ConnectorScanRange.class);
+        Mockito.when(left.getPartitionEnforcedConjuncts()).thenReturn(first);
+        Mockito.when(right.getPartitionEnforcedConjuncts()).thenReturn(second);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        node.trackPartitionFilters(List.of(left, right), filter.get());
+        Deencapsulation.invoke(node, "pruneConjunctsFromNodeProperties");
+        Deencapsulation.invoke(node, "updateRequiredSlots");
+        Assertions.assertEquals(desc.getSlots().size(), node.params.getRequiredSlotsSize());
+        return node.params.getColumnIdxs();
     }
 
     @Test
