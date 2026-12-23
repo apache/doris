@@ -71,6 +71,7 @@
 #include "storage/index/ann/ann_topn_runtime.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 
 namespace doris {
@@ -977,6 +978,11 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
                 // Skipping a VARIANT cast would let multi_match return only the other columns' hits.
                 if (origin_primitive_type == TYPE_VARIANT &&
                     function->get_name() == "multi_match") {
+                    if (index_context->read_schema()->column(column_id)->is_extracted_column()) {
+                        return Status::InvalidArgument(
+                                "multi_match requires a materialized string path with an inverted "
+                                "index");
+                    }
                     return Status::InvalidArgument(
                             "multi_match requires a direct VARIANT column, not a STRING cast");
                 }
@@ -1050,9 +1056,15 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
     // STRING side of a mixed query, before passing the two literals to multi_match.
     if (function->get_name() == "multi_match" &&
         (iterators.size() + 2 != estimated_size || arguments.size() != 2) &&
-        std::ranges::any_of(children(), [](const VExprSPtr& child) {
-            return child->is_slot_ref() &&
-                   remove_nullable(child->data_type())->get_primitive_type() == TYPE_VARIANT;
+        std::ranges::any_of(children(), [&](const VExprSPtr& child) {
+            // A materialized VARIANT path can be wrapped in a STRING cast.
+            const auto slot = expr_without_cast(child);
+            if (!slot->is_slot_ref()) {
+                return false;
+            }
+            const auto id = assert_cast<const VSlotRef*>(slot.get())->column_id();
+            const auto& column = *index_context->read_schema()->column(id);
+            return column.is_variant_type() || column.is_extracted_column();
         })) {
         return Status::InvalidArgument(
                 "multi_match with VARIANT requires an inverted index on every search column");
