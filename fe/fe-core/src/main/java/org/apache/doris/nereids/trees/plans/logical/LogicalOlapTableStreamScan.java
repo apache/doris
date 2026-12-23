@@ -324,15 +324,8 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
     @Override
     public LogicalOlapTableStreamScan withSelectedPartitionIds(List<Long> selectedPartitionIds,
                                                                boolean hasPartitionPredicate) {
-        return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
-                        groupExpression, Optional.of(getLogicalProperties()),
-                        selectedPartitionIds, true, hasPartitionPredicate, selectedTabletIds,
-                        selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
-                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
-                        colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
-                        scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, tableAlias,
-                        partitionPrunablePredicates, scanParams, readMode));
+        return copyWithPartitionInfo(selectedPartitionIds, true, hasPartitionPredicate,
+                partitionPrunablePredicates, partitionPrunablePredicates.isPresent() && isBaseTableScan());
     }
 
     @Override
@@ -357,12 +350,22 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
     @Override
     public LogicalOlapTableStreamScan withPartitionPrunablePredicates(
             Optional<PartitionPrunablePredicate> partitionPrunablePredicates) {
+        return copyWithPartitionInfo(selectedPartitionIds, partitionPruned, hasPartitionPredicate,
+                partitionPrunablePredicates, isBaseTableScan());
+    }
+
+    private LogicalOlapTableStreamScan copyWithPartitionInfo(List<Long> selectedPartitionIds,
+            boolean partitionPruned, boolean hasPartitionPredicate,
+            Optional<PartitionPrunablePredicate> partitionPrunablePredicates, boolean refreshTraits) {
+        // Recompute partition proofs on the new scan without allocating fresh ExprIds for the
+        // stream metadata columns already referenced by filters and projections above it.
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapTableStreamScan(relationId, (Table) table, qualifier,
-                        groupExpression, Optional.of(getLogicalProperties()),
+                        groupExpression, refreshTraits ? Optional.empty() : Optional.of(getLogicalProperties()),
                         selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
                         selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
-                        hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                        hints, cacheSlotWithSlotName, refreshTraits ? Optional.of(getOutput()) : cachedOutput,
+                        tableSample, directMvScan,
                         colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
                         scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, tableAlias,
                         partitionPrunablePredicates, scanParams, readMode));

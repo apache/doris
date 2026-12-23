@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -30,21 +31,27 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
+import org.apache.doris.nereids.trees.plans.PartitionPrunablePredicate;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.OlapScan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
@@ -55,6 +62,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
@@ -286,6 +294,210 @@ public class StatsCalculatorTest {
     }
 
     @Test
+    public void testProvenPartitionFilterUsesSelectedRows() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            EqualTo predicate = new EqualTo(fixture.slot, new IntegerLiteral(2));
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            StatsCalculator calculator = new StatsCalculator(null);
+            Assertions.assertEquals(1.5, calculator.computeFilter(filter, fixture.computeOlapScan()).getRowCount());
+
+            Assertions.assertTrue(fixture.scan.getLogicalProperties().getTrait().getProvenConjuncts().isEmpty());
+            fixture.prove(predicate);
+            filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            Statistics selected = fixture.computeOlapScan();
+            Assertions.assertEquals(4, calculator.computeFilter(filter, selected).getRowCount());
+            Assertions.assertEquals(4, calculator.computeFilter(filter,
+                    selected.withRowCountAndEnforceValid(4)).getRowCount());
+            Assertions.assertEquals(1, selected.findColumnStatistics(fixture.slot).ndv);
+            Assertions.assertEquals(0, selected.findColumnStatistics(fixture.slot).numNulls);
+        }
+    }
+
+    @Test
+    public void testProvenPartitionFilterUsesCopiedSlot() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            SlotReference snapshot = fixture.slot.withExprId(new ExprId(2));
+            PartitionPrunablePredicate proof = new PartitionPrunablePredicate(
+                    ImmutableSet.copyOf(fixture.scan.getSelectedPartitionIds()), ImmutableList.of(snapshot),
+                    ImmutableSet.of(new EqualTo(snapshot, new IntegerLiteral(2))));
+            fixture.scan = fixture.scan.withPartitionPrunablePredicates(Optional.of(proof));
+
+            EqualTo predicate = new EqualTo(fixture.slot, new IntegerLiteral(2));
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            Statistics selected = fixture.computeOlapScan();
+            Assertions.assertEquals(4, new StatsCalculator(null).computeFilter(filter, selected).getRowCount());
+            Assertions.assertEquals(1, selected.findColumnStatistics(fixture.slot).ndv);
+            Assertions.assertEquals(0, selected.findColumnStatistics(fixture.slot).numNulls);
+        }
+    }
+
+    @Test
+    public void testProvenPartitionFilterUsesCopiedSlotOnMvIndex() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, ColumnStatistic.UNKNOWN, null)) {
+            ConnectContext context = ConnectContext.get();
+            context.setStatementContext(new StatementContext(null, null));
+            IntegerLiteral value = new IntegerLiteral(2);
+            fixture.prove(new EqualTo(fixture.slot, value));
+
+            // Only the MV column's defining SlotRef links its new name and ExprId to the partition key.
+            OlapTable table = fixture.scan.getTable();
+            long mvIndexId = 20L;
+            Column mvColumn = new Column("mv_val", PrimitiveType.INT);
+            mvColumn.setDefineExpr(new SlotRef(null, fixture.slot.getName()));
+            SlotReference mvSlot = SlotReference.fromColumn(
+                    new ExprId(2), table, mvColumn, fixture.slot.getQualifier());
+            fixture.scan = fixture.scan.withMaterializedIndexSelected(mvIndexId)
+                    .withCachedOutput(ImmutableList.of(mvSlot));
+            Mockito.when(table.getRowCountForIndex(mvIndexId, true)).thenReturn(9L);
+            Mockito.when(table.getRowCountForPartitionIndex(1L, mvIndexId, true)).thenReturn(3L);
+            StatisticsCache.OlapTableStatistics mvStats = Env.getCurrentEnv().getStatisticsCache()
+                    .getOlapTableStats(fixture.scan);
+            Mockito.when(mvStats.getColumnStatistics(mvSlot.getName(), context)).thenReturn(ColumnStatistic.UNKNOWN);
+
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(new EqualTo(mvSlot, value)), fixture.scan);
+            Statistics selected = fixture.computeOlapScan();
+            Assertions.assertEquals(3, selected.getRowCount());
+            Assertions.assertEquals(3, new StatsCalculator(null).computeFilter(filter, selected).getRowCount());
+        }
+    }
+
+    @Test
+    public void testProvenPartitionFilterUsesAllPartitionRows() {
+        // Cached null counts can discount the IN predicate even though every partition satisfies it.
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            List<Long> allPartitions = ImmutableList.of(1L, 2L, 3L);
+            fixture.scan = fixture.scan.withSelectedPartitionIds(allPartitions);
+            InPredicate predicate = new InPredicate(fixture.slot,
+                    ImmutableList.of(new IntegerLiteral(1), new IntegerLiteral(2)));
+            fixture.prove(predicate);
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            Statistics scanStatistics = fixture.computeOlapScan();
+            Assertions.assertEquals(12, scanStatistics.getRowCount());
+            Assertions.assertEquals(12, new StatsCalculator(null).computeFilter(filter, scanStatistics).getRowCount());
+        }
+    }
+
+    @Test
+    public void testProvenPartitionFilterThroughAlias() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, ColumnStatistic.UNKNOWN, null)) {
+            IntegerLiteral value = new IntegerLiteral(2);
+            fixture.prove(new EqualTo(fixture.slot, value));
+            Alias alias = new Alias(fixture.slot, "partition_key");
+            LogicalProject<Plan> project = new LogicalProject<>(ImmutableList.of(fixture.slot, alias),
+                    fixture.scan);
+            LogicalFilter<Plan> filter = new LogicalFilter<>(
+                    ImmutableSet.of(new EqualTo(alias.toSlot(), value)), project);
+            StatsCalculator calculator = new StatsCalculator(null);
+            Statistics projected = calculator.computeProject(project, fixture.computeOlapScan());
+            Assertions.assertEquals(4, calculator.computeFilter(filter, projected).getRowCount());
+        }
+    }
+
+    @Test
+    public void testPartitionProofScope() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, ColumnStatistic.UNKNOWN, null)) {
+            EqualTo predicate = new EqualTo(fixture.slot, new IntegerLiteral(2));
+            fixture.prove(predicate);
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            LogicalLimit<Plan> limit = new LogicalLimit<>(3, 0, LimitPhase.ORIGIN, filter);
+            LogicalProject<Plan> project = new LogicalProject<>(ImmutableList.of(fixture.slot), limit);
+            Assertions.assertEquals(ImmutableSet.of(predicate),
+                    project.getLogicalProperties().getTrait().getProvenConjuncts());
+
+            Alias computed = new Alias(new EqualTo(fixture.slot, new IntegerLiteral(1)), "other");
+            LogicalProject<Plan> computedProject = new LogicalProject<>(ImmutableList.of(computed), project);
+            Assertions.assertTrue(computedProject.getLogicalProperties().getTrait().getProvenConjuncts().isEmpty());
+
+            LogicalOlapScan expanded = fixture.scan.withSelectedPartitionIds(ImmutableList.of(1L, 2L));
+            Assertions.assertTrue(expanded.getLogicalProperties().getTrait().getProvenConjuncts().isEmpty());
+        }
+    }
+
+    @Test
+    public void testPartitionProofRequiresMatchingPopulation() {
+        for (boolean wrapper : new boolean[] {false, true}) {
+            try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(
+                    false, ColumnStatistic.UNKNOWN, null, wrapper, true)) {
+                TableStatsMeta meta = Env.getCurrentEnv().getAnalysisManager()
+                        .findTableStatsStatus(fixture.scan.getTable().getId());
+                Mockito.when(meta.getRowCount(10L)).thenReturn(12L);
+                EqualTo predicate = new EqualTo(fixture.slot, new IntegerLiteral(2));
+                fixture.prove(predicate);
+                LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+                Statistics scanStats = fixture.computeOlapScan();
+                Assertions.assertEquals(wrapper ? 4 : 12, scanStats.getRowCount());
+                Assertions.assertEquals(wrapper ? 4 : 6,
+                        new StatsCalculator(null).computeFilter(filter, scanStats).getRowCount());
+            }
+        }
+    }
+
+    @Test
+    public void testProvenInRetainsKeyStatistics() {
+        ColumnStatistic cached = new ColumnStatisticBuilder(30000).setNdv(100).setNumNulls(300)
+                .setHotValues(ImmutableMap.of(new IntegerLiteral(42), 0.4f))
+                .setMinValue(1).setMinExpr(new IntLiteral(1)).setMaxValue(100).setMaxExpr(new IntLiteral(100))
+                .build();
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, cached, null)) {
+            OlapTable table = fixture.scan.getTable();
+            Mockito.when(table.getRowCountForIndex(10L, true)).thenReturn(30000L);
+            Mockito.when(table.getRowCountForPartitionIndex(1L, 10L, true)).thenReturn(10000L);
+            InPredicate predicate = new InPredicate(fixture.slot, ImmutableList.of(new IntegerLiteral(1),
+                    new IntegerLiteral(3), new IntegerLiteral(3), new NullLiteral(IntegerType.INSTANCE)));
+            fixture.prove(predicate);
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(predicate), fixture.scan);
+            Statistics result = new StatsCalculator(null).computeFilter(filter, fixture.computeOlapScan());
+            ColumnStatistic key = result.findColumnStatistics(fixture.slot);
+            Assertions.assertEquals(10000, result.getRowCount());
+            Assertions.assertEquals(2, key.ndv);
+            Assertions.assertEquals(0, key.numNulls);
+            Assertions.assertEquals(1, key.minValue);
+            Assertions.assertEquals(3, key.maxValue);
+            Assertions.assertNull(key.getHotValues());
+            Assertions.assertEquals(2, StatsCalculator.estimateGroupByRowCount(ImmutableList.of(fixture.slot), result));
+            Assertions.assertEquals(100, cached.ndv);
+        }
+    }
+
+    @Test
+    public void testProvenInWithStaleBounds() {
+        // The cached range [2, 2] contains neither option.
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            fixture.prove(new InPredicate(fixture.slot,
+                    ImmutableList.of(new IntegerLiteral(1), new IntegerLiteral(3))));
+            ColumnStatistic key = fixture.computeOlapScan().findColumnStatistics(fixture.slot);
+            Assertions.assertEquals(2, key.ndv);
+            Assertions.assertEquals(1, key.minValue);
+            Assertions.assertEquals(3, key.maxValue);
+            Assertions.assertEquals(0, key.numNulls);
+        }
+    }
+
+    @Test
+    public void testSingleResidualComparisonDiscardsStaleBounds() {
+        try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, newTableStatistic(2), null)) {
+            TableStatsMeta meta = Mockito.mock(TableStatsMeta.class);
+            OlapTable table = fixture.scan.getTable();
+            Mockito.when(Env.getCurrentEnv().getAnalysisManager().findTableStatsStatus(table.getId())).thenReturn(meta);
+            Mockito.when(meta.getBaseIndexDeltaRowCount(table)).thenReturn(100L);
+            EqualTo proven = new EqualTo(fixture.slot, new IntegerLiteral(2));
+            fixture.prove(proven);
+            Statistics input = fixture.computeOlapScan();
+            SlotReference payload = new SlotReference("payload", IntegerType.INSTANCE);
+            input.addColumnStats(payload, new ColumnStatisticBuilder(4).setNdv(4)
+                    .setMinValue(1).setMinExpr(new IntLiteral(1)).setMaxValue(10).setMaxExpr(new IntLiteral(10))
+                    .build());
+            LogicalFilter<Plan> filter = new LogicalFilter<>(ImmutableSet.of(proven,
+                    new GreaterThan(payload, new IntegerLiteral(10))), fixture.scan);
+            Statistics result = new StatsCalculator(null).computeFilter(filter, input);
+            Assertions.assertEquals(50, result.getRowCount());
+            Assertions.assertTrue(result.findColumnStatistics(payload).isUnKnown);
+            Assertions.assertEquals(1, result.findColumnStatistics(fixture.slot).ndv);
+            Assertions.assertEquals(0, result.getDeltaRowCount());
+        }
+    }
+
+    @Test
     public void testExplicitScanRowsDoNotInvalidateWholeIndexNdv() {
         ColumnStatistic tableStatistic = new ColumnStatisticBuilder(100_000).setNdv(50_000).build();
         try (MockPartitionPrunedScan fixture = mockPartitionPrunedScan(false, tableStatistic, null, true, false)) {
@@ -354,7 +566,6 @@ public class StatsCalculatorTest {
         StatisticsCache.OlapTableStatistics olapTableStatistics
                 = Mockito.mock(StatisticsCache.OlapTableStatistics.class);
         OlapTable table = explicitScanEstimate ? Mockito.mock(OlapTableWrapper.class) : Mockito.mock(OlapTable.class);
-        LogicalOlapScan scan = Mockito.mock(LogicalOlapScan.class);
         Partition selectedPartition = Mockito.mock(Partition.class);
 
         long selectedPartitionId = 1L;
@@ -370,12 +581,13 @@ public class StatsCalculatorTest {
             Mockito.when(olapTableStatistics.getPartitionColumnStatistics("p1", "val", connectContext))
                     .thenReturn(partitionStatistic);
         }
-        Mockito.when(scan.getTable()).thenReturn(table);
-        Mockito.when(scan.getSelectedIndexId()).thenReturn(baseIndexId);
-        Mockito.when(scan.getSelectedPartitionIds()).thenReturn(ImmutableList.of(selectedPartitionId));
-        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(slot));
-        Mockito.when(scan.getVirtualColumns()).thenReturn(ImmutableList.of());
         Mockito.when(table.getBaseIndexId()).thenReturn(baseIndexId);
+        Mockito.when(table.getKeysType()).thenReturn(KeysType.DUP_KEYS);
+        Mockito.when(table.getPartitionIds()).thenReturn(ImmutableList.of(1L, 2L, 3L));
+        Mockito.when(table.getPartition(Mockito.anyLong())).thenReturn(selectedPartition);
+        LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table)
+                .withCachedOutput(ImmutableList.of(slot))
+                .withSelectedPartitionIds(ImmutableList.of(selectedPartitionId));
         Mockito.when(table.getRowCountForIndex(baseIndexId, true)).thenReturn(12L);
         Mockito.when(table.getRowCountForPartitionIndex(selectedPartitionId, baseIndexId, true)).thenReturn(4L);
         if (explicitScanEstimate) {
@@ -384,7 +596,8 @@ public class StatsCalculatorTest {
             Mockito.when(((OlapTableWrapper) table).hasRowCountEstimates(baseIndexId)).thenReturn(true);
             Mockito.when(statisticsCache.getOlapTableStats(origin, baseIndexId)).thenReturn(olapTableStatistics);
         } else {
-            Mockito.when(statisticsCache.getOlapTableStats(scan)).thenReturn(olapTableStatistics);
+            Mockito.when(statisticsCache.getOlapTableStats(Mockito.any(OlapScan.class)))
+                    .thenReturn(olapTableStatistics);
         }
         if (userInjected) {
             TableStatsMeta tableStats = Mockito.mock(TableStatsMeta.class);
@@ -392,7 +605,6 @@ public class StatsCalculatorTest {
             Mockito.when(analysisManager.findTableStatsStatus(table.getId())).thenReturn(tableStats);
         }
         Mockito.when(table.getPartitionNum()).thenReturn(3);
-        Mockito.when(table.getPartition(selectedPartitionId)).thenReturn(selectedPartition);
         Mockito.when(table.getQualifiedDbName()).thenReturn("test");
         Mockito.when(selectedPartition.getName()).thenReturn("p1");
 
@@ -406,7 +618,7 @@ public class StatsCalculatorTest {
      */
     private static final class MockPartitionPrunedScan implements AutoCloseable {
         private final ConnectContext previousContext;
-        private final LogicalOlapScan scan;
+        private LogicalOlapScan scan;
         private final SlotReference slot;
         private final MockedStatic<Env> mockedEnv;
 
@@ -416,6 +628,13 @@ public class StatsCalculatorTest {
             this.scan = scan;
             this.slot = slot;
             this.mockedEnv = mockedEnv;
+        }
+
+        private void prove(Expression predicate) {
+            PartitionPrunablePredicate proof = new PartitionPrunablePredicate(
+                    ImmutableSet.copyOf(scan.getSelectedPartitionIds()), ImmutableList.of(slot),
+                    ImmutableSet.of(predicate));
+            scan = scan.withPartitionPrunablePredicates(Optional.of(proof));
         }
 
         private Statistics computeOlapScan() {

@@ -52,24 +52,32 @@ public class DataTrait {
     public static final DataTrait EMPTY_TRAIT
             = new DataTrait(new UniqueDescription().toImmutable(),
                     new UniformDescription().toImmutable(), new ImmutableSet.Builder<FdItem>().build(),
-                    ImmutableEqualSet.empty(), new FuncDepsDG.Builder().build());
+                    ImmutableEqualSet.empty(), new FuncDepsDG.Builder().build(), ImmutableSet.of());
     private final UniqueDescription uniqueSet;
     private final UniformDescription uniformSet;
     private final ImmutableSet<FdItem> fdItems;
     private final ImmutableEqualSet<Slot> equalSet;
     private final FuncDepsDG fdDg;
+    private final ImmutableSet<Expression> provenConjuncts;
 
     private DataTrait(UniqueDescription uniqueSet, UniformDescription uniformSet, ImmutableSet<FdItem> fdItems,
-            ImmutableEqualSet<Slot> equalSet, FuncDepsDG fdDg) {
+            ImmutableEqualSet<Slot> equalSet, FuncDepsDG fdDg, ImmutableSet<Expression> provenConjuncts) {
         this.uniqueSet = uniqueSet;
         this.uniformSet = uniformSet;
         this.fdItems = fdItems;
         this.equalSet = equalSet;
         this.fdDg = fdDg;
+        this.provenConjuncts = provenConjuncts;
+    }
+
+    /** Partition predicates known to hold on every output row, expressed in the output slots. */
+    public Set<Expression> getProvenConjuncts() {
+        return provenConjuncts;
     }
 
     public boolean isEmpty() {
-        return uniformSet.isEmpty() && uniqueSet.isEmpty() && equalSet.isEmpty() && fdDg.isEmpty();
+        return uniformSet.isEmpty() && uniqueSet.isEmpty() && equalSet.isEmpty() && fdDg.isEmpty()
+                && provenConjuncts.isEmpty();
     }
 
     public boolean isDependent(Set<Slot> dominate, Set<Slot> dependency) {
@@ -176,6 +184,7 @@ public class DataTrait {
         private ImmutableSet<FdItem> fdItems;
         private final ImmutableEqualSet.Builder<Slot> equalSetBuilder;
         private final FuncDepsDG.Builder fdDgBuilder;
+        private ImmutableSet<Expression> provenConjuncts = ImmutableSet.of();
 
         public Builder() {
             uniqueSet = new UniqueDescription();
@@ -185,12 +194,19 @@ public class DataTrait {
             fdDgBuilder = new FuncDepsDG.Builder();
         }
 
+        /** Copy all guarantees for the same output rows. */
         public Builder(DataTrait other) {
             this.uniformSet = new UniformDescription(other.uniformSet);
             this.uniqueSet = new UniqueDescription(other.uniqueSet);
             this.fdItems = ImmutableSet.copyOf(other.fdItems);
             equalSetBuilder = new ImmutableEqualSet.Builder<>(other.equalSet);
             fdDgBuilder = new FuncDepsDG.Builder(other.fdDg);
+            provenConjuncts = other.provenConjuncts;
+        }
+
+        // Merging traits (e.g. an outer join) does not in general preserve these predicates.
+        public void setProvenConjuncts(Set<Expression> conjuncts) {
+            provenConjuncts = ImmutableSet.copyOf(conjuncts);
         }
 
         public void addUniformSlot(Slot slot) {
@@ -384,14 +400,20 @@ public class DataTrait {
 
         public DataTrait build() {
             return new DataTrait(uniqueSet.toImmutable(), uniformSet.toImmutable(),
-                    ImmutableSet.copyOf(fdItems), equalSetBuilder.build(), fdDgBuilder.build());
+                    ImmutableSet.copyOf(fdItems), equalSetBuilder.build(), fdDgBuilder.build(), provenConjuncts);
         }
 
+        /** Drop guarantees that depend on slots absent from the output. */
         public void pruneSlots(Set<Slot> outputSlots) {
             uniformSet.removeNotContain(outputSlots);
             uniqueSet.removeNotContain(outputSlots);
             equalSetBuilder.removeNotContain(outputSlots);
             fdDgBuilder.removeNotContain(outputSlots);
+            if (!provenConjuncts.isEmpty()) {
+                provenConjuncts = provenConjuncts.stream()
+                        .filter(expr -> outputSlots.containsAll(expr.getInputSlots()))
+                        .collect(ImmutableSet.toImmutableSet());
+            }
         }
 
         public void pruneEqualSetSlots(Set<Slot> outputSlots) {

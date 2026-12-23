@@ -30,6 +30,9 @@
 12	120	UPDATE_BEFORE
 12	121	UPDATE_AFTER
 
+-- !dup_list_pruned_change_type --
+APPEND
+
 -- !dup_list_target --
 1	p1
 2	p2

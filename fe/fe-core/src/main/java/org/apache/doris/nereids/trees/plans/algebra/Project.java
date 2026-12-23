@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.algebra;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -29,7 +30,9 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.Collection;
 import java.util.HashSet;
@@ -43,6 +46,40 @@ import java.util.stream.Collectors;
  * Common interface for logical/physical project.
  */
 public interface Project extends ProjectMergeable {
+
+    @Override
+    default void computeProvenConjuncts(DataTrait.Builder builder) {
+        Set<Expression> proven = child(0).getLogicalProperties().getTrait().getProvenConjuncts();
+        if (proven.isEmpty()) {
+            return;
+        }
+        // A computed expression, even an injective one, cannot reuse the input predicate verbatim.
+        ImmutableListMultimap.Builder<Slot, Slot> mapping = ImmutableListMultimap.builder();
+        for (NamedExpression project : getProjects()) {
+            if (project instanceof Slot) {
+                mapping.put((Slot) project, (Slot) project);
+            } else if (project instanceof Alias && project.child(0) instanceof Slot) {
+                mapping.put((Slot) project.child(0), project.toSlot());
+            }
+        }
+        ImmutableListMultimap<Slot, Slot> outputs = mapping.build();
+        ImmutableSet.Builder<Expression> projected = ImmutableSet.builder();
+        for (Expression predicate : proven) {
+            Set<Slot> inputs = predicate.getInputSlots();
+            if (inputs.size() == 1) {
+                Slot input = inputs.iterator().next();
+                for (Slot output : outputs.get(input)) {
+                    projected.add(ExpressionUtils.replace(predicate, ImmutableMap.of(input, output)));
+                }
+            } else if (outputs.keySet().containsAll(inputs)) {
+                // Choose one output per input to avoid a cross product of aliases.
+                Map<Slot, Slot> replacements = inputs.stream()
+                        .collect(ImmutableMap.toImmutableMap(slot -> slot, slot -> outputs.get(slot).get(0)));
+                projected.add(ExpressionUtils.replace(predicate, replacements));
+            }
+        }
+        builder.setProvenConjuncts(projected.build());
+    }
 
     @Override
     default boolean canProcessProject(List<NamedExpression> parentProjects) {

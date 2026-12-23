@@ -49,6 +49,16 @@ public class Statistics {
 
     private long actualRowCount = -1L;
     private boolean isFromHbo = false;
+    // Logical guarantees alone do not imply that this estimate used the pruned population.
+    private boolean partitionPredicatesApplied;
+
+    public boolean arePartitionPredicatesApplied() {
+        return partitionPredicatesApplied;
+    }
+
+    public void setPartitionPredicatesApplied(boolean applied) {
+        partitionPredicatesApplied = applied;
+    }
 
     public Statistics(Statistics another) {
         this.rowCount = another.rowCount;
@@ -57,6 +67,7 @@ public class Statistics {
         this.tupleSize = another.tupleSize;
         this.deltaRowCount = another.getDeltaRowCount();
         this.isFromHbo = another.isFromHbo;
+        this.partitionPredicatesApplied = another.partitionPredicatesApplied;
     }
 
     public Statistics(double rowCount, int widthInJoinCluster,
@@ -104,6 +115,7 @@ public class Statistics {
     public Statistics withRowCountAndEnforceValid(double rowCount) {
         Statistics statistics = new Statistics(rowCount, widthInJoinCluster,
                 expressionToColumnStats, 0, isFromHbo);
+        statistics.partitionPredicatesApplied = partitionPredicatesApplied;
         statistics.enforceValid();
         return statistics;
     }

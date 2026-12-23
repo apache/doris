@@ -715,6 +715,10 @@ suite("test_table_stream_query_comprehensive", "nonConcurrent") {
         assertEquals("2", asStr(hHistory[1], 0))
         assertEquals("3", asStr(hHistory[2], 0))
 
+        order_qt_dup_list_pruned_change_type """
+            SELECT __DORIS_STREAM_CHANGE_TYPE_COL__ FROM dup_list_stream WHERE id = 2
+        """
+
         sql "INSERT INTO dup_list_target SELECT id, v FROM dup_list_stream"
         assertEquals(0, sql("SELECT id, v FROM dup_list_stream").size())
 
