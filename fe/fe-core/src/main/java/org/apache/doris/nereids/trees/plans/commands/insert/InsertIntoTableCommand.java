@@ -328,12 +328,7 @@ public class InsertIntoTableCommand extends Command
             DatabaseIf<?> targetDatabase = getTargetDatabase(targetTableIf);
             // check auth
             ConnectContext currentCtx = ConnectContext.get();
-            boolean isInternalMvRefresh = targetTableIf instanceof MTMV
-                    && currentCtx != null
-                    && currentCtx.getState().isInternal()
-                    && currentCtx.getStatementContext() != null
-                    && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
-                    && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+            boolean isInternalMvRefresh = resolveInternalMvRefreshTarget(currentCtx, targetTableIf);
             PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
             if (needAuthCheck(targetTableIf) && !Env.getCurrentEnv().getAccessManager()
                     .checkTblPriv(currentCtx, targetDatabase.getCatalog().getName(),
@@ -820,17 +815,34 @@ public class InsertIntoTableCommand extends Command
     }
 
     /**
+     * Resolves whether this write is an internal MTMV refresh targeting the recorded MV id.
+     * Rejects any sink whose resolved table id differs from the refresh target id (e.g. after a
+     * concurrent name swap).
+     */
+    public static boolean resolveInternalMvRefreshTarget(ConnectContext currentCtx, TableIf targetTable) {
+        if (currentCtx == null || currentCtx.getStatementContext() == null) {
+            return false;
+        }
+        long refreshTargetId = currentCtx.getStatementContext().getMtmvRefreshTargetId();
+        if (refreshTargetId == -1L) {
+            return false;
+        }
+        if (!(targetTable instanceof MTMV) || targetTable.getId() != refreshTargetId) {
+            throw new AnalysisException("Target materialized view '" + targetTable.getName()
+                    + "' (id=" + targetTable.getId()
+                    + ") does not match refresh target id " + refreshTargetId);
+        }
+        return currentCtx.getState().isInternal()
+                && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+    }
+
+    /**
      * get the target table of the insert command
      */
     public TableIf getTable(ConnectContext ctx) throws Exception {
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
         ConnectContext currentCtx = ConnectContext.get();
-        boolean isInternalMvRefresh = targetTableIf instanceof MTMV
-                && currentCtx != null
-                && currentCtx.getState().isInternal()
-                && currentCtx.getStatementContext() != null
-                && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTableIf.getId()
-                && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+        boolean isInternalMvRefresh = resolveInternalMvRefreshTarget(currentCtx, targetTableIf);
         PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
         if (!Env.getCurrentEnv().getAccessManager()
                 .checkTblPriv(currentCtx, targetTableIf.getDatabase().getCatalog().getName(),

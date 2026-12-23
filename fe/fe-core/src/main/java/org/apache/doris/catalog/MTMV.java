@@ -785,7 +785,7 @@ public class MTMV extends OlapTable {
 
     /**
      * The compute group explicitly declared on this MV, empty when the user did not declare one.
-     * An empty result keeps the existing implicit resolution (admin's group for auto refresh,
+     * An empty result keeps the existing implicit resolution (owner's group for auto refresh,
      * the session's group for a manual REFRESH).
      */
     public Optional<String> getComputeGroup() {

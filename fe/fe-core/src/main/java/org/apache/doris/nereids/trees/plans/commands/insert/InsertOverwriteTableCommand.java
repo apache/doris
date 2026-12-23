@@ -259,12 +259,8 @@ public class InsertOverwriteTableCommand extends Command
                         .checkDatabase(((OlapTable) targetTable).getQualifiedDbName(), ConnectContext.get());
                 // check auth
                 ConnectContext currentCtx = ConnectContext.get();
-                boolean isInternalMvRefresh = targetTable instanceof MTMV
-                        && currentCtx != null
-                        && currentCtx.getState().isInternal()
-                        && currentCtx.getStatementContext() != null
-                        && currentCtx.getStatementContext().getMtmvRefreshTargetId() == targetTable.getId()
-                        && currentCtx.getSessionVariable().allowModifyMaterializedViewData;
+                boolean isInternalMvRefresh = InsertIntoTableCommand.resolveInternalMvRefreshTarget(
+                        currentCtx, targetTable);
                 PrivPredicate requiredPriv = isInternalMvRefresh ? PrivPredicate.CREATE : PrivPredicate.LOAD;
                 if (!Env.getCurrentEnv().getAccessManager()
                         .checkTblPriv(currentCtx, targetTable.getDatabase().getCatalog().getName(),
