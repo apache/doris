@@ -19,11 +19,13 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.mtmv.ivm.agg.IvmAggMeta;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.base.Preconditions;
 
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +47,7 @@ public class IvmRewriteResult {
     private boolean normalizeRewritten;
     private boolean incrRefreshRewritten;
     private List<Slot> identityKeySlots;
+    private final Map<ExprId, ExprId> identityKeyOriginByExprId = new HashMap<>();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
     // statement builds is created with. Fixed while the MV is created and read back from its own
     // key model on every later statement, which is why it is carried per statement: CREATE has no
@@ -128,6 +131,20 @@ public class IvmRewriteResult {
 
     public void setIdentityKeySlots(List<Slot> identityKeySlots) {
         this.identityKeySlots = identityKeySlots;
+    }
+
+    /** Records that a materialized hidden identity-key alias originated from {@code originalKeyExprId}. */
+    public void recordIdentityKeyOrigin(ExprId hiddenKeyExprId, ExprId originalKeyExprId) {
+        identityKeyOriginByExprId.put(hiddenKeyExprId, originalKeyExprId);
+    }
+
+    /** Resolves a possibly materialized identity-key ExprId back to its original grouping/key slot ExprId. */
+    public ExprId resolveIdentityKeyOrigin(ExprId keyExprId) {
+        ExprId current = keyExprId;
+        while (identityKeyOriginByExprId.containsKey(current)) {
+            current = identityKeyOriginByExprId.get(current);
+        }
+        return current;
     }
 
     public KeysType getKeysType() {

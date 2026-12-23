@@ -441,7 +441,7 @@ class IvmAggDeltaHandler {
                 if (mvKey == null) {
                     continue;
                 }
-                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey);
+                Slot deltaKey = findDeltaKeyByIdentity(delta, identityKey, rewriteResult);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -460,9 +460,12 @@ class IvmAggDeltaHandler {
      * own delta slot), falling back to the name-keyed lookup for legacy callers whose keys
      * have distinct names.
      */
-    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey) {
+    private Slot findDeltaKeyByIdentity(DeltaPlanParts delta, Slot identityKey, IvmRewriteResult rewriteResult) {
+        ExprId originExprId = rewriteResult != null
+                ? rewriteResult.resolveIdentityKeyOrigin(identityKey.getExprId())
+                : identityKey.getExprId();
         for (Slot keySlot : delta.deltaGroupKeySlots) {
-            if (keySlot.getExprId().equals(identityKey.getExprId())) {
+            if (keySlot.getExprId().equals(originExprId)) {
                 return keySlot;
             }
         }
@@ -470,7 +473,16 @@ class IvmAggDeltaHandler {
     }
 
     private Slot findDeltaKeyByName(DeltaPlanParts delta, String name) {
-        Slot direct = delta.groupKeySlotsByName.get(name);
+        Slot direct = null;
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (keySlot.getName().equals(name)) {
+                if (direct != null) {
+                    throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
+                            "IVM ambiguous identity key match for key name: " + name);
+                }
+                direct = keySlot;
+            }
+        }
         if (direct != null) {
             return direct;
         }
@@ -481,13 +493,13 @@ class IvmAggDeltaHandler {
         // The embedded name was sanitized at the sink (IVM/Doris prefixes and _COL__ stripped,
         // possibly truncated), so the delta group keys must be sanitized the same way to match.
         Slot matched = null;
-        for (Map.Entry<String, Slot> entry : delta.groupKeySlotsByName.entrySet()) {
-            if (IvmUtil.sanitizeIvmKeyName(entry.getKey()).equals(embedded)) {
+        for (Slot keySlot : delta.deltaGroupKeySlots) {
+            if (IvmUtil.sanitizeIvmKeyName(keySlot.getName()).equals(embedded)) {
                 if (matched != null) {
                     throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                             "IVM ambiguous identity key match for embedded key name: " + embedded);
                 }
-                matched = entry.getValue();
+                matched = keySlot;
             }
         }
         return matched;

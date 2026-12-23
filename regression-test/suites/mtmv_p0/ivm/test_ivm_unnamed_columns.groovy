@@ -23,7 +23,7 @@ suite("test_ivm_unnamed_columns") {
         def rows = sql_return_maparray """
             SELECT Status, IvmRefreshMethod, IvmFallbackReason
             FROM tasks('type'='mv')
-            WHERE MvName = '${mvName}'
+            WHERE MvDatabaseName = '${context.dbName}' AND MvName = '${mvName}'
             ORDER BY CreateTime DESC
             LIMIT 1
         """
@@ -256,12 +256,14 @@ suite("test_ivm_unnamed_columns") {
     def readResultMeta = { String querySql ->
         def (rows, rsmd) = org.apache.doris.regression.util.JdbcUtils.executeToList(context.getConnection(), querySql)
         def labels = []
+        def names = []
         def types = []
         for (int i = 1; i <= rsmd.getColumnCount(); i++) {
             labels.add(rsmd.getColumnLabel(i))
+            names.add(rsmd.getColumnName(i))
             types.add(rsmd.getColumnTypeName(i))
         }
-        return [rows: rows, labels: labels, types: types]
+        return [rows: rows, labels: labels, names: names, types: types]
     }
     def emptyDryRun = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN""")
     assertEquals(0, emptyDryRun.rows.size())
@@ -361,6 +363,10 @@ suite("test_ivm_unnamed_columns") {
     assertEquals(65533, (dryRunTrunc[0].__cast_0 as String).length())
     def dryRunNoAutoCastPopulated = readResultMeta(
             """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN""")
+    assertEquals(1, dryRunNoAutoCastPopulated.rows.size())
+    def castIdx = dryRunNoAutoCastPopulated.labels.indexOf("__cast_0")
+    assertTrue(castIdx >= 0)
+    assertEquals(80000, (dryRunNoAutoCastPopulated.rows[0][castIdx] as String).length())
     refreshIncremental("mv_unnamed_trunc_str")
     def dryRunNoAutoCastEmpty = readResultMeta(
             """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN""")
@@ -448,4 +454,78 @@ suite("test_ivm_unnamed_columns") {
     assertEquals(15.0d, (dryRunKeySum[0].__avg_1 as Number).doubleValue(), 1e-6d)
     refreshIncremental("mv_unnamed_key_sum")
     order_qt_key_sum """SELECT __sum_0, __avg_1 FROM mv_unnamed_key_sum"""
+
+    // 16. ivm_use_full_keys=true with two omitted same-named grouping keys from a join (l.g, r.g)
+    // and unnamed COUNT(*): each hidden key must bind to its own delta grouping slot.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_join_l"""
+    sql """DROP TABLE IF EXISTS ivm_unnamed_join_r"""
+    sql """
+        CREATE TABLE ivm_unnamed_join_l (
+            id INT,
+            j INT,
+            g INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """
+        CREATE TABLE ivm_unnamed_join_r (
+            id INT,
+            j INT,
+            g INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_join_l VALUES (1, 5, 1)"""
+    sql """INSERT INTO ivm_unnamed_join_r VALUES (10, 5, 2)"""
+
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_full_keys_join_agg"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_full_keys_join_agg
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "ivm_use_full_keys" = "true"
+        )
+        AS SELECT COUNT(*) FROM ivm_unnamed_join_l l JOIN ivm_unnamed_join_r r ON l.j = r.j GROUP BY l.g, r.g;
+    """
+    refreshComplete("mv_unnamed_full_keys_join_agg")
+    sql """INSERT INTO ivm_unnamed_join_l VALUES (2, 5, 1)"""
+    def dryRunFullKeysJoin = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_full_keys_join_agg INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunFullKeysJoin.size())
+    assertEquals(2L, (dryRunFullKeysJoin[0].__count_0 as Number).longValue())
+    refreshIncremental("mv_unnamed_full_keys_join_agg")
+    order_qt_full_keys_join_agg """SELECT __count_0 FROM mv_unnamed_full_keys_join_agg"""
+
+    // 17. Exhausted dry run must preserve original MySQL column names (org_name) for direct aliases.
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_alias_meta"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_alias_meta
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT id AS key_id, v AS payload FROM ivm_unnamed_base;
+    """
+    refreshComplete("mv_unnamed_alias_meta")
+    sql """INSERT INTO ivm_unnamed_base VALUES (100, 1, 999)"""
+    def aliasMetaPopulated = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_alias_meta INCREMENTAL WITH DRY RUN""")
+    assertEquals(1, aliasMetaPopulated.rows.size())
+    refreshIncremental("mv_unnamed_alias_meta")
+    def aliasMetaEmpty = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_alias_meta INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, aliasMetaEmpty.rows.size())
+    assertEquals(aliasMetaPopulated.labels, aliasMetaEmpty.labels)
+    assertEquals(aliasMetaPopulated.names, aliasMetaEmpty.names)
+    assertEquals(aliasMetaPopulated.types, aliasMetaEmpty.types)
 }

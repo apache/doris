@@ -73,3 +73,6 @@
 -- !key_sum --
 30	15
 
+-- !full_keys_join_agg --
+2
+

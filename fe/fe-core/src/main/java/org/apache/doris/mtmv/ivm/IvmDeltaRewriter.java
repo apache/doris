@@ -154,11 +154,18 @@ public class IvmDeltaRewriter {
             }
             DataType targetType = DataType.fromCatalogType(col.getType());
             Expression sourceExpr = externalColumnMapping.get(colName);
-            DataType effectiveType = sourceExpr != null
-                    ? helper.coerceToSinkColumnType(sourceExpr, targetType).getDataType()
-                    : targetType;
-            outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), colName,
-                    effectiveType, col.isAllowNull(), ImmutableList.of()));
+            Expression effectiveExpr = sourceExpr != null
+                    ? helper.coerceToSinkColumnType(sourceExpr, targetType)
+                    : null;
+            if (effectiveExpr instanceof SlotReference) {
+                outputs.add(((SlotReference) effectiveExpr)
+                        .withExprId(StatementScopeIdGenerator.newExprId())
+                        .withName(colName));
+            } else {
+                DataType effectiveType = effectiveExpr != null ? effectiveExpr.getDataType() : targetType;
+                outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), colName,
+                        effectiveType, col.isAllowNull(), ImmutableList.of()));
+            }
         }
         outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.SEQUENCE_COL,
                 DataType.fromCatalogType(seqCol.getType()), seqCol.isAllowNull(), ImmutableList.of()));
