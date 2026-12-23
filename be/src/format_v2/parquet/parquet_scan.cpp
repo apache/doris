@@ -624,7 +624,8 @@ Status build_native_prefetch_ranges(
             // PARQUET-816 compatibility padding, so warm-up cannot target different bytes.
             ranges->push_back(
                     ParquetPageCacheRange {.offset = static_cast<int64_t>(chunk_range.offset),
-                                           .size = static_cast<int64_t>(chunk_range.length)});
+                                           .size = static_cast<int64_t>(chunk_range.length),
+                                           .leaf_column_id = leaf_column_id});
         }
     }
     return Status::OK();
@@ -1374,6 +1375,7 @@ void ParquetScanScheduler::reset_current_row_group() {
     _current_row_group_first_row = 0;
     _current_selected_ranges.clear();
     _current_offset_indexes.clear();
+    _current_page_pins.reset();
     _current_range_idx = 0;
     _current_range_rows_read = 0;
     // Readers are row-group scoped. If every remaining row was filtered, no future output can
@@ -1762,14 +1764,24 @@ Status ParquetScanScheduler::open_next_row_group(
     }
     auto* local_read_ahead = local_budget ? &*local_budget : nullptr;
     TEST_SYNC_POINT_CALLBACK("ParquetReader::local_read_ahead_budget", local_read_ahead);
-    // Probed predicate readers execute with the same budget as the other leaves. Their cursor
-    // stays on the base reader because the merge cache assumes sequential reads within a range.
-    RETURN_IF_ERROR(prepare_current_dictionary_filters(
-            file_context, file_schema, request, row_group_request.predicate_columns, row_group_idx,
-            row_group_metadata, local_read_ahead));
     _current_merge_range_active = file_context.set_native_random_access_ranges(
             native_ranges, detail::average_prefetch_range_size(native_ranges), _profile,
             _merge_read_slice_size);
+    if (!_current_merge_range_active && !request.row_ids.has_value()) {
+        // Page residency is independent of the condition cache. Schedule before
+        // dictionary filtering, which may already consume the first data header.
+        if (file_context.native_page_cache_enabled && !file_context.is_local_file() &&
+            !config::disable_storage_page_cache) {
+            _current_page_pins = std::make_shared<native::RowGroupPagePins>();
+        }
+        const auto prefetch_columns =
+                adaptive_predicate_prefetch_columns(request, row_group_request.predicate_columns);
+        RETURN_IF_ERROR(prefetch_current_row_group_columns(
+                file_context, file_schema, request, prefetch_columns, PrefetchStage::PREDICATE));
+    }
+    RETURN_IF_ERROR(prepare_current_dictionary_filters(
+            file_context, file_schema, request, row_group_request.predicate_columns, row_group_idx,
+            row_group_metadata, local_read_ahead));
 
     for (const auto& col : row_group_request.predicate_columns) {
         const auto local_id = col.column_id();
@@ -1800,18 +1812,9 @@ Status ParquetScanScheduler::open_next_row_group(
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
                 _current_dictionary_filters.contains(local_id), _scan_profile.column_reader_profile,
-                &column_reader, local_read_ahead));
+                &column_reader, local_read_ahead,
+                _current_page_pins ? &_current_page_pins->predicate : nullptr));
         _current_predicate_columns[local_id] = std::move(column_reader);
-    }
-    // Start warming filter-column chunks as soon as their row group is selected. The native
-    // BufferedFileStreamReader later consumes the same Doris file-cache blocks; prefetch never
-    // changes row/column materialization order.
-    if (!_current_merge_range_active) {
-        const auto prefetch_columns =
-                adaptive_predicate_prefetch_columns(request, row_group_request.predicate_columns);
-        RETURN_IF_ERROR(prefetch_current_row_group_columns(file_context, file_schema, request,
-                                                           prefetch_columns,
-                                                           &_current_predicate_prefetched));
     }
     for (const auto& col : row_group_request.non_predicate_columns) {
         const auto local_id = col.column_id();
@@ -1840,7 +1843,8 @@ Status ParquetScanScheduler::open_next_row_group(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead,
+                _current_page_pins ? &_current_page_pins->output : nullptr));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
     if (!_current_merge_range_active &&
@@ -1851,8 +1855,7 @@ Status ParquetScanScheduler::open_next_row_group(
         // this until at least one row survives the predicate phase.
         RETURN_IF_ERROR(prefetch_current_row_group_columns(
                 file_context, file_schema, request,
-                physical_non_predicate_columns(row_group_request),
-                &_current_non_predicate_prefetched));
+                physical_non_predicate_columns(row_group_request), PrefetchStage::OUTPUT));
     }
     if (_parquet_profile != nullptr) {
         update_counter_if_not_null(
@@ -2346,7 +2349,8 @@ Status ParquetScanScheduler::prepare_current_dictionary_filters(
                 row_group_idx, _current_selected_ranges, _current_offset_indexes, _timezone,
                 _int96_timezone, file_context.native_io_ctx, _runtime_state,
                 file_context.native_page_cache_enabled, file_context.native_page_cache_file_key,
-                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
+                true, _scan_profile.column_reader_profile, &column_reader, local_read_ahead,
+                _current_page_pins ? &_current_page_pins->predicate : nullptr));
         MutableColumnPtr dictionary_values;
         {
             SCOPED_TIMER(_scan_profile.dict_filter_read_dict_time);
@@ -3036,16 +3040,18 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
         ParquetFileContext& file_context,
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request,
-        const std::vector<format::LocalColumnIndex>& scan_columns, bool* prefetched) {
-    DORIS_CHECK(prefetched != nullptr);
+        const std::vector<format::LocalColumnIndex>& scan_columns, PrefetchStage stage) {
+    const bool predicate = stage == PrefetchStage::PREDICATE;
+    auto& prefetched =
+            predicate ? _current_predicate_prefetched : _current_non_predicate_prefetched;
     // Row-ID requests remain selective even without conjuncts. Whole-chunk dry-run prefetch
     // would download unselected bytes without query accounting; demand reads retain IOContext stats.
-    if (request.row_ids.has_value() || _current_merge_range_active || *prefetched ||
+    if (request.row_ids.has_value() || _current_merge_range_active || prefetched ||
         scan_columns.empty() || _current_row_group_id < 0 ||
         file_context.native_metadata == nullptr) {
         return Status::OK();
     }
-    *prefetched = true;
+    prefetched = true;
     // The scanner request separates predicate and non-predicate columns so Parquet can read
     // predicate columns first and lazily materialize the rest. Keep the same contract for
     // prefetch: callers decide which side to warm, and this helper only translates that selected
@@ -3057,7 +3063,42 @@ Status ParquetScanScheduler::prefetch_current_row_group_columns(
     RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
             metadata, file_schema, scan_columns, _current_row_group_id,
             file_context.native_file->size(), compat.parquet_816_padding, &ranges));
-    file_context.prefetch_ranges(ranges, nullptr);
+    native::ParquetPagePins* pins = nullptr;
+    if (_current_page_pins) {
+        pins = predicate ? &_current_page_pins->predicate : &_current_page_pins->output;
+    }
+    std::unordered_set<int64_t> deferred_blocks;
+    const auto& physical = _current_row_group_request ? *_current_row_group_request : request;
+    if (pins && predicate && scan_columns.size() < physical.predicate_columns.size()) {
+        // Adaptive filtering can schedule a strict subset of the predicate leaves.
+        // Preserve shared boundary blocks without warming entire deferred columns.
+        std::vector<ParquetPageCacheRange> all;
+        RETURN_IF_ERROR(detail::build_native_prefetch_ranges(
+                metadata, file_schema, physical.predicate_columns, _current_row_group_id,
+                file_context.native_file->size(), compat.parquet_816_padding, &all));
+        std::unordered_set<int> scheduled;
+        for (const auto& range : ranges) {
+            scheduled.insert(range.leaf_column_id);
+        }
+        const int64_t block = config::file_cache_each_block_size;
+        for (const auto& range : all) {
+            if (!scheduled.contains(range.leaf_column_id)) {
+                deferred_blocks.insert(range.offset / block);
+                deferred_blocks.insert((range.end_offset() - 1) / block);
+            }
+        }
+    }
+    file_context.prefetch_ranges(ranges, _current_row_group_id, _current_offset_indexes,
+                                 _current_selected_ranges, pins, std::move(deferred_blocks));
+    if (pins) {
+        const auto& stats = pins->statistics();
+        const auto& counters = _scan_profile.page_cache_probe;
+        update_counter_if_not_null(counters.header_decode_ns, stats.header_decode_ns);
+        update_counter_if_not_null(counters.probes, stats.probes);
+        update_counter_if_not_null(counters.abandoned_pages, stats.abandoned_pages);
+        update_counter_if_not_null(counters.fallback_chunks, stats.fallback_chunks);
+        update_counter_if_not_null(counters.skipped_bytes, stats.skipped_bytes);
+    }
     return Status::OK();
 }
 
@@ -3163,10 +3204,9 @@ Status ParquetScanScheduler::read_current_row_group_batch(
         // materializing non-predicate columns, so fully filtered batches avoid unnecessary IO.
         const auto& physical_request =
                 _current_row_group_request != nullptr ? *_current_row_group_request : request;
-        RETURN_IF_ERROR(
-                prefetch_current_row_group_columns(file_context, file_schema, request,
-                                                   physical_non_predicate_columns(physical_request),
-                                                   &_current_non_predicate_prefetched));
+        RETURN_IF_ERROR(prefetch_current_row_group_columns(
+                file_context, file_schema, request,
+                physical_non_predicate_columns(physical_request), PrefetchStage::OUTPUT));
     }
 
     if (selected_rows > _batch_size) {
@@ -3323,8 +3363,18 @@ Status ParquetScanScheduler::read_next_batch(
         size_t* rows, bool* eof) {
     DORIS_CHECK(_active_request != nullptr);
     *rows = 0;
+    // The downstream operator can pause after the final nonempty batch. Release
+    // unused reservations now, once all deferred slices have been materialized.
+    auto release_finished_pins = [&] {
+        if (_current_page_pins && _current_range_idx == _current_selected_ranges.size() &&
+            _pending_predicate_selection.empty()) {
+            _current_page_pins->predicate.clear();
+            _current_page_pins->output.clear();
+        }
+    };
     if (!_pending_predicate_selection.empty()) {
         RETURN_IF_ERROR(materialize_pending_predicate_batch(*_active_request, file_block, rows));
+        release_finished_pins();
         *eof = false;
         return Status::OK();
     }
@@ -3402,6 +3452,7 @@ Status ParquetScanScheduler::read_next_batch(
             _publish_adaptive_state();
             continue;
         }
+        release_finished_pins();
         *eof = false;
         return Status::OK();
     }

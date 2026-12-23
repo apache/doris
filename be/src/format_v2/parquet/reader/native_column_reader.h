@@ -81,7 +81,8 @@ public:
                          const std::string& page_cache_file_key, bool enable_dictionary_filter,
                          ParquetColumnReaderProfile profile,
                          std::unique_ptr<ParquetColumnReader>* reader,
-                         ParquetLocalReadAhead* local_read_ahead = nullptr);
+                         ParquetLocalReadAhead* local_read_ahead = nullptr,
+                         native::ParquetPagePins* pins = nullptr);
 
     ~NativeColumnReader() override;
 
@@ -122,7 +123,7 @@ private:
                 std::optional<const cctz::time_zone*> int96_timezone_override,
                 io::IOContext* io_ctx, RuntimeState* runtime_state, bool enable_page_cache,
                 const std::string& page_cache_file_key, bool enable_dictionary_filter,
-                ParquetLocalReadAhead* local_read_ahead);
+                ParquetLocalReadAhead* local_read_ahead, native::ParquetPagePins* pins);
 
     Status read_with_filter(int64_t rows, const uint8_t* filter_data, bool filter_all,
                             MutableColumnPtr& column, const DataTypePtr& output_type,

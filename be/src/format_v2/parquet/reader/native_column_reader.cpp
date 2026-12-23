@@ -305,7 +305,8 @@ Status NativeColumnReader::create(
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
         bool enable_dictionary_filter, ParquetColumnReaderProfile profile,
-        std::unique_ptr<ParquetColumnReader>* reader, ParquetLocalReadAhead* local_read_ahead) {
+        std::unique_ptr<ParquetColumnReader>* reader, ParquetLocalReadAhead* local_read_ahead,
+        native::ParquetPagePins* pins) {
     if (reader == nullptr) {
         return Status::InvalidArgument("Native parquet reader result is null");
     }
@@ -360,7 +361,7 @@ Status NativeColumnReader::create(
             std::move(file), metadata, row_group_id, field, std::move(schema_node),
             std::move(projected_ids), selected_ranges, offset_indexes, timezone,
             int96_timezone_override, io_ctx, runtime_state, enable_page_cache, page_cache_file_key,
-            enable_dictionary_filter, local_read_ahead));
+            enable_dictionary_filter, local_read_ahead, pins));
     *reader = std::move(native_reader);
     return Status::OK();
 }
@@ -373,7 +374,8 @@ Status NativeColumnReader::init(
         const cctz::time_zone* timezone,
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
-        bool enable_dictionary_filter, ParquetLocalReadAhead* local_read_ahead) {
+        bool enable_dictionary_filter, ParquetLocalReadAhead* local_read_ahead,
+        native::ParquetPagePins* pins) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(metadata != nullptr);
     DORIS_CHECK(field != nullptr);
@@ -421,7 +423,8 @@ Status NativeColumnReader::init(
                                                                         ? thrift_metadata.created_by
                                                                         : ""),
                         .enable_strict_mode =
-                                runtime_state != nullptr && runtime_state->enable_strict_mode()},
+                                runtime_state != nullptr && runtime_state->enable_strict_mode(),
+                        .page_pins = pins},
             .file_crypto = metadata->encryption().get()};
     RETURN_IF_ERROR(native::ColumnReader::create(context, field, false, _native_reader));
     DORIS_CHECK(_native_reader != nullptr);

@@ -107,6 +107,14 @@ struct ParquetColumnReaderProfile {
 
 // ============================================================================
 // ============================================================================
+struct ParquetPageProbeProfile {
+    RuntimeProfile::Counter* header_decode_ns = nullptr;
+    RuntimeProfile::Counter* probes = nullptr;
+    RuntimeProfile::Counter* abandoned_pages = nullptr;
+    RuntimeProfile::Counter* fallback_chunks = nullptr;
+    RuntimeProfile::Counter* skipped_bytes = nullptr;
+};
+
 struct ParquetScanProfile {
     RuntimeProfile::Counter* raw_rows_read = nullptr; // logical rows consumed before filtering
     RuntimeProfile::Counter* selected_rows = nullptr; // rows selected after conjunct filtering
@@ -125,6 +133,7 @@ struct ParquetScanProfile {
     RuntimeProfile::Counter* predicate_compaction_time = nullptr;
     RuntimeProfile::Counter* predicate_compaction_bytes = nullptr;
     RuntimeProfile::Counter* predicate_compaction_count = nullptr;
+    ParquetPageProbeProfile page_cache_probe;
     RuntimeProfile::Counter* predicate_alignment_columns = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_batches = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_rows = nullptr;
@@ -270,6 +279,7 @@ struct ParquetProfile {
     RuntimeProfile::Counter* predicate_compaction_time = nullptr;
     RuntimeProfile::Counter* predicate_compaction_bytes = nullptr;
     RuntimeProfile::Counter* predicate_compaction_count = nullptr;
+    ParquetPageProbeProfile page_cache_probe;
     RuntimeProfile::Counter* predicate_alignment_columns = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_batches = nullptr;
     RuntimeProfile::Counter* fixed_width_predicate_direct_rows = nullptr;

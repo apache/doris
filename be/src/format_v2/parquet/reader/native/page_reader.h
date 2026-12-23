@@ -20,12 +20,16 @@
 #include <gen_cpp/parquet_types.h>
 #include <stdint.h>
 
+#include <array>
 #include <memory>
+#include <span>
 #include <string>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "storage/cache/page_cache.h"
 #include "util/block_compression.h"
@@ -47,10 +51,68 @@ struct IOContext;
 struct Slice;
 } // namespace doris
 
+namespace doris::format::parquet {
+struct RowRange;
+}
+
 namespace doris::format::parquet::native {
-/**
- * Use to deserialize parquet page header, and get the page data in iterator interface.
- */
+
+struct ParquetPagePinBudget {
+    // Failed probes count too, so a cold suffix cannot cause unbounded work.
+    size_t remaining_bytes = 8 * 1024 * 1024;
+    size_t remaining_probes = 128;
+};
+
+class ParquetPagePins {
+public:
+    explicit ParquetPagePins(ParquetPagePinBudget& budget) : _budget(budget) {}
+    // The cold ranges are submitted to FileCache. Cap fragmentation on alternating
+    // hits and misses, merging the tail into the last request when the cap is reached.
+    struct Plan {
+        struct Range {
+            int64_t start;
+            int64_t end;
+        };
+        std::array<Range, 8> ranges {};
+        size_t count = 0;
+        void add(int64_t start, int64_t end);
+    };
+
+    Plan plan_chunk(StoragePageCache& cache, const std::string& file_key, int64_t start,
+                    int64_t end, const tparquet::OffsetIndex* index = nullptr,
+                    std::span<const doris::format::parquet::RowRange> selected = {});
+    void clear() { _pages.clear(); }
+    bool take(uint64_t end, uint64_t offset, PageCacheHandle* handle);
+    void release_before(uint64_t end, uint64_t offset);
+    uint64_t next_pinned_offset(uint64_t end, uint64_t offset) const;
+
+    // Each stage contributes its scheduling counters once.
+    struct Statistics {
+        int64_t header_decode_ns = 0;
+        int64_t probes = 0;
+        int64_t abandoned_pages = 0;
+        int64_t fallback_chunks = 0;
+        int64_t skipped_bytes = 0;
+    };
+    const Statistics& statistics() const { return _stats; }
+
+private:
+    // Keep only tracked descriptors. Thrift statistics can be larger than the page body.
+    using Pages = DorisMap<std::pair<uint64_t, uint64_t>, PageCacheHandle>;
+    int64_t _pin_page(StoragePageCache& cache, const std::string& file_key, int64_t offset,
+                      int64_t end, int64_t span);
+    Pages _pages;
+    ParquetPagePinBudget& _budget;
+    Statistics _stats;
+};
+
+// A predicate on s.a and a deferred projection of s have independent cursors.
+// Neither reader may take or discard the other's handles, even for identical offsets.
+struct RowGroupPagePins {
+    ParquetPagePinBudget budget;
+    ParquetPagePins predicate {budget};
+    ParquetPagePins output {budget};
+};
 
 // Session-level options for parquet page reading/caching.
 struct ParquetPageReadContext {
@@ -59,6 +121,7 @@ struct ParquetPageReadContext {
     std::string page_cache_file_key;
     bool data_page_v2_always_compressed = false;
     std::shared_ptr<ParquetColumnCrypto> encryption;
+    ParquetPagePins* pins = nullptr;
     ParquetPageReadContext() = default;
     ParquetPageReadContext(bool enable_parquet_file_page_cache, std::string page_cache_file_key,
                            bool data_page_v2_always_compressed = false,
@@ -99,6 +162,9 @@ private:
     std::string _file_key_prefix;
 };
 
+/**
+ * Use to deserialize parquet page header, and get the page data in iterator interface.
+ */
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 class PageReader {
 public:
@@ -285,6 +351,10 @@ public:
 
 private:
     void _reset_page() {
+        // An OffsetIndex can jump over pages without ever parsing their headers.
+        if (_page_read_ctx.pins) {
+            _page_read_ctx.pins->release_before(_end_offset, _offset);
+        }
         // Page advancement ends payload/level borrows; dictionary data has already been copied.
         // Header lookup can be disabled for the next page, so it cannot clear the old handle.
         _page_cache_handle = PageCacheHandle();

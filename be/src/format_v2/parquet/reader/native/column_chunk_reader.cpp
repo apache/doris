@@ -1371,72 +1371,68 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
 
     // First, try to reuse a cache handle previously discovered by PageReader
     // (header-only lookup) to avoid a second lookup here.
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
-        if (_page_reader->has_page_cache_handle()) {
-            const PageCacheHandle& handle = _page_reader->page_cache_handle();
-            Slice cached = handle.data();
-            size_t header_size = _page_reader->header_bytes().size();
-            size_t levels_size = 0;
-            if (header->__isset.data_page_header_v2) {
-                const tparquet::DataPageHeaderV2& header_v2 = header->data_page_header_v2;
-                size_t rl = header_v2.repetition_levels_byte_length;
-                size_t dl = header_v2.definition_levels_byte_length;
-                levels_size = rl + dl;
-                if (UNLIKELY(header_size > cached.size ||
-                             levels_size > cached.size - header_size)) {
-                    return Status::Corruption("Cached Parquet page is shorter than its v2 levels");
-                }
-                _v2_rep_levels =
-                        Slice(reinterpret_cast<const uint8_t*>(cached.data) + header_size, rl);
-                _v2_def_levels =
-                        Slice(reinterpret_cast<const uint8_t*>(cached.data) + header_size + rl, dl);
+    // A live header handle owns the body even if new lookups are now disabled.
+    if (_page_reader->has_page_cache_handle()) {
+        const PageCacheHandle& handle = _page_reader->page_cache_handle();
+        Slice cached = handle.data();
+        size_t header_size = _page_reader->header_bytes().size();
+        size_t levels_size = 0;
+        if (header->__isset.data_page_header_v2) {
+            const tparquet::DataPageHeaderV2& header_v2 = header->data_page_header_v2;
+            size_t rl = header_v2.repetition_levels_byte_length;
+            size_t dl = header_v2.definition_levels_byte_length;
+            levels_size = rl + dl;
+            if (UNLIKELY(header_size > cached.size || levels_size > cached.size - header_size)) {
+                return Status::Corruption("Cached Parquet page is shorter than its v2 levels");
             }
-            // payload_slice points to the bytes after header and levels
-            if (UNLIKELY(header_size + levels_size > cached.size)) {
-                return Status::Corruption("Cached Parquet page is shorter than its header");
-            }
-            Slice payload_slice(cached.data + header_size + levels_size,
-                                cached.size - header_size - levels_size);
-
-            bool cache_payload_is_decompressed = _page_reader->is_cache_payload_decompressed();
-            const size_t expected_payload_size =
-                    cache_payload_is_decompressed
-                            ? static_cast<size_t>(header->uncompressed_page_size) - levels_size
-                            : static_cast<size_t>(header->compressed_page_size) - levels_size;
-            if (UNLIKELY(payload_slice.size != expected_payload_size)) {
-                return Status::Corruption("Cached Parquet page payload has size {}, expected {}",
-                                          payload_slice.size, expected_payload_size);
-            }
-
-            if (cache_payload_is_decompressed) {
-                // Cached payload is already uncompressed
-                _page_data = payload_slice;
-            } else {
-                CHECK(_block_compress_codec);
-                // Decompress cached payload into _decompress_buf for decoding
-                size_t uncompressed_payload_size =
-                        header->__isset.data_page_header_v2
-                                ? static_cast<size_t>(header->uncompressed_page_size) - levels_size
-                                : static_cast<size_t>(header->uncompressed_page_size);
-                RETURN_IF_ERROR(validate_compressed_page_size(_metadata.codec, payload_slice,
-                                                              uncompressed_payload_size));
-                _reserve_decompress_buf(uncompressed_payload_size);
-                _page_data = Slice(_decompress_buf.get(), uncompressed_payload_size);
-                _page_uses_decompress_buf = true;
-                _active_decompress_bytes = uncompressed_payload_size;
-                SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
-                _chunk_statistics.decompress_cnt++;
-                RETURN_IF_ERROR(_block_compress_codec->decompress(payload_slice, &_page_data));
-                if (UNLIKELY(_page_data.size != uncompressed_payload_size)) {
-                    return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
-                                              _page_data.size, uncompressed_payload_size);
-                }
-            }
-            // page cache counters were incremented when PageReader did the header-only
-            // cache lookup. Do not increment again to avoid double-counting.
-            page_loaded = true;
+            _v2_rep_levels = Slice(reinterpret_cast<const uint8_t*>(cached.data) + header_size, rl);
+            _v2_def_levels =
+                    Slice(reinterpret_cast<const uint8_t*>(cached.data) + header_size + rl, dl);
         }
+        // payload_slice points to the bytes after header and levels
+        if (UNLIKELY(header_size + levels_size > cached.size)) {
+            return Status::Corruption("Cached Parquet page is shorter than its header");
+        }
+        Slice payload_slice(cached.data + header_size + levels_size,
+                            cached.size - header_size - levels_size);
+
+        bool cache_payload_is_decompressed = _page_reader->is_cache_payload_decompressed();
+        const size_t expected_payload_size =
+                cache_payload_is_decompressed
+                        ? static_cast<size_t>(header->uncompressed_page_size) - levels_size
+                        : static_cast<size_t>(header->compressed_page_size) - levels_size;
+        if (UNLIKELY(payload_slice.size != expected_payload_size)) {
+            return Status::Corruption("Cached Parquet page payload has size {}, expected {}",
+                                      payload_slice.size, expected_payload_size);
+        }
+
+        if (cache_payload_is_decompressed) {
+            // Cached payload is already uncompressed
+            _page_data = payload_slice;
+        } else {
+            CHECK(_block_compress_codec);
+            // Decompress cached payload into _decompress_buf for decoding
+            size_t uncompressed_payload_size =
+                    header->__isset.data_page_header_v2
+                            ? static_cast<size_t>(header->uncompressed_page_size) - levels_size
+                            : static_cast<size_t>(header->uncompressed_page_size);
+            RETURN_IF_ERROR(validate_compressed_page_size(_metadata.codec, payload_slice,
+                                                          uncompressed_payload_size));
+            _reserve_decompress_buf(uncompressed_payload_size);
+            _page_data = Slice(_decompress_buf.get(), uncompressed_payload_size);
+            _page_uses_decompress_buf = true;
+            _active_decompress_bytes = uncompressed_payload_size;
+            SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
+            _chunk_statistics.decompress_cnt++;
+            RETURN_IF_ERROR(_block_compress_codec->decompress(payload_slice, &_page_data));
+            if (UNLIKELY(_page_data.size != uncompressed_payload_size)) {
+                return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
+                                          _page_data.size, uncompressed_payload_size);
+            }
+        }
+        // page cache counters were incremented when PageReader did the header-only
+        // cache lookup. Do not increment again to avoid double-counting.
+        page_loaded = true;
     }
 
     if (!page_loaded) {
@@ -1636,56 +1632,53 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
     bool dict_loaded = false;
 
     // Try to load dictionary page from cache
-    if (_page_read_ctx.enable_parquet_file_page_cache && !config::disable_storage_page_cache &&
-        StoragePageCache::instance() != nullptr) {
-        if (_page_reader->has_page_cache_handle()) {
-            const PageCacheHandle& handle = _page_reader->page_cache_handle();
-            Slice cached = handle.data();
-            size_t header_size = _page_reader->header_bytes().size();
-            if (UNLIKELY(header_size > cached.size)) {
+    // A live header handle owns the body even if new lookups are now disabled.
+    if (_page_reader->has_page_cache_handle()) {
+        const PageCacheHandle& handle = _page_reader->page_cache_handle();
+        Slice cached = handle.data();
+        size_t header_size = _page_reader->header_bytes().size();
+        if (UNLIKELY(header_size > cached.size)) {
+            return Status::Corruption("Cached Parquet dictionary is shorter than its page header");
+        }
+        // Dictionary page layout in cache: header | payload (compressed or uncompressed)
+        Slice payload_slice(cached.data + header_size, cached.size - header_size);
+
+        bool cache_payload_is_decompressed = _page_reader->is_cache_payload_decompressed();
+
+        if (cache_payload_is_decompressed) {
+            // Use cached decompressed dictionary data
+            if (UNLIKELY(payload_slice.size != static_cast<size_t>(uncompressed_size))) {
                 return Status::Corruption(
-                        "Cached Parquet dictionary is shorter than its page header");
+                        "Cached Parquet dictionary payload has size {}, expected {}",
+                        payload_slice.size, uncompressed_size);
             }
-            // Dictionary page layout in cache: header | payload (compressed or uncompressed)
-            Slice payload_slice(cached.data + header_size, cached.size - header_size);
-
-            bool cache_payload_is_decompressed = _page_reader->is_cache_payload_decompressed();
-
-            if (cache_payload_is_decompressed) {
-                // Use cached decompressed dictionary data
-                if (UNLIKELY(payload_slice.size != static_cast<size_t>(uncompressed_size))) {
-                    return Status::Corruption(
-                            "Cached Parquet dictionary payload has size {}, expected {}",
-                            payload_slice.size, uncompressed_size);
-                }
-                allocate_dict_buffer();
-                memcpy(dict_data.get(), payload_slice.data, payload_slice.size);
-                dict_loaded = true;
-            } else {
-                CHECK(_block_compress_codec);
-                // Decompress cached compressed dictionary data
-                RETURN_IF_ERROR(validate_compressed_page_size(
-                        _metadata.codec, payload_slice, static_cast<size_t>(uncompressed_size)));
-                allocate_dict_buffer();
-                Slice dict_slice(dict_data.get(), uncompressed_size);
-                {
-                    SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
-                    ++_chunk_statistics.decompress_cnt;
-                    RETURN_IF_ERROR(_block_compress_codec->decompress(payload_slice, &dict_slice));
-                }
-                if (UNLIKELY(dict_slice.size != static_cast<size_t>(uncompressed_size))) {
-                    return Status::Corruption(
-                            "Parquet dictionary decompressed to {} bytes, expected {}",
-                            dict_slice.size, uncompressed_size);
-                }
-                dict_loaded = true;
+            allocate_dict_buffer();
+            memcpy(dict_data.get(), payload_slice.data, payload_slice.size);
+            dict_loaded = true;
+        } else {
+            CHECK(_block_compress_codec);
+            // Decompress cached compressed dictionary data
+            RETURN_IF_ERROR(validate_compressed_page_size(_metadata.codec, payload_slice,
+                                                          static_cast<size_t>(uncompressed_size)));
+            allocate_dict_buffer();
+            Slice dict_slice(dict_data.get(), uncompressed_size);
+            {
+                SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
+                ++_chunk_statistics.decompress_cnt;
+                RETURN_IF_ERROR(_block_compress_codec->decompress(payload_slice, &dict_slice));
             }
-
-            // When dictionary page is loaded from cache, we need to skip the page data
-            // to update the offset correctly (similar to calling get_page_data())
-            if (dict_loaded) {
-                _page_reader->skip_page_data();
+            if (UNLIKELY(dict_slice.size != static_cast<size_t>(uncompressed_size))) {
+                return Status::Corruption(
+                        "Parquet dictionary decompressed to {} bytes, expected {}", dict_slice.size,
+                        uncompressed_size);
             }
+            dict_loaded = true;
+        }
+
+        // When dictionary page is loaded from cache, we need to skip the page data
+        // to update the offset correctly (similar to calling get_page_data())
+        if (dict_loaded) {
+            _page_reader->skip_page_data();
         }
     }
 

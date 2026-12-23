@@ -45,6 +45,11 @@ class TFileEncryptionInfo;
 
 namespace doris::format::parquet {
 
+namespace native {
+class ParquetPagePins;
+} // namespace native
+
+struct RowRange;
 struct NativeParquetPageIndex;
 class ParquetFileCrypto;
 class ParquetAdaptiveContext;
@@ -95,6 +100,7 @@ struct ParquetSharedFileContext final : public FileContext {
 struct ParquetPageCacheRange {
     int64_t offset = 0;
     int64_t size = 0;
+    int leaf_column_id = -1;
 
     int64_t end_offset() const { return offset + size; }
 };
@@ -189,11 +195,11 @@ struct ParquetFileContext {
     // Best-effort asynchronous warm-up for Parquet column chunks. This only has an effect when
     // the underlying Doris file reader is a CachedRemoteFileReader; other readers keep the same
     // random-access behavior and simply skip prefetch.
-    void prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                         const io::IOContext* io_ctx);
-    // Install the row-group-scoped MergeRangeFileReader on the native data-page path. Dictionary
-    // probes must run before this method because their native ReadAt order is independent of the
-    // sequential projected chunk ranges consumed by MergeRangeFileReader.
+    void prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges, int row_group,
+                         const std::unordered_map<int, tparquet::OffsetIndex>& indexes,
+                         const std::vector<RowRange>& selected, native::ParquetPagePins* pins,
+                         std::unordered_set<int64_t> deferred_blocks) const;
+    // Dictionary readers always use native_file, independently of this sequential merge reader.
     bool set_native_random_access_ranges(const std::vector<ParquetPageCacheRange>& ranges,
                                          size_t avg_io_size, RuntimeProfile* profile,
                                          int64_t merge_read_slice_size);

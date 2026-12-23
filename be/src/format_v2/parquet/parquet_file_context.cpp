@@ -21,6 +21,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -31,6 +32,7 @@
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
+#include "format_v2/parquet/reader/native/page_reader.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
@@ -770,8 +772,11 @@ Status ParquetFileContext::load_native_page_indexes(
     return Status::OK();
 }
 
-void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange>& ranges,
-                                         const io::IOContext* io_ctx) {
+void ParquetFileContext::prefetch_ranges(
+        const std::vector<ParquetPageCacheRange>& ranges, int row_group,
+        const std::unordered_map<int, tparquet::OffsetIndex>& indexes,
+        const std::vector<RowRange>& selected, native::ParquetPagePins* pins,
+        std::unordered_set<int64_t> deferred_blocks) const {
     io::FileReaderSPtr reader = native_file;
     if (auto tracing_reader = std::dynamic_pointer_cast<io::TracingFileReader>(reader)) {
         reader = tracing_reader->inner_reader();
@@ -780,10 +785,59 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
     if (cached_reader == nullptr) {
         return;
     }
-    const auto* prefetch_io_ctx = io_ctx != nullptr ? io_ctx : native_io_ctx;
+    auto* cache =
+            pins && !config::disable_storage_page_cache ? StoragePageCache::instance() : nullptr;
     for (const auto& range : detail::valid_prefetch_ranges(ranges)) {
-        cached_reader->prefetch_range(cast_set<size_t>(range.offset), cast_set<size_t>(range.size),
-                                      prefetch_io_ctx);
+        if (!cache) {
+            cached_reader->prefetch_range(cast_set<size_t>(range.offset),
+                                          cast_set<size_t>(range.size), native_io_ctx);
+            continue;
+        }
+        const tparquet::OffsetIndex* index = nullptr;
+        auto it = indexes.find(range.leaf_column_id);
+        if (it != indexes.end()) {
+            // Reuse only validated indexes with independent page counts. A merged
+            // location could otherwise hide a missing page behind a resident one.
+            const auto& chunk = native_metadata->to_thrift()
+                                        .row_groups[row_group]
+                                        .columns[range.leaf_column_id];
+            if (page_index_matches_encoding_stats(it->second, chunk.meta_data)) {
+                index = &it->second;
+            }
+        }
+        // Repeated fields can straddle row boundaries. Keep every page eligible.
+        const bool flat = index && native_metadata->schema()
+                                                   .get_physical_field(range.leaf_column_id)
+                                                   ->repetition_level == 0;
+        const auto plan = pins->plan_chunk(
+                *cache, native_page_cache_file_key, range.offset, range.end_offset(), index,
+                flat ? std::span<const RowRange>(selected) : std::span<const RowRange>());
+        for (size_t i = 0; i < plan.count; ++i) {
+            const auto& miss = plan.ranges[i];
+            cached_reader->prefetch_range(cast_set<size_t>(miss.start),
+                                          cast_set<size_t>(miss.end - miss.start), native_io_ctx);
+        }
+        // FileCache rounds a request out to whole blocks. If an unscheduled
+        // predicate starts in the last block of a warm column, preserve that
+        // one block of warm-up rather than moving its read into the foreground.
+        if (!deferred_blocks.empty()) {
+            const int64_t block_size = config::file_cache_each_block_size;
+            for (int64_t edge : {range.offset, range.end_offset() - 1}) {
+                const int64_t block = edge / block_size;
+                if (deferred_blocks.erase(block) == 0) {
+                    continue;
+                }
+                bool scheduled = false;
+                for (size_t i = 0; i < plan.count; ++i) {
+                    const auto& miss = plan.ranges[i];
+                    scheduled |= miss.start / block_size <= block &&
+                                 (miss.end - 1) / block_size >= block;
+                }
+                if (!scheduled) {
+                    cached_reader->prefetch_range(cast_set<size_t>(edge), 1, native_io_ctx);
+                }
+            }
+        }
     }
 }
 
