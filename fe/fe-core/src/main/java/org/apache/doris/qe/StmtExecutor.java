@@ -1890,7 +1890,11 @@ public class StmtExecutor {
                     Column column = slotReference.getOriginalColumn().get();
                     DatabaseIf database = table.getDatabase();
                     String dbName = database == null ? "" : database.getFullName();
-                    serializer.writeField(dbName, table.getName(), column, false);
+                    // Read the table name once in case it is renamed after planning.
+                    String tableName = table.getName();
+                    FieldInfo fieldInfo = new FieldInfo(dbName, tableName, tableName,
+                            slot.getName(), column.getName());
+                    serializer.writeField(fieldInfo, column.getType());
                 } else {
                     serializer.writeField(slot.getName(), slot.getDataType().toCatalogDataType());
                 }
