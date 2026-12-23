@@ -554,7 +554,14 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
         curLocations.getScanRange().getExtScanRange().getFileScanRange().addToRanges(rangeDesc);
         TScanRangeLocation location = new TScanRangeLocation();
-        setLocationPropertiesIfNecessary(backend, fileSplit.getLocationType(), locationProperties);
+        // In batch mode splitToScanRange runs on background split-producer threads; shared location
+        // fields on params are initialized on the coordinator thread in createScanRangeLocations()
+        // (via FORMAT_JNI/prepareScanRangeParams() and the sample split's
+        // setLocationPropertiesIfNecessary()). Mutating location fields on params here would race
+        // across concurrent producers and with Thrift serialization.
+        if (!isBatchMode()) {
+            setLocationPropertiesIfNecessary(backend, fileSplit.getLocationType(), locationProperties);
+        }
         location.setBackendId(backend.getId());
         location.setServer(new TNetworkAddress(backend.getHost(), backend.getBePort()));
         curLocations.addToLocations(location);
