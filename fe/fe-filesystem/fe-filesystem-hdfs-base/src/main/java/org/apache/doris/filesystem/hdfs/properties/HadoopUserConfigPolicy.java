@@ -57,6 +57,8 @@ final class HadoopUserConfigPolicy {
     private static final Set<String> REMOTE_EXPORT_SCHEMES = Set.of("webhdfs", "swebhdfs", "gs", "obs", "s3a", "ftp");
     private static final Set<String> AZURE_EXPORT_SCHEMES = Set.of("abfs", "abfss", "wasb", "wasbs");
     private static final Pattern AZURE_CONTAINER = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
+    private static final Pattern ONELAKE_WORKSPACE = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9._-]*");
+    private static final Pattern GCS_BUCKET = Pattern.compile("[a-z0-9][a-z0-9._-]*[a-z0-9]");
     private static final Set<String> PROTECTION = Set.of("authentication", "integrity", "privacy");
 
     // Use the client constants, including options that do not appear in hdfs-default.xml.
@@ -97,6 +99,13 @@ final class HadoopUserConfigPolicy {
             // Hadoop resolves variables after merging. Check typed aliases as well as native keys.
             if (value.contains("${")) {
                 throw unsupported(key);
+            }
+            // Match ConnectorPropertiesUtils: a blank default is absent, so the URI or site XML can supply it.
+            if ("fs.defaultFS".equals(key) || "oss.hdfs.fs.defaultFS".equals(key)) {
+                value = value.trim();
+                if (value.isEmpty()) {
+                    return;
+                }
             }
             // The loader and username binding consume these directly.
             if ("hadoop.config.resources".equals(key) || "hadoop.user.name".equals(key)) {
@@ -187,7 +196,7 @@ final class HadoopUserConfigPolicy {
             if (schemes.contains(scheme)) {
                 return uri.getRawUserInfo() == null;
             }
-            if (exportPath == null || uri.getHost() == null
+            if (exportPath == null || uri.getRawAuthority() == null
                     || !(uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))) {
                 return false;
             }
@@ -196,10 +205,22 @@ final class HadoopUserConfigPolicy {
                     || !uri.getRawAuthority().equalsIgnoreCase(destination.getRawAuthority())) {
                 return false;
             }
+            // A GCS bucket can contain underscores, so it need not parse as a DNS host.
+            if (uri.getHost() == null) {
+                return "gs".equals(scheme) && GCS_BUCKET.matcher(uri.getRawAuthority()).matches();
+            }
             // In Azure Hadoop URIs the container occupies java.net.URI's user-info field.
             String userInfo = uri.getRawUserInfo();
             if (AZURE_EXPORT_SCHEMES.contains(scheme)) {
-                return userInfo != null && userInfo.length() <= 63 && AZURE_CONTAINER.matcher(userInfo).matches();
+                if (userInfo == null) {
+                    return false;
+                }
+                // Fabric uses a workspace name or ID in place of a storage container.
+                if (scheme.startsWith("abfs") && uri.getHost().toLowerCase(Locale.ROOT)
+                        .endsWith(".dfs.fabric.microsoft.com")) {
+                    return ONELAKE_WORKSPACE.matcher(userInfo).matches();
+                }
+                return userInfo.length() <= 63 && AZURE_CONTAINER.matcher(userInfo).matches();
             }
             return REMOTE_EXPORT_SCHEMES.contains(scheme) && userInfo == null;
         } catch (IllegalArgumentException e) {

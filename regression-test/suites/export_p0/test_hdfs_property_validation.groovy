@@ -29,11 +29,20 @@ suite("test_hdfs_property_validation", "p0") {
             "dfs.client.use.datanode.hostname" = "true")
     """
 
+    // The typed binder ignores blank defaults and trims explicit URI values.
+    for (String defaultFs : ["", "  ", "  hdfs://127.0.0.1:8020  "]) {
+        sql """
+            EXPLAIN SELECT 1 INTO OUTFILE "hdfs://127.0.0.1:8020/test/output/"
+            FORMAT AS CSV PROPERTIES ("fs.defaultFS" = "${defaultFs}", "hadoop.username" = "doris")
+        """
+    }
+
     // Exercise both the SQL default and the default OUTFILE derives from the destination.
     for (String defaultFs : ["webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871",
                              "abfss://exports@account.dfs.core.windows.net",
+                             "abfss://Finance@onelake.dfs.fabric.microsoft.com",
                              "wasbs://exports@account.blob.core.windows.net",
-                             "gs://export-bucket", "obs://export-bucket", "s3a://export-bucket",
+                             "gs://export-bucket", "gs://report_archive", "obs://export-bucket", "s3a://export-bucket",
                              "ftp://127.0.0.1:21"]) {
         sql """
             EXPLAIN SELECT 1 INTO OUTFILE "${defaultFs}/test/output/"

@@ -88,6 +88,20 @@ public class ExportJobTest {
     }
 
     @Test
+    public void testHadoopExportRebindsDefaultInferredFromUri() {
+        String path = "hdfs://ns/output/";
+        ExportJob job = new ExportJob(1);
+        job.setFormat("parquet");
+        job.setMaxFileSize("");
+        job.setBrokerDesc(new BrokerDesc("HDFS", StorageType.HDFS, Map.of("URI", path), path));
+        Map<String, String> outfile = Deencapsulation.invoke(job, "convertOutfileProperties");
+        BrokerDesc rebound = new BrokerDesc(null, outfile, path);
+        Assertions.assertEquals(StorageType.HDFS, rebound.getStorageType());
+        Assertions.assertEquals("hdfs://ns", rebound.getBackendConfigProperties().get("fs.defaultFS"));
+        Assertions.assertFalse(rebound.getBackendConfigProperties().containsKey("URI"));
+    }
+
+    @Test
     public void testHdfsPolicyRejectionDoesNotFallBackToBroker() {
         Map<String, String> raw = Map.of("fs.defaultFS", "hdfs://ns", "dfs.unlisted", "ignored");
         Assertions.assertThrows(IllegalArgumentException.class, () -> new BrokerDesc(null, raw));

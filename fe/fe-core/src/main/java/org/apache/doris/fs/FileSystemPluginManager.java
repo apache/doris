@@ -297,7 +297,9 @@ public class FileSystemPluginManager {
                 continue;
             }
             if (provider.supportsExplicit(properties) || (useGuess && provider.supportsGuess(probeView))) {
-                result.add(provider.bind(properties));
+                Map<String, String> inputs = meta == StorageRegistry.Provider.HDFS
+                        ? hdfsCatalogInputs(properties, probeView, useGuess) : properties;
+                result.add(provider.bind(inputs));
                 if (meta == StorageRegistry.Provider.OSS_HDFS) {
                     ossHdfsMatched = true;
                 }
@@ -323,10 +325,27 @@ public class FileSystemPluginManager {
         if (useGuess && !hdfsFamilyMatched) {
             FileSystemProvider hdfs = providerByName("HDFS");
             if (hdfs != null) {
-                result.add(0, hdfs.bind(properties));
+                result.add(0, hdfs.bind(hdfsCatalogInputs(properties, probeView, true)));
             }
         }
         return result;
+    }
+
+    // bindAll keeps a plain HDFS binding alongside OSS-HDFS. An OSS default belongs only to
+    // the latter, which must still validate the original value and all its other options.
+    private Map<String, String> hdfsCatalogInputs(Map<String, String> properties,
+            Map<String, String> probeView, boolean useGuess) {
+        String defaultFs = properties.get("fs.defaultFS");
+        if (defaultFs == null || !defaultFs.trim().regionMatches(true, 0, "oss://", 0, "oss://".length())) {
+            return properties;
+        }
+        FileSystemProvider<?> oss = providerByName(StorageRegistry.Provider.OSS_HDFS.name());
+        if (oss == null || !(oss.supportsExplicit(properties) || (useGuess && oss.supportsGuess(probeView)))) {
+            return properties;
+        }
+        Map<String, String> inputs = new HashMap<>(properties);
+        inputs.remove("fs.defaultFS");
+        return inputs;
     }
 
     /**

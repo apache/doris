@@ -171,6 +171,14 @@ class HdfsPropertiesTest {
     }
 
     @Test
+    void defaultFsUsesTheSameNormalizationAsTheTypedProperty() {
+        Assertions.assertEquals("hdfs://ns", resolve(Map.of("uri", "hdfs://ns/output", "fs.defaultFS", "  "))
+                .get("fs.defaultFS"));
+        Assertions.assertEquals("viewfs://ns", resolve(Map.of("fs.defaultFS", "  viewfs://ns  ")).get("fs.defaultFS"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(Map.of("fs.defaultFS", " file:/// ")));
+    }
+
+    @Test
     void legacyInputsDoNotLeakIntoHadoopConfiguration() {
         HdfsProperties props = new HdfsProperties(Map.of("hadoop.user.name", "legacy", "hadoop.password", "unused",
                 "fs.oss.connection.timeout", "3000", "fs.oss.connection.establish.timeout", "2000"));

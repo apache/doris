@@ -509,6 +509,13 @@ public class ExportJob implements Writable {
             if (adapter != null && adapter.getSpiProperties().kind() == StorageKind.HDFS_COMPATIBLE) {
                 // OUTFILE binds these again. Keep the XML reference, never its contents or generated keys.
                 outfileProperties.putAll(adapter.getSpiProperties().matchedProperties());
+                // A URI alone can select HDFS and supply its default. OUTFILE needs the same routing hint
+                // before it can derive fs.defaultFS from the destination.
+                brokerDesc.getProperties().forEach((key, value) -> {
+                    if ("uri".equalsIgnoreCase(key)) {
+                        outfileProperties.put(key, value);
+                    }
+                });
             } else {
                 outfileProperties.putAll(brokerDesc.getBackendConfigProperties());
             }

@@ -62,6 +62,22 @@ public class SpiBindRoutingParityTest {
     }
 
     @Test
+    public void testOssDefaultStaysWithItsCatalogProvider() {
+        Map<String, String> props = new HashMap<>(Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.defaultFS", "oss://bucket"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "OSS_HDFS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Assertions.assertFalse(bindings.get(0).toBackendProperties().orElseThrow().toMap().containsKey("fs.defaultFS"));
+        Assertions.assertEquals("oss://bucket",
+                bindings.get(1).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of("fs.defaultFS",
+                "oss://bucket")));
+        props.put("fs.defaultFS", "oss://user@bucket");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
     public void testOssOptionsStayWithTheirProviderInMixedCatalogs() {
         Map<String, String> props = Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
                 "oss.access_key", "ak", "oss.secret_key", "sk", "fs.oss.upload.thread.concurrency", "16");

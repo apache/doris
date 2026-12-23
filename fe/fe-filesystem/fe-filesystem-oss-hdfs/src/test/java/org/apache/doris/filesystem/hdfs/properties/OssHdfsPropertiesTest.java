@@ -44,6 +44,15 @@ class OssHdfsPropertiesTest {
     }
 
     @Test
+    void trimsOssDefaultBeforeValidation() {
+        Map<String, String> raw = baseProps();
+        raw.put("oss.hdfs.fs.defaultFS", "  oss://bucket  ");
+        Assertions.assertEquals("oss://bucket", resolve(raw).get("fs.defaultFS"));
+        raw.put("oss.hdfs.fs.defaultFS", "  file:///  ");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw));
+    }
+
+    @Test
     void canonicalDlfRegionReachesOssHdfsBinding() {
         Map<String, String> raw = new HashMap<>();
         raw.put("oss.hdfs.endpoint", "storage.example.test");

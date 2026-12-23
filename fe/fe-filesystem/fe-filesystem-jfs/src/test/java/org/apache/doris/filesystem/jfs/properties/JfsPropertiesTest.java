@@ -48,6 +48,12 @@ class JfsPropertiesTest {
     }
 
     @Test
+    void blankDefaultPreservesJuiceFsUriInference() {
+        Map<String, String> raw = Map.of("uri", "jfs://myvol/path", "fs.defaultFS", "");
+        Assertions.assertEquals("jfs://myvol", resolve(raw).get("fs.defaultFS"));
+    }
+
+    @Test
     void juicefsKeysArePassedThrough() {
         Map<String, String> raw = new HashMap<>();
         raw.put("fs.defaultFS", "jfs://myvol");

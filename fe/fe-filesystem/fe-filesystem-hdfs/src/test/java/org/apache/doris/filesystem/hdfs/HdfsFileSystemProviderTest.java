@@ -50,7 +50,8 @@ class HdfsFileSystemProviderTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"WEBHDFS://host:9870", "abfss://export-data@account.dfs.core.windows.net",
-            "wasb://exports@account.blob.core.windows.net", "s3a://export-bucket"})
+            "wasb://exports@account.blob.core.windows.net", "s3a://export-bucket", "gs://report_archive",
+            "abfss://Finance@onelake.dfs.fabric.microsoft.com"})
     void remoteDefaultIsOnlyValidForTheMatchingWriter(String defaultFs) {
         Map<String, String> raw = props("fs.defaultFS", defaultFs);
         Assertions.assertFalse(provider.supports(raw));
@@ -65,7 +66,8 @@ class HdfsFileSystemProviderTest {
     @ValueSource(strings = {"file:///", "unknown://host", "webhdfs:opaque", "webhdfs:///path", "invalid uri",
             "hdfs://user@host", "ftp://user@host", "s3a://bucket?query", "gs://bucket#fragment",
             "obs://bucket/path", "abfss://account.dfs.core.windows.net",
-            "abfs://user:pass@account.dfs.core.windows.net",
+            "abfs://user:pass@account.dfs.core.windows.net", "gs://user@report_archive", "gs://report%5Farchive",
+            "abfss://user:pass@onelake.dfs.fabric.microsoft.com",
             "wasbs://user%3Apass@account.blob.core.windows.net", "wasb://exports@", "s3a://${bucket}"})
     void rejectsInvalidDefaultsEvenForMatchingDestinations(String defaultFs) {
         IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
