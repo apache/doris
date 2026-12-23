@@ -36,25 +36,29 @@ suite("test_time_series_compaction_polciy", "p0") {
         return rowsetCount
     }
 
-    // Manually POST cumulative compaction to every tablet. Fire-and-forget;
-    // per-tablet errors (e.g. CUMULATIVE_NO_SUITABLE_VERSION on a tablet with
-    // nothing to merge) are expected and surface via the polling assertion.
-    def trigger_cumulative_all = { tabletsList ->
-        for (def tablet in tabletsList) {
-            def be_host = backendId_to_backendIP["${tablet.BackendId}"]
-            def be_port = backendId_to_backendHttpPort["${tablet.BackendId}"]
-            curl("POST", "http://${be_host}:${be_port}/api/compaction/run?tablet_id=${tablet.TabletId}&compact_type=cumulative")
-        }
-    }
-
-    // Poll get_rowset_count until count <= target or timeout. Returns the last
-    // observed count. Avoids the run_status race in trigger_and_wait_compaction
-    // for time_series mode (BE may have queued the task but not yet acquired
-    // the cumulative lock when first polled).
-    def wait_rowset_count_le = { tabletsList, target, timeoutSec ->
-        long deadline = System.currentTimeMillis() + timeoutSec * 1000
+    // A replica can reject the trigger while its visible version lags the inserts.
+    // Retry only rejected requests. Triggering a successful replica twice could merge
+    // the next run of empty rowsets before we check this phase's exact count.
+    def compact_until_rowset_count = { tabletsList, target, timeoutSec ->
+        long deadline = System.currentTimeMillis() + timeoutSec * 1000L
+        def pending = tabletsList
         int last = -1
         while (System.currentTimeMillis() < deadline) {
+            pending = pending.findAll { tablet ->
+                def host = backendId_to_backendIP["${tablet.BackendId}"]
+                def port = backendId_to_backendHttpPort["${tablet.BackendId}"]
+                def (code, out, err) = be_run_cumulative_compaction(host, port, tablet.TabletId)
+                assertEquals(0, code)
+                def status = parseJson(out.trim()).status.toLowerCase()
+                // A tablet with no work for this phase may keep returning E-2000.
+                // Stop as soon as the other tablet has made the expected progress.
+                if (status == "success") {
+                    return false
+                }
+                assert status in ["e-2000", "e-216", "already_exist"] :
+                        "Compaction failed on tablet ${tablet.TabletId}: ${out}"
+                return true
+            }
             last = get_rowset_count.call(tabletsList)
             if (last <= target) {
                 return last
@@ -164,15 +168,13 @@ suite("test_time_series_compaction_polciy", "p0") {
     // after cumulative compaction, there is only 26 rowset.
     // 5 consecutive empty versions are merged into one empty version
     // 34 - 2*4 = 26
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 26 * replicaNum, 60)
+    rowsetCount = compact_until_rowset_count.call(tablets, 26 * replicaNum, 120)
     assert (rowsetCount == 26 * replicaNum) : "expected ${26 * replicaNum} rowsets, got ${rowsetCount}"
 
     // trigger cumulative compactions for all tablets in ${tableName}
     // after cumulative compaction, there is only 22 rowset.
     // 26 - 4 = 22
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 22 * replicaNum, 60)
+    rowsetCount = compact_until_rowset_count.call(tablets, 22 * replicaNum, 120)
     assert (rowsetCount == 22 * replicaNum) : "expected ${22 * replicaNum} rowsets, got ${rowsetCount}"
 
     qt_sql_2 """ select count() from ${tableName}"""
@@ -183,8 +185,7 @@ suite("test_time_series_compaction_polciy", "p0") {
     sql """sync"""
     // trigger cumulative compactions for all tablets in ${tableName}
     // after cumulative compaction, there is only 11 rowset.
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 11 * replicaNum, 60)
+    rowsetCount = compact_until_rowset_count.call(tablets, 11 * replicaNum, 120)
     assert (rowsetCount == 11 * replicaNum) : "expected ${11 * replicaNum} rowsets, got ${rowsetCount}"
     qt_sql_3 """ select count() from ${tableName}"""
 
