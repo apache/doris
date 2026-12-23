@@ -47,6 +47,8 @@ suite("test_paimon_incremental_clustering", "p0,external") {
             's3.access_key'='admin', 's3.secret_key'='password', 'use_path_style'='true')"""
     sql "SWITCH test_paimon_incremental_clustering"
     sql "USE incremental_clustering_db"
+    sql "SET force_jni_scanner = false"
+    sql "SET enable_paimon_rust_reader = false"
 
     def before = spark_paimon """SELECT file_path, level
         FROM paimon.incremental_clustering_db.`clustered\$files`"""
@@ -103,4 +105,6 @@ suite("test_paimon_incremental_clustering", "p0,external") {
                     VALUES (8192, 3, 'new'), (NULL, 3, 'missing')"""
     sql "REFRESH TABLE clustered"
     qt_append "SELECT k, batch_id FROM clustered WHERE k = 8192 OR k IS NULL ORDER BY batch_id, k"
+    sql "UNSET VARIABLE enable_paimon_rust_reader"
+    sql "UNSET VARIABLE force_jni_scanner"
 }

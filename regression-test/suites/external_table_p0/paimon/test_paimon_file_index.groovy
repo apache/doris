@@ -92,6 +92,10 @@ suite("test_paimon_file_index", "p0,external") {
         contains "paimonNativeReadSplits=1/1"
     }
     qt_embedded "SELECT payload FROM idx_embedded WHERE id = 5 ORDER BY payload"
+    explain {
+        sql "SELECT payload FROM idx_bitmap WHERE id = 4"
+        contains "paimonNativeReadSplits=0/0"
+    }
     qt_no_match "SELECT payload FROM idx_bitmap WHERE id = 4 ORDER BY payload"
     qt_unindexed "SELECT payload FROM idx_bitmap WHERE payload >= 30 ORDER BY payload"
     qt_or "SELECT payload FROM idx_bitmap WHERE id = 5 OR payload = 30 ORDER BY payload"
@@ -105,6 +109,10 @@ suite("test_paimon_file_index", "p0,external") {
     sql "REFRESH TABLE idx_bitmap"
     explain {
         sql "SELECT payload FROM idx_bitmap WHERE id = 5"
+        contains "paimonNativeReadSplits=2/2"
+    }
+    explain {
+        sql "SELECT payload FROM idx_bitmap WHERE id = 4"
         contains "paimonNativeReadSplits=2/2"
     }
     qt_bitmap_disabled "SELECT payload FROM idx_bitmap WHERE id = 5 ORDER BY payload"

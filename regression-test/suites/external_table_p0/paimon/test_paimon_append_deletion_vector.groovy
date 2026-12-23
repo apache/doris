@@ -50,6 +50,7 @@ suite("test_paimon_append_deletion_vector", "p0,external") {
     sql "SWITCH test_paimon_append_deletion_vector"
     sql "USE append_dv_db"
     sql "SET enable_push_down_no_group_agg = true"
+    sql "SET enable_count_push_down_for_external_table = true"
     sql "SET enable_paimon_rust_reader = false"
     sql "SET force_jni_scanner = false"
 
@@ -141,4 +142,5 @@ suite("test_paimon_append_deletion_vector", "p0,external") {
     sql "UNSET VARIABLE force_jni_scanner"
     sql "UNSET VARIABLE enable_paimon_rust_reader"
     sql "UNSET VARIABLE enable_push_down_no_group_agg"
+    sql "UNSET VARIABLE enable_count_push_down_for_external_table"
 }

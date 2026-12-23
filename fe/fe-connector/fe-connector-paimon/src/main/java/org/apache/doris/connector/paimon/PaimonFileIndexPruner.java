@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.io.FileIndexEvaluator;
@@ -27,8 +29,6 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.utils.FileStorePathFactory;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -63,7 +63,15 @@ final class PaimonFileIndexPruner {
     }
 
     boolean canSkip(DataSplit split, DataFileMeta file) {
-        SchemaFilter filter = filters.computeIfAbsent(file.schemaId(), this::mapFilter);
+        SchemaFilter filter;
+        try {
+            filter = filters.computeIfAbsent(file.schemaId(), this::mapFilter);
+        } catch (RuntimeException e) {
+            // This additional schema read is only needed for pruning, not for the native scan.
+            failures++;
+            LOG.debug("Cannot load Paimon schema {} for file index {}", file.schemaId(), file.fileName(), e);
+            return false;
+        }
         if (filter.predicates.isEmpty()) {
             return false;
         }
@@ -101,7 +109,7 @@ final class PaimonFileIndexPruner {
     }
 
     void appendMetrics(Map<String, String> metrics) {
-        if (evaluated > 0) {
+        if (evaluated > 0 || failures > 0) {
             metrics.put("file_index_evaluated_files", Integer.toString(evaluated));
             metrics.put("file_index_skipped_files", Integer.toString(skipped));
             metrics.put("file_index_read_failures", Integer.toString(failures));

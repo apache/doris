@@ -61,6 +61,7 @@ suite("test_paimon_append_query_acceleration", "p0,external,paimon,external_dock
     sql "SET enable_paimon_rust_reader = false"
     sql "SET force_jni_scanner = false"
     sql "SET enable_push_down_no_group_agg = true"
+    sql "SET enable_count_push_down_for_external_table = true"
 
     explain {
         sql "SELECT count(*) FROM orc_scores"
@@ -135,8 +136,10 @@ suite("test_paimon_append_query_acceleration", "p0,external,paimon,external_dock
     explain {
         verbose true
         sql "SELECT score FROM scores ORDER BY score DESC NULLS LAST LIMIT 1"
-        contains "TOPN OPT:"
-        contains "deleteSplitNum=2"
+        check { plan ->
+            def counts = plan.findAll(/deleteSplitNum=(\d+)/) { match, count -> count.toInteger() }
+            return plan.contains("TOPN OPT:") && counts.sum(0) == 2
+        }
     }
     qt_visible "SELECT score FROM scores ORDER BY score ASC NULLS LAST"
     qt_after_delete_asc "SELECT score FROM scores ORDER BY score ASC NULLS LAST LIMIT 1"
@@ -144,10 +147,13 @@ suite("test_paimon_append_query_acceleration", "p0,external,paimon,external_dock
     explain {
         verbose true
         sql "SELECT min(score), max(score) FROM scores"
-        contains "pushdown agg=MINMAX"
-        contains "deleteSplitNum=2"
+        check { plan ->
+            def counts = plan.findAll(/deleteSplitNum=(\d+)/) { match, count -> count.toInteger() }
+            return plan.contains("pushdown agg=MINMAX") && counts.sum(0) == 2
+        }
     }
     qt_after_delete_minmax "SELECT min(score), max(score) FROM scores"
     qt_scan_minmax """SELECT /*+ SET_VAR(enable_push_down_no_group_agg=false) */
                       min(score), max(score) FROM scores"""
+    sql "UNSET VARIABLE enable_count_push_down_for_external_table"
 }
