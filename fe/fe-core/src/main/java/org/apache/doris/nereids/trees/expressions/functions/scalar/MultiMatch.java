@@ -18,17 +18,22 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.StringType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -54,6 +59,38 @@ public class MultiMatch extends ScalarFunction
     public MultiMatch withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() >= 3);
         return new MultiMatch(getFunctionParams(children));
+    }
+
+    @Override
+    public List<DataType> expectedInputTypes() {
+        List<DataType> types = new ArrayList<>(super.expectedInputTypes());
+        // Preserve root slots so the BE can read their values indexes without a STRING cast.
+        for (int i = 0; i < arity() - 2; i++) {
+            if (Match.isVariantRootSlot(child(i))) {
+                types.set(i, child(i).getDataType());
+            }
+        }
+        return types;
+    }
+
+    @Override
+    public void checkLegalityBeforeTypeCoercion() {
+        for (int i = 0; i < arity() - 2; i++) {
+            if (!Match.isVariantRootSlot(child(i))) {
+                continue;
+            }
+            if (!Match.hasVariantValuesIndex(child(i))) {
+                throw new AnalysisException("multi_match requires a values index on " + child(i).toSql());
+            }
+            Expression mode = child(arity() - 2);
+            if (!(mode instanceof Literal)
+                    || !ImmutableList.of("any", "all").contains(((Literal) mode).getStringValue())) {
+                throw new AnalysisException("multi_match on VARIANT supports only 'any' and 'all'");
+            }
+            if (!child(arity() - 1).isConstant()) {
+                throw new AnalysisException("multi_match on VARIANT requires a constant query");
+            }
+        }
     }
 
     @Override

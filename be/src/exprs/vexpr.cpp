@@ -975,8 +975,10 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
                 auto origin_primitive_type = storage_type->get_primitive_type();
                 auto target_primitive_type = target_type->get_primitive_type();
                 // Skipping a VARIANT cast would let multi_match return only the other columns' hits.
-                if (origin_primitive_type == TYPE_VARIANT && function->get_name() == "multi_match") {
-                    return Status::InvalidArgument("multi_match does not support VARIANT columns");
+                if (origin_primitive_type == TYPE_VARIANT &&
+                    function->get_name() == "multi_match") {
+                    return Status::InvalidArgument(
+                            "multi_match requires a direct VARIANT column, not a STRING cast");
                 }
                 if (is_complex_type(storage_type->get_primitive_type())) {
                     if (storage_type->get_primitive_type() == TYPE_ARRAY &&
@@ -1042,6 +1044,18 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         } else {
             return Status::OK(); // others cases
         }
+    }
+
+    // A partial union silently loses rows. Check every search column, including the
+    // STRING side of a mixed query, before passing the two literals to multi_match.
+    if (function->get_name() == "multi_match" &&
+        (iterators.size() + 2 != estimated_size || arguments.size() != 2) &&
+        std::ranges::any_of(children(), [](const VExprSPtr& child) {
+            return child->is_slot_ref() &&
+                   remove_nullable(child->data_type())->get_primitive_type() == TYPE_VARIANT;
+        })) {
+        return Status::InvalidArgument(
+                "multi_match with VARIANT requires an inverted index on every search column");
     }
 
     // is null or is not null has no arguments
