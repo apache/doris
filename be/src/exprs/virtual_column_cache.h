@@ -29,12 +29,27 @@ namespace doris {
 class Block;
 class VExprContext;
 
-// One evaluation of the scan predicates, before the Block is compacted. Column positions
-// already identify virtual slots, including references in different conjuncts.
+// SegmentIterator uses one cache for one input batch in _execute_common_expr().
+// The key (cid) is the position of a virtual column in the input Block.
+// Different predicates can use the same result if they refer to the same position.
+// Never use this cache for the next batch, even if the Block address stays the same.
+//
+// VirtualSlotRef checks whether the expression permits reuse.
+// If lookup() returns false, VirtualSlotRef evaluates only the requested rows.
+// The cache never requests values for rows that a short-circuit branch skips.
+//
+// A selector lists row positions in the input Block. Positions start at zero.
+// For example, storage filters can leave rows [3, 7, 11] in the Block.
+// The selector [0, 2] then selects rows 3 and 11.
 class VirtualColumnCache {
 public:
+    // Use the row count after storage filters and before the scan predicates.
+    // Block::rows() can return zero if the first column is a ColumnNothing placeholder.
     VirtualColumnCache(const Block* block, size_t rows) : _block(block), _rows(rows) {}
 
+    // Attach the cache to one expression context for one execute_filter() call.
+    // The destructor detaches the cache on success or error.
+    // SegmentIterator keeps the results for the next predicate in this batch.
     class Scope {
     public:
         Scope(VExprContext& context, VirtualColumnCache& cache);
@@ -46,20 +61,45 @@ public:
         VExprContext& _context;
     };
 
+    // Call matches() before lookup() or store(). Both operations require the same Block.
+    // A null selector requests the full batch. In this case, count must equal _rows.
+    // If a selector is present, matches() checks only the Block address.
+    // The caller must supply valid positions and set count to the selector size.
     bool matches(const Block* block, const IColumn::Selector* selector, size_t count) const {
         return block == _block && (selector != nullptr || count == _rows);
     }
 
+    // Return true and set result if the cache can supply the requested rows.
+    // A full column can supply any selector, including repeated positions.
+    // For example, selector [2, 0, 2] selects [31, 11, 31] from [11, 21, 31].
+    // A subset requires an exact match. A result for [0, 2] cannot supply [2, 0],
+    // [0], or a request for the full column.
     bool lookup(int cid, const IColumn::Selector* selector, size_t count, ColumnPtr& result) const;
+
+    // Store only successful results. A full column replaces all subsets for cid.
+    // For a subset, copy the positions because the caller can change the selector.
+    // Skip empty subsets. Keep at most _rows positions across all subsets for one cid.
+    // For example, if _rows is 3 and [0, 2] is in the cache, skip [1, 2].
+    // The two subsets would use four positions because position 2 counts twice.
     void store(int cid, const IColumn::Selector* selector, const ColumnPtr& result);
 
-    // Whole input columns must participate in the same compaction as the source columns.
+    // Before Block compaction, replace each placeholder that has a full result.
+    // Expand constant columns and release the cache reference before compaction.
+    // Include each column position in ordinals so the filter applies to the result once.
+    // For example, the filter [1, 0, 1] reduces [11, 21, 31] to [11, 31].
     void publish_full_columns(Block& block, std::vector<uint32_t>& ordinals);
-    // A branch result already in the final row order can be installed after compaction.
+
+    // After Block compaction, return immediately if no rows survived.
+    // Otherwise, use a subset only if its positions match all surviving input positions in order.
+    // Do not apply the filter to the subset again.
+    // For the filter [1, 0, 1], subset [0, 2] matches.
+    // Subset [0, 1] has the same size but contains the wrong second row.
+    // If no subset matches, leave the placeholder. SegmentIterator computes the column later.
     void publish_subsets(Block& block, const IColumn::Filter& filter, size_t survivors);
 
 private:
     struct Subset {
+        // rows[i] identifies the input row that produced column[i].
         DorisVector<uint32_t> rows;
         ColumnPtr column;
     };
