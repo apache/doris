@@ -18,7 +18,6 @@
 #include <gtest/gtest.h>
 
 #include "core/column/column_string.h"
-#include "exec/common/groupjoin_utils.h"
 #include "exec/common/hash_table/join_hash_table_utils.h"
 #include "exec/common/join_utils.h"
 #include "exec/operator/groupjoin_operator_utils.h"
