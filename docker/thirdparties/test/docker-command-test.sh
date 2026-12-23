@@ -47,6 +47,27 @@ if [[ "${1:-}" == "info" ]]; then
     exit 0
 fi
 printf 'docker %s\n' "$*" >>"${TEST_LOG}"
+if [[ "${1:-}" == "run" && -n "${DOCKER_TEST_CID:-}" ]]; then
+    cidfile=""
+    prev=""
+    for arg in "$@"; do
+        if [[ "$prev" == "--cidfile" ]]; then
+            cidfile="$arg"
+            break
+        fi
+        prev="$arg"
+    done
+    [[ -n "$cidfile" && ! -e "$cidfile" ]] || exit 98
+    printf '%s\n' "${DOCKER_TEST_CID}" >"$cidfile"
+    if [[ -n "${DOCKER_TEST_WAIT_PID:-}" ]]; then
+        printf '%s\n' "$$" >"${DOCKER_TEST_WAIT_PID}"
+        exec sleep 30
+    fi
+    exit "${DOCKER_RUN_EXIT:-0}"
+fi
+if [[ "${1:-}" == "inspect" && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
+    printf '%s\n' "${DOCKER_INSPECT_OUT}"
+fi
 EOF
 
 cat >"${TEST_DIR}/bin/sudo" <<'EOF'
@@ -175,5 +196,40 @@ EOF
     esac
     export DOCKER_INFO_EXIT=17
 done
+
+# Ephemeral containers must always force-remove a recorded cidfile on exit,
+# failed start (e.g. stuck in status=created) and signal cancellation.
+: >"${TEST_LOG}"
+DOCKER_TEST_CID="1111222233334444" DOCKER_RUN_EXIT=0 docker_run_ephemeral --network none alpine:3.20 true
+grep -Fq 'docker rm -fv 1111222233334444' "${TEST_LOG}" || fail "normal ephemeral run did not ensure cleanup"
+if grep -q '^docker inspect ' "${TEST_LOG}"; then
+    fail "successful ephemeral run should not inspect container"
+fi
+
+: >"${TEST_LOG}"
+status=0
+DOCKER_TEST_CID="deadbeefcafe0001" DOCKER_RUN_EXIT=125 DOCKER_INSPECT_OUT="created|simulated mount failure" \
+    docker_run_ephemeral --network none alpine:3.20 true 2>"${TEST_DIR}/ephemeral.err" || status=$?
+[[ "${status}" -eq 125 ]] || fail "failed ephemeral run lost exit code: ${status}"
+grep -Fq 'Removing leftover ephemeral container deadbeefcafe (created|simulated mount failure)' "${TEST_DIR}/ephemeral.err" \
+    || fail "failed ephemeral run did not log diagnostic state"
+grep -Fq 'docker rm -fv deadbeefcafe0001' "${TEST_LOG}" || fail "failed ephemeral run leaked created container"
+
+: >"${TEST_LOG}"
+wait_pid_file="${TEST_DIR}/wait.pid"
+DOCKER_TEST_CID="feedface12345678" DOCKER_TEST_WAIT_PID="${wait_pid_file}" \
+    bash -c 'trap "exit 143" TERM; . "$1/docker-command.sh"; docker_run_ephemeral --network none alpine:3.20 true' \
+    _ "${ROOT}" 2>/dev/null &
+sub_pid=$!
+for _ in $(seq 1 100); do
+    [[ -s "${wait_pid_file}" ]] && break
+    sleep 0.05
+done
+[[ -s "${wait_pid_file}" ]] || fail "ephemeral signal test did not start docker stub"
+kill -TERM "${sub_pid}" "$(cat "${wait_pid_file}")" 2>/dev/null || true
+status=0
+wait "${sub_pid}" || status=$?
+[[ "${status}" -eq 143 ]] || fail "interrupted ephemeral run exited ${status}, expected 143"
+grep -Fq 'docker rm -fv feedface12345678' "${TEST_LOG}" || fail "interrupted ephemeral run leaked container"
 
 echo "PASS"

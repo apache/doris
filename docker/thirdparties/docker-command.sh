@@ -73,6 +73,41 @@ require_rootless_host_network() {
     fi
 }
 
+# Run a short-lived container with --cidfile cleanup so a failed start or signal
+# never leaves a created/orphaned container behind when Docker's --rm misses it.
+docker_run_ephemeral() (
+    local cid_dir="" cid_file="" cid="" status=""
+    local docker_bin=(docker)
+    if declare -F docker_cli >/dev/null 2>&1; then
+        docker_bin=(docker_cli)
+    fi
+    cid_dir=$(mktemp -d)
+    cid_file="$cid_dir/cid"
+    cleanup_ephemeral() {
+        local trap_rc=$?
+        trap - EXIT INT TERM HUP
+        if [[ -s "$cid_file" ]]; then
+            read -r cid <"$cid_file" || true
+            if [[ -n "$cid" ]]; then
+                if (( trap_rc != 0 )); then
+                    status=$("${docker_bin[@]}" inspect --format '{{.State.Status}}|{{.State.Error}}' "$cid" 2>/dev/null || true)
+                    if [[ -n "$status" && "$status" != "exited|" && "$status" != "removing|" ]]; then
+                        echo "Removing leftover ephemeral container ${cid:0:12} (${status})" >&2
+                    fi
+                fi
+                "${docker_bin[@]}" rm -fv "$cid" >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -rf -- "$cid_dir"
+        exit "$trap_rc"
+    }
+    trap cleanup_ephemeral EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    "${docker_bin[@]}" run --rm --cidfile "$cid_file" "$@"
+)
+
 rootless_fixture_cmd() {
     local fixture_dir="$1"
     shift
@@ -89,7 +124,7 @@ fixture_container() {
 
     # Stay in the daemon's user namespace when images have chowned bind mounts
     # to subordinate UIDs. Mount only the fixture directory being operated on.
-    docker_cli run --rm --network none --user 0:0 \
+    docker_run_ephemeral --network none --user 0:0 \
         --security-opt no-new-privileges \
         --mount "$mount" "${archive_mount[@]}" \
         "${THIRDPARTY_FILESYSTEM_IMAGE:-alpine:3.20}" "$@"

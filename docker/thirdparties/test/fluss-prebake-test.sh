@@ -160,7 +160,7 @@ reject(v.verify_sql, dict(lake, lake_pk="invalid"))
 assert len(queries) == 3
 
 # Export verification accepts newly added tables/watermarks/objects while still
-# enforcing core tables, checkpoint consistency, KV boundaries and Parquet data.
+# enforcing per-table core buckets, checkpoint consistency, KV boundaries and Parquet data.
 meta = image.parent / "meta"
 (meta / "state/tablet").mkdir(parents=True)
 (meta / "remote/lake").mkdir(parents=True)
@@ -168,7 +168,8 @@ meta = image.parent / "meta"
 hwm = meta / "state/tablet/high-watermark-checkpoint"
 hwm.write_text("0\n65\n" + "".join(f"1 {i} 7\n" for i in range(65)))
 assert len(v.watermarks(meta)) == 65
-for bad_hwm in ("0\n65\n1 0 7\n", "0\n2\n1 0 7\n1 1 7\n", "1\n30\n" + "".join(f"1 {i} 7\n" for i in range(30)), "0\nabc\n"):
+for bad_hwm in ("0\n65\n1 0 7\n", "0\n62\n" + "".join(f"1 {i} 7\n" for i in range(62)),
+                "1\n63\n" + "".join(f"1 {i} 7\n" for i in range(63)), "0\nabc\n"):
     hwm.write_text(bad_hwm)
     reject(v.watermarks, meta)
 
@@ -180,24 +181,57 @@ os.environ.update(
 core_ids = {name: idx for idx, name in enumerate(v.ROWS, 1)}
 extra_id = len(v.ROWS) + 1
 pk_ids = {core_ids[name] for name in v.PK} | {extra_id}
-for tid in sorted(pk_ids):
-    snap_dir = meta / f"remote/kv/fluss_test/t{tid}/b0/snap-1"
+for name in sorted(v.PK):
+    tid = core_ids[name]
+    parts, _ = v.CORE_BUCKETS[name]
+    pid = tid * 100
+    snap_dir = meta / (f"remote/kv/fluss_test/t{tid}/p{pid}/b0/snap-1" if parts is not None
+                       else f"remote/kv/fluss_test/t{tid}/b0/snap-1")
     snap_dir.mkdir(parents=True)
-    snap_loc = f"{v.REMOTE}/kv/fluss_test/t{tid}/b0/snap-1"
-    (snap_dir / "_METADATA").write_text(json.dumps({
+    snap_loc = f"{v.REMOTE}/{snap_dir.relative_to(meta / 'remote').as_posix()}"
+    payload = {
         "table_id": tid,
         "bucket_id": 0,
         "snapshot_id": 1,
         "log_offset": 7,
         "snapshot_location": snap_loc,
         "kv_snapshot_handle": {"shared_file_handles": [], "private_file_handles": []},
-    }))
+    }
+    if parts is not None:
+        payload["partition_id"] = pid
+    (snap_dir / "_METADATA").write_text(json.dumps(payload))
+extra_snap = meta / f"remote/kv/fluss_test/t{extra_id}/b0/snap-1"
+extra_snap.mkdir(parents=True)
+(extra_snap / "_METADATA").write_text(json.dumps({
+    "table_id": extra_id,
+    "bucket_id": 0,
+    "snapshot_id": 1,
+    "log_offset": 7,
+    "snapshot_location": f"{v.REMOTE}/kv/fluss_test/t{extra_id}/b0/snap-1",
+    "kv_snapshot_handle": {"shared_file_handles": [], "private_file_handles": []},
+}))
 
-def write_marks(table_ids):
-    hwm.write_text(f"0\n{len(table_ids)}\n" + "".join(f"{tid} 0 7\n" for tid in table_ids))
+def build_core_marks():
+    entries = []
+    for name, (parts, buckets) in v.CORE_BUCKETS.items():
+        tid = core_ids[name]
+        if parts is None:
+            for b in range(buckets):
+                entries.append((tid, b, 7))
+        else:
+            for p_idx in range(parts):
+                pid = tid * 100 + p_idx
+                for b in range(buckets):
+                    entries.append((tid, pid, b, 7))
+    return entries
 
-all_ids = [*core_ids.values(), extra_id]
-write_marks(all_ids)
+def write_marks(entries):
+    hwm.write_text(f"0\n{len(entries)}\n" + "".join(" ".join(map(str, e)) + "\n" for e in entries))
+
+core_entries = build_core_marks()
+assert len(core_entries) == v.MIN_WATERMARKS == 63
+all_entries = core_entries + [(extra_id, 0, 7), (extra_id, 1, 7)]
+write_marks(all_entries)
 table_names = list(v.ROWS) + ["extra_pk"]
 def fake_zk(commands):
     out = []
@@ -221,9 +255,16 @@ def fake_zk(commands):
         elif cmd.endswith("/leader_isr"):
             out.append({"leader": 0, "isr": [0]})
         elif "/snapshots/" in cmd:
-            tid = int(cmd.split("/tables/")[1].split("/")[0])
-            out.append({"metadata_path": f"{v.REMOTE}/kv/fluss_test/t{tid}/b0/snap-1/_METADATA",
-                        "snapshot_id": 1, "log_offset": 7})
+            if "/partitions/" in cmd:
+                pid = int(cmd.split("/partitions/")[1].split("/")[0])
+                match = next(meta.glob(f"remote/kv/fluss_test/t*/p{pid}/b0/snap-1/_METADATA"))
+                # Find the exact partitioned PK table owning this snapshot in kv_snapshots order.
+                tid = json.loads(match.read_bytes())["table_id"]
+                rel = f"kv/fluss_test/t{tid}/p{pid}/b0/snap-1/_METADATA"
+            else:
+                tid = int(cmd.split("/tables/")[1].split("/")[0])
+                rel = f"kv/fluss_test/t{tid}/b0/snap-1/_METADATA"
+            out.append({"metadata_path": f"{v.REMOTE}/{rel}", "snapshot_id": 1, "log_offset": 7})
         else:
             raise AssertionError(f"unexpected zk command: {cmd}")
     return out
@@ -232,15 +273,19 @@ saved_zk = v.zk
 v.zk = fake_zk
 try:
     checked_lake, checked_marks, kv_count = v.check_metadata(meta)
-    assert len(checked_marks) == len(all_ids) and kv_count == len(pk_ids)
+    assert len(checked_marks) == len(all_entries) and kv_count == len(pk_ids)
     # Missing a core table must still fail.
     table_names.remove("log_basic")
     reject(v.check_metadata, meta)
     table_names.append("log_basic")
-    # Missing a core table watermark must still fail even when total >= len(ROWS).
-    write_marks([tid for tid in all_ids if tid != core_ids["log_basic"]] + [extra_id + 1])
+    # Losing one bucket of a 2-bucket core table must fail even when total >= MIN_WATERMARKS.
+    write_marks([e for e in all_entries if e[:2] != (core_ids["log_empty"], 1)] + [(extra_id, 2, 7)])
     reject(v.check_metadata, meta)
-    write_marks(all_ids)
+    # Losing one bucket of a partitioned core table must also fail.
+    write_marks([e for e in all_entries if e[:3] != (core_ids["lake_pk_part"], core_ids["lake_pk_part"] * 100 + 1, 1)]
+                + [(extra_id, 2, 7)])
+    reject(v.check_metadata, meta)
+    write_marks(all_entries)
     # Missing a core PK KV snapshot must still fail.
     removed_meta = meta / f"remote/kv/fluss_test/t{core_ids['pk_basic']}/b0/snap-1/_METADATA"
     saved_meta = removed_meta.read_bytes()
@@ -249,6 +294,32 @@ try:
     removed_meta.write_bytes(saved_meta)
 finally:
     v.zk = saved_zk
+
+# Ephemeral container helper in verify_fixture.py must remove any cidfile container on start failure.
+ephemeral_calls = []
+saved_run = v.subprocess.run
+saved_docker = v.docker
+def fake_fail_run(*args, **kwargs):
+    cid_idx = args.index("--cidfile") + 1
+    cid_path = Path(args[cid_idx])
+    assert not cid_path.exists()
+    cid_path.write_text("abcdef1234567890\n")
+    raise ValueError("docker run failed (exit 125)")
+def fake_cleanup_run(cmd, **kwargs):
+    ephemeral_calls.append(cmd)
+    class Res:
+        returncode = 0
+        stdout = "created|simulated start failure\n"
+    return Res()
+v.docker = fake_fail_run
+v.subprocess.run = fake_cleanup_run
+try:
+    reject(v.docker_run_ephemeral, "--network", "none", "alpine:3.20", "true")
+finally:
+    v.docker = saved_docker
+    v.subprocess.run = saved_run
+assert any(cmd[:3] == ["docker", "inspect", "--format"] and cmd[-1] == "abcdef1234567890" for cmd in ephemeral_calls)
+assert ["docker", "rm", "-fv", "abcdef1234567890"] in ephemeral_calls
 
 parquet_bytes = b"PAR1samplePAR1"
 minio_entries = [

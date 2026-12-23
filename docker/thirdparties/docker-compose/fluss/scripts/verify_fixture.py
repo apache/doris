@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE = "/doris/docker/thirdparties/docker-compose/fluss/data/remote"
@@ -43,6 +44,18 @@ ROWS = {
 SUMS = {"big_log": 5100550500, "big_pk": 5049927468, "pk_basic": 7, "lake_pk": 9}
 LAKE = [t for t in ROWS if t.startswith(("lake_", "big_")) and t != "lake_empty"]
 PK = {t for t in ROWS if (t.startswith("pk_") or "_pk" in t) and t != "pk_empty"}
+# Expected (live_partitions_or_None, bucket_count) per core table in ROWS.
+CORE_BUCKETS = {
+    "log_basic": (None, 3), "log_types": (None, 1), "log_part": (3, 2), "log_comma_part": (1, 1),
+    "log_empty": (None, 2), "log_nested": (None, 1), "log_time": (None, 1), "part_types": (2, 2),
+    "part_ts": (1, 1), "pk_basic": (None, 3), "pk_types": (None, 1), "pk_part": (2, 2),
+    "pk_nested": (None, 1), "pk_empty": (None, 2), "lake_log": (None, 3), "lake_cold": (None, 1),
+    "lake_types": (None, 1), "lake_part": (1, 1), "lake_pk": (None, 1), "lake_pk_comma": (None, 1),
+    "lake_pk_ltz": (None, 1), "lake_pk_multi": (None, 3), "lake_pk_part": (2, 2), "lake_pk_cold": (None, 2),
+    "lake_nested": (None, 1), "lake_empty": (None, 1), "lake_part_int": (2, 1), "lake_pk_part_int": (2, 2),
+    "big_log": (None, 3), "big_pk": (None, 3),
+}
+MIN_WATERMARKS = sum((parts or 1) * buckets for parts, buckets in CORE_BUCKETS.values())
 
 
 def require(ok, message):
@@ -61,6 +74,37 @@ def docker(*args, stdin=None, timeout=30):
             sys.exit(code if code > 0 else 128 - code)
         raise ValueError(f"docker {args[0]} failed (exit {code})")
     return result.stdout
+
+
+def docker_run_ephemeral(*args, timeout=30):
+    with tempfile.TemporaryDirectory() as cid_dir:
+        cid_file = Path(cid_dir) / "cid"
+        failed = False
+        try:
+            return docker("run", "--rm", "--cidfile", str(cid_file), *args, timeout=timeout)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if cid_file.is_file():
+                cid = cid_file.read_text().strip()
+                if cid:
+                    if failed:
+                        try:
+                            info = subprocess.run(
+                                ["docker", "inspect", "--format", "{{.State.Status}}|{{.State.Error}}", cid],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=15)
+                            status = info.stdout.strip()
+                            if info.returncode == 0 and status and status not in ("exited|", "removing|"):
+                                print(f"Removing leftover ephemeral container {cid[:12]} ({status})",
+                                      file=sys.stderr)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    try:
+                        subprocess.run(["docker", "rm", "-fv", cid],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
 
 
 def service(name):
@@ -101,8 +145,8 @@ def watermarks(data):
     require(len(lines) >= 2 and lines[0] == "0" and re.fullmatch(r"[0-9]+", lines[1]),
             "invalid high-watermark checkpoint header")
     count = int(lines[1])
-    require(count >= len(ROWS) and len(lines) == count + 2,
-            f"expected at least {len(ROWS)} matching high watermarks, got {len(lines) - 2} (header {count})")
+    require(count >= MIN_WATERMARKS and len(lines) == count + 2,
+            f"expected at least {MIN_WATERMARKS} matching high watermarks, got {len(lines) - 2} (header {count})")
     marks = {}
     for line in lines[2:]:
         parts = list(map(int, line.split()))
@@ -165,7 +209,16 @@ def check_metadata(data):
     require(len(set(ids.values())) == len(ROWS), "duplicate table IDs")
 
     marks = watermarks(data)
-    require(set(ids.values()) <= {key[0] for key in marks}, "missing table watermarks")
+    for name, (parts, buckets) in CORE_BUCKETS.items():
+        tid = ids[name]
+        if parts is None:
+            require(all((tid, bucket) in marks for bucket in range(buckets)),
+                    f"missing table watermarks: {name}")
+        else:
+            part_ids = {key[1] for key in marks if len(key) == 3 and key[0] == tid}
+            require(len(part_ids) >= parts and
+                    all((tid, pid, bucket) in marks for pid in part_ids for bucket in range(buckets)),
+                    f"missing partition watermarks: {name}")
     kv = kv_snapshots(data)
     commands = [f"get /fluss/tabletservers/tables/{ids[name]}/laketable" for name in LAKE]
     commands += [f"ls {root}/{name}/partitions" for name in ("lake_part", "lake_pk_part")]
@@ -287,9 +340,9 @@ def physical(data):
     require((tablet / "recovery-point-offset-checkpoint").read_bytes() ==
             (tablet / "high-watermark-checkpoint").read_bytes(), "checkpoint mismatch")
     kv_snapshots(data)
-    return docker("run", "--rm", "--network", "none", "--security-opt", "no-new-privileges",
-                  "--mount", f"type=bind,source={data},target=/fixture,readonly",
-                  "alpine:3.20", "sh", "-eo", "pipefail", "-c", """
+    return docker_run_ephemeral("--network", "none", "--security-opt", "no-new-privileges",
+                                "--mount", f"type=bind,source={data},target=/fixture,readonly",
+                                "alpine:3.20", "sh", "-eo", "pipefail", "-c", """
         cd /fixture
         test -s state/zk-data/myid
         test -d state/minio/fluss-lake
