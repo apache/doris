@@ -22,18 +22,24 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.arrowflight.FlightSqlQuerySchema.UndiscoverableSchemaException;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.ParameterMetadata;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedUpload;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.QueryMetadata;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.UploadDeadline;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.QueryState.MysqlStateType;
@@ -119,6 +125,11 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Implementation of Arrow Flight SQL service
@@ -135,6 +146,16 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             FlightConstants.SET_SESSION_OPTIONS,
             FlightConstants.GET_SESSION_OPTIONS,
             FlightConstants.CLOSE_SESSION);
+    private static final int PREPARED_UPLOAD_TIMEOUT_SECONDS = 60;
+    private static final int MAX_CONCURRENT_PREPARED_UPLOADS = 64;
+    private static final ScheduledThreadPoolExecutor PREPARED_UPLOAD_DEADLINES =
+            ThreadPoolManager.newDaemonScheduledThreadPool(1, "flight-prepared-upload-deadline", false);
+
+    static {
+        PREPARED_UPLOAD_DEADLINES.setRemoveOnCancelPolicy(true);
+    }
+
+    private final Semaphore preparedUploadSlots = new Semaphore(MAX_CONCURRENT_PREPARED_UPLOADS);
     private final Location location;
     private final BufferAllocator rootAllocator = new RootAllocator();
     private final SqlInfoBuilder sqlInfoBuilder;
@@ -256,6 +277,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
 
     private ExecutedQuery executeQueryStatement(String peerIdentity, ConnectContext connectContext, String query,
             final FlightDescriptor descriptor) {
+        return executeQueryStatement(peerIdentity, connectContext, query, descriptor, null);
+    }
+
+    private ExecutedQuery executeQueryStatement(String peerIdentity, ConnectContext connectContext, String query,
+            FlightDescriptor descriptor, FlightSqlQuerySchema.ExecutionBinding binding) {
         // Until this request begins, the session's endpoints are those of the previous request, whose
         // results a client may still be pulling.
         boolean begun = false;
@@ -269,7 +295,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             FlightProtocolAdapter.of(connectContext).beginRequest();
             begun = true;
             try (FlightSqlConnectProcessor flightSQLConnectProcessor = new FlightSqlConnectProcessor(connectContext)) {
-                flightSQLConnectProcessor.handleQuery(query);
+                if (binding == null) {
+                    flightSQLConnectProcessor.handleQuery(query);
+                } else {
+                    flightSQLConnectProcessor.handleQuery(query, binding);
+                }
                 if (connectContext.getState().getStateType() == MysqlStateType.ERR) {
                     throw new RuntimeException("after executeQueryStatement handleQuery");
                 }
@@ -436,23 +466,38 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         // (which then finds nothing left). Prepare and GetSchema are metadata requests and leave it.
         FlightProtocolAdapter.of(connectContext).beginRequest();
         PreparedQuery prepared = preparedQuery(connectContext, preparedStatementId);
-        if (prepared.getSchema() == null) {
-            // Prepare could not tell this statement's result schema and advertised the placeholder, so
-            // its executions have no schema to be checked against.
+        List<Literal> parameters = prepared.getParameters();
+        if (!prepared.getParameterSchema().getFields().isEmpty() && parameters == null) {
+            throw CallStatus.INVALID_ARGUMENT.withDescription("Bind all query parameters before execution")
+                    .toRuntimeException();
+        }
+        if (parameters == null && prepared.getSchema() == null) {
+            // Prepare could not tell this statement's result schema and advertised the placeholder.
             return executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor).info;
         }
         Schema schema = checkPreparedSchema(connectContext, preparedStatementId, prepared);
-        ExecutedQuery executed = executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor);
+        // A derived slot can acquire its type from another parameter only after DoPut.
+        FlightSqlQuerySchema.ExecutionBinding binding = parameters == null ? null
+                : new FlightSqlQuerySchema.ExecutionBinding(parameters, prepared.getBoundMetadata().inputs());
+        ExecutedQuery executed;
+        try {
+            executed = executeQueryStatement(peerIdentity, connectContext, prepared.getSql(), descriptor, binding);
+        } catch (FlightRuntimeException e) {
+            if (binding != null && binding.schemaChanged()) {
+                throw schemaChanged(connectContext, preparedStatementId);
+            }
+            throw e;
+        }
         // Another session's DDL can change the result after reanalysis but before execution
         // acquires table locks. Reject the actual schema before publishing a DoGet ticket.
-        boolean matches = executed.resultFromLocal
+        boolean matches = schema == null || (executed.resultFromLocal
                 // A frontend-side result is a header of nullable strings, exactly as Prepare advertised it.
                 ? schema.equals(executed.info.getSchema())
                 // BE labels may carry the SQL text of an expression or a TVF prefix, and constant folding
                 // can narrow nullability: compare the final planner's labels and the positional types.
                 : FlightSqlQuerySchema.matchesExecutionSchema(schema, executed.info.getSchema(),
-                        ((LogicalPlanAdapter) executed.executor.getParsedStmt()).getColLabels());
-        if (!matches) {
+                        ((LogicalPlanAdapter) executed.executor.getParsedStmt()).getColLabels()));
+        if (!matches || connectContext.getPreparedQuery(preparedStatementId) != prepared) {
             connectContext.removePreparedQuery(preparedStatementId);
             try {
                 executed.executor.cancel(new Status(TStatusCode.CANCELLED, "prepared statement schema changed"));
@@ -489,11 +534,12 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         ConnectContext connectContext = flightSessionsManager.getConnectContext(context.peerIdentity());
         return FlightProtocolAdapter.of(connectContext).callCommand(connectContext, () -> {
             PreparedQuery prepared = preparedQuery(connectContext, preparedStatementId);
-            if (prepared.getSchema() == null) {
+            Schema schema = checkPreparedSchema(connectContext, preparedStatementId, prepared);
+            if (schema == null) {
                 throw CallStatus.UNIMPLEMENTED.withDescription(
                         "The result schema of this statement is only known once it runs").toRuntimeException();
             }
-            return new SchemaResult(checkPreparedSchema(connectContext, preparedStatementId, prepared));
+            return new SchemaResult(schema);
         });
     }
 
@@ -514,7 +560,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                     .toRuntimeException();
         }
         // A checked handle must not run its unqualified SQL in another namespace than its schema was told in.
-        if (prepared.getSchema() != null
+        if ((prepared.getSchema() != null || !prepared.getParameterSchema().getFields().isEmpty())
                 && !prepared.isPreparedIn(connectContext.getDefaultCatalog(), connectContext.getDatabase())) {
             connectContext.removePreparedQuery(preparedStatementId);
             throw CallStatus.NOT_FOUND
@@ -524,51 +570,74 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         return prepared;
     }
 
-    // Execution parses the SQL again in the current session. Never silently replace the schema Prepare
-    // advertised when a setting such as sql_mode or time_zone changes the result. The check compares what
-    // Prepare would advertise now, so a handle also expires when only running its statement could tell the
-    // schema any more (a column grant revoked since Prepare, a DDL that turned a result column into an untyped
-    // NULL); prepared again, the statement gets the placeholder and runs unchecked.
     private static Schema checkPreparedSchema(ConnectContext connectContext, String preparedStatementId,
             PreparedQuery prepared) {
-        Schema schema = advertisedSchema(connectContext, prepared.getSql());
-        if (!prepared.getSchema().equals(schema)) {
-            connectContext.removePreparedQuery(preparedStatementId);
-            throw CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
-                    .toRuntimeException();
+        if (prepared.getParameters() == null) {
+            if (prepared.getSchema() == null && prepared.getParameterSchema().getFields().isEmpty()) {
+                return null;
+            }
+            return checkPrepareMetadata(connectContext, preparedStatementId, prepared);
         }
-        return schema;
+        // A predicate column can change its input type without changing any projected result column.
+        checkPrepareMetadata(connectContext, preparedStatementId, prepared);
+        QueryMetadata bound = analyzeBinding(connectContext, prepared.getSql(), prepared.getParameters());
+        if (!bound.equals(prepared.getBoundMetadata())) {
+            throw schemaChanged(connectContext, preparedStatementId);
+        }
+        return bound.result();
     }
 
-    // The schema Prepare advertises and records for query: null stands for the placeholder of a statement
-    // whose result schema only running it can tell.
-    private static Schema advertisedSchema(ConnectContext connectContext, String query) {
+    private static Schema checkPrepareMetadata(ConnectContext context, String id, PreparedQuery prepared) {
+        QueryMetadata schemas = prepareSchemas(context, prepared.getSql());
+        if (!prepared.getMetadata().equals(schemas)) {
+            throw schemaChanged(context, id);
+        }
+        return schemas.result();
+    }
+
+    private static FlightRuntimeException schemaChanged(ConnectContext context, String id) {
+        context.removePreparedQuery(id);
+        return CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
+                .toRuntimeException();
+    }
+
+    private static QueryMetadata prepareSchemas(ConnectContext context, String query) {
         try {
-            return analyzeSchema(connectContext, query);
+            return FlightSqlQuerySchema.prepare(context, query);
         } catch (UndiscoverableSchemaException e) {
-            return null;
-        }
-    }
-
-    // The schema GetSchema answers for query.
-    private static Schema discoverSchema(ConnectContext connectContext, String query) {
-        try {
-            return analyzeSchema(connectContext, query);
-        } catch (UndiscoverableSchemaException e) {
-            throw CallStatus.UNIMPLEMENTED.withDescription(e.getMessage()).withCause(e).toRuntimeException();
-        }
-    }
-
-    private static Schema analyzeSchema(ConnectContext connectContext, String query)
-            throws UndiscoverableSchemaException {
-        try {
-            return FlightSqlQuerySchema.analyze(connectContext, query);
-        } catch (UndiscoverableSchemaException | FlightRuntimeException e) {
+            return new QueryMetadata(null, ParameterMetadata.EMPTY);
+        } catch (FlightRuntimeException e) {
             throw e;
         } catch (Exception e) {
-            throw CallStatus.INVALID_ARGUMENT.withDescription("Cannot determine query schema: " + e.getMessage())
-                    .withCause(e).toRuntimeException();
+            throw invalidSchema(e);
         }
+    }
+
+    private static Schema discoverSchema(ConnectContext context, String query) {
+        try {
+            return FlightSqlQuerySchema.analyze(context, query);
+        } catch (UndiscoverableSchemaException e) {
+            throw CallStatus.UNIMPLEMENTED.withDescription(e.getMessage()).withCause(e).toRuntimeException();
+        } catch (FlightRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw invalidSchema(e);
+        }
+    }
+
+    private static QueryMetadata analyzeBinding(ConnectContext context, String query, List<Literal> parameters) {
+        try {
+            return FlightSqlQuerySchema.analyze(context, query, parameters);
+        } catch (FlightRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw invalidSchema(e);
+        }
+    }
+
+    private static FlightRuntimeException invalidSchema(Exception e) {
+        return CallStatus.INVALID_ARGUMENT.withDescription("Cannot determine query schema: " + e.getMessage())
+                .withCause(e).toRuntimeException();
     }
 
     @Override
@@ -594,7 +663,6 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     @Override
     public void createPreparedStatement(final ActionCreatePreparedStatementRequest request, final CallContext context,
             final StreamListener<Result> listener) {
-        // TODO can only execute complete SQL, not support SQL parameters.
         // For Python: the Python code will try to create a prepared statement (this is to fit DBAPI, IIRC) and
         // if the server raises any error except for NotImplemented it will fail. (If it gets NotImplemented,
         // it will ignore and execute without a prepared statement.) see: https://github.com/apache/arrow/issues/38786
@@ -621,12 +689,13 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             // before registering a handle so that a statement that cannot run leaves none behind. A
             // statement whose schema only running it can tell keeps the placeholder: the Arrow Flight
             // SQL JDBC driver prepares every statement and does not fall back when Prepare refuses one.
-            Schema schema = advertisedSchema(connectContext, query);
+            QueryMetadata schemas = prepareSchemas(connectContext, query);
+            Schema schema = schemas.result();
             final ByteString handle = ByteString.copyFromUtf8(peerIdentity + ":" + preparedStatementId);
             Result result = new Result(Any.pack(buildCreatePreparedStatementResult(handle,
-                    new Schema(Collections.emptyList()), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
+                    schemas.inputs().schema(), schema == null ? PLACEHOLDER_DATASET_SCHEMA : schema))
                     .toByteArray());
-            connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schema,
+            connectContext.addPreparedQuery(preparedStatementId, new PreparedQuery(query, schemas,
                     connectContext.getDefaultCatalog(), connectContext.getDatabase()));
             listener.onNext(result);
         } catch (final Throwable e) {
@@ -682,8 +751,63 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     @Override
     public Runnable acceptPutPreparedStatementQuery(CommandPreparedStatementQuery command, CallContext context,
             FlightStream flightStream, StreamListener<PutResult> ackStream) {
-        throw CallStatus.UNIMPLEMENTED.withDescription("acceptPutPreparedStatementQuery unimplemented")
-                .toRuntimeException();
+        return () -> {
+            try {
+                String id = preparedStatementId(context, command.getPreparedStatementHandle());
+                ConnectContext connection = flightSessionsManager.getConnectContext(context.peerIdentity());
+                FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connection);
+                UploadDeadline deadline = adapter.new UploadDeadline(
+                        TimeUnit.SECONDS.toNanos(PREPARED_UPLOAD_TIMEOUT_SECONDS), context::isCancelled);
+                if (!preparedUploadSlots.tryAcquire()) {
+                    throw CallStatus.RESOURCE_EXHAUSTED.withDescription("Too many active parameter uploads")
+                            .toRuntimeException();
+                }
+                try (PreparedUpload upload = deadline.call(connection,
+                        () -> adapter.openPreparedUpload(id, preparedQuery(connection, id)))) {
+                    bindPreparedStatement(connection, adapter, id, upload, flightStream, deadline);
+                } finally {
+                    preparedUploadSlots.release();
+                }
+            } catch (FlightRuntimeException e) {
+                ackStream.onError(e);
+                return;
+            } catch (Exception e) {
+                ackStream.onError(CallStatus.INVALID_ARGUMENT.withDescription("Cannot bind query parameters: "
+                        + e.getMessage()).withCause(e).toRuntimeException());
+                return;
+            }
+            // A client can rebind as soon as it sees the status. Arrow owns stream cleanup on both paths.
+            ackStream.onCompleted();
+        };
+    }
+
+    private void bindPreparedStatement(ConnectContext connection, FlightProtocolAdapter adapter, String id,
+            PreparedUpload upload, FlightStream stream, UploadDeadline deadline) {
+        // Only the read needs an interrupt. Both lock acquisitions use the same remaining budget.
+        long readNanos = deadline.remainingNanos();
+        upload.startReading();
+        ScheduledFuture<?> timer = PREPARED_UPLOAD_DEADLINES.schedule(upload::timeOut, readNanos, TimeUnit.NANOSECONDS);
+        List<Supplier<Literal>> values;
+        try {
+            values = FlightSqlParameters.read(stream, upload.parameterCount());
+        } finally {
+            timer.cancel(false);
+            upload.finishReading();
+        }
+        if (upload.parameterCount() == 0) {
+            deadline.remainingNanos();
+            return;
+        }
+        deadline.call(connection, () -> {
+            PreparedQuery prepared = upload.prepared();
+            adapter.requireCurrentBinding(id, prepared, upload.version());
+            preparedQuery(connection, id);
+            List<Literal> parameters = FlightSqlParameters.materialize(values);
+            checkPrepareMetadata(connection, id, prepared);
+            QueryMetadata bound = analyzeBinding(connection, prepared.getSql(), parameters);
+            adapter.completePreparedBinding(id, prepared, upload.version(), parameters, bound, deadline);
+            return null;
+        });
     }
 
     @Override

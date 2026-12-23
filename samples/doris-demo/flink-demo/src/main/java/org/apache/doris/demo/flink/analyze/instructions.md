@@ -25,15 +25,32 @@ examples in combination with actual usage scenarios.
 
 # Method to realize
 
-1.flink doris connector(recommend)
+## Flink Doris Connector (Doris versions before 5.0 only)
 
-Realized through flink doris connector
+`FlinkDorisConnectorAnalyze` uses `DorisSourceFunction` from connector 1.0.3.
+Doris 5.0 removed the BE Thrift scanner that this source uses.
 
-**Note:** Because the Flink doris connector jar package is not in the Maven central warehouse, you need to compile it
-separately and add it to the classpath of your project. Refer to the compilation and use of Flink doris connector:
-[Flink doris connector]: https://doris.apache.org/zh-CN/docs/dev/ecosystem/flink-doris-connector
+For Doris 5.0 and later, upgrade the sample's Flink 1.12.2 runtime and select
+a matching connector with Arrow Flight SQL support. For example, use Flink
+1.20.x with `org.apache.doris:flink-doris-connector-1.20:26.2.0`.
+Set the port to the FE's `arrow_flight_sql_port` (default `8070`).
 
-2.flink jdbc connector
+- For DataStream, pass `DorisReadOptions.builder().setUseFlightSql(true).setFlightSqlPort(8070).build()`
+  to `DorisSource` using `setDorisReadOptions`.
+- For Flink SQL, set `'source.use-flight-sql' = 'true'` and
+  `'source.flight-sql-port' = '8070'` in the table's `WITH` clause.
+
+Flink TaskManagers submit queries to the FE and fetch rows from the BE
+endpoints listed in `FlightInfo`. Make sure they can reach each BE's
+`arrow_flight_sql_port` (default `8050`) or the
+[configured Flight SQL proxy](https://doris.apache.org/docs/dev/connection-integration/arrow-flight-sql/#multiple-bes-sharing-the-same-external-access-ip).
+
+Before upgrading the first BE to Doris 5.0, read a table and check the
+connector logs to verify that the job uses Flight SQL without falling back
+to Thrift. During a rolling upgrade, upgraded BEs reject legacy
+`open_scanner` calls with `UNKNOWN_METHOD`.
+
+## Flink JDBC connector
 
 First. Load doris related configuration
 

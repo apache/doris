@@ -109,7 +109,7 @@ public:
 
     VExpr(const TExprNode& node);
     VExpr(const VExpr& vexpr);
-    VExpr(DataTypePtr type, bool is_slotref);
+    VExpr(DataTypePtr type, TExprNodeType::type node_type);
     // only used for test
     VExpr() = default;
     virtual ~VExpr() = default;

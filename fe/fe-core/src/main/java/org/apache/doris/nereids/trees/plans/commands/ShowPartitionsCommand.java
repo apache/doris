@@ -36,7 +36,6 @@ import org.apache.doris.common.proc.ProcNodeInterface;
 import org.apache.doris.common.proc.ProcResult;
 import org.apache.doris.common.proc.ProcService;
 import org.apache.doris.common.util.OrderByPair;
-import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -95,6 +94,7 @@ public class ShowPartitionsCommand extends ShowCommand {
     private final long offset;
     private final List<OrderKey> orderKeys;
     private boolean isTempPartition;
+    private boolean partitionStats;
     private CatalogIf catalog;
     private ProcNodeInterface node;
     private Map<String, Expression> filterMap;
@@ -286,7 +286,9 @@ public class ShowPartitionsCommand extends ShowCommand {
                         "table not found: " + dbName + "." + tableName.getTbl()));
 
         List<List<String>> rows = new ArrayList<>();
-        if (hasPartitionStatsCapability()) {
+        // Resolve once for both rows and headers, including when formats share a catalog.
+        partitionStats = dorisTable.supportsPartitionStats();
+        if (partitionStats) {
             // Rich 5-column result (Partition / PartitionKey / RecordCount / FileSizeInBytes /
             // FileCount), matching the legacy paimon SHOW PARTITIONS (D-045). PartitionKey is the
             // table's partition-column names comma-joined, identical on every row (legacy semantics).
@@ -330,19 +332,6 @@ public class ShowPartitionsCommand extends ShowCommand {
         return new ShowResultSet(getMetaData(), rows);
     }
 
-    /**
-     * Whether the current (plugin) catalog's connector exposes per-partition statistics
-     * ({@link ConnectorCapability#SUPPORTS_PARTITION_STATS}). Drives the 5-column SHOW PARTITIONS
-     * result for paimon while non-declaring connectors (e.g. MaxCompute) stay single-column. Both
-     * {@link #handleShowPluginDrivenTablePartitions()} and {@link #getMetaData()} consult this so the
-     * column headers and the row width never disagree.
-     */
-    private boolean hasPartitionStatsCapability() {
-        return catalog instanceof PluginDrivenExternalCatalog
-                && ((PluginDrivenExternalCatalog) catalog)
-                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_PARTITION_STATS);
-    }
-
     protected ShowResultSet handleShowPartitions(ConnectContext ctx, StmtExecutor executor) throws UserException {
         // validate the where clause
         validate(ctx);
@@ -380,7 +369,7 @@ public class ShowPartitionsCommand extends ShowCommand {
             for (String col : result.getColumnNames()) {
                 builder.addColumn(new Column(col, ScalarType.createVarchar(30)));
             }
-        } else if (hasPartitionStatsCapability()) {
+        } else if (partitionStats) {
             // A plugin connector that declares SUPPORTS_PARTITION_STATS (paimon after cutover):
             // 5-column rich result. Must match the row width built in
             // handleShowPluginDrivenTablePartitions().

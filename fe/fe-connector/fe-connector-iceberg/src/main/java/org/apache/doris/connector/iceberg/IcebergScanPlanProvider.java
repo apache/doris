@@ -48,6 +48,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.FluentIterable;
+import com.google.common.collect.Lists;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
@@ -141,6 +142,7 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * {@link ConnectorScanPlanProvider} for Iceberg tables, mirroring the paimon connector's
@@ -647,8 +649,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             CloseableIterable<FileScanTask> tasks = streamingFileScanTasks(
                     scan, session, table, filter, sliceSize, request.getCoarseSplitSize(),
                     readControl, iceHandle, request.getScanContext());
-            return new IcebergStreamingSplitSource(tasks, table, scanSchema, formatVersion, partitioned,
-                    orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
+            return new IcebergStreamingSplitSource(tasks, table, scan.snapshot(), scanSchema, formatVersion,
+                    partitioned, orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
                     iceHandle.getRewriteFileScope(), iceHandle, readControl, requiresRowId(columns),
                     request.getScanContext(), request.allBackendsSupport("native-avro-reader"));
         } catch (RuntimeException e) {
@@ -839,6 +841,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     private final class IcebergStreamingSplitSource implements ConnectorSplitSource {
         private final CloseableIterable<FileScanTask> tasks;
         private final Table table;
+        private final Snapshot scanSnapshot;
         private final Schema scanSchema;
         private final int formatVersion;
         private final boolean partitioned;
@@ -862,12 +865,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private final ConnectorScanContext scanContext;
         // Look-ahead buffer so hasNext() can skip data files filtered out by the rewrite scope.
         private IcebergScanRange buffered;
-        // Per-file invariant cache (PERF-11): per split-source = per scan; the pump is single-threaded, so the
-        // 1-entry cache stays O(1) memory (never accumulates), preserving the streaming path's OOM safety.
+        // The single-threaded pump caches file invariants and equality-key checks across this scan.
         private final PerFileScratch scratch = new PerFileScratch();
 
-        IcebergStreamingSplitSource(CloseableIterable<FileScanTask> tasks, Table table, Schema scanSchema,
-                int formatVersion,
+        IcebergStreamingSplitSource(CloseableIterable<FileScanTask> tasks, Table table, Snapshot scanSnapshot,
+                Schema scanSchema, int formatVersion,
                 boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
                 UnaryOperator<String> uriNormalizer, long sliceSize, long coarseSplitSize, Set<String> rewriteScope,
                 IcebergTableHandle handle, ManifestReadControl readControl, boolean requiresRowId,
@@ -876,6 +878,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             this.readControl = readControl;
             this.scanContext = scanContext;
             this.table = table;
+            this.scanSnapshot = scanSnapshot;
             this.scanSchema = scanSchema;
             this.formatVersion = formatVersion;
             this.partitioned = partitioned;
@@ -915,7 +918,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     }
                     scanContext.checkCancelled();
                     IcebergScanRange range = buildRangeForTask(
-                            iterator.next(), table, scanSchema, formatVersion, partitioned,
+                            iterator.next(), table, scanSnapshot, scanSchema, formatVersion, partitioned,
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
                             rewriteScope, null, scratch, scanContext::checkCancelled);
                     if (range != null) {
@@ -1064,9 +1067,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 // Shared per-task mapping (rewrite-scope skip + M-2 weight denominator + v3 stash side-effect),
                 // identical to the streaming path's IcebergStreamingSplitSource so both produce the same ranges.
                 IcebergScanRange range = buildRangeForTask(
-                        task, table, scanSchema, formatVersion, partitioned, orderedPartitionKeys, zone,
-                        uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize, rewriteScope, rewritableDeleteSupply,
-                        scratch, scanContext::checkCancelled);
+                        task, table, scan.snapshot(), scanSchema, formatVersion, partitioned,
+                        orderedPartitionKeys, zone, uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize,
+                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled);
                 if (range != null) {
                     ranges.add(range);
                 }
@@ -1122,7 +1125,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * side-effect. The streaming path passes {@code rewritableDeleteSupply=null} (v3 is gated onto the eager
      * path — see {@link #streamingSplitEstimate}), so the accumulation is inert there.
      */
-    private IcebergScanRange buildRangeForTask(FileScanTask task, Table table, Schema scanSchema,
+    private IcebergScanRange buildRangeForTask(FileScanTask task, Table table, Snapshot scanSnapshot, Schema scanSchema,
             int formatVersion, boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long targetSplitSize, long coarseSplitSize, Set<String> rewriteScope,
             Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply, PerFileScratch scratch,
@@ -1137,6 +1140,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // for every slice of a file, so record it exactly ONCE per file — on the file's first slice, keyed to
         // the new file, so the LAST file in the stream is never dropped.
         boolean firstSliceOfFile = scratch.file != dataFile;
+        if (firstSliceOfFile) {
+            validateEqualityDeleteKeyTypes(task, table, scanSnapshot, scanSchema, scratch);
+        }
         // Use the same per-file target for splitting and proportional scheduling. A file with
         // deletes retains its fallback size even when its neighbors use coarse FE ranges.
         IcebergScanRange range = buildRange(
@@ -1152,6 +1158,50 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
         return range;
+    }
+
+    private static void validateEqualityDeleteKeyTypes(FileScanTask task, Table table, Snapshot scanSnapshot,
+            Schema scanSchema, PerFileScratch scratch) {
+        if (task.deletes() == null) {
+            return;
+        }
+        for (DeleteFile delete : task.deletes()) {
+            if (delete.content() != FileContent.EQUALITY_DELETES) {
+                continue;
+            }
+            for (int fieldId : delete.equalityFieldIds()) {
+                boolean zonedNanosecond = scratch.zonedNanosecondEqualityKeys.computeIfAbsent(fieldId,
+                        id -> isZonedNanosecondEqualityKey(id, table, scanSnapshot, scanSchema, scratch));
+                if (zonedNanosecond) {
+                    throw new DorisConnectorException(String.format(Locale.ROOT,
+                            "Iceberg equality deletes on timestamptz_ns are not supported "
+                                    + "(field ID %d, data file %s, delete file %s)",
+                            fieldId, task.file().path(), delete.path()));
+                }
+            }
+        }
+    }
+
+    private static boolean isZonedNanosecondEqualityKey(int fieldId, Table table, Snapshot scanSnapshot,
+            Schema scanSchema, PerFileScratch scratch) {
+        Type scanType = scanSchema.findType(fieldId);
+        if (scanType != null) {
+            return isZonedNanosecond(scanType);
+        }
+
+        NestedField field = scratch.findHistoricalEqualityKey(table, scanSnapshot, fieldId);
+        if (!field.type().isPrimitiveType()) {
+            throw new IllegalStateException("Iceberg equality-delete field " + fieldId + " must be primitive");
+        }
+        Type.PrimitiveType type = field.type().asPrimitiveType();
+        return isZonedNanosecond(type)
+                || (isWideningPromotion(type, Types.TimestampNanoType.withZone())
+                && isZonedNanosecond(withRetainedRelaxations(
+                        List.of(field), scratch.retainedEqualitySchemas).get(0).type()));
+    }
+
+    private static boolean isZonedNanosecond(Type type) {
+        return type instanceof Types.TimestampNanoType nanos && nanos.shouldAdjustToUTC();
     }
 
     /**
@@ -2016,9 +2066,15 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * file change and reused across the file's slices, collapsing the per-slice partition-JSON / identity-map /
      * delete-carrier recompute to per-file (PERF-11 / C12); the k ranges then share the same immutable
      * {@code partitionValues} / {@code deleteCarriers} instances (C15a). The eager loop and the streaming
-     * source each own ONE instance, never shared across scans. {@code file == null} = fresh / unused.
+     * source each own one instance. Equality-key type checks and history are reused across files in that scan.
+     * {@code file == null} = fresh / unused.
      */
-    private static final class PerFileScratch {
+    @VisibleForTesting
+    static final class PerFileScratch {
+        private final Map<Integer, Boolean> zonedNanosecondEqualityKeys = new HashMap<>();
+        private List<Schema> retainedEqualitySchemas;
+        private Iterator<Schema> remainingEqualitySchemas;
+        private Map<Integer, Schema> visitedEqualitySchemas;
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2034,6 +2090,52 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private Long lastUpdatedSequenceNumber;
         private String rawDataPath;
         private String normalizedPath;
+
+        NestedField findHistoricalEqualityKey(Table table, Snapshot scanSnapshot, int fieldId) {
+            if (remainingEqualitySchemas == null) {
+                retainedEqualitySchemas = metadataSchemaHistory(table);
+                remainingEqualitySchemas = historicalSchemas(table, scanSnapshot, retainedEqualitySchemas);
+                visitedEqualitySchemas = new LinkedHashMap<>();
+            }
+            for (Schema schema : visitedEqualitySchemas.values()) {
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            while (remainingEqualitySchemas.hasNext()) {
+                Schema schema = remainingEqualitySchemas.next();
+                if (visitedEqualitySchemas.putIfAbsent(schema.schemaId(), schema) != null) {
+                    continue;
+                }
+                NestedField field = schema.findField(fieldId);
+                if (field != null) {
+                    return field;
+                }
+            }
+            throw new IllegalStateException(
+                    "Iceberg equality-delete field " + fieldId + " is absent from schema history");
+        }
+
+        private static Iterator<Schema> historicalSchemas(
+                Table table, Snapshot scanSnapshot, List<Schema> retainedSchemas) {
+            Map<Integer, Schema> schemasById = table.schemas();
+            // Resolve parents on demand. An unloaded ancestor can trigger a full REST snapshot fetch.
+            Stream<Schema> lineage = Stream.iterate(
+                            scanSnapshot, Objects::nonNull,
+                            snapshot -> snapshot.parentId() == null ? null : table.snapshot(snapshot.parentId()))
+                    .map(Snapshot::schemaId)
+                    .filter(Objects::nonNull)
+                    .map(schemaId -> {
+                        Schema schema = schemasById.get(schemaId);
+                        if (schema == null) {
+                            throw new IllegalStateException(
+                                    "Iceberg snapshot schema " + schemaId + " is absent from table metadata");
+                        }
+                        return schema;
+                    });
+            return Stream.concat(lineage, Lists.reverse(retainedSchemas).stream()).iterator();
+        }
     }
 
     /**
@@ -2445,20 +2547,29 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * gate is the catalog flag ({@code vendedEnabled}) checked BEFORE extraction, equivalent to legacy's
      * "metastore is REST and vended enabled" guard; returns empty when disabled, the table/FileIO is null, so
      * the downstream {@code vendStorageCredentials} / {@code normalizeStorageUri} overlays are no-ops for
-     * non-REST reads. Iceberg (unlike paimon's {@code RESTTokenFileIO.validToken()}) has no explicit token
-     * refresh — the credentials are fresh because the REST catalog reloads the table per query.
+     * non-REST reads. Renewable S3 tables use the same credential source as FE request signing.
      */
     static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled) {
+        return extractVendedToken(table, vendedEnabled, null);
+    }
+
+    static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled, String outputPath) {
         if (!vendedEnabled || table == null || table.io() == null) {
             return Collections.emptyMap();
         }
         FileIO fileIO = table.io();
-        Map<String, String> ioProps = new HashMap<>(fileIO.properties());
+        Map<String, String> properties = fileIO.properties();
         // REST credentials live outside properties(). Authentication decorators must not hide them from BE.
         while (fileIO instanceof IcebergV4FileIO.Delegating || fileIO instanceof IcebergV4FileIO) {
             fileIO = fileIO instanceof IcebergV4FileIO.Delegating
                     ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
+        if (fileIO instanceof VendedS3FileIO) {
+            // Native scans have one credential map per node, chosen before split enumeration.
+            String root = outputPath != null ? outputPath : IcebergWritePlanProvider.storageLocation(table);
+            return ((VendedS3FileIO) fileIO).propertiesFor(root);
+        }
+        Map<String, String> ioProps = new HashMap<>(properties);
         if (fileIO instanceof SupportsStorageCredentials) {
             for (StorageCredential storageCredential : ((SupportsStorageCredentials) fileIO).credentials()) {
                 ioProps.putAll(storageCredential.config());
@@ -2566,7 +2677,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
         // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
         // table yields no vended token (flag off / non-REST -> empty -> no-op).
-        if (context != null) {
+        // Labels are carried in the task and an empty pin produces no ranges. Neither should
+        // depend on a storage credential request. Table admission above still applies to both.
+        boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
+        if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
             Map<String, String> vendedBeProps =
                     storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
             vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
@@ -3387,11 +3501,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (task.file().format() == FileFormat.AVRO) {
             return AvroFileSplitSize.bounded(task.length(), fallbackSize);
         }
-        if (coarseSize <= 0 || !task.deletes().isEmpty()) {
-            return fallbackSize;
-        }
+        return canUseCoarseSplit(task, coarseSize) ? coarseSize : fallbackSize;
+    }
+
+    private static boolean canUseCoarseSplit(FileScanTask task, long coarseSize) {
         FileFormat format = task.file().format();
-        return format == FileFormat.PARQUET || format == FileFormat.ORC ? coarseSize : fallbackSize;
+        return coarseSize > 0 && (format == FileFormat.PARQUET || format == FileFormat.ORC)
+                && task.deletes().isEmpty();
     }
 
     private static CloseableIterable<FileScanTask> splitFileTasks(
@@ -3400,9 +3516,18 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Preserve the SDK iterable's lazy enumeration and close ownership while selecting per file.
         Iterable<FileScanTask> splits = FluentIterable.from(tasks)
                 .transformAndConcat(task -> {
+                    DataFile file = task.file();
                     // Iceberg's offset-aware splitter ignores targetSize and emits every stored
                     // offset. Keep such Avro files whole rather than rewalking their prefix per block.
-                    if (hasExcessAvroOffsets(task.file())) {
+                    if (hasExcessAvroOffsets(file)) {
+                        return Collections.singletonList(task);
+                    }
+                    // The BE keeps a single reader for encrypted Parquet, so preserve its SDK splits.
+                    if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
+                            && task.length() == file.fileSizeInBytes() && task.length() <= coarseSize
+                            && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+                        // The SDK ignores the target size when offsets are stored in the file metadata.
+                        // Keep the whole file so the BE can coalesce adjacent physical granules.
                         return Collections.singletonList(task);
                     }
                     return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));

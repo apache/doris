@@ -986,8 +986,10 @@ Status verify_column_path_stats(
 
 Status VariantCompactionUtil::check_path_stats(const std::vector<RowsetSharedPtr>& intputs,
                                                RowsetSharedPtr output, BaseTabletSPtr tablet) {
+    // only check path stats for dup_keys since the rows may be merged in other models; a changelog
+    // tablet is dup_keys, but its compaction drops the rows its delete bitmap marks
     if (output->tablet_schema()->num_variant_columns() == 0 ||
-        tablet->keys_type() != KeysType::DUP_KEYS) {
+        tablet->keys_type() != KeysType::DUP_KEYS || tablet->is_changelog_tablet()) {
         return Status::OK();
     }
     for (const auto& rowset : intputs) {

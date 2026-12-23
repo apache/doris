@@ -15,11 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
-#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -122,77 +120,45 @@ TEST_F(FragmentMgrLogTest, PipelineRequestOmitsCredentials) {
     EXPECT_EQ(std::string::npos, log.find("synthetic-"));
 }
 
-TEST_F(FragmentMgrLogTest, ExternalRequestOmitsDescriptorCredentials) {
-    TQueryPlanInfo query_plan;
-    query_plan.__set_desc_tbl(credential_descriptors());
-    TUniqueId query_id;
-    query_id.__set_hi(0x1234);
-    query_id.__set_lo(0x5678);
-    TUniqueId instance_id;
-    instance_id.__set_hi(0xabcd);
-    instance_id.__set_lo(0xef01);
-    std::vector<TScanColumnDesc> selected_columns;
-
-    const auto status = _fragment_mgr->exec_external_plan_fragment(
-            TScanOpenParams {}, query_plan, query_id, instance_id, &selected_columns);
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(std::string::npos, status.to_string().find("FragmentMgr._get_query_ctx.failed"));
-    const auto log = messages();
-    EXPECT_NE(std::string::npos, log.find("query_id=1234-5678, fragment_instance_id=abcd-ef01"));
-    EXPECT_NE(std::string::npos, log.find("external exec_plan_fragment query_id=1234-5678"));
-    EXPECT_EQ(std::string::npos, log.find("synthetic-"));
-}
-
 class FragmentMgrUrlTest : public testing::Test {
 protected:
     void SetUp() override {
-        _old_enable_https = config::enable_https;
-        _old_enable_tls = config::enable_tls;
-        _old_tls_excluded_protocols = config::tls_excluded_protocols;
-        _old_webserver_port = config::webserver_port;
         _old_localhost = BackendOptions::get_localhost();
-        config::enable_https = false;
-        config::enable_tls = false;
-        config::tls_excluded_protocols.clear();
-        config::webserver_port = 8040;
         BackendOptions::set_localhost("127.0.0.1");
     }
 
-    void TearDown() override {
-        config::enable_https = _old_enable_https;
-        config::enable_tls = _old_enable_tls;
-        config::tls_excluded_protocols = _old_tls_excluded_protocols;
-        config::webserver_port = _old_webserver_port;
-        BackendOptions::set_localhost(_old_localhost);
-    }
+    void TearDown() override { BackendOptions::set_localhost(_old_localhost); }
 
 private:
-    bool _old_enable_https = false;
-    bool _old_enable_tls = false;
-    std::string _old_tls_excluded_protocols;
-    int32_t _old_webserver_port = 0;
     std::string _old_localhost;
 };
+
+DORIS_TEST_SUITE_CONFIG(FragmentMgrUrlTest) {
+    config::enable_https = false;
+    config::enable_tls = false;
+    config::tls_excluded_protocols = "";
+    config::webserver_port = 8040;
+}
 
 TEST_F(FragmentMgrUrlTest, LoadErrorUrlUsesEffectiveInternalHttpScheme) {
     EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
               to_load_error_http_path("error.log"));
 
-    config::enable_tls = true;
+    test::set_config(config::enable_tls, true);
     EXPECT_EQ("https://127.0.0.1:8040/api/_load_error_log?file=error.log",
               to_load_error_http_path("error.log"));
 
-    config::tls_excluded_protocols = "brpc, HTTP ";
+    test::set_config(config::tls_excluded_protocols, "brpc, HTTP ");
     EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
               to_load_error_http_path("error.log"));
 
-    config::enable_https = true;
+    test::set_config(config::enable_https, true);
     EXPECT_EQ("http://127.0.0.1:8040/api/_load_error_log?file=error.log",
               to_load_error_http_path("error.log"));
 }
 
 TEST_F(FragmentMgrUrlTest, LoadErrorUrlPreservesAbsoluteUrls) {
-    config::enable_tls = true;
+    test::set_config(config::enable_tls, true);
     EXPECT_EQ("http://external/error.log", to_load_error_http_path("http://external/error.log"));
     EXPECT_EQ("https://external/error.log", to_load_error_http_path("https://external/error.log"));
 }

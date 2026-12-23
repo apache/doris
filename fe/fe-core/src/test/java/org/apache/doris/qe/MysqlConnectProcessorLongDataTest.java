@@ -164,6 +164,46 @@ public class MysqlConnectProcessorLongDataTest {
         assertForwardedParameters(h);
     }
 
+    @Test
+    public void testForwardDateFollowedByDecimal() throws Exception {
+        Harness h = new Harness(MysqlColType.MYSQL_TYPE_DATE, MysqlColType.MYSQL_TYPE_NEWDECIMAL);
+        MysqlSerializer initial = MysqlSerializer.newInstance();
+        initial.writeInt1(0); // NULL bitmap
+        initial.writeInt1(1); // New parameter types
+        initial.writeInt2(MysqlColType.MYSQL_TYPE_DATE.getCode());
+        initial.writeInt2(MysqlColType.MYSQL_TYPE_NEWDECIMAL.getCode());
+        initial.writeInt1(4);
+        initial.writeInt2(2024);
+        initial.writeInt1(2);
+        initial.writeInt1(29);
+        initial.writeLenEncodedString("12.34");
+        h.execute(initial.toArray());
+        Assertions.assertEquals("12.34", ((Literal) h.bound(1)).getStringValue());
+        assertForwardedParameters(h);
+
+        // Older Connector/J versions include three zero time bytes in a DATE.
+        MysqlSerializer cached = MysqlSerializer.newInstance();
+        cached.writeInt1(0);
+        cached.writeInt1(0); // Reuse parameter types
+        cached.writeInt1(7);
+        cached.writeInt2(2025);
+        cached.writeInt1(1);
+        cached.writeInt1(2);
+        cached.writeInt3(0);
+        cached.writeLenEncodedString("56.78");
+        h.execute(cached.toArray());
+        Assertions.assertEquals("2025-01-02", ((Literal) h.bound(0)).getStringValue());
+        Assertions.assertEquals("56.78", ((Literal) h.bound(1)).getStringValue());
+        assertForwardedParameters(h);
+
+        h.executeError(new byte[] {0, 0, 7, (byte) 0xe8, 7, 2, 29}, "Truncated binary DATE parameter");
+        // A NULL date has no length byte. The next execution must still bind the decimal.
+        h.execute(new byte[] {1, 0, 1, '9'});
+        Assertions.assertInstanceOf(NullLiteral.class, h.bound(0));
+        Assertions.assertEquals("9", ((Literal) h.bound(1)).getStringValue());
+        assertForwardedParameters(h);
+    }
+
     private static void assertForwardedParameters(Harness follower) throws Exception {
         ByteBuffer forwarded = follower.context.getPrepareExecuteBuffer().duplicate();
         byte[] payload = new byte[forwarded.remaining()];

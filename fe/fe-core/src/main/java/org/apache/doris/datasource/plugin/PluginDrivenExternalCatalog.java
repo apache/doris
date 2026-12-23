@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -99,12 +100,14 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 
 /**
  * An {@link ExternalCatalog} backed by a Connector SPI plugin.
@@ -643,6 +646,20 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         return name;
     }
 
+    /** Resolve display names from the sibling providers without opening a remote catalog. */
+    public Map<String, String> getDelegatedCreateTableEngines() {
+        Map<String, String> props = getProperties();
+        Set<String> types = ConnectorFactory.findProvider(getType(), props)
+                .map(ConnectorProvider::delegatedCreateTableEngineNames)
+                .orElse(Collections.emptySet());
+        Map<String, String> names = new HashMap<>();
+        for (String type : types) {
+            ConnectorFactory.findProvider(type, props)
+                    .ifPresent(provider -> names.put(type, provider.displayEngineName()));
+        }
+        return names;
+    }
+
     /** Returns the underlying SPI connector. Ensures the catalog is initialized first. */
     public Connector getConnector() {
         makeSureInitialized();
@@ -682,7 +699,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void validateCreateTableEngine(String engineName) throws AnalysisException {
         boolean accepted = ConnectorFactory.findProvider(getType(), getProperties())
-                .map(provider -> provider.acceptedCreateTableEngineNames().contains(engineName))
+                .map(provider -> provider.acceptedCreateTableEngineNames().contains(engineName)
+                        || provider.delegatedCreateTableEngineNames().contains(engineName))
                 .orElse(false);
         if (!accepted) {
             throw new AnalysisException(CatalogIf.engineMismatchError(engineName, getName()));
@@ -972,6 +990,28 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         finishDropTable(db, dorisTable);
         LOG.info("finished to drop table {}.{}.{}", getName(), dbName, tableName);
+    }
+
+    /**
+     * Writes Doris SQL into an external view for {@code ALTER VIEW ... ADD/MODIFY DIALECT} through the SPI's
+     * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
+     * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
+     * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
+     * the connector rejected or cannot account for is reported to the caller, who reads the view again before
+     * retrying.
+     */
+    public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
+        ConnectorSession session = buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        long updateTime = System.currentTimeMillis();
+        try {
+            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(view, updateTime);
+        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
+                getName(), view.getDbName(), view.getName(), change.base().versionId());
     }
 
     /**

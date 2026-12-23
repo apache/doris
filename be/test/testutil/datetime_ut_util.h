@@ -19,7 +19,22 @@
 
 #include "core/value/timestamptz_value.h"
 #include "core/value/vdatetime_value.h"
+
 namespace doris {
+
+inline VecDateTimeValue make_datetime_v1(int year, int month, int day, int hour, int minute,
+                                         int second) {
+    VecDateTimeValue dt;
+    dt.unchecked_set_time(year, month, day, hour, minute, second);
+    return dt;
+}
+
+inline VecDateTimeValue make_date_v1(int year, int month, int day) {
+    auto date = make_datetime_v1(year, month, day, 0, 0, 0);
+    date.cast_to_date();
+    return date;
+}
+
 inline auto make_datetime(int year, int month, int day, int hour, int minute, int second,
                           int microsecond) {
     DateV2Value<DateTimeV2ValueType> dt;

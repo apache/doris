@@ -55,6 +55,16 @@ private:
     const bool _enable_stacktrace;
 };
 
+TEST_F(StatusTest, SplitPrunedPropagatesWithoutAnErrorMessage) {
+    const auto prepare = []() -> Status {
+        RETURN_IF_ERROR(Status::SplitPruned());
+        return Status::OK();
+    };
+    const auto status = prepare();
+    EXPECT_TRUE(status.is<ErrorCode::SPLIT_PRUNED>());
+    EXPECT_TRUE(status.msg().empty());
+}
+
 TEST_F(StatusTest, OK) {
     // default
     Status st;

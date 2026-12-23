@@ -67,6 +67,9 @@ CONF_Int32(tls_cert_refresh_interval_seconds, "3600");
 // FoundationDB peer certificate constraints, for example Check.Valid=1.
 CONF_String(tls_fdb_verify_peers, "Check.Valid=1");
 CONF_String(tls_excluded_protocols, "");
+// Comma-separated protocols for which a TLS client provider may skip hostname verification.
+// The empty default requests no exceptions.
+CONF_String(tls_client_skip_hostname_verification_protocols, "");
 CONF_String(tls_peer_cert_required_san_dns, "");
 
 CONF_String(bvar_max_dump_multi_dimension_metric_num, "5000");

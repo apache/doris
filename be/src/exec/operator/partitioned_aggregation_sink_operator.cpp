@@ -25,8 +25,8 @@
 #include "common/status.h"
 #include "exec/operator/aggregation_sink_operator.h"
 #include "exec/operator/spill_utils.h"
-#include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_manager.h"
 #include "runtime/fragment_mgr.h"
@@ -192,7 +192,7 @@ Status PartitionedAggSinkOperatorX::sink_impl(doris::RuntimeState* state, Block*
         }
         // Should set here, not at the beginning, because revoke memory will check eos flag.
         local_state._eos = eos;
-        local_state._dependency->set_ready_to_read();
+        local_state._shared_state->set_ready_to_read();
     }
 
     return Status::OK();

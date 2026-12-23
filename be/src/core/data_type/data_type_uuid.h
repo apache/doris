@@ -23,6 +23,8 @@
 
 namespace doris {
 
+bool contains_uuid_type(const DataTypePtr& type);
+
 class DataTypeUUID final : public DataTypeNumberBase<PrimitiveType::TYPE_UUID> {
 public:
     PrimitiveType get_primitive_type() const override { return PrimitiveType::TYPE_UUID; }

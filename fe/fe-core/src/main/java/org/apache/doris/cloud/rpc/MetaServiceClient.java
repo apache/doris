@@ -432,51 +432,6 @@ public class MetaServiceClient {
                 .getTabletStats(request);
     }
 
-    public Cloud.CreateStageResponse createStage(Cloud.CreateStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .createStage(request);
-    }
-
-    public Cloud.GetStageResponse getStage(Cloud.GetStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getStage(request);
-    }
-
-    public Cloud.DropStageResponse dropStage(Cloud.DropStageRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .dropStage(request);
-    }
-
-    public Cloud.GetIamResponse getIam(Cloud.GetIamRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getIam(request);
-    }
-
-    public Cloud.BeginCopyResponse beginCopy(Cloud.BeginCopyRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .beginCopy(request);
-    }
-
-    public Cloud.FinishCopyResponse finishCopy(Cloud.FinishCopyRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .finishCopy(request);
-    }
-
-    public Cloud.GetCopyJobResponse getCopyJob(Cloud.GetCopyJobRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getCopyJob(request);
-    }
-
-    public Cloud.GetCopyFilesResponse getCopyFiles(Cloud.GetCopyFilesRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .getCopyFiles(request);
-    }
-
-    public Cloud.FilterCopyFilesResponse filterCopyFiles(Cloud.FilterCopyFilesRequest request) {
-        return blockingStub.withDeadlineAfter(Config.meta_service_brpc_timeout_ms, TimeUnit.MILLISECONDS)
-                .filterCopyFiles(request);
-    }
-
     public Cloud.AlterClusterResponse alterCluster(Cloud.AlterClusterRequest request) {
         // Meta service requires cloud_unique_id with instance_id in strict instance auth mode.
         String cloudUniqueId = Config.cloud_unique_id;

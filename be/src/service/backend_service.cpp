@@ -18,12 +18,10 @@
 #include "service/backend_service.h"
 
 #include <absl/strings/str_split.h>
-#include <arrow/record_batch.h>
 #include <fmt/format.h>
 #include <gen_cpp/BackendService.h>
 #include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Data_types.h>
-#include <gen_cpp/DorisExternalService_types.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Metrics_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
@@ -52,16 +50,13 @@
 #include "common/status.h"
 #include "common/tls_protocol_config.h"
 #include "exprs/function/dictionary_factory.h"
-#include "format/arrow/arrow_row_batch.h"
 #include "io/fs/connectivity/storage_connectivity_tester.h"
 #include "io/fs/local_file_system.h"
 #include "load/routine_load/routine_load_task_executor.h"
 #include "load/stream_load/stream_load_context.h"
 #include "load/stream_load/stream_load_recorder.h"
 #include "runtime/exec_env.h"
-#include "runtime/external_scan_context_mgr.h"
 #include "runtime/fragment_mgr.h"
-#include "runtime/result_queue_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "service/http/http_client.h"
 #include "storage/data_dir_info.h"
@@ -761,136 +756,6 @@ void BaseBackendService::submit_routine_load_task(TStatus& t_status,
     }
 
     return Status::OK().to_thrift(&t_status);
-}
-
-/*
- * 1. validate user privilege (todo)
- * 2. FragmentMgr#exec_plan_fragment
- */
-void BaseBackendService::open_scanner(TScanOpenResult& result_, const TScanOpenParams& params) {
-    TStatus t_status;
-    TUniqueId fragment_instance_id = generate_uuid();
-    // A query_id is randomly generated to replace t_query_plan_info.query_id.
-    // external query does not need to report anything to FE, so the query_id can be changed.
-    // Otherwise, multiple independent concurrent open tablet scanners have the same query_id.
-    // when one of the scanners ends, the other scanners will be canceled through FragmentMgr.cancel(query_id).
-    TUniqueId query_id = generate_uuid();
-    std::shared_ptr<ScanContext> p_context;
-    static_cast<void>(_exec_env->external_scan_context_mgr()->create_scan_context(&p_context));
-    p_context->fragment_instance_id = fragment_instance_id;
-    p_context->offset = 0;
-    p_context->last_access_time = time(nullptr);
-    if (params.__isset.keep_alive_min) {
-        p_context->keep_alive_min = params.keep_alive_min;
-    } else {
-        p_context->keep_alive_min = 5;
-    }
-
-    Status exec_st;
-    TQueryPlanInfo t_query_plan_info;
-    {
-        const std::string& opaqued_query_plan = params.opaqued_query_plan;
-        std::string query_plan_info;
-        // base64 decode query plan
-        if (!base64_decode(opaqued_query_plan, &query_plan_info)) {
-            LOG(WARNING) << "open context error: base64_decode decode opaqued_query_plan failure";
-            std::stringstream msg;
-            msg << "query_plan_info: " << query_plan_info
-                << " validate error, should not be modified after returned Doris FE processed";
-            exec_st = Status::InvalidArgument(msg.str());
-        }
-
-        const uint8_t* buf = (const uint8_t*)query_plan_info.data();
-        uint32_t len = (uint32_t)query_plan_info.size();
-        // deserialize TQueryPlanInfo
-        auto st = deserialize_thrift_msg(buf, &len, false, &t_query_plan_info);
-        if (!st.ok()) {
-            LOG(WARNING) << "open context error: deserialize TQueryPlanInfo failure";
-            std::stringstream msg;
-            msg << "query_plan_info: " << query_plan_info
-                << " deserialize error, should not be modified after returned Doris FE processed";
-            exec_st = Status::InvalidArgument(msg.str());
-        }
-        p_context->query_id = query_id;
-    }
-    std::vector<TScanColumnDesc> selected_columns;
-    if (exec_st.ok()) {
-        // start the scan procedure
-        LOG(INFO) << fmt::format(
-                "exec external scanner, old_query_id = {}, new_query_id = {}, fragment_instance_id "
-                "= {}",
-                print_id(t_query_plan_info.query_id), print_id(query_id),
-                print_id(fragment_instance_id));
-        exec_st = _exec_env->fragment_mgr()->exec_external_plan_fragment(
-                params, t_query_plan_info, query_id, fragment_instance_id, &selected_columns);
-    }
-    exec_st.to_thrift(&t_status);
-    //return status
-    // t_status.status_code = TStatusCode::OK;
-    result_.status = t_status;
-    result_.__set_context_id(p_context->context_id);
-    result_.__set_selected_columns(selected_columns);
-}
-
-// fetch result from polling the queue, should always maintain the context offset, otherwise inconsistent result
-void BaseBackendService::get_next(TScanBatchResult& result_, const TScanNextBatchParams& params) {
-    std::string context_id = params.context_id;
-    u_int64_t offset = params.offset;
-    TStatus t_status;
-    std::shared_ptr<ScanContext> context;
-    Status st = _exec_env->external_scan_context_mgr()->get_scan_context(context_id, &context);
-    if (!st.ok()) {
-        st.to_thrift(&t_status);
-        result_.status = t_status;
-        return;
-    }
-    if (offset != context->offset) {
-        LOG(ERROR) << "getNext error: context offset [" << context->offset << " ]"
-                   << " ,client offset [ " << offset << " ]";
-        // invalid offset
-        t_status.status_code = TStatusCode::NOT_FOUND;
-        t_status.error_msgs.push_back(
-                absl::Substitute("context_id=$0, send_offset=$1, context_offset=$2", context_id,
-                                 offset, context->offset));
-        result_.status = t_status;
-    } else {
-        // during accessing, should disabled last_access_time
-        context->last_access_time = -1;
-        TUniqueId fragment_instance_id = context->fragment_instance_id;
-        std::shared_ptr<arrow::RecordBatch> record_batch;
-        bool eos;
-
-        st = _exec_env->result_queue_mgr()->fetch_result(fragment_instance_id, &record_batch, &eos);
-        if (st.ok()) {
-            result_.__set_eos(eos);
-            if (!eos) {
-                std::string record_batch_str;
-                st = serialize_record_batch(*record_batch, &record_batch_str);
-                st.to_thrift(&t_status);
-                if (st.ok()) {
-                    // avoid copy large string
-                    result_.rows = std::move(record_batch_str);
-                    // set __isset
-                    result_.__isset.rows = true;
-                    context->offset += record_batch->num_rows();
-                }
-            }
-        } else {
-            LOG(WARNING) << "fragment_instance_id [" << print_id(fragment_instance_id)
-                         << "] fetch result status [" << st.to_string() + "]";
-            st.to_thrift(&t_status);
-            result_.status = t_status;
-        }
-    }
-    context->last_access_time = time(nullptr);
-}
-
-void BaseBackendService::close_scanner(TScanCloseResult& result_, const TScanCloseParams& params) {
-    std::string context_id = params.context_id;
-    TStatus t_status;
-    Status st = _exec_env->external_scan_context_mgr()->clear_scan_context(context_id);
-    st.to_thrift(&t_status);
-    result_.status = t_status;
 }
 
 void BackendService::get_stream_load_record(TStreamLoadRecordResult& result,

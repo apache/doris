@@ -24,6 +24,7 @@ import org.apache.doris.job.cdc.request.CommitOffsetRequest;
 import org.apache.doris.job.cdc.request.TaskFailureRequest;
 
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.entity.StringEntity;
@@ -70,7 +71,7 @@ public class DorisBatchStreamLoad implements Serializable {
     private static final Logger LOG = LoggerFactory.getLogger(DorisBatchStreamLoad.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final List<String> DORIS_SUCCESS_STATUS =
-            new ArrayList<>(Arrays.asList("Success"));
+            new ArrayList<>(Arrays.asList("Success", "Publish Timeout"));
     private final int FLUSH_QUEUE_SIZE = 1;
     private final long STREAM_LOAD_MAX_BYTES = 500 * 1024 * 1024L; // 500MB
     private final int RETRY = 3;
@@ -243,7 +244,7 @@ public class DorisBatchStreamLoad implements Serializable {
     private void putRecordToFlushQueue(BatchRecordBuffer buffer) {
         checkFlushException();
         if (!loadThreadAlive) {
-            throw new RuntimeException("load thread already exit, write was interrupted");
+            throw new RuntimeException("The load thread has exited. The write was interrupted.");
         }
         try {
             flushQueue.put(buffer);
@@ -416,7 +417,8 @@ public class DorisBatchStreamLoad implements Serializable {
                     .addHiddenColumns(true)
                     .setEntity(entity);
 
-            Throwable resEx = new Throwable();
+            Throwable firstEx = null;
+            Throwable resEx = null;
             int retry = 0;
             while (retry <= RETRY) {
                 LOG.info("stream load started for {} on host {}", putBuilder.getLabel(), hostPort);
@@ -473,10 +475,16 @@ public class DorisBatchStreamLoad implements Serializable {
                                 "stream load failed with {}, reason {}, to retry",
                                 hostPort,
                                 reason);
+                        if (firstEx == null) {
+                            firstEx = new StreamLoadException("stream load failed with: " + reason);
+                        }
                         if (retry == RETRY) {
                             resEx = new StreamLoadException("stream load failed with: " + reason);
                         }
                     } catch (Exception ex) {
+                        if (firstEx == null) {
+                            firstEx = ex;
+                        }
                         resEx = ex;
                         LOG.error("stream load error with {}, to retry, cause by", hostPort, ex);
                     }
@@ -489,12 +497,26 @@ public class DorisBatchStreamLoad implements Serializable {
                     throw new RuntimeException(e);
                 }
             }
+            String table = buffer.getTableIdentifier();
             buffer.clear();
             buffer = null;
 
             if (retry >= RETRY) {
-                throw new StreamLoadException("stream load error: " + resEx.getMessage(), resEx);
+                String firstError = getLoadErrorMessage(firstEx);
+                String lastError = getLoadErrorMessage(resEx);
+                String error =
+                        firstError.equals(lastError)
+                                ? firstError
+                                : "First error: " + firstError + ", Last error: " + lastError;
+                // PipelineCoordinator only reports the root cause to the job.
+                throw new StreamLoadException("Target table " + table + ", " + error);
             }
+        }
+
+        private String getLoadErrorMessage(Throwable error) {
+            return error instanceof StreamLoadException
+                    ? error.getMessage()
+                    : ExceptionUtils.getRootCauseMessage(error);
         }
     }
 

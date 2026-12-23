@@ -48,8 +48,8 @@ import java.util.List;
  */
 public class Avg extends NullableAggregateFunction
         implements UnaryExpression, ExplicitlyCastableSignature, ComputePrecision, SupportWindowAnalytic,
-        NeedSessionVarGuard, NullIgnoringAggregateFunction, LegacyAggStateResultTypeResolver {
-
+        NeedSessionVarGuard, NullIgnoringAggregateFunction, LegacyAggStateResultTypeResolver,
+        FixedLengthAggregateState {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(DoubleType.INSTANCE).args(DoubleType.INSTANCE),
             FunctionSignature.ret(DecimalV3Type.WILDCARD).args(DecimalV3Type.WILDCARD),

@@ -340,6 +340,13 @@ RULES = [
     ),
     (
         "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
+        set(),
+        "scheduling dependencies must not pull in operator state or its "
+        "sort, exchange and spill implementations",
+    ),
+    (
+        "exec/pipeline/shared_state.h",
         "exec/common/hash_table/",
         {
             # Declarations-only phmap forward header (the sanctioned way through
@@ -347,24 +354,24 @@ RULES = [
             "exec/common/hash_table/phmap_fwd_decl.h",
         },
         "the SharedState classes hold every DataVariants behind unique_ptr/"
-        "shared_ptr with ctors/dtors/close bodies defined in dependency.cpp; "
+        "shared_ptr with ctors/dtors/close bodies defined in shared_state.cpp; "
         "any path back into the hash-table machinery re-instantiates the "
         "Agg/Join/Set variant surface (~0.85 CPU s) in each of the ~128 TUs "
-        "that include dependency.h transitively",
+        "that include shared_state.h transitively",
     ),
     (
-        "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
         "exec/operator/join/process_hash_table_probe.h",
         set(),
-        "dead include: dependency.h references no ProcessHashTableProbe "
+        "dead include: shared_state.h references no ProcessHashTableProbe "
         "symbol; the probe machinery belongs to the hash-join TUs that "
         "include process_hash_table_probe_impl.h",
     ),
     (
-        "exec/pipeline/dependency.h",
+        "exec/pipeline/shared_state.h",
         "util/brpc_closure.h",
         set(),
-        "dead include: dependency.h references no brpc symbol, yet this edge "
+        "dead include: shared_state.h references no brpc symbol, yet this edge "
         "carried runtime/query_context.h, runtime/thread_context.h and "
         "service/brpc.h (1.36 MB of preprocessed payload) into ~100 TUs "
         "whose only other route to them was this header",
@@ -480,6 +487,11 @@ ANGLE_BANS = [
         "include it themselves",
     ),
     (
+        "exec/pipeline/shared_state.h",
+        "concurrentqueue.h",
+        "the queues belong to local_exchanger.h, not the shared state header",
+    ),
+    (
         "util/pretty_printer.h",
         "boost/",
         "one boost::algorithm::join dragged ~60k preprocessed lines into every "
@@ -543,10 +555,9 @@ FORWARD_CLOSURE_BUDGETS = {
     "core/field.h": 60,
     "core/column/column.h": 66,
     "exprs/function/function.h": 106,
-    # This dependency hub includes the shared read SPI and SNII gram metadata.
-    # +1: exprs/vexpr.h now includes core/data_type/primitive_type_thrift.h, the
-    # thrift half split out of primitive_type.h (no new code reaches the hub).
-    "exec/pipeline/dependency.h": 249,
+    # Keep the scheduler independent of the much larger operator state closure.
+    "exec/pipeline/dependency.h": 13,
+    "exec/pipeline/shared_state.h": 250,
     "pch/pch.h": 8,
 }
 

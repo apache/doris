@@ -263,12 +263,11 @@ suite("test_base_insert_job") {
     assert afterResumeJobStatus.get(0).get(0) == "RUNNING"
 
     // assert same job name
-    try {
+    test {
         sql """
           CREATE JOB ${jobName}  ON SCHEDULE EVERY 10 second   comment 'test for test&68686781jbjbhj//ncsa' DO insert into ${tableName}  values  ('2023-07-19', 10, 1001);
-     """
-    } catch (Exception e) {
-        assert e.getMessage().contains("job name exist, jobName:insert_recovery_test_base_insert_job")
+        """
+        exception "A job named '${jobName}' already exists. Choose a different name."
     }
     // assert not support stmt
     try {
