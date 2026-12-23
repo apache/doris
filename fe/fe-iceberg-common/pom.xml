@@ -35,6 +35,18 @@ under the License.
             <version>${iceberg.version}</version>
             <scope>provided</scope>
         </dependency>
+        <!-- The scanner and FE both reconstruct the S3 factory from serialized FileIO properties. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-aws</artifactId>
+            <version>${iceberg.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+            <scope>provided</scope>
+        </dependency>
         <!-- Both runtime consumers already bundle this SDK; the shared refresh adapter must use its runtime package. -->
         <dependency>
             <groupId>org.apache.iceberg</groupId>

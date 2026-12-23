@@ -75,7 +75,8 @@ public class AWSGlueMetaStoreBaseProperties {
             description = "The secret key of the AWS Glue.")
     protected String glueSecretKey = "";
 
-    @ConnectorProperty(names = {"aws.glue.session-token"},
+    @ConnectorProperty(names = {"aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "glue.session_token"}, sensitive = true,
             description = "The session token of the AWS Glue.")
     protected String glueSessionToken = "";
 
