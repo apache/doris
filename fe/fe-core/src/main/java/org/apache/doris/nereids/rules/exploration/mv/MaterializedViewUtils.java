@@ -447,6 +447,35 @@ public class MaterializedViewUtils {
     }
 
     /**
+     * Normalize output nullability of a union branch to match {@code targetOutputs} while keeping
+     * distinct ExprIds from {@code targetOutputs}.
+     */
+    public static Plan normalizeUnionChildNullability(Plan childPlan, List<Slot> targetOutputs) {
+        List<Slot> childOutputs = childPlan.getOutput();
+        if (childOutputs.size() != targetOutputs.size()) {
+            return null;
+        }
+        boolean needProject = false;
+        List<NamedExpression> normalizedProjects = new ArrayList<>(childOutputs.size());
+        for (int i = 0; i < childOutputs.size(); i++) {
+            Slot childSlot = childOutputs.get(i);
+            Slot targetSlot = targetOutputs.get(i);
+            if (childSlot.nullable() == targetSlot.nullable()) {
+                normalizedProjects.add(childSlot);
+            } else {
+                needProject = true;
+                Expression adjusted = targetSlot.nullable()
+                        ? new Nullable(childSlot) : new NonNullable(childSlot);
+                normalizedProjects.add(new Alias(adjusted, childSlot.getName()));
+            }
+        }
+        if (!needProject) {
+            return childPlan;
+        }
+        return new LogicalProject<>(normalizedProjects, childPlan);
+    }
+
+    /**
      * Normalize expression such as nullable property and output slot id when plan is on the top of tree
      */
     public static Plan normalizeSinkExpressions(Plan rewrittenPlan, Plan originPlan) {
