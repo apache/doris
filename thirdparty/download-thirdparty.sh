@@ -705,6 +705,16 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " KRB5 " ]]; then
             patch -p1 <"${TP_PATCH_DIR}/krb5-1.19.patch"
             touch "${PATCHED_MARK}"
         fi
+        # Cached krb5 sources may have only the DNS fix or both fixes under the old marker.
+        if [[ ! -f "${PATCHED_MARK}_openssl3" ]]; then
+            krb5_openssl_patch="${TP_PATCH_DIR}/krb5-1.19-openssl3.patch"
+            if ! patch --dry-run --batch --forward --reverse --fuzz=0 -p1 \
+                <"${krb5_openssl_patch}" >/dev/null 2>&1; then
+                patch --dry-run --batch --forward --fuzz=0 -p1 <"${krb5_openssl_patch}"
+                patch --batch --forward --fuzz=0 -p1 <"${krb5_openssl_patch}"
+            fi
+            touch "${PATCHED_MARK}_openssl3"
+        fi
         cd -
     fi
     echo "Finished patching ${KRB5_SOURCE}"
