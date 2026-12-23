@@ -64,17 +64,37 @@ suite('test_compute_group_name_reconciliation', 'cloud_p0,docker') {
         }
         def resume = { point -> debug.disableDebugPointForAllFEs(point) }
         def waitPhysical = { name, id, removedIds ->
+            def beId
+            def wgId
             awaitUntil(60) {
-                def bes = sql_return_maparray('SHOW BACKENDS')
-                def tags = bes.collect { parseJson(it.Tag) }
+                def tags = sql_return_maparray('SHOW BACKENDS').collectEntries {
+                    [(it.BackendId): parseJson(it.Tag)]
+                }
+                beId = tags.find { _, tag -> tag.compute_group_id == id && tag.compute_group_name == name }?.key
                 def groups = sql_return_maparray('SHOW COMPUTE GROUPS')
                 // The workload group checker creates normal independently of the backend checker.
-                tags.any { it.compute_group_id == id && it.compute_group_name == name } &&
-                        !tags.any { removedIds.contains(it.compute_group_id) } &&
-                        groups.any { it.Name == name && it.BackendNum.toInteger() == 1 } &&
-                        sql_return_maparray("SHOW WORKLOAD GROUPS LIKE 'normal'").any { it.compute_group == name }
+                wgId = sql_return_maparray("SHOW WORKLOAD GROUPS LIKE 'normal'").find { it.compute_group == name }?.Id
+                beId != null && !tags.values().any { removedIds.contains(it.compute_group_id) } &&
+                        groups.any { it.Name == name && it.BackendNum.toInteger() == 1 } && wgId != null
             }
             sql "USE @${name}"
+            [beId, wgId]
+        }
+        def waitForRead = { name, id, removedIds ->
+            def (beId, wgId) = waitPhysical(name, id, removedIds)
+            // Topic publication is asynchronous. A previous normal can still serve queries by name.
+            awaitUntil(60) {
+                try {
+                    return !sql("""SELECT WORKLOAD_GROUP_ID FROM information_schema.workload_group_resource_usage
+                                   WHERE BE_ID = ${beId} AND WORKLOAD_GROUP_ID = ${wgId}""").isEmpty()
+                } catch (java.sql.SQLException e) {
+                    // The probe itself needs a workload group on the target BE.
+                    if (!e.message?.contains('not even find normal wg in BE')) {
+                        throw e
+                    }
+                    return false
+                }
+            }
         }
 
         try {
@@ -97,7 +117,7 @@ suite('test_compute_group_name_reconciliation', 'cloud_p0,docker') {
             alterCluster('add_cluster', [cluster_id: 'cg_recreated_id', cluster_name: 'cg_reused',
                     type: 'COMPUTE', nodes: spare.nodes])
             resume(physicalPause)
-            waitPhysical('cg_reused', 'cg_recreated_id', [old.cluster_id, spare.cluster_id])
+            waitForRead('cg_reused', 'cg_recreated_id', [old.cluster_id, spare.cluster_id])
             order_qt_recreated 'SELECT k FROM test_compute_group_name_reconciliation'
 
             // 2. Rename A and reuse its old name for B before the next checker cycle.
@@ -106,9 +126,9 @@ suite('test_compute_group_name_reconciliation', 'cloud_p0,docker') {
             alterCluster('add_cluster', [cluster_id: 'cg_reuse_after_rename_id', cluster_name: 'cg_reused',
                     type: 'COMPUTE', nodes: old.nodes])
             resume(physicalPause)
-            waitPhysical('cg_renamed', 'cg_recreated_id', [old.cluster_id, spare.cluster_id])
+            waitForRead('cg_renamed', 'cg_recreated_id', [old.cluster_id, spare.cluster_id])
             order_qt_renamed 'SELECT k FROM test_compute_group_name_reconciliation'
-            waitPhysical('cg_reused', 'cg_reuse_after_rename_id', [old.cluster_id, spare.cluster_id])
+            waitForRead('cg_reused', 'cg_reuse_after_rename_id', [old.cluster_id, spare.cluster_id])
             order_qt_reused 'SELECT k FROM test_compute_group_name_reconciliation'
 
             // 3. Hold an old virtual-group response while the physical checker installs
@@ -149,7 +169,7 @@ suite('test_compute_group_name_reconciliation', 'cloud_p0,docker') {
             }
             // No node or name change in MS: only periodic mapping repair can restore P.
             resume(physicalPause)
-            waitPhysical('cg_snapshot', 'cg_current_physical_id', [snapshotSpare.cluster_id])
+            waitForRead('cg_snapshot', 'cg_current_physical_id', [snapshotSpare.cluster_id])
             order_qt_repaired 'SELECT k FROM test_compute_group_name_reconciliation'
 
             // Check stability after several subsequent physical AND instance cycles.
