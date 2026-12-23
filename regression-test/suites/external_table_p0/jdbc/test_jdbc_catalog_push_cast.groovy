@@ -126,6 +126,20 @@ suite("test_jdbc_catalog_push_cast", "p0,external,mysql,external_docker,external
         checkPathFilter("jdbc_path_case", "CASE WHEN id = 2 THEN ${pathLiteral} " +
                 "WHEN id = 3 THEN 'other' ELSE 'missing' END")
 
+        // Only '2' lies between '15' and '3' in string order. A remote numeric range would be empty.
+        def textRange = """SELECT id FROM jdbc_path_filter
+                           WHERE CAST(id AS STRING) > '15' AND CAST(id AS STRING) < '3' LIMIT 1"""
+        explain {
+            sql(textRange)
+            check { String plan ->
+                def remote = plan.readLines().find { it.contains("QUERY: SELECT") }
+                assertNotNull(remote)
+                assertFalse(remote.contains("`id` >"), remote)
+                assertFalse(remote.contains("`id` <"), remote)
+            }
+        }
+        quickTest("jdbc_cast_text_range", textRange, "SELECT CAST(2 AS INT)")
+
         remoteExecute("DROP TABLE IF EXISTS doris_test.jdbc_path_filter")
 
         explain {
