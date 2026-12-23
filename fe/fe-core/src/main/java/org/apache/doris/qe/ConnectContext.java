@@ -315,6 +315,7 @@ public class ConnectContext {
     // isProxy used for forward request from other FE and used in one thread
     // it's default thread-safe
     private boolean isProxy = false;
+    private boolean preparedAuditByReceiver;
 
     @Getter
     @Setter
@@ -335,6 +336,17 @@ public class ConnectContext {
     private PreparedStatementContext executingPreparedStatement;
 
     private MysqlHandshakePacket mysqlHandshakePacket;
+
+    // Set only by client authentication. Internal jobs construct unrestricted execution contexts.
+    private boolean passwordResetRequired;
+
+    public boolean isPasswordResetRequired() {
+        return passwordResetRequired;
+    }
+
+    public void setPasswordResetRequired(boolean passwordResetRequired) {
+        this.passwordResetRequired = passwordResetRequired;
+    }
 
     public void setUserQueryTimeout(int queryTimeout) {
         if (queryTimeout > 0) {
@@ -543,6 +555,8 @@ public class ConnectContext {
         context.setEnv(env);
         context.setDatabase(currentDb);
         context.setCurrentUserIdentity(currentUserIdentity);
+        // Procedure statements must retain grants supplied by the login role mapping.
+        context.setAuthenticatedRoles(authenticatedRoles);
         context.setProcedureExec(exec);
         context.setConnectAttributes(connectAttributes);
         return context;
@@ -2179,6 +2193,14 @@ public class ConnectContext {
 
     public void setUserVars(Map<String, LiteralExpr> userVars) {
         this.userVars = userVars;
+    }
+
+    public boolean isPreparedAuditByReceiver() {
+        return preparedAuditByReceiver;
+    }
+
+    public void setPreparedAuditByReceiver(boolean preparedAuditByReceiver) {
+        this.preparedAuditByReceiver = preparedAuditByReceiver;
     }
 
     public boolean isProxy() {

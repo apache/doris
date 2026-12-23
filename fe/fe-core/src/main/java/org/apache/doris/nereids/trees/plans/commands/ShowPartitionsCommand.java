@@ -37,13 +37,14 @@ import org.apache.doris.common.proc.ProcResult;
 import org.apache.doris.common.proc.ProcService;
 import org.apache.doris.common.util.OrderByPair;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
-import org.apache.doris.datasource.paimon.PaimonExternalDatabase;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -72,7 +73,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.paimon.partition.Partition;
 
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -99,6 +100,7 @@ public class ShowPartitionsCommand extends ShowCommand {
     private final List<OrderKey> orderKeys;
     private boolean isTempPartition;
     private CatalogIf catalog;
+    private PaimonExternalTable paimonTable;
     private ProcNodeInterface node;
     private Map<String, Expression> filterMap;
     private ArrayList<OrderByPair> orderByPairs;
@@ -122,6 +124,10 @@ public class ShowPartitionsCommand extends ShowCommand {
 
     public CatalogIf getCatalog() {
         return catalog;
+    }
+
+    private boolean supportsOnlyPartitionName() {
+        return catalog instanceof HMSExternalCatalog || catalog instanceof PaimonExternalCatalog;
     }
 
     private void analyzeSubExpression(Expression subExpr) throws AnalysisException {
@@ -152,7 +158,7 @@ public class ShowPartitionsCommand extends ShowCommand {
             throw new AnalysisException("Only allow column in filter");
         }
         String leftKey = ((UnboundSlot) subExpr.child(0)).getName();
-        if (catalog instanceof HMSExternalCatalog && !leftKey.equalsIgnoreCase(FILTER_PARTITION_NAME)) {
+        if (supportsOnlyPartitionName() && !leftKey.equalsIgnoreCase(FILTER_PARTITION_NAME)) {
             throw new AnalysisException(String.format("Only %s column supported in where clause for this catalog",
                     FILTER_PARTITION_NAME));
         }
@@ -221,7 +227,7 @@ public class ShowPartitionsCommand extends ShowCommand {
                 }
                 UnboundSlot slot = (UnboundSlot) orderKey.getExpr();
                 String colName = slot.getName();
-                if (catalog instanceof HMSExternalCatalog && !colName.equalsIgnoreCase(FILTER_PARTITION_NAME)) {
+                if (supportsOnlyPartitionName() && !colName.equalsIgnoreCase(FILTER_PARTITION_NAME)) {
                     throw new AnalysisException("External table only support Order By on PartitionName");
                 }
 
@@ -256,9 +262,11 @@ public class ShowPartitionsCommand extends ShowCommand {
                 TableType.HMS_EXTERNAL_TABLE, TableType.MAX_COMPUTE_EXTERNAL_TABLE, TableType.PAIMON_EXTERNAL_TABLE);
 
         if (!catalog.isInternalCatalog()) {
+            table = ExternalUtil.resolveForRead(table);
             if (!table.isPartitionedTable()) {
                 throw new AnalysisException("Table " + tblName + " is not a partitioned table");
             }
+            paimonTable = table instanceof PaimonExternalTable ? (PaimonExternalTable) table : null;
         } else {
             table.readLock();
             try {
@@ -305,39 +313,22 @@ public class ShowPartitionsCommand extends ShowCommand {
     }
 
     private ShowResultSet handleShowPaimonTablePartitions() throws AnalysisException {
-        PaimonExternalCatalog paimonCatalog = (PaimonExternalCatalog) catalog;
-        String db = ClusterNamespace.getNameFromFullName(tableName.getDb());
-        String tbl = tableName.getTbl();
-
-        PaimonExternalDatabase database = (PaimonExternalDatabase) paimonCatalog.getDb(db)
-                .orElseThrow(() -> new AnalysisException("Paimon database '" + db + "' does not exist"));
-        PaimonExternalTable paimonTable = database.getTable(tbl)
-                .orElseThrow(() -> new AnalysisException("Paimon table '" + db + "." + tbl + "' does not exist"));
-
-        Map<String, Partition> partitionSnapshot = paimonTable.getPartitionSnapshot(Optional.empty());
-        if (partitionSnapshot == null) {
-            partitionSnapshot = Collections.emptyMap();
-        }
-
-        LinkedHashSet<String> partitionColumnNames = paimonTable
-                .getPartitionColumns(Optional.empty())
+        PaimonMvccSnapshot snapshot = paimonTable.getPartitionMetadataSnapshot();
+        LinkedHashSet<String> partitionColumnNames = paimonTable.getPartitionColumns(Optional.of(snapshot))
                 .stream()
                 .map(Column::getName)
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         String partitionColumnsStr = String.join(",", partitionColumnNames);
 
-        List<List<String>> rows = partitionSnapshot
-                .entrySet()
-                .stream()
-                .map(entry -> {
-                    List<String> row = new ArrayList<>(5);
-                    row.add(entry.getKey());
-                    row.add(partitionColumnsStr);
-                    row.add(String.valueOf(entry.getValue().recordCount()));
-                    row.add(String.valueOf(entry.getValue().fileSizeInBytes()));
-                    row.add(String.valueOf(entry.getValue().fileCount()));
-                    return row;
-                }).collect(Collectors.toList());
+        List<List<String>> rows = new ArrayList<>();
+        for (Map.Entry<String, Partition> entry : snapshot.getPartitions().entrySet()) {
+            if (!PartitionsProcDir.filterExpression(FILTER_PARTITION_NAME, entry.getKey(), filterMap)) {
+                continue;
+            }
+            Partition partition = entry.getValue();
+            rows.add(Arrays.asList(entry.getKey(), partitionColumnsStr, String.valueOf(partition.recordCount()),
+                    String.valueOf(partition.fileSizeInBytes()), String.valueOf(partition.fileCount())));
+        }
         // sort by partition name
         if (orderByPairs != null && orderByPairs.get(0).isDesc()) {
             rows.sort(Comparator.comparing(x -> x.get(0), Comparator.reverseOrder()));
@@ -413,7 +404,7 @@ public class ShowPartitionsCommand extends ShowCommand {
             return new ShowResultSet(getMetaData(), rows);
         } else if (catalog instanceof MaxComputeExternalCatalog) {
             return handleShowMaxComputeTablePartitions();
-        } else if (catalog instanceof PaimonExternalCatalog) {
+        } else if (paimonTable != null) {
             return handleShowPaimonTablePartitions();
         } else {
             return handleShowHMSTablePartitions();
@@ -438,7 +429,7 @@ public class ShowPartitionsCommand extends ShowCommand {
             builder.addColumn(new Column("Partition", ScalarType.createVarchar(60)));
             builder.addColumn(new Column("Lower Bound", ScalarType.createVarchar(100)));
             builder.addColumn(new Column("Upper Bound", ScalarType.createVarchar(100)));
-        } else if (catalog instanceof PaimonExternalCatalog) {
+        } else if (paimonTable != null || catalog instanceof PaimonExternalCatalog) {
             builder.addColumn(new Column("Partition", ScalarType.createVarchar(300)))
                     .addColumn(new Column("PartitionKey", ScalarType.createVarchar(300)))
                     .addColumn(new Column("RecordCount", ScalarType.createVarchar(300)))

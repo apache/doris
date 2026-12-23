@@ -110,7 +110,7 @@ public class EagerAggRewriter extends DefaultPlanRewriter<PushDownAggContext> {
             return join;
         }
         ConnectContext connectContext = context.getCascadesContext().getConnectContext();
-        boolean isSmallBroadcastBottomJoin = isSmallBroadcastJoin(join, connectContext) && isBottomJoin(join);
+        boolean isSmallBroadcastBottomJoin = isBottomJoin(join) && isSmallBroadcastJoin(join, connectContext);
         if (connectContext.getSessionVariable().eagerAggregationOnBroadcastJoin
                 && isSmallBroadcastBottomJoin && !outputStringOrComplexType(join.right())) {
             Plan aggOnJoin = genAggregate(join, context);

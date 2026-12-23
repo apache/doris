@@ -48,6 +48,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.es.EsUtil;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.datasource.lance.LanceExternalCatalog;
@@ -378,7 +379,7 @@ public class CreateTableInfo {
         return ImmutableList.of(tableName);
     }
 
-    private void checkEngineWithCatalog() {
+    private void checkEngineWithCatalog(boolean asSelect) {
         if (engineName.equals(ENGINE_OLAP)) {
             if (!ctlName.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
                 throw new AnalysisException("Cannot create olap table out of internal catalog."
@@ -390,6 +391,10 @@ public class CreateTableInfo {
         }
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog instanceof HMSExternalCatalog && !engineName.equals(ENGINE_HIVE)) {
+            if (engineName.equals(ENGINE_PAIMON)) {
+                throw new AnalysisException(HMSExternalTable.paimonReadOnlyMessage(
+                        asSelect ? "CREATE TABLE AS SELECT" : "CREATE TABLE", String.join(".", getTableNameParts())));
+            }
             throw new AnalysisException("Hms type catalog can only use `hive` engine.");
         } else if (catalog instanceof IcebergExternalCatalog && !engineName.equals(ENGINE_ICEBERG)) {
             throw new AnalysisException("Iceberg type catalog can only use `iceberg` engine.");
@@ -406,6 +411,10 @@ public class CreateTableInfo {
      * analyze create table info
      */
     public void validate(ConnectContext ctx) {
+        validate(ctx, false);
+    }
+
+    private void validate(ConnectContext ctx, boolean asSelect) {
         // pre-block in some cases.
         if (columns.isEmpty()) {
             throw new AnalysisException("table should contain at least one column");
@@ -454,12 +463,11 @@ public class CreateTableInfo {
             throw new AnalysisException(e.getMessage(), e);
         }
 
-        checkEngineWithCatalog();
-
         // analyze table name
         if (Strings.isNullOrEmpty(dbName)) {
             dbName = ctx.getDatabase();
         }
+        checkEngineWithCatalog(asSelect);
         try {
             InternalDatabaseUtil.checkDatabase(dbName, ConnectContext.get());
         } catch (org.apache.doris.common.AnalysisException e) {
@@ -495,6 +503,12 @@ public class CreateTableInfo {
             if (columnDef.getType().isDecimalV2Type() && Config.disable_decimalv2) {
                 throw new AnalysisException("Disable to create table with `DECIMAL` type columns,"
                         + "please use `DECIMALV3`.");
+            }
+            DataType type = columnDef.getType();
+            if (type instanceof VariantType && ((VariantType) type).isExecutionV2()
+                    && ((VariantType) type).hasDecimal256Template()) {
+                throw new AnalysisException("Decimal256 is not supported in VARIANT templates for column '"
+                        + columnDef.getName() + "'");
             }
         }
         // check duplicated columns
@@ -618,15 +632,9 @@ public class CreateTableInfo {
                 if (Config.random_add_order_by_keys_for_mow && isEnableMergeOnWrite && sortOrderFields.isEmpty()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be order key, see {@link ColumnDefinition#validate}
-                    List<ColumnDefinition> orderKeysCandidates = columns.stream().filter(c -> {
-                        DataType type = c.getType();
-                        return !(type.isFloatLikeType() || type.isStringType() || type.isArrayType()
-                                || type.isBitmapType() || type.isHllType() || type.isQuantileStateType()
-                                || type.isJsonType()
-                                || type.isVariantType()
-                                || type.isMapType()
-                                || type.isStructType());
-                    }).collect(Collectors.toList());
+                    List<ColumnDefinition> orderKeysCandidates = columns.stream()
+                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType()))
+                            .collect(Collectors.toList());
                     if (orderKeysCandidates.size() > 0) {
                         sortOrderFields = new ArrayList<>();
                         Random random = new Random();
@@ -950,7 +958,7 @@ public class CreateTableInfo {
             this.distribution = new DistributionDescriptor(true, false, 10,
                     Lists.newArrayList(columns.get(0).getName()));
         }
-        validate(ctx);
+        validate(ctx, true);
     }
 
     private void checkEngineName() {
@@ -1466,6 +1474,10 @@ public class CreateTableInfo {
 
                 // check inverted index
                 if (column.getType().isVariantType()) {
+                    if (indexDefs.stream().filter(IndexDefinition::isVariantValuesIndex).count() > 1) {
+                        throw new AnalysisException("VARIANT column supports only one values index");
+                    }
+
                     Map<String, List<IndexDefinition>> fieldPatternToIndexDef = new HashMap<>();
                     Map<String, DataType> fieldPatternToDataType = new HashMap<>();
                     for (IndexDefinition indexDef : indexDefs) {

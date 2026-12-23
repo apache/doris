@@ -88,6 +88,7 @@
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
@@ -1992,7 +1993,9 @@ void shorten_first_offset_index_page(const std::string& file_path) {
     ASSERT_TRUE(output.good());
 }
 
-void omit_page_from_indexes(const std::string& file_path, int omitted, int32_t* matching_value) {
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Keep paired index mutations together.
+void omit_page_from_indexes(const std::string& file_path, int omitted, int32_t* matching_value,
+                            bool absorb_omitted_bytes = false, bool omit_encoding_stats = false) {
     std::ifstream input(file_path, std::ios::binary | std::ios::ate);
     ASSERT_TRUE(input.good());
     std::vector<uint8_t> bytes(cast_set<size_t>(static_cast<std::streamoff>(input.tellg())));
@@ -2026,12 +2029,21 @@ void omit_page_from_indexes(const std::string& file_path, int omitted, int32_t* 
             reinterpret_cast<const uint8_t*>(statistics.min_values[page].data())));
     // Keep the physical page containing the sole predicate match intact, but omit it from both
     // indexes. Equal index cardinalities must not make an incomplete page list safe for pruning.
+    // Hide the omitted page inside its predecessor while retaining complete chunk byte coverage.
+    if (absorb_omitted_bytes && page > 0) {
+        offsets.page_locations[page - 1].compressed_page_size +=
+                offsets.page_locations[page].compressed_page_size;
+    }
     offsets.page_locations.erase(offsets.page_locations.begin() + page);
     statistics.null_pages.erase(statistics.null_pages.begin() + page);
     statistics.min_values.erase(statistics.min_values.begin() + page);
     statistics.max_values.erase(statistics.max_values.begin() + page);
     if (statistics.__isset.null_counts) {
         statistics.null_counts.erase(statistics.null_counts.begin() + page);
+    }
+    // Older writers may omit the independent counts needed to trust a pruning map.
+    if (omit_encoding_stats) {
+        column.meta_data.__isset.encoding_stats = false;
     }
     bytes.resize(footer_offset);
     ThriftSerializer serializer(true, 1024);
@@ -3389,6 +3401,73 @@ TEST_F(ParquetScanTest, SparseRowIdsBoundWideProjectionReadAhead) {
     EXPECT_LT(retained_buffer_bytes, size_t(config::parquet_rowgroup_max_buffer_mb) << 20);
     EXPECT_LT(remote->remote_bytes.load(), size_t(config::parquet_rowgroup_max_buffer_mb) << 20);
     EXPECT_EQ(remote->dryrun_bytes.load(), 0);
+}
+
+TEST_F(ParquetScanTest, LocalRangesReadDirectlyAndKeepTracing) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    for (const bool traced : {false, true}) {
+        io::FileReaderStats stats;
+        format::parquet::ParquetFileContext context;
+        context.native_file =
+                traced ? std::make_shared<io::TracingFileReader>(local, &stats) : local;
+        EXPECT_FALSE(context.set_native_random_access_ranges({{0, 8}}, 4, nullptr, 64 << 10));
+        ASSERT_EQ(context.native_data_file(), context.native_file);
+        std::array<char, 4> magic;
+        size_t bytes = 0;
+        ASSERT_TRUE(context.native_data_file()
+                            ->read_at(0, Slice(magic.data(), magic.size()), &bytes)
+                            .ok());
+        ASSERT_EQ(bytes, magic.size());
+        EXPECT_EQ(std::string(magic.data(), bytes), "PAR1");
+        EXPECT_EQ(stats.read_calls, traced ? 1 : 0);
+        EXPECT_EQ(stats.read_bytes, traced ? 4 : 0);
+        context.reset_random_access_ranges();
+        EXPECT_EQ(context.native_data_file(), context.native_file);
+        EXPECT_FALSE(local->closed());
+    }
+}
+
+TEST_F(ParquetScanTest, AdjacentLocalRangesShareOnePhysicalRead) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    io::FileReaderStats stats;
+    RuntimeProfile profile("local_range_read");
+    format::parquet::ParquetFileContext context;
+    context.native_file = std::make_shared<io::TracingFileReader>(local, &stats);
+    ASSERT_TRUE(context.set_native_random_access_ranges({{0, 4}, {4, 4}}, 4, &profile, 64 << 10));
+
+    std::array<char, 4> values;
+    for (const size_t offset : {0, 4}) {
+        size_t bytes = 0;
+        ASSERT_TRUE(context.native_data_file()
+                            ->read_at(offset, Slice(values.data(), values.size()), &bytes)
+                            .ok());
+        EXPECT_EQ(bytes, values.size());
+    }
+    EXPECT_EQ(stats.read_calls, 1);
+    EXPECT_EQ(stats.read_bytes, 8);
+}
+
+TEST_F(ParquetScanTest, SmallNonlocalRangesStillMergeWithAndWithoutTracing) {
+    write_int_pair_parquet_file(_file_path, 2);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    io::FileReaderSPtr remote = std::make_shared<CountingParquetRemoteReader>(local);
+    for (const bool traced : {false, true}) {
+        io::FileReaderStats stats;
+        RuntimeProfile profile("range_read");
+        format::parquet::ParquetFileContext context;
+        context.native_file =
+                traced ? std::make_shared<io::TracingFileReader>(remote, &stats) : remote;
+        EXPECT_TRUE(
+                context.set_native_random_access_ranges({{0, 4}, {4, 4}}, 4, &profile, 64 << 10));
+        EXPECT_NE(context.native_data_file(), context.native_file);
+        context.reset_random_access_ranges();
+        EXPECT_EQ(context.native_data_file(), context.native_file);
+    }
 }
 
 TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
@@ -4930,33 +5009,38 @@ TEST_F(ParquetScanTest, ProjectedStringDictionaryRangeGathersOnlySurvivors) {
 
 TEST_F(ParquetScanTest, StringDictionaryRangeNormalizesLiteralOnLeft) {
     write_dictionary_string_pair_parquet_file(_file_path);
-    RuntimeProfile profile("profile");
-    auto reader = create_reader(0, -1, &profile);
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ASSERT_TRUE(reader->init(&state).ok());
+    for (const auto opcode : {TExprOpcode::LT, TExprOpcode::INVALID_OPCODE}) {
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::ColumnDefinition> schema;
-    ASSERT_TRUE(reader->get_schema(&schema).ok());
-    auto request = std::make_shared<format::FileScanRequest>();
-    format::FileScanRequestBuilder request_builder(request.get());
-    ASSERT_TRUE(request_builder.add_predicate_column(format::LocalColumnId(0)).ok());
-    ASSERT_TRUE(request_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
-    auto conjunct = create_string_function_conjunct(0, "lt", TExprOpcode::LT, "bravo", true);
-    ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
-    ASSERT_TRUE(conjunct->open(&state).ok());
-    request->conjuncts.push_back(conjunct);
-    ASSERT_TRUE(reader->open(request).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder request_builder(request.get());
+        ASSERT_TRUE(request_builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(request_builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+        auto conjunct = create_string_function_conjunct(0, "lt", opcode, "bravo", true);
+        EXPECT_EQ(conjunct->root()->can_execute_on_raw_binary_values(schema[0].type, 0),
+                  opcode == TExprOpcode::LT);
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        request->conjuncts.push_back(conjunct);
+        ASSERT_TRUE(reader->open(request).ok());
 
-    Block block = build_file_block(schema);
-    size_t rows = 0;
-    bool eof = false;
-    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
-    ASSERT_EQ(rows, 2);
-    const auto& text = string_data_column(*block.get_by_position(0).column);
-    EXPECT_EQ(text.get_data_at(0).to_string_view(), "charlie");
-    EXPECT_EQ(text.get_data_at(1).to_string_view(), "delta");
-    EXPECT_EQ(counter_value(profile, "DictFilterStringCompareColumns"), 1);
-    conjunct->close();
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 2);
+        const auto& text = string_data_column(*block.get_by_position(0).column);
+        EXPECT_EQ(text.get_data_at(0).to_string_view(), "charlie");
+        EXPECT_EQ(text.get_data_at(1).to_string_view(), "delta");
+        EXPECT_EQ(counter_value(profile, "DictFilterStringCompareColumns"),
+                  opcode == TExprOpcode::LT ? 1 : 0);
+        conjunct->close();
+    }
 }
 
 TEST_F(ParquetScanTest, ProjectedPlainComparisonUsesPhysicalFilterAndProjectPath) {
@@ -4988,6 +5072,123 @@ TEST_F(ParquetScanTest, ProjectedPlainComparisonUsesPhysicalFilterAndProjectPath
     EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectRows"), 6);
     EXPECT_EQ(counter_value(profile, "PredicateCompactionCount"), 0);
     EXPECT_EQ(counter_value(profile, "PredicateCompactionBytes"), 0);
+}
+
+TEST_F(ParquetScanTest, ProjectedPlainIntegerFiltersKeepLazyPayloadAligned) {
+    for (const bool with_null : {false, true}) {
+        SCOPED_TRACE(with_null);
+        arrow::Int64Builder second;
+        ASSERT_TRUE(second.Append(10).ok());
+        ASSERT_TRUE(second.Append(90).ok());
+        ASSERT_TRUE(second.Append(60).ok());
+        ASSERT_TRUE((with_null ? second.AppendNull() : second.Append(80)).ok());
+        ASSERT_TRUE(second.Append(30).ok());
+        ASSERT_TRUE(second.Append(70).ok());
+        auto table =
+                arrow::Table::Make(arrow::schema({arrow::field("filter32", arrow::int32(), false),
+                                                  arrow::field("filter64", arrow::int64(), true),
+                                                  arrow::field("payload", arrow::int32(), false)}),
+                                   {build_int32_array({-1, 1, -2, 2, 3, 4}), finish_array(&second),
+                                    build_int32_array({100, 200, 300, 400, 500, 600})});
+        write_table(_file_path, table, 6, false);
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder builder(request.get());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(1)).ok());
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(2)).ok());
+        request->conjuncts.push_back(create_int32_direct_greater_conjunct(0, 0));
+        request->conjuncts.push_back(create_int64_direct_greater_conjunct(1, 50));
+        ASSERT_TRUE(reader->open(request).ok());
+
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows, with_null ? 2 : 3);
+        EXPECT_EQ(int32_data_column(*block.get_by_position(0).column).get_data(),
+                  with_null ? (ColumnInt32::Container {1, 4}) : (ColumnInt32::Container {1, 2, 4}));
+        const auto& second_column =
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_EQ(second_column.get_null_map_data(), IColumn::Filter(rows, 0));
+        EXPECT_EQ(assert_cast<const ColumnInt64&>(second_column.get_nested_column()).get_data(),
+                  with_null ? (ColumnInt64::Container {90, 70})
+                            : (ColumnInt64::Container {90, 80, 70}));
+        EXPECT_EQ(int32_data_column(*block.get_by_position(2).column).get_data(),
+                  with_null ? (ColumnInt32::Container {200, 600})
+                            : (ColumnInt32::Container {200, 400, 600}));
+        EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectBatches"), 2);
+    }
+}
+
+TEST_F(ParquetScanTest, ProjectedPlainBooleanAndFloatingFiltersPreserveRows) {
+    auto verify = [&]<PrimitiveType Type, typename Builder>(Builder& values, const Field& bound) {
+        using ColumnType = typename PrimitiveTypeTraits<Type>::ColumnType;
+        auto array = finish_array(&values);
+        auto table =
+                arrow::Table::Make(arrow::schema({arrow::field("value", array->type(), true),
+                                                  arrow::field("payload", arrow::int32(), false)}),
+                                   {array, build_int32_array({10, 20, 30, 40, 50, 60})});
+        write_table(_file_path, table, 6, false, false, false, std::nullopt,
+                    ::parquet::ParquetDataPageVersion::V1);
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder builder(request.get());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+        constexpr bool IS_BOOLEAN = Type == TYPE_BOOLEAN;
+        auto conjunct = VExprContext::create_shared(create_binary_predicate(
+                IS_BOOLEAN ? "eq" : "gt", IS_BOOLEAN ? TExprOpcode::EQ : TExprOpcode::GT,
+                VSlotRef::create_shared(0, 0, -1, schema[0].type, "value"),
+                VLiteral::create_shared(remove_nullable(schema[0].type), bound)));
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        DEFER({ conjunct->close(); });
+        request->conjuncts.push_back(conjunct);
+        ASSERT_TRUE(reader->open(request).ok());
+
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 2);
+        const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        EXPECT_EQ(nullable.get_null_map_data(), (IColumn::Filter {0, 0}));
+        EXPECT_EQ(assert_cast<const ColumnType&>(nullable.get_nested_column()).get_data(),
+                  (typename ColumnType::Container {1, IS_BOOLEAN ? 1 : 2}));
+        EXPECT_EQ(int32_data_column(*block.get_by_position(1).column).get_data(),
+                  (ColumnInt32::Container {20, 50}));
+        EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectBatches"), 1);
+    };
+
+    arrow::BooleanBuilder flag;
+    ASSERT_TRUE(flag.AppendValues(std::vector<uint8_t> {0, 1, 0, 0, 1, 0},
+                                  std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_BOOLEAN>(flag, Field::create_field<TYPE_BOOLEAN>(1));
+
+    arrow::FloatBuilder f32;
+    ASSERT_TRUE(f32.AppendValues(std::vector<float> {-1, 1, 0, -2, 2, 0},
+                                 std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_FLOAT>(f32, Field::create_field<TYPE_FLOAT>(0));
+
+    arrow::DoubleBuilder f64;
+    ASSERT_TRUE(f64.AppendValues(std::vector<double> {-1, 1, 0, -2, 2, 0},
+                                 std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_DOUBLE>(f64, Field::create_field<TYPE_DOUBLE>(0));
 }
 
 TEST_F(ParquetScanTest, ProjectedByteStreamSplitUsesFixedWidthFilterAndProjectPath) {
@@ -5958,6 +6159,108 @@ TEST_F(ParquetScanTest, TopNRowGroupOrderMicrobench) {
             }
         }
     }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Check metadata variants with one row oracle.
+TEST_F(ParquetScanTest, ByteCompletePageIndexesRetainTheOnlyPredicateMatch) {
+    const bool original = config::enable_parquet_page_index;
+    DEFER({ config::enable_parquet_page_index = original; });
+    for (const bool dictionary : {false, true}) {
+        for (const bool omit_encoding_stats : {false, true}) {
+            const int omitted = 1;
+            std::vector<int32_t> ids(128);
+            std::iota(ids.begin(), ids.end(), 0);
+            auto table = arrow::Table::Make(
+                    arrow::schema({arrow::field("value", arrow::int32(), false)}),
+                    {build_int32_array(ids)});
+            write_table(_file_path, table, ids.size(), dictionary, true);
+            int32_t expected = -1;
+            omit_page_from_indexes(_file_path, omitted, &expected, true, omit_encoding_stats);
+            for (const bool enabled : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << "dictionary=" << dictionary << ", omitted=" << omitted
+                             << ", counts=" << !omit_encoding_stats << ", index=" << enabled);
+                config::enable_parquet_page_index = enabled;
+                RuntimeProfile profile("incomplete_index");
+                auto reader = create_reader(0, -1, &profile);
+                reader->set_batch_size(1);
+                RuntimeState state {TQueryOptions(), TQueryGlobals()};
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<format::ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                auto request = std::make_shared<format::FileScanRequest>();
+                format::FileScanRequestBuilder builder(request.get());
+                ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+                auto conjunct =
+                        create_int32_function_conjunct(0, "eq", TExprOpcode::EQ, expected, false);
+                ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+                ASSERT_TRUE(conjunct->open(&state).ok());
+                DEFER({ conjunct->close(); });
+                request->conjuncts.push_back(conjunct);
+                ASSERT_TRUE(reader->open(request).ok());
+                std::vector<int32_t> actual;
+                bool eof = false;
+                while (!eof) {
+                    Block block = build_file_block(schema);
+                    size_t rows = 0;
+                    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    for (size_t row = 0; row < rows; ++row) {
+                        actual.push_back(int32_data_column(*block.get_by_position(0).column)
+                                                 .get_element(row));
+                    }
+                }
+                EXPECT_EQ(actual, std::vector<int32_t> {expected});
+                EXPECT_EQ(counter_value(profile, "FilteredRowsByPage"), 0);
+                // The offset map remains available even though its ColumnIndex cannot prune.
+                EXPECT_EQ(counter_value(profile, "PageIndexReadCalls"), enabled ? 1 : 0);
+            }
+        }
+    }
+}
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Keep the whole-file row and IO oracles together.
+TEST_F(ParquetScanTest, UncountedPageIndexesPreserveLazyOutputSkips) {
+    const auto* source_root = std::getenv("ROOT");
+    ASSERT_NE(source_root, nullptr);
+    const auto fixture = std::filesystem::path(source_root) /
+                         "be/test/format_v2/parquet/test_data/"
+                         "parquet_index_runtime_filter_no_counts.parquet";
+    ASSERT_TRUE(std::filesystem::copy_file(fixture, _file_path));
+    const bool original = config::enable_parquet_page_index;
+    DEFER({ config::enable_parquet_page_index = original; });
+    config::enable_parquet_page_index = true;
+    RuntimeProfile profile("uncounted_index");
+    auto reader = create_reader(0, -1, &profile);
+    // Keep all six rows in one filter so empty-probe widening cannot change its selectivity.
+    reader->set_batch_size(6);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    format::FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+    auto conjunct = create_int32_function_conjunct(0, "eq", TExprOpcode::EQ, 42, false);
+    ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+    ASSERT_TRUE(conjunct->open(&state).ok());
+    DEFER({ conjunct->close(); });
+    request->conjuncts.push_back(conjunct);
+    ASSERT_TRUE(reader->open(request).ok());
+    std::vector<int32_t> actual;
+    bool eof = false;
+    while (!eof) {
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        for (size_t row = 0; row < rows; ++row) {
+            actual.push_back(int32_data_column(*block.get_by_position(1).column).get_element(row));
+        }
+    }
+    EXPECT_EQ(actual, (std::vector<int32_t> {104, 105}));
+    EXPECT_EQ(counter_value(profile, "FilteredRowsByPage"), 0);
+    // Count absence disables ColumnIndex pruning, not the lazy output's OffsetIndex navigation.
+    EXPECT_EQ(counter_value(profile, "ParsePageHeaderNum"), 5);
+    EXPECT_GE(counter_value(profile, "SkipPageHeaderNum"), 1);
 }
 
 } // namespace

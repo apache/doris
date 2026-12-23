@@ -16,6 +16,9 @@
 // under the License.
 
 suite("sparse_key_byte_order", "p0,nonConcurrent") {
+    sql "SET group_commit = 'off_mode'"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
     // branch-4.1 defaults to V1; exercise the V2 writer and restore the FE config.
     setFeConfigTemporary([enable_variant_v2: true]) {
         assertTrue(getFeConfig("enable_variant_v2").toBoolean())
@@ -30,9 +33,9 @@ suite("sparse_key_byte_order", "p0,nonConcurrent") {
                         '"variant_enable_doc_mode"="true", "variant_enable_nested_group"="false", ' +
                         '"variant_doc_materialization_min_rows"="1000000", ' +
                         "\"variant_doc_hash_shard_count\"=\"${shardCount}\"" :
-                        '"variant_max_subcolumns_count"="1", "variant_enable_typed_paths_to_sparse"="false", ' +
+                        '"variant_max_subcolumns_count"="1", ' +
                         '"variant_enable_nested_group"="false", ' +
-                        "\"variant_sparse_hash_shard_count\"=\"${shardCount}\""
+                        "\"variant_doc_hash_shard_count\"=\"${shardCount}\""
                     sql "DROP TABLE IF EXISTS ${tableName}"
                     sql """
                         CREATE TABLE ${tableName} (
@@ -68,8 +71,17 @@ suite("sparse_key_byte_order", "p0,nonConcurrent") {
                     def projection = """SELECT id, variant_type(v), v['a-b'], v['a b'], v['a\$b'], v['a%2Eb'],
                         v['a']['c'], CAST(v['a'] AS STRING), CAST(v AS STRING)
                         FROM ${tableName} ORDER BY id"""
+                    // One MoW case deletes an old key after a newer rowset has replaced another key.
+                    def hasDelete = keyModel == "UNIQUE" && shardCount == 3 && !docMode
+                    if (hasDelete) {
+                        sql "DELETE FROM ${tableName} WHERE id = 4"
+                    }
                     qt_before_compaction projection
-                    trigger_and_wait_compaction(tableName, "full", 1800)
+                    setBeConfigTemporary([enable_ordered_data_compaction: false,
+                                          enable_vertical_compaction: true,
+                                          enable_vertical_compact_variant_subcolumns: true]) {
+                        trigger_and_wait_compaction(tableName, "full", 1800)
+                    }
                     qt_after_compaction projection
                 }
             }

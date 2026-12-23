@@ -335,6 +335,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 throw new AnalysisException("tables with unknown column stats: " + builder);
             }
         }
+        IcebergScanNode.prepareStatementScanTaskReuse(context.getScanNodes());
         for (ScanNode scanNode : context.getScanNodes()) {
             try {
                 scanNode.finalizeForNereids();
@@ -710,7 +711,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
         // TODO: should not call legacy planner analyze in Nereids
         try {
-            outFile.analyze(outputExprs, labels, true);
+            outFile.analyze(outputExprs, labels);
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
@@ -3012,6 +3013,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3028,10 +3036,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3039,7 +3047,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**

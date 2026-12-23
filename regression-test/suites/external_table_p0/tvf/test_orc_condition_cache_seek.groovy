@@ -18,8 +18,11 @@
 import com.azure.storage.blob.BlobClientBuilder
 import com.azure.storage.common.StorageSharedKeyCredential
 import org.apache.doris.regression.action.ProfileAction
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.FileSystem
+import org.apache.hadoop.fs.Path
 
-suite("test_orc_condition_cache_seek", "p0,external") {
+suite("test_orc_condition_cache_seek", "p0,external,hive,external_docker,external_docker_hive") {
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
     if (provider.equalsIgnoreCase("AZURE")) {
@@ -36,7 +39,7 @@ suite("test_orc_condition_cache_seek", "p0,external") {
     def s3Client = null
     boolean uploaded = false
     Map<String, String> originalSettings = [:]
-    for (String variable : ["enable_condition_cache", "enable_orc_lazy_materialization",
+    for (String variable : ["enable_file_scanner_v2", "enable_condition_cache", "enable_orc_lazy_materialization",
                             "enable_orc_filter_by_min_max", "batch_size", "enable_sql_cache",
                             "enable_query_cache", "enable_profile", "profile_level", "parallel_pipeline_task_num",
                             "max_file_scanners_concurrency"]) {
@@ -53,7 +56,7 @@ suite("test_orc_condition_cache_seek", "p0,external") {
             s3Client.putObject(bucket, key, fixture)
         }
         uploaded = true
-        String source = """S3('uri'='s3://${bucket}/${key}', 'format'='orc',
+        String s3Source = """S3('uri'='s3://${bucket}/${key}', 'format'='orc',
                 'provider'='${provider}', 's3.endpoint'='${endpoint}', 's3.region'='${getS3Region()}',
                 's3.access_key'='${getS3AK()}', 's3.secret_key'='${getS3SK()}')"""
         sql "SET enable_sql_cache = false"
@@ -63,35 +66,68 @@ suite("test_orc_condition_cache_seek", "p0,external") {
         sql "SET parallel_pipeline_task_num = 1"
         sql "SET max_file_scanners_concurrency = 1"
         sql "SET batch_size = 2048"
-        // A full LRU-K shard needs one scan for ghost history and another for admission.
-        // Allow a third visit to one backend even when scans are spread across all backends.
-        int attempts = 2 * sql("SHOW BACKENDS").size() + 1
-        for (boolean minMax : [false, true]) {
-            sql "SET enable_orc_filter_by_min_max = ${minMax}"
-            for (boolean lazy : [false, true]) {
-                sql "SET enable_orc_lazy_materialization = ${lazy}"
-                sql "SET enable_condition_cache = false"
-                quickTest("uncached", "SELECT id, payload FROM ${source} WHERE id > 5000 ORDER BY id",
-                        "SELECT 10000, CAST(0 AS BIGINT) UNION ALL SELECT 10001, CAST(20000 AS BIGINT) ORDER BY 1")
-                sql "SET enable_condition_cache = true"
-                boolean cacheHit = false
-                for (int attempt = 0; attempt < attempts && !cacheHit; ++attempt) {
-                    String token = "orc_seek_${UUID.randomUUID().toString().replace('-', '')}"
-                    // The first match populates granule 0. The next stripe's match populates
-                    // granule 9, whose start (18432) lies in the first stripe's pruned suffix.
-                    quickTest("cached",
-                            "SELECT id, payload FROM (SELECT id, payload, '${token}' AS marker " +
-                                    "FROM ${source} WHERE id > 5000) t ORDER BY id",
-                            "SELECT 10000, CAST(0 AS BIGINT) UNION ALL " +
-                                    "SELECT 10001, CAST(20000 AS BIGINT) ORDER BY 1")
-                    String profile = new ProfileAction(context).getProfileBySql(token,
-                            ["ConditionCacheHit", "ConditionCacheFilteredRows"])
-                    cacheHit = (profile =~ /(?m)ConditionCacheHit:\s*[1-9]/).find()
-                    if (cacheHit) {
-                        assertTrue((profile =~ /(?m)ConditionCacheFilteredRows:\s*[1-9]/).find(), profile)
+        sql "SET enable_condition_cache = true"
+        // ORC can select either scanner. Repeat the filtered V2 request to check for bitmap reuse.
+        for (boolean v2 : [false, true, true]) {
+            sql "SET enable_file_scanner_v2 = ${v2}"
+            String token = "orc_tvf_${UUID.randomUUID().toString().replace('-', '')}"
+            quickTest("tvf", "SELECT id, payload FROM (SELECT id, payload, '${token}' AS marker " +
+                    "FROM ${s3Source} WHERE id > 5000) t ORDER BY id",
+                    "SELECT 10000, CAST(0 AS BIGINT) UNION ALL SELECT 10001, CAST(20000 AS BIGINT) ORDER BY 1")
+            String profile = new ProfileAction(context).getProfileBySql(token,
+                    ["UseScannerV2", "ConditionCacheHit", "ConditionCacheFilteredRows"])
+            assertTrue((profile =~ /UseScannerV2:\s*${v2}\b/).find())
+            assertFalse((profile =~ /\bConditionCache(Hit|FilteredRows):\s*[1-9]/).find())
+        }
+
+        // The seek test needs an eligible source. Use the same two-stripe fixture on HDFS.
+        boolean hive = context.config.otherConfigs.get("enableHiveTest")?.equalsIgnoreCase("true")
+        if (!hive && !context.config.otherConfigs.get("enableHdfs")?.equalsIgnoreCase("true")) {
+            logger.info("HDFS is unavailable for the positive condition cache control")
+            return
+        }
+        String host = context.config.otherConfigs.get("externalEnvIp")
+        String port = context.config.otherConfigs.get(hivePrefix + "HdfsPort")
+        String uri = hive ? "hdfs://${host}:${port}" : getHdfsFs()
+        String user = hive ? "hive" : getHdfsUser()
+        FileSystem.newInstance(URI.create(uri), new Configuration(), user).withCloseable { fs ->
+            Path remote = new Path(fs.getHomeDirectory(), "orc_seek_${UUID.randomUUID()}.orc")
+            try {
+                fs.copyFromLocalFile(new Path(fixture.toURI()), remote)
+                String source = """HDFS('uri'='${remote}', 'format'='orc', 'hadoop.username'='${user}')"""
+                // A full LRU-K shard needs one scan for ghost history and another for admission.
+                // Allow a third visit to one backend even when scans are spread across all backends.
+                int attempts = 2 * sql("SHOW BACKENDS").size() + 1
+                for (boolean minMax : [false, true]) {
+                    sql "SET enable_orc_filter_by_min_max = ${minMax}"
+                    for (boolean lazy : [false, true]) {
+                        sql "SET enable_orc_lazy_materialization = ${lazy}"
+                        sql "SET enable_condition_cache = false"
+                        quickTest("uncached", "SELECT id, payload FROM ${source} WHERE id > 5000 ORDER BY id",
+                                "SELECT 10000, CAST(0 AS BIGINT) UNION ALL SELECT 10001, CAST(20000 AS BIGINT) ORDER BY 1")
+                        sql "SET enable_condition_cache = true"
+                        boolean cacheHit = false
+                        for (int attempt = 0; attempt < attempts && !cacheHit; ++attempt) {
+                            String token = "orc_seek_${UUID.randomUUID().toString().replace('-', '')}"
+                            // The first match populates granule 0. The next stripe's match populates
+                            // granule 9, whose start (18432) lies in the first stripe's pruned suffix.
+                            quickTest("cached",
+                                    "SELECT id, payload FROM (SELECT id, payload, '${token}' AS marker " +
+                                            "FROM ${source} WHERE id > 5000) t ORDER BY id",
+                                    "SELECT 10000, CAST(0 AS BIGINT) UNION ALL " +
+                                            "SELECT 10001, CAST(20000 AS BIGINT) ORDER BY 1")
+                            String profile = new ProfileAction(context).getProfileBySql(token,
+                                    ["ConditionCacheHit", "ConditionCacheFilteredRows"])
+                            cacheHit = (profile =~ /(?m)ConditionCacheHit:\s*[1-9]/).find()
+                            if (cacheHit) {
+                                assertTrue((profile =~ /(?m)ConditionCacheFilteredRows:\s*[1-9]/).find(), profile)
+                            }
+                        }
+                        assertTrue(cacheHit, "No condition cache hit after ${attempts} scans")
                     }
                 }
-                assertTrue(cacheHit, "No condition cache hit after ${attempts} scans")
+            } finally {
+                fs.delete(remote, false)
             }
         }
     } finally {

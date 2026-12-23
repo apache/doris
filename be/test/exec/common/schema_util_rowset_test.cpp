@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "common/consts.h"
+#include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "exec/common/variant_util.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
@@ -850,4 +851,207 @@ TEST_F(SchemaUtilRowsetTest, typed_path_to_sparse_column) {
     // 7. check output rowset
     EXPECT_TRUE(variant_util::VariantCompactionUtil::check_path_stats(rowsets, out_rowset, _tablet)
                         .ok());
+}
+
+static RowsetSharedPtr write_v2_json_rowset(
+        StorageEngine* engine, DataDir* data_dir, const TabletSchemaSPtr& schema,
+        const TabletSharedPtr& tablet, Version version,
+        const std::vector<std::pair<int32_t, std::string>>& rows) {
+    RowsetWriterContext ctx;
+    RowsetId rowset_id;
+    rowset_id.init(inc_id++);
+    ctx.rowset_id = rowset_id;
+    ctx.rowset_type = BETA_ROWSET;
+    ctx.data_dir = data_dir;
+    ctx.rowset_state = VISIBLE;
+    ctx.tablet_schema = schema;
+    ctx.tablet_path = tablet->tablet_path();
+    ctx.tablet_id = tablet->tablet_id();
+    ctx.tablet = tablet;
+    ctx.version = version;
+    ctx.max_rows_per_segment = 200;
+    auto writer_res = RowsetFactory::create_rowset_writer(*engine, ctx, false);
+    DORIS_CHECK(writer_res.has_value());
+    auto& writer = writer_res.value();
+    Block tmp_block = schema->create_block();
+    auto columns = std::move(tmp_block).mutate_columns();
+    Block block = schema->create_block();
+    if (schema->column_by_uid(1).variant_is_v2()) {
+        DataTypeVariantV2SerDe serde;
+        DataTypeSerDe::FormatOptions options;
+        for (const auto& [k, json_str] : rows) {
+            columns[0]->insert(Field::create_field<PrimitiveType::TYPE_INT>(k));
+            Slice slice(json_str.data(), json_str.size());
+            DORIS_CHECK(serde.deserialize_one_cell_from_json(*columns[1], slice, options).ok());
+        }
+    } else {
+        auto json_col = ColumnString::create();
+        for (const auto& [k, json_str] : rows) {
+            columns[0]->insert(Field::create_field<PrimitiveType::TYPE_INT>(k));
+            json_col->insert_data(json_str.data(), json_str.size());
+        }
+        ParseConfig config;
+        config.deprecated_enable_flatten_nested = false;
+        variant_util::parse_json_to_variant(*columns[1], *json_col, config);
+        columns[1]->finalize();
+    }
+    // columns after the key and uid 1 hold their default values
+    for (size_t i = 2; i < columns.size(); ++i) {
+        columns[i]->insert_many_defaults(rows.size());
+    }
+    block.set_columns(std::move(columns));
+    DORIS_CHECK(writer->add_block(&block).ok());
+    DORIS_CHECK(writer->flush().ok());
+    RowsetSharedPtr rowset;
+    DORIS_CHECK(writer->build(rowset).ok());
+    return rowset;
+}
+
+static Status merge_v2_rowsets_for_test(StorageEngine* engine, DataDir* data_dir,
+                                        const TabletSharedPtr& tablet,
+                                        const std::vector<RowsetSharedPtr>& rowsets,
+                                        RowsetSharedPtr* out_rowset) {
+    TabletSchemaSPtr compaction_schema = tablet->tablet_schema();
+    RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
+            rowsets, compaction_schema));
+    std::vector<RowsetReaderSharedPtr> input_rs_readers;
+    for (const auto& rs : rowsets) {
+        RowsetReaderSharedPtr rs_reader;
+        RETURN_IF_ERROR(rs->create_reader(&rs_reader));
+        input_rs_readers.push_back(std::move(rs_reader));
+    }
+    RowsetWriterContext out_ctx;
+    RowsetId out_id;
+    out_id.init(inc_id++);
+    out_ctx.rowset_id = out_id;
+    out_ctx.rowset_type = BETA_ROWSET;
+    out_ctx.rowset_state = VISIBLE;
+    out_ctx.tablet_schema = compaction_schema;
+    out_ctx.tablet_path = tablet->tablet_path();
+    out_ctx.data_dir = data_dir;
+    out_ctx.tablet_id = tablet->tablet_id();
+    out_ctx.tablet = tablet;
+    out_ctx.version = {2, 3};
+    out_ctx.segments_overlap = NONOVERLAPPING;
+    out_ctx.max_rows_per_segment = 200;
+    out_ctx.write_type = DataWriteType::TYPE_COMPACTION;
+    auto out_writer_res = RowsetFactory::create_rowset_writer(*engine, out_ctx, true);
+    DORIS_CHECK(out_writer_res.has_value());
+    auto out_writer = std::move(out_writer_res).value();
+    Merger::Statistics merge_stats;
+    RowIdConversion rowid_conversion;
+    merge_stats.rowid_conversion = &rowid_conversion;
+    RETURN_IF_ERROR(Merger::vertical_merge_rowsets(tablet, ReaderType::READER_FULL_COMPACTION,
+                                                   *compaction_schema, input_rs_readers,
+                                                   out_writer.get(), 100, 5, &merge_stats));
+    return out_writer->build(*out_rowset);
+}
+
+static Status run_v2_count_zero_capped_sparse_compaction(StorageEngine* engine, DataDir* data_dir,
+                                                         int32_t shard_count, bool use_compute_v2) {
+    std::string first_path = "a";
+    std::string second_path = "b";
+    if (shard_count > 1) {
+        std::vector<std::string> shard0_paths;
+        for (int idx = 0; idx < 64 && shard0_paths.size() < 2; ++idx) {
+            std::string candidate = "p_" + std::to_string(idx);
+            if (variant_util::variant_binary_shard_of(StringRef(candidate.data(), candidate.size()),
+                                                      shard_count) == 0) {
+                shard0_paths.push_back(candidate);
+            }
+        }
+        DORIS_CHECK(shard0_paths.size() == 2);
+        std::ranges::sort(shard0_paths);
+        first_path = shard0_paths[0];
+        second_path = shard0_paths[1];
+    }
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_variant_escape_dots_in_keys(use_compute_v2);
+    construct_column(schema_pb.add_column(), 0, "INT", "key", true);
+    ColumnPB* v_col = schema_pb.add_column();
+    construct_column(v_col, 1, "VARIANT", "v");
+    v_col->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    v_col->set_variant_max_subcolumns_count(0);
+    v_col->set_variant_max_sparse_column_statistics_size(1);
+    v_col->set_variant_sparse_hash_shard_count(shard_count);
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+    tablet_schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(tablet_schema));
+    tablet_meta->_tablet_id = 30000 + (use_compute_v2 ? 100 : 0) + shard_count;
+    auto tablet = std::make_shared<Tablet>(*engine, tablet_meta, data_dir);
+    RETURN_IF_ERROR(tablet->init());
+    RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tablet->tablet_path()));
+    RowsetSharedPtr rs1 = write_v2_json_rowset(
+            engine, data_dir, tablet_schema, tablet, {2, 2},
+            {{1, "{\"" + first_path + "\":1}"}, {3, "{\"" + first_path + "\":2}"}});
+    RowsetSharedPtr rs2 = write_v2_json_rowset(
+            engine, data_dir, tablet_schema, tablet, {3, 3},
+            {{2, "{\"" + second_path + "\":2}"}, {4, "{\"" + first_path + "\":3}"}});
+    RETURN_IF_ERROR(tablet->add_rowset(rs1));
+    RETURN_IF_ERROR(tablet->add_rowset(rs2));
+    std::vector<RowsetSharedPtr> rowsets {rs1, rs2};
+    RowsetSharedPtr out_rowset;
+    RETURN_IF_ERROR(merge_v2_rowsets_for_test(engine, data_dir, tablet, rowsets, &out_rowset));
+    DORIS_CHECK(out_rowset != nullptr && out_rowset->num_segments() == 1);
+    return variant_util::VariantCompactionUtil::check_path_stats(rowsets, out_rowset, tablet);
+}
+
+TEST_F(SchemaUtilRowsetTest, check_path_stats_v2_count_zero_capped_sparse_stats) {
+    for (bool use_compute_v2 : {false, true}) {
+        Status single_shard_st = run_v2_count_zero_capped_sparse_compaction(
+                _engine_ref, _data_dir.get(), 1, use_compute_v2);
+        EXPECT_TRUE(single_shard_st.ok()) << single_shard_st;
+        Status multi_shard_st = run_v2_count_zero_capped_sparse_compaction(
+                _engine_ref, _data_dir.get(), 2, use_compute_v2);
+        EXPECT_TRUE(multi_shard_st.ok()) << multi_shard_st;
+    }
+}
+
+// The output has a VARIANT column that no input has, such as one added by a light schema change.
+// Its segments hold no path statistics, so the check has nothing to compare for it.
+static Status check_path_stats_with_added_variant(StorageEngine* engine, DataDir* data_dir,
+                                                  bool v2) {
+    auto make_schema = [v2](bool with_added) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(DUP_KEYS);
+        construct_column(schema_pb.add_column(), 0, "INT", "key", true);
+        std::vector<ColumnPB*> variants {schema_pb.add_column()};
+        construct_column(variants.back(), 1, "VARIANT", "v");
+        if (with_added) {
+            variants.push_back(schema_pb.add_column());
+            construct_column(variants.back(), 2, "VARIANT", "added");
+            variants.back()->set_is_nullable(true);
+        }
+        if (v2) {
+            for (ColumnPB* column : variants) {
+                column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+            }
+        }
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+        return schema;
+    };
+    TabletSchemaSPtr input_schema = make_schema(false);
+    TabletSchemaSPtr output_schema = make_schema(true);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(output_schema));
+    tablet_meta->_tablet_id = 31000 + (v2 ? 1 : 0);
+    auto tablet = std::make_shared<Tablet>(*engine, tablet_meta, data_dir);
+    RETURN_IF_ERROR(tablet->init());
+    RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tablet->tablet_path()));
+    const std::vector<std::pair<int32_t, std::string>> rows {{1, "{\"a\":1}"}, {2, "{\"b\":2}"}};
+    RowsetSharedPtr input =
+            write_v2_json_rowset(engine, data_dir, input_schema, tablet, {2, 2}, rows);
+    RowsetSharedPtr output =
+            write_v2_json_rowset(engine, data_dir, output_schema, tablet, {2, 2}, rows);
+    return variant_util::VariantCompactionUtil::check_path_stats({input}, output, tablet);
+}
+
+TEST_F(SchemaUtilRowsetTest, check_path_stats_output_variant_absent_from_inputs) {
+    for (bool v2 : {false, true}) {
+        Status st = check_path_stats_with_added_variant(_engine_ref, _data_dir.get(), v2);
+        EXPECT_TRUE(st.ok()) << "v2=" << v2 << ": " << st;
+    }
 }

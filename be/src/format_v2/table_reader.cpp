@@ -92,6 +92,47 @@ std::optional<uint64_t> build_predicate_snapshot_digest(const VExprContextSPtrs&
     return digest;
 }
 
+// The namespace must be the same for both coarse and fine readers, even
+// when runtime filters are still pending on one of them.
+bool add_stable_s3_identity(const io::FileSystemProperties& fs, uint64_t& cache_digest) {
+    if (fs.system_type != TFileType::FILE_S3) return false;
+    const auto& properties = fs.properties;
+    auto property = [&](const char* name) -> std::string_view {
+        auto it = properties.find(name);
+        return it == properties.end() ? std::string_view {} : it->second;
+    };
+    // Different tenants can share a bucket and endpoint. Use the FE fingerprint
+    // only when both credentials and routing are fixed.
+    const auto identity = property("doris.fs.cache.key");
+    const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
+    const bool fixed_auth =
+            (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
+            property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
+    if (property("AWS_ENDPOINT").empty() || !fixed_auth ||
+        (!override_endpoint.empty() && override_endpoint != "true") || identity.size() != 32 ||
+        identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+        return false;
+    }
+    for (const char* key : {"doris.fs.cache.key", "provider", "AWS_REGION", "AWS_ENDPOINT",
+                            "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
+        if (auto it = properties.find(key); it != properties.end()) {
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(), cache_digest);
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->second.data(), it->second.size(), cache_digest);
+        }
+    }
+    return true;
+}
+
+bool supports_fine_filter(const FileScanRequest& request) {
+    return std::ranges::all_of(request.conjuncts, [](const auto& ctx) {
+        const auto& root = ctx->root();
+        const auto impl = root->get_impl();
+        return root->is_rf_wrapper() && impl && impl->is_safe_to_execute_on_selected_rows();
+    });
+}
+
 void extend_format_split_id_range(PhysicalFileSplit* destination, const PhysicalFileSplit& source) {
     DORIS_CHECK(destination != nullptr);
     DORIS_CHECK(destination->format_split_id >= 0 && source.format_split_id >= 0);
@@ -1424,41 +1465,52 @@ Status TableReader::_open_local_filter_exprs(const FileScanRequest& file_request
     return Status::OK();
 }
 
-bool TableReader::_should_enable_condition_cache(const FileScanRequest& file_request) const {
+std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
+        const FileScanRequest& file_request) const {
     if (_condition_cache_digest == 0 || _push_down_agg_type == TPushAggOp::type::COUNT ||
         _current_file_description == std::nullopt || _data_reader.reader == nullptr) {
-        return false;
+        return std::nullopt;
+    }
+    // A cached false granule could hide matching rows from another TVF source. Decline
+    // the digest before lookup so neither serial readers nor split children publish a bitmap.
+    if (_current_file_description->bypass_shared_cache) {
+        return std::nullopt;
     }
     // Condition cache is populated by file readers after evaluating file-local row-level
     // conjuncts. Metadata pruning can skip row groups/pages, but it does not produce a per-row
     // survivor bitmap that can safely populate the cache.
     if (file_request.conjuncts.empty()) {
-        return false;
+        return std::nullopt;
     }
     // Localization may inject schema-evolution casts absent from the scanner's digest. Honor
     // their uncacheable contract: an unchanged field ID can acquire different timestamp semantics,
     // and reusing an old all-false granule would silently discard matching rows.
-    if (!build_predicate_snapshot_digest(file_request.conjuncts).has_value()) {
-        return false;
+    const auto localized_digest = build_predicate_snapshot_digest(file_request.conjuncts);
+    if (!localized_digest.has_value()) {
+        return std::nullopt;
     }
     // Delete files/deletion vectors are table-format state. They may change independently of the
     // data file path/mtime/size used by the external cache key, so caching their result can become
     // stale. Keep delete filtering enabled, but do not read or write condition cache.
     if (_delete_rows != nullptr || _deletion_vector != nullptr ||
         !file_request.delete_conjuncts.empty()) {
-        return false;
+        return std::nullopt;
     }
     // Only scanner-driven splits provide a digest rebuilt from the exact RF snapshot. Keep the
     // conservative behavior for standalone TableReader callers: their initial digest may describe
     // only static predicate P and must not store P AND RF under that key.
-    return _condition_cache_digest_covers_current_split ||
-           !contains_runtime_filter(file_request.conjuncts);
+    if (!_condition_cache_digest_covers_current_split &&
+        contains_runtime_filter(file_request.conjuncts)) {
+        return std::nullopt;
+    }
+    return localized_digest;
 }
 
 Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_request) {
     _condition_cache = nullptr;
     _condition_cache_ctx = nullptr;
-    if (!_should_enable_condition_cache(file_request)) {
+    const auto localized_digest = _condition_cache_localized_digest(file_request);
+    if (!localized_digest.has_value()) {
         _condition_cache_split_invalid = _condition_cache_split_participating;
         return Status::OK();
     }
@@ -1475,7 +1527,12 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     const auto cache_size = _condition_cache_source_range.has_value()
                                     ? _condition_cache_source_range->second
                                     : file.range_size;
-    auto cache_digest = _condition_cache_digest;
+    // Iceberg can keep the scanner predicate P AND Q while a recreated nested child moves P
+    // to residual evaluation. A bitmap for local P AND Q must not be reused for local Q alone.
+    // Retain the scanner seed as well: it carries session and runtime-filter identity.
+    auto cache_digest =
+            HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&*localized_digest),
+                                       sizeof(*localized_digest), _condition_cache_digest);
     if (_format == FileFormat::PARQUET) {
         const auto timezone = _get_int96_timezone_override(_scan_params);
         if (timezone.has_value()) {
@@ -1489,6 +1546,10 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
                     HashUtil::xxHash64WithSeed(timezone->data(), timezone->size(), cache_digest);
         }
     }
+    const bool fine = _format == FileFormat::PARQUET && file.is_immutable &&
+                      !file_request.row_ids &&
+                      add_stable_s3_identity(*_system_properties, cache_digest) &&
+                      _all_runtime_filters_applied_for_split && supports_fine_filter(file_request);
     _condition_cache_key = segment_v2::ConditionCache::ExternalCacheKey(
             file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
             segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
@@ -1517,8 +1578,12 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
         _condition_cache_ctx->is_hit = condition_cache_hit;
         _condition_cache_ctx->filter_result = _condition_cache;
         _condition_cache_ctx->num_granules = _condition_cache->size();
+        _condition_cache_ctx->allow_fine = fine;
         if (condition_cache_hit) {
             _condition_cache_ctx->base_granule = handle.get_base_granule();
+            if (fine) _condition_cache_ctx->fine = handle.get_fine();
+        } else if (fine && _condition_cache_split_context) {
+            _condition_cache_ctx->fine = _condition_cache_split_context->fine;
         }
         _data_reader.reader->set_condition_cache_context(_condition_cache_ctx);
     }
@@ -1601,7 +1666,7 @@ void TableReader::_finalize_reader_condition_cache() {
         if (published_filter != nullptr) {
             if (auto* cache = segment_v2::ConditionCache::instance(); cache != nullptr) {
                 cache->insert(_condition_cache_key, std::move(published_filter),
-                              published_base_granule);
+                              published_base_granule, _condition_cache_split_context->fine);
             }
         }
         _condition_cache = nullptr;
@@ -1745,7 +1810,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                                 file_format_to_string(_format));
 }
 
-std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range) {
+std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDesc& range,
+                                                             TFileType::type system_type) {
     auto file_description = std::make_unique<io::FileDescription>();
     file_description->path = range.path;
     file_description->file_size = range.__isset.file_size ? range.file_size : -1;
@@ -1755,9 +1821,7 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
     if (range.__isset.fs_name) {
         file_description->fs_name = range.fs_name;
     }
-    if (range.__isset.file_cache_admission) {
-        file_description->file_cache_admission = range.file_cache_admission;
-    }
+    file_description->set_cache_policy(range, system_type);
     return file_description;
 }
 
@@ -1815,7 +1879,15 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         return Status::OK();
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    // Schema-only readers can prepare a split without initializing a filesystem. Preserve
+    // the range's storage type in that case so remote TVFs still bypass shared caches.
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_system_properties != nullptr) {
+        system_type = _system_properties->system_type;
+    } else if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    _current_task->data_file = create_file_description(options.current_range, system_type);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;
@@ -1956,6 +2028,12 @@ Status TableReader::build_physical_splits(const FileScanSplit& source_split,
     if (physical_splits.size() > 1) {
         condition_cache_split_context =
                 std::make_shared<ConditionCacheSplitContext>(physical_splits.size());
+        if (_condition_cache_ctx && !_condition_cache_ctx->is_hit &&
+            _condition_cache_ctx->allow_fine && _runtime_state->get_query_ctx()) {
+            condition_cache_split_context->fine = FineFilter::create(
+                    _condition_cache_ctx->base_granule, _condition_cache_ctx->num_granules,
+                    _runtime_state->query_mem_tracker());
+        }
     }
     splits->reserve(physical_splits.size());
     for (auto& physical_split : physical_splits) {
@@ -2065,6 +2143,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
         DORIS_CHECK(options.cache != nullptr);
         Status create_status = Status::OK();
 
+        bool missing_vector = false;
         bool decoded_cache_hit = false;
         _deletion_vector = options.cache->get<DeletionVector>(
                 desc.key,
@@ -2075,6 +2154,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                                                    desc, _io_ctx.get());
                     create_status = dv_reader.open();
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2099,6 +2179,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
                                    file_cache_stats.num_peer_io_total);
                     if (!create_status.ok()) [[unlikely]] {
+                        missing_vector = dv_reader.file_missing();
                         return nullptr;
                     }
 
@@ -2113,6 +2194,18 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     return deletion_vector.release();
                 },
                 &decoded_cache_hit);
+        if (missing_vector && desc.format == DeleteFileDesc::Format::PAIMON) {
+            // V2 normally reads the vector first. Only a NOT_FOUND from the actual data
+            // reader may let the scanner skip this split. Never skip a live file on a DV error.
+            bool eos = false;
+            Status data_status = create_next_reader(&eos);
+            if (_data_reader.reader != nullptr) {
+                static_cast<void>(close_current_reader());
+            }
+            if (data_status.is<ErrorCode::NOT_FOUND>()) {
+                return data_status;
+            }
+        }
         RETURN_IF_ERROR(create_status);
         COUNTER_UPDATE(decoded_cache_hit ? _profile.decoded_dv_cache_hit_count
                                          : _profile.decoded_dv_cache_miss_count,

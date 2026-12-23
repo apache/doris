@@ -222,7 +222,7 @@ private:
 
     void _reserve_decompress_buf(size_t size);
     int32_t _get_type_length();
-    void _insert_page_into_cache(const std::vector<uint8_t>& level_bytes, const Slice& payload);
+    void _try_cache_page(const Slice& level_bytes, const Slice& payload, bool decompressed);
 
     void _get_uncompressed_levels(const tparquet::DataPageHeaderV2& page_v2, Slice& page_data);
     Status _skip_nested_rows_in_page(size_t num_rows);

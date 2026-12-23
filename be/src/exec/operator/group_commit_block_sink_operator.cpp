@@ -20,10 +20,17 @@
 #include <gen_cpp/DataSinks_types.h>
 
 #include <chrono>
+#include <mutex>
+#include <string>
 #include <thread>
 
+#include "common/cast_set.h"
+#include "common/config.h"
+#include "core/column/column_array.h"
+#include "core/column/column_nullable.h"
 #include "exec/sink/vtablet_block_convertor.h"
 #include "load/group_commit/group_commit_mgr.h"
+#include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -88,10 +95,14 @@ Status GroupCommitBlockSinkLocalState::_initialize_load_queue() {
     SCOPED_TIMER(_init_load_queue_timer);
     auto& p = _parent->cast<GroupCommitBlockSinkOperatorX>();
     if (_state->exec_env()->wal_mgr()->is_running()) {
+        DataTypes data_types;
+        for (const auto* slot : p._output_tuple_desc->slots()) {
+            data_types.push_back(slot->type());
+        }
         RETURN_IF_ERROR(_state->exec_env()->group_commit_mgr()->get_first_block_load_queue(
                 p._db_id, p._table_id, p._base_schema_version, p._schema->indexes().size(),
                 p._load_id, _load_block_queue, _state->be_exec_version(), _group_commit_mode,
-                _create_plan_dependency, _put_block_dependency));
+                _create_plan_dependency, _put_block_dependency, data_types));
         _state->set_import_label(_load_block_queue->label);
         _state->set_wal_id(_load_block_queue->txn_id); // wal_id is txn_id
         return Status::OK();
@@ -108,6 +119,13 @@ Status GroupCommitBlockSinkLocalState::close(RuntimeState* state, Status close_s
     SCOPED_TIMER(_close_timer);
     RETURN_IF_ERROR(Base::close(state, close_status));
     RETURN_IF_ERROR(close_status);
+    if (_wal_sync_waiter) {
+        std::lock_guard lock(_load_block_queue->mutex);
+        if (!_wal_sync_waiter->result) {
+            return Status::Cancelled("group commit load closed before WAL sync completed");
+        }
+        RETURN_IF_ERROR(*_wal_sync_waiter->result);
+    }
     // wait to wal
     auto st = Status::OK();
     if (_load_block_queue && (_load_block_queue->wait_internal_group_commit_finish ||
@@ -128,6 +146,21 @@ std::string GroupCommitBlockSinkLocalState::debug_string(int indentation_level) 
                    _load_block_queue ? _load_block_queue->debug_string() : "NULL",
                    _parent->cast<GroupCommitBlockSinkOperatorX>()._base_schema_version);
     return fmt::to_string(debug_string_buffer);
+}
+
+Status GroupCommitBlockSinkLocalState::_finish_load(const UniqueId& load_id) {
+    if (_group_commit_mode == TGroupCommitMode::ASYNC_MODE &&
+        config::group_commit_wal_sync_before_ack) {
+        _wal_sync_waiter = std::make_shared<WalSyncWaiter>();
+        _wal_sync_waiter->finish_dep = _finish_dependency;
+        RETURN_IF_ERROR(
+                _load_block_queue->finish_wal_load(load_id, _load_wal_end_offset, _wal_sync_waiter,
+                                                   *_state->exec_env()->group_commit_mgr()));
+    } else {
+        RETURN_IF_ERROR(_load_block_queue->remove_load_id(load_id));
+    }
+    _load_id_removed = true;
+    return Status::OK();
 }
 
 Status GroupCommitBlockSinkLocalState::_add_block(RuntimeState* state,
@@ -164,7 +197,7 @@ Status GroupCommitBlockSinkLocalState::_add_block(RuntimeState* state,
         }
         RETURN_IF_ERROR(_load_block_queue->add_block(
                 state, output_block, _group_commit_mode == TGroupCommitMode::ASYNC_MODE,
-                _parent->cast<GroupCommitBlockSinkOperatorX>()._load_id));
+                _parent->cast<GroupCommitBlockSinkOperatorX>()._load_id, &_load_wal_end_offset));
     }
     return Status::OK();
 }
@@ -235,7 +268,8 @@ Status GroupCommitBlockSinkLocalState::_add_blocks(RuntimeState* state,
     }
     for (auto it = _blocks.begin(); it != _blocks.end(); ++it) {
         RETURN_IF_ERROR(_load_block_queue->add_block(
-                state, *it, _group_commit_mode == TGroupCommitMode::ASYNC_MODE, p._load_id));
+                state, *it, _group_commit_mode == TGroupCommitMode::ASYNC_MODE, p._load_id,
+                &_load_wal_end_offset));
     }
     _is_block_appended = true;
     _blocks.clear();
@@ -243,8 +277,7 @@ Status GroupCommitBlockSinkLocalState::_add_blocks(RuntimeState* state,
         if (dp->param<int64_t>("table_id", -1) == _table_id) {
             if (_load_block_queue) {
                 _remove_estimated_wal_bytes();
-                [[maybe_unused]] auto st = _load_block_queue->remove_load_id(p._load_id);
-                _load_id_removed = true;
+                RETURN_IF_ERROR(_finish_load(p._load_id));
             }
             if (ExecEnv::GetInstance()->group_commit_mgr()->debug_future.wait_for(
                         std ::chrono ::seconds(60)) == std ::future_status ::ready) {
@@ -298,8 +331,97 @@ Status GroupCommitBlockSinkOperatorX::prepare(RuntimeState* state) {
         LOG(WARNING) << "unknown destination tuple descriptor, id=" << _tuple_desc_id;
         return Status::InternalError("unknown destination tuple descriptor");
     }
+    RETURN_IF_ERROR(_init_ann_validation());
     RETURN_IF_ERROR(VExpr::prepare(_output_vexpr_ctxs, state, _row_desc));
     return VExpr::open(_output_vexpr_ctxs, state);
+}
+
+Status GroupCommitBlockSinkOperatorX::_init_ann_validation() {
+    _ann_columns.clear();
+    for (const auto* schema : _schema->indexes()) {
+        for (const auto* index : schema->indexes) {
+            // Only ANN imposes a fixed array dimension on an otherwise valid ARRAY column.
+            if (!index->is_ann_index()) {
+                continue;
+            }
+            const auto& properties = index->properties();
+            auto it = properties.find("dim");
+            // FE must supply the dimension; a BE fallback could validate against the wrong size.
+            if (it == properties.end()) {
+                return Status::InvalidArgument("Missing dim property for ANN index: {}",
+                                               index->index_name());
+            }
+            // Match AnnIndexColumnWriter's parsing, including dimensions like "+3".
+            const int dim = std::stoi(it->second);
+            // A non-positive dimension or multiple indexed columns cannot describe an ANN vector.
+            if (dim <= 0 || index->col_unique_ids().size() != 1) {
+                return Status::InvalidArgument("Invalid ANN index metadata: {}",
+                                               index->index_name());
+            }
+            bool found = false;
+            for (const auto* column : schema->columns) {
+                // Column IDs belong to the materialized index; resolve its name in the output tuple.
+                if (column->unique_id() != index->col_unique_ids()[0]) {
+                    continue;
+                }
+                const auto& slots = _output_tuple_desc->slots();
+                for (size_t position = 0; position < slots.size(); ++position) {
+                    // The converted block is ordered by destination slots, not index column IDs.
+                    if (slots[position]->col_name_lower_case() == column->name_lower_case()) {
+                        _ann_columns.push_back({position, cast_set<size_t>(dim), column->name()});
+                        found = true;
+                        break;
+                    }
+                }
+                break;
+            }
+            // A missing indexed column cannot safely bypass validation and enter the WAL.
+            if (!found) {
+                return Status::InternalError("Cannot find column for ANN index {}",
+                                             index->index_name());
+            }
+        }
+    }
+    return Status::OK();
+}
+
+Status GroupCommitBlockSinkOperatorX::_validate_ann_vectors(const Block& block) const {
+    for (const auto& ann : _ann_columns) {
+        auto column = block.get_by_position(ann.position).column->convert_to_full_column_if_const();
+        const auto& array = assert_cast<const ColumnArray&>(*remove_nullable(column));
+        const auto* nullable_items = check_and_get_column<ColumnNullable>(array.get_data());
+        for (size_t row = 0; row < block.rows(); ++row) {
+            const auto dimension = array.size_at(row);
+            // A bad dimension would abort the shared background transaction after async success.
+            // Fail this request before enqueue/WAL, even if max_filter_ratio would allow filtering.
+            // Reject empty arrays before acknowledging the WAL, rather than failing only
+            // in the background index writer. Keep the flag enabled after accepting such data.
+            if (dimension == 0 && !config::enable_ann_index_empty_array) {
+                return Status::InvalidArgument(
+                        "Empty arrays in ANN-indexed columns require "
+                        "enable_ann_index_empty_array=true. "
+                        "Writing them prevents downgrade to versions without sparse ANN support. "
+                        "Column: {}, row: {}",
+                        ann.name, row);
+            }
+            if (dimension != 0 && dimension != ann.dimension) {
+                return Status::InvalidArgument(
+                        "Ann index expect array with {} dim, got {}. Column: {}, row: {}",
+                        ann.dimension, dimension, ann.name, row);
+            }
+            // Reject [1, NULL, 3] before async success; the direct-load writer would otherwise
+            // fail the shared transaction after this request had already entered the WAL.
+            if (nullable_items != nullptr && dimension != 0) {
+                const auto start = array.offset_at(cast_set<ssize_t>(row));
+                if (nullable_items->has_null(start, start + dimension)) {
+                    return Status::InvalidArgument(
+                            "Ann index does not support NULL elements. Column: {}, row: {}",
+                            ann.name, row);
+                }
+            }
+        }
+    }
+    return Status::OK();
 }
 
 Status GroupCommitBlockSinkOperatorX::sink_impl(RuntimeState* state, Block* input_block, bool eos) {
@@ -333,8 +455,9 @@ Status GroupCommitBlockSinkOperatorX::sink_impl(RuntimeState* state, Block* inpu
                 RETURN_IF_ERROR(local_state._add_blocks(state, true));
             }
             local_state._remove_estimated_wal_bytes();
-            [[maybe_unused]] auto st = local_state._load_block_queue->remove_load_id(_load_id);
-            local_state._load_id_removed = true;
+            if (!local_state._load_id_removed) {
+                RETURN_IF_ERROR(local_state._finish_load(_load_id));
+            }
         }
         return Status::OK();
     };
@@ -409,6 +532,9 @@ Status GroupCommitBlockSinkOperatorX::sink_impl(RuntimeState* state, Block* inpu
                                                rows_to_keep.data() + rows_to_keep.size()));
             block->swap(res_block.to_block());
         }
+        // Check retained rows before buffering/enqueueing: async success only guarantees WAL storage,
+        // and an invalid vector discovered by the segment writer cannot be repaired by WAL replay.
+        RETURN_IF_ERROR(_validate_ann_vectors(*block));
         // add block into block queue
         RETURN_IF_ERROR(local_state._add_block(state, block));
     }

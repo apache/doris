@@ -52,6 +52,7 @@
 #include "exec/common/variant_util.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "io/fs/file_writer.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/indexed_column_writer.h"
 #include "storage/iterator/olap_data_convertor.h"
@@ -1359,6 +1360,11 @@ Status VariantV1ColumnWriter::init() {
                 _opts, _tablet_column, _nested_group_provider.get(), &_statistics);
         return _streaming_compaction_writer->init();
     }
+    if (_tablet_column->executes_as_variant_v2()) {
+        return Status::InternalError(
+                "VARIANT column {} of serialize type V2 requires the Variant V2 writer",
+                _tablet_column->name());
+    }
     DCHECK(_tablet_column->variant_max_subcolumns_count() >= 0)
             << "max subcolumns count is: " << _tablet_column->variant_max_subcolumns_count();
     int count = _tablet_column->variant_max_subcolumns_count();
@@ -1513,10 +1519,43 @@ Status VariantV1ColumnWriter::_process_regular_doc_value_staging(ColumnVariant* 
     RETURN_IF_ERROR(execute_doc_write_pipeline(
             *ptr, num_rows, 0 /* materialize selected paths regardless of row count */, column_id,
             [this, num_rows, converter](SubcolumnWriteEntry& entry, int& materialized_column_id) {
-                return write_materialized_subcolumn(*_tablet_column, entry.path, *entry.subcolumn,
-                                                    num_rows, converter, materialized_column_id,
-                                                    _opts, &_subcolumns_indexes, &_subcolumn_opts,
-                                                    &_subcolumn_writers, entry.rowids);
+                const size_t writer_count = _subcolumn_writers.size();
+                RETURN_IF_ERROR(write_materialized_subcolumn(
+                        *_tablet_column, entry.path, *entry.subcolumn, num_rows, converter,
+                        materialized_column_id, _opts, &_subcolumns_indexes, &_subcolumn_opts,
+                        &_subcolumn_writers, entry.rowids));
+                if (_subcolumn_writers.size() == writer_count) {
+                    return Status::OK();
+                }
+
+                auto* writer = _subcolumn_writers.back().get();
+                const auto& opts = _subcolumn_opts.back();
+                RETURN_IF_ERROR(finish_and_write_column_writer(writer));
+                _materialized_raw_data_bytes += writer->get_raw_data_bytes();
+                _materialized_uncompressed_data_bytes +=
+                        writer->get_total_uncompressed_data_pages_bytes();
+                _materialized_compressed_data_bytes +=
+                        writer->get_total_compressed_data_pages_bytes();
+                const uint64_t index_start = _opts.file_writer->bytes_appended();
+                RETURN_IF_ERROR(writer->write_ordinal_index());
+                if (opts.need_zone_map) {
+                    RETURN_IF_ERROR(writer->write_zone_map());
+                }
+                if (opts.need_bloom_filter) {
+                    RETURN_IF_ERROR(writer->write_bloom_filter_index());
+                }
+                if (_opts.inline_index_bytes != nullptr) {
+                    *_opts.inline_index_bytes += _opts.file_writer->bytes_appended() - index_start;
+                }
+                if (opts.need_inverted_index) {
+                    RETURN_IF_ERROR(writer->write_inverted_index());
+                }
+                // Release the child before opening the next path. The segment keeps the
+                // finalized inverted-index files for packing and writes the footer later.
+                _subcolumn_writers.pop_back();
+                _subcolumn_opts.pop_back();
+                _subcolumns_indexes.pop_back();
+                return Status::OK();
             },
             [this, ptr, num_rows, converter, &plan](int& binary_column_id) {
                 if (!variant_util::should_write_variant_binary_columns(*_tablet_column)) {
@@ -1967,7 +2006,15 @@ uint64_t VariantColumnWriterImpl::estimate_buffer_size() {
 
 uint64_t VariantV1ColumnWriter::get_total_data_pages_bytes(
         ColumnWriter::DataBytesGetter getter) const {
-    uint64_t size = 0;
+    uint64_t size;
+    if (getter == &ColumnWriter::get_raw_data_bytes) {
+        size = _materialized_raw_data_bytes;
+    } else if (getter == &ColumnWriter::get_total_uncompressed_data_pages_bytes) {
+        size = _materialized_uncompressed_data_bytes;
+    } else {
+        DCHECK(getter == &ColumnWriter::get_total_compressed_data_pages_bytes);
+        size = _materialized_compressed_data_bytes;
+    }
     if (_root_writer != nullptr) {
         size += std::invoke(getter, _root_writer.get());
     }
@@ -2296,12 +2343,25 @@ Status VariantSubcolumnWriter::finalize() {
                                                                       true /* is_nullable */);
         } else {
             flush_type = storage_type != nullptr ? storage_type : merged_type;
+            UInt32 precision = 0;
             for (auto& chunk : _chunks) {
                 if (chunk.builder->non_null_rows() == 0) {
                     continue;
                 }
                 RETURN_IF_ERROR(chunk.builder->convert_to(flush_type));
                 non_null_value_size += chunk.builder->rowids().size();
+                if (!storage_type) {
+                    precision = std::max(precision,
+                                         variant_decimal_precision(*chunk.builder->column()));
+                }
+            }
+            if (precision) {
+                flush_type = with_variant_decimal_precision(flush_type, precision);
+                for (auto& chunk : _chunks) {
+                    if (chunk.builder->non_null_rows()) {
+                        RETURN_IF_ERROR(chunk.builder->convert_to(flush_type, false));
+                    }
+                }
             }
         }
     }
@@ -2420,6 +2480,12 @@ Status VariantDocCompactWriter::_initialize_v2_shredder() {
     RETURN_IF_ERROR(variant_writer_helpers::make_variant_shredder_options(
             *_opts.rowset_ctx->tablet_schema, parent_column, VariantShredderPhysicalLayout::DOC,
             &options));
+    // Doc value columns are only in a compaction output schema, which chose the dynamic paths that
+    // the column extracts for all its doc buckets.
+    const auto* path_set_info =
+            _opts.rowset_ctx->tablet_schema->try_path_set_info(parent_column.unique_id());
+    DORIS_CHECK(path_set_info != nullptr);
+    options.compaction_extracted_paths = &path_set_info->sub_path_set;
     _v2_shredder = std::make_unique<VariantShredder>(std::move(options));
     return Status::OK();
 }

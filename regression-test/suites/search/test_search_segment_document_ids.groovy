@@ -17,6 +17,9 @@
 
 // Force multiple CLucene partitions while keeping query bitmaps in the segment document domain.
 suite("test_search_segment_document_ids", "p0,nonConcurrent") {
+    // V1 casts the Variant(0) of parse_to_variant only to a count of 0, which extracts every path; V2
+    // keeps the paths of a count of 0 in the sparse column
+    def maxSubcolumnsCount = getFeConfig("enable_variant_v2").toBoolean() ? 2048 : 0
     sql "SET debug_variant_enable_doc_mode = false"
     sql "SET debug_variant_doc_materialization_min_rows = 0"
     setBeConfigTemporary([inverted_index_max_buffered_docs: "2"]) {
@@ -27,7 +30,7 @@ suite("test_search_segment_document_ids", "p0,nonConcurrent") {
                     id INT NOT NULL,
                     title STRING,
                     body STRING,
-                    props VARIANT<PROPERTIES("variant_max_subcolumns_count"="0")>,
+                    props VARIANT<PROPERTIES("variant_max_subcolumns_count" = "${maxSubcolumnsCount}")>,
                     INDEX idx_title(title) USING INVERTED PROPERTIES(
                         "parser"="unicode", "support_phrase"="true"),
                     INDEX idx_body(body) USING INVERTED PROPERTIES(

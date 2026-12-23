@@ -161,6 +161,10 @@ public:
 
     ~ColumnReader() override;
 
+    // Checks this reader and its owned readers without changing their local status.
+    // Does not perform IO. Call without holding the column-reader cache mutex.
+    virtual Status healthy_status() const;
+
     // create a new column iterator. Client should delete returned iterator
     virtual Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
                                 const StorageReadOptions*);
@@ -227,6 +231,9 @@ public:
 
     uint64_t num_rows() const { return _num_rows; }
 
+    // Physical metadata hint, set before cache publication; synthetic/default readers keep zero.
+    uint64_t raw_data_bytes() const { return _raw_data_bytes; }
+
     void set_dict_encoding_type(DictEncodingType type) {
         static_cast<void>(_set_dict_encoding_type_once.call([&] {
             _dict_encoding_type = type;
@@ -256,6 +263,28 @@ private:
     ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta, uint64_t num_rows,
                  io::FileReaderSPtr file_reader);
     Status init(const ColumnMetaPB* meta);
+
+    // Only wrap initialization of cached state. Iterator-local read failures
+    // must not poison this reader. Preserve exceptions after recording them.
+    template <typename Fn>
+    Status _load_with_health_check(Fn&& load) {
+        try {
+            auto status = load();
+            _healthy_status.update(status);
+            return status;
+        } catch (const doris::Exception& e) {
+            _healthy_status.update(e.to_status());
+            throw;
+        } catch (const std::exception& e) {
+            _healthy_status.update(Status::InternalError(
+                    "Exception while initializing cached column reader: {}", e.what()));
+            throw;
+        } catch (...) {
+            _healthy_status.update(Status::InternalError(
+                    "Unknown exception while initializing cached column reader"));
+            throw;
+        }
+    }
 
     [[nodiscard]] Status _load_zone_map_index(bool use_page_cache, bool kept_in_memory,
                                               const ColumnIteratorOptions& iter_opts);
@@ -289,7 +318,9 @@ private:
     CompressionTypePB _meta_compression;
 
     ColumnReaderOptions _opts;
+    AtomicStatus _healthy_status;
     uint64_t _num_rows;
+    uint64_t _raw_data_bytes {0};
 
     io::FileReaderSPtr _file_reader;
 
@@ -534,7 +565,11 @@ protected:
     // Normalize the wire encoding, strip this iterator's column name, and explicitly partition
     // paths consumed by this iterator from paths that must be routed to descendants. This helper is
     // intentionally side-effect free; callers apply DATA/predicate read requirements explicitly.
-    Result<AccessPathSplit> _split_access_paths(TColumnAccessPaths access_paths) const;
+    // owns_offset_meta tells whether this iterator has current-level offsets. When it does not
+    // (Struct), a legacy OFFSET tail is a data field named "offset" and stays a descendant path,
+    // and a typed META OFFSET request is an FE/BE contract violation.
+    Result<AccessPathSplit> _split_access_paths(TColumnAccessPaths access_paths,
+                                                bool owns_offset_meta) const;
     ColumnIteratorOptions _opts;
 
     ReadRequirement _read_requirement {ReadRequirement::NORMAL};

@@ -55,6 +55,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
@@ -1041,10 +1042,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_CHECK_RELATIVE_DISTANCE = "hnsw_check_relative_distance";
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
-            "ann_index_candidate_rows_threshold";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
-            "ann_index_candidate_rows_percent_threshold";
+    public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
+    public static final String ANN_INDEX_MAX_DISTANCE_COMPUTATIONS =
+            "ann_index_max_distance_computations";
 
     public static final String DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT = "debug_variant_max_subcolumns_count";
 
@@ -1053,7 +1053,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
                                                             "debug_variant_max_sparse_column_statistics_size";
-    public static final String DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT = "debug_variant_sparse_hash_shard_count";
 
     public static final String DEBUG_VARIANT_ENABLE_DOC_MODE = "debug_variant_enable_doc_mode";
 
@@ -1113,7 +1112,7 @@ public class SessionVariable implements Serializable, Writable {
             description = {"启用解耦 Runtime Filter：允许 RF 的生产者和条件来源分属不同 join 节点",
                     "Enable decoupled runtime filter: allow RF producer and predicate source "
                     + "to be on different join nodes"})
-    public boolean enableDecoupledRuntimeFilter = true;
+    public boolean enableDecoupledRuntimeFilter = false;
 
     @VariableMgr.VarAttr(name = DECOUPLED_RF_NDV_RATIO_THRESHOLD,
             description = {"解耦 RF 的 NDV 比值阈值。当 probe_ndv/build_ndv < 该值时，"
@@ -1385,7 +1384,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = SQL_SELECT_LIMIT, needForward = true, affectQueryResultInExecution = true)
     private long sqlSelectLimit = Long.MAX_VALUE;
 
-    // this is used to make c3p0 library happy
+    // Maximum incoming MySQL logical packet and prepared-statement long-data size, in bytes.
     @VariableMgr.VarAttr(name = MAX_ALLOWED_PACKET)
     public int maxAllowedPacket = 16777216;
 
@@ -1846,8 +1845,9 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = ENABLE_REWRITE_ELEMENT_AT_TO_SLOT, fuzzy = true)
     private boolean enableRewriteElementAtToSlot = true;
 
-    @VariableMgr.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, description = { "强制指定 SortNode 的排序算法",
-            "Force the sort algorithm of SortNode to be specified" })
+    @VariableMgr.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, stringCase = VariableMgr.StringCase.LOWER,
+            description = {"强制指定 SortNode 的排序算法",
+                    "Force the sort algorithm of SortNode to be specified"})
     public String forceSortAlgorithm = "";
 
     @VariableMgr.VarAttr(name = FULL_SORT_MAX_BUFFERED_BYTES, needForward = true,
@@ -1913,7 +1913,8 @@ public class SessionVariable implements Serializable, Writable {
                     "set the number of sort phases 1 or 2. if set other value, let cbo decide the sort type"})
     public int sortPhaseNum = 0;
 
-    @VariableMgr.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true)
+    @VariableMgr.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true,
+            stringCase = VariableMgr.StringCase.LOWER)
     private String hiveTextCompression = "plain";
 
     @VariableMgr.VarAttr(name = READ_CSV_EMPTY_LINE_AS_NULL, needForward = true,
@@ -2092,7 +2093,8 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = RETURN_OBJECT_DATA_AS_BINARY, affectQueryResultInExecution = true)
     private boolean returnObjectDataAsBinary = false;
 
-    @VariableMgr.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true)
+    @VariableMgr.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true,
+            stringCase = VariableMgr.StringCase.UPPER)
     private String blockEncryptionMode = "";
 
     @VariableMgr.VarAttr(name = ENABLE_PROJECTION)
@@ -2487,10 +2489,11 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableFileCacheIoAdaptor = true;
 
     // Specify base path for file cache, or chose a random path.
-    @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, description = {
-            "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
-            "Specify the storage path of the block file cache on BE, default 'random', "
-                    + "and randomly select the storage path configured by BE."})
+    @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
+            description = {
+                    "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
+                    "Specify the storage path of the block file cache on BE, default 'random', "
+                            + "and randomly select the storage path configured by BE."})
     public String fileCacheBasePath = "random";
 
     // Whether enable query with inverted index.
@@ -2978,7 +2981,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = LOAD_STREAM_PER_NODE)
     public int loadStreamPerNode = 2;
 
-    @VariableMgr.VarAttr(name = GROUP_COMMIT, needForward = true)
+    @VariableMgr.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VariableMgr.StringCase.LOWER)
     public String groupCommit = "off_mode";
 
     @VariableMgr.VarAttr(name = ENABLE_PREPARED_STMT_AUDIT_LOG, needForward = true)
@@ -3015,6 +3018,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean invertedIndexCompatibleRead = false;
 
     @VariableMgr.VarAttr(name = SQL_DIALECT, needForward = true, checker = "checkSqlDialect",
+            stringCase = VariableMgr.StringCase.LOWER,
             description = {"解析 sql 使用的方言", "The dialect used to parse sql."},
             affectQueryResultInPlan = true
     )
@@ -3026,9 +3030,10 @@ public class SessionVariable implements Serializable, Writable {
     public boolean retryOriginSqlOnConvertFail = false;
 
     @VariableMgr.VarAttr(name = SERDE_DIALECT, needForward = true, checker = "checkSerdeDialect",
+            stringCase = VariableMgr.StringCase.LOWER,
             description = {"返回给 MySQL 客户端时各数据类型的输出格式方言",
                     "The output format dialect of each data type returned to the MySQL client."},
-            options = {"doris", "presto", "trino"},
+            options = {"doris", "presto", "trino", "hive"},
             affectQueryResultInPlan = true, affectQueryResultInExecution = true
     )
     public String serdeDialect = "doris";
@@ -3157,6 +3162,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableMaterializedViewRewrite = true;
 
     @VariableMgr.VarAttr(name = PRE_MATERIALIZED_VIEW_REWRITE_STRATEGY, needForward = true, fuzzy = true,
+            stringCase = VariableMgr.StringCase.UPPER,
             description = {"在 RBO 阶段基于结构信息的物化视图透明改写的策略，FORCE_IN_RBO：强制在 RBO 阶段透明改写，"
                     + "TRY_IN_RBO：如果在 NEED_PRE_REWRITE_RULE_TYPES 中的规则改写成功了，那么就会尝试在 RBO 阶段透明改写"
                     + "NOT_IN_RBO：不尝试在 RBO 阶段改写，只在 CBO 阶段改写",
@@ -3345,17 +3351,21 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = {"限制用户的单个查询能使用的 FILE_CACHE 比例 "
-                    + "（用户设置，取值范围 1 到 Config.file_cache_query_limit_max_percent）。",
+                    + "（-1 表示沿用 Config.file_cache_query_limit_max_percent，其他取值范围为 1 到 "
+                    + "Config.file_cache_query_limit_max_percent）。",
                     "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent)."})
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent)."})
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
@@ -3451,7 +3461,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_SEGMENT_CACHE = "enable_segment_cache";
 
     public Set<String> getIgnoreShapePlanNodes() {
-        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*")).collect(ImmutableSet.toImmutableSet());
+        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*"))
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
     }
 
     public void setIgnoreShapePlanNodes(String ignoreShapePlanNodes) {
@@ -3482,7 +3493,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setDetailShapePlanNodes(String detailShapePlanNodes) {
         this.detailShapePlanNodesSet = Arrays.stream(detailShapePlanNodes.split(",[\\s]*"))
-                .collect(ImmutableSet.toImmutableSet());
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
         this.detailShapePlanNodes = detailShapePlanNodes;
     }
 
@@ -3787,6 +3798,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean skipCheckingAcidVersionFile = false;
 
     @VariableMgr.VarAttr(name = ENABLE_SQL_CONVERTOR_FEATURES, needForward = true,
+            stringCase = VariableMgr.StringCase.LOWER,
             checker = "checkSqlConvertorFeatures",
             description = {
                     "开启 SQL 转换器的指定功能。多个功能使用逗号分隔",
@@ -3869,7 +3881,7 @@ public class SessionVariable implements Serializable, Writable {
     })
     public boolean enableAddIndexForNewData = false;
 
-    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true,
+    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true, checker = "checkHnswEfSearch",
             description = {"HNSW 索引的 EF 搜索参数，控制搜索的精度和速度",
                     "HNSW index EF search parameter, controls the precision and speed of the search"})
     public int hnswEFSearch = 32;
@@ -3885,39 +3897,30 @@ public class SessionVariable implements Serializable, Writable {
     public boolean hnswBoundedQueue = true;
 
     @VariableMgr.VarAttr(name = IVF_NPROBE, needForward = true,
-            description = {"IVF 索引的 nprobe 参数，控制搜索时访问的聚类数量",
-                    "IVF index nprobe parameter, controls the number of clusters to search"})
-    public int ivfNprobe = 32;
+            checker = "checkIvfNprobe",
+            description = {"IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it",
+                    "IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it"})
+    public int ivfNprobe = -1;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsThreshold",
-            description = {"Skip ANN index when candidate rows before ANN search are less "
-                    + "than this threshold. 0 disables the absolute row threshold",
-                    "Skip ANN index when candidate rows before ANN search are less "
-                            + "than this threshold. 0 disables the absolute row threshold"})
-    public long annIndexCandidateRowsThreshold = 0;
+    @VariableMgr.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
+            checker = "checkIvfNprobeRatio",
+            description = {"Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list.",
+                    "Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list."})
+    public double ivfNprobeRatio = 0.05;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsPercentThreshold",
-            description = {"Skip ANN index when candidate row ratio before ANN search is less "
-                    + "than this threshold",
-                    "Skip ANN index when candidate row ratio before ANN search is less "
-                            + "than this threshold"})
-    public double annIndexCandidateRowsPercentThreshold = 0.3;
+    @VariableMgr.VarAttr(name = ANN_INDEX_MAX_DISTANCE_COMPUTATIONS, needForward = true,
+            checker = "checkAnnIndexMaxDistanceComputations",
+            description = {"当一个 Segment 内的候选行数与向量维度的乘积不超过该值时，使用精确计算。设为 0 禁用此回退。",
+                    "Use exact vector evaluation when candidate rows times vector dimension "
+                            + "in a segment is at most this value. 0 disables this fallback."})
+    public long annIndexMaxDistanceComputations = 2_048_000L;
 
-    public void checkAnnIndexCandidateRowsThreshold(String value) {
-        long threshold = Long.parseLong(value);
-        if (threshold < 0) {
+    public void checkAnnIndexMaxDistanceComputations(String value) {
+        if (Long.parseLong(value) < 0) {
             throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_THRESHOLD + " should be greater than or equal to 0");
-        }
-    }
-
-    public void checkAnnIndexCandidateRowsPercentThreshold(String value) {
-        double threshold = Double.parseDouble(value);
-        if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0 || threshold > 1) {
-            throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD + " should be between 0 and 1");
+                    ANN_INDEX_MAX_DISTANCE_COMPUTATIONS + " should be greater than or equal to 0");
         }
     }
 
@@ -3957,15 +3960,6 @@ public class SessionVariable implements Serializable, Writable {
             description = "Whether to fall back to RE2 when Hyperscan cannot compile a regular expression")
     public boolean enableHyperscanFallback = true;
 
-    @VariableMgr.VarAttr(
-            name = DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
-            flag = VariableMgr.INVISIBLE,
-            needForward = true,
-            checker = "checkDefaultVariantSettable",
-            fuzzy = true
-    )
-    public int defaultVariantSparseHashShardCount = 0;
-
     @VariableMgr.VarAttr(name = CLOUD_PARTITIONS_TABLE_USE_CACHED_VISIBLE_VERSION, needForward = false,
             description = {"partitions系统表的visible_version列在cloud模式是否使用cached",
                     "Whether cache is used for the visible_version column"
@@ -3991,6 +3985,7 @@ public class SessionVariable implements Serializable, Writable {
     )
     public long defaultVariantDocMaterializationMinRows = 0L;
 
+    // the shard count with and without doc mode
     @VariableMgr.VarAttr(
             name = DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
             flag = VariableMgr.INVISIBLE,
@@ -3998,7 +3993,7 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkDefaultVariantSettable",
             fuzzy = true
     )
-    public int defaultVariantDocHashShardCount = 64;
+    public int defaultVariantDocHashShardCount = 0;
 
     @VariableMgr.VarAttr(
             name = DEBUG_VARIANT_ENABLE_NESTED_GROUP,
@@ -4085,19 +4080,14 @@ public class SessionVariable implements Serializable, Writable {
         int maxBytes = 10 * 1024 * 1024;
         this.exchangeMultiBlocksByteSize = minBytes + (int) (random.nextDouble() * (maxBytes - minBytes));
         this.defaultVariantMaxSubcolumnsCount = random.nextInt(10);
-        this.defaultVariantSparseHashShardCount = random.nextInt(5) + 1;
+        this.defaultVariantDocHashShardCount = random.nextInt(5) + 1;
         this.useV3StorageFormat = random.nextBoolean();
         this.defaultVariantEnableDocMode = random.nextBoolean();
-        this.defaultVariantDocHashShardCount = random.nextInt(5);
         boolean zeroOrOne = random.nextBoolean();
+        // the row threshold applies with and without doc mode
         this.defaultVariantDocMaterializationMinRows = zeroOrOne ? 0 : random.nextInt(20);
-        if (this.defaultVariantEnableDocMode) {
-            this.defaultVariantMaxSubcolumnsCount = 0;
-            this.defaultEnableTypedPathsToSparse = false;
-        } else {
-            this.defaultVariantDocMaterializationMinRows = 0L;
-            this.defaultVariantDocHashShardCount = 0;
-        }
+        // Deprecated and ignored on newly created V2 columns; dedicated suites enable it explicitly.
+        this.defaultEnableTypedPathsToSparse = false;
         int randomInt = random.nextInt(4);
         if (randomInt % 2 == 0) {
             this.rewriteOrToInPredicateThreshold = 100000;
@@ -4346,7 +4336,11 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setBlockEncryptionMode(String blockEncryptionMode) {
-        this.blockEncryptionMode = blockEncryptionMode;
+        this.blockEncryptionMode = blockEncryptionMode == null ? null : blockEncryptionMode.toUpperCase(Locale.ROOT);
+    }
+
+    public void setGroupCommit(String groupCommit) {
+        this.groupCommit = groupCommit == null ? null : groupCommit.toLowerCase(Locale.ROOT);
     }
 
     public void setRewriteOrToInPredicateThreshold(int threshold) {
@@ -5332,7 +5326,7 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setSqlDialect(String sqlDialect) {
-        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase();
+        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -5832,7 +5826,12 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setFileCacheBasePath(String basePath) {
-        this.fileCacheBasePath = basePath;
+        // "random" is a keyword compared case-insensitively; any other value is a directory path whose case matters.
+        if (basePath != null && basePath.equalsIgnoreCase("random")) {
+            this.fileCacheBasePath = "random";
+        } else {
+            this.fileCacheBasePath = basePath;
+        }
     }
 
     public boolean isEnableInvertedIndexQuery() {
@@ -6142,8 +6141,8 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswCheckRelativeDistance(hnswCheckRelativeDistance);
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
-        tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
-        tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
+        tResult.setIvfNprobeRatio(ivfNprobeRatio);
+        tResult.setAnnIndexMaxDistanceComputations(annIndexMaxDistanceComputations);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
         tResult.setEnableHyperscanFallback(enableHyperscanFallback);
@@ -6243,7 +6242,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, root.get(attr.name()));
                         break;
                     case "String":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, VariableMgr.normalizeString(attr.stringCase(),
+                                (String) root.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6298,7 +6298,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, Double.valueOf(sessionVarMap.get(attr.name())));
                         break;
                     case "String":
-                        field.set(this, sessionVarMap.get(attr.name()));
+                        field.set(this, VariableMgr.normalizeString(attr.stringCase(),
+                                sessionVarMap.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6434,7 +6435,7 @@ public class SessionVariable implements Serializable, Writable {
             if (innerParts.length != 2) {
                 continue;
             }
-            if (innerParts[0].equals("trace_id")) {
+            if (innerParts[0].equalsIgnoreCase("trace_id")) {
                 return innerParts[1];
             }
         }
@@ -6534,15 +6535,16 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public String hiveTextCompression() {
-        if (hiveTextCompression.equals("uncompressed")) {
+        if ("uncompressed".equalsIgnoreCase(hiveTextCompression)) {
             // This is for compatibility.
             return "plain";
         }
-        return hiveTextCompression;
+        return VariableMgr.normalizeString(VariableMgr.StringCase.LOWER, hiveTextCompression);
     }
 
     public void setHiveTextCompression(String hiveTextCompression) {
-        this.hiveTextCompression = hiveTextCompression;
+        this.hiveTextCompression = hiveTextCompression == null
+                ? null : hiveTextCompression.toLowerCase(Locale.ROOT);
     }
 
     public boolean enableSyncRuntimeFilterSize() {
@@ -6797,7 +6799,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setPreMaterializedViewRewriteStrategy(String preMaterializedViewRewriteStrategy) {
-        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy;
+        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy == null
+                ? null : preMaterializedViewRewriteStrategy.toUpperCase(Locale.ROOT);
     }
 
     public boolean isEnableDmlMaterializedViewRewrite() {
@@ -6938,7 +6941,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public TSerdeDialect getSerdeDialect() {
-        switch (serdeDialect) {
+        String normalized = serdeDialect == null ? "" : serdeDialect.toLowerCase(Locale.ROOT);
+        switch (normalized) {
             case "doris":
                 return TSerdeDialect.DORIS;
             case "presto":
@@ -7080,6 +7084,34 @@ public class SessionVariable implements Serializable, Writable {
         }
     }
 
+    public void checkHnswEfSearch(String efSearch) {
+        int value = Integer.valueOf(efSearch);
+        if (value < 1) {
+            throw new UnsupportedOperationException(
+                    "hnsw_ef_search must be >= 1, got: " + efSearch);
+        }
+    }
+
+    public void checkIvfNprobe(String nprobe) {
+        int value = Integer.valueOf(nprobe);
+        if (value != -1 && value < 1) {
+            throw new UnsupportedOperationException(
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
+        }
+    }
+
+    public void checkIvfNprobeRatio(String ratio) {
+        double value;
+        try {
+            value = Double.parseDouble(ratio);
+        } catch (NumberFormatException e) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be a number in [0, 1], got: " + ratio);
+        }
+        if (!(value >= 0.0 && value <= 1.0)) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be in [0, 1], got: " + ratio);
+        }
+    }
+
     public boolean getDefaultEnableTypedPathsToSparse() {
         return defaultEnableTypedPathsToSparse;
     }
@@ -7090,10 +7122,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public int getDefaultVariantMaxSparseColumnStatisticsSize() {
         return defaultVariantMaxSparseColumnStatisticsSize;
-    }
-
-    public int getDefaultVariantSparseHashShardCount() {
-        return defaultVariantSparseHashShardCount;
     }
 
     public boolean getCloudPartitionsTableUseCachedVisibleVersion() {

@@ -42,6 +42,7 @@ import org.apache.doris.persist.meta.MetaReader;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeService;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -66,6 +67,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.lang.management.ManagementFactory;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -138,17 +141,22 @@ public class DorisFE {
 
         CommandLineOptions cmdLineOpts = parseArgs(args);
 
-        try {
+        try (ServerSocket rpcListener = options.useEphemeralRpcPort ? new ServerSocket() : null) {
             // init config
             Config config = new Config();
             config.init(dorisHomeDir + "/conf/fe.conf");
             // Must init custom config after init config, separately.
             // Because the path of custom config file is defined in fe.conf
             config.initCustom(Config.custom_config_dir + "/fe_custom.conf");
+            Config.validateStatisticsScannerConcurrency();
             // inverted_index_storage_format's runtime callback is not invoked while parsing
             // fe.conf/fe_custom.conf, so validate the loaded value here after both files are loaded
             // and merged, to reject a "V1" left over in the config files at startup.
             InvertedIndexStorageFormatValidator.rejectStartupV1(Config.inverted_index_storage_format);
+            // Loading the config files does not run the callbacks that reject what query_audit_always_on does not
+            // allow either, so such values are corrected here, before logging and the audit pipeline start with
+            // them. They are logged once logging is up.
+            List<QueryAuditPolicy.StartupOverride> queryAuditOverrides = QueryAuditPolicy.applyStartupOverrides();
 
             LdapConfig ldapConfig = new LdapConfig();
             if (new File(dorisHomeDir + "/conf/ldap.conf").exists()) {
@@ -168,6 +176,7 @@ public class DorisFE {
                 Log4jConfig.foreground = true;
             }
             Log4jConfig.initLogging(dorisHomeDir + "/conf/");
+            QueryAuditPolicy.logStartup(queryAuditOverrides);
             // Add shutdown hook for graceful exit
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 LOG.info("Received shutdown signal, starting graceful shutdown...");
@@ -219,8 +228,7 @@ public class DorisFE {
 
             FrontendOptions.init();
 
-            // check all port
-            checkAllPorts();
+            checkAllPorts(options);
 
             if (Config.enable_bdbje_debug_mode) {
                 // Start in BDB Debug mode
@@ -244,9 +252,18 @@ public class DorisFE {
                 }
                 Env.getCurrentEnv().setClusterSnapshotFile(clusterSnapshotPath);
             }
+            if (rpcListener != null) {
+                rpcListener.setReuseAddress(true);
+                rpcListener.bind(new InetSocketAddress(FrontendOptions.isBindIPV6() ? "::0" : "0.0.0.0", 0),
+                        Config.thrift_backlog_num);
+                // Env.initialize() advertises this port to the backends.
+                Config.rpc_port = rpcListener.getLocalPort();
+            }
+
             // init catalog and wait it be ready
             Env.getCurrentEnv().initialize(args);
             Env.getCurrentEnv().waitForReady();
+            Env.getCurrentEnv().logBootstrapAuthenticationState();
 
             if (Config.enable_file_cache_admission_control) {
                 FileCacheAdmissionManager.getInstance().loadOnStartup();
@@ -256,7 +273,9 @@ public class DorisFE {
             // 1. HttpServer for HTTP Server
             // 2. FE thrift server starter
             // 3. QeService for MySQL Server
-            thriftServerStarter = FeServerStarterFactory.createThriftServerStarter(Config.rpc_port);
+            thriftServerStarter = rpcListener == null
+                    ? FeServerStarterFactory.createThriftServerStarter(Config.rpc_port)
+                    : FeServerStarterFactory.createThriftServerStarter(rpcListener);
             thriftServerStarter.start();
 
             if (options.enableHttpServer) {
@@ -307,33 +326,36 @@ public class DorisFE {
         }
     }
 
-    private static void checkAllPorts() throws IOException {
+    static void checkAllPorts(StartupOptions options) throws IOException {
         if (Config.enable_check_compatibility_mode) {
             // The compatibility mode does not need to listen ports.
             return;
         }
 
-        if (!NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.edit_log_port,
-                "Edit log port", NetUtils.EDIT_LOG_PORT_SUGGESTION)) {
+        // LocalJournal writes to disk and does not open a replication listener.
+        if ("bdb".equalsIgnoreCase(Config.edit_log_type)
+                && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.edit_log_port,
+                        "Edit log port", NetUtils.EDIT_LOG_PORT_SUGGESTION)) {
             throw new IOException("port " + Config.edit_log_port + " already in use");
         }
-        if (!NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.http_port,
-                "Http port", NetUtils.HTTP_PORT_SUGGESTION)) {
+        if (options.enableHttpServer && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(),
+                Config.http_port, "Http port", NetUtils.HTTP_PORT_SUGGESTION)) {
             throw new IOException("port " + Config.http_port + " already in use");
         }
-        if (Config.enable_https && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(),
-                Config.https_port, "Https port", NetUtils.HTTPS_PORT_SUGGESTION)) {
+        if (options.enableHttpServer && Config.enable_https
+                && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.https_port,
+                        "Https port", NetUtils.HTTPS_PORT_SUGGESTION)) {
             throw new IOException("port " + Config.https_port + " already in use");
         }
-        if (!NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.query_port,
-                "Query port", NetUtils.QUERY_PORT_SUGGESTION)) {
+        if (options.enableQeService && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(),
+                Config.query_port, "Query port", NetUtils.QUERY_PORT_SUGGESTION)) {
             throw new IOException("port " + Config.query_port + " already in use");
         }
-        if (!NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.rpc_port,
-                "Rpc port", NetUtils.RPC_PORT_SUGGESTION)) {
+        if (!options.useEphemeralRpcPort && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(),
+                Config.rpc_port, "Rpc port", NetUtils.RPC_PORT_SUGGESTION)) {
             throw new IOException("port " + Config.rpc_port + " already in use");
         }
-        if (Config.arrow_flight_sql_port != -1
+        if (options.enableQeService && Config.arrow_flight_sql_port != -1
                 && !NetUtils.isPortAvailable(FrontendOptions.getLocalHostAddress(), Config.arrow_flight_sql_port,
                 "Arrow Flight SQL port", NetUtils.ARROW_FLIGHT_SQL_SUGGESTION)) {
             throw new IOException("port " + Config.arrow_flight_sql_port + " already in use");
@@ -668,6 +690,7 @@ public class DorisFE {
     }
 
     public static class StartupOptions {
+        public boolean useEphemeralRpcPort;
         public boolean enableHttpServer = true;
         public boolean enableQeService = true;
     }

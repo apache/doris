@@ -20,7 +20,6 @@ import org.codehaus.groovy.runtime.dgmimpl.arrays.LongArrayGetAtMetaMethod
 import java.util.concurrent.TimeUnit;
 import org.awaitility.Awaitility;
 
-final String ERROR_SQL_SUCCEED_MSG = "SQL should have failed but succeeded"
 final String SET_SESSION_VARIABLE_FAILED_MSG = "SQL set session variable failed"
 
 suite("test_file_cache_query_limit_config", "external_docker,hive,external_docker_hive,p0,external,nonConcurrent") {
@@ -50,32 +49,33 @@ suite("test_file_cache_query_limit_config", "external_docker,hive,external_docke
     assertFalse(fileCacheQueryLimitPercentResult.size() == 0 || Double.valueOf(fileCacheQueryLimitPercentResult[0][1]) != 100.0,
             SET_SESSION_VARIABLE_FAILED_MSG)
 
-    try {
-        sql """set file_cache_query_limit_percent = -1"""
-        assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-    } catch (Exception e) {
-        logger.info("SQL failed as expected: ${e.message}")
+    sql """set file_cache_query_limit_percent = -1"""
+    fileCacheQueryLimitPercentResult = sql """show variables like 'file_cache_query_limit_percent';"""
+    assertEquals("-1", fileCacheQueryLimitPercentResult[0][1], SET_SESSION_VARIABLE_FAILED_MSG)
+
+    sql """set file_cache_query_limit_percent = 10"""
+    sql """set file_cache_query_limit_percent = default"""
+    fileCacheQueryLimitPercentResult = sql """show variables like 'file_cache_query_limit_percent';"""
+    assertEquals("-1", fileCacheQueryLimitPercentResult[0][1], SET_SESSION_VARIABLE_FAILED_MSG)
+
+    test {
+        sql """set file_cache_query_limit_percent = -2"""
+        exception "file_cache_query_limit_percent should be -1 or between 1 and 100"
     }
 
-    try {
+    test {
         sql """set file_cache_query_limit_percent = 0"""
-        assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-    } catch (Exception e) {
-        logger.info("SQL failed as expected: ${e.message}")
+        exception "file_cache_query_limit_percent should be -1 or between 1 and 100"
     }
 
-    try {
+    test {
         sql """set file_cache_query_limit_percent = 101"""
-        assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-    } catch (Exception e) {
-        logger.info("SQL failed as expected: ${e.message}")
+        exception "file_cache_query_limit_percent should be -1 or between 1 and 100"
     }
 
-    try {
+    test {
         sql """set file_cache_query_limit_percent = 1000000"""
-        assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-    } catch (Exception e) {
-        logger.info("SQL failed as expected: ${e.message}")
+        exception "file_cache_query_limit_percent should be -1 or between 1 and 100"
     }
 
     // Set frontend configuration parameters for file_cache_query_limit_max_percent
@@ -97,25 +97,18 @@ suite("test_file_cache_query_limit_config", "external_docker,hive,external_docke
         assertFalse(fileCacheQueryLimitPercentResult.size() == 0 || Double.valueOf(fileCacheQueryLimitPercentResult[0][1]) != 20.0,
                 SET_SESSION_VARIABLE_FAILED_MSG)
 
-        try {
-            sql """set file_cache_query_limit_percent = -1"""
-            assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-        } catch (Exception e) {
-            logger.info("SQL failed as expected: ${e.message}")
-        }
+        sql """set file_cache_query_limit_percent = -1"""
+        fileCacheQueryLimitPercentResult = sql """show variables like 'file_cache_query_limit_percent';"""
+        assertEquals("-1", fileCacheQueryLimitPercentResult[0][1], SET_SESSION_VARIABLE_FAILED_MSG)
 
-        try {
+        test {
             sql """set file_cache_query_limit_percent = 0"""
-            assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-        } catch (Exception e) {
-            logger.info("SQL failed as expected: ${e.message}")
+            exception "file_cache_query_limit_percent should be -1 or between 1 and 50"
         }
 
-        try {
+        test {
             sql """set file_cache_query_limit_percent = 51"""
-            assertTrue(false, ERROR_SQL_SUCCEED_MSG)
-        } catch (Exception e) {
-            logger.info("SQL failed as expected: ${e.message}")
+            exception "file_cache_query_limit_percent should be -1 or between 1 and 50"
         }
     }
 

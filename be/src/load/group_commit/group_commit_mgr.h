@@ -22,14 +22,19 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
+#include <list>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -52,19 +57,26 @@ struct BlockData {
     size_t block_bytes;
 };
 
-class LoadBlockQueue {
+// Written before the finish dependency is signalled and read under the queue mutex.
+struct WalSyncWaiter {
+    std::shared_ptr<Dependency> finish_dep;
+    std::optional<Status> result;
+};
+
+class LoadBlockQueue : public std::enable_shared_from_this<LoadBlockQueue> {
 public:
     LoadBlockQueue(const UniqueId& load_instance_id, std::string& label, int64_t txn_id,
                    int64_t schema_version, int64_t index_size,
                    std::shared_ptr<std::atomic_size_t> all_block_queues_bytes,
                    bool wait_internal_group_commit_finish, int64_t group_commit_interval_ms,
-                   int64_t group_commit_data_bytes)
+                   int64_t group_commit_data_bytes, DataTypes data_types)
             : load_instance_id(load_instance_id),
               label(label),
               txn_id(txn_id),
               schema_version(schema_version),
               index_size(index_size),
               wait_internal_group_commit_finish(wait_internal_group_commit_finish),
+              _data_types(std::move(data_types)),
               _group_commit_interval_ms(group_commit_interval_ms),
               _start_time(std::chrono::steady_clock::now()),
               _last_print_time(_start_time),
@@ -72,14 +84,17 @@ public:
               _all_block_queues_bytes(all_block_queues_bytes) {};
 
     Status add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block, bool write_wal,
-                     UniqueId& load_id);
+                     UniqueId& load_id, size_t* load_wal_end_offset = nullptr);
     Status get_block(RuntimeState* runtime_state, Block* block, bool* find_block, bool* eos,
                      std::shared_ptr<Dependency> get_block_dep);
     bool contain_load_id(const UniqueId& load_id);
     Status add_load_id(const UniqueId& load_id, const std::shared_ptr<Dependency> put_block_dep);
     Status remove_load_id(const UniqueId& load_id);
+    Status finish_wal_load(const UniqueId& load_id, size_t target,
+                           std::shared_ptr<WalSyncWaiter> waiter, GroupCommitMgr& mgr);
     void cancel(const Status& st);
     bool need_commit() const { return _need_commit.load(); }
+    bool matches_data_types(const DataTypes& data_types) const;
 
     Status create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id, const std::string& import_label,
                       WalManager* wal_manager, std::vector<TSlotDescriptor>& slot_desc,
@@ -125,7 +140,18 @@ public:
     std::vector<std::shared_ptr<Dependency>> dependencies;
 
 private:
-    void _cancel_without_lock(const Status& st);
+    struct WakeupDeps {
+        std::vector<std::shared_ptr<Dependency>> ready;
+        std::vector<std::shared_ptr<Dependency>> always_ready;
+
+        bool empty() const { return ready.empty() && always_ready.empty(); }
+        void swap(WakeupDeps& other) noexcept {
+            ready.swap(other.ready);
+            always_ready.swap(other.always_ready);
+        }
+    };
+
+    void _cancel_without_lock(const Status& st, WakeupDeps& wakeups);
     std::string _get_load_ids();
 
     // the set of load ids of all blocks in this queue
@@ -133,9 +159,32 @@ private:
     std::vector<std::shared_ptr<Dependency>> _read_deps;
     std::list<BlockData> _block_queue;
 
+    // Execution types of the internal plan; a config switch must not change an open queue.
+    const DataTypes _data_types;
+
     // wal
     std::string _wal_base_path;
     std::shared_ptr<VWalWriter> _v_wal_writer;
+
+    struct PendingWalAck {
+        size_t target_offset = 0;
+        std::shared_ptr<WalSyncWaiter> waiter;
+    };
+    std::vector<PendingWalAck> _pending_wal_acks;
+    size_t _wal_header_end = 0;
+    size_t _wal_appended_offset = 0;
+    size_t _wal_synced_offset = 0;
+    bool _wal_sync_running = false;
+    Status _wal_error; // First append, submission or sync failure, independent of the internal txn.
+    bool _wal_closing = false;
+    std::condition_variable _wal_sync_cv;
+    Status _submit_wal_sync_worker(GroupCommitMgr& mgr);
+    void _run_wal_sync(GroupCommitMgr& mgr, int64_t submit_time_us);
+    bool _sync_wal_once(std::unique_lock<std::mutex>& lock, WakeupDeps& wakeups);
+    void _fail_wal_sync(const Status& st, WakeupDeps& wakeups);
+    size_t _take_completed_wal_acks(const Status& wal_status, WakeupDeps& wakeups);
+    static void _notify_wal_waiters(const WakeupDeps& deps);
+    Status _remove_load_id_without_lock(const UniqueId& load_id, WakeupDeps& wakeups);
 
     // commit
     std::atomic<bool> _need_commit = false;
@@ -168,7 +217,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      const DataTypes& data_types);
     Status get_load_block_queue(const TUniqueId& instance_id,
                                 std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                 std::shared_ptr<Dependency> get_block_dep);
@@ -200,10 +250,13 @@ private:
     // fragment_instance_id to load_block_queue
     std::unordered_map<UniqueId, std::shared_ptr<LoadBlockQueue>> _load_block_queues;
     bool _is_creating_plan_fragment = false;
-    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size>
-    std::unordered_map<UniqueId, std::tuple<std::shared_ptr<Dependency>,
-                                            std::shared_ptr<Dependency>, int64_t, int64_t>>
+    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size, data_types, pending_at_submission>
+    std::unordered_map<UniqueId,
+                       std::tuple<std::shared_ptr<Dependency>, std::shared_ptr<Dependency>, int64_t,
+                                  int64_t, DataTypes, bool>>
             _create_plan_deps;
+    // Requests whose serialized types no longer match a newly created plan.
+    std::set<UniqueId> _incompatible_load_ids;
     std::string _create_plan_failed_reason;
     int _create_plan_be_exe_version = 0;
     int64_t _create_plan_start_time_ms = 0;
@@ -215,6 +268,7 @@ public:
     virtual ~GroupCommitMgr();
 
     void stop();
+    Status submit_wal_sync(std::function<void()> task);
 
     // used when init group_commit_scan_node
     Status get_load_block_queue(int64_t table_id, const TUniqueId& instance_id,
@@ -225,7 +279,8 @@ public:
                                       std::shared_ptr<LoadBlockQueue>& load_block_queue,
                                       int be_exe_version, TGroupCommitMode::type group_commit_mode,
                                       std::shared_ptr<Dependency> create_plan_dep,
-                                      std::shared_ptr<Dependency> put_block_dep);
+                                      std::shared_ptr<Dependency> put_block_dep,
+                                      const DataTypes& data_types);
     void remove_load_id(int64_t table_id, const UniqueId& load_id);
     std::promise<Status> debug_promise;
     std::future<Status> debug_future = debug_promise.get_future();
@@ -239,6 +294,7 @@ private:
 
     ExecEnv* _exec_env = nullptr;
     std::unique_ptr<doris::ThreadPool> _thread_pool;
+    std::unique_ptr<ThreadPool> _wal_sync_pool;
     // memory consumption of all tables' load block queues, used for memory back pressure.
     std::shared_ptr<std::atomic_size_t> _all_block_queues_bytes;
 

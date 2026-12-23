@@ -29,7 +29,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -51,6 +53,7 @@
 #include "util/debug/leak_annotations.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/dns_cache.h"
 
 namespace doris {
 extern bvar::Adder<uint64_t> g_file_cache_get_by_peer_queue_timeout_num;
@@ -218,6 +221,8 @@ struct MockPeerCacheServiceOptions {
     bool duplicate_first_block = false;
     bool negative_block_offset = false;
     bool fail_status = false;
+    // Fail the first N RPCs with brpc::EOVERCROWDED (E1011) to simulate single-socket backpressure.
+    int fail_overcrowded_count = 0;
     bool append_trailing_attachment = false;
     size_t truncate_trailing_attachment_bytes = 0;
     int64_t response_offset_delta = 0;
@@ -230,7 +235,14 @@ struct MockPeerCacheServiceOptions {
 class MockPeerCacheService : public PBackendService {
 public:
     explicit MockPeerCacheService(std::string content, MockPeerCacheServiceOptions options = {})
-            : _content(std::move(content)), _options(options) {}
+            : _content(std::move(content)),
+              _options(options),
+              _overcrowded_remaining(options.fail_overcrowded_count) {}
+
+    size_t unique_client_port_count() const {
+        std::lock_guard lock(_request_mu);
+        return _client_ports.size();
+    }
 
     bool wait_for_rpc_count_at_least(int expected_count, std::chrono::milliseconds timeout) {
         std::unique_lock lock(_rpc_mu);
@@ -251,6 +263,7 @@ public:
         request_fill = request->has_request_cache_fill() && request->request_cache_fill();
         {
             std::lock_guard lock(_request_mu);
+            _client_ports.insert(cntl->remote_side().port);
             last_fill_resource_id =
                     request->has_rowset_meta() && request->rowset_meta().has_resource_id()
                             ? request->rowset_meta().resource_id()
@@ -259,6 +272,10 @@ public:
 
         if (before_response) {
             before_response();
+        }
+        if (_overcrowded_remaining.fetch_sub(1, std::memory_order_acq_rel) > 0) {
+            cntl->SetFailed(brpc::EOVERCROWDED, "Connection is overcrowded");
+            return;
         }
         if (_options.fail_status) {
             response->mutable_status()->set_status_code(TStatusCode::INTERNAL_ERROR);
@@ -367,6 +384,8 @@ private:
     MockPeerCacheServiceOptions _options;
     std::mutex _rpc_mu;
     std::condition_variable _rpc_cv;
+    std::atomic<int> _overcrowded_remaining {0};
+    std::set<int> _client_ports;
     mutable std::mutex _request_mu;
     std::string last_fill_resource_id;
 };
@@ -3896,6 +3915,292 @@ TEST_F(CachedRemoteFileReaderPeerTest, peer_connection_failures_open_address_cir
     }
 
     EXPECT_EQ(peer_cache_reader_read_counter.get_value() - rpc_count_before, 3);
+}
+
+TEST_F(CachedRemoteFileReaderPeerTest, peer_sharded_single_connections_are_reused) {
+    const int32_t old_pool_size = config::peer_read_brpc_connection_pool_size;
+    Defer restore_pool_size {
+            [&]() { config::peer_read_brpc_connection_pool_size = old_pool_size; }};
+    config::peer_read_brpc_connection_pool_size = 4;
+
+    MockPeerCacheService service("abcd", {.use_attachment = true});
+    brpc::Server server;
+    const auto addr = start_peer_test_server(&server, &service);
+    Defer stop_server {[&]() { stop_peer_test_server(&server); }};
+
+    const std::vector<FileBlockSPtr> blocks {
+            create_manual_peer_test_block("peer_sharded_reuse", 0, kPeerTestBlockSize)};
+    for (int i = 0; i < 24; ++i) {
+        PeerFileCacheReader peer_reader(Path("peer_sharded_reuse"), true, "127.0.0.1", addr.port);
+        PeerFetchResult result;
+        const auto st = peer_reader.fetch_blocks(blocks, &result, kPeerTestBlockSize, nullptr);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(result.bytes_read, kPeerTestBlockSize);
+    }
+
+    EXPECT_EQ(service.rpc_count.load(), 24);
+    EXPECT_EQ(service.unique_client_port_count(), 4);
+}
+
+TEST_F(CachedRemoteFileReaderPeerTest, peer_overcrowded_does_not_open_address_circuit) {
+    const int32_t old_threshold = config::cache_peer_read_failure_threshold;
+    Defer restore_threshold {[&]() { config::cache_peer_read_failure_threshold = old_threshold; }};
+    config::cache_peer_read_failure_threshold = 3;
+
+    // Return EOVERCROWDED (E1011) 5 times (> threshold 3), then succeed on the 6th call.
+    MockPeerCacheService service("abcd", {.use_attachment = true, .fail_overcrowded_count = 5});
+    brpc::Server server;
+    const auto addr = start_peer_test_server(&server, &service);
+    Defer stop_server {[&]() { stop_peer_test_server(&server); }};
+
+    const std::vector<FileBlockSPtr> blocks {
+            create_manual_peer_test_block("peer_overcrowded_cb", 0, kPeerTestBlockSize)};
+    for (int i = 0; i < 5; ++i) {
+        PeerFileCacheReader peer_reader(Path("peer_overcrowded_cb"), true, "127.0.0.1", addr.port);
+        PeerFetchResult result;
+        const auto st = peer_reader.fetch_blocks(blocks, &result, kPeerTestBlockSize, nullptr);
+        EXPECT_TRUE(st.is<ErrorCode::TOO_MANY_TASKS>()) << st;
+    }
+
+    // All 5 attempts must reach the peer (circuit never opened), and the 6th must succeed.
+    EXPECT_EQ(service.rpc_count.load(), 5);
+    PeerFileCacheReader peer_reader(Path("peer_overcrowded_cb"), true, "127.0.0.1", addr.port);
+    PeerFetchResult result;
+    const auto st = peer_reader.fetch_blocks(blocks, &result, kPeerTestBlockSize, nullptr);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(result.bytes_read, kPeerTestBlockSize);
+    EXPECT_EQ(service.rpc_count.load(), 6);
+}
+
+TEST_F(CachedRemoteFileReaderPeerTest, peer_idle_connections_are_evicted_and_released) {
+    const int32_t old_pool_size = config::peer_read_brpc_connection_pool_size;
+    Defer restore_pool_size {
+            [&]() { config::peer_read_brpc_connection_pool_size = old_pool_size; }};
+    config::peer_read_brpc_connection_pool_size = 4;
+
+    PeerFileCacheReader::evict_idle_connections(0);
+    ASSERT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 0);
+
+    MockPeerCacheService service("abcd", {.use_attachment = true});
+    brpc::Server server;
+    const auto addr = start_peer_test_server(&server, &service);
+    Defer stop_server {[&]() {
+        PeerFileCacheReader::evict_idle_connections(0);
+        stop_peer_test_server(&server);
+    }};
+
+    const std::vector<FileBlockSPtr> blocks {
+            create_manual_peer_test_block("peer_idle_evict", 0, kPeerTestBlockSize)};
+    auto run_reads = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            PeerFileCacheReader peer_reader(Path("peer_idle_evict"), true, "127.0.0.1", addr.port);
+            PeerFetchResult result;
+            const auto st = peer_reader.fetch_blocks(blocks, &result, kPeerTestBlockSize, nullptr);
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_EQ(result.bytes_read, kPeerTestBlockSize);
+        }
+    };
+
+    run_reads(12);
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 1);
+    EXPECT_EQ(service.unique_client_port_count(), 4);
+
+    // A large idle threshold must keep the active pool intact and keep reusing the 4 sockets.
+    EXPECT_EQ(PeerFileCacheReader::evict_idle_connections(60000), 0);
+    run_reads(8);
+    EXPECT_EQ(service.unique_client_port_count(), 4);
+
+    // Once idle exceeds the threshold, eviction drops the pool without requiring another request
+    // to the retired address; subsequent requests open fresh connections.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(PeerFileCacheReader::evict_idle_connections(1), 1);
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 0);
+
+    run_reads(8);
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 1);
+    EXPECT_EQ(service.unique_client_port_count(), 8);
+}
+
+TEST_F(CachedRemoteFileReaderPeerTest, peer_dns_rotation_and_lookup_failure_evict_stale_pool) {
+    const int32_t old_pool_size = config::peer_read_brpc_connection_pool_size;
+    Defer restore_pool_size {
+            [&]() { config::peer_read_brpc_connection_pool_size = old_pool_size; }};
+    config::peer_read_brpc_connection_pool_size = 2;
+
+    PeerFileCacheReader::evict_idle_connections(0);
+    ASSERT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 0);
+
+    // Start two peer servers bound to two loopback IPs on the same port so a single hostname:port
+    // can rotate across distinct resolved IP endpoints.
+    MockPeerCacheService service1("aaaa", {.use_attachment = true});
+    MockPeerCacheService service2("bbbb", {.use_attachment = true});
+    brpc::Server server1;
+    brpc::Server server2;
+    ASSERT_EQ(server1.AddService(&service1, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server2.AddService(&service2, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    brpc::ServerOptions opts;
+    opts.num_threads = 1;
+    {
+        doris::debug::ScopedLSANDisabler lsan_disabler;
+        ASSERT_EQ(server1.Start("127.0.0.1:0", &opts), 0);
+    }
+    if (auto* acceptor = brpc::ServerPrivateAccessor(&server1).acceptor(); acceptor != nullptr) {
+        ANNOTATE_LEAKING_OBJECT_PTR(acceptor);
+    }
+    const int port = server1.listen_address().port;
+    const std::string addr2_str = "127.0.0.2:" + std::to_string(port);
+    {
+        doris::debug::ScopedLSANDisabler lsan_disabler;
+        ASSERT_EQ(server2.Start(addr2_str.c_str(), &opts), 0);
+    }
+    if (auto* acceptor = brpc::ServerPrivateAccessor(&server2).acceptor(); acceptor != nullptr) {
+        ANNOTATE_LEAKING_OBJECT_PTR(acceptor);
+    }
+    Defer stop_servers {[&]() {
+        PeerFileCacheReader::evict_idle_connections(0);
+        stop_peer_test_server(&server2);
+        stop_peer_test_server(&server1);
+    }};
+
+    std::string target_ip = "127.0.0.1";
+    DNSCache custom_dns([&](const std::string&, std::string& out_ip, bool) {
+        out_ip = target_ip;
+        return Status::OK();
+    });
+    DNSCache failing_dns([](const std::string&, std::string&, bool) {
+        return Status::InternalError("simulated DNS lookup failure");
+    });
+    auto* orig_dns = ExecEnv::GetInstance()->_dns_cache;
+    ExecEnv::GetInstance()->_dns_cache = &custom_dns;
+    Defer restore_dns {[&]() { ExecEnv::GetInstance()->_dns_cache = orig_dns; }};
+
+    const std::string peer_host = "peer-dns-rotate.test";
+    const std::vector<FileBlockSPtr> blocks {
+            create_manual_peer_test_block("peer_dns_rotate", 0, kPeerTestBlockSize)};
+    auto fetch_payload = [&](std::string* out) -> Status {
+        PeerFileCacheReader peer_reader(Path("peer_dns_rotate"), true, peer_host, port);
+        PeerFetchResult result;
+        RETURN_IF_ERROR(peer_reader.fetch_blocks(blocks, &result, kPeerTestBlockSize, nullptr));
+        EXPECT_EQ(result.chunks.size(), 1);
+        out->assign(result.chunks[0].payload.to_string());
+        return Status::OK();
+    };
+
+    // 1. Resolve to 127.0.0.1 -> populates one pool entry.
+    for (int i = 0; i < 4; ++i) {
+        std::string data;
+        ASSERT_TRUE(fetch_payload(&data).ok());
+        EXPECT_EQ(data, "aaaa");
+    }
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 1);
+    EXPECT_EQ(service1.unique_client_port_count(), 2);
+
+    // 2. Rotate DNS to 127.0.0.2 -> replaces old pool in-place instead of accumulating 2 pools.
+    target_ip = "127.0.0.2";
+    custom_dns.refresh_async(peer_host);
+    custom_dns.refresh_pending_for_test();
+    for (int i = 0; i < 4; ++i) {
+        std::string data;
+        ASSERT_TRUE(fetch_payload(&data).ok());
+        EXPECT_EQ(data, "bbbb");
+    }
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 1);
+    EXPECT_EQ(service2.unique_client_port_count(), 2);
+
+    // 4.2 retains the last good IP on refresh failure. Use a cold resolver to exercise
+    // the DNSCache::get error path while the peer pool still holds the previous endpoint.
+    ExecEnv::GetInstance()->_dns_cache = &failing_dns;
+    std::string ignored;
+    EXPECT_FALSE(fetch_payload(&ignored).ok());
+    EXPECT_EQ(PeerFileCacheReader::cached_peer_pool_count(), 0);
+}
+
+TEST_F(CrossCGWinnerRaceTest, overcrowded_falls_back_to_s3_without_evicting_or_circuit_opening) {
+    const auto old_cb_threshold = config::cache_peer_read_failure_threshold;
+    const auto old_evict_threshold = config::peer_rpc_failure_eviction_threshold;
+    const auto old_cooldown_threshold = config::peer_all_miss_cooldown_threshold;
+    const auto old_delay = config::peer_race_hedge_delay_ms;
+    Defer restore_config {[&]() {
+        config::cache_peer_read_failure_threshold = old_cb_threshold;
+        config::peer_rpc_failure_eviction_threshold = old_evict_threshold;
+        config::peer_all_miss_cooldown_threshold = old_cooldown_threshold;
+        config::peer_race_hedge_delay_ms = old_delay;
+    }};
+    config::cache_peer_read_failure_threshold = 3;
+    config::peer_rpc_failure_eviction_threshold = 3;
+    config::peer_all_miss_cooldown_threshold = 5;
+    // The hedge wakes on peer completion, including failures. Give the recovery RPC a head start.
+    config::peer_race_hedge_delay_ms = 2000;
+
+    constexpr int kOvercrowdedAttempts = 6;
+    constexpr size_t kReadSize = 3 * kPeerTestBlockSize;
+    const std::string remote_content((kOvercrowdedAttempts + 1) * kReadSize, 'r');
+    const std::string peer_content(remote_content.size(), 'p');
+    const auto file_path = create_cross_cg_test_file("overcrowded_0.dat", remote_content);
+    const auto cache_path = caches_dir / "overcrowded_cache";
+    Defer cleanup {[&]() {
+        std::error_code ec;
+        fs::remove(file_path, ec);
+        fs::remove_all(cache_path, ec);
+    }};
+    clear_cached_remote_reader_factory();
+    create_peer_test_cache(cache_path, kPeerTestBlockSize);
+
+    MockPeerCacheService service(
+            peer_content, {.use_attachment = true, .fail_overcrowded_count = kOvercrowdedAttempts});
+    brpc::Server server;
+    auto addr = start_peer_test_server(&server, &service);
+    Defer stop_server {[&]() { stop_peer_test_server(&server); }};
+    register_cross_cg_candidate("127.0.0.1", addr.port);
+
+    FileReaderSPtr local_reader;
+    ASSERT_TRUE(global_local_filesystem()->open_file(file_path.string(), &local_reader).ok());
+    FileReaderOptions opts;
+    opts.cache_type = FileCachePolicy::FILE_BLOCK_CACHE;
+    opts.is_doris_table = true;
+    opts.mtime = 1;
+    opts.tablet_id = kCrossTabletId;
+    auto reader = std::make_shared<CachedRemoteFileReader>(local_reader, opts);
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer disable_sp {[&]() { sp->disable_processing(); }};
+
+    // Each read covers new blocks on the same tablet. S3 can win before the peer bthread
+    // finishes accounting for the failure, so wait for both legs before the next read.
+    std::string buffer(kReadSize, '#');
+    size_t bytes_read = 0;
+    IOContext io_ctx;
+    FileCacheStatistics stats;
+    io_ctx.file_cache_stats = &stats;
+    for (int i = 0; i < kOvercrowdedAttempts; ++i) {
+        auto peer_done = std::make_shared<std::promise<void>>();
+        auto done = peer_done->get_future();
+        SyncPoint::CallbackGuard guard;
+        sp->set_call_back(
+                "run_peer_race::peer_failed", [peer_done](auto&&) { peer_done->set_value(); },
+                &guard);
+        stats = {};
+        ASSERT_TRUE(reader->read_at(i * kReadSize, Slice(buffer.data(), buffer.size()), &bytes_read,
+                                    &io_ctx)
+                            .ok());
+        EXPECT_EQ(bytes_read, kReadSize);
+        EXPECT_EQ(buffer, remote_content.substr(i * kReadSize, kReadSize));
+        EXPECT_EQ(stats.num_peer_race_s3_win, 1);
+        ASSERT_EQ(done.wait_for(kPeerRpcWaitTimeout), std::future_status::ready);
+    }
+    EXPECT_EQ(service.rpc_count.load(), kOvercrowdedAttempts);
+    ASSERT_EQ(get_candidates().size(), 1);
+
+    stats = {};
+    ASSERT_TRUE(reader->read_at(kOvercrowdedAttempts * kReadSize,
+                                Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
+                        .ok());
+    EXPECT_EQ(bytes_read, kReadSize);
+    EXPECT_EQ(buffer, peer_content.substr(kOvercrowdedAttempts * kReadSize, kReadSize));
+    EXPECT_EQ(service.rpc_count.load(), kOvercrowdedAttempts + 1);
+    EXPECT_EQ(stats.num_peer_race_peer_win, 1);
+    EXPECT_EQ(stats.bytes_read_from_cross_cg_peer, kReadSize);
+    EXPECT_EQ(stats.bytes_read_from_remote, 0);
 }
 
 } // namespace doris::io

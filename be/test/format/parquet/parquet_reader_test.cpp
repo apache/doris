@@ -45,6 +45,7 @@
 #include "io/fs/file_system.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "storage/olap_scan_common.h"
 #include "util/timezone_utils.h"
@@ -67,7 +68,7 @@ public:
     FileMetaCache cache;
 
     template <bool filter_all, bool enable_lazy>
-    void all_string_null_scan() {
+    void all_string_null_scan(RuntimeProfile* tvf_profile = nullptr) {
         TDescriptorTable t_desc_table;
         TTableDescriptor t_table_desc;
         std::vector<std::string> table_column_names = {"string_col", "value_col"};
@@ -101,9 +102,16 @@ public:
             scan_range.start_offset = 0;
             scan_range.size = 1000;
         }
+        if (tvf_profile != nullptr) {
+            TTableFormatFileDesc format;
+            format.__set_table_format_type("tvf");
+            scan_range.__set_table_format_params(format);
+            scan_range.__set_file_type(TFileType::FILE_HTTP);
+            scan_range.__set_file_cache_admission(true);
+        }
         RuntimeState runtime_state = RuntimeState();
         auto p_reader =
-                std::make_unique<ParquetReader>(nullptr, scan_params, scan_range, 992, &ctz,
+                std::make_unique<ParquetReader>(tvf_profile, scan_params, scan_range, 992, &ctz,
                                                 nullptr, &runtime_state, &cache, enable_lazy);
         p_reader->set_file_reader(reader);
         runtime_state.set_desc_tbl(desc_tbl);
@@ -151,6 +159,7 @@ public:
             }
             total_rows += col->size();
         }
+        p_reader->collect_profile_before_close();
         EXPECT_TRUE(all_null);
         if constexpr (filter_all) {
             EXPECT_EQ(total_rows, 0);
@@ -302,6 +311,34 @@ static void create_table_desc(TDescriptorTable& t_desc_table, TTableDescriptor& 
     }
 };
 
+TEST_F(ParquetReaderTest, FooterCacheRequiresFileVersion) {
+    TFileScanRangeParams scan_params;
+    TFileRangeDesc scan_range;
+    cctz::time_zone ctz;
+    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, ctz);
+    auto read_footer = [&](int64_t mtime, int64_t expected_hits) {
+        SCOPED_TRACE(mtime);
+        io::FileReaderSPtr file;
+        auto st = io::global_local_filesystem()->open_file(
+                "./be/test/exec/test_data/parquet_scanner/test_uuid.parquet", &file);
+        ASSERT_TRUE(st.ok()) << st;
+        scan_range.__set_modification_time(mtime);
+        ParquetReader reader(nullptr, scan_params, scan_range, 1024, &ctz, nullptr, nullptr,
+                             &cache);
+        reader.set_file_reader(file);
+        const FieldDescriptor* schema = nullptr;
+        st = reader.get_file_metadata_schema(&schema);
+        ASSERT_TRUE(st.ok()) << st;
+        EXPECT_EQ(reader.reader_statistics().file_footer_hit_cache, expected_hits);
+        EXPECT_EQ(reader.reader_statistics().file_footer_read_calls, 1 - expected_hits);
+    };
+    read_footer(0, 0);
+    read_footer(0, 0);
+    read_footer(1, 0);
+    read_footer(1, 1);
+    read_footer(2, 0);
+}
+
 TEST_F(ParquetReaderTest, normal) {
     TDescriptorTable t_desc_table;
     TTableDescriptor t_table_desc;
@@ -402,6 +439,7 @@ TEST_F(ParquetReaderTest, uuid_annotation_preserves_text_across_mapping_flags) {
         TFileScanRangeParams scan_params;
         scan_params.__set_enable_mapping_varbinary(mapping);
         TFileRangeDesc scan_range;
+        scan_range.__set_modification_time(1);
         {
             scan_range.start_offset = 0;
             scan_range.size = 1000;
@@ -912,6 +950,18 @@ static VExprContextSPtrs create_only_partition_predicates(DescriptorTbl* desc_tb
     res.push_back(partition_eq_ctx);
 
     return res;
+}
+
+TEST_F(ParquetReaderTest, TvfCacheSkipsPageAndFooterLookups) {
+    for (int i = 0; i < 2; ++i) {
+        RuntimeProfile profile("http_tvf");
+        all_string_null_scan<false, false>(&profile);
+        EXPECT_GT(profile.get_counter("PageReadCount")->value(), 0);
+        EXPECT_EQ(profile.get_counter("PageCacheHitCount")->value(), 0);
+        EXPECT_EQ(profile.get_counter("PageCacheMissingCount")->value(), 0);
+        EXPECT_EQ(profile.get_counter("PageCacheWriteCount")->value(), 0);
+        EXPECT_EQ(profile.get_counter("FileFooterHitCache")->value(), 0);
+    }
 }
 
 TEST_F(ParquetReaderTest, all_string_null) {

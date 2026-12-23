@@ -25,22 +25,28 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "core/assert_cast.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_timestamp_ns.h"
+#include "exprs/vcase_expr.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 
 namespace doris {
 
-// Build a minimal TExprNode as the input of VectorizedCoalesceExpr.
+// Build a minimal TExprNode as the input of a VConditionExpr.
 // Only fields required by the VExpr base ctor (so that create_data_type works) are set.
-static TExprNode make_coalesce_node(TPrimitiveType::type ptype, bool is_nullable, int scale = -1) {
+static TExprNode make_function_node(const std::string& fn_name, TPrimitiveType::type ptype,
+                                    bool is_nullable, int scale = -1) {
     TExprNode node;
     node.node_type = TExprNodeType::FUNCTION_CALL;
     node.num_children = 0;
@@ -59,12 +65,16 @@ static TExprNode make_coalesce_node(TPrimitiveType::type ptype, bool is_nullable
     node.__set_type(type_desc);
 
     TFunction fn;
-    TFunctionName fn_name;
-    fn_name.function_name = "coalesce";
-    fn.name = fn_name;
+    TFunctionName function_name;
+    function_name.function_name = fn_name;
+    fn.name = function_name;
     node.__set_fn(fn);
 
     return node;
+}
+
+static TExprNode make_coalesce_node(TPrimitiveType::type ptype, bool is_nullable, int scale = -1) {
+    return make_function_node("coalesce", ptype, is_nullable, scale);
 }
 
 // Mock child expression: returns the pre-injected ColumnPtr / DataTypePtr to the parent expr.
@@ -119,6 +129,15 @@ static ColumnPtr make_float64_column(const std::vector<double>& values) {
     return col;
 }
 
+// Helper: build a non-nullable Boolean column from a list of 0/1 values.
+static ColumnPtr make_bool_column(const std::vector<UInt8>& values) {
+    auto col = ColumnUInt8::create();
+    for (auto v : values) {
+        col->insert_value(v);
+    }
+    return col;
+}
+
 // Helper: extract the Float64 value at `row` from the result column,
 // handling both nullable and non-nullable cases.
 static double get_float64_value(const ColumnPtr& column, size_t row, bool* is_null = nullptr) {
@@ -137,6 +156,87 @@ static double get_float64_value(const ColumnPtr& column, size_t row, bool* is_nu
 }
 
 class VConditionExprCoalesceTest : public ::testing::Test {};
+
+TEST_F(VConditionExprCoalesceTest, FilePreservesSixFieldsAndNulls) {
+    auto type = std::make_shared<DataTypeFile>();
+    auto nullable_type = make_nullable(type);
+    auto node = make_coalesce_node(TPrimitiveType::STRING, true);
+    node.type.types.clear();
+    type->to_thrift(node.type);
+    auto expression = VectorizedCoalesceExpr::create_shared(node);
+    expression->data_type() = nullable_type;
+    const std::string bytes("\0\xff\x80\n", 4);
+    File fields {Field::create_field<TYPE_STRING>("urn:first"),
+                 Field::create_field<TYPE_BIGINT>(3),
+                 Field::create_field<TYPE_BIGINT>(4),
+                 Field::create_field<TYPE_STRING>("application/octet-stream"),
+                 Field::create_field<TYPE_STRING>("ETAG:opaque-2"),
+                 Field::create_field<TYPE_VARBINARY>(StringView(bytes))};
+    auto first = Field::create_field<TYPE_FILE>(fields);
+    fields[0] = Field::create_field<TYPE_STRING>("urn:empty");
+    fields[5] = Field::create_field<TYPE_VARBINARY>(StringView());
+    auto empty = Field::create_field<TYPE_FILE>(fields);
+    fields[0] = Field::create_field<TYPE_STRING>("urn:no-inline");
+    fields[5] = Field();
+    auto no_inline = Field::create_field<TYPE_FILE>(fields);
+    const std::vector<Field> expected {first, empty, no_inline, Field()};
+    for (size_t source = 0; source < 3; ++source) {
+        auto column = nullable_type->create_column();
+        for (size_t row = 0; row < expected.size(); ++row) {
+            column->insert(row == source ? expected[row] : Field());
+        }
+        expression->add_child(std::make_shared<MockChildVExpr>(std::move(column), nullable_type));
+    }
+    VExprContext context(expression);
+    ColumnPtr result;
+    auto status =
+            expression->execute_column_impl(&context, nullptr, nullptr, expected.size(), result);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(expected.size(), result->size());
+    EXPECT_TRUE(result->is_null_at(3));
+    for (size_t row = 0; row < 3; ++row) {
+        const auto value = (*result)[row];
+        const auto& actual_fields = value.get<TYPE_FILE>();
+        const auto& expected_fields = expected[row].get<TYPE_FILE>();
+        for (size_t child = 0; child < 5; ++child) {
+            EXPECT_EQ(expected_fields[child], actual_fields[child]);
+        }
+        EXPECT_EQ(expected_fields[5].is_null(), actual_fields[5].is_null());
+        if (!expected_fields[5].is_null()) {
+            EXPECT_EQ(expected_fields[5].get<TYPE_VARBINARY>().to_string_ref().to_string(),
+                      actual_fields[5].get<TYPE_VARBINARY>().to_string_ref().to_string());
+        }
+    }
+}
+
+TEST_F(VConditionExprCoalesceTest, FileNonNullableResultUsesConstantFallback) {
+    auto type = std::make_shared<DataTypeFile>();
+    auto nullable_type = make_nullable(type);
+    auto node = make_coalesce_node(TPrimitiveType::STRING, false);
+    node.type.types.clear();
+    type->to_thrift(node.type);
+    auto expression = VectorizedCoalesceExpr::create_shared(node);
+    expression->data_type() = type;
+    File fields(6);
+    fields[0] = Field::create_field<TYPE_STRING>("urn:present");
+    auto first = nullable_type->create_column();
+    first->insert(Field::create_field<TYPE_FILE>(fields));
+    first->insert_default();
+    fields[0] = Field::create_field<TYPE_STRING>("urn:fallback");
+    auto fallback = type->create_column();
+    fallback->insert(Field::create_field<TYPE_FILE>(fields));
+    expression->add_child(std::make_shared<MockChildVExpr>(std::move(first), nullable_type));
+    expression->add_child(
+            std::make_shared<MockChildVExpr>(ColumnConst::create(std::move(fallback), 2), type));
+    VExprContext context(expression);
+    ColumnPtr result;
+    auto status = expression->execute_column_impl(&context, nullptr, nullptr, 2, result);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_FALSE(result->is_nullable());
+    ASSERT_EQ(2, result->size());
+    EXPECT_EQ("urn:present", (*result)[0].get<TYPE_FILE>()[0].get<TYPE_STRING>());
+    EXPECT_EQ("urn:fallback", (*result)[1].get<TYPE_FILE>()[0].get<TYPE_STRING>());
+}
 
 // Targets the fix: after some rows of col0 are filled, NaN/Inf values in the
 // same rows of later columns must not pollute the already-filled result via
@@ -407,6 +507,132 @@ TEST_F(VConditionExprCoalesceTest, TimeStampNs) {
     EXPECT_EQ(values[2].epoch_nanos(), -17);
     EXPECT_FALSE(nullable.is_null_at(3));
     EXPECT_EQ(values[3].epoch_nanos(), std::numeric_limits<int64_t>::min());
+}
+
+class VConditionExprIfTest : public ::testing::Test {};
+
+// Same shape as `IF(NULLIF(b, p), f, b)`: NULLIF wraps b's column itself as the nested
+// column of its Nullable(Boolean) result. IF treats a NULL condition as false; that
+// normalization must not be written into the shared nested column, otherwise the else
+// branch (and every other user of b in the block) reads polluted values.
+// Input:
+//   b (non-nullable bool): [1, 1]
+//   cond = Nullable(nested = b's column, null_map = [0, 1]), logically [true, NULL]
+//   f (non-nullable bool): [0, 0]
+// Expected IF(cond, f, b): [0, 1]; b (and cond's nested column) must stay [1, 1].
+TEST_F(VConditionExprIfTest, NullableCondition_NotPolluteSharedNestedColumn) {
+    auto if_node = make_function_node("if", TPrimitiveType::BOOLEAN, /*is_nullable=*/false);
+    auto if_expr = VectorizedIfExpr::create_shared(if_node);
+    auto bool_type = std::make_shared<DataTypeUInt8>();
+    if_expr->data_type() = bool_type;
+
+    ColumnPtr b_column = make_bool_column({1, 1});
+    ColumnPtr f_column = make_bool_column({0, 0});
+    ColumnPtr cond_column = ColumnNullable::create(b_column, make_bool_column({0, 1}));
+
+    if_expr->add_child(std::make_shared<MockChildVExpr>(
+            cond_column, std::make_shared<DataTypeNullable>(bool_type)));
+    if_expr->add_child(std::make_shared<MockChildVExpr>(f_column, bool_type));
+    if_expr->add_child(std::make_shared<MockChildVExpr>(b_column, bool_type));
+
+    VExprContext context(if_expr);
+    ColumnPtr result;
+    auto st = if_expr->execute_column_impl(&context, /*block=*/nullptr, /*selector=*/nullptr,
+                                           /*count=*/2, result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_TRUE(result.get() != nullptr);
+    const auto& result_data = assert_cast<const ColumnUInt8&>(*result).get_data();
+    ASSERT_EQ(result_data.size(), 2);
+    EXPECT_EQ(result_data[0], 0);
+    EXPECT_EQ(result_data[1], 1);
+
+    const auto& b_data = assert_cast<const ColumnUInt8&>(*b_column).get_data();
+    EXPECT_EQ(b_data[0], 1);
+    EXPECT_EQ(b_data[1], 1);
+    const auto& cond_nested_data =
+            assert_cast<const ColumnUInt8&>(
+                    assert_cast<const ColumnNullable&>(*cond_column).get_nested_column())
+                    .get_data();
+    EXPECT_EQ(cond_nested_data[0], 1);
+    EXPECT_EQ(cond_nested_data[1], 1);
+}
+
+TEST(VCaseExprTest, FileBranchesPreserveValuesAndNulls) {
+    const auto file_type = std::make_shared<DataTypeFile>();
+    const auto file_value = [](const std::string& uri) {
+        const auto bytes = uri + std::string("\0\xff", 2);
+        return Field::create_field<TYPE_FILE>(
+                File {Field::create_field<TYPE_STRING>(uri), Field(), Field(), Field(),
+                      Field::create_field<TYPE_STRING>("ETAG:" + uri),
+                      Field::create_field<TYPE_VARBINARY>(StringView(bytes))});
+    };
+    struct Scenario {
+        bool nullable;
+        bool constant;
+        bool has_else;
+        bool null_branch;
+    };
+    const Scenario scenarios[] {{false, false, true, false}, {false, true, true, false},
+                                {true, false, true, false},  {true, true, true, false},
+                                {true, true, true, true},    {true, false, false, false}};
+    constexpr size_t rows = 4;
+    const uint8_t indices[] {0, 1, 1, 0};
+    for (const auto& scenario : scenarios) {
+        SCOPED_TRACE(::testing::Message() << "nullable=" << scenario.nullable << " constant="
+                                          << scenario.constant << " has_else=" << scenario.has_else
+                                          << " null_branch=" << scenario.null_branch);
+        const auto result_type = scenario.nullable ? make_nullable(file_type) : file_type;
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::CASE_EXPR);
+        node.__set_type(file_type->to_thrift());
+        node.__set_is_nullable(scenario.nullable);
+        node.case_expr.__set_has_else_expr(scenario.has_else);
+        VCaseExpr expression(node);
+
+        std::vector<ColumnPtr> columns {nullptr};
+        if (scenario.has_else) {
+            auto otherwise = file_type->create_column();
+            for (size_t row = 0; row < rows; ++row) {
+                otherwise->insert(file_value("urn:left"));
+            }
+            columns[0] = std::move(otherwise);
+        }
+        auto branch = result_type->create_column();
+        for (size_t row = 0; row < (scenario.constant ? 1 : rows); ++row) {
+            if (scenario.nullable && (scenario.null_branch || (!scenario.constant && row == 1))) {
+                branch->insert_default();
+            } else {
+                branch->insert(file_value("urn:right"));
+            }
+        }
+        if (scenario.constant) {
+            columns.push_back(ColumnConst::create(std::move(branch), rows));
+        } else {
+            columns.push_back(std::move(branch));
+        }
+        auto result = expression._execute_update_result<uint8_t>(indices, columns, rows);
+        columns.clear();
+        ASSERT_EQ(result->size(), rows);
+        for (size_t row = 0; row < rows; ++row) {
+            const bool expected_null =
+                    indices[row] == 0 ? !scenario.has_else
+                                      : scenario.nullable && (scenario.null_branch ||
+                                                              (!scenario.constant && row == 1));
+            ASSERT_EQ(result->is_null_at(row), expected_null) << row;
+            if (expected_null) {
+                continue;
+            }
+            const std::string uri = indices[row] == 0 ? "urn:left" : "urn:right";
+            const auto value = (*result)[row];
+            const auto& file = value.get<TYPE_FILE>();
+            EXPECT_EQ(file[0].get<TYPE_STRING>(), uri);
+            EXPECT_TRUE(file[1].is_null());
+            EXPECT_TRUE(file[2].is_null());
+            EXPECT_TRUE(file[3].is_null());
+            EXPECT_EQ(file[4].get<TYPE_STRING>(), "ETAG:" + uri);
+            EXPECT_EQ(file[5].get<TYPE_VARBINARY>().str(), uri + std::string("\0\xff", 2));
+        }
+    }
 }
 
 } // namespace doris

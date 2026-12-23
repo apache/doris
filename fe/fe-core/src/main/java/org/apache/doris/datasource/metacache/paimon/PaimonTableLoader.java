@@ -19,8 +19,10 @@ package org.apache.doris.datasource.metacache.paimon;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.NameMapping;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 
 import org.apache.paimon.table.Table;
@@ -33,9 +35,22 @@ import java.util.concurrent.Callable;
  */
 public final class PaimonTableLoader {
 
+    @FunctionalInterface
+    private interface Invalidation {
+        void apply(PaimonExternalCatalog catalog) throws Exception;
+    }
+
+    private void invalidateSdkCache(long catalogId, Invalidation action) throws Exception {
+        // Only the dedicated catalog has an SDK table cache. Never open an HMS reader on REFRESH.
+        ExternalCatalog catalog = catalog(catalogId);
+        if (catalog instanceof PaimonExternalCatalog) {
+            action.apply((PaimonExternalCatalog) catalog);
+        }
+    }
+
     public void invalidate(NameMapping nameMapping) {
         try {
-            catalog(nameMapping).invalidatePaimonTable(nameMapping);
+            invalidateSdkCache(nameMapping.getCtlId(), c -> c.invalidatePaimonTable(nameMapping));
         } catch (Exception e) {
             throw new CacheException("failed to invalidate paimon table %s.%s.%s: %s",
                     e, nameMapping.getCtlId(), nameMapping.getLocalDbName(), nameMapping.getLocalTblName(),
@@ -45,7 +60,8 @@ public final class PaimonTableLoader {
 
     public void invalidateDatabase(ExternalDatabase<?> database) {
         try {
-            catalog(database.getCatalog().getId()).invalidatePaimonDatabase(database.getRemoteName());
+            invalidateSdkCache(database.getCatalog().getId(),
+                    c -> c.invalidatePaimonDatabase(database.getRemoteName()));
         } catch (Exception e) {
             throw new CacheException("failed to invalidate paimon database %s.%s: %s",
                     e, database.getCatalog().getId(), database.getFullName(), e.getMessage());
@@ -54,7 +70,7 @@ public final class PaimonTableLoader {
 
     public void invalidateDatabase(long catalogId, String localDbName) {
         try {
-            catalog(catalogId).invalidatePaimonDatabaseByLocalName(localDbName);
+            invalidateSdkCache(catalogId, c -> c.invalidatePaimonDatabaseByLocalName(localDbName));
         } catch (Exception e) {
             throw new CacheException("failed to invalidate paimon database %s.%s: %s",
                     e, catalogId, localDbName, e.getMessage());
@@ -63,21 +79,23 @@ public final class PaimonTableLoader {
 
     public void invalidateCatalog(long catalogId) {
         try {
-            catalog(catalogId).invalidatePaimonCatalog();
+            invalidateSdkCache(catalogId, PaimonExternalCatalog::invalidatePaimonCatalog);
         } catch (Exception e) {
             throw new CacheException("failed to invalidate paimon catalog %s: %s",
                     e, catalogId, e.getMessage());
         }
     }
 
-    public Table load(NameMapping nameMapping) {
+    /** Load a fresh base handle on a Doris cache miss, or a branch handle for a single relation. */
+    public static Table load(ExternalCatalog catalog, NameMapping nameMapping, String branch) {
         try {
-            // Doris caches Paimon table handles to implement the external-catalog TTL and REFRESH
-            // lifecycle. Paimon's CachingCatalog has another table cache because it also owns
-            // lower-level manifest, snapshot and deletion-vector caches. This method is reached on
-            // a Doris cache miss, so invalidate the Paimon table entry as well; otherwise Doris can
-            // reload the same stale handle immediately after REFRESH.
-            return catalog(nameMapping).reloadPaimonTable(nameMapping);
+            if (catalog instanceof HMSExternalCatalog) {
+                return ((HMSExternalCatalog) catalog).getPaimonReadOps().loadTable(nameMapping, branch);
+            }
+            PaimonExternalCatalog dedicated = (PaimonExternalCatalog) catalog;
+            // Evict the SDK table entry too so a Doris REFRESH cannot reload the same stale handle.
+            return branch == null ? dedicated.reloadPaimonTable(nameMapping)
+                    : dedicated.getPaimonTable(nameMapping, branch, null);
         } catch (Exception e) {
             throw new CacheException("failed to load paimon table %s.%s.%s: %s",
                     e, nameMapping.getCtlId(), nameMapping.getLocalDbName(), nameMapping.getLocalTblName(),
@@ -85,12 +103,12 @@ public final class PaimonTableLoader {
         }
     }
 
-    public PaimonExternalCatalog catalog(NameMapping nameMapping) throws IOException {
+    public ExternalCatalog catalog(NameMapping nameMapping) throws IOException {
         return catalog(nameMapping.getCtlId());
     }
 
-    private PaimonExternalCatalog catalog(long catalogId) throws IOException {
-        return (PaimonExternalCatalog) Env.getCurrentEnv().getCatalogMgr()
+    private ExternalCatalog catalog(long catalogId) throws IOException {
+        return (ExternalCatalog) Env.getCurrentEnv().getCatalogMgr()
                 .getCatalogOrException(catalogId, id -> new IOException("Catalog not found: " + id));
     }
 

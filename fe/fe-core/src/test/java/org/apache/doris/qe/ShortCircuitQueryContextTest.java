@@ -70,16 +70,28 @@ public class ShortCircuitQueryContextTest {
     @Test
     public void testReusableRequiresSameFileCacheQueryLimitBytes() {
         ShortCircuitQueryContext context =
-                new ShortCircuitQueryContext(table("tbl", 10), 10, -1);
+                new ShortCircuitQueryContext(table("tbl", 10), 10, -1, "en_US");
 
         Assertions.assertTrue(context.isReusable(connectContext(-1)));
         Assertions.assertFalse(context.isReusable(connectContext(0)));
     }
 
     @Test
+    public void testReusableRequiresSameLcTimeNames() {
+        ConnectContext ctx = connectContext(-1);
+        ctx.getSessionVariable().setLcTimeNames("zh_CN");
+        ShortCircuitQueryContext context =
+                new ShortCircuitQueryContext(table("tbl", 10), 10, -1, "zh_CN");
+
+        Assertions.assertTrue(context.isReusable(ctx));
+        ctx.getSessionVariable().setLcTimeNames("en_US");
+        Assertions.assertFalse(context.isReusable(ctx));
+    }
+
+    @Test
     public void testReusableStillChecksTableMetadata() {
         ShortCircuitQueryContext context =
-                new ShortCircuitQueryContext(table("tbl", 11), 10, 0);
+                new ShortCircuitQueryContext(table("tbl", 11), 10, 0, "en_US");
 
         Assertions.assertFalse(context.isReusable(connectContext(0)));
     }
@@ -95,7 +107,7 @@ public class ShortCircuitQueryContextTest {
         table.setIndexMeta(baseIndexId, "tbl", baseSchema, 10, 0, (short) 1,
                 TStorageType.COLUMN, KeysType.DUP_KEYS);
         table.setBaseIndexId(baseIndexId);
-        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1);
+        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1, "en_US");
 
         Assertions.assertTrue(context.isReusable(connectContext(-1)));
         table.addPartition(new Partition(3L, "p1",
@@ -107,7 +119,7 @@ public class ShortCircuitQueryContextTest {
     @Test
     public void testDroppedTableCannotReuseCachedPlan() {
         OlapTable table = table("tbl", 10);
-        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1);
+        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1, "en_US");
         Assertions.assertTrue(context.isReusable(connectContext(-1)));
         table.isDropped = true;
         Assertions.assertFalse(context.isReusable(connectContext(-1)));
@@ -116,7 +128,7 @@ public class ShortCircuitQueryContextTest {
     @Test
     public void testRenamedTableCannotReuseCachedPlan() {
         OlapTable table = table("tbl", 10);
-        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1);
+        ShortCircuitQueryContext context = new ShortCircuitQueryContext(table, 10, -1, "en_US");
         Assertions.assertTrue(context.isReusable(connectContext(-1)));
         Mockito.doReturn("renamed").when(table).getName();
         Assertions.assertFalse(context.isReusable(connectContext(-1)));

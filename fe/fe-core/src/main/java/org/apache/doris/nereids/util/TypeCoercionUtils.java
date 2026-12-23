@@ -49,7 +49,6 @@ import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -287,6 +286,9 @@ public class TypeCoercionUtils {
             // If the expected type
             // is already a parent of the input type, no need to cast.
             return Optional.of(input);
+        }
+        if (expected instanceof AnyDataType) {
+            return expected.acceptsType(input) ? Optional.of(input) : Optional.empty();
         }
         if (input instanceof NullType) {
             // Cast null type (usually from null literals) into target types
@@ -1548,8 +1550,7 @@ public class TypeCoercionUtils {
                 && ((VariantType) left.getDataType()).isExecutionV2();
         boolean rightIsVariant = right.getDataType() instanceof VariantType
                 && ((VariantType) right.getDataType()).isExecutionV2();
-        // V2 equality is shared by scalar predicates and canonical hash join keys. Keep
-        // ordering and mixed Variant/scalar comparisons on their existing coercion paths.
+        // V2 equality is shared by scalar predicates and canonical hash join keys.
         if (leftIsVariant && rightIsVariant && comparisonPredicate instanceof EqualPredicate) {
             return comparisonPredicate;
         }
@@ -1561,11 +1562,10 @@ public class TypeCoercionUtils {
             return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
                     castIfNotSameType(right, variantDataType));
         }
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
-                && ((leftIsVariant && left instanceof ElementAt)
-                        || (rightIsVariant && right instanceof ElementAt));
-        if ((leftIsVariant || rightIsVariant)
-                && !isDirectVariantSubpathScalarComparison) {
+        DataType peerType = (leftIsVariant ? right : left).getDataType();
+        boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
+                && !peerType.isVariantType() && !peerType.isNullType();
+        if ((leftIsVariant || rightIsVariant) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariant
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType
@@ -1880,12 +1880,18 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType
+                && ((VariantType) result.get()).isExecutionV2()) {
+            VariantType variantResult = (VariantType) result.get();
+            return Optional.of(variantResult.isComputeV2()
+                    ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE);
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     /** Find an indexed-ANY common type, including nested temporal types. */
@@ -2389,8 +2395,7 @@ public class TypeCoercionUtils {
             return Optional.of(t1);
         }
 
-        if (t1 instanceof VariantType && t2 instanceof VariantType
-                && (((VariantType) t1).isExecutionV2() || ((VariantType) t2).isExecutionV2())) {
+        if (t1 instanceof VariantType && t2 instanceof VariantType) {
             return findCommonVariantType((VariantType) t1, (VariantType) t2);
         }
 

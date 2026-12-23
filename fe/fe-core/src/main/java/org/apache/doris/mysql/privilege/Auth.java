@@ -24,6 +24,8 @@ import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.analysis.WorkloadGroupPattern;
+import org.apache.doris.authentication.AuthenticationIntegrationMeta;
+import org.apache.doris.authentication.AuthenticationIntegrationMgr;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
@@ -70,6 +72,7 @@ import org.apache.doris.thrift.TPrivilegeStatus;
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -81,6 +84,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -161,6 +165,14 @@ public class Auth implements Writable {
         return passwdPolicyManager;
     }
 
+    public boolean isSecureInitialization() {
+        return userManager.isSecureInitialization();
+    }
+
+    public void setSecureInitialization() {
+        userManager.setSecureInitialization();
+    }
+
     public boolean doesRoleExist(String qualifiedRole) {
         return roleManager.getRole(qualifiedRole) != null;
     }
@@ -187,21 +199,20 @@ public class Auth implements Writable {
      * check password, if matched, save the userIdentity in matched entry.
      * the following auth checking should use userIdentity saved in currentUser.
      */
-    public void checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
-            List<UserIdentity> currentUser) throws AuthenticationException {
-        if ((ROOT_USER.equals(remoteUser) || ADMIN_USER.equals(remoteUser)) && Config.skip_localhost_auth_check
-                && "127.0.0.1".equals(remoteHost)) {
+    public boolean checkPassword(String remoteUser, String remoteHost, byte[] remotePasswd, byte[] randomString,
+            List<UserIdentity> currentUser, AuthenticationProtocol protocol) throws AuthenticationException {
+        if (BootstrapAuthPolicy.isRecoveryLogin(remoteUser, remoteHost, protocol, isSecureInitialization())) {
             // in case user forget password.
             if (remoteUser.equals(ROOT_USER)) {
                 currentUser.add(UserIdentity.ROOT);
             } else {
                 currentUser.add(UserIdentity.ADMIN);
             }
-            return;
+            return false;
         }
         readLock();
         try {
-            userManager.checkPassword(remoteUser, remoteHost, remotePasswd, randomString, currentUser);
+            return userManager.checkPassword(remoteUser, remoteHost, remotePasswd, randomString, currentUser, protocol);
         } finally {
             readUnlock();
         }
@@ -232,25 +243,46 @@ public class Auth implements Writable {
     }
 
     public boolean shouldSkipPasswordVerificationAfterCertAuth(UserIdentity userIdentity) {
-        return requiresCertificateAuth(userIdentity) && Config.tls_cert_based_auth_ignore_password;
+        return requiresCertificateAuth(userIdentity) && Config.tls_cert_based_auth_ignore_password
+                && !isAuthenticationBound(userIdentity);
     }
 
     public void checkPlainPassword(String remoteUser, String remoteHost, String remotePasswd,
             List<UserIdentity> currentUser) throws AuthenticationException {
+        if (getAuthenticationBinding(remoteUser, remoteHost) != null) {
+            throw new AuthenticationException(ErrorCode.ERR_ACCESS_DENIED_ERROR, remoteUser + "@" + remoteHost, "YES");
+        }
         // Check the LDAP password when the user exists in the LDAP service.
         if (ldapManager.doesUserExist(remoteUser)) {
             if (!ldapManager.checkUserPasswd(remoteUser, remotePasswd, remoteHost, currentUser)) {
                 throw new AuthenticationException(ErrorCode.ERR_ACCESS_DENIED_ERROR, remoteUser + "@" + remoteHost,
                         Strings.isNullOrEmpty(remotePasswd) ? "NO" : "YES");
             }
-        } else {
-            readLock();
-            try {
-                userManager.checkPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
-            } finally {
-                readUnlock();
+            if (getAuthenticationBinding(remoteUser, remoteHost) != null) {
+                throw new AuthenticationException(ErrorCode.ERR_ACCESS_DENIED_ERROR,
+                        remoteUser + "@" + remoteHost, "YES");
             }
+            // an LDAP-accepted credential still does not open a Doris account under ACCOUNT_LOCK
+            if (currentUser != null && !currentUser.isEmpty()) {
+                checkAccountLocked(currentUser.get(0));
+            }
+        } else {
+            checkLocalPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
         }
+    }
+
+    public void checkLocalPlainPassword(String remoteUser, String remoteHost, String remotePasswd,
+            List<UserIdentity> currentUser) throws AuthenticationException {
+        readLock();
+        try {
+            userManager.checkPlainPassword(remoteUser, remoteHost, remotePasswd, currentUser);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public void checkAccountLocked(UserIdentity userIdentity) throws AuthenticationException {
+        passwdPolicyManager.checkAccountLocked(userIdentity);
     }
 
     public void checkPlainPasswordForUserIdentity(UserIdentity userIdentity, String remotePasswd,
@@ -263,11 +295,35 @@ public class Auth implements Writable {
         }
     }
 
-    public void checkPasswordForUserIdentity(UserIdentity userIdentity, byte[] remotePasswd, byte[] randomString,
-            List<UserIdentity> currentUser) throws AuthenticationException {
+    public boolean checkPasswordForUserIdentity(UserIdentity userIdentity, String remoteHost,
+            byte[] remotePasswd, byte[] randomString, List<UserIdentity> currentUser,
+            AuthenticationProtocol protocol) throws AuthenticationException {
         readLock();
         try {
-            userManager.checkPasswordForUserIdentity(userIdentity, remotePasswd, randomString, currentUser);
+            return userManager.checkPasswordForUserIdentity(userIdentity, remoteHost, remotePasswd,
+                    randomString, currentUser, protocol);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public boolean checkBootstrapAuthentication(UserIdentity identity, String remoteHost,
+            AuthenticationProtocol protocol) throws AuthenticationException {
+        if (!identity.isSystemUser()) {
+            return false;
+        }
+        if (BootstrapAuthPolicy.isRecoveryLogin(identity.getQualifiedUser(), remoteHost, protocol,
+                isSecureInitialization())) {
+            return false;
+        }
+        readLock();
+        try {
+            User user = userManager.getUserByUserIdentity(identity);
+            // Temporary identities supplied by external authentication have no local password.
+            if (user == null) {
+                return false;
+            }
+            return BootstrapAuthPolicy.check(user, isSecureInitialization(), remoteHost, protocol, false);
         } finally {
             readUnlock();
         }
@@ -318,6 +374,103 @@ public class Auth implements Writable {
 
     public List<UserIdentity> getUserIdentityForExternalAuth(String remoteUser, String remoteHost) {
         return userManager.getUserIdentityUncheckPasswd(remoteUser, remoteHost);
+    }
+
+    /** Return only the first host match; a failed match must never fall through to another host. */
+    public User getAuthenticationBinding(String remoteUser, String remoteHost) {
+        readLock();
+        try {
+            List<UserIdentity> candidates = userManager.getUserIdentityUncheckPasswd(remoteUser, remoteHost);
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            User user = userManager.getAuthenticationUser(userManager.getUserByUserIdentity(candidates.get(0)));
+            if (!user.isAuthenticationBound()) {
+                return null;
+            }
+            // Authentication performs external IO after the lock is released. Snapshot the binding.
+            User snapshot = new User();
+            snapshot.setUserIdentity(user.getDomainUserIdentity());
+            snapshot.setAuthenticationBinding(user.getAuthIntegration(), user.getAuthIdentity());
+            return snapshot;
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public boolean isAuthenticationBound(UserIdentity identity) {
+        readLock();
+        try {
+            User user = userManager.getUserByUserIdentity(identity);
+            return user != null && userManager.getAuthenticationUser(user).isAuthenticationBound();
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /** Snapshot one exact account and its policy rows before SHOW CREATE renders them. */
+    public Pair<User, List<List<String>>> getUserForShowCreate(UserIdentity identity) throws AnalysisException {
+        readLock();
+        try {
+            User user = userManager.getUserByUserIdentity(identity);
+            if (user == null || user.isSetByDomainResolver()) {
+                throw new AnalysisException(String.format("User: %s does not exist", identity));
+            }
+            // DDL replaces the stored UserIdentity when TLS requirements change. Copy the
+            // mutable User fields while Auth's lock excludes binding, lock and comment updates.
+            User snapshot = new User();
+            snapshot.setUserIdentity(user.getUserIdentity());
+            snapshot.setAuthenticationBinding(user.getAuthIntegration(), user.getAuthIdentity());
+            snapshot.setComment(user.getComment());
+            return Pair.of(snapshot, passwdPolicyManager.getPolicyInfo(identity));
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public List<UserIdentity> getUsersBoundToIntegration(String integrationName) {
+        readLock();
+        try {
+            List<UserIdentity> identities = new ArrayList<>();
+            for (List<User> users : userManager.getNameToUsers().values()) {
+                for (User user : users) {
+                    if (!user.isSetByDomainResolver() && integrationName.equals(user.getAuthIntegration())) {
+                        identities.add(user.getUserIdentity());
+                    }
+                }
+            }
+            identities.sort(java.util.Comparator.comparing(UserIdentity::toString));
+            return identities;
+        } finally {
+            readUnlock();
+        }
+    }
+
+    private String normalizeAuthenticationBinding(UserIdentity identity, String integrationName,
+            String rawIdentity, PasswordOptions options) throws DdlException {
+        if (identity.isRootUser() || ADMIN_USER.equals(identity.getQualifiedUser())) {
+            throw new DdlException("Can not bind root or admin to an authentication integration");
+        }
+        if (options.hasPasswordPolicy()) {
+            throw new DdlException("Password policies are not supported for authentication-bound users");
+        }
+        AuthenticationIntegrationMeta meta = Env.getCurrentEnv().getAuthenticationIntegrationMgr()
+                .getAuthenticationIntegration(integrationName);
+        if (meta == null) {
+            throw new DdlException("Authentication integration " + integrationName + " does not exist");
+        }
+        try {
+            return Env.getCurrentEnv().getAuthenticationIntegrationRuntime().normalizeBoundIdentity(meta, rawIdentity);
+        } catch (org.apache.doris.authentication.AuthenticationException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+    }
+
+    private byte[] newBoundPassword() {
+        // No caller receives the generated secret. Older FEs still see a nonempty password hash.
+        byte[] secret = new byte[32];
+        new java.security.SecureRandom().nextBytes(secret);
+        return MysqlPassword.makeScrambledPassword(java.util.Base64.getEncoder().encodeToString(secret));
     }
 
     public boolean doesUserExist(String remoteUser, String remoteHost) {
@@ -530,15 +683,25 @@ public class Auth implements Writable {
     }
 
     public void createUser(CreateUserInfo info) throws DdlException {
-        createUserInternal(info.getUserIdent(), info.getRole(),
-                info.getPassword(), info.isIfNotExist(), info.getPasswordOptions(),
-                info.getComment(), info.getUserId(), false);
+        AuthenticationIntegrationMgr integrations = Env.getCurrentEnv().getAuthenticationIntegrationMgr();
+        integrations.readLock();
+        try {
+            String integration = info.getAuthIntegration();
+            String identity = integration == null ? null : normalizeAuthenticationBinding(info.getUserIdent(),
+                    integration, info.getAuthIdentity(), info.getPasswordOptions());
+            createUserInternal(info.getUserIdent(), info.getRole(),
+                    integration == null ? info.getPassword() : newBoundPassword(), info.isIfNotExist(),
+                    info.getPasswordOptions(), info.getComment(), info.getUserId(), false, integration, identity);
+        } finally {
+            integrations.readUnlock();
+        }
     }
 
     public void replayCreateUser(PrivInfo privInfo) {
         try {
             createUserInternal(privInfo.getUserIdent(), privInfo.getRole(), privInfo.getPasswd(), false,
-                    privInfo.getPasswordOptions(), privInfo.getComment(), privInfo.getUserId(), true);
+                    privInfo.getPasswordOptions(), privInfo.getComment(), privInfo.getUserId(), true,
+                    privInfo.getAuthIntegration(), privInfo.getAuthIdentity());
         } catch (DdlException e) {
             LOG.error("should not happen", e);
         }
@@ -547,6 +710,13 @@ public class Auth implements Writable {
     private void createUserInternal(UserIdentity userIdent, String roleName, byte[] password,
             boolean ignoreIfExists, PasswordOptions passwordOptions, String comment, String userId, boolean isReplay)
             throws DdlException {
+        createUserInternal(userIdent, roleName, password, ignoreIfExists, passwordOptions, comment, userId,
+                isReplay, null, null);
+    }
+
+    private void createUserInternal(UserIdentity userIdent, String roleName, byte[] password,
+            boolean ignoreIfExists, PasswordOptions passwordOptions, String comment, String userId, boolean isReplay,
+            String authIntegration, String authIdentity) throws DdlException {
         writeLock();
         try {
             // check if role exist
@@ -567,17 +737,22 @@ public class Auth implements Writable {
                 throw new DdlException("User " + userIdent + " already exist");
             }
 
+            if (!isReplay && authIntegration != null) {
+                userManager.checkDomainAuthenticationBinding(userIdent);
+            }
+
             // create user
             try {
                 // we should not throw AnalysisException at here,so transfer it
                 User user = userManager.createUser(userIdent, password, null, false, comment);
+                user.setAuthenticationBinding(authIntegration, authIdentity);
                 if (Strings.isNullOrEmpty(user.getUserId())) {
                     user.setUserId(userId);
                 }
             } catch (PatternMatcherException e) {
                 throw new DdlException("create user failed,", e);
             }
-            if (password != null) {
+            if (password != null && authIntegration == null) {
                 // save password to password history
                 passwdPolicyManager.updatePassword(userIdent, password);
             }
@@ -594,11 +769,12 @@ public class Auth implements Writable {
                     propertyMgr.getMaxConn(userIdent.getQualifiedUser()));
 
             // 5. update password policy
-            passwdPolicyManager.updatePolicy(userIdent, password, passwordOptions);
+            passwdPolicyManager.updatePolicy(userIdent, authIntegration == null ? password : null, passwordOptions);
 
             if (!isReplay) {
                 PrivInfo privInfo = new PrivInfo(userIdent, null, password,
                         roleName, passwordOptions, comment, userId);
+                privInfo.setAuthenticationBinding(authIntegration, authIdentity);
                 Env.getCurrentEnv().getEditLog().logCreateUser(privInfo);
             }
             LOG.info("finished to create user: {}, is replay: {}", userIdent, isReplay);
@@ -1033,10 +1209,19 @@ public class Auth implements Writable {
                 false /* set by resolver */, false);
     }
 
+    // MySQL-compatible SET PASSWORD ... RETAIN CURRENT PASSWORD: keep the
+    // previous password valid as the secondary password.
+    public void setPassword(UserIdentity userIdentity, byte[] password,
+            boolean retainCurrent) throws DdlException {
+        setPasswordInternal(userIdentity, password, null, true /* err on non exist */,
+                false /* set by resolver */, retainCurrent, false);
+    }
+
     public void replaySetPassword(PrivInfo info) {
         try {
             setPasswordInternal(info.getUserIdent(), info.getPasswd(), null, true /* err on non exist */,
-                    false /* set by resolver */, true);
+                    false /* set by resolver */, info.isRetainPasswd(), true, true, info.getAuthIntegration(),
+                    info.getAuthIdentity());
         } catch (DdlException e) {
             LOG.error("should not happened", e);
         }
@@ -1044,29 +1229,132 @@ public class Auth implements Writable {
 
     public void setPasswordInternal(UserIdentity userIdent, byte[] password, UserIdentity domainUserIdent,
             boolean errOnNonExist, boolean setByResolver, boolean isReplay) throws DdlException {
+        setPasswordInternal(userIdent, password, domainUserIdent, errOnNonExist, setByResolver,
+                false /* retain current password */, isReplay);
+    }
+
+    public void setPasswordInternal(UserIdentity userIdent, byte[] password, UserIdentity domainUserIdent,
+            boolean errOnNonExist, boolean setByResolver, boolean retainCurrent,
+            boolean isReplay) throws DdlException {
+        setPasswordInternal(userIdent, password, domainUserIdent, errOnNonExist, setByResolver,
+                retainCurrent, isReplay, false, null, null);
+    }
+
+    private void setPasswordInternal(UserIdentity userIdent, byte[] password, UserIdentity domainUserIdent,
+            boolean errOnNonExist, boolean setByResolver, boolean retainCurrent, boolean isReplay,
+            boolean replaceBinding, String authIntegration, String authIdentity) throws DdlException {
         Preconditions.checkArgument(!setByResolver || domainUserIdent != null, setByResolver + ", " + domainUserIdent);
         writeLock();
         try {
-            if (!isReplay) {
+            User user = userManager.getUserByUserIdentity(userIdent);
+            boolean wasBound = user != null && user.isAuthenticationBound();
+            if (!isReplay && !replaceBinding && wasBound) {
+                throw new DdlException("SET PASSWORD is not supported for authentication-bound users; "
+                        + "use ALTER USER ... IDENTIFIED BY");
+            }
+            if (!isReplay && authIntegration != null) {
+                userManager.checkDomainAuthenticationBinding(userIdent);
+            }
+            if (!isReplay && retainCurrent && (wasBound || authIntegration != null)) {
+                // The "current password" of an authentication-bound account is a
+                // generated placeholder nobody holds: there is nothing to retain
+                // on the way out of a binding, and nothing worth keeping on the
+                // way in (native authentication is refused while bound).
+                throw new DdlException("Current password cannot be retained for user " + userIdent
+                        + (wasBound ? " because the account is bound to an authentication integration"
+                                : " while binding it to an authentication integration"));
+            }
+            if (!isReplay && authIntegration == null) {
                 if (!passwdPolicyManager.checkPasswordHistory(userIdent, password)) {
                     ErrorReport.reportDdlException(ErrorCode.ERR_CREDENTIALS_CONTRADICT_TO_HISTORY,
                             userIdent.getQualifiedUser(), userIdent.getHost());
                 }
+                if (retainCurrent) {
+                    // MySQL-compatible RETAIN CURRENT PASSWORD constraint:
+                    // "If you specify RETAIN CURRENT PASSWORD for an account
+                    // that has an empty primary password, the statement
+                    // fails." Checked here (not only at analysis) so every
+                    // caller is covered; skipped on replay (the journal
+                    // already passed this check). NB an EMPTY NEW password is
+                    // NOT an error — it empties the secondary as well (MySQL
+                    // semantics, handled in UserManager.setPassword).
+                    if (user == null || user.getPassword() == null
+                            || user.getPassword().getPassword() == null
+                            || user.getPassword().getPassword().length == 0) {
+                        throw new DdlException(
+                                "Current password cannot be retained for user " + userIdent
+                                        + " because it does not exist or is empty");
+                    }
+                }
             }
-            userManager.setPassword(userIdent, password, errOnNonExist);
-            if (password != null) {
+            // An authentication-binding transition (into, out of or between
+            // integrations) retires the retained secondary password instead of
+            // carrying it: MySQL discards the secondary password when the
+            // authentication plugin changes, and the bound-user guard refuses
+            // native logins only WHILE the account is bound, so a password
+            // retained before the external-authentication period would
+            // otherwise come back to life beside the new one once the account
+            // returns to native authentication. Derived from the account's
+            // state and the journal's binding, so a follower replays the same
+            // outcome.
+            boolean bindingChanges = wasBound || authIntegration != null;
+            userManager.setPassword(userIdent, password, errOnNonExist, retainCurrent, bindingChanges);
+            if (replaceBinding && user != null) {
+                user.setAuthenticationBinding(authIntegration, authIdentity);
+            }
+            if (authIntegration != null) {
+                passwdPolicyManager.clearPasswordPolicy(userIdent);
+            }
+            if (password != null && authIntegration == null) {
                 // save password to password history
                 passwdPolicyManager.updatePassword(userIdent, password);
             }
+            if (userIdent.isDomain() && user != null) {
+                userManager.refreshAuthenticationBinding(userIdent);
+            }
 
             if (!isReplay) {
-                PrivInfo info = new PrivInfo(userIdent, null, password, null, null);
+                PrivInfo info = new PrivInfo(userIdent, null, password, null, null, retainCurrent);
+                info.setAuthenticationBinding(authIntegration, authIdentity);
                 Env.getCurrentEnv().getEditLog().logSetPassword(info);
             }
         } finally {
             writeUnlock();
         }
-        LOG.info("finished to set password for {}. is replay: {}", userIdent, isReplay);
+        LOG.info("finished to set password for {}. is replay: {}, retain current: {}",
+                userIdent, isReplay, retainCurrent);
+    }
+
+    /**
+     * MySQL-compatible "ALTER USER ... DISCARD OLD PASSWORD": drop the
+     * retained secondary password. Not a password change, so the password
+     * policy state (history, creation time) is left untouched.
+     *
+     * <p>Journaled as an OP_ALTER_USER entry whose carrier op is
+     * SET_PASSWORD_POLICY with every option UNSET plus a discard marker
+     * ({@link AlterUserOperationLog#discardOldPassword}). An FE binary
+     * without this feature ignores the marker and replays a policy update
+     * that changes nothing, so the journal stays readable by pre-feature
+     * binaries with no side effect. A new AlterUserOpType name is not an
+     * option there (an unknown enum name deserializes as null and fails
+     * replay), and neither is OP_SET_PASSWORD with the unchanged primary (a
+     * pre-feature binary's set-password replay appends that primary to the
+     * password history and refreshes the password creation time).
+     */
+    private void discardOldPasswordInternal(UserIdentity userIdent, boolean isReplay) throws DdlException {
+        writeLock();
+        try {
+            userManager.discardOldPassword(userIdent, true /* err on non exist */);
+            if (userIdent.isDomain()) {
+                userManager.refreshAuthenticationBinding(userIdent);
+            }
+            if (!isReplay) {
+                Env.getCurrentEnv().getEditLog().logAlterUser(AlterUserOperationLog.discardOldPassword(userIdent));
+            }
+        } finally {
+            writeUnlock();
+        }
+        LOG.info("finished to discard old password for {}. is replay: {}", userIdent, isReplay);
     }
 
     public void setLdapPassword(String ldapPassword) {
@@ -1399,6 +1687,18 @@ public class Auth implements Writable {
         return userAuthInfos;
     }
 
+    /**
+     * The Password column of SHOW ALL GRANTS and SHOW PROC '/auth': "Yes (dual)" while the account also holds
+     * a retained secondary password (RETAIN CURRENT PASSWORD), so an administrator can list every account whose
+     * previous password still authenticates without reading the audit log for RETAIN clauses.
+     */
+    private static String passwordColumnOf(User user) {
+        if (!user.hasPassword()) {
+            return "No";
+        }
+        return user.hasSecondaryPassword() ? "Yes (dual)" : "Yes";
+    }
+
     private void getUserAuthInfo(List<List<String>> userAuthInfos, UserIdentity userIdent) {
         // AuthProcDir.TITLE_NAMES
         List<String> userAuthInfo = Lists.newArrayList();
@@ -1407,7 +1707,8 @@ public class Auth implements Writable {
         String requireSan = Strings.isNullOrEmpty(userIdent.getSanRequirementSql())
                 ? FeConstants.null_string
                 : userIdent.getSanRequirementSql();
-        if (isLdapAuthEnabled() && ldapManager.doesUserExist(userIdent.getQualifiedUser())) {
+        if (!isAuthenticationBound(userIdent) && isLdapAuthEnabled()
+                && ldapManager.doesUserExist(userIdent.getQualifiedUser())) {
             // ============== Comment ==============
             userAuthInfo.add(FeConstants.null_string);
             LdapUserInfo ldapUserInfo = ldapManager.getUserInfo(userIdent.getQualifiedUser());
@@ -1415,6 +1716,7 @@ public class Auth implements Writable {
             userAuthInfo.add(ldapUserInfo.isSetPasswd() ? "Yes" : "No");
             // ============== RequireSan ==============
             userAuthInfo.add(requireSan);
+            userAuthInfo.add("");
             // ============== Roles ==============
             userAuthInfo.add(Joiner.on(",").join(getRoleNamesByUserWithLdap(userIdent,
                     ConnectContext.get().getSessionVariable().showUserDefaultRole)));
@@ -1425,13 +1727,15 @@ public class Auth implements Writable {
                 userAuthInfo.add(FeConstants.null_string);
                 userAuthInfo.add(FeConstants.null_string);
                 userAuthInfo.add(FeConstants.null_string);
+                userAuthInfo.add(FeConstants.null_string);
             } else {
                 // ============== Comment ==============
                 userAuthInfo.add(user.getComment());
                 // ============== Password ==============
-                userAuthInfo.add(user.hasPassword() ? "Yes" : "No");
+                userAuthInfo.add(user.isAuthenticationBound() ? "No" : passwordColumnOf(user));
                 // ============== RequireSan ==============
                 userAuthInfo.add(requireSan);
+                userAuthInfo.add(Strings.nullToEmpty(user.getAuthIntegration()));
                 // ============== Roles ==============
                 userAuthInfo.add(Joiner.on(",").join(userRoleManager
                         .getRolesByUser(userIdent, ConnectContext.get().getSessionVariable().showUserDefaultRole)));
@@ -1736,28 +2040,105 @@ public class Auth implements Writable {
         }
     }
 
-    public void setInitialRootPassword(String initialRootPassword) {
-        // Skip set root password if `initial_root_password` set to empty string
+    public static byte[] parseInitialRootPassword(String initialRootPassword) throws AnalysisException {
+        if (StringUtils.isEmpty(initialRootPassword)) {
+            return new byte[0];
+        }
+        try {
+            return MysqlPassword.checkPassword(initialRootPassword);
+        } catch (AnalysisException e) {
+            // The configured value can be plaintext. Never include it in errors or exception causes.
+            throw new AnalysisException("initial_root_password must be a two-stage SHA-1 hash");
+        }
+    }
+
+    public void setInitialRootPassword(String initialRootPassword) throws DdlException {
         if (StringUtils.isEmpty(initialRootPassword)) {
             return;
         }
-        byte[] scramble;
+        writeLock();
         try {
-            scramble = MysqlPassword.checkPassword(initialRootPassword);
-        } catch (AnalysisException e) {
-            // Skip set root password if `initial_root_password` is not valid 2-staged SHA-1 encrypted
-            // Do not echo the configured value: this branch is reached precisely when it is not a
-            // 2-staged SHA-1 hash, which usually means a plaintext password was configured.
-            LOG.warn("initial_root_password is not valid 2-staged SHA-1 encrypted, ignore it");
+            if (!hasEmptyPassword(UserIdentity.ROOT)) {
+                return;
+            }
+            byte[] scramble;
+            try {
+                scramble = parseInitialRootPassword(initialRootPassword);
+            } catch (AnalysisException e) {
+                // Invalid input may be plaintext: preserve neither the value nor its original exception.
+                throw new DdlException("initial_root_password must be a two-stage SHA-1 hash");
+            }
+            setPasswordInternal(UserIdentity.ROOT, scramble, null, true, false, false);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    public boolean hasEmptyPassword(UserIdentity identity) {
+        readLock();
+        try {
+            User user = Preconditions.checkNotNull(userManager.getUserByUserIdentity(identity),
+                    "Missing account: %s", identity);
+            return user.getPassword().getPassword().length == 0;
+        } finally {
+            readUnlock();
+        }
+    }
+
+    public void afterPasswordChange(ConnectContext ctx, UserIdentity identity, byte[] password) {
+        if (!identity.equals(ctx.getCurrentUserIdentity())) {
             return;
         }
-        UserIdentity rootUser = new UserIdentity(ROOT_USER, "%");
-        rootUser.setIsAnalyzed();
-        try {
-            setPasswordInternal(rootUser, scramble, null, false, false, false);
-        } catch (DdlException e) {
-            LOG.warn("Fail to set initial root password, ignore it", e);
+        if (password != null && password.length != 0) {
+            ctx.setPasswordResetRequired(false);
         }
+        if (!identity.equals(UserIdentity.ROOT) || !hasEmptyPassword(UserIdentity.ADMIN)) {
+            return;
+        }
+        String message = "admin has no password and the legacy empty-password login policy is enabled. ";
+        if (isSecureInitialization() && !Config.allow_empty_password_for_root_admin) {
+            message = "admin has no password and cannot log in with a password. ";
+            if (Config.skip_localhost_auth_check) {
+                message = "admin has no password; local recovery login is enabled. ";
+            }
+        }
+        ctx.getState().setOk(0, 0, message + "Run ALTER USER 'admin' IDENTIFIED BY '...' if you need it.");
+    }
+
+    public void logBootstrapAuthenticationState() {
+        if (Config.allow_empty_password_for_root_admin) {
+            logAuthenticationWarning("allow_empty_password_for_root_admin is enabled; intended only for tests");
+        }
+        if (Config.skip_localhost_auth_check) {
+            logAuthenticationWarning("skip_localhost_auth_check is enabled; "
+                    + "local root/admin password checks are skipped");
+        }
+        for (UserIdentity identity : ImmutableList.of(UserIdentity.ROOT, UserIdentity.ADMIN)) {
+            if (!hasEmptyPassword(identity)) {
+                continue;
+            }
+            String name = identity.getQualifiedUser();
+            if (!isSecureInitialization() || Config.allow_empty_password_for_root_admin) {
+                logAuthenticationWarning("user '" + name + "' has an empty password and accepts password logins "
+                        + "from any host unless locked");
+                continue;
+            }
+            if (Config.skip_localhost_auth_check) {
+                logAuthenticationWarning("user '" + name + "' has an empty password; local MySQL recovery is enabled");
+                continue;
+            }
+            if (identity.equals(UserIdentity.ROOT)) {
+                logAuthenticationWarning("root has no password; only local MySQL bootstrap login is allowed "
+                        + "until one is set");
+                continue;
+            }
+            LOG.info("admin has no password and cannot authenticate with it; root can enable admin with ALTER USER");
+        }
+    }
+
+    private void logAuthenticationWarning(String message) {
+        LOG.warn("SECURITY WARNING: {}", message);
+        org.apache.doris.common.LogUtils.stdout("SECURITY WARNING: " + message);
     }
 
     public List<List<String>> getRoleInfo() {
@@ -1929,13 +2310,31 @@ public class Auth implements Writable {
     }
 
     public void alterUser(AlterUserInfo info) throws DdlException {
-        alterUserInternal(info.isIfExist(), info.getOpType(), info.getUserIdent(), info.getPassword(),
-                null, info.getPasswordOptions(), info.getComment(), false);
+        AuthenticationIntegrationMgr integrations = Env.getCurrentEnv().getAuthenticationIntegrationMgr();
+        integrations.readLock();
+        try {
+            String integration = info.getAuthIntegration();
+            String identity = integration == null ? null : normalizeAuthenticationBinding(info.getUserIdent(),
+                    integration, info.getAuthIdentity(), info.getPasswordOptions());
+            byte[] password = integration == null ? info.getPassword() : newBoundPassword();
+            alterUserInternal(info.isIfExist(), info.getOpType(), info.getUserIdent(), password, null,
+                    info.getPasswordOptions(), info.getComment(), info.isRetainCurrentPassword(), false,
+                    integration, identity);
+        } finally {
+            integrations.readUnlock();
+        }
     }
 
     public void replayAlterUser(AlterUserOperationLog log) {
         try {
-            alterUserInternal(true, log.getOp(), log.getUserIdent(), log.getPassword(), log.getRole(),
+            // A DISCARD OLD PASSWORD entry carries op = SET_PASSWORD_POLICY
+            // (a no-op for pre-feature binaries) plus the discard marker; the
+            // marker decides what this binary replays.
+            AlterUserOpType opType = log.isDiscardOldPassword() ? AlterUserOpType.DISCARD_OLD_PASSWORD : log.getOp();
+            // retainCurrent is always false here: the SET_PASSWORD
+            // branch (the only one it applies to) journals via
+            // logSetPassword/PrivInfo, which carries the flag itself.
+            alterUserInternal(true, opType, log.getUserIdent(), log.getPassword(), log.getRole(),
                     log.getPasswordOptions(), log.getComment(), true);
         } catch (DdlException e) {
             LOG.error("should not happen", e);
@@ -1945,6 +2344,13 @@ public class Auth implements Writable {
     private void alterUserInternal(boolean ifExists, AlterUserOpType opType, UserIdentity userIdent, byte[] password,
                                    String role, PasswordOptions passwordOptions, String comment,
                                    boolean isReplay) throws DdlException {
+        alterUserInternal(ifExists, opType, userIdent, password, role, passwordOptions, comment,
+                false /* retain current password */, isReplay, null, null);
+    }
+
+    private void alterUserInternal(boolean ifExists, AlterUserOpType opType, UserIdentity userIdent, byte[] password,
+            String role, PasswordOptions passwordOptions, String comment, boolean retainCurrent,
+            boolean isReplay, String authIntegration, String authIdentity) throws DdlException {
         writeLock();
         try {
             if (!doesUserExist(userIdent)) {
@@ -1955,13 +2361,32 @@ public class Auth implements Writable {
             }
             switch (opType) {
                 case SET_PASSWORD:
-                    setPasswordInternal(userIdent, password, null, false, false, isReplay);
+                    setPasswordInternal(userIdent, password, null, false, false, retainCurrent, isReplay,
+                            true, authIntegration, authIdentity);
+                    if (!isReplay && authIntegration != null && ConnectContext.get() != null) {
+                        ConnectContext.get().getState().setOk(0, 1,
+                                "Local password policies and password history cleared");
+                    }
+                    break;
+                case DISCARD_OLD_PASSWORD:
+                    // MySQL-compatible "ALTER USER ... DISCARD OLD PASSWORD":
+                    // drop the retained secondary password and immediately
+                    // refresh a domain account's resolved-IP entries under the
+                    // same Auth write lock. Journals its own
+                    // OP_ALTER_USER entry (see discardOldPasswordInternal).
+                    discardOldPasswordInternal(userIdent, isReplay);
                     break;
                 case SET_ROLE:
                     setRoleToUser(userIdent, role);
                     break;
                 case SET_PASSWORD_POLICY:
+                    if (!isReplay && isAuthenticationBound(userIdent)) {
+                        throw new DdlException("Password policies are not supported for authentication-bound users");
+                    }
                     passwdPolicyManager.updatePolicy(userIdent, null, passwordOptions);
+                    break;
+                case LOCK_ACCOUNT:
+                    passwdPolicyManager.lockUser(userIdent);
                     break;
                 case UNLOCK_ACCOUNT:
                     passwdPolicyManager.unlockUser(userIdent);
@@ -1975,9 +2400,17 @@ public class Auth implements Writable {
                 default:
                     throw new DdlException("Unknown alter user operation type: " + opType.name());
             }
-            if (opType != AlterUserOpType.SET_PASSWORD && !isReplay) {
+            if (userIdent.isDomain() && (opType == AlterUserOpType.LOCK_ACCOUNT
+                    || opType == AlterUserOpType.UNLOCK_ACCOUNT)) {
+                userManager.refreshAuthenticationBinding(userIdent);
+            }
+            if (opType != AlterUserOpType.SET_PASSWORD && opType != AlterUserOpType.DISCARD_OLD_PASSWORD
+                    && !isReplay) {
                 // For SET_PASSWORD:
                 //      the edit log is wrote in "setPasswordInternal"
+                // For DISCARD_OLD_PASSWORD:
+                //      the edit log is wrote in "discardOldPasswordInternal"
+                //      (a no-op carrier for pre-feature binaries)
                 AlterUserOperationLog log = new AlterUserOperationLog(opType, userIdent, password, role,
                         passwordOptions, comment);
                 Env.getCurrentEnv().getEditLog().logAlterUser(log);
@@ -2005,6 +2438,9 @@ public class Auth implements Writable {
             throw new DdlException("user: " + userIdent + " does not exist");
         }
         user.setUserIdentity(userIdent);
+        if (userIdent.isDomain()) {
+            userManager.refreshAuthenticationBinding(userIdent);
+        }
     }
 
     private void modifyComment(UserIdentity userIdent, String comment) throws DdlException {
@@ -2202,7 +2638,9 @@ public class Auth implements Writable {
                         // authentication_string hash and the password_policy.history_passwords
                         // digests are always masked, for every caller and even when empty, so no
                         // secret material (or its presence/absence) leaks.
-                        userInfo.set(23, PASSWORD_MASK);
+                        userInfo.set(22, Strings.nullToEmpty(user.getAuthIntegration()));
+                        userInfo.set(23, user.isAuthenticationBound()
+                                ? Strings.nullToEmpty(user.getAuthIdentity()) : PASSWORD_MASK);
                         userInfo.set(27, PASSWORD_MASK);
                         userInfos.add(userInfo);
                     }

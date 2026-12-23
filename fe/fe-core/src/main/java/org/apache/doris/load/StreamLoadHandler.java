@@ -38,6 +38,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.ThriftLogHelper;
 import org.apache.doris.load.routineload.RoutineLoadJob;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.nereids.load.NereidsCloudStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
@@ -79,20 +80,18 @@ public class StreamLoadHandler {
     private Boolean isMultiTableRequest;
     private AtomicInteger multiTableFragmentInstanceIdIndex;
     private TStreamLoadPutResult result;
-    private String clientAddr;
     private Database db;
     private List<OlapTable> tables = Lists.newArrayList();
     private long timeoutMs;
     private List fragmentParams = Lists.newArrayList();
 
     public StreamLoadHandler(TStreamLoadPutRequest request, AtomicInteger indexId,
-            TStreamLoadPutResult result, String clientAddr) {
+            TStreamLoadPutResult result) {
         this.request = request;
         this.timeoutMs = request.isSetThriftRpcTimeoutMs() ? request.getThriftRpcTimeoutMs() : 5000;
         this.isMultiTableRequest = indexId != null;
         this.multiTableFragmentInstanceIdIndex = indexId;
         this.result = result;
-        this.clientAddr = clientAddr;
     }
 
     /**
@@ -139,9 +138,9 @@ public class StreamLoadHandler {
             return;
         }
 
-        ctx.setRemoteIP(request.isSetAuthCode() ? clientAddr : request.getUserIp());
+        ctx.setRemoteIP(request.getUserIp());
         String userName = ClusterNamespace.getNameFromFullName(request.getUser());
-        if (!request.isSetToken() && !request.isSetAuthCode() && !Strings.isNullOrEmpty(userName)) {
+        if (!request.isSetToken() && !Strings.isNullOrEmpty(userName)) {
             ctx.setCurrentUserIdentity(resolveCloudLoadUserIdentity(userName));
         }
         if (request.isSetBackendId()) {
@@ -151,9 +150,9 @@ public class StreamLoadHandler {
                 throw new UserException("Backend " + backendId + " does not exist");
             }
             String computeGroup = backend.getCloudClusterName();
-            // Token/auth-code and user-less internal loads keep their existing trusted path. Regular
+            // Token and user-less internal loads keep their existing trusted path. Regular
             // stream loads must still validate compute group privilege, existence, and status.
-            if (request.isSetToken() || request.isSetAuthCode() || Strings.isNullOrEmpty(userName)) {
+            if (request.isSetToken() || Strings.isNullOrEmpty(userName)) {
                 ctx.setCloudCluster(computeGroup);
             } else {
                 ((CloudEnv) Env.getCurrentEnv()).changeCloudCluster(computeGroup, ctx);
@@ -173,6 +172,10 @@ public class StreamLoadHandler {
     }
 
     private UserIdentity resolveCloudLoadUserIdentity(String userName) throws UserException {
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(userName, request.getUserIp()) != null) {
+            throw new UserException("Authentication-bound users must authenticate through their integration");
+        }
+
         CertificateAuthDecision certDecision = StreamLoadCertificateAuthHelper.authenticateForwarded(
                 CERT_RUNTIME_AUTH_SERVICE,
                 userName,
@@ -186,7 +189,10 @@ public class StreamLoadHandler {
 
         List<UserIdentity> currentUser = Lists.newArrayList();
         try {
-            if (certDecision.shouldSkipPasswordVerification()) {
+            if (certDecision.shouldSkipPasswordVerification()
+                    && !Env.getCurrentEnv().getAuth().isAuthenticationBound(certDecision.getUserIdentity())) {
+                Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
+                        certDecision.getUserIdentity(), request.getUserIp(), AuthenticationProtocol.OTHER);
                 return certDecision.getUserIdentity();
             }
             if (certDecision.isVerified()) {

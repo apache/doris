@@ -21,12 +21,15 @@
 #include <gtest/gtest-test-part.h>
 
 #include <string>
+#include <string_view>
 
 #include "common/exception.h"
 #include "core/data_type_serde/datelike_serde_common.hpp"
 #include "core/types.h"
+#include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "gtest/gtest_pred_impl.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -42,6 +45,56 @@ TEST(VDateTimeValueTest, LegacyDefaultsHaveValidTimeTypes) {
     EXPECT_STREQ(buffer, "1970-01-01");
     VecDateTimeValue::DATETIME_DEFAULT_VALUE.to_string(buffer);
     EXPECT_STREQ(buffer, "1970-01-01 00:00:00");
+}
+
+TEST(VDateTimeValueTest, DstGapUnixTimestampPreservesPosition) {
+    cctz::time_zone zone;
+    ASSERT_TRUE(cctz::load_time_zone("America/New_York", &zone));
+    DateV2Value<DateTimeV2ValueType> local;
+    local.unchecked_set_time(2024, 3, 10, 2, 30, 0, 123456);
+    int64_t seconds;
+    local.unix_timestamp(&seconds, zone);
+    EXPECT_EQ(seconds, 1710055800);
+    std::pair<int64_t, int64_t> timestamp;
+    local.unix_timestamp(&timestamp, zone);
+    EXPECT_EQ(timestamp.first, seconds);
+    EXPECT_EQ(timestamp.second, 123456);
+
+    VecDateTimeValue legacy;
+    ASSERT_TRUE(legacy.from_date_int64(20240310023000));
+    legacy.unix_timestamp(&seconds, zone);
+    EXPECT_EQ(seconds, 1710055800);
+}
+
+TEST(VDateTimeValueTest, NamedZoneGapParsersPreservePosition) {
+    TimezoneUtils::load_timezones_to_cache();
+    const auto utc = cctz::utc_time_zone();
+    const StringRef input("2024-03-10 02:30:00.123456 America/New_York");
+    DateV2Value<DateTimeV2ValueType> expected;
+    expected.unchecked_set_time(2024, 3, 10, 7, 30, 0, 123456);
+    DateV2Value<DateTimeV2ValueType> parsed;
+    CastParameters params;
+    params.is_strict = true;
+    ASSERT_TRUE(CastToDatetimeV2::from_string_strict_mode<DatelikeParseMode::STRICT>(
+            input, parsed, &utc, 6, params));
+    EXPECT_EQ(parsed, expected);
+    params.is_strict = false;
+    ASSERT_TRUE(
+            CastToDatetimeV2::from_string_non_strict_mode_internal<DataTimeCastEnumType::DATE_TIME>(
+                    input, parsed, &utc, 6, params));
+    EXPECT_EQ(parsed, expected);
+
+    VecDateTimeValue legacy;
+    params.is_strict = true;
+    ASSERT_TRUE((CastToDateOrDatetime::from_string_strict_mode<DatelikeParseMode::STRICT,
+                                                               DatelikeTargetType::DATE_TIME>(
+            input, legacy, &utc, params)));
+    EXPECT_EQ(legacy.to_datetime_int64(), 20240310073000);
+    params.is_strict = false;
+    ASSERT_TRUE(
+            CastToDateOrDatetime::from_string_non_strict_mode_impl<DatelikeTargetType::DATE_TIME>(
+                    input, legacy, &utc, params));
+    EXPECT_EQ(legacy.to_datetime_int64(), 20240310073000);
 }
 
 TEST(VDateTimeValueTest, date_v2_to_uint32_test) {
@@ -368,6 +421,21 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero
     config::allow_zero_date = old_allow_zero_date;
 }
 
+TEST(VDateTimeValueTest, ParseNumericDateFields) {
+    DateV2Value<DateV2ValueType> date;
+    auto parse = [&](std::string_view format, std::string_view input) {
+        return date.from_date_format_str(format.data(), format.size(), input.data(), input.size());
+    };
+    ASSERT_TRUE(parse("%Y%m%d", "20240229"));
+    EXPECT_EQ("2024-02-29", date.to_string());
+    ASSERT_TRUE(parse("%Y-%c-%e", "69-2-3"));
+    EXPECT_EQ("2069-02-03", date.to_string());
+    ASSERT_TRUE(parse("%y-%m-%D", "70-+2-3rd"));
+    EXPECT_EQ("1970-02-03", date.to_string());
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-2x-03"));
+    EXPECT_FALSE(parse("%Y-%m-%d", "2024-02-+"));
+}
+
 TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
     uint16_t year = 2022;
     uint8_t month = 5;
@@ -404,6 +472,40 @@ TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {
         EXPECT_TRUE(date_v2.minute() == 0);
         EXPECT_TRUE(date_v2.second() == 0);
     }
+}
+
+TEST(VDateTimeValueTest, ParseOrdinalDateIgnoresPreviousTime) {
+    // Outside the lookup table, day number conversion validates the time in the destination.
+    DateV2Value<DateTimeV2ValueType> value(UINT64_MAX);
+    const std::string format = "%Y-%j %H:%i:%s";
+    const std::string input = "2100-060 12:34:56";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2100-03-01 12:34:56.000000", value.to_string(6));
+}
+
+TEST(VDateTimeValueTest, ParseOrdinalDateWithCompositeTimeAndFraction) {
+    DateV2Value<DateTimeV2ValueType> value;
+    const std::string format = "%Y-%j %T.%f";
+    const std::string input = "2024-060 12:34:56.123456";
+    ASSERT_TRUE(
+            value.from_date_format_str(format.data(), format.size(), input.data(), input.size()));
+    EXPECT_EQ("2024-02-29 12:34:56.123456", value.to_string(6));
+}
+
+TEST(VDateTimeValueTest, ParseComputedDateWithOverlappingFields) {
+    DateV2Value<DateTimeV2ValueType> value(UINT64_MAX);
+    auto parse = [&](std::string_view format, std::string_view input) {
+        return value.from_date_format_str(format.data(), format.size(), input.data(), input.size());
+    };
+    // The last composite time wins over individual fields, and %f belongs to the outer format.
+    ASSERT_TRUE(parse("%Y-%j %T %r.%f %H", "2100-060 01:02:03 12:34:56 AM.012345 17"));
+    EXPECT_EQ("2100-03-01 00:34:56.012345", value.to_string(6));
+    ASSERT_TRUE(parse("%Y-%j %x-%v-%w", "2024-060 2024-01-1"));
+    EXPECT_EQ("2024-01-01 00:00:00.000000", value.to_string(6));
+    // The valid week date must not hide an out-of-range ordinal date.
+    EXPECT_FALSE(parse("%Y-%j %x-%v-%w", "9999-366 2024-01-1"));
+    EXPECT_FALSE(parse("%x-%v-%w %H:%i:%s", "2024-01-1 24:00:00"));
 }
 
 TEST(VDateTimeValueTest, datetime_v2_from_date_format_str_test) {

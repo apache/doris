@@ -47,7 +47,8 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/multi_version.h"
 #include "common/status.h"
-#include "cpp/token_bucket_rate_limiter.h"
+#include "cpp/aws_sdk.h"
+#include "cpp/obj-storage/rate_limit/token_bucket_rate_limiter.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/pipeline/pipeline_tracing.h"
 #include "exec/pipeline/task_queue.h"
@@ -102,7 +103,6 @@
 #include "service/backend_service.h"
 #include "service/point_query_executor.h"
 #include "storage/adaptive_thread_pool_controller.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/cache/page_cache.h"
 #include "storage/id_manager.h"
 #include "storage/index/index_writer.h"
@@ -131,6 +131,10 @@
 #include "util/threadpool.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/timezone_utils.h"
+
+#ifdef USE_AZURE
+#include "cpp/obj-storage/client/azure_obj_storage_client.h"
+#endif
 
 // clang-format off
 // this must after util/brpc_client_cache.h
@@ -202,6 +206,10 @@ ExecEnv::~ExecEnv() {
 Status ExecEnv::init(ExecEnv* env, const std::vector<StorePath>& store_paths,
                      const std::vector<StorePath>& spill_store_paths,
                      const std::set<std::string>& broken_paths) {
+    ensure_aws_sdk_initialized(config::aws_log_level);
+#ifdef USE_AZURE
+    initialize_azure_sdk(config::azure_log_level);
+#endif
     return env->_init(store_paths, spill_store_paths, broken_paths);
 }
 
@@ -231,12 +239,6 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     //Only init once before be destroyed
     if (ready()) {
         return Status::OK();
-    }
-    std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> spill_store_map;
-    for (const auto& spill_path : spill_store_paths) {
-        spill_store_map.emplace(spill_path.path, std::make_unique<SpillDataDir>(
-                                                         spill_path.path, spill_path.capacity_bytes,
-                                                         spill_path.storage_medium));
     }
     init_doris_metrics(store_paths);
     _store_paths = store_paths;
@@ -285,13 +287,13 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
                               .set_max_threads(32)
                               .build(&_send_table_stats_thread_pool));
 
-    auto [s3_file_upload_min_threads, s3_file_upload_max_threads] =
+    auto [upload_min_threads, upload_max_threads] =
             get_num_threads(config::num_s3_file_upload_thread_pool_min_thread,
                             config::num_s3_file_upload_thread_pool_max_thread);
     static_cast<void>(ThreadPoolBuilder("S3FileUploadThreadPool")
-                              .set_min_threads(cast_set<int>(s3_file_upload_min_threads))
-                              .set_max_threads(cast_set<int>(s3_file_upload_max_threads))
-                              .build(&_s3_file_upload_thread_pool));
+                              .set_min_threads(cast_set<int>(upload_min_threads))
+                              .set_max_threads(cast_set<int>(upload_max_threads))
+                              .build(&_obj_storage_upload_thread_pool));
 
     // min num equal to fragment pool's min num
     // max num is useless because it will start as many as requested in the past
@@ -308,7 +310,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     static_cast<void>(ThreadPoolBuilder("S3FileSystemThreadPool")
                               .set_min_threads(config::min_s3_file_system_thread_num)
                               .set_max_threads(config::max_s3_file_system_thread_num)
-                              .build(&_s3_file_system_thread_pool));
+                              .build(&_obj_storage_file_system_thread_pool));
     static_cast<void>(ThreadPoolBuilder("PeerRaceS3ThreadPool")
                               .set_min_threads(config::min_peer_race_s3_thread_num)
                               .set_max_threads(config::max_peer_race_s3_thread_num)
@@ -370,7 +372,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     _dns_cache = new DNSCache();
     _write_cooldown_meta_executors = std::make_unique<WriteCooldownMetaExecutors>();
 
-    _spill_file_mgr = new SpillFileManager(std::move(spill_store_map));
+    _spill_file_mgr = new SpillFileManager(spill_store_paths);
     _kerberos_ticket_mgr = new kerberos::KerberosTicketMgr(config::kerberos_ccache_path);
     _hdfs_mgr = new io::HdfsMgr();
     _backend_client_cache->init_metrics("backend");
@@ -483,8 +485,6 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
 
     init_simdjson_parser();
 
-    // Make aws-sdk-cpp InitAPI and ShutdownAPI called in the same thread
-    S3ClientFactory::instance();
     return Status::OK();
 }
 
@@ -598,20 +598,6 @@ Status ExecEnv::init_mem_env() {
     LOG(INFO) << "Storage page cache memory limit: "
               << PrettyPrinter::print(storage_cache_limit, TUnit::BYTES)
               << ", origin config value: " << config::storage_page_cache_limit;
-
-    // Init ANN index IVF list cache (dedicated cache for IVF on disk)
-    {
-        int64_t ann_cache_limit = ParseUtil::parse_mem_spec(config::ann_index_ivf_list_cache_limit,
-                                                            MemInfo::mem_limit(),
-                                                            MemInfo::physical_mem(), &is_percent);
-        while (!is_percent && ann_cache_limit > MemInfo::mem_limit() / 2) {
-            ann_cache_limit = ann_cache_limit / 2;
-        }
-        _ann_index_ivf_list_cache = AnnIndexIVFListCache::create_global_cache(ann_cache_limit);
-        LOG(INFO) << "ANN index IVF list cache memory limit: "
-                  << PrettyPrinter::print(ann_cache_limit, TUnit::BYTES)
-                  << ", origin config value: " << config::ann_index_ivf_list_cache_limit;
-    }
 
     // Init row cache
     int64_t row_cache_mem_limit =
@@ -757,7 +743,7 @@ void ExecEnv::init_mem_tracker() {
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::GLOBAL, "RowIdStorageReader");
     _subcolumns_tree_tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::GLOBAL, "SubcolumnsTree");
-    _s3_file_buffer_tracker =
+    _obj_storage_buffer_tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::GLOBAL, "S3FileBuffer");
     _stream_load_pipe_tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "StreamLoadPipe");
@@ -893,20 +879,23 @@ void ExecEnv::destroy() {
         static_cast<CloudClusterInfo*>(_cluster_info)->stop_bg_worker();
     }
 
+    // The spill manager's GC thread retries remote deletions through the pinned vault file
+    // systems: stop it while the storage engine is alive.
+    SAFE_STOP(_spill_file_mgr);
+
     // StorageEngine must be destoried before _cache_manager destory.
     SAFE_STOP(_storage_engine);
     _storage_engine.reset();
 
-    SAFE_STOP(_spill_file_mgr);
     if (_runtime_query_statistics_mgr) {
         _runtime_query_statistics_mgr->stop_report_thread();
     }
     SAFE_SHUTDOWN(_buffered_reader_prefetch_thread_pool);
     SAFE_SHUTDOWN(_segment_prefetch_thread_pool);
-    SAFE_SHUTDOWN(_s3_file_upload_thread_pool);
+    SAFE_SHUTDOWN(_obj_storage_upload_thread_pool);
     SAFE_SHUTDOWN(_lazy_release_obj_pool);
     SAFE_SHUTDOWN(_non_block_close_thread_pool);
-    SAFE_SHUTDOWN(_s3_file_system_thread_pool);
+    SAFE_SHUTDOWN(_obj_storage_file_system_thread_pool);
     SAFE_SHUTDOWN(_peer_race_s3_thread_pool);
     SAFE_SHUTDOWN(_send_batch_thread_pool);
     SAFE_SHUTDOWN(_udf_close_workers_thread_pool);
@@ -930,7 +919,6 @@ void ExecEnv::destroy() {
     SAFE_DELETE(_tablet_column_object_pool);
 
     // _storage_page_cache must be destoried before _cache_manager
-    SAFE_DELETE(_ann_index_ivf_list_cache);
     SAFE_DELETE(_storage_page_cache);
 
     SAFE_DELETE(_small_file_mgr);
@@ -962,12 +950,12 @@ void ExecEnv::destroy() {
     // TODO(zhiqiang): Maybe we should call shutdown before release thread pool?
     _lazy_release_obj_pool.reset(nullptr);
     _non_block_close_thread_pool.reset(nullptr);
-    _s3_file_system_thread_pool.reset(nullptr);
+    _obj_storage_file_system_thread_pool.reset(nullptr);
     _peer_race_s3_thread_pool.reset(nullptr);
     _send_table_stats_thread_pool.reset(nullptr);
     _buffered_reader_prefetch_thread_pool.reset(nullptr);
     _segment_prefetch_thread_pool.reset(nullptr);
-    _s3_file_upload_thread_pool.reset(nullptr);
+    _obj_storage_upload_thread_pool.reset(nullptr);
     _send_batch_thread_pool.reset(nullptr);
     _udf_close_workers_thread_pool.reset(nullptr);
     _write_cooldown_meta_executors.reset(nullptr);

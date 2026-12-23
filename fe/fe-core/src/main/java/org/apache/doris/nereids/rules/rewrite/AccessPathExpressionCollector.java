@@ -57,6 +57,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsVa
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
@@ -76,6 +77,7 @@ import com.google.common.collect.Multimap;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -401,14 +403,12 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         } else if (first.getDataType().isStructType()) {
             // struct field access (formerly struct_element): collect the selected field as the path
             Expression fieldName = arguments.get(1);
-            DataType fieldType = fieldName.getDataType();
-            if (fieldName.isLiteral() && (fieldType.isIntegerLikeType() || fieldType.isStringLikeType())) {
+            StructField field = resolveStructField((StructType) first.getDataType(), fieldName);
+            if (field != null) {
                 // Only emit META [s, field, NULL] when the selected field itself is nullable.
                 if (context.type == TAccessPathType.META
                         && isFunctionNullCheckPath(context.accessPathBuilder.getPathList())) {
-                    StructField field = resolveStructField(
-                            (StructType) first.getDataType(), fieldName);
-                    if (field == null || !field.isNullable()) {
+                    if (!field.isNullable()) {
                         // Non-nullable leaf: no META NULL path for the field is needed.
                         // However the field must still appear in the type so pruneDataType
                         // preserves it — the filter expression still references
@@ -420,19 +420,16 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                     // Nullable leaf: fall through to add field prefix → META [s, field, NULL]
                 }
 
-                if (fieldType.isIntegerLikeType()) {
-                    int fieldIndex = ((Number) ((Literal) fieldName).getValue()).intValue();
-                    List<StructField> fields = ((StructType) first.getDataType()).getFields();
-                    if (fieldIndex >= 1 && fieldIndex <= fields.size()) {
-                        String realFieldName = fields.get(fieldIndex - 1).getName();
-                        context.accessPathBuilder.addPrefix(realFieldName);
-                        return continueCollectAccessPath(first, context);
-                    }
-                }
-                context.accessPathBuilder.addPrefix(((Literal) fieldName).getStringValue().toLowerCase());
+                context.accessPathBuilder.addPrefix(field.getName());
                 return continueCollectAccessPath(first, context);
             }
             return visit(elementAt, context);
+        } else if (first.getDataType().isFileType()) {
+            // Analysis restricts FILE selectors to constant public field names. Physical FILE
+            // children stay in their canonical positions even when only one path is requested.
+            context.accessPathBuilder.addPrefix(
+                    ((Literal) arguments.get(1)).getStringValue().toLowerCase(Locale.ROOT));
+            return continueCollectAccessPath(first, context);
         } else {
             return visit(elementAt, context);
         }
@@ -795,16 +792,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         if (!fieldExpr.isLiteral()) {
             return null;
         }
-        if (fieldExpr.getDataType().isIntegerLikeType()) {
-            int index = ((Number) ((Literal) fieldExpr).getValue()).intValue();
-            List<StructField> fields = structType.getFields();
-            if (index >= 1 && index <= fields.size()) {
-                return fields.get(index - 1);
-            }
-            return null;
+        if (fieldExpr instanceof IntegerLikeLiteral) {
+            return structType.getFieldByOrdinal(((IntegerLikeLiteral) fieldExpr).getBigDecimalValue());
         }
         if (fieldExpr.getDataType().isStringLikeType()) {
-            String name = ((Literal) fieldExpr).getStringValue().toLowerCase();
+            String name = ((Literal) fieldExpr).getStringValue();
             return structType.getField(name);
         }
         return null;

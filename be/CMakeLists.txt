@@ -272,7 +272,6 @@ endif()
 target_compile_options(clucene-core-static PRIVATE ${clucene_options})
 target_compile_options(clucene-shared-static PRIVATE ${clucene_options})
 target_compile_options(clucene-contribs-lib PRIVATE ${clucene_options})
-target_compile_options(ic PRIVATE ${clucene_options})
 
 install(DIRECTORY
     ${CONTRIB_PATH}/clucene/src/contribs-lib/CLucene/analysis/jieba/dict
@@ -512,17 +511,20 @@ set(CMAKE_CXX_FLAGS "${CXX_COMMON_FLAGS} ${CMAKE_CXX_FLAGS} ${EXTRA_CXX_FLAGS}")
 
 set(CMAKE_C_FLAGS ${CMAKE_CXX_FLAGS})
 
+add_subdirectory(${CONTRIB_PATH}/h3-cmake ${PROJECT_BINARY_DIR}/h3)
+
 # Set include dirs
 include_directories(
     ${CONTRIB_PATH}/apache-orc/c++/include
     ${CMAKE_CURRENT_BINARY_DIR}/apache-orc/c++/include
 )
 
+# Not contribs-lib: only the BE UT links clucene-contribs-lib (TEST_LINK_LIBS), so its headers are
+# on doris_be_test's include path alone (be/test/CMakeLists.txt).
 include_directories(
     ${CMAKE_CURRENT_BINARY_DIR}/clucene/src/shared
     ${CONTRIB_PATH}/clucene/src/core
     ${CONTRIB_PATH}/clucene/src/shared
-    ${CONTRIB_PATH}/clucene/src/contribs-lib
 )
 
 include_directories(
@@ -688,10 +690,9 @@ if (USE_UNWIND)
 endif()
 
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} orc)
-set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ic)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} clucene-core-static)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} clucene-shared-static)
-set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} clucene-contribs-lib)
+set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} h3)
 
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ${WL_END_GROUP})
 
@@ -800,9 +801,12 @@ else()
     endif()
 endif()
 
-# Set libraries for test
+# Set libraries for test. clucene-contribs-lib holds CLucene's LanguageBasedAnalyzer, the oracle
+# the jieba live differential (JiebaTokenizerTest, AnalysisDifferential) compares JiebaTokenizer
+# with; doris_be does not link it.
 set (TEST_LINK_LIBS ${DORIS_LINK_LIBS}
     ${WL_START_GROUP}
+    clucene-contribs-lib
     gmock
     gtest
     ${WL_END_GROUP}

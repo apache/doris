@@ -18,6 +18,7 @@
 package org.apache.doris.service.arrowflight.tokens;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 
 import com.google.common.base.Preconditions;
 
@@ -31,7 +32,7 @@ public final class FlightTokenDetails {
     private final long issuedAt;
     private final long expiresAt;
     private final String remoteIp;
-    private final UserIdentity userIdentity;
+    private final AuthenticateResponse authentication;
     private boolean createdSession = false;
 
     public FlightTokenDetails() {
@@ -40,11 +41,16 @@ public final class FlightTokenDetails {
         this.issuedAt = 0;
         this.expiresAt = 0;
         this.remoteIp = "";
-        this.userIdentity = new UserIdentity(username, remoteIp);
+        this.authentication = new AuthenticateResponse(true, new UserIdentity(username, remoteIp));
     }
 
     public FlightTokenDetails(String token, String username, long issuedAt, long expiresAt, UserIdentity userIdentity,
             String remoteIp) {
+        this(token, username, issuedAt, expiresAt, new AuthenticateResponse(true, userIdentity), remoteIp);
+    }
+
+    FlightTokenDetails(String token, String username, long issuedAt, long expiresAt,
+            AuthenticateResponse authentication, String remoteIp) {
         Preconditions.checkNotNull(token);
         Preconditions.checkNotNull(username);
         this.token = token;
@@ -52,7 +58,7 @@ public final class FlightTokenDetails {
         this.issuedAt = issuedAt;
         this.expiresAt = expiresAt;
         this.remoteIp = remoteIp;
-        this.userIdentity = userIdentity;
+        this.authentication = authentication;
     }
 
     public FlightTokenDetails(String token, String username, long expiresAt) {
@@ -63,7 +69,7 @@ public final class FlightTokenDetails {
         this.expiresAt = expiresAt;
         this.issuedAt = 0;
         this.remoteIp = "";
-        this.userIdentity = new UserIdentity(username, remoteIp);
+        this.authentication = new AuthenticateResponse(true, new UserIdentity(username, remoteIp));
     }
 
     public String getToken() {
@@ -87,7 +93,11 @@ public final class FlightTokenDetails {
     }
 
     public UserIdentity getUserIdentity() {
-        return userIdentity;
+        return authentication.getUserIdentity();
+    }
+
+    public AuthenticateResponse getAuthentication() {
+        return authentication;
     }
 
     public void setCreatedSession(boolean createdSession) {

@@ -19,19 +19,15 @@ package org.apache.doris.nereids.glue;
 
 import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.StatementContext;
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
-
-import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -45,6 +41,7 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
 
     private final StatementContext statementContext;
     private final LogicalPlan logicalPlan;
+    private final Long parsingSqlMode;
     private List<Expr> resultExprs;
     private ArrayList<String> colLabels;
     private List<FieldInfo> fieldInfos;
@@ -55,6 +52,12 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
      * constructor
      */
     public LogicalPlanAdapter(LogicalPlan logicalPlan, StatementContext statementContext) {
+        this(logicalPlan, statementContext, null);
+    }
+
+    /** Preserve the lexical mode for auditing a server-side prepared template. */
+    public LogicalPlanAdapter(LogicalPlan logicalPlan, StatementContext statementContext, Long parsingSqlMode) {
+        this.parsingSqlMode = parsingSqlMode;
         this.logicalPlan = logicalPlan;
         this.statementContext = statementContext;
         if (statementContext != null && statementContext.getConnectContext() != null
@@ -68,6 +71,10 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
         return RedirectStatus.NO_FORWARD;
     }
 
+    public long getParsingSqlMode(long fallbackMode) {
+        return parsingSqlMode == null ? fallbackMode : parsingSqlMode;
+    }
+
     public LogicalPlan getLogicalPlan() {
         return logicalPlan;
     }
@@ -75,25 +82,6 @@ public class LogicalPlanAdapter extends StatementBase implements Queriable {
     @Override
     public boolean hasOutFileClause() {
         return logicalPlan instanceof LogicalFileSink;
-    }
-
-    @Override
-    public OutFileClause getOutFileClause() {
-        if (logicalPlan instanceof LogicalFileSink) {
-            LogicalFileSink fileSink = (LogicalFileSink) logicalPlan;
-            OutFileClause outFile = new OutFileClause(
-                    fileSink.getFilePath(),
-                    fileSink.getFormat(),
-                    fileSink.getProperties()
-            );
-            try {
-                outFile.analyze(Lists.newArrayList(), Lists.newArrayList(), false);
-            } catch (Exception e) {
-                throw new AnalysisException(e.getMessage(), e.getCause());
-            }
-            return outFile;
-        }
-        return null;
     }
 
     @Override

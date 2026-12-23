@@ -26,7 +26,7 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
     sql "set batch_size=1024"
     sql "set debug_variant_enable_doc_mode=false"
     sql "set debug_variant_enable_nested_group=false"
-    sql "set debug_variant_max_subcolumns_count=0"
+    sql "set debug_variant_max_subcolumns_count=2048"
     sql "set debug_variant_enable_typed_paths_to_sparse=false"
     sql "set debug_variant_max_sparse_column_statistics_size=10000"
     sql "set enable_unique_key_partial_update=false"
@@ -40,7 +40,7 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
         for (def docMode : [false, true]) {
             def layout = docMode
                     ? '"variant_enable_doc_mode"="true", "variant_doc_hash_shard_count"="3", "variant_doc_materialization_min_rows"="1"'
-                    : '"variant_max_subcolumns_count"="1", "variant_sparse_hash_shard_count"="3"'
+                    : '"variant_max_subcolumns_count"="1", "variant_doc_hash_shard_count"="3"'
 
             String name = "dotted_key_escape_schema_change_${storageFormat}_${docMode}"
             sql "drop table if exists ${name}"
@@ -57,8 +57,8 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
             docs.eachWithIndex { json, index ->
                 sql "insert into ${name}(id,v) values (${index},CAST(CAST('${json}' AS JSON) AS VARIANT))"
             }
-            def checkRows = {
-                def rows = sql "select id,v from ${name} order by id"
+            def checkRows = { String root = "v" ->
+                def rows = sql "select id,${root} from ${name} order by id"
                 assertEquals(docs.size(), rows.size())
                 rows.each { row -> assertEquals(new groovy.json.JsonSlurper().parseText(docs[row[0].toInteger()]),
                         new groovy.json.JsonSlurper().parseText(row[1])) }
@@ -87,6 +87,13 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
             assertEquals("FINISHED", jobs[0].State)
             checkRows()
             checkAdded()
+            sql "alter table ${name} rename column v renamed_v"
+            checkRows("renamed_v")
+            def paths = sql """select cast(renamed_v['a.b'] as int), cast(renamed_v['a']['b'] as int),
+                    cast(renamed_v['a%2Eb'] as int), cast(renamed_v['50%'] as int),
+                    cast(renamed_v[''] as int) from ${name} where id = 0"""
+            assertEquals([[1, 2, 3, 4, 5]], paths)
+
         }
     }
     }

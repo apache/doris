@@ -24,6 +24,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.InternalErrorCode;
@@ -72,6 +73,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -184,6 +186,21 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
                 return KafkaProgress.OFFSET_END_VAL;
             } else {
                 return KafkaProgress.OFFSET_END_VAL;
+            }
+        }
+    }
+
+    private static void checkPropertyBlacklist(Map<String, String> properties) throws AnalysisException {
+        if (MapUtils.isEmpty(properties)) {
+            return;
+        }
+        List<String> blockedProperties = Arrays.asList(Config.routine_load_kafka_property_blacklist);
+        for (String key : properties.keySet()) {
+            // librdkafka reads the property name as a NUL-terminated string.
+            int nul = key.indexOf('\0');
+            String effectiveKey = nul < 0 ? key : key.substring(0, nul);
+            if (blockedProperties.contains(effectiveKey)) {
+                throw new AnalysisException("Kafka property '" + effectiveKey + "' is not allowed in Routine Load");
             }
         }
     }
@@ -672,6 +689,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         }
         // set group id if not specified
         this.customProperties.putIfAbsent(PROP_GROUP_ID, name + "_" + UUID.randomUUID());
+        checkPropertyBlacklist(customProperties);
         convertCustomProperties(true);
         if (CollectionUtils.isNotEmpty(kafkaDataSourceProperties.getKafkaPartitionOffsets())) {
             setCustomKafkaPartitions(kafkaDataSourceProperties);
@@ -727,26 +745,30 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     private Map<String, String> getMaskedCustomProperties(String keyPrefix) {
         Map<String, String> maskedProperties = new HashMap<>();
-        customProperties.forEach((key, value) -> {
-            String lowerKey = key.toLowerCase(Locale.ROOT);
-            boolean sensitive = KafkaConfiguration.SASL_JAAS_CONFIG.equalsIgnoreCase(key)
-                    || KafkaConfiguration.AWS_ACCESS_KEY.equalsIgnoreCase(key)
-                    || PrintableMap.isSensitiveKey(key)
-                    || lowerKey.endsWith(".password")
-                    || lowerKey.endsWith(".secret")
-                    || lowerKey.endsWith(".secret_key")
-                    || lowerKey.endsWith(".secret.key")
-                    || lowerKey.endsWith(".session_key")
-                    || lowerKey.endsWith(".session.token")
-                    || lowerKey.contains(".private.key.")
-                    || lowerKey.endsWith(".private.key")
-                    || lowerKey.endsWith(".private_key")
-                    || lowerKey.endsWith(".passphrase")
-                    || "ssl.keystore.key".equals(lowerKey)
-                    || "ssl.key.pem".equals(lowerKey);
-            maskedProperties.put(keyPrefix + key, sensitive ? SENSITIVE_PROPERTY_MASK : value);
-        });
+        customProperties.forEach((key, value) ->
+                maskedProperties.put(keyPrefix + key,
+                        isSensitiveCustomProperty(key) ? SENSITIVE_PROPERTY_MASK : value));
         return maskedProperties;
+    }
+
+    /** Identifies connection credentials in unprefixed custom Kafka properties. */
+    public static boolean isSensitiveCustomProperty(String key) {
+        String lowerKey = key.toLowerCase(Locale.ROOT);
+        return KafkaConfiguration.SASL_JAAS_CONFIG.equalsIgnoreCase(key)
+                || KafkaConfiguration.AWS_ACCESS_KEY.equalsIgnoreCase(key)
+                || PrintableMap.isSensitiveKey(key)
+                || lowerKey.endsWith(".password")
+                || lowerKey.endsWith(".secret")
+                || lowerKey.endsWith(".secret_key")
+                || lowerKey.endsWith(".secret.key")
+                || lowerKey.endsWith(".session_key")
+                || lowerKey.endsWith(".session.token")
+                || lowerKey.contains(".private.key.")
+                || lowerKey.endsWith(".private.key")
+                || lowerKey.endsWith(".private_key")
+                || lowerKey.endsWith(".passphrase")
+                || "ssl.keystore.key".equals(lowerKey)
+                || "ssl.key.pem".equals(lowerKey);
     }
 
     @Override
@@ -767,6 +789,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> jobProperties = command.getAnalyzedJobProperties();
         KafkaDataSourceProperties dataSourceProperties = (KafkaDataSourceProperties) command.getDataSourceProperties();
         if (null != dataSourceProperties) {
+            checkPropertyBlacklist(dataSourceProperties.getCustomKafkaProperties());
             // if the partition offset is set by timestamp, convert it to real offset
             convertOffset(dataSourceProperties);
         }

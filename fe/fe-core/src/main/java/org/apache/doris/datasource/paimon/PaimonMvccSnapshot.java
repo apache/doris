@@ -19,6 +19,10 @@ package org.apache.doris.datasource.paimon;
 
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 
+import org.apache.paimon.partition.Partition;
+
+import java.util.Map;
+
 public class PaimonMvccSnapshot implements MvccSnapshot {
     private final PaimonSnapshotCacheValue snapshotCacheValue;
 
@@ -28,6 +32,10 @@ public class PaimonMvccSnapshot implements MvccSnapshot {
 
     public PaimonSnapshotCacheValue getSnapshotCacheValue() {
         return snapshotCacheValue;
+    }
+
+    public Map<String, Partition> getPartitions() {
+        return snapshotCacheValue.getPartitionInfo().getNameToPartition();
     }
 
     @Override

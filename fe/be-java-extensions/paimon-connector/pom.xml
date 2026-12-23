@@ -69,8 +69,8 @@ under the License.
         <!-- Keep FileIO service providers with the paimon-common SPI in this connector's
              isolated classloader. Loading them from preload-extensions breaks provider linkage. -->
         <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-s3</artifactId>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>paimon-s3-shade</artifactId>
         </dependency>
         <dependency>
             <groupId>org.apache.paimon</groupId>
@@ -150,4 +150,21 @@ under the License.
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- Arrow 20 omits the Intel macOS C Data library. Keep the isolated Paimon plugin's
+             Java artifacts and JNI library on the same release on this platform. -->
+        <profile>
+            <id>paimon-intel-macos</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                    <arch>x86_64</arch>
+                </os>
+            </activation>
+            <properties>
+                <arrow.version>19.0.0</arrow.version>
+            </properties>
+        </profile>
+    </profiles>
 </project>

@@ -19,6 +19,7 @@ package org.apache.doris.cloud.storage;
 
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.util.S3Util;
 
 import com.aliyun.oss.ClientException;
 import com.aliyun.oss.HttpMethod;
@@ -167,10 +168,11 @@ public class OssRemote extends DefaultRemote {
              * There are several timeout configuration, see {@link com.aliyun.oss.ClientConfiguration},
              * please config if needed.
              */
+            String endpoint = S3Util.buildEndpointUrl(obj.getEndpoint());
             if (obj.getToken() != null) {
-                ossClient = new OSSClientBuilder().build(obj.getEndpoint(), obj.getAk(), obj.getSk(), obj.getToken());
+                ossClient = new OSSClientBuilder().build(endpoint, obj.getAk(), obj.getSk(), obj.getToken());
             } else {
-                ossClient = new OSSClientBuilder().build(obj.getEndpoint(), obj.getAk(), obj.getSk());
+                ossClient = new OSSClientBuilder().build(endpoint, obj.getAk(), obj.getSk());
             }
         }
     }

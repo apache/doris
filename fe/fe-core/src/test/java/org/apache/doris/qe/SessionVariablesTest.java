@@ -392,6 +392,54 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testAnnIndexMaxDistanceComputations() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        String name = SessionVariable.ANN_INDEX_MAX_DISTANCE_COMPUTATIONS;
+        Assertions.assertEquals(2_048_000L, sv.toThrift().getAnnIndexMaxDistanceComputations());
+
+        for (long budget : new long[] {0, 9, 3_000_000_000L}) {
+            VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(budget)));
+            TQueryOptions options = sv.toThrift();
+            Assertions.assertTrue(options.isSetAnnIndexMaxDistanceComputations());
+            Assertions.assertEquals(budget, options.getAnnIndexMaxDistanceComputations());
+        }
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(-1))));
+        Assertions.assertTrue(error.getMessage().contains(name + " should be greater than or equal to 0"));
+        Assertions.assertEquals(3_000_000_000L, sv.annIndexMaxDistanceComputations);
+    }
+
+    @Test
+    public void testAnnSessionVariableChecker() throws Exception {
+        SessionVariable sv = new SessionVariable();
+
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.HNSW_EF_SEARCH,
+                new IntLiteral(1)));
+        Assertions.assertEquals(1, sv.hnswEFSearch);
+        DdlException hnswException = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                        SessionVariable.HNSW_EF_SEARCH, new IntLiteral(0))));
+        Assertions.assertTrue(hnswException.getMessage().contains("hnsw_ef_search must be >= 1"));
+        Assertions.assertEquals(1, sv.hnswEFSearch);
+
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        Assertions.assertEquals(0.05, sv.ivfNprobeRatio);
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(2)));
+        Assertions.assertEquals(2, sv.ivfNprobe);
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(-1)));
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        for (int invalid : new int[] {0, -2}) {
+            DdlException nprobeException = Assertions.assertThrows(DdlException.class,
+                    () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                            SessionVariable.IVF_NPROBE, new IntLiteral(invalid))));
+            Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be -1 or >= 1"));
+            Assertions.assertEquals(-1, sv.ivfNprobe);
+        }
+    }
+
+    @Test
     public void testFileCacheQueryLimitBytesToThrift() throws Exception {
         SessionVariable variable = new SessionVariable();
         VariableMgr.setVar(variable, new SetVar(SetType.SESSION,

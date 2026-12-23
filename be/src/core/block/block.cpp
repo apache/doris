@@ -147,8 +147,13 @@ Block::Block(const std::vector<SlotDescriptor>& slots, size_t block_size) {
 }
 
 Status Block::deserialize(const PBlock& pblock, size_t* uncompressed_bytes,
-                          int64_t* decompress_time) {
+                          int64_t* decompress_time, std::span<const DataTypePtr> preferred_types) {
     swap(Block());
+    if (!preferred_types.empty() &&
+        preferred_types.size() != static_cast<size_t>(pblock.column_metas_size())) {
+        return Status::Corruption("Block has {} columns but {} preferred types",
+                                  pblock.column_metas_size(), preferred_types.size());
+    }
     int be_exec_version = pblock.has_be_exec_version() ? pblock.be_exec_version() : 0;
     RETURN_IF_ERROR(BeExecVersionManager::check_be_exec_version(be_exec_version));
 
@@ -186,7 +191,8 @@ Status Block::deserialize(const PBlock& pblock, size_t* uncompressed_bytes,
     }
 
     for (const auto& pcol_meta : pblock.column_metas()) {
-        DataTypePtr type = DataTypeFactory::instance().create_data_type(pcol_meta);
+        DataTypePtr type = DataTypeFactory::instance().create_data_type(
+                pcol_meta, preferred_types.empty() ? DataTypePtr {} : preferred_types[data.size()]);
         MutableColumnPtr data_column = type->create_column();
         // Here will try to allocate large memory, should return error if failed.
         RETURN_IF_CATCH_EXCEPTION(

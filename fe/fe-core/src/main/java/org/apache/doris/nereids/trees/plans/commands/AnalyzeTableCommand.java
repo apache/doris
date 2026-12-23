@@ -30,7 +30,9 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.info.PartitionNamesInfo;
 import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -120,6 +122,10 @@ public class AnalyzeTableCommand extends AnalyzeCommand {
             throw new AnalysisException("Analyze view is not allowed");
         }
         checkAnalyzePrivilege(tableNameInfo);
+        // ExternalAnalysisTask collects table statistics only and would ignore the requested scope.
+        if (partitionNames != null && ExternalUtil.resolveForRead(table) instanceof PaimonExternalTable) {
+            throw new AnalysisException("Partition-level ANALYZE is not supported for Paimon tables");
+        }
         if (columnNames == null) {
             columnNames = (table.getSchemaAllIndexes(false).stream()
                     // Filter unsupported type columns.
@@ -316,9 +322,9 @@ public class AnalyzeTableCommand extends AnalyzeCommand {
             return false;
         }
         int partNum = ConnectContext.get().getSessionVariable().getExternalTableAnalyzePartNum();
-        if (partNum == -1 || partitionNames != null) {
+        if (partNum == -1 || ExternalUtil.resolveForRead(table) instanceof PaimonExternalTable) {
             return false;
         }
-        return table instanceof HMSExternalTable && table.getPartitionNames().size() > partNum;
+        return table.getPartitionNames().size() > partNum;
     }
 }

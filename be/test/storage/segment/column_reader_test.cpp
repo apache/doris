@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iterator>
@@ -33,7 +34,12 @@
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/cast_set.h"
 #include "common/config.h"
+#include "common/status.h"
+#include "core/assert_cast.h"
+#include "core/column/column.h"
+#include "core/column/column_vector.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
@@ -41,12 +47,18 @@
 #include "storage/olap_common.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/column_writer.h"
+#include "storage/segment/common.h"
 #include "storage/segment/mock/mock_segment.h"
+#include "storage/segment/options.h"
+#include "storage/segment/page_builder.h"
+#include "storage/segment/page_decoder.h"
+#include "storage/segment/rle_page.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
 #include "util/json/path_in_data.h"
+#include "util/slice.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -76,13 +88,14 @@ public:
 
     using ColumnIterator::AccessPathSplit;
 
-    Result<AccessPathSplit> split_access_paths(const TColumnAccessPaths& access_paths) const {
-        return _split_access_paths(access_paths);
+    Result<AccessPathSplit> split_access_paths(const TColumnAccessPaths& access_paths,
+                                               bool owns_offset_meta = true) const {
+        return _split_access_paths(access_paths, owns_offset_meta);
     }
 
     Status check_and_set_meta_read_mode(ReadRequirement requirement_before_access_path,
                                         const TColumnAccessPaths& access_paths) {
-        auto split = DORIS_TRY(_split_access_paths(access_paths));
+        auto split = DORIS_TRY(_split_access_paths(access_paths, /*owns_offset_meta=*/true));
         return _check_and_set_meta_read_mode(requirement_before_access_path, split);
     }
 
@@ -952,6 +965,78 @@ TEST_F(ColumnReaderTest, LegacyStructMetaComponentsRemainSentinels) {
     EXPECT_TRUE(struct_iterator.read_null_map_only());
     EXPECT_EQ(struct_iterator._sub_column_iterators[0]->read_requirement(),
               ColumnIterator::ReadRequirement::SKIP);
+}
+
+TEST_F(ColumnReaderTest, LegacyStructOffsetComponentRoutesToDataField) {
+    // An old FE emits `element_at(s, 'OFFSET')` as the legacy DATA path [s, offset] (struct field
+    // names are lowercased). Struct has no offsets, so the component must keep naming the field
+    // instead of being consumed as OFFSET_ONLY metadata that skips every field.
+    auto make_struct_iterator = [](TrackingColumnIterator** offset_field,
+                                   TrackingColumnIterator** other_field) {
+        std::vector<ColumnIteratorUPtr> sub_iterators;
+        auto offset_field_iterator = std::make_unique<TrackingColumnIterator>();
+        offset_field_iterator->set_column_name("offset");
+        *offset_field = offset_field_iterator.get();
+        sub_iterators.emplace_back(std::move(offset_field_iterator));
+        auto other_field_iterator = std::make_unique<TrackingColumnIterator>();
+        other_field_iterator->set_column_name("other");
+        *other_field = other_field_iterator.get();
+        sub_iterators.emplace_back(std::move(other_field_iterator));
+        auto struct_iterator = std::make_unique<StructFileColumnIterator>(
+                create_test_reader(), nullptr, std::move(sub_iterators));
+        struct_iterator->set_column_name("s");
+        return struct_iterator;
+    };
+
+    for (const bool explicit_legacy_version : {false, true}) {
+        SCOPED_TRACE(explicit_legacy_version ? "explicit-version-0" : "missing-version");
+        TrackingColumnIterator* offset_field = nullptr;
+        TrackingColumnIterator* other_field = nullptr;
+        auto struct_iterator = make_struct_iterator(&offset_field, &other_field);
+        auto legacy_path = create_legacy_data_access_path({"s", "offset"});
+        if (explicit_legacy_version) {
+            legacy_path.__set_version(g_Descriptors_constants.TCOLUMN_ACCESS_PATH_VERSION_LEGACY);
+        }
+
+        auto st = struct_iterator->set_access_paths({legacy_path}, {});
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_FALSE(struct_iterator->read_offset_only());
+        EXPECT_FALSE(struct_iterator->read_null_map_only());
+        ASSERT_EQ(offset_field->routed_all_access_paths.size(), 1);
+        EXPECT_TRUE(offset_field->routed_predicate_access_paths.empty());
+        EXPECT_EQ(offset_field->read_requirement(), ColumnIterator::ReadRequirement::LAZY_OUTPUT);
+        EXPECT_EQ(other_field->read_requirement(), ColumnIterator::ReadRequirement::SKIP);
+    }
+
+    // The same legacy path used as a predicate keeps the field readable in the predicate phase.
+    TrackingColumnIterator* offset_field = nullptr;
+    TrackingColumnIterator* other_field = nullptr;
+    auto struct_iterator = make_struct_iterator(&offset_field, &other_field);
+    auto legacy_path = create_legacy_data_access_path({"s", ColumnIterator::ACCESS_OFFSET});
+    auto st = struct_iterator->set_access_paths({legacy_path}, {legacy_path});
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_FALSE(struct_iterator->read_offset_only());
+    ASSERT_EQ(offset_field->routed_all_access_paths.size(), 1);
+    ASSERT_EQ(offset_field->routed_predicate_access_paths.size(), 1);
+    EXPECT_EQ(offset_field->read_requirement(), ColumnIterator::ReadRequirement::PREDICATE);
+    EXPECT_EQ(other_field->read_requirement(), ColumnIterator::ReadRequirement::SKIP);
+}
+
+TEST_F(ColumnReaderTest, TypedMetaOffsetPathOnStructIsRejected) {
+    std::vector<ColumnIteratorUPtr> sub_iterators;
+    auto field_iterator = std::make_unique<FileColumnIterator>(create_test_reader());
+    field_iterator->set_column_name("offset");
+    sub_iterators.emplace_back(std::move(field_iterator));
+    StructFileColumnIterator struct_iterator(create_test_reader(), nullptr,
+                                             std::move(sub_iterators));
+    struct_iterator.set_column_name("s");
+
+    TColumnAccessPaths meta_path {create_meta_access_path({"s", ColumnIterator::ACCESS_OFFSET})};
+    auto st = struct_iterator.set_access_paths(meta_path, {});
+    ASSERT_FALSE(st.ok());
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st.to_string();
+    EXPECT_NE(st.to_string().find("OFFSET metadata is not supported"), std::string::npos)
+            << st.to_string();
 }
 
 TEST_F(ColumnReaderTest, PlaceHolderLifecycleInLazyMode) {
@@ -3342,6 +3427,188 @@ TEST_F(ColumnReaderTest, MapAccessAllWithOffsetDoesNotPropagateOffsetToKey) {
     auto* val_ptr = static_cast<StringFileColumnIterator*>(map_iter._val_iterator.get());
     ASSERT_EQ(val_ptr->_read_requirement, ColumnIterator::ReadRequirement::LAZY_OUTPUT);
     ASSERT_TRUE(val_ptr->read_offset_only());
+}
+
+TEST_F(ColumnReaderTest, RleReadByRowidsCursorSyncAndPageTailRepeat) {
+    constexpr size_t kNumRows = 192;
+    std::vector<uint8_t> expected(kNumRows);
+    for (size_t i = 0; i < kNumRows; ++i) {
+        expected[i] = static_cast<uint8_t>(((i * 7 + 3) % 11) < 5 ? 1 : 0);
+    }
+
+    auto fs = io::global_local_filesystem();
+    for (EncodingTypePB encoding : {RLE, PLAIN_ENCODING, BIT_SHUFFLE}) {
+        const std::string file_name = COLUMN_READER_FILE_TEST_DIR + "/bool_col_" +
+                                      std::to_string(static_cast<int>(encoding));
+        io::FileWriterPtr file_writer;
+        ASSERT_TRUE(fs->create_file(file_name, &file_writer).ok());
+
+        ColumnMetaPB meta;
+        meta.set_column_id(0);
+        meta.set_unique_id(0);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_BOOL));
+        meta.set_length(1);
+        meta.set_encoding(encoding);
+        meta.set_compression(segment_v2::CompressionTypePB::NO_COMPRESSION);
+        meta.set_is_nullable(false);
+
+        ColumnWriterOptions writer_options;
+        writer_options.meta = &meta;
+        writer_options.data_page_size = 12;
+        writer_options.need_zone_map = false;
+
+        TabletColumn tablet_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                FieldType::OLAP_FIELD_TYPE_BOOL);
+        tablet_col.set_is_nullable(false);
+
+        std::unique_ptr<ColumnWriter> writer;
+        ASSERT_TRUE(
+                ColumnWriter::create(writer_options, &tablet_col, file_writer.get(), &writer).ok());
+        ASSERT_TRUE(writer->init().ok());
+        for (size_t off = 0; off < kNumRows; off += 64) {
+            ASSERT_TRUE(writer->append(nullptr, expected.data() + off,
+                                       std::min<size_t>(64, kNumRows - off))
+                                .ok());
+        }
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(writer->write_data().ok());
+        ASSERT_TRUE(writer->write_ordinal_index().ok());
+        ASSERT_TRUE(file_writer->close().ok());
+
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(fs->open_file(file_name, &file_reader).ok());
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(
+                ColumnReader::create(ColumnReaderOptions {}, meta, kNumRows, file_reader, &reader)
+                        .ok());
+
+        ColumnIteratorUPtr it;
+        ASSERT_TRUE(reader->new_iterator(&it, &tablet_col).ok());
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions opts;
+        opts.file_reader = file_reader.get();
+        opts.stats = &stats;
+        ASSERT_TRUE(it->init(opts).ok());
+        ASSERT_TRUE(it->seek_to_ordinal(0).ok());
+
+        auto* file_it = static_cast<FileColumnIterator*>(it.get());
+        const ordinal_t page0_rows = file_it->get_current_page()->num_rows;
+        ASSERT_GT(page0_rows, 8u);
+        ASSERT_LT(page0_rows, kNumRows);
+        const rowid_t page0_tail = cast_set<rowid_t>(page0_rows - 1);
+
+        // 1. Sparse read inside page 0 must keep offset_in_page synchronized with the decoder
+        //    so seeking back to r0 followed by next_batch returns all remaining rows.
+        const rowid_t r0 = 2;
+        const rowid_t r1 = cast_set<rowid_t>(page0_rows - 2);
+        const std::vector<rowid_t> in_page0 = {r0, r1};
+        MutableColumnPtr sparse_out = ColumnUInt8::create();
+        ASSERT_TRUE(it->read_by_rowids(in_page0.data(), in_page0.size(), sparse_out).ok());
+        ASSERT_EQ(2u, sparse_out->size());
+        const auto& sparse_vals = assert_cast<const ColumnUInt8&>(*sparse_out).get_data();
+        EXPECT_EQ(expected[r0], sparse_vals[0]);
+        EXPECT_EQ(expected[r1], sparse_vals[1]);
+
+        const ordinal_t expected_cursor = (encoding == RLE) ? (r1 + 1) : r0;
+        EXPECT_EQ(expected_cursor, file_it->get_current_page()->data_decoder->current_index());
+        EXPECT_EQ(expected_cursor, file_it->get_current_page()->offset_in_page);
+
+        ASSERT_TRUE(it->seek_to_ordinal(r0).ok());
+        MutableColumnPtr seq_out = ColumnUInt8::create();
+        size_t seq_n = kNumRows - r0;
+        bool has_null = false;
+        ASSERT_TRUE(it->next_batch(&seq_n, seq_out, &has_null).ok());
+        ASSERT_EQ(kNumRows - r0, seq_n);
+        ASSERT_EQ(seq_n, seq_out->size());
+        const auto& seq_vals = assert_cast<const ColumnUInt8&>(*seq_out).get_data();
+        for (size_t i = 0; i < seq_n; ++i) {
+            EXPECT_EQ(expected[r0 + i], seq_vals[i]) << "encoding=" << encoding << " i=" << i;
+        }
+
+        // 2. Repeated page-tail reads, backward batch starts in the same page, and cross-page reads.
+        const std::vector<std::vector<rowid_t>> batches = {
+                {page0_tail, page0_tail},
+                {page0_tail},
+                {2, page0_tail},
+                {2, 5},
+                {3, cast_set<rowid_t>(page0_rows + 1), 190},
+        };
+        for (size_t b = 0; b < batches.size(); ++b) {
+            MutableColumnPtr out = ColumnUInt8::create();
+            ASSERT_TRUE(it->read_by_rowids(batches[b].data(), batches[b].size(), out).ok())
+                    << "encoding=" << encoding << " b=" << b;
+            ASSERT_EQ(batches[b].size(), out->size());
+            const auto& vals = assert_cast<const ColumnUInt8&>(*out).get_data();
+            for (size_t i = 0; i < batches[b].size(); ++i) {
+                EXPECT_EQ(expected[batches[b][i]], vals[i])
+                        << "encoding=" << encoding << " b=" << b << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST(RlePageDecoderTest, ReadByRowidsDuplicateOutOfOrderAndTailRepeat) {
+    constexpr size_t kSize = 64;
+    uint8_t bools[kSize];
+    for (size_t i = 0; i < kSize; ++i) {
+        bools[i] = (i < 20) ? 0 : ((i < 40) ? 1 : static_cast<uint8_t>(i & 1));
+    }
+
+    PageBuilderOptions builder_options;
+    builder_options.data_page_size = 256 * 1024;
+    PageBuilder* builder = nullptr;
+    ASSERT_TRUE(RlePageBuilder<FieldType::OLAP_FIELD_TYPE_BOOL>::create(&builder, builder_options)
+                        .ok());
+    std::unique_ptr<PageBuilder> page_builder(builder);
+    size_t add_count = kSize;
+    ASSERT_TRUE(page_builder->add(bools, &add_count).ok());
+    OwnedSlice slice;
+    ASSERT_TRUE(page_builder->finish(&slice).ok());
+
+    RlePageDecoder<FieldType::OLAP_FIELD_TYPE_BOOL> decoder(slice.slice(), PageDecoderOptions {});
+    ASSERT_TRUE(decoder.init().ok());
+
+    const ordinal_t page_first_ordinal = 100;
+    const rowid_t rowids[] = {163, 163, 100, 145, 112, 112, 163, 200};
+    MutableColumnPtr col = ColumnUInt8::create();
+    size_t n = std::size(rowids);
+    ASSERT_TRUE(decoder.read_by_rowids(rowids, page_first_ordinal, &n, col).ok());
+    ASSERT_EQ(7u, n);
+    ASSERT_EQ(7u, col->size());
+    const auto& vals = assert_cast<const ColumnUInt8&>(*col).get_data();
+    for (size_t i = 0; i < 7; ++i) {
+        EXPECT_EQ(bools[rowids[i] - page_first_ordinal], vals[i]) << "i=" << i;
+    }
+
+    // Re-reading after reaching page tail (_cur_index == _num_elements).
+    ASSERT_EQ(kSize, decoder.current_index());
+    const rowid_t second_batch[] = {163, 105, 163};
+    size_t n2 = std::size(second_batch);
+    ASSERT_TRUE(decoder.read_by_rowids(second_batch, page_first_ordinal, &n2, col).ok());
+    ASSERT_EQ(3u, n2);
+    ASSERT_EQ(10u, col->size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(bools[second_batch[i] - page_first_ordinal], vals[7 + i]) << "i=" << i;
+    }
+
+    // Row IDs below page_first_ordinal stop cleanly at the page boundary.
+    const rowid_t backward_cross_page[] = {120, 99};
+    size_t n3 = std::size(backward_cross_page);
+    ASSERT_TRUE(decoder.read_by_rowids(backward_cross_page, page_first_ordinal, &n3, col).ok());
+    ASSERT_EQ(1u, n3);
+    ASSERT_EQ(11u, col->size());
+    EXPECT_EQ(bools[20], vals[10]);
+
+    // Truncated page (4-byte header declaring 8 elements, empty payload) returns Corruption.
+    const uint8_t truncated_page[RLE_PAGE_HEADER_SIZE] = {8, 0, 0, 0};
+    RlePageDecoder<FieldType::OLAP_FIELD_TYPE_BOOL> trunc_decoder(
+            Slice(truncated_page, sizeof(truncated_page)), PageDecoderOptions {});
+    ASSERT_TRUE(trunc_decoder.init().ok());
+    const rowid_t trunc_rowids[] = {0};
+    size_t trunc_n = 1;
+    MutableColumnPtr trunc_col = ColumnUInt8::create();
+    EXPECT_TRUE(trunc_decoder.read_by_rowids(trunc_rowids, 0, &trunc_n, trunc_col)
+                        .is<ErrorCode::CORRUPTION>());
 }
 
 } // namespace doris::segment_v2

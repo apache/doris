@@ -64,6 +64,7 @@ import org.apache.logging.log4j.Logger;
 import java.net.UnknownHostException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -76,6 +77,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * For now, it will send heartbeat to all Frontends, Backends and Brokers
  */
 public class HeartbeatMgr extends MasterDaemon {
+    // How long a BE heartbeat waits for the DNS lookup it asks for. A resolver answers in milliseconds, and one that
+    // does not must not hold the round, which waits for every handler before journaling. The lookup goes on.
+    static final long BE_DNS_REFRESH_WAIT_MS = 1000;
+
     private static final Logger LOG = LogManager.getLogger(HeartbeatMgr.class);
 
     private final ExecutorService executor;
@@ -166,7 +171,8 @@ public class HeartbeatMgr extends MasterDaemon {
         for (Future<HeartbeatResponse> future : hbResponses) {
             boolean isChanged = false;
             try {
-                // the heartbeat rpc's timeout is 5 seconds, so we will not be blocked here very long.
+                // Heartbeat RPCs use heartbeat_interval_second as their socket timeout, and a BE handler waits for
+                // each of its DNS lookups at most BE_DNS_REFRESH_WAIT_MS.
                 HeartbeatResponse response = future.get();
                 if (response.getStatus() != HbStatus.OK) {
                     LOG.warn("get bad heartbeat response: {}", response);
@@ -199,7 +205,22 @@ public class HeartbeatMgr extends MasterDaemon {
                 Backend be = nodeMgr.getBackend(hbResponse.getBeId());
                 if (be != null) {
                     long oldStartTime = be.getLastStartTime();
+                    int oldBePort = be.getBePort();
+                    boolean wasAlive = be.isAlive();
                     boolean isChanged = be.handleHbResponse(hbResponse, isReplay);
+                    if (!Env.isCheckpointThread()) {
+                        // A successful retry can reach a new process without a BAD heartbeat.
+                        boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
+                        if (restarted || hbResponse.getStatus() != HbStatus.OK) {
+                            // The idle clients are keyed by the port of the previous process. A new process can
+                            // report another one, e.g. 9060 -> 9070, which handleHbResponse has already stored.
+                            ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), oldBePort));
+                        }
+                        // Serving followers replay heartbeats but never send their own.
+                        if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {
+                            Env.getCurrentEnv().getDnsCache().refreshAsync(be.getHost());
+                        }
+                    }
                     if (DebugPointUtil.isEnable("HeartbeatMgr.abortTxnWhenCoordinateBeDown")) {
                         submitAbortTxnTaskByExecutor(() -> Env.getCurrentGlobalTransactionMgr()
                                     .abortTxnWhenCoordinateBeDown(be.getId(), be.getHost(), 100), "down");
@@ -219,8 +240,6 @@ public class HeartbeatMgr extends MasterDaemon {
                                     "restart");
                         }
                     } else {
-                        // invalid all connections cached in ClientPool
-                        ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), be.getBePort()));
                         long lostTimeMs = System.currentTimeMillis() - be.getLastUpdateMs();
                         long timeoutMs = Config.abort_txn_after_lost_heartbeat_time_second * 1000L;
                         boolean nonNormalCloudCluster = Config.isCloudMode()
@@ -299,12 +318,23 @@ public class HeartbeatMgr extends MasterDaemon {
 
         @Override
         public HeartbeatResponse call() {
+            if (!backend.isAlive()) {
+                // A dead BE may be a Pod that came back under a new IP: look it up before dialing the old one.
+                refreshAddress();
+            }
             HeartbeatResponse response = pingOnce();
             // We ping twice here to avoid immediately failure due to connection reset.
             if (response.getStatus() != HbStatus.OK) {
+                refreshAddress();
                 response = pingOnce();
             }
             return response;
+        }
+
+        private void refreshAddress() {
+            if (Config.enable_fqdn_mode && !FeConstants.runningUnitTest) {
+                Env.getCurrentEnv().getDnsCache().refreshAndWait(backend.getHost(), BE_DNS_REFRESH_WAIT_MS);
+            }
         }
 
         private HeartbeatResponse pingOnce() {
@@ -393,7 +423,7 @@ public class HeartbeatMgr extends MasterDaemon {
                     long beStartTime = tBackendInfo.getBeStartTime();
                     String nodeRole = Tag.VALUE_MIX;
                     if (tBackendInfo.isSetBeNodeRole()) {
-                        nodeRole = tBackendInfo.getBeNodeRole();
+                        nodeRole = tBackendInfo.getBeNodeRole().toLowerCase(Locale.ROOT);
                     }
 
                     long fragmentNum = tBackendInfo.getFragmentExecutingCount();
