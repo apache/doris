@@ -54,6 +54,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.text.MessageFormat;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -507,12 +508,7 @@ public abstract class BaseAnalysisTask {
 
         // 2. Get stats of each partition
         Map<String, String> params = buildSqlParams();
-        String dataSizeFunction = getDataSizeFunction(col, false);
-        if (params.containsKey("colName")) {
-            dataSizeFunction = StatisticsUtil.replaceSqlTemplate(
-                    dataSizeFunction, Collections.singletonMap("colName", params.get("colName")));
-        }
-        params.put("dataSizeFunction", dataSizeFunction);
+        params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, false), params));
         boolean isAllPartitions = info.partitionNames.isEmpty();
         Set<String> partitionNames = isAllPartitions ? tbl.getPartitionNames() : info.partitionNames;
         List<String> sqls = Lists.newArrayList();
@@ -634,6 +630,20 @@ public abstract class BaseAnalysisTask {
 
     protected String getPartitionInfo(String partitionName) {
         return "";
+    }
+
+    protected static String resolveSqlFragment(String fragment, Map<String, String> params) {
+        Map<String, String> fragmentParams = new HashMap<>(4);
+        if (params.containsKey("colName")) {
+            fragmentParams.put("colName", params.get("colName"));
+        }
+        if (params.containsKey("scaleFactor")) {
+            fragmentParams.put("scaleFactor", params.get("scaleFactor"));
+        }
+        if (params.containsKey("type")) {
+            fragmentParams.put("type", params.get("type"));
+        }
+        return StatisticsUtil.replaceSqlTemplate(fragment, fragmentParams);
     }
 
     protected Map<String, String> buildSqlParams() {

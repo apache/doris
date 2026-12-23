@@ -22,8 +22,6 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
-import org.apache.commons.text.StringSubstitutor;
-
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -58,9 +56,9 @@ public class PluginDrivenSampleAnalysisTask extends ExternalAnalysisTask {
     protected void doSample() {
         StringBuilder sb = new StringBuilder();
         Map<String, String> params = buildSqlParams();
-        params.put("min", getMinFunction());
-        params.put("max", getMaxFunction());
-        params.put("dataSizeFunction", getDataSizeFunction(col, false));
+        params.put("min", resolveSqlFragment(getMinFunction(), params));
+        params.put("max", resolveSqlFragment(getMaxFunction(), params));
+        params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, false), params));
         Pair<Double, Long> sampleInfo = getSampleInfo();
         params.put("scaleFactor", String.valueOf(sampleInfo.first));
         if (LOG.isDebugEnabled()) {
@@ -88,22 +86,22 @@ public class PluginDrivenSampleAnalysisTask extends ExternalAnalysisTask {
         if (distributionColumns.size() == 1 && distributionColumns.contains(col.getName().toLowerCase())) {
             bucketFlag = true;
             sb.append(LINEAR_ANALYZE_TEMPLATE);
-            params.put("ndvFunction", "ROUND(NDV(${colName}) * ${scaleFactor})");
-            params.put("rowCount", "ROUND(COUNT(1) * ${scaleFactor})");
+            params.put("ndvFunction", resolveSqlFragment("ROUND(NDV(${colName}) * ${scaleFactor})", params));
+            params.put("rowCount", resolveSqlFragment("ROUND(COUNT(1) * ${scaleFactor})", params));
         } else {
             sb.append(DUJ1_ANALYZE_TEMPLATE);
-            params.put("subStringColName", getStringTypeColName(col));
+            params.put("subStringColName", resolveSqlFragment(getStringTypeColName(col), params));
             params.put("hotValueCollectCount", String.valueOf(SessionVariable.getHotValueCollectCount()));
-            params.put("dataSizeFunction", getDataSizeFunction(col, true));
-            params.put("ndvFunction", getNdvFunction("ROUND(SUM(t1.count) * ${scaleFactor})"));
-            params.put("rowCount", "ROUND(SUM(t1.count) * ${scaleFactor})");
+            params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, true), params));
+            params.put("ndvFunction",
+                    resolveSqlFragment(getNdvFunction("ROUND(SUM(t1.count) * ${scaleFactor})"), params));
+            params.put("rowCount", resolveSqlFragment("ROUND(SUM(t1.count) * ${scaleFactor})", params));
             params.put("rowCount2", "(SELECT SUM(`count`) FROM cte1 WHERE `col_value` IS NOT NULL)");
         }
         LOG.info("Sample for column [{}]. Scale factor [{}], "
                 + "limited [{}], is distribute column [{}]",
                 col.getName(), params.get("scaleFactor"), limitFlag, bucketFlag);
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        String sql = stringSubstitutor.replace(sb.toString());
+        String sql = StatisticsUtil.replaceSqlTemplate(sb.toString(), params);
         runQuery(sql);
     }
 

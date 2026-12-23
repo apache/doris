@@ -1239,4 +1239,64 @@ public class OlapAnalysisTaskTest {
         Assertions.assertTrue(mergeSqls.get(0).contains("CONCAT(30001, '-', -1, '-', '" + escapedCol + "')"),
                 mergeSqls.get(0));
     }
+
+    @Test
+    public void testDoFullPreservesLiteralColumnKeyConsistentWithReader() throws Exception {
+        String specialCol = "metric${catalogId}'x";
+        CatalogIf catalogIf = Mockito.mock(CatalogIf.class);
+        DatabaseIf databaseIf = Mockito.mock(DatabaseIf.class);
+        OlapTable table = Mockito.mock(OlapTable.class);
+        Mockito.when(catalogIf.getId()).thenReturn(0L);
+        Mockito.when(catalogIf.getName()).thenReturn("internal");
+        Mockito.when(databaseIf.getId()).thenReturn(10L);
+        Mockito.when(databaseIf.getFullName()).thenReturn("testDb");
+        Mockito.when(table.getId()).thenReturn(30001L);
+        Mockito.when(table.getName()).thenReturn("testTbl");
+        Mockito.when(table.isPartitionedTable()).thenReturn(false);
+
+        List<String> analyzeSqls = new ArrayList<>();
+        List<String> loadSqls = new ArrayList<>();
+        try (MockedStatic<StatisticsUtil> mockedUtil = Mockito.mockStatic(
+                StatisticsUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            mockedUtil.when(StatisticsUtil::enablePartitionAnalyze).thenReturn(false);
+            mockedUtil.when(() -> StatisticsUtil.execStatisticQuery(ArgumentMatchers.anyString()))
+                    .thenAnswer(invocation -> {
+                        loadSqls.add(invocation.getArgument(0));
+                        return java.util.Collections.emptyList();
+                    });
+
+            OlapAnalysisTask task = Mockito.spy(new OlapAnalysisTask());
+            Mockito.doAnswer(invocation -> {
+                analyzeSqls.add(invocation.getArgument(0));
+                return null;
+            }).when(task).runQuery(Mockito.anyString());
+
+            task.catalog = catalogIf;
+            task.db = databaseIf;
+            task.tbl = table;
+            task.col = new Column(specialCol, Type.fromPrimitiveType(PrimitiveType.STRING), true, null, null, null);
+            task.info = new AnalysisInfoBuilder()
+                    .setCatalogId(0L)
+                    .setDBId(10L)
+                    .setTblId(30001L)
+                    .setIndexId(-1L)
+                    .setJobType(JobType.MANUAL)
+                    .setColName(specialCol)
+                    .setCollectHotValue(false)
+                    .build();
+
+            task.doFull();
+            StatisticsRepository.loadColStats(0L, 10L, 30001L, -1L, specialCol);
+        }
+
+        String escapedCol = StatisticsUtil.escapeSQL(specialCol);
+        Assertions.assertEquals(1, analyzeSqls.size());
+        Assertions.assertEquals(1, loadSqls.size());
+        Assertions.assertTrue(analyzeSqls.get(0).contains("'" + escapedCol + "' AS `col_id`"), analyzeSqls.get(0));
+        Assertions.assertTrue(analyzeSqls.get(0).contains("CONCAT(30001, '-', -1, '-', '" + escapedCol + "')"),
+                analyzeSqls.get(0));
+        Assertions.assertTrue(analyzeSqls.get(0).contains("SUM(LENGTH(" + SqlUtils.getIdentSql(specialCol) + "))"),
+                analyzeSqls.get(0));
+        Assertions.assertTrue(loadSqls.get(0).contains("WHERE `id` = '30001--1-" + escapedCol + "'"), loadSqls.get(0));
+    }
 }

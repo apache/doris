@@ -115,7 +115,10 @@ class StatisticsRepositoryTest {
         Mockito.when(cmd.getTableNameInfo()).thenReturn(tableNameInfo);
         Mockito.when(cmd.getPartitionIds()).thenReturn(Collections.emptyList());
         Mockito.when(cmd.getValue(StatsType.ROW_COUNT)).thenReturn("100");
+        Mockito.when(cmd.getValue(StatsType.NDV)).thenReturn("10");
+        Mockito.when(cmd.getValue(StatsType.NUM_NULLS)).thenReturn("0");
         Mockito.when(cmd.getValue(StatsType.MIN_VALUE)).thenReturn("1");
+        Mockito.when(cmd.getValue(StatsType.MAX_VALUE)).thenReturn("100");
         Mockito.when(cmd.getIndexId()).thenReturn(-1L);
         Mockito.when(cmd.getColumnName()).thenReturn(specialCol);
 
