@@ -42,7 +42,9 @@
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
@@ -278,6 +280,16 @@ TEST(SegmentIteratorVirtualColumnTest, LimitCapacityAcrossSlotsAndSelectors) {
     ASSERT_GT(bytes, value->byte_size());
     Block block;
     ColumnPtr result;
+    // The normal batch budget admits this result. Set only the tracker
+    // headroom below the size of the next equal allocation.
+    {
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                        "virtual-column-headroom", bytes - 1);
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        VirtualColumnCache limited(&block, 1);
+        limited.store(0, nullptr, value);
+        EXPECT_FALSE(limited.lookup(0, nullptr, 1, result));
+    }
     VirtualColumnCache too_small(&block, 1, bytes - 1);
     too_small.store(0, nullptr, value);
     EXPECT_FALSE(too_small.lookup(0, nullptr, 1, result));
@@ -314,10 +326,15 @@ TEST(SegmentIteratorVirtualColumnTest, ReuseAddWithCustomConstantHandling) {
     ASSERT_TRUE(slot->root()->execute_column(&context, &block, nullptr, 2, result).ok());
     EXPECT_EQ(result->get_int(0), 11);
     EXPECT_EQ(result->get_int(1), 21);
-    Selector subset = {1};
-    ASSERT_TRUE(slot->root()->execute_column(&context, &block, &subset, 1, result).ok());
-    EXPECT_EQ(result->get_int(0), 21);
+    ASSERT_TRUE(slot->root()->execute_column(&context, &block, nullptr, 2, result).ok());
     EXPECT_EQ(add->calls, 1);
+    // Each distinct selection runs once. A full vector cannot serve a branch.
+    Selector subset = {1};
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(slot->root()->execute_column(&context, &block, &subset, 1, result).ok());
+        EXPECT_EQ(result->get_int(0), 21);
+    }
+    EXPECT_EQ(add->calls, 2);
 }
 
 TEST(SegmentIteratorVirtualColumnTest, SleepRunsForEachReference) {
@@ -387,6 +404,36 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
         EXPECT_EQ(first->calls, batch);
         EXPECT_EQ(second->calls, 0);
         ASSERT_NO_FATAL_FAILURE(check_projected_column(iter, block, output));
+    }
+}
+
+TEST(SegmentIteratorVirtualColumnTest, PreserveNestedMaterializationOrder) {
+    auto schema = make_tablet_schema();
+    auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
+    auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    auto inner = std::make_shared<CountingVirtualColumn>();
+    auto ref = make_counting_virtual_ref(inner);
+    // Column 1 reads column 0. The output step must materialize both slots
+    // in the original order even if the predicate kept every input row.
+    options.virtual_column_exprs[0] = std::make_shared<VExprContext>(inner);
+    options.virtual_column_exprs[1] = ref;
+    SegmentIterator iter(segment, read_schema, options);
+    iter._init_virtual_column_exprs();
+    auto outer = make_counting_virtual_ref(ref->root(), 1);
+    iter._common_expr_ctxs_push_down = {outer, outer};
+    Block block;
+    block.insert({ColumnNothing::create(0), inner->data_type(), "inner"});
+    block.insert({ColumnNothing::create(0), inner->data_type(), "outer"});
+    uint16_t rowids[] = {0};
+    iter._selected_size = 1;
+    ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
+    ASSERT_EQ(iter._selected_size, 1);
+    EXPECT_EQ(inner->calls, 1);
+    for (int cid : {0, 1}) {
+        EXPECT_NE(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()),
+                  nullptr);
     }
 }
 
@@ -542,12 +589,17 @@ TEST(SegmentIteratorVirtualColumnTest, NestedSlotsAndFailedEvaluation) {
     ASSERT_TRUE(evaluate().ok());
     EXPECT_EQ(expr->calls, 2);
     Selector subset = {3, 2, 2};
+    EXPECT_FALSE(cache.lookup(0, &subset, 3, result));
+    {
+        VirtualColumnCache::Scope scope(*outer, cache);
+        ASSERT_TRUE(outer->root()->execute_column(outer.get(), &block, &subset, 3, result).ok());
+    }
     ASSERT_TRUE(cache.lookup(0, &subset, 3, result));
     EXPECT_FALSE(result->get_bool(0));
     EXPECT_TRUE(result->get_bool(1));
     EXPECT_TRUE(result->get_bool(2));
     ASSERT_TRUE(evaluate().ok());
-    EXPECT_EQ(expr->calls, 2);
+    EXPECT_EQ(expr->calls, 3);
 }
 
 TEST(SegmentIteratorVirtualColumnTest, DifferentBlockOrInputSizeBypassesCache) {
@@ -616,9 +668,9 @@ TEST(SegmentIteratorVirtualColumnTest, KeepConstantsCompactUntilFinalRowCount) {
                                 ->execute_column(ctx.get(), &block, subset ? &selected : nullptr,
                                                  subset ? 2 : 3, result)
                                 .ok());
-            ASSERT_TRUE(cache.lookup(0, &selected, 2, result));
+            ASSERT_TRUE(cache.lookup(0, subset ? &selected : nullptr, subset ? 2 : 3, result));
             ASSERT_TRUE(is_column_const(*result));
-            ASSERT_EQ(result->size(), 2);
+            ASSERT_EQ(result->size(), subset ? 2 : 3);
         }
         std::vector<uint32_t> ordinals;
         if (!subset) {

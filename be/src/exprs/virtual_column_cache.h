@@ -74,17 +74,14 @@ public:
     }
 
     // Return true and set result if the cache can supply the requested rows.
-    // A full column can supply repeated positions. If a selection has only NULLs,
-    // evaluate it separately. A function such as LOWER can return a constant NULL
-    // for that selection. A caller such as TRIM can require a constant argument.
-    // For example, selector [2, 0, 2] selects [31, 11, 31] from [11, 21, 31].
-    // A subset requires an exact match. A result for [0, 2] cannot supply [2, 0],
-    // [0], or a request for the full column.
+    // A full result can serve only a full request. A subset must match all
+    // positions in order. For example, [2, 0, 2] cannot serve [0, 2, 2].
+    // An expression can return a vector for a batch and a constant for one
+    // branch. A caller such as TRIM can require a constant argument.
     bool lookup(int cid, const IColumn::Selector* selector, size_t count, ColumnPtr& result) const;
 
     // Store only successful results. Charge column capacity and copied row numbers.
-    // Do not refund earlier charges when a full column replaces subsets. A caller
-    // can still hold a reference to a subset until its expression finishes.
+    // Keep full and selected results separate until the filter finishes.
     // For a subset, copy the positions because the caller can change the selector.
     // Skip empty subsets. Keep at most _rows positions across all subsets for one cid.
     // For example, if _rows is 3 and [0, 2] is in the cache, skip [1, 2].

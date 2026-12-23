@@ -57,8 +57,8 @@ namespace {
 //   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
 //   the entire definition ineligible even though trim itself passes.
 //
-// Eligibility alone does not guarantee a cache hit. VirtualColumnCache can select rows
-// from a full result, but a cached subset for [0, 2] cannot serve [2, 0] or the full batch.
+// Filter references must also have the same selector. A full vector cannot
+// replace the constant that a branch can produce for a subset of those rows.
 bool supports_virtual_column_reuse(const VExpr& expr) {
     if (expr.is_virtual_slot_ref()) {
         return assert_cast<const VirtualSlotRef&>(expr).can_reuse_column();

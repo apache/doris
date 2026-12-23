@@ -39,7 +39,7 @@ suite("virtual_slot_batch_reuse") {
         INSERT INTO virtual_slot_batch_reuse VALUES
         (1, 0.0001, TRUE, 1, map(3,1073741824,2,-1073741824,1,1), NULL, 'bad',
          CAST('-0.0' AS DOUBLE), 2, 1, 't', 'ab'),
-        (2, -1, FALSE, 1, map(1,-2), '["x"]', 'one', NULL, 2, 1, NULL, 'cd')
+        (2, -1, FALSE, 1, map(1,-2), '{"k":"x"}', 'one', NULL, 2, 1, NULL, 'cd')
     """
 
     // IF returns a constant after filtering. Compare every decimal digit.
@@ -59,11 +59,22 @@ suite("virtual_slot_batch_reuse") {
         WHERE coalesce(a,b) < threshold ORDER BY id
     """
     // The one-row mode check runs before the NULL document check.
-    // The outer JSON_LENGTH must not hide an error from its child.
-    def len = "json_length(json_search(j, mode_arg, 'x'))"
+    // The outer LENGTH must not hide an error from its child.
+    def len = "length(CAST(json_search(j, mode_arg, 'x') AS STRING))"
     test {
         sql "SELECT ${len} FROM virtual_slot_batch_reuse WHERE ${len} IS NULL ORDER BY id"
         exception "the one_or_all argument bad"
+    }
+
+    // Filtering can make a computed JSON path constant. Constant paths
+    // must still be validated before a NULL document can hide an error.
+    def path = "IF(f,'bad','\$')"
+    for (def expr : ["json_length(j,${path})", "json_contains(j,j,${path})",
+                     "length(json_extract_string(j,${path}))", "size(json_keys(j,${path}))"]) {
+        test {
+            sql "SELECT ${expr} FROM virtual_slot_batch_reuse WHERE ${expr} IS NULL ORDER BY id"
+            exception "Invalid Json Path"
+        }
     }
 
     // Only row 2 reaches TRIM. LOWER must produce a constant NULL for this row.
@@ -71,6 +82,15 @@ suite("virtual_slot_batch_reuse") {
     qt_null_selector """
         SELECT id FROM virtual_slot_batch_reuse
         WHERE coalesce(length(lower(s)), length(trim(payload, lower(s))), 0) >= threshold
+        ORDER BY id
+    """
+
+    // The full result is ['t,x', 'x']. Neither value is NULL. Only the
+    // second row reaches TRIM, where CONCAT_WS must return a constant 'x'.
+    def joined = "concat_ws(',',lower(s),'x')"
+    qt_constant_selector """
+        SELECT id FROM virtual_slot_batch_reuse
+        WHERE IF(length(${joined}) = 1, length(trim(payload,${joined})), 0) >= threshold
         ORDER BY id
     """
 

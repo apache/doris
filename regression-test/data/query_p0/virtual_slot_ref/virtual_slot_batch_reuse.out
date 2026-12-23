@@ -11,6 +11,9 @@ true
 -- !null_selector --
 1
 
+-- !constant_selector --
+2
+
 -- !two_predicates --
 a	b
 

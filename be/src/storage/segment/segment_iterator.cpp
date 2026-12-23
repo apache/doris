@@ -433,7 +433,7 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // Snapshot the row limit before the predictor adjusts it on the first batch.
     _initial_block_row_max = _opts.block_row_max;
 
-    _virtual_column_exprs = _opts.virtual_column_exprs;
+    _init_virtual_column_exprs();
     _score_runtime = _opts.score_runtime;
     _ann_topn_runtime = _opts.ann_topn_runtime;
 
@@ -487,6 +487,18 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
             _opts.virtual_column_exprs.size(), _common_expr_ctxs_push_down.size());
     _initialize_predicate_results();
     return Status::OK();
+}
+
+static bool contains_virtual_slot_ref(const VExprSPtr& expr) {
+    return expr->is_virtual_slot_ref() ||
+           std::ranges::any_of(expr->children(), contains_virtual_slot_ref);
+}
+
+void SegmentIterator::_init_virtual_column_exprs() {
+    _virtual_column_exprs = _opts.virtual_column_exprs;
+    _has_nested_virtual_columns = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
+        return contains_virtual_slot_ref(entry.second->root());
+    });
 }
 
 void SegmentIterator::_init_column_states() {
@@ -3551,6 +3563,14 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
         if (can_filter_all) {
             break;
         }
+    }
+
+    // A predicate evaluates nested definitions inline. Projection expands
+    // constants in slot order. Publishing either the inner or the outer
+    // result early can change rounding or skip a constant-argument check.
+    // Keep reuse inside the filter for scans with dependent virtual columns.
+    if (_has_nested_virtual_columns) {
+        cache.reset();
     }
 
     std::vector<uint32_t> materialized_block_ordinals;

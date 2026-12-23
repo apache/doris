@@ -23,7 +23,6 @@
 #include "common/logging.h"
 #include "core/block/block.h"
 #include "core/column/column_nothing.h"
-#include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/thread_context.h"
 
@@ -47,20 +46,20 @@ bool VirtualColumnCache::lookup(int cid, const IColumn::Selector* selector, size
         return false;
     }
     const auto& entry = it->second;
-    // An all-NULL gather preserves the values but can lose ColumnConst. Use
-    // only an exact subset hit in that case. Otherwise let the expression decide.
-    if (entry.full &&
-        !(selector && entry.full->is_nullable() && !is_column_const(*entry.full) &&
-          std::ranges::all_of(*selector, [&](auto row) { return entry.full->is_null_at(row); }))) {
-        result = VExpr::filter_column_with_selector(entry.full, selector, count);
+    // A selected evaluation can produce a constant even if the full result
+    // has no NULLs. For example, CONCAT_WS skips NULL arguments. Gathering
+    // its values would give TRIM a vector instead of a constant argument.
+    if (!selector) {
+        if (!entry.full) {
+            return false;
+        }
+        result = entry.full;
         return true;
     }
-    if (selector) {
-        for (const auto& subset : entry.subsets) {
-            if (std::ranges::equal(subset.rows, *selector)) {
-                result = subset.column;
-                return true;
-            }
+    for (const auto& subset : entry.subsets) {
+        if (std::ranges::equal(subset.rows, *selector)) {
+            result = subset.column;
+            return true;
         }
     }
     return false;
@@ -85,8 +84,6 @@ void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
     auto& entry = _entries[cid];
     if (!selector) {
         DCHECK_EQ(result->size(), _rows);
-        entry.subsets.clear();
-        entry.retained_rows = 0;
         entry.full = result;
     } else if (!selector->empty() && entry.retained_rows + selector->size() <= _rows) {
         // The caller can reuse the selector for a different branch. Own the row numbers
@@ -104,6 +101,8 @@ void VirtualColumnCache::publish_full_columns(Block& block, std::vector<uint32_t
     for (auto& [cid, entry] : _entries) {
         if (entry.full) {
             DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
+            // A full result supplies the output. Release the filter-only subsets.
+            entry.subsets.clear();
             // Transfer ownership before Block::filter_block_internal checks for shared columns.
             block.replace_by_position(cid, std::move(entry.full));
             if (std::ranges::find(ordinals, cid) == ordinals.end()) {
@@ -122,11 +121,6 @@ void VirtualColumnCache::publish_subsets(Block& block, const IColumn::Filter& fi
     }
     DorisVector<uint32_t> selected;
     for (auto& [cid, entry] : _entries) {
-        // A full result already moved into the block. A separately evaluated
-        // all-NULL subset is only for callers inside the filter.
-        if (!check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get())) {
-            continue;
-        }
         for (auto& subset : entry.subsets) {
             if (subset.rows.size() != survivors) {
                 continue;

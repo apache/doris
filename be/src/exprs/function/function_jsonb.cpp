@@ -347,9 +347,17 @@ using FunctionJsonbParseErrorNull =
 using FunctionJsonbParseErrorValue =
         FunctionJsonbParseBase<NullalbeMode::FOLLOW_INPUT, JsonbParseErrorMode::RETURN_VALUE>;
 
+// A constant path is parsed before the NULL document check. A vector path
+// is parsed after that check. Filtering can turn the path into a constant.
+// Reusing a result for the remaining rows can then hide an invalid path.
+class FunctionWithJsonPathValidation : public IFunction {
+public:
+    bool can_reuse_result() const override { return false; }
+};
+
 // func(jsonb, [varchar, varchar, ...]) -> nullable(type)
 template <typename Impl>
-class FunctionJsonbExtract : public IFunction {
+class FunctionJsonbExtract : public FunctionWithJsonPathValidation {
 public:
     static constexpr auto name = Impl::name;
     static constexpr auto alias = Impl::alias;
@@ -470,7 +478,7 @@ public:
     }
 };
 
-class FunctionJsonbKeys : public IFunction {
+class FunctionJsonbKeys : public FunctionWithJsonPathValidation {
 public:
     static constexpr auto name = "json_keys";
     static constexpr auto alias = "jsonb_keys";
@@ -1324,7 +1332,7 @@ using FunctionJsonbExtractJsonb = FunctionJsonbExtract<JsonbExtractJsonb>;
 using FunctionJsonbExtractJsonbNoQuotes = FunctionJsonbExtract<JsonbExtractJsonbNoQuotes>;
 
 template <typename Impl>
-class FunctionJsonbLength : public IFunction {
+class FunctionJsonbLength : public FunctionWithJsonPathValidation {
 public:
     static constexpr auto name = "json_length";
     String get_name() const override { return name; }
@@ -1439,7 +1447,7 @@ struct JsonbLengthAndPathImpl {
 };
 
 template <typename Impl>
-class FunctionJsonbContains : public IFunction {
+class FunctionJsonbContains : public FunctionWithJsonPathValidation {
 public:
     static constexpr auto name = "json_contains";
     String get_name() const override { return name; }
