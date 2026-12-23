@@ -62,7 +62,8 @@ ssize_t read_cdc_pipe_byte(int fd, char* byte) {
     int ready;
     do {
         const auto remaining = deadline - MonotonicMillis();
-        ready = remaining > 0 ? poll(&pipe_fd, 1, static_cast<int>(remaining)) : 0;
+        // If the reader was descheduled past the deadline, a reply may already be queued.
+        ready = poll(&pipe_fd, 1, remaining > 0 ? static_cast<int>(remaining) : 0);
     } while (ready < 0 && errno == EINTR);
     if (ready <= 0) {
         ADD_FAILURE() << (ready == 0 ? "CDC helper timed out" : "CDC helper poll failed");
@@ -84,9 +85,11 @@ ssize_t read_cdc_pipe_byte(int fd, char* byte) {
     action.sa_handler = [](int) {};
     char phase = 0;
     sigset_t pending;
+    // The test runner can have pipe descriptors above FD_SETSIZE. Watch stdin in pselect().
     if (sigprocmask(SIG_SETMASK, &mask, nullptr) != 0 ||
-        sigaction(SIGTERM, &action, nullptr) != 0 || write(report_fd, "R", 1) != 1 ||
-        read(phase_fd, &phase, 1) != 1 || sigpending(&pending) != 0) {
+        sigaction(SIGTERM, &action, nullptr) != 0 || dup2(phase_fd, STDIN_FILENO) == -1 ||
+        write(report_fd, "R", 1) != 1 || read(STDIN_FILENO, &phase, 1) != 1 ||
+        sigpending(&pending) != 0) {
         _exit(1);
     }
     const bool early = sigismember(&pending, SIGTERM) == 1;
@@ -94,11 +97,13 @@ ssize_t read_cdc_pipe_byte(int fd, char* byte) {
         _exit(1);
     }
 
-    // Atomically unblock only SIGTERM so a stop() between A and pselect() still wakes us.
-    // Bound the wait in case the test process exits before calling stop().
+    // A descheduled parent can still call stop() later. Only EOF means it abandoned us.
+    // Unblock SIGTERM atomically so a signal between A and pselect() still wakes us.
+    fd_set readers;
+    FD_ZERO(&readers);
+    FD_SET(STDIN_FILENO, &readers);
     sigdelset(&mask, SIGTERM);
-    const timespec timeout {.tv_sec = 5, .tv_nsec = 0};
-    const int result = pselect(0, nullptr, nullptr, nullptr, &timeout, &mask);
+    const int result = pselect(STDIN_FILENO + 1, &readers, nullptr, nullptr, nullptr, &mask);
     _exit(result == -1 && errno == EINTR && write(report_fd, "T", 1) == 1 ? 0 : 1);
 }
 
@@ -123,11 +128,12 @@ void reap_direct_child_if_present(pid_t pid) {
 class CdcClientMgrTest : public testing::Test {
 public:
     void SetUp() override {
-        // start_cdc_client() installs a process-wide SIGCHLD handler and keeps it. Left behind, it
-        // runs on whichever thread the kernel picks for every later child's exit, in later suites
-        // too; a blocking call with a timeout on that thread starts its wait over (for example a
-        // thrift receive timeout).
-        ASSERT_EQ(sigaction(SIGCHLD, nullptr, &_original_sigchld_action), 0);
+        // Inherited SIG_IGN or SA_NOCLDWAIT auto-reaps the launcher before waitpid() can
+        // collect it. TearDown also restores the handler replaced by start_cdc_client().
+        struct sigaction default_action {};
+        default_action.sa_handler = SIG_DFL;
+        sigemptyset(&default_action.sa_mask);
+        ASSERT_EQ(sigaction(SIGCHLD, &default_action, &_original_sigchld_action), 0);
         // Missing-env tests call unsetenv("JAVA_HOME"), which can free getenv()'s storage.
         // Own the saved values until TearDown() and any intermediate restores finish.
         _original_doris_home = snapshot_env("DORIS_HOME");
@@ -318,7 +324,8 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
                               "<&3 3<&- >/dev/null & echo $!; wait \"$!\""),
             nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
+    // Doris's Linux posix_spawn shim ignores file actions and POSIX_SPAWN_SETPGROUP.
+    ASSERT_EQ(posix_spawnp(&launcher, "/bin/sh", &actions, &attr, argv, envp), 0);
     ASSERT_GT(launcher, 1);
     Defer cleanup_launcher {[&]() {
         // EOF releases the helper even on a fatal assertion. Its parent collects it before exiting.
@@ -337,8 +344,13 @@ TEST_F(CdcClientMgrTest, StopDoesNotSignalANonChildPid) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         // A stopped helper cannot observe EOF. The unreaped launcher pins the group ID.
-        // Collect the launcher and, on PID 1 or a subreaper, its adopted helper as well.
-        ASSERT_EQ(kill(-launcher, SIGKILL), 0);
+        // On macOS the group can disappear after the last probe while the launcher is waitable.
+        if (kill(-launcher, SIGKILL) != 0) {
+            const int group_error = errno;
+            reap_direct_child_if_present(launcher);
+            FAIL() << "Failed to signal the CDC launcher group, errno=" << group_error;
+        }
+        // PID 1 or a subreaper also needs to collect the adopted helper.
         pid_t reaped;
         do {
             RETRY_ON_EINTR(reaped, waitpid(-launcher, nullptr, 0));
@@ -409,19 +421,18 @@ TEST_F(CdcClientMgrTest, StopWithRealProcessForceKill) {
     char* const argv[] = {const_cast<char*>("sh"), const_cast<char*>("-c"),
                           const_cast<char*>("trap '' TERM; printf R; exec sleep 3600"), nullptr};
     char* const envp[] = {const_cast<char*>("PATH=/bin:/usr/bin"), nullptr};
-    ASSERT_EQ(posix_spawn(&pid, "/bin/sh", &actions, nullptr, argv, envp), 0);
+    ASSERT_EQ(posix_spawnp(&pid, "/bin/sh", &actions, nullptr, argv, envp), 0);
     ASSERT_GT(pid, 0);
     bool child_reaped = false;
     Defer cleanup_child {[&]() {
         if (!child_reaped) {
-            kill(pid, SIGKILL);
-            waitpid(pid, nullptr, 0);
+            reap_direct_child_if_present(pid);
         }
     }};
     close(ready_pipe[1]);
     ready_pipe[1] = -1;
     char ready = 0;
-    ASSERT_EQ(read(ready_pipe[0], &ready, 1), 1);
+    ASSERT_EQ(read_cdc_pipe_byte(ready_pipe[0], &ready), 1);
     ASSERT_EQ(ready, 'R');
 
     mgr.set_child_pid_for_test(pid);
@@ -827,9 +838,10 @@ TEST_F(CdcClientMgrTest, StaleGenerationCannotTerminateAReusedNumericPid) {
     ASSERT_EQ(wait_error, ECHILD);
 
     char handled = 0;
-    EXPECT_EQ(read_cdc_pipe_byte(report_pipe[0], &handled), 1)
-            << "the published child was collected without acknowledging SIGTERM";
-    EXPECT_EQ(handled, 'T') << "stop() fell through the grace window to the forced kill";
+    // stop() consumes the exit status. T only confirms delivery to the current generation.
+    ASSERT_EQ(read_cdc_pipe_byte(report_pipe[0], &handled), 1)
+            << "the current generation did not acknowledge SIGTERM from stop()";
+    EXPECT_EQ(handled, 'T');
 }
 
 // The controlled interleaving and cleanup must remain visible in one test.
