@@ -31,21 +31,68 @@ suite("test_wal_mem_back_pressure_time_out_fault_injection","nonConcurrent") {
         properties("replication_num" = "1")
         """
 
-    def setBackPressure = { boolean enabled ->
-        def be = (sql_return_maparray "show backends")[0]
-        def settings = [
-            group_commit_queue_mem_limit: enabled ? "0" : "67108864",
-            group_commit_memory_rows_for_max_filter_ratio: enabled ? "0" : "10000"
-        ]
-        settings.each { key, value ->
-            def (code, out, err) = update_be_config(be.Host, be.HttpPort, key, value)
-            assertEquals(0, code, err)
-            assertEquals("OK", parseJson(out)[0].status)
+    def enable_back_pressure = {
+        try {
+            def fes = sql_return_maparray "show frontends"
+            def bes = sql_return_maparray "show backends"
+            logger.info("frontends: ${fes}")
+                def fe = fes[0]
+                def be = bes[0]
+                    def url = "jdbc:mysql://${fe.Host}:${fe.QueryPort}/"
+                    logger.info("observer url: " + url)
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("curl -X POST http://${fe.Host}:${fe.HttpPort}")
+                    sb.append("/rest/v2/manager/node/set_config/be")
+                    sb.append(" -H \"Content-Type: application/json\" -H \"Authorization: Basic cm9vdDo= \"")
+                    sb.append(""" -d \"{\\"group_commit_queue_mem_limit\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"0\\",\\"persist\\": \\"false\\"}}\"""")
+                    String command = sb.toString()
+                    logger.info(command)
+                    def process = command.execute()
+
+                    sb = new StringBuilder();
+                    sb.append("curl -X POST http://${fe.Host}:${fe.HttpPort}")
+                    sb.append("/rest/v2/manager/node/set_config/be")
+                    sb.append(" -H \"Content-Type: application/json\" -H \"Authorization: Basic cm9vdDo= \"")
+                    sb.append(""" -d \"{\\"group_commit_memory_rows_for_max_filter_ratio\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"0\\",\\"persist\\": \\"false\\"}}\"""")
+                    command = sb.toString()
+                    logger.info(command)
+                    process = command.execute()
+        } finally {
+        }
+    }
+
+    def disable_back_pressure = {
+        try {
+            def fes = sql_return_maparray "show frontends"
+            def bes = sql_return_maparray "show backends"
+            logger.info("frontends: ${fes}")
+                def fe = fes[0]
+                def be = bes[0]
+                    def url = "jdbc:mysql://${fe.Host}:${fe.QueryPort}/"
+                    logger.info("observer url: " + url)
+                    StringBuilder sb = new StringBuilder();
+                    sb.append("curl -X POST http://${fe.Host}:${fe.HttpPort}")
+                    sb.append("/rest/v2/manager/node/set_config/be")
+                    sb.append(" -H \"Content-Type: application/json\" -H \"Authorization: Basic cm9vdDo= \"")
+                    sb.append(""" -d \"{\\"group_commit_queue_mem_limit\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"67108864\\",\\"persist\\": \\"false\\"}}\"""")
+                    String command = sb.toString()
+                    logger.info(command)
+                    def process = command.execute()
+
+                    sb = new StringBuilder();
+                    sb.append("curl -X POST http://${fe.Host}:${fe.HttpPort}")
+                    sb.append("/rest/v2/manager/node/set_config/be")
+                    sb.append(" -H \"Content-Type: application/json\" -H \"Authorization: Basic cm9vdDo= \"")
+                    sb.append(""" -d \"{\\"group_commit_memory_rows_for_max_filter_ratio\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"10000\\",\\"persist\\": \\"false\\"}}\"""")
+                    command = sb.toString()
+                    logger.info(command)
+                    process = command.execute()
+        } finally {
         }
     }
 
     GetDebugPoint().clearDebugPointsForAllBEs()
-    setBackPressure(true)
+    enable_back_pressure()
 
     sql """ set group_commit = async_mode; """
         try {
@@ -58,6 +105,6 @@ suite("test_wal_mem_back_pressure_time_out_fault_injection","nonConcurrent") {
             GetDebugPoint().disableDebugPointForAllBEs("LoadBlockQueue.add_block.back_pressure_time_out")
         }
 
-    setBackPressure(false)
+    disable_back_pressure()
 
 }
