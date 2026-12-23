@@ -2776,7 +2776,7 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryAccountsForLiveCompactIndic
     auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
     ByteArrayDictDecoder decoder;
     ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
-    constexpr size_t count = 8193;
+    constexpr size_t count = 16385;
     auto payload = make_sparse_dictionary_ids(count, false);
     Slice data(payload.data(), payload.size());
     ASSERT_TRUE(decoder.set_data(&data).ok());
@@ -2813,6 +2813,52 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryAccountsForLiveCompactIndic
     EXPECT_EQ(charged() - before, decoder.retained_scratch_bytes());
     decoder.release_scratch(0);
     EXPECT_EQ(charged(), before);
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryReusesWindowForShortTail) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+    constexpr size_t count = 8193;
+    ParquetSelection selection {.total_values = count, .selected_values = 1024, .ranges = {}};
+    for (size_t row = 1; row < count; row += 8) {
+        selection.ranges.push_back({.first = row, .count = 1});
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "short-tail");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    class MeasuringConsumer final : public ParquetDictionaryValueConsumer {
+    public:
+        explicit MeasuringConsumer(MemTrackerLimiter* tracker) : tracker(tracker) {}
+        Status consume_indices(const uint32_t* ids, size_t count) override {
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            live_bytes = tracker->consumption();
+            ++calls;
+            EXPECT_TRUE(std::all_of(ids, ids + count, [](uint32_t id) { return id == 1; }));
+            return Status::OK();
+        }
+        MemTrackerLimiter* tracker;
+        int64_t live_bytes = 0;
+        size_t calls = 0;
+    };
+    auto valid = make_sparse_dictionary_ids(count, false);
+    auto invalid = make_sparse_dictionary_ids(count, true, count - 1);
+    for (auto* payload : {&valid, &invalid}) {
+        Slice data(payload->data(), payload->size());
+        ASSERT_TRUE(decoder.set_data(&data).ok());
+        MeasuringConsumer consumer(tracker.get());
+        auto status = decoder.decode_selected_dictionary_values(selection, consumer);
+        if (payload == &invalid) {
+            EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+            EXPECT_EQ(consumer.calls, 0);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(consumer.calls, 1);
+            EXPECT_EQ(consumer.live_bytes, 8192 * sizeof(uint32_t));
+        }
+        EXPECT_EQ(decoder.retained_scratch_bytes(), 8192 * sizeof(uint32_t));
+    }
+    decoder.release_scratch(0);
 }
 
 TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryPredicateUsesBoundedPhysicalWindows) {
@@ -2864,7 +2910,8 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryPredicateUsesBoundedPhysica
     EXPECT_EQ(matched->get_element(expected.size()), 0);
 }
 
-void check_sparse_dictionary_decompression_aging(const std::array<bool, 3>& sparse_checks) {
+void check_sparse_dictionary_decompression_aging(const std::array<bool, 3>& sparse_checks,
+                                                 bool interrupt = false) {
     constexpr size_t budget = 64UL << 10;
     constexpr size_t large_rows = 20480;
     constexpr size_t page_rows = 15360;
@@ -2916,8 +2963,12 @@ void check_sparse_dictionary_decompression_aging(const std::array<bool, 3>& spar
     };
     append_page(large_rows);
     append_page(page_rows);
+    if (interrupt) {
+        append_page(large_rows);
+        append_page(page_rows);
+    }
     append_page(page_rows);
-    const size_t total = large_rows + 2 * page_rows;
+    const size_t total = (interrupt ? 2 : 1) * large_rows + (interrupt ? 3 : 2) * page_rows;
     tparquet::ColumnChunk chunk;
     chunk.meta_data.__set_type(tparquet::Type::INT32);
     chunk.meta_data.__set_codec(tparquet::CompressionCodec::SNAPPY);
@@ -2961,13 +3012,29 @@ void check_sparse_dictionary_decompression_aging(const std::array<bool, 3>& spar
         mask[row] = 1;
     }
     std::array<uint8_t, batch_rows> one_survivor {};
-    one_survivor.back() = 1;
+    // The range path still records recent skip demand, unlike a completed bounded gather.
+    one_survivor[1] = 1;
     size_t kept = 0;
+    if (interrupt) {
+        for (int check = 0; check < 2; ++check) {
+            ASSERT_TRUE(read(batch_rows, mask.data(), false).ok());
+            kept += batch_rows / 128;
+            reader.release_batch_scratch(budget);
+            EXPECT_FALSE(chunks->_decompress_release_pending);
+        }
+        ASSERT_TRUE(read(page_rows - 2 * batch_rows, nullptr, true).ok());
+        ASSERT_TRUE(read(2, std::array<uint8_t, 2> {0, 1}.data(), false).ok());
+        ++kept;
+        ASSERT_GT(chunks->_active_decompress_bytes, budget);
+        reader.release_batch_scratch(budget);
+        EXPECT_FALSE(chunks->_decompress_release_pending);
+        ASSERT_TRUE(read(large_rows - 2, nullptr, true).ok());
+    }
     for (size_t check = 0; check < sparse_checks.size(); ++check) {
         const bool sparse = sparse_checks[check];
         ASSERT_TRUE(read(batch_rows, sparse ? mask.data() : one_survivor.data(), false).ok());
         EXPECT_EQ(chunks->dictionary_decoder()->active_scratch_bytes(),
-                  sparse ? batch_rows * sizeof(uint32_t) : 0);
+                  sparse ? 0 : (batch_rows - 2) * sizeof(uint32_t));
         kept += sparse ? batch_rows / 128 : 1;
         reader.release_batch_scratch(budget);
         EXPECT_EQ(chunks->_decompress_release_pending, check == sparse_checks.size() - 1);
@@ -2995,6 +3062,10 @@ TEST(ParquetV2NativeDecoderTest, MixedDictionaryBatchesAgeOversizedDecompression
         SCOPED_TRACE(sparse_first);
         check_sparse_dictionary_decompression_aging({sparse_first, !sparse_first, sparse_first});
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, LargePageRestartsDictionaryDecompressionAging) {
+    check_sparse_dictionary_decompression_aging({true, true, true}, true);
 }
 
 TEST(ParquetV2NativeDecoderTest, NullableDictionaryChecksLaterWindowBeforeCommittingRows) {
@@ -7354,6 +7425,127 @@ TEST(ParquetV2NativeDecoderTest, OversizedNestedBatchScratchUsesIdleBatchHystere
     const size_t released_bytes = reader.retained_batch_scratch_bytes_for_test();
     EXPECT_LT(released_bytes, oversized_bytes);
     EXPECT_LE(released_bytes, max_retained_bytes + sizeof(void*));
+}
+
+TEST(ParquetV2NativeDecoderTest, NestedLevelScratchAgesAfterFragmentedDictionaryGather) {
+    constexpr size_t pairs = 32;
+    constexpr size_t batch_rows = 2 * pairs;
+    constexpr size_t outlier_length = 1023;
+    constexpr size_t ordinary_length = 17;
+    std::array<int32_t, 2> dictionary {10, 20};
+    tparquet::DictionaryPageHeader dict_page;
+    dict_page.__set_num_values(dictionary.size());
+    dict_page.__set_encoding(tparquet::Encoding::PLAIN);
+    tparquet::PageHeader dict_header;
+    dict_header.__set_type(tparquet::PageType::DICTIONARY_PAGE);
+    dict_header.__set_dictionary_page_header(dict_page);
+    dict_header.__set_compressed_page_size(sizeof(dictionary));
+    dict_header.__set_uncompressed_page_size(sizeof(dictionary));
+    const auto* raw = reinterpret_cast<const uint8_t*>(dictionary.data());
+    auto bytes = serialize_page(dict_header, std::vector<uint8_t>(raw, raw + sizeof(dictionary)));
+    bytes.insert(bytes.begin(), 0);
+    const size_t data_offset = bytes.size();
+    size_t total_values = 0;
+    auto append_page = [&](size_t long_row_length) {
+        const size_t values = pairs * (long_row_length + 1);
+        faststring rep;
+        faststring def;
+        RleEncoder<uint32_t> rep_encoder(&rep, 1);
+        RleEncoder<uint32_t> def_encoder(&def, 1);
+        for (size_t pair = 0; pair < pairs; ++pair) {
+            for (size_t element = 0; element < long_row_length; ++element) {
+                rep_encoder.Put(element != 0);
+                def_encoder.Put(1);
+            }
+            rep_encoder.Put(0);
+            def_encoder.Put(1);
+        }
+        rep_encoder.Flush();
+        def_encoder.Flush();
+        std::vector<uint8_t> payload(rep.data(), rep.data() + rep.size());
+        payload.insert(payload.end(), def.data(), def.data() + def.size());
+        auto ids = make_sparse_dictionary_ids(values, false);
+        payload.insert(payload.end(), ids.begin(), ids.end());
+        tparquet::DataPageHeaderV2 page;
+        page.__set_num_values(values);
+        page.__set_num_nulls(0);
+        page.__set_num_rows(batch_rows);
+        page.__set_encoding(tparquet::Encoding::RLE_DICTIONARY);
+        page.__set_repetition_levels_byte_length(rep.size());
+        page.__set_definition_levels_byte_length(def.size());
+        page.__set_is_compressed(false);
+        tparquet::PageHeader header;
+        header.__set_type(tparquet::PageType::DATA_PAGE_V2);
+        header.__set_data_page_header_v2(page);
+        header.__set_compressed_page_size(payload.size());
+        header.__set_uncompressed_page_size(payload.size());
+        auto serialized = serialize_page(header, payload);
+        bytes.insert(bytes.end(), serialized.begin(), serialized.end());
+        total_values += values;
+    };
+    append_page(outlier_length);
+    for (int check = 0; check < 3; ++check) {
+        append_page(ordinary_length);
+    }
+    const size_t rows = 4 * batch_rows;
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.__set_type(tparquet::Type::INT32);
+    chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+    chunk.meta_data.__set_num_values(total_values);
+    chunk.meta_data.__set_total_compressed_size(bytes.size() - 1);
+    chunk.meta_data.__set_dictionary_page_offset(1);
+    chunk.meta_data.__set_data_page_offset(data_offset);
+    chunk.meta_data.__set_encodings(
+            {tparquet::Encoding::PLAIN, tparquet::Encoding::RLE_DICTIONARY});
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.repetition_level = 1;
+    field.definition_level = 1;
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
+    const auto ranges = RowRanges::create_single(0, rows);
+    ScalarColumnReader<true, false> reader(ranges, rows, chunk, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(reader.init(file, &field, file->size(), nullptr, {}, {}, true).ok());
+    reader.set_column_in_nested();
+    std::array<uint8_t, batch_rows> mask {};
+    for (size_t row = 1; row < batch_rows; row += 2) {
+        mask[row] = 1;
+    }
+    size_t capacity = 0;
+    size_t budget = 0;
+    for (size_t batch = 0; batch < 4; ++batch) {
+        reader.reset_filter_map_index();
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(mask.data(), mask.size(), false).ok());
+        ColumnPtr output = field.data_type->create_column();
+        size_t read_rows = 0;
+        bool eof = false;
+        const auto status = reader.read_column_data(output, field.data_type, nullptr, filter,
+                                                    batch_rows, &read_rows, &eof, false);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(read_rows, batch_rows);
+        ASSERT_EQ(output->size(), pairs);
+        EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_element(0), 20);
+        if (batch == 0) {
+            capacity = reader.retained_batch_scratch_bytes_for_test();
+            continue;
+        }
+        if (batch == 1) {
+            // Choose a threshold immediately above the ordinary non-ID working set, as in the
+            // original 4 MiB boundary case, without building multi-million-element pages.
+            budget = reader.active_batch_scratch_bytes() -
+                     reader._chunk_reader->dictionary_decoder()->active_scratch_bytes();
+            ASSERT_GT(budget, 0);
+            ASSERT_GT(capacity, budget);
+        }
+        reader.release_batch_scratch(budget);
+        if (batch < 3) {
+            EXPECT_EQ(reader.retained_batch_scratch_bytes_for_test(), capacity);
+        }
+    }
+    EXPECT_LE(reader.retained_batch_scratch_bytes_for_test(), budget);
 }
 
 TEST(ParquetV2NativeDecoderTest, NestedBatchScratchEnforcesAggregateRetentionLimit) {

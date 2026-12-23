@@ -275,7 +275,9 @@ public:
     size_t retained_scratch_bytes() const override {
         return _skip_indices.capacity() * sizeof(uint32_t);
     }
-    size_t active_scratch_bytes() const override { return _skip_indices.size() * sizeof(uint32_t); }
+    size_t active_scratch_bytes() const override {
+        return _bounded_index_window_consumed ? 0 : _skip_indices.size() * sizeof(uint32_t);
+    }
 
 protected:
     size_t _page_row(size_t ordinal) const {
@@ -325,9 +327,8 @@ protected:
         // Keep the original dense gather intact. Only the physical ID stream is windowed:
         // the reader plans NULLs, sizes the destination and selects a projection once.
         const size_t total = selection.total_values;
-        const size_t batch = selection.selected_values <= total / MAX_DECODE_EXPANSION
-                                     ? std::min(total, MAX_SPARSE_BATCH_VALUES)
-                                     : total;
+        const bool bounded_sparse = selection.selected_values <= total / MAX_DECODE_EXPANSION;
+        const size_t batch = bounded_sparse ? std::min(total, MAX_SPARSE_BATCH_VALUES) : total;
         // resize() can double the retained capacity when two consecutive batches differ by
         // one NULL. The old IDs are dead, so avoid relocating them during growth.
         if (batch > _skip_indices.capacity() && batch <= MAX_SPARSE_BATCH_VALUES) {
@@ -336,11 +337,15 @@ protected:
             // growth, round up explicitly to keep the 8191 -> 8192 transition bounded.
             _skip_indices.reserve(_skip_indices.capacity() == 0 ? batch : std::bit_ceil(batch));
         }
+        _bounded_index_window_consumed = false;
         _skip_indices.resize(batch);
-        // Gather once per fragment: even a small dictionary can expand to a large STRING
-        // buffer. Only a direct gather spanning multiple windows needs separate compact IDs.
+        // A short final decode can use the unused suffix after the compact output. For longer
+        // fragments, keep a separate query-accounted compact array and gather only once.
+        const size_t tail = total - batch;
+        const bool reuse_short_tail =
+                consumer && tail != 0 && tail < batch && selection.selected_values <= batch - tail;
         DorisVector<uint32_t> compact;
-        if (consumer && batch < total) {
+        if (consumer && tail != 0 && !reuse_short_tail) {
             compact.resize(selection.selected_values);
             indices = compact;
         } else if (consumer) {
@@ -351,9 +356,12 @@ protected:
         for (size_t start = 0; start < total;) {
             const size_t count = std::min(total - start, batch);
             const size_t end = start + count;
-            RETURN_IF_ERROR(decode_dictionary_indices_into(std::span(_skip_indices).first(count),
-                                                           row_offset + start));
-            // A single window can compact into its own validated prefix.
+            auto window =
+                    std::span(_skip_indices)
+                            .subspan(reuse_short_tail && start != 0 ? selection.selected_values : 0,
+                                     count);
+            RETURN_IF_ERROR(decode_dictionary_indices_into(window, row_offset + start));
+            // An in-place window compacts only into its own prefix or before the short tail.
             auto* dst = indices.data() + written;
             size_t kept = 0;
             while (next < selection.ranges.size() && selection.ranges[next].first < end) {
@@ -362,7 +370,7 @@ protected:
                 const size_t first = std::max(start, range.first);
                 const size_t limit = range.first + range.count;
                 const size_t length = std::min(end, limit) - first;
-                const auto* src = _skip_indices.data() + (first - start);
+                const auto* src = window.data() + (first - start);
                 if (length <= 4) {
                     for (size_t i = 0; i < length; ++i) {
                         dst[kept + i] = src[i];
@@ -380,7 +388,11 @@ protected:
             start = end;
         }
         DORIS_CHECK_EQ(written, selection.selected_values);
-        return consumer ? consumer->consume_indices(indices.data(), written) : Status::OK();
+        auto status = consumer ? consumer->consume_indices(indices.data(), written) : Status::OK();
+        // A completed bounded ID window is not current batch demand. Keep its initialized
+        // storage and charge for the next decode without letting it pin old level buffers.
+        _bounded_index_window_consumed = bounded_sparse;
+        return status;
     }
 
     Status skip_values(size_t num_values) override {
@@ -393,6 +405,7 @@ protected:
         constexpr size_t kSkipBatchSize = 4096;
         // Skipped dictionary ids are still external input and must be bounds-checked, but keeping
         // only one bounded gap buffer avoids the page-sized scratch used by sparse selections.
+        _bounded_index_window_consumed = false;
         _skip_indices.resize(std::min(num_values, kSkipBatchSize));
         size_t skipped_values = 0;
         while (skipped_values < num_values) {
@@ -450,6 +463,7 @@ protected:
             }
             const size_t batch = std::min({static_cast<size_t>(literals),
                                            num_values - decoded_values, kLiteralBatchSize});
+            _bounded_index_window_consumed = false;
             _skip_indices.resize(batch);
             if (UNLIKELY(!_index_batch_decoder->GetLiteralValues(cast_set<int32_t>(batch),
                                                                  _skip_indices.data()))) {
@@ -483,6 +497,7 @@ protected:
     DorisUniqueBufferPtr<uint8_t> _dict;
     std::unique_ptr<RleBatchDecoder<uint32_t>> _index_batch_decoder;
     DorisVector<uint32_t> _skip_indices;
+    bool _bounded_index_window_consumed = false;
     uint64_t _dictionary_generation = 0;
 };
 
