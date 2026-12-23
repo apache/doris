@@ -82,7 +82,7 @@ suite("test_timestamp_ns_cast", "nonConcurrent") {
                 cast(cast(20240229 as int) as timestamp_ns),
                 cast(cast(20240229123456 as bigint) as timestamp_ns),
                 cast(cast(20240229123456 as largeint) as timestamp_ns),
-                cast(cast(20240229123456.125 as float) as timestamp_ns),
+                cast(cast(123.25 as float) as timestamp_ns),
                 cast(cast(20240229123456.125 as double) as timestamp_ns),
                 cast(cast(20240229123456.1234567895 as decimal(24, 10)) as timestamp_ns),
                 cast(cast(20240229123456.123456789 as decimalv2(27, 9)) as timestamp_ns)
