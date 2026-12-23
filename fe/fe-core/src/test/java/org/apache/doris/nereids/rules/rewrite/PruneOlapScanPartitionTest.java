@@ -25,7 +25,13 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.mtmv.BaseColInfo;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.nereids.rules.exploration.mv.StructInfo;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.OlapScanNode;
@@ -34,6 +40,7 @@ import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -154,6 +161,38 @@ class PruneOlapScanPartitionTest extends TestWithFeService implements MemoPatter
                 multipleColumnsPartitionTable,
                 notNullMultipleColumnsPartitionTable);
         FeConstants.runningUnitTest = true;
+    }
+
+    @Test
+    void testSkipPayloadOnlyProof() {
+        Plan plan = PlanChecker.from(connectContext).analyze("select * from test_list_parts where id > 0")
+                .rewrite().getPlan();
+        LogicalOlapScan scan = (LogicalOlapScan) plan.collectToList(LogicalOlapScan.class::isInstance).get(0);
+        Assertions.assertTrue(scan.isPartitionPruned());
+        Assertions.assertFalse(scan.getPartitionPrunablePredicates().isPresent());
+    }
+
+    @Test
+    void testVariantSubpathInMvCompensation() throws Exception {
+        createTable("create table variant_parts(p int not null, v variant) duplicate key(p) "
+                + "partition by list(p) (partition p1 values in (1), partition p2 values in (2)) "
+                + "distributed by hash(p) buckets 1 properties ('replication_num'='1')");
+        PlanChecker checker = PlanChecker.from(connectContext)
+                .analyze("select cast(v['x'] as int) from variant_parts where p in (1, 2)").rewrite();
+        // MV compensation rewrites the query beneath the result sink.
+        Plan plan = checker.getPlan().child(0);
+        LogicalOlapScan scan = (LogicalOlapScan) plan.collectToList(LogicalOlapScan.class::isInstance).get(0);
+        Assertions.assertTrue(scan.getPartitionPrunablePredicates().isPresent());
+        OlapTable table = scan.getTable();
+        BaseColInfo key = new BaseColInfo("p", new BaseTableInfo(table));
+        Pair<Plan, Boolean> result = StructInfo.addFilterOnTableScan(plan,
+                ImmutableMap.of(key, ImmutableSet.of("p2")), checker.getCascadesContext());
+        Assertions.assertTrue(result.second);
+        LogicalOlapScan copy = (LogicalOlapScan) result.first.collectToList(LogicalOlapScan.class::isInstance).get(0);
+        Assertions.assertEquals(ImmutableList.of(table.getPartition("p2").getId()), copy.getSelectedPartitionIds());
+        Assertions.assertFalse(copy.getSubPathToSlotMap().isEmpty());
+        Assertions.assertTrue(copy.getOutput().contains(copy.getSubPathToSlotMap().values()
+                .iterator().next().get(ImmutableList.of("x"))));
     }
 
     @Test

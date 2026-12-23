@@ -41,9 +41,7 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
 import org.apache.doris.nereids.trees.expressions.CTEId;
-import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -170,6 +168,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -654,6 +653,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         OlapTable table = scan.getTable();
         List<String> partitionNames = useSelectedPartitions
                 ? getSelectedPartitionNames(scan, table) : Collections.emptyList();
+        PartitionType partitionType = useSelectedPartitions ? table.getPartitionType() : PartitionType.UNPARTITIONED;
         for (Slot slot : ((Plan) scan).getOutput()) {
             if (!isVisibleSlotReference(slot)) {
                 builder.putColumnStatistics(slot, ColumnStatistic.UNKNOWN);
@@ -665,14 +665,17 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                 source = sourceStats.getColumnStatistics(slot.getName(), connectContext);
             }
             SlotReference slotReference = (SlotReference) slot;
-            if (useSelectedPartitions) {
-                source = updateMinMaxForPartitionKey(table, partitionNames, slotReference, source);
+            if (partitionType == PartitionType.RANGE) {
+                source = updateMinMaxForTheFirstRangePartitionKey(table, partitionNames, slotReference, source);
             }
             ColumnStatisticBuilder columnBuilder = new ColumnStatisticBuilder(source, rowCount);
             columnBuilder.normalizeAvgSizeByte(slot.getDataType());
             if (useSelectedPartitions && useTableStats) {
                 // Table-level NULLs cover the whole table. Partition-level NULLs already match the scan scope.
                 columnBuilder.setNumNulls(columnBuilder.getNumNulls() * (rowCount / tableRowCount));
+            }
+            if (partitionType == PartitionType.LIST) {
+                updateListPartitionKeyStats(table, partitionNames, slotReference, columnBuilder, useTableStats);
             }
             builder.putColumnStatistics(slot, columnBuilder.build());
         }
@@ -824,66 +827,78 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         return builder.build();
     }
 
-    /**
-     * Determine whether it is a partition key inside the function.
-     */
-    private ColumnStatistic updateMinMaxForPartitionKey(OlapTable olapTable,
-            List<String> selectedPartitionNames,
-            SlotReference slot, ColumnStatistic cache) {
-        if (olapTable.getPartitionType() == PartitionType.LIST) {
-            cache = updateMinMaxForListPartitionKey(olapTable, selectedPartitionNames, slot, cache);
-        } else if (olapTable.getPartitionType() == PartitionType.RANGE) {
-            cache = updateMinMaxForTheFirstRangePartitionKey(olapTable, selectedPartitionNames, slot, cache);
-        }
-        return cache;
-    }
-
     private double convertLegacyLiteralToDouble(LiteralExpr literal) throws org.apache.doris.common.AnalysisException {
         return StatisticsUtil.convertToDouble(literal.getType(), literal.getStringValue());
     }
 
-    private ColumnStatistic updateMinMaxForListPartitionKey(OlapTable olapTable,
-            List<String> selectedPartitionNames,
-            SlotReference slot, ColumnStatistic cache) {
-        int partitionColumnIdx = olapTable.getPartitionColumns().indexOf(slot.getOriginalColumn().get());
-        if (partitionColumnIdx != -1) {
-            try {
-                LiteralExpr minExpr = null;
-                LiteralExpr maxExpr = null;
-                double minValue = 0;
-                double maxValue = 0;
-                for (String selectedPartitionName : selectedPartitionNames) {
-                    PartitionItem item = olapTable.getPartitionItemOrAnalysisException(
-                            selectedPartitionName);
-                    if (item instanceof ListPartitionItem) {
-                        ListPartitionItem lp = (ListPartitionItem) item;
-                        for (PartitionKey key : lp.getItems()) {
-                            if (minExpr == null) {
-                                minExpr = key.getKeys().get(partitionColumnIdx);
-                                minValue = convertLegacyLiteralToDouble(minExpr);
-                                maxExpr = key.getKeys().get(partitionColumnIdx);
-                                maxValue = convertLegacyLiteralToDouble(maxExpr);
-                            } else {
-                                double current = convertLegacyLiteralToDouble(key.getKeys().get(partitionColumnIdx));
-                                if (current > maxValue) {
-                                    maxValue = current;
-                                    maxExpr = key.getKeys().get(partitionColumnIdx);
-                                } else if (current < minValue) {
-                                    minValue = current;
-                                    minExpr = key.getKeys().get(partitionColumnIdx);
-                                }
-                            }
-                        }
+    // A LIST definition bounds the domain even for disjoint predicates and multi-column keys.
+    private void updateListPartitionKeyStats(OlapTable table, List<String> partitionNames, SlotReference slot,
+            ColumnStatisticBuilder stats, boolean useTableStats) {
+        List<Column> columns = table.getPartitionColumns();
+        int index = columns.indexOf(slot.getOriginalColumn().get());
+        if (index == -1 || stats.isUnknown()) {
+            return;
+        }
+        if (useTableStats) {
+            // Table-wide frequencies do not describe a strict subset of the partitions.
+            stats.setHotValues(null);
+        }
+        // A single-column LIST already has unique values. Only tuple components need deduplication.
+        Set<LiteralExpr> distinct = columns.size() == 1 ? null : new HashSet<>();
+        int ndv = 0;
+        boolean hasNull = false;
+        double min = Double.POSITIVE_INFINITY;
+        double max = Double.NEGATIVE_INFINITY;
+        LiteralExpr minExpr = null;
+        LiteralExpr maxExpr = null;
+        boolean overlaps = false;
+        try {
+            for (String name : partitionNames) {
+                ListPartitionItem item = (ListPartitionItem) table.getPartitionItemOrAnalysisException(name);
+                if (item.isDefaultPartition()) {
+                    return;
+                }
+                for (PartitionKey key : item.getItems()) {
+                    LiteralExpr value = key.getKeys().get(index);
+                    if (value.isNullLiteral()) {
+                        hasNull = true;
+                        continue;
+                    }
+                    if (distinct == null || distinct.add(value)) {
+                        ndv++;
+                    }
+                    double current = convertLegacyLiteralToDouble(value);
+                    overlaps |= current >= stats.getMinValue() && current <= stats.getMaxValue();
+                    if (current < min) {
+                        min = current;
+                        minExpr = value;
+                    }
+                    if (current > max) {
+                        max = current;
+                        maxExpr = value;
                     }
                 }
-                if (minExpr != null) {
-                    cache = updateMinMax(cache, minValue, minExpr, maxValue, maxExpr);
-                }
-            } catch (org.apache.doris.common.AnalysisException e) {
-                LOG.debug(e.getMessage());
             }
+            if (ndv == 0) {
+                stats.setNdv(0).setNumNulls(stats.getCount())
+                        .setMinValue(Double.NEGATIVE_INFINITY).setMinExpr(null)
+                        .setMaxValue(Double.POSITIVE_INFINITY).setMaxExpr(null);
+                return;
+            }
+            if (!hasNull) {
+                stats.setNumNulls(0).setNdv(Math.max(1, stats.getNdv()));
+            }
+            stats.setNdv(Math.min(stats.getNdv(), Math.min(ndv, stats.getCount())));
+            // A stale cached range can sit entirely in a gap between two selected LIST values.
+            if (!overlaps || min > stats.getMinValue()) {
+                stats.setMinValue(min).setMinExpr(minExpr);
+            }
+            if (!overlaps || max < stats.getMaxValue()) {
+                stats.setMaxValue(max).setMaxExpr(maxExpr);
+            }
+        } catch (org.apache.doris.common.AnalysisException e) {
+            LOG.debug(e.getMessage());
         }
-        return cache;
     }
 
     private ColumnStatistic updateMinMaxForTheFirstRangePartitionKey(OlapTable olapTable,
@@ -1366,6 +1381,10 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         }
         Statistics filterInput = new Statistics(inputStats);
         if (residual.isEmpty()) {
+            if (inputStats.getRowCount() == 0 && inputStats.getDeltaRowCount() > 0) {
+                // Only a table-wide delta is available. Retry with the original partition restriction.
+                return new FilterEstimation().estimate(filter.getPredicate(), filterInput);
+            }
             filterInput.enforceValid();
             return filterInput;
         }
@@ -1379,31 +1398,12 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
 
     private static Statistics withPartitionPredicateProof(OlapScan scan, Statistics statistics,
             Set<Expression> provenConjuncts) {
-        Statistics scanStats;
         if (scan.isBaseTableScan()) {
-            scanStats = new Statistics(statistics);
-            scanStats.setPartitionPredicatesApplied(true);
-        } else {
-            // Keep MV estimates local to the scan. Reading an MV trait can itself invoke MV plan derivation.
-            scanStats = new MvScanStatistics(statistics, provenConjuncts);
+            statistics.setPartitionPredicatesApplied(true);
+            return statistics;
         }
-        for (Expression conjunct : provenConjuncts) {
-            if (conjunct instanceof EqualTo && conjunct.child(0) instanceof SlotReference
-                    && conjunct.child(1) instanceof Literal && !conjunct.child(1).isNullLiteral()) {
-                Expression slot = conjunct.child(0);
-                ColumnStatistic columnStats = scanStats.findColumnStatistics(slot);
-                ColumnStatistic literalStats = ExpressionEstimation.estimate(conjunct.child(1), scanStats);
-                if (columnStats != null && !columnStats.isUnKnown && !literalStats.isUnKnown) {
-                    scanStats.addColumnStats(slot, new ColumnStatisticBuilder(columnStats)
-                            .setNdv(Math.min(1, scanStats.getRowCount())).setNumNulls(0).setHotValues(null)
-                            .setMinValue(literalStats.minValue).setMinExpr(literalStats.minExpr)
-                            .setMaxValue(literalStats.maxValue).setMaxExpr(literalStats.maxExpr).build());
-                }
-            } else if (conjunct instanceof InPredicate && scanStats.arePartitionPredicatesApplied()) {
-                FilterEstimation.applyProvenInPredicate((InPredicate) conjunct, scanStats);
-            }
-        }
-        return scanStats;
+        // Keep MV estimates local to the scan. Reading an MV trait can itself invoke MV plan derivation.
+        return new MvScanStatistics(statistics, provenConjuncts);
     }
 
     /** Preserve the original scan-local proof lifetime for MV scans. */

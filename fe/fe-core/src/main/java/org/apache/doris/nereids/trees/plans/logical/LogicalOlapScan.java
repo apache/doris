@@ -163,7 +163,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation
     protected final boolean directMvScan;
 
     protected final Map<String, Set<List<String>>> colToSubPathsMap;
-    protected final Map<Slot, Map<List<String>, SlotReference>> subPathToSlotMap;
 
     protected final List<OrderKey> scoreOrderKeys;
     protected final Optional<Long> scoreLimit;
@@ -381,7 +380,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         this.tableSample = tableSample;
         this.directMvScan = directMvScan;
         this.colToSubPathsMap = colToSubPathsMap;
-        this.subPathToSlotMap = Maps.newHashMap();
         this.scoreOrderKeys = Utils.fastToImmutableList(scoreOrderKeys);
         this.scoreLimit = scoreLimit;
         this.scoreRangeInfo = scoreRangeInfo;
@@ -466,7 +464,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                         ? Optional.empty() : Optional.of(getLogicalProperties()),
                 selectedPartitionIds, partitionPruned, hasPartitionPredicate, selectedTabletIds,
                 selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
-                hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                hints, cacheSlotWithSlotName, partitionCopyOutput(), tableSample, directMvScan,
                 colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, tableAlias,
                 partitionPrunablePredicates, scanParams));
@@ -572,7 +570,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                         ? Optional.empty() : Optional.of(getLogicalProperties()),
                 selectedPartitionIds, true, hasPartitionPredicate, selectedTabletIds,
                 selectedIndexId, indexSelected, preAggStatus, manuallySpecifiedPartitions,
-                hints, cacheSlotWithSlotName, cachedOutput, tableSample, directMvScan,
+                hints, cacheSlotWithSlotName, partitionCopyOutput(), tableSample, directMvScan,
                 colToSubPathsMap, manuallySpecifiedTabletIds, operativeSlots, virtualColumns,
                 scoreOrderKeys, scoreLimit, scoreRangeInfo, annOrderKeys, annLimit, tableAlias,
                 partitionPrunablePredicates, scanParams));
@@ -811,9 +809,23 @@ public class LogicalOlapScan extends LogicalCatalogRelation
         return preAggStatus;
     }
 
+    private Optional<List<Slot>> partitionCopyOutput() {
+        // Partition proofs can change after MV compensation. Keep subpath ExprIds bound by the
+        // parent project, without freezing the output before VARIANT subpaths are pushed down.
+        return colToSubPathsMap.isEmpty() ? cachedOutput : Optional.of(getOutput());
+    }
+
+    /** Derive the mapping from the bound output, including scans that reuse an earlier output. */
     public Map<Slot, Map<List<String>, SlotReference>> getSubPathToSlotMap() {
-        this.getOutput();
-        return subPathToSlotMap;
+        Map<Slot, Map<List<String>, SlotReference>> mapping = Maps.newHashMap();
+        for (Slot slot : getOutput()) {
+            if (slot instanceof SlotReference && ((SlotReference) slot).hasSubColPath()) {
+                SlotReference subColumn = (SlotReference) slot;
+                Slot root = cacheSlotWithSlotName.get(Pair.of(selectedIndexId, slot.getName()));
+                mapping.computeIfAbsent(root, k -> Maps.newHashMap()).put(subColumn.getSubPath(), subColumn);
+            }
+        }
+        return mapping;
     }
 
     @VisibleForTesting
@@ -848,8 +860,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                                 exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified()
                         ).withSubPath(subPath);
                         slots.add(slotReference);
-                        subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
-                                .put(subPath, slotReference);
                     }
 
                 }
@@ -900,8 +910,6 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                             exprIdIdGenerator.getNextId(), table, column, name, qualified()
                     ).withSubPath(subPath);
                     slots.add(slotReference);
-                    subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
-                            .put(subPath, slotReference);
                 }
 
             }
