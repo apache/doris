@@ -141,8 +141,9 @@ suite("condition_cache_eligibility") {
     """
     explain {
         sql rfQuery
-        contains "RF"
+        // TIME to DATETIME uses the query date, so the cast must not become a scan predicate.
         contains "CAST(CAST"
+        notContains "runtime filters"
     }
     checkNoCacheLookup(rfQuery, { query -> order_qt_volatile_rf_first query })
     checkNoCacheLookup(rfQuery, { query -> order_qt_volatile_rf_second query })
