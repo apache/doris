@@ -44,6 +44,9 @@ public class HdfsResourceTest {
         String xml = "hadoop.config.resources";
         String enabled = "<property><name>dfs.client.read.shortcircuit</name><value>true</value></property>";
         String socket = "<property><name>dfs.domain.socket.path</name><value>/test/socket</value></property>";
+        String legacy = "<property><name>dfs.client.use.legacy.blockreader.local</name>"
+                + "<value> true </value></property>";
+        Files.writeString(dir.resolve("legacy.xml"), "<configuration>" + enabled + legacy + "</configuration>");
         Files.writeString(dir.resolve("site.xml"), "<configuration>" + enabled + socket + "</configuration>");
         Files.writeString(dir.resolve("socket.xml"), "<configuration>" + socket + "</configuration>");
         Files.writeString(dir.resolve("flag.xml"), "<configuration>" + enabled + "</configuration>");
@@ -53,6 +56,8 @@ public class HdfsResourceTest {
             checkShortCircuit(ImmutableMap.of(xml, "site.xml", flag, "false"), "false");
             checkShortCircuit(ImmutableMap.of(xml, "socket.xml", flag, "true"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "flag.xml"), "false");
+            checkShortCircuit(ImmutableMap.of(xml, "legacy.xml"), "true");
+            checkShortCircuit(ImmutableMap.of(xml, "legacy.xml", flag, "false"), "false");
         } finally {
             if (previous == null) {
                 System.clearProperty("doris.hadoop.config.dir");

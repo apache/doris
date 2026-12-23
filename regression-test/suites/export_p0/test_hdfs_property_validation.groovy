@@ -72,6 +72,29 @@ suite("test_hdfs_property_validation", "p0") {
         exception "Unsupported Hadoop property: fs.defaultFS"
     }
 
+    // The file prefix is not a URI to parse. Only its filesystem root is a routing hint.
+    sql """
+        EXPLAIN INSERT INTO hdfs(
+            "file_path" = "hdfs://127.0.0.1:8020/team reports/output_",
+            "format" = "csv", "HADOOP.USERNAME" = "etl") SELECT 1
+    """
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "hdfs://ns/test/output/" FORMAT AS CSV PROPERTIES (
+            "fs.defaultFS" = "hdfs://ns", "dfs.nameservices" = "ns", "dfs.ha.namenodes.ns" = "nn1,nn2",
+            "dfs.namenode.rpc-address.ns.nn1" = "  nn1.example.org:8020  ",
+            "dfs.namenode.rpc-address.ns.nn2" = "nn2.example.org:8020",
+            "dfs.client.failover.proxy.provider.ns" =
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider")
+    """
+    test {
+        sql """
+            EXPLAIN INSERT INTO hdfs(
+                "file_path" = "hdfs://127.0.0.1:8020/test/output_",
+                "format" = "csv", "FS.DEFAULTFS" = "file:///") SELECT 1
+        """
+        exception "Unsupported Hadoop property: fs.defaultFS"
+    }
+
     // Only Hadoop interprets tuning values. EXPLAIN does not construct the writer.
     sql """
         EXPLAIN INSERT INTO hdfs(

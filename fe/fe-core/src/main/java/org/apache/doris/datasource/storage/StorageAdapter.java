@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * fe-core facade over the fe-filesystem SPI typed properties (Phase B3 of the
@@ -237,12 +238,15 @@ public final class StorageAdapter {
         if (!"hdfs".equalsIgnoreCase(tvfName)) {
             return of(properties);
         }
-        // The writer calls its URI file_path, which the registry otherwise treats as a LOCAL hint.
-        if (!filePath.contains("://") || properties.containsKey("uri")) {
-            return ofHdfs(properties);
+        // Preserve the sink's case-insensitive property lookup for both planning and deletion.
+        Map<String, String> sinkProps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        sinkProps.putAll(properties);
+        int schemeEnd = filePath.indexOf("://");
+        if (schemeEnd >= 0 && !sinkProps.containsKey("uri")) {
+            // Only the filesystem root is a routing hint. The writer accepts unescaped file names.
+            int pathStart = filePath.indexOf('/', schemeEnd + 3);
+            sinkProps.put("uri", pathStart < 0 ? filePath : filePath.substring(0, pathStart + 1));
         }
-        Map<String, String> sinkProps = new HashMap<>(properties);
-        sinkProps.put("uri", filePath);
         return ofHdfs(sinkProps);
     }
 

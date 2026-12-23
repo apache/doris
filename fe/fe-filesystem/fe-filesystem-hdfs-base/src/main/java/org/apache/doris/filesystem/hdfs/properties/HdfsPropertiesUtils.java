@@ -94,7 +94,8 @@ public class HdfsPropertiesUtils {
             return null;
         }
         URI uri = URI.create(uriStr);
-        if (!isSupportedSchema(uri.getScheme(), supportSchemas)) {
+        // A scheme alone can select the provider, but it must not replace an XML default with "scheme://null".
+        if (!isSupportedSchema(uri.getScheme(), supportSchemas) || uri.getAuthority() == null) {
             return null;
         }
         return uri.getScheme() + "://" + uri.getAuthority();

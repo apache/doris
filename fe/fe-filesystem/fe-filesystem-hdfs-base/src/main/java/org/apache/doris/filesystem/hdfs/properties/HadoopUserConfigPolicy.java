@@ -230,9 +230,10 @@ final class HadoopUserConfigPolicy {
 
     // Legacy Broker Load statements also supply an HDFS URI where Hadoop expects host:port.
     private static String rpcAddress(String key, String value) {
+        String address = value.trim();
         URI uri;
         try {
-            uri = URI.create(value.contains("://") ? value : "hdfs://" + value);
+            uri = URI.create(address.contains("://") ? address : "hdfs://" + address);
         } catch (IllegalArgumentException e) {
             throw unsupported(key);
         }

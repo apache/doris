@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
@@ -330,6 +331,25 @@ public abstract class HdfsCompatibleProperties
      */
     protected abstract void doInitNormalizeAndCheckProps();
 
+    // TVF sinks look up typed keys case-insensitively. Validate every declared alias under its
+    // canonical spelling, including blank values and aliases that lost precedence during binding.
+    private Map<String, String> policyInputs() {
+        if (!(origProps instanceof SortedMap)
+                || ((SortedMap<?, ?>) origProps).comparator() != String.CASE_INSENSITIVE_ORDER) {
+            return origProps;
+        }
+        Map<String, String> names = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (Field field : ConnectorPropertiesUtils.getConnectorProperties(getClass())) {
+            for (String name : field.getAnnotation(ConnectorProperty.class).names()) {
+                names.put(name, name);
+            }
+        }
+        // Hadoop keys outside the typed model may contain case-sensitive HA identifiers.
+        Map<String, String> inputs = new HashMap<>();
+        origProps.forEach((key, value) -> inputs.put(names.getOrDefault(key, key), value));
+        return inputs;
+    }
+
     /** Keep only SQL inputs in matchedProperties. EXPORT rebinds them when planning OUTFILE. */
     protected Map<String, String> loadHadoopConfig(String resourceConfig) {
         return loadHadoopConfig(resourceConfig, null);
@@ -338,7 +358,7 @@ public abstract class HdfsCompatibleProperties
     protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
         Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
         Map<String, String> overrides = HadoopUserConfigPolicy.select(
-                origProps, matchedProperties, config, getSupportedSchemes(), exportPath);
+                policyInputs(), matchedProperties, config, getSupportedSchemes(), exportPath);
         Map<String, String> inputs = new HashMap<>(matchedProperties);
         inputs.putAll(overrides);
         matchedProperties = Collections.unmodifiableMap(inputs);

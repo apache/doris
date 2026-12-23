@@ -200,11 +200,14 @@ class HdfsPropertiesTest {
         raw.remove("dfs.nameservices");
         raw.put("hadoop.config.resources", "ha.xml");
         String key = "dfs.namenode.rpc-address.ns.nn1";
-        raw.put(key, "hdfs://nn1-host:8020/");
+        raw.put(key, "  nn1-host:8020  ");
         Assertions.assertEquals("nn1-host:8020", resolve(raw).get(key));
-        Assertions.assertEquals("[::1]:8020", resolve(Map.of("dfs.namenode.rpc-address", "[::1]:8020"))
+        raw.put(key, "  hdfs://nn1-host:8020/  ");
+        Assertions.assertEquals("nn1-host:8020", resolve(raw).get(key));
+        Assertions.assertEquals("[::1]:8020", resolve(Map.of("dfs.namenode.rpc-address", "  [::1]:8020  "))
                 .get("dfs.namenode.rpc-address"));
-        for (String value : new String[] {"host:0", "host:65536", "hdfs://host:8020/path", "other://host:8020"}) {
+        for (String value : new String[] {"host:0", "host:65536", "  hdfs://host:8020/path  ",
+                "other://host:8020", "  ", "nn 1:8020"}) {
             raw.put(key, value);
             Assertions.assertThrows(IllegalArgumentException.class, () -> resolve(raw), value);
         }
@@ -215,7 +218,8 @@ class HdfsPropertiesTest {
         for (String key : new String[] {"fs.unlisted", "dfs.unlisted", "hadoop.unlisted", "juicefs.unlisted",
                 "dfs.client.retry.unlisted", "dfs.client.hedged.read.unlisted", "dfs.client.read.unlisted",
                 "dfs.client.failover.proxy.provider.unlisted", "dfs.domain.socket.path", "dfs.datanode.unlisted",
-                "fs.jfs.impl", "fs.oss.impl", "FS.Unlisted", "fs.hdfs.impl",
+                "dfs.client.use.legacy.blockreader.local", "fs.jfs.impl", "fs.oss.impl", "FS.Unlisted",
+                "fs.hdfs.impl",
                 "fs.viewfs.mounttable.ns.link./data", "dfs.ha.namenodes.unknown"}) {
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> resolve(Map.of("fs.defaultFS", "hdfs://ns", key, "private-value")), key);

@@ -1,0 +1,102 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.planner;
+
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.thrift.TTVFTableSink;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+class TVFTableSinkTest {
+    private static TTVFTableSink bind(String path, Map<String, String> properties) throws AnalysisException {
+        Map<String, String> input = new HashMap<>(properties);
+        input.put("file_path", path);
+        TVFTableSink sink = new TVFTableSink(new PlanNodeId(1), "hdfs", input, List.of());
+        sink.bindDataSink();
+        TTVFTableSink writer = sink.toThrift().getTvfTableSink();
+        Assertions.assertEquals(writer.getProperties(), writer.getHadoopConfig());
+        return writer;
+    }
+
+    @Test
+    void preservesOutputPrefixWhenInferringDefault() throws Exception {
+        String path = "hdfs://nn:8020/team reports/output_";
+        TTVFTableSink sink = bind(path, Map.of("hadoop.username", "etl"));
+        Assertions.assertEquals(path, sink.getFilePath());
+        Assertions.assertEquals("hdfs://nn:8020", sink.getProperties().get("fs.defaultFS"));
+    }
+
+    @Test
+    void bindsTypedNamesCaseInsensitivelyAndChecksTheirValues() throws Exception {
+        String path = "hdfs://nn:8020/output_";
+        TTVFTableSink sink = bind(path, Map.of("HADOOP.USERNAME", "etl", "FS.DEFAULTFS", "hdfs://ns"));
+        Assertions.assertEquals("etl", sink.getProperties().get("hadoop.username"));
+        Assertions.assertEquals("hdfs://ns", sink.getProperties().get("fs.defaultFS"));
+        Assertions.assertFalse(sink.getProperties().containsKey("HADOOP.USERNAME"));
+        Assertions.assertEquals("etl", bind(path, Map.of("Hadoop.User.Name", "etl"))
+                .getProperties().get("hadoop.username"));
+        Assertions.assertEquals("preferred", bind(path, Map.of("hadoop.username", "preferred",
+                "Hadoop.User.Name", "legacy")).getProperties().get("hadoop.username"));
+        Assertions.assertEquals("hdfs://nn:8020", bind(path, Map.of("FS.DEFAULTFS", "  "))
+                .getProperties().get("fs.defaultFS"));
+        Assertions.assertThrows(AnalysisException.class, () -> bind(path, Map.of("FS.DEFAULTFS", "file:///")));
+        Assertions.assertThrows(AnalysisException.class, () -> bind(path, Map.of("HADOOP.UNLISTED", "unused")));
+    }
+
+    @Test
+    void keepsHaIdentifiersCaseSensitive() throws Exception {
+        TTVFTableSink sink = bind("hdfs://MyNS/output_", Map.of(
+                "HADOOP.USERNAME", "etl", "dfs.nameservices", "MyNS", "dfs.ha.namenodes.MyNS", "NodeA,NodeB",
+                "dfs.namenode.rpc-address.MyNS.NodeA", "  nn1:8020  ",
+                "dfs.namenode.rpc-address.MyNS.NodeB", "nn2:8020",
+                "dfs.client.failover.proxy.provider.MyNS",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider"));
+        Assertions.assertEquals("nn1:8020", sink.getProperties().get("dfs.namenode.rpc-address.MyNS.NodeA"));
+        Assertions.assertFalse(sink.getProperties().containsKey("dfs.namenode.rpc-address.myns.nodea"));
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void authoritylessPathKeepsXmlDefault(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("site.xml"), "<configuration><property><name>fs.defaultFS</name>"
+                + "<value>viewfs:///</value></property></configuration>");
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try {
+            String path = "viewfs:///warehouse/output_";
+            TTVFTableSink sink = bind(path, Map.of("hadoop.config.resources", "site.xml"));
+            Assertions.assertEquals(path, sink.getFilePath());
+            Assertions.assertEquals("viewfs:///", sink.getProperties().get("fs.defaultFS"));
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
+    }
+}

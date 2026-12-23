@@ -98,8 +98,11 @@ public class HdfsProperties extends HdfsCompatibleProperties {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
         Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);
+        // Only the modern short-circuit reader requires a domain socket. The legacy mode is XML-only.
         if (StringUtils.isNotBlank(hadoopConfigResources)
-                && Boolean.parseBoolean(props.get(HdfsClientConfigKeys.Read.ShortCircuit.KEY))
+                && Boolean.parseBoolean(StringUtils.trim(props.get(HdfsClientConfigKeys.Read.ShortCircuit.KEY)))
+                && !Boolean.parseBoolean(StringUtils.trim(
+                        props.get(HdfsClientConfigKeys.DFS_CLIENT_USE_LEGACY_BLOCKREADERLOCAL)))
                 && StringUtils.isBlank(props.get(HdfsClientConfigKeys.DFS_DOMAIN_SOCKET_PATH_KEY))) {
             props.put(HdfsClientConfigKeys.Read.ShortCircuit.KEY, "false");
         }
