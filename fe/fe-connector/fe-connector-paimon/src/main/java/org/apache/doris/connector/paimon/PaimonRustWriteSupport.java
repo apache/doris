@@ -130,12 +130,7 @@ public final class PaimonRustWriteSupport {
         if (scheme == null || scheme.equals("file")) {
             return Optional.empty();
         }
-        if (scheme.equals("hdfs")) {
-            return StringUtils.isNotBlank(table.location().toUri().getAuthority())
-                    && PaimonRustReaderSelector.isRustVerifiedHdfsBackend(storageOptions)
-                    && StringUtils.isBlank(storageOptions.get("hadoop.user.name"))
-                    ? Optional.empty() : Optional.of("hdfs_configuration");
-        }
+        // Keep HDFS on JNI. The native SDK cannot honor the Hadoop user, including JNI's default user.
         boolean oss = scheme.equals("oss");
         if (!scheme.equals("s3") && !oss && !scheme.equals("s3a")) {
             return Optional.of("unsupported_filesystem");

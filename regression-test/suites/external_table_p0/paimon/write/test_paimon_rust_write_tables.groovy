@@ -107,18 +107,20 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         sql "SET enable_paimon_rust_writer=true"
 
         // Input changelog files retain both inserts even when batch reads collapse the keys.
-        [11, 22].each { value ->
-            sql "INSERT INTO t_input SELECT 1, ${value}"
+        def inputBatches = ["SELECT 1, 11", "SELECT 1, 22"]
+        inputBatches.each { batch ->
+            sql "INSERT INTO t_input ${batch}"
             checkWriter()
-            assertEquals([[1,value]], sql("SELECT * FROM t_input"))
+            assertEquals(sql(batch), sql("SELECT * FROM t_input ORDER BY id"))
         }
-        assertEquals(2L, sql("SELECT SUM(changelog_record_count) FROM t_input\$snapshots")[0][0] as long)
-        assertSparkDorisResultEquals(spark_paimon("SELECT * FROM paimon.test_paimon_rust_tables_db.t_input"),
-                sql("SELECT * FROM t_input"))
+        def inputCount = sql("SELECT COUNT(*) FROM (${inputBatches.join(' UNION ALL ')}) src")[0][0]
+        assertEquals(inputCount as long, sql("SELECT SUM(changelog_record_count) FROM t_input\$snapshots")[0][0] as long)
+        compareWithSpark("t_input")
 
-        sql "INSERT OVERWRITE TABLE t_input SELECT 2, 33"
+        def replacement = "SELECT 2, 33"
+        sql "INSERT OVERWRITE TABLE t_input ${replacement}"
         checkWriter("Rust FFI", "supported_overwrite")
-        assertEquals([[2,33]], sql("SELECT * FROM t_input"))
+        assertEquals(sql(replacement), sql("SELECT * FROM t_input ORDER BY id"))
         compareWithSpark("t_input")
 
         // The higher user sequence must win even if the lower sequence arrives later.

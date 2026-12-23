@@ -327,7 +327,8 @@ public class PaimonRustWriteSupportTest {
         List<String> columns = Collections.singletonList("id");
         DataField id = DataTypes.FIELD(0, "id", DataTypes.INT());
         FileStoreTable hdfs = table("hdfs://namenode/warehouse/events", id);
-        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(hdfs, columns, Collections.emptyMap()));
+        Assertions.assertEquals("unsupported_filesystem",
+                PaimonRustWriteSupport.unsupportedReason(hdfs, columns, Collections.emptyMap()).orElse(null));
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,
                 Collections.singletonMap("hadoop.security.authentication", "kerberos")));
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(hdfs, columns,

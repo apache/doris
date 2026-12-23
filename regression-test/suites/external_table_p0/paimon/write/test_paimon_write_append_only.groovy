@@ -231,10 +231,16 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             exception "Column 'ID' specified twice"
         }
 
-        // A Java short time-zone ID such as JST reaches the JNI writer as its canonical zone ID.
-        sql """set time_zone = 'JST'"""
-        sql """INSERT INTO t_append_time_zone VALUES (1, 'alice')"""
-        sql """set time_zone = default"""
+        // Pin JNI so enabling Rust for this table cannot bypass Java's short zone ID handling.
+        def originalZone = sql("SELECT @@time_zone")[0][0]
+        try {
+            sql "SET enable_paimon_rust_writer=false"
+            sql "SET time_zone='JST'"
+            sql "INSERT INTO t_append_time_zone VALUES (1, 'alice')"
+        } finally {
+            sql "SET time_zone='${originalZone}'"
+            sql "SET enable_paimon_rust_writer=${originalWriter}"
+        }
         assertTableEquals("t_append_time_zone", "ORDER BY id")
     } finally {
         sql """drop catalog if exists ${catalogName}"""

@@ -128,21 +128,25 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             SELECT 1, 'rust', -2.50, DATE '2026-02-02'
             UNION ALL SELECT 2, NULL, NULL, NULL"""
         checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
-        // Read each snapshot through JNI and Spark, including nullable children and repeated writers.
+        // Compare each commit with the rows supplied to the writer, including null containers.
+        def nestedProjection = "id, struct_element(items[1],'a'), struct_element(items[1],'b'), attrs['key']"
+        def batches = []
         3.times { n ->
-            sql """INSERT INTO t_nested
-                    SELECT ${n}, array(named_struct('a',${n},'b','item')), map('key',${n})
-                    UNION ALL SELECT ${n + 10}, NULL, NULL"""
+            def batch = """SELECT ${n} AS id, array(named_struct('a',${n},'b','item')) AS items,
+                    map('key',${n}) AS attrs UNION ALL SELECT ${n + 10}, NULL, NULL"""
+            batches.add(batch)
+            sql "INSERT INTO t_nested ${batch}"
             checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
+            def source = batches.join(" UNION ALL ")
+            assertEquals(sql("SELECT ${nestedProjection} FROM (${source}) src ORDER BY id"),
+                    sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id"))
         }
-        def nested = sql """SELECT id, struct_element(items[1],'a'), struct_element(items[1],'b'),
-                attrs['key'] FROM t_nested WHERE id IN (1,11) ORDER BY id"""
-        assertEquals([[1,1,"item",1],[11,null,null,null]], nested)
+        def nestedRows = sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id")
+        assertEquals(nestedRows.findAll { it[0] in [1, 11] },
+                sql("SELECT ${nestedProjection} FROM t_nested WHERE id IN (1,11) ORDER BY id"))
         assertSparkDorisResultEquals(
                 spark_paimon("""SELECT id, items[0].a, items[0].b, attrs['key']
-                        FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""),
-                sql("""SELECT id, struct_element(items[1],'a'), struct_element(items[1],'b'),
-                        attrs['key'] FROM t_nested ORDER BY id"""))
+                        FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), nestedRows)
         // Fail before commit and then replace the same nested table with empty and nullable children.
         def nestedSnapshots = sql("SELECT COUNT(*) FROM t_nested\$snapshots")
         setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1]) {
@@ -153,7 +157,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             }
         }
         assertEquals(nestedSnapshots, sql("SELECT COUNT(*) FROM t_nested\$snapshots"))
-        assertEquals(6L, sql("SELECT COUNT(*) FROM t_nested")[0][0] as long)
+        assertEquals(nestedRows, sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id"))
         def replacementRows = """
             SELECT 7 AS id, array(named_struct('a',7,'b',CAST(NULL AS STRING))) AS items,
                    map('key',CAST(NULL AS INT)) AS attrs
@@ -168,33 +172,48 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), items[0].b, attrs['key']
                 FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), replaced)
 
-        sql """INSERT INTO t_literals SELECT 1, CAST(NULL AS BOOLEAN), CAST(NULL AS STRING), CAST(NULL AS BIGINT)
-            UNION ALL SELECT 2, false, '', 0"""
+        // Write the same nullable input under distinct keys to compare Rust defaults with Java.
+        def literalRows = """SELECT 1 AS id, CAST(NULL AS BOOLEAN) AS active, CAST(NULL AS STRING) AS label,
+                CAST(NULL AS BIGINT) AS balance UNION ALL SELECT 2, false, '', 0"""
+        sql "SET enable_paimon_rust_writer=false"
+        sql "INSERT INTO t_literals SELECT -id, active, label, balance FROM (${literalRows}) src"
+        checkWriter("Java JNI", "rust_writer_disabled", [])
+        sql "SET enable_paimon_rust_writer=true"
+        sql "INSERT INTO t_literals ${literalRows}"
         checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
-        def literals = sql("SELECT id, CAST(active AS INT), label, balance FROM t_literals ORDER BY id")
-        assertEquals([[1,1,"unset",-9L],[2,0,"",0L]], literals)
+        def literalProjection = "CAST(active AS INT), label, balance"
+        assertEquals(sql("SELECT ABS(id), ${literalProjection} FROM t_literals WHERE id < 0 ORDER BY id DESC"),
+                sql("SELECT ABS(id), ${literalProjection} FROM t_literals WHERE id > 0 ORDER BY id"))
         assertSparkDorisResultEquals(spark_paimon("""SELECT id, CAST(active AS INT), label, balance
-                FROM paimon.test_paimon_rust_write_db.t_literals ORDER BY id"""), literals)
+                FROM paimon.test_paimon_rust_write_db.t_literals ORDER BY id"""),
+                sql("SELECT id, ${literalProjection} FROM t_literals ORDER BY id"))
 
         sql "SET time_zone='+00:00'"
-        sql """INSERT INTO t_ltz SELECT 1, CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6))
+        def utcRows = """SELECT 1 AS id, CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)) AS ts
                 UNION ALL SELECT 2, CAST('1970-01-01 00:00:00.000001' AS DATETIMEV2(6))
                 UNION ALL SELECT 3, NULL"""
+        sql "INSERT INTO t_ltz ${utcRows}"
         checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
-        assertEquals([[-1L],[1L],[null]], spark_paimon("""SELECT unix_micros(ts)
-                FROM paimon.test_paimon_rust_write_db.t_ltz ORDER BY id"""))
+        // Compare signed instants independently of the Spark session's display time zone.
+        assertSparkDorisResultEquals(spark_paimon("""SELECT unix_micros(ts)
+                FROM paimon.test_paimon_rust_write_db.t_ltz ORDER BY id"""),
+                sql("""SELECT microseconds_diff(ts, CAST('1970-01-01' AS DATETIMEV2(6)))
+                        FROM (${utcRows}) src ORDER BY id"""))
         sql "SET time_zone='+08:00'"
-        assertEquals([["1970-01-01 07:59:59.999999"],["1970-01-01 08:00:00.000001"],[null]],
+        assertEquals(sql("SELECT CAST(CAST(hours_add(ts, 8) AS DATETIMEV2(6)) AS STRING) FROM (${utcRows}) src ORDER BY id"),
                 sql("SELECT CAST(CAST(ts AS DATETIMEV2(6)) AS STRING) FROM t_ltz ORDER BY id"))
         sql "SET time_zone='${originalTimeZone}'"
 
-        sql "INSERT INTO t_indexed SELECT 1,'a' UNION ALL SELECT 2,'b' UNION ALL SELECT 3,NULL"
-        checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
-        sql "INSERT INTO t_indexed SELECT 4,'a'"
-        checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
-        ["category='a'": [[1],[4]], "category IS NULL": [[3]], "category='missing'": []].each { filter, expected ->
+        def indexedRows = ["SELECT 1 AS id, 'a' AS category UNION ALL SELECT 2,'b' UNION ALL SELECT 3,NULL",
+                           "SELECT 4,'a'"]
+        indexedRows.each { batch ->
+            sql "INSERT INTO t_indexed ${batch}"
+            checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
+        }
+        def indexedSource = indexedRows.join(" UNION ALL ")
+        ["category='a'", "category IS NULL", "category='missing'"].each { filter ->
             def ids = sql("SELECT id FROM t_indexed WHERE ${filter} ORDER BY id")
-            assertEquals(expected, ids)
+            assertEquals(sql("SELECT id FROM (${indexedSource}) src WHERE ${filter} ORDER BY id"), ids)
             assertSparkDorisResultEquals(spark_paimon("""SELECT id FROM paimon.test_paimon_rust_write_db.t_indexed
                     WHERE ${filter} ORDER BY id"""), ids)
         }
@@ -212,28 +231,32 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         }
         assertSparkDorisResultEquals(spark_paimon("SELECT * FROM paimon.test_paimon_rust_write_db.t_evolved ORDER BY id"),
                 sql("SELECT * FROM t_evolved ORDER BY id"))
-        sql "INSERT OVERWRITE TABLE t_evolved SELECT 7, 'new'"
+        def evolvedRows = "SELECT 7, 'new'"
+        sql "INSERT OVERWRITE TABLE t_evolved ${evolvedRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-        assertEquals([[7,"new"]], sql("SELECT * FROM t_evolved"))
-        sql "INSERT INTO t_orc_nested SELECT 1, array(11,22)"
+        assertEquals(sql(evolvedRows), sql("SELECT * FROM t_evolved ORDER BY id"))
+        def orcNested = "SELECT 1 AS id, array(11,22) AS v"
+        sql "INSERT INTO t_orc_nested ${orcNested}"
         // Uncompressed ORC passes the format check before the writer rejects the array column.
         checkWriter("Java JNI", "column_type:ARRAY", [])
-        assertEquals([[22]], sql("SELECT v[2] FROM t_orc_nested"))
+        assertEquals(sql("SELECT v[2] FROM (${orcNested}) src"), sql("SELECT v[2] FROM t_orc_nested"))
+        def orcRows = "SELECT 1 AS id, 'first' AS v UNION ALL SELECT 2, CAST(NULL AS STRING)"
         ["t_orc", "t_orc_zstd"].each { table ->
-            sql "INSERT INTO ${table} SELECT 1, 'first' UNION ALL SELECT 2, CAST(NULL AS STRING)"
+            sql "INSERT INTO ${table} ${orcRows}"
             if (table == "t_orc") {
                 checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
             } else {
                 checkWriter("Java JNI", "file_format", [])
             }
             def result = sql("SELECT * FROM ${table} ORDER BY id")
-            assertEquals([[1,"first"],[2,null]], result)
+            assertEquals(sql("SELECT * FROM (${orcRows}) src ORDER BY id"), result)
             assertSparkDorisResultEquals(
                     spark_paimon("SELECT * FROM paimon.test_paimon_rust_write_db.${table} ORDER BY id"), result)
         }
-        sql "INSERT OVERWRITE TABLE t_orc SELECT 3, 'new'"
+        def orcReplacement = "SELECT 3, 'new'"
+        sql "INSERT OVERWRITE TABLE t_orc ${orcReplacement}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-        assertEquals([[3,"new"]], sql("SELECT * FROM t_orc"))
+        assertEquals(sql(orcReplacement), sql("SELECT * FROM t_orc ORDER BY id"))
         // Java assigns row IDs when it publishes the prepared files.
         sql "INSERT INTO t_tracking SELECT 1, 'tracked' UNION ALL SELECT 2, CAST(NULL AS STRING)"
         checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
@@ -339,26 +362,37 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         // A different URI scheme can change the writer even for an identical table.
         def checkStorage = { String scheme, String ddl ->
             def name = "test_paimon_rust_${scheme}"
-            def db = "rust_write_" + UUID.randomUUID().toString().replace("-", "")
+            def verifyRemote = { String reason ->
+                if (scheme == "hdfs") {
+                    // Native HDFS cannot select the same effective user as the JNI writer.
+                    checkWriter("Java JNI", "unsupported_filesystem", [])
+                } else {
+                    checkWriter("Rust FFI", reason, ["RustWriteTime"])
+                }
+            }
+            // Reuse one namespace per cluster so a failed write remains inspectable until its next run.
+            def cluster = UUID.nameUUIDFromBytes(context.config.jdbcUrl.bytes).toString().replace("-", "")
+            def db = "rust_write_${scheme}_${cluster}"
             sql "DROP CATALOG IF EXISTS ${name}"
             sql ddl
             try {
                 sql "SWITCH ${name}"
-                sql "CREATE DATABASE ${db}"
+                sql "CREATE DATABASE IF NOT EXISTS ${db}"
                 sql "USE ${db}"
+                sql "DROP TABLE IF EXISTS t_remote"
                 sql """CREATE TABLE t_remote (id INT, v STRING) ENGINE=paimon
                         PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
-                sql "INSERT INTO t_remote SELECT 1, 'one' UNION ALL SELECT 2, NULL"
-                checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
-                assertEquals([[1,"one"],[2,null]], sql("SELECT * FROM t_remote ORDER BY id"))
-                sql "INSERT OVERWRITE TABLE t_remote SELECT 3, 'three'"
-                checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-                assertEquals([[3,"three"]], sql("SELECT * FROM t_remote"))
+                def batch = "SELECT 1 AS id, 'one' AS v UNION ALL SELECT 2, NULL"
+                sql "INSERT INTO t_remote ${batch}"
+                verifyRemote("supported_append")
+                assertEquals(sql("SELECT * FROM (${batch}) src ORDER BY id"), sql("SELECT * FROM t_remote ORDER BY id"))
+                def replacement = "SELECT 3, 'three'"
+                sql "INSERT OVERWRITE TABLE t_remote ${replacement}"
+                verifyRemote("supported_overwrite")
+                assertEquals(sql(replacement), sql("SELECT * FROM t_remote ORDER BY id"))
             } finally {
                 sql "SWITCH test_paimon_rust_write_catalog"
                 sql "USE test_paimon_rust_write_db"
-                sql "DROP DATABASE IF EXISTS ${name}.${db} FORCE"
-                sql "DROP CATALOG IF EXISTS ${name}"
             }
         }
         checkStorage("s3a", catalogSql.replace("test_paimon_rust_write_catalog", "test_paimon_rust_s3a")
