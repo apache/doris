@@ -1441,6 +1441,15 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
+            const auto delete_it = _opts.del_predicates_for_zone_map.find(cid);
+            const auto* delete_predicates = delete_it == _opts.del_predicates_for_zone_map.end()
+                                                    ? nullptr
+                                                    : &delete_it->second;
+            // Once the inverted index has resolved every predicate on this column, its
+            // page zone map can only prune more rows for a separate delete predicate.
+            if (!_column_states[cid].need_read_data && delete_predicates == nullptr) {
+                continue;
+            }
             // do not check zonemap if predicate does not support zonemap
             if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
@@ -1449,10 +1458,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
             RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+                    _opts.col_id_to_predicates.at(cid).get(), delete_predicates,
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,
