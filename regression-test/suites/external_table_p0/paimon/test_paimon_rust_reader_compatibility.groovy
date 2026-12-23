@@ -187,18 +187,24 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             array(named_struct('a',33,'b',44)), map(1,named_struct('a',55,'b',66)))"""
         check("select id from nested_values", [[1]], true)
         // Distinct siblings expose ordinal decoding of a pruned second child.
-        check("select struct_element(v,'b') from nested_values", [[22]], false)
-        check("select struct_element(arr[1],'b') from nested_values", [[44]], false)
-        check("select struct_element(m[1],'b') from nested_values", [[66]], false)
+        check("select struct_element(v,'b') from nested_values", [[22]], true)
+        check("select struct_element(arr[1],'b') from nested_values", [[44]], true)
+        check("select struct_element(m[1],'b') from nested_values", [[66]], true)
+
+        sql "INSERT INTO nested_values VALUES (2, NULL, NULL, NULL)"
+        def nestedQuery = """select id,struct_element(m[1],'b'),struct_element(v,'b'),
+                struct_element(arr[1],'a'),struct_element(v,'a') from nested_values order by id"""
+        3.times { check(nestedQuery, [[1,66,22,33,11],[2,null,null,null,null]], true) }
+        check(nestedQuery, [[1,66,22,33,11],[2,null,null,null,null]], false, true)
 
         createPk("narrow_values", "v BIGINT NULL", "")
         sql "INSERT INTO narrow_values VALUES (1,383), (2,-129), (3,NULL)"
         check("select id,v from narrow_values order by id", [[1,383],[2,-129],[3,null]], true)
         sql "INSERT INTO narrow_values VALUES (1,383)"
         sql "ALTER TABLE narrow_values MODIFY COLUMN v TINYINT NULL"
-        check("select id,v from narrow_values order by id", [[1,127],[2,127],[3,null]], false)
+        check("select id,v from narrow_values order by id", [[1,127],[2,127],[3,null]], true)
         // A narrowing predicate must also be evaluated after the Java-compatible cast.
-        check("select id,v from narrow_values where v=127 order by id", [[1,127],[2,127]], false)
+        check("select id,v from narrow_values where v=127 order by id", [[1,127],[2,127]], true)
 
         def integerCases = [
             ["TINYINT", "127", "1", "-128", "64", "2", "-128"],
@@ -214,7 +220,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                         + "'fields.v.aggregate-function'='${function}'")
                 sql "INSERT INTO ${name} VALUES (1,${c[offset]})"
                 sql "INSERT INTO ${name} VALUES (1,${c[offset+1]})"
-                check("select cast(v as string) from ${name}", [[c[offset+2]]], false)
+                check("select cast(v as string) from ${name}", [[c[offset+2]]], true)
             }
         }
         createPk("decimal_sum", "v DECIMAL(2,0)", ", 'merge-engine'='aggregation', "
@@ -227,7 +233,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         sql "INSERT INTO collected_values VALUES (1,[11])"
         sql "INSERT INTO collected_values VALUES (1,[22])"
         check("select element_at(array_sort(v),1), element_at(array_sort(v),2) from collected_values",
-                [[11,22]], false)
+                [[11,22]], true)
 
         // Safe single-file merge engines remain positive controls for the Rust route.
         ["deduplicate", "first-row"].eachWithIndex { engine, index ->
@@ -246,9 +252,9 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 + "'fields.v.aggregate-function'='sum'")
         sql "INSERT INTO supported_sum VALUES (1,10.0)"
         // A single physical file can contain multiple versions from older Rust writers.
-        check("select v from supported_sum", [[10.0]], false)
+        check("select v from supported_sum", [[10.0]], true)
         sql "INSERT INTO supported_sum VALUES (1,3.0)"
-        check("select v from supported_sum", [[13.0]], false)
+        check("select v from supported_sum", [[13.0]], true)
 
         [false, true].each { decimal ->
             [false, true].each { override ->
@@ -263,14 +269,14 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 }
                 createPk(name, "v ${type}, seq INT", extra)
                 sql "INSERT INTO ${name} VALUES (1,${first},1)"
-                // The reader must reject these engines even before a second file is written.
-                check("select cast(v as string) from ${name}", [[first.toString()]], false)
+                // Compact decimal sums still need Java unless the field overrides the default.
+                check("select cast(v as string) from ${name}", [[first.toString()]], !decimal || override)
                 sql "INSERT INTO ${name} VALUES (1,1,2)"
                 if (decimal) {
                     sql "INSERT INTO ${name} VALUES (1,-1,3)"
                 }
                 def expected = decimal ? "99" : override ? "127" : "-128"
-                check("select cast(v as string) from ${name}", [[expected]], false)
+                check("select cast(v as string) from ${name}", [[expected]], !decimal || override)
             }
         }
 
@@ -284,8 +290,15 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             }
             createPk(name, partial ? "v INT, seq INT" : "v INT", extra)
             sql "INSERT INTO ${name} VALUES (1,7${partial ? ',1' : ''})"
-            // An unused Java SPI default still fails Rust's global function-name validation.
-            check("select v from ${name}", [[7]], false)
+            // A field override can leave the default collect function unused.
+            check("select v from ${name}", [[7]], true)
+        }
+
+        createPk("merge_limit", "v INT", ", 'merge-engine'='aggregation', "
+                + "'fields.v.aggregate-function'='sum', 'read.batch-size'='1'")
+        (1..5).each { n ->
+            sql "INSERT INTO merge_limit VALUES (1,1)"
+            check("select v from merge_limit", [[n]], n <= 4)
         }
 
         createPk("insert_only_runs", "v STRING", ", 'read.batch-size'='1'")

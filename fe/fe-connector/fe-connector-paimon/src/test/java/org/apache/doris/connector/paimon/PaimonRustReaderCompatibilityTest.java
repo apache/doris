@@ -69,7 +69,7 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.updateColumnType("v", DataTypes.TINYINT(), true)));
         table = FileStoreTableFactory.create(table.fileIO(), table.location());
-        assertRead(table, false, row -> row.isNullAt(1) ? null : row.getByte(1),
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getByte(1),
                 Arrays.asList((byte) 127, (byte) 127, null));
     }
 
@@ -273,8 +273,7 @@ public class PaimonRustReaderCompatibilityTest {
                 }
                 FileStoreTable table = table(schema, options);
                 commit(table, partial ? GenericRow.of(1, 7, 1) : GenericRow.of(1, 7));
-                // An unused function override cannot establish that historical files contain unique keys.
-                assertRead(table, false, row -> row.getInt(1), Collections.singletonList(7));
+                assertRead(table, true, row -> row.getInt(1), Collections.singletonList(7));
             }
         }
     }
@@ -312,18 +311,54 @@ public class PaimonRustReaderCompatibilityTest {
                 FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
                         .column("v", type).column("seq", DataTypes.INT()).primaryKey("id"), options);
                 commit(table, GenericRow.of(1, decimal ? Decimal.fromUnscaledLong(99, 2, 0) : (byte) 127, 1));
-                // Single-file partial updates must also fall back: old writers retained repeated keys.
-                assertRead(table, false, row -> decimal
+                assertRead(table, !decimal || override, row -> decimal
                         ? row.getDecimal(1, 2, 0).toBigDecimal().toPlainString()
                         : Byte.toString(row.getByte(1)), Collections.singletonList(decimal ? "99" : "127"));
                 commit(table, GenericRow.of(1, decimal ? Decimal.fromUnscaledLong(1, 2, 0) : (byte) 1, 2));
                 if (decimal) {
                     commit(table, GenericRow.of(1, Decimal.fromUnscaledLong(-1, 2, 0), 3));
                 }
-                assertRead(table, false, row -> decimal
+                assertRead(table, !decimal || override, row -> decimal
                         ? row.getDecimal(1, 2, 0).toBigDecimal().toPlainString()
                         : Byte.toString(row.getByte(1)), Collections.singletonList(
                                 decimal ? "99" : override ? "127" : "-128"));
+            }
+        }
+    }
+
+    @Test
+    public void testMergeAdmissionAcrossCommitsAndBackendVersions() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), aggregate("sum"));
+        for (int version = 1; version <= 5; ++version) {
+            commit(table, GenericRow.of(1, 1));
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            DataSplit split = (DataSplit) splits.get(0);
+            Assertions.assertEquals(version, split.dataFiles().size());
+            Assertions.assertFalse(new PaimonRustReaderCapabilities(table, Collections.emptyList(), false)
+                    .canRead(split));
+            assertRead(table, version <= 4, row -> row.getInt(1), Collections.singletonList(version));
+        }
+    }
+
+    @Test
+    public void testMergeLimitsApplyAcrossFiles() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Collections.emptyMap());
+        GenericRow[] rows = new GenericRow[512];
+        for (int i = 0; i < rows.length; ++i) {
+            rows[i] = GenericRow.of(i, i);
+        }
+        commit(table, rows);
+        commit(table, rows);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table, Collections.emptyList(), true);
+        for (int count = 1024; count <= 1025; ++count) {
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            DataSplit split = (DataSplit) splits.get(0);
+            Assertions.assertEquals(count, split.dataFiles().stream().mapToLong(file -> file.rowCount()).sum());
+            Assertions.assertEquals(count == 1024, reader.canRead(split));
+            if (count == 1024) {
+                commit(table, GenericRow.of(1, 7));
             }
         }
     }
@@ -387,7 +422,7 @@ public class PaimonRustReaderCompatibilityTest {
                         assertReadOverflows(table);
                     } else {
                         InternalRow.FieldGetter getter = InternalRow.createFieldGetter(types[i], 1);
-                        assertRead(table, false, row -> getter.getFieldOrNull(row).toString(),
+                        assertRead(table, true, row -> getter.getFieldOrNull(row).toString(),
                                 Collections.singletonList(minimums[i].toString()));
                     }
                 }
@@ -410,7 +445,7 @@ public class PaimonRustReaderCompatibilityTest {
         FileStoreTable table = table(DataTypes.ARRAY(DataTypes.INT()), aggregate("collect"));
         commit(table, GenericRow.of(1, new GenericArray(new Integer[] {11})));
         commit(table, GenericRow.of(1, new GenericArray(new Integer[] {22})));
-        assertRead(table, false, row -> {
+        assertRead(table, true, row -> {
             List<Integer> values = Arrays.asList(row.getArray(1).getInt(0), row.getArray(1).getInt(1));
             Collections.sort(values);
             return values;
@@ -422,9 +457,9 @@ public class PaimonRustReaderCompatibilityTest {
         for (RowKind kind : Arrays.asList(RowKind.DELETE, RowKind.UPDATE_BEFORE)) {
             FileStoreTable table = table(DataTypes.DOUBLE(), aggregate("sum"));
             commit(table, GenericRow.of(1, 10.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
             commit(table, GenericRow.of(1, 3.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(13.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(13.0));
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
             assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
         }
@@ -484,7 +519,7 @@ public class PaimonRustReaderCompatibilityTest {
     private static void assertReadOverflows(FileStoreTable table) {
         // Paimon 2.1 checks integer sum/product overflow when explicitly enabled per field.
         ArithmeticException overflow = Assertions.assertThrows(ArithmeticException.class,
-                () -> assertRead(table, false, row -> row.getInt(0), Collections.emptyList()));
+                () -> assertRead(table, true, row -> row.getInt(0), Collections.emptyList()));
         Assertions.assertTrue(overflow.getMessage().contains("overflow"));
     }
 
@@ -494,10 +529,11 @@ public class PaimonRustReaderCompatibilityTest {
         List<Split> splits = builder.newScan().plan().splits();
         Assertions.assertFalse(splits.isEmpty(), "Persisted files must reach scan planning");
         PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList());
+                Collections.emptyList(), true);
         List<T> actual = new ArrayList<>();
         for (Split split : splits) {
-            Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split), "reader eligibility for persisted input");
+            Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split),
+                    "reader eligibility for persisted input");
             try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
                 reader.forEachRemaining(row -> actual.add(extract.apply(row)));
             }

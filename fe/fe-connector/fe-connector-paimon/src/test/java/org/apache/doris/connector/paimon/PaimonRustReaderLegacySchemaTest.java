@@ -48,7 +48,7 @@ public class PaimonRustReaderLegacySchemaTest {
     java.nio.file.Path temporaryFolder;
 
     @Test
-    public void testPersistedLegacySchemaFallsBackBeforeAndAfterEvolution() throws Exception {
+    public void testPersistedLegacySchemaUsesRustBeforeAndAfterEvolution() throws Exception {
         java.nio.file.Path directory = Files.createTempDirectory(temporaryFolder, "table");
         Path location = new Path(directory.toUri());
         LocalFileIO fileIO = LocalFileIO.create();
@@ -62,8 +62,7 @@ public class PaimonRustReaderLegacySchemaTest {
             commit.commit(write.prepareCommit());
         }
         assertReadable(table, true);
-        // Older producers omitted version. Java accepts that schema, but Rust requires it
-        // even when reopening a historical schema for otherwise compatible field evolution.
+        // Exercise both the current descriptor and the on-disk schema reopened after evolution.
         java.nio.file.Path schemaFile = directory.resolve("schema/schema-0");
         // Fixture I/O must also work with the FE test compilation target of Java 8.
         String json = new String(Files.readAllBytes(schemaFile), StandardCharsets.UTF_8);
@@ -80,14 +79,17 @@ public class PaimonRustReaderLegacySchemaTest {
         assertReadable(table, false);
     }
 
-    private static void assertReadable(FileStoreTable table, boolean rustExpected) throws Exception {
+    private static void assertReadable(FileStoreTable table, boolean legacyBackendExpected) throws Exception {
         List<Split> splits = table.newScan().plan().splits();
         Assertions.assertFalse(splits.isEmpty());
         PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList());
+                Collections.emptyList(), true);
+        PaimonRustReaderCapabilities legacy = new PaimonRustReaderCapabilities(table,
+                Collections.emptyList(), false);
         List<Integer> actual = new ArrayList<>();
         for (Split split : splits) {
-            Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split));
+            Assertions.assertEquals(legacyBackendExpected, legacy.canRead((DataSplit) split));
+            Assertions.assertTrue(capabilities.canRead((DataSplit) split));
             try (RecordReader<InternalRow> reader = table.newRead().createReader(split)) {
                 reader.forEachRemaining(row -> actual.add(row.getInt(0)));
             }

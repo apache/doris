@@ -36,8 +36,8 @@ public class PaimonRustReaderCapabilitiesTest {
     public void integerSumAndProductMustPreserveJavaOverflowSemantics() {
         for (DataType type : Arrays.asList(DataTypes.TINYINT(), DataTypes.SMALLINT(),
                 DataTypes.INT(), DataTypes.BIGINT())) {
-            assertAggregate("sum", type, false);
-            assertAggregate("product", type, false);
+            assertAggregate("sum", type, true);
+            assertAggregate("product", type, true);
         }
         assertAggregate("sum", DataTypes.DOUBLE(), true);
         assertAggregate("product", DataTypes.FLOAT(), true);
@@ -53,7 +53,8 @@ public class PaimonRustReaderCapabilitiesTest {
 
     @Test
     public void aggregateFunctionMustAcceptTheValueType() {
-        assertAggregate("collect", DataTypes.ARRAY(DataTypes.INT()), false);
+        assertAggregate("collect", DataTypes.ARRAY(DataTypes.INT()), true);
+        assertAggregate("collect", DataTypes.INT(), false);
         assertAggregate("max", DataTypes.ARRAY(DataTypes.INT()), false);
         assertAggregate("max", DataTypes.INT(), true);
         assertAggregate("bool_and", DataTypes.BOOLEAN(), true);
@@ -72,7 +73,7 @@ public class PaimonRustReaderCapabilitiesTest {
     public void fieldOverrideWinsBeforeDefaultTypeValidation() {
         for (String engine : Arrays.asList("aggregation", "partial-update")) {
             Map<String, String> options = options(engine);
-            options.put("fields.default-aggregate-function", "sum");
+            options.put("fields.default-aggregate-function", "bool_and");
             Assertions.assertFalse(compatible(DataTypes.INT(), options));
             options.put("fields.v.aggregate-function", "max");
             Assertions.assertTrue(compatible(DataTypes.INT(), options));
@@ -85,7 +86,7 @@ public class PaimonRustReaderCapabilitiesTest {
             for (String key : Arrays.asList("fields.default-aggregate-function", "fields.id.aggregate-function")) {
                 Map<String, String> options = options(engine);
                 options.put("fields.v.aggregate-function", "max");
-                options.put(key, "collect");
+                options.put(key, "unknown_function");
                 Assertions.assertFalse(compatible(DataTypes.INT(), options));
                 options.put(key, "sum");
                 Assertions.assertTrue(compatible(DataTypes.INT(), options));
@@ -103,7 +104,7 @@ public class PaimonRustReaderCapabilitiesTest {
                 new DataField(1, "v", DataTypes.INT()), new DataField(2, "seq", DataTypes.INT()),
                 new DataField(3, "seq2", DataTypes.INT()));
         Assertions.assertTrue(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
-        options.put("fields.seq.aggregate-function", "collect");
+        options.put("fields.seq.aggregate-function", "unknown_function");
         Assertions.assertFalse(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
     }
 

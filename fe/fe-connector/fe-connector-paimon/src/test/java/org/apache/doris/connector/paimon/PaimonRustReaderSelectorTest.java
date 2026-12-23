@@ -161,12 +161,18 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
-    public void nestedProjectionUsesJni() throws Exception {
+    public void nestedProjectionRequiresExtendedReaderOnEveryBackend() throws Exception {
         FileStoreTable table = table(fileLocation("nested-projection"), Collections.emptyMap(),
                 DataTypes.ROW(DataTypes.FIELD(1, "nested", DataTypes.INT())));
         ConnectorColumnHandle projected = new PaimonColumnHandle("v", 0)
                 .withProjectedFieldIds(Collections.emptySet());
 
+        PaimonRustReaderSelector.Version version = PaimonRustReaderSelector.Version.from(
+                new java.util.HashSet<>(Arrays.asList(PaimonRustReaderSelector.BACKEND_CAPABILITY,
+                        PaimonRustReaderSelector.EXTENDED_CAPABILITY)));
+        Assertions.assertTrue(new PaimonRustReaderSelector(enabledSession(), version, table,
+                Collections.singletonList(projected), Collections.emptyMap(), false, false, false)
+                .canRead(split(file("data.parquet", table.schema().id(), null))));
         Assertions.assertFalse(selector(enabledSession(), true, table, Collections.singletonList(projected),
                 Collections.emptyMap(), false, false, false)
                 .canRead(split(file("data.parquet", table.schema().id(), null))));
@@ -312,7 +318,8 @@ public class PaimonRustReaderSelectorTest {
             boolean backendsSupportRust, FileStoreTable table, List<ConnectorColumnHandle> columns,
             Map<String, String> storageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
-        return new PaimonRustReaderSelector(session, backendsSupportRust, table, columns,
+        return new PaimonRustReaderSelector(session, backendsSupportRust
+                ? PaimonRustReaderSelector.Version.BASIC : PaimonRustReaderSelector.Version.NONE, table, columns,
                 storageProperties, usesFallbackRead, incrementalRead, projectedVariant);
     }
 

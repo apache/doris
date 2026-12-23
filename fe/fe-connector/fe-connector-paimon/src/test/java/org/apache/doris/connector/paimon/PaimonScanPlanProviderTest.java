@@ -2116,6 +2116,11 @@ public class PaimonScanPlanProviderTest {
                             .backendCapabilities(Collections.singleton(
                                     PaimonRustReaderSelector.BACKEND_CAPABILITY))
                             .build());
+            List<ConnectorScanRange> upgraded = provider.planScan(session,
+                    ConnectorScanRequest.builder(latest, Collections.singletonList(fullColumn))
+                            .backendCapabilities(new HashSet<>(Arrays.asList(
+                                    PaimonRustReaderSelector.BACKEND_CAPABILITY,
+                                    PaimonRustReaderSelector.EXTENDED_CAPABILITY))).build());
             List<ConnectorScanRange> aggregated = provider.planScan(session,
                     scanOf(latest).aggregatePushdown(true).build());
             List<ConnectorScanRange> limited = provider.planScan(session, scanOf(latest).limit(1).build());
@@ -2129,7 +2134,8 @@ public class PaimonScanPlanProviderTest {
                     scanOf(latest).build());
 
             List<List<ConnectorScanRange>> plans = Arrays.asList(plain, atS1, atS2, delta, filtered, otherFilter,
-                    projected, nestedProjected, rustBackendProjected, aggregated, limited, count, onBranch, otherCatalog);
+                    projected, nestedProjected, rustBackendProjected, upgraded, aggregated, limited, count,
+                    onBranch, otherCatalog);
             Set<List<ConnectorScanRange>> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
             distinct.addAll(plans);
             Assertions.assertEquals(plans.size(), distinct.size(),

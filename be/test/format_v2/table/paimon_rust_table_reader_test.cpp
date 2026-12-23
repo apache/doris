@@ -34,9 +34,12 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/field.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -113,6 +116,42 @@ protected:
     std::unique_ptr<RuntimeState> _runtime_state;
     ColumnDefinition _projected_column = make_column("k", std::make_shared<DataTypeInt32>());
 };
+
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionPreservesIdsAndSlotOrder) {
+    auto number = std::make_shared<DataTypeInt32>();
+    auto row = std::make_shared<DataTypeStruct>(DataTypes {make_nullable(number)}, Strings {"b"});
+    auto array = std::make_shared<DataTypeArray>(make_nullable(row));
+    auto map = std::make_shared<DataTypeMap>(number, array);
+    const std::string schema = R"({"fields":[{"id":0,"name":"k","type":"INT"},
+        {"id":7,"name":"M","type":{"type":"MAP","key":"INT NOT NULL",
+        "value":{"type":"ARRAY","element":{"type":"ROW","fields":[
+        {"id":8,"name":"a","type":"INT"},{"id":12,"name":"B","type":"INT"}]}}}}]})";
+    std::string result;
+    auto status = PaimonRustTableReader::build_read_type_json(
+            schema, {make_column("m", map), make_column("pt", number, true), _projected_column},
+            &result);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(R"([{"id":7,"name":"M","type":{"type":"MAP","key":"INT NOT NULL",)"
+              R"("value":{"type":"ARRAY","element":{"type":"ROW","fields":[)"
+              R"({"id":12,"name":"B","type":"INT"}]}}}},{"id":0,"name":"k","type":"INT"}])",
+              result);
+}
+
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionRejectsMissingOrAmbiguousChildren) {
+    auto row = std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"b"});
+    for (const auto* children :
+         {R"([{"id":2,"name":"a","type":"INT"}])",
+          R"([{"id":2,"name":"b","type":"INT"},{"id":3,"name":"B","type":"INT"}])"}) {
+        std::string schema = R"({"fields":[{"id":1,"name":"v","type":{"type":"ROW","fields":)";
+        schema += children;
+        schema += "}}]}";
+        std::string result;
+        EXPECT_FALSE(PaimonRustTableReader::build_read_type_json(schema, {make_column("v", row)},
+                                                                 &result)
+                             .ok());
+    }
+}
 
 TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     PaimonRustTableReader reader;

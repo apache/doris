@@ -154,6 +154,7 @@ public class Backend implements Writable {
     // The physical memory available for use by BE.
     @SerializedName("beMemory")
     private long beMemory = 0;
+    private transient volatile long paimonReaderHeartbeatTimeMs;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
@@ -297,6 +298,12 @@ public class Backend implements Writable {
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
         Set<String> capabilities = new HashSet<>();
+        long readerHeartbeat = paimonReaderHeartbeatTimeMs;
+        if (isAlive() && readerHeartbeat >= PROCESS_START_TIME_MS
+                && Math.abs(System.currentTimeMillis() - readerHeartbeat)
+                        <= 3_000L * Config.heartbeat_interval_second) {
+            capabilities.add("paimon-rust-reader-v2");
+        }
         if (supportsPaimonRustReader) {
             capabilities.add("paimon-rust-reader");
         }
@@ -932,6 +939,10 @@ public class Backend implements Writable {
         // Positive leases must reach followers every round. Missing/failed heartbeats must revoke them
         // immediately, even while the usual liveness grace still considers the backend alive.
         boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;
+        long previousReaderTime = paimonReaderHeartbeatTimeMs;
+        paimonReaderHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isPaimonRustReaderV2Supported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousReaderTime != 0 || paimonReaderHeartbeatTimeMs != 0;
         long previousLanceCapabilityTime = lanceApproxModeHeartbeatTimeMs;
         // Images and failed heartbeats cannot attest the current BE understands the selected search mode.
         lanceApproxModeHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK

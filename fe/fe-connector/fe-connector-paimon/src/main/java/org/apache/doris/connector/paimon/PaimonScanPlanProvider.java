@@ -576,7 +576,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return planScanInternal(session, request.getTableHandle(), request.getColumns(),
                     request.getFilter(), request.getLimit(), request.isCountPushdown(),
                     request.isAggregatePushdown(),
-                    request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
+                    PaimonRustReaderSelector.Version.from(request.getBackendCapabilities()),
                     request.getCoarseSplitSize());
         }
         if (paimonHandle.isSystemTable()) {
@@ -585,7 +585,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return planScanInternal(session, request.getTableHandle(), request.getColumns(),
                     request.getFilter(), request.getLimit(), request.isCountPushdown(),
                     request.isAggregatePushdown(),
-                    request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
+                    PaimonRustReaderSelector.Version.from(request.getBackendCapabilities()),
                     request.getCoarseSplitSize());
         }
         // Resolve the table ONCE at the statement scope so both the scan-planning path (here) and
@@ -608,7 +608,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 key -> Collections.unmodifiableList(planScanInternal(session,
                         request.getTableHandle(), request.getColumns(), request.getFilter(),
                         request.getLimit(), request.isCountPushdown(), request.isAggregatePushdown(),
-                        request.allBackendsSupport(PaimonRustReaderSelector.BACKEND_CAPABILITY),
+                        PaimonRustReaderSelector.Version.from(request.getBackendCapabilities()),
                         request.getCoarseSplitSize(), table)));
     }
 
@@ -631,7 +631,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
         FileStoreTable table = (FileStoreTable) resolved;
         PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session,
-                backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY), table,
+                PaimonRustReaderSelector.Version.from(backendCapabilities), table,
                 Collections.emptyList(), backendStorageProperties(),
                 usesFallbackRead(table, paimonHandle), false, false);
         if (!selector.canPlanVectorSearch()) {
@@ -969,9 +969,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             long limit,
             boolean countPushdown,
             boolean aggregatePushdown,
-            boolean backendsSupportRust, long coarseSplitSize) {
+            PaimonRustReaderSelector.Version rustVersion, long coarseSplitSize) {
         return planScanInternal(session, handle, columns, filter, limit, countPushdown,
-                aggregatePushdown, backendsSupportRust, coarseSplitSize,
+                aggregatePushdown, rustVersion, coarseSplitSize,
                 resolveScanTable((PaimonTableHandle) handle));
     }
 
@@ -983,7 +983,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             long limit,
             boolean countPushdown,
             boolean aggregatePushdown,
-            boolean backendsSupportRust,
+            PaimonRustReaderSelector.Version rustVersion,
             long coarseSplitSize, Table table) {
 
         PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
@@ -1120,7 +1120,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 || pinnedOptions.containsKey("incremental-between-timestamp");
         PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
                 && !requiresMetadataColumns && !hasBlobProjection
-                ? new PaimonRustReaderSelector(session, backendsSupportRust,
+                ? new PaimonRustReaderSelector(session, rustVersion,
                         (FileStoreTable) table, columns, backendStorageProperties(),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
                 : null;
@@ -3638,7 +3638,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final long generation;
         private final List<String> columnNames;
         private final List<Boolean> nestedProjections;
-        private final boolean rustBackendCapable;
+        private final PaimonRustReaderSelector.Version rustVersion;
         private final Optional<ConnectorExpression> filter;
         private final long limit;
         private final boolean countPushdown;
@@ -3663,8 +3663,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             this.nestedProjections = request.getColumns().stream()
                     .map(PaimonScanReuseKey::hasNestedProjection)
                     .collect(Collectors.toList());
-            this.rustBackendCapable = request.allBackendsSupport(
-                    PaimonRustReaderSelector.BACKEND_CAPABILITY);
+            this.rustVersion = PaimonRustReaderSelector.Version.from(request.getBackendCapabilities());
             this.filter = request.getFilter();
             this.limit = request.getLimit();
             this.countPushdown = request.isCountPushdown();
@@ -3702,7 +3701,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && countPushdown == that.countPushdown
                     && aggregatePushdown == that.aggregatePushdown
                     && coarseSplitSize == that.coarseSplitSize
-                    && rustBackendCapable == that.rustBackendCapable
+                    && rustVersion == that.rustVersion
                     && Objects.equals(databaseName, that.databaseName)
                     && Objects.equals(tableName, that.tableName)
                     && Objects.equals(branchName, that.branchName)
@@ -3716,7 +3715,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         public int hashCode() {
             return Objects.hash(databaseName, tableName, branchName,
                     scanOptions, generation, columnNames, nestedProjections,
-                    rustBackendCapable, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
+                    rustVersion, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
         }
 
         @Override

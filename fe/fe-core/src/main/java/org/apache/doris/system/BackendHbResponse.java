@@ -53,6 +53,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private boolean supportsPaimonRustReader;
+    @SerializedName("supportsPaimonRustReaderV2")
+    private boolean supportsPaimonRustReaderV2;
     @SerializedName("supportsNativeFileEncryption")
     private boolean supportsNativeFileEncryption;
     @SerializedName("supportsLanceApproxMode")
@@ -160,6 +162,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public long getBeMemory() {
         return beMemory;
+    }
+
+    public boolean isPaimonRustReaderV2Supported() {
+        return supportsPaimonRustReaderV2;
+    }
+
+    public void setPaimonRustReaderV2Supported(boolean supported) {
+        supportsPaimonRustReaderV2 = supported;
     }
 
     public boolean isPaimonRustReaderSupported() {
