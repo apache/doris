@@ -855,6 +855,7 @@ Status VariantColumnReader::_try_build_leaf_plan(ReadPlan* plan, int32_t col_uid
 
 // A missing path in a complete tree can only resolve through a nested group.
 static constexpr int32_t kNestedGroupOnly = -2;
+static constexpr int32_t kIncompleteTreeMiss = -3;
 
 Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_t col_uid,
                                                           const PathInData& relative_path,
@@ -870,8 +871,8 @@ Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_
 
     std::shared_ptr<ColumnReader> leaf_column_reader;
     Status st = column_reader_cache->get_path_column_reader(
-            col_uid, relative_path, &leaf_column_reader, stats, complete ? kNestedGroupOnly : -1,
-            io_ctx);
+            col_uid, relative_path, &leaf_column_reader, stats,
+            complete ? kNestedGroupOnly : kIncompleteTreeMiss, io_ctx);
     if (st.ok()) {
         plan->kind = ReadKind::LEAF;
         plan->type = leaf_column_reader->get_vec_data_type();
@@ -1478,7 +1479,10 @@ Status VariantColumnReader::create_path_reader(
         std::shared_ptr<ColumnReader>* out, OlapReaderStatistics* stats,
         std::optional<int32_t> footer_ordinal, const io::IOContext* source_io_ctx) {
     // The cache may return the same root whose shared mutex the planner already holds.
-    if (!footer_ordinal.has_value()) {
+    // An incomplete tree cannot become complete under the planner's shared lock.
+    // Only a replacement root can satisfy this recheck, so it cannot relock the planner's root.
+    if (!footer_ordinal.has_value() ||
+        (*footer_ordinal == kIncompleteTreeMiss && _has_complete_path_tree())) {
         // Snapshot completeness before lookup in case a concurrent merge finishes.
         const bool complete = _has_complete_path_tree();
         const auto* node = get_subcolumn_meta_by_path(relative_path);
