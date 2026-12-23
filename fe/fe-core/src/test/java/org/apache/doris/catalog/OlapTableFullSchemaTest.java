@@ -110,6 +110,47 @@ public class OlapTableFullSchemaTest {
                 table.getColumn("mv_shared").getUniqueId());
     }
 
+    @Test
+    public void testRebuildDistributionInfoWithHiddenDistributionColumn() {
+        Column hiddenRowId = new Column(Column.IVM_ROW_ID_COL, Type.LARGEINT, true, null, false, null, "");
+        hiddenRowId.setIsVisible(false);
+        hiddenRowId.setUniqueId(0);
+        Column idCol = column("id", 1);
+        List<Column> baseSchema = new ArrayList<>(List.of(hiddenRowId, idCol));
+
+        HashDistributionInfo defaultDist = new HashDistributionInfo(2, List.of(new Column(hiddenRowId)));
+        OlapTable table = new OlapTable(200, "ivm_random_mv", baseSchema, KeysType.UNIQUE_KEYS,
+                new SinglePartitionInfo(), defaultDist);
+        table.setBaseIndexId(10);
+        table.setIndexMeta(10, "ivm_random_mv", baseSchema, 0, 1, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(300, "p1", new MaterializedIndex(10, MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(2, List.of(new Column(hiddenRowId))));
+        table.addPartition(partition);
+
+        // Simulate schema change updating base index schema with a refreshed hidden distribution column.
+        Column updatedHiddenRowId = new Column(Column.IVM_ROW_ID_COL, Type.LARGEINT, true, null, false, null,
+                "");
+        updatedHiddenRowId.setIsVisible(false);
+        updatedHiddenRowId.setUniqueId(10);
+        List<Column> newBaseSchema = new ArrayList<>(List.of(updatedHiddenRowId, idCol));
+        table.setIndexMeta(20, "ivm_random_mv", newBaseSchema, 1, 1, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        table.setBaseIndexId(20);
+        table.rebuildFullSchema();
+        table.rebuildDistributionInfo();
+
+        HashDistributionInfo rebuiltDefault = (HashDistributionInfo) table.getDefaultDistributionInfo();
+        Assertions.assertEquals(1, rebuiltDefault.getDistributionColumns().size());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, rebuiltDefault.getDistributionColumns().get(0).getName());
+        Assertions.assertEquals(10, rebuiltDefault.getDistributionColumns().get(0).getUniqueId());
+        Assertions.assertFalse(rebuiltDefault.getDistributionColumns().get(0).isVisible());
+
+        HashDistributionInfo rebuiltPartition = (HashDistributionInfo) partition.getDistributionInfo();
+        Assertions.assertEquals(1, rebuiltPartition.getDistributionColumns().size());
+        Assertions.assertEquals(10, rebuiltPartition.getDistributionColumns().get(0).getUniqueId());
+    }
+
     private static OlapTable createTable() {
         List<Column> schema = new ArrayList<>(List.of(column("k", 0)));
         OlapTable table = new OlapTable(100, "tbl", schema, KeysType.DUP_KEYS,
