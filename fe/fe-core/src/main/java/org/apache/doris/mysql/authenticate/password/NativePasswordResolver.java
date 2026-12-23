@@ -40,7 +40,6 @@ import java.util.Optional;
 public class NativePasswordResolver implements PasswordResolver {
     private static final Logger LOG = LogManager.getLogger(NativePasswordResolver.class);
     public static final String MYSQL_RANDOM_STRING_PROPERTY = "mysql.random_string";
-    public static final String PROXIED_CONNECTION_PROPERTY = "proxyProtocol";
 
     @Override
     public Optional<Password> resolvePassword(ConnectContext context, MysqlChannel channel, MysqlSerializer serializer,
@@ -127,7 +126,7 @@ public class NativePasswordResolver implements PasswordResolver {
                 .credentialType(CredentialType.MYSQL_NATIVE_PASSWORD)
                 .credential(nativePassword.getRemotePasswd())
                 .property(MYSQL_RANDOM_STRING_PROPERTY, nativePassword.getRandomString())
-                .property(PROXIED_CONNECTION_PROPERTY, channel.isProxiedConnection())
+                .property("proxyProtocol", channel.hasProxyProtocol())
                 .build());
     }
 

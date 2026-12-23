@@ -157,6 +157,23 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, RevokeMemoryReturnsCancelAtEntry) {
     expect_cancelled(probe_operator->revoke_memory(_helper.runtime_state.get()));
 }
 
+TEST_F(PartitionedHashJoinProbeOperatorTest, SpilledProbeMakesTaskBlockable) {
+    auto [probe, build_sink] = _helper.create_operators();
+    auto* state = _helper.runtime_state.get();
+    std::shared_ptr<MockPartitionedHashJoinSharedState> shared_state;
+    _helper.create_probe_local_state(state, probe.get(), shared_state);
+
+    auto sink = _helper.pipeline_task->sink();
+    state->emplace_sink_local_state(sink->operator_id(),
+                                    DummySinkLocalState::create_unique(sink.get(), state));
+    shared_state->_is_spilled = false;
+    EXPECT_FALSE(_helper.pipeline_task->is_blockable());
+
+    shared_state->_is_spilled = true;
+    EXPECT_FALSE(sink->is_blockable(state));
+    EXPECT_TRUE(_helper.pipeline_task->is_blockable());
+}
+
 TEST_F(PartitionedHashJoinProbeOperatorTest, debug_string) {
     auto [probe_operator, sink_operator] = _helper.create_operators();
 

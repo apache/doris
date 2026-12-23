@@ -76,7 +76,7 @@ class ProxyProtocolTrustedNetworksTest {
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
             TestChannel channel = handleConnection("203.0.113.5", HEADER);
             Assertions.assertEquals("203.0.113.5", channel.getRemoteIp());
-            Assertions.assertFalse(channel.isProxiedConnection());
+            Assertions.assertFalse(channel.hasProxyProtocol());
             Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
             mysql.verify(() -> MysqlProto.sendResponsePacket(context));
             mysql.verify(() -> MysqlProto.negotiate(context), Mockito.never());
@@ -88,11 +88,11 @@ class ProxyProtocolTrustedNetworksTest {
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
             TestChannel forwarded = handleConnection("198.51.100.7", HEADER);
             Assertions.assertEquals(FORWARDED_IP, forwarded.getRemoteIp());
-            Assertions.assertTrue(forwarded.isProxiedConnection());
+            Assertions.assertTrue(forwarded.hasProxyProtocol());
 
             TestChannel unknown = handleConnection("127.0.0.1", "PROXY UNKNOWN\r\n");
             Assertions.assertEquals("127.0.0.1", unknown.getRemoteIp());
-            Assertions.assertTrue(unknown.isProxiedConnection());
+            Assertions.assertTrue(unknown.hasProxyProtocol());
             mysql.verify(() -> MysqlProto.negotiate(context), Mockito.times(2));
         }
     }
@@ -103,7 +103,7 @@ class ProxyProtocolTrustedNetworksTest {
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
             TestChannel channel = handleConnection("198.51.100.7", HEADER);
             Assertions.assertEquals(FORWARDED_IP, channel.getRemoteIp());
-            Assertions.assertTrue(channel.isProxiedConnection());
+            Assertions.assertTrue(channel.hasProxyProtocol());
             mysql.verify(() -> MysqlProto.negotiate(context));
         }
     }
@@ -112,8 +112,8 @@ class ProxyProtocolTrustedNetworksTest {
     void acceptsUnscopedIpv6Network() throws Exception {
         Config.proxy_protocol_networks = "2001:db8::/32";
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
-            Assertions.assertTrue(handleConnection("2001:db8::7", HEADER).isProxiedConnection());
-            Assertions.assertFalse(handleConnection("2001:db9::7", HEADER).isProxiedConnection());
+            Assertions.assertTrue(handleConnection("2001:db8::7", HEADER).hasProxyProtocol());
+            Assertions.assertFalse(handleConnection("2001:db9::7", HEADER).hasProxyProtocol());
             Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
             mysql.verify(() -> MysqlProto.negotiate(context));
         }
@@ -135,11 +135,11 @@ class ProxyProtocolTrustedNetworksTest {
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
             TestChannel trusted = handleConnection("198.51.100.7", HEADER);
             Assertions.assertEquals(FORWARDED_IP, trusted.getRemoteIp());
-            Assertions.assertTrue(trusted.isProxiedConnection());
+            Assertions.assertTrue(trusted.hasProxyProtocol());
 
             TestChannel untrusted = handleConnection("203.0.113.5", HEADER);
             Assertions.assertEquals("203.0.113.5", untrusted.getRemoteIp());
-            Assertions.assertFalse(untrusted.isProxiedConnection());
+            Assertions.assertFalse(untrusted.hasProxyProtocol());
             Assertions.assertEquals(ErrorCode.ERR_ACCESS_DENIED_ERROR, state.getErrorCode());
             mysql.verify(() -> MysqlProto.negotiate(context));
         }
@@ -150,8 +150,8 @@ class ProxyProtocolTrustedNetworksTest {
     void mappedIpv6HostMatchesItsIpv4Address(String network) throws Exception {
         Config.proxy_protocol_networks = network;
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
-            Assertions.assertTrue(handleConnection("198.51.100.7", HEADER).isProxiedConnection());
-            Assertions.assertFalse(handleConnection("198.51.100.8", HEADER).isProxiedConnection());
+            Assertions.assertTrue(handleConnection("198.51.100.7", HEADER).hasProxyProtocol());
+            Assertions.assertFalse(handleConnection("198.51.100.8", HEADER).hasProxyProtocol());
             mysql.verify(() -> MysqlProto.negotiate(context));
         }
     }
@@ -170,8 +170,8 @@ class ProxyProtocolTrustedNetworksTest {
     void distinguishesHeaderlessProxyFromDirectConnection() throws Exception {
         Config.proxy_protocol_networks = "127.0.0.1";
         try (MockedStatic<MysqlProto> mysql = Mockito.mockStatic(MysqlProto.class)) {
-            Assertions.assertTrue(handleConnection("127.0.0.1", "").isProxiedConnection());
-            Assertions.assertFalse(handleConnection("203.0.113.5", "").isProxiedConnection());
+            Assertions.assertTrue(handleConnection("127.0.0.1", "").hasProxyProtocol());
+            Assertions.assertFalse(handleConnection("203.0.113.5", "").hasProxyProtocol());
             mysql.verify(() -> MysqlProto.negotiate(context), Mockito.times(2));
         }
     }

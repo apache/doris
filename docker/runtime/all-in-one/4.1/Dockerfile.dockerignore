@@ -1,4 +1,3 @@
-#!/bin/bash
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -16,6 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-DORIS_ROOT=${DORIS_ROOT:-"/opt/apache-doris"}
-DORIS_HOME=${DORIS_ROOT}/apache_hdfs_broker
-$DORIS_HOME/bin/stop_broker.sh
+# BuildKit reads this in preference to the repository root .dockerignore when
+# building with -f docker/runtime/all-in-one/4.1/Dockerfile.
+#
+# The context is the repository root, but the only thing the build reads from
+# it is the resource directory and shared package installer. Payloads arrive as
+# named build contexts (see build.sh), not through this context, so nothing
+# else needs to be let in.
+*
+!docker/runtime/all-in-one/4.1/resource
+!docker/runtime/base-image/install-runtime.sh
