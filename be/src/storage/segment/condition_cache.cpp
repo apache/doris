@@ -66,6 +66,18 @@ bool FineFilter::adds_pruning(const std::vector<bool>& coarse, int64_t base) con
 
 namespace doris::segment_v2 {
 
+std::shared_ptr<FineFilter> ConditionCache::try_build_fine(
+        int64_t base, size_t count, const std::shared_ptr<MemTrackerLimiter>& query) {
+    if (!query || !can_build_fine(count)) return {};
+    const auto bytes = static_cast<int64_t>(count) *
+                       (ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS);
+    const auto limit = query->limit();
+    if (limit >= 0 && query->consumption() > limit - bytes) return {};
+    // Do not spend a scan's page-decode budget on a speculative hint. Charge the cache
+    // builder pool until publication or cancellation, without holding the resize lock.
+    return FineFilter::create(base, count, _fine_builders);
+}
+
 template <typename KeyType>
 bool ConditionCache::lookup(const KeyType& key, ConditionCacheHandle* handle) {
     if (key.encode().empty()) {

@@ -39,6 +39,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "util/lru_cache.h"
 #include "util/slice.h"
 #include "util/time.h"
@@ -196,7 +197,10 @@ public:
                              config::inverted_index_cache_stale_sweep_time_sec, num_shards,
                              /*element_count_capacity*/ 0, /*enable_prune*/ true,
                              /*is_lru_k*/ false),
-              _shards(num_shards) {}
+              _shards(num_shards),
+              _fine_builders(MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE,
+                                                              "ConditionCacheFineBuilders",
+                                                              get_capacity() / 4)) {}
 
     template <typename KeyType>
     bool lookup(const KeyType& key, ConditionCacheHandle* handle);
@@ -209,19 +213,27 @@ public:
     // Publication rechecks the complete entry against the current capacity.
     bool can_build_fine(size_t count) {
         constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
-        return count > 0 && count <= FineFilter::MAX_BYTES / width &&
+        std::shared_lock guard(_resize_guard, std::try_to_lock);
+        return guard.owns_lock() && count > 0 && count <= FineFilter::MAX_BYTES / width &&
                count <= fine_entry_limit() / width;
     }
+
+    std::shared_ptr<FineFilter> try_build_fine(int64_t base, size_t count,
+                                               const std::shared_ptr<MemTrackerLimiter>& query);
 
     // Publishers may run in parallel. Only a resize needs exclusive access.
     int64_t adjust_capacity_weighted(double weight) override {
         std::lock_guard guard(_resize_guard);
-        return LRUCachePolicy::adjust_capacity_weighted(weight);
+        const auto pruned = LRUCachePolicy::adjust_capacity_weighted(weight);
+        _fine_builders->set_limit(get_capacity() / 4);
+        return pruned;
     }
 
     int64_t reset_initial_capacity(double weight) override {
         std::lock_guard guard(_resize_guard);
-        return LRUCachePolicy::reset_initial_capacity(weight);
+        const auto pruned = LRUCachePolicy::reset_initial_capacity(weight);
+        _fine_builders->set_limit(get_capacity() / 4);
+        return pruned;
     }
 
 private:
@@ -230,6 +242,8 @@ private:
     std::array<std::mutex, 64> _publish_locks;
     std::shared_mutex _resize_guard;
     const uint32_t _shards;
+    // In-flight hints share one bounded cache budget, independent of resident entries.
+    const std::shared_ptr<MemTrackerLimiter> _fine_builders;
 };
 
 class ConditionCacheHandle {

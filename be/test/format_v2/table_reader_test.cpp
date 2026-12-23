@@ -26,6 +26,7 @@
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -4840,6 +4841,7 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
     ScopedConditionCacheForTest cache;
     std::string identity(32, 'a');
     bool dynamic_auth = false;
+    bool small_cache = false;
 
     auto query = MockQueryContext::create();
     std::vector<ColumnDefinition> file_schema;
@@ -4854,7 +4856,7 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
 
     struct Scan {
         bool hit = false;
-        bool cancel = false;
+        int cancel_child = -1;
         bool mixed = false;
         bool serial = false;
         bool filters_ready = true;
@@ -4863,8 +4865,8 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
         bool peer_fill = false;
     };
     auto scan = [&](const std::string& endpoint, Scan scenario = {}) {
-        const auto [hit, cancel, mixed, serial, filters_ready, no_budget, coalesce, peer_fill] =
-                scenario;
+        const auto [hit, cancel_child, mixed, serial, filters_ready, no_budget, coalesce,
+                    peer_fill] = scenario;
         const uint8_t marker = identity == std::string(32, 'b') ? 2 : 1;
         SCOPED_TRACE(endpoint);
         TFileScanRangeParams params;
@@ -4937,11 +4939,16 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
             auto ctx = children[0].condition_cache_split_context;
             ASSERT_TRUE(ctx);
             ASSERT_EQ(ctx, children[1].condition_cache_split_context);
-            const bool build =
-                    !hit && !no_budget && filters_ready && !dynamic_auth && !identity.empty();
-            EXPECT_EQ(tracker->consumption(), build ? 512 : 0);
+            const bool build = !hit && !no_budget && filters_ready && !dynamic_auth &&
+                               !identity.empty() && !small_cache;
             ASSERT_EQ(bool(ctx->fine), build);
-            if (build) EXPECT_EQ(ctx->fine->first_byte, base * 256);
+            EXPECT_EQ(tracker->consumption(), 0);
+            if (build) {
+                EXPECT_EQ(ctx->fine->first_byte, base * 256);
+                // The optional hint must leave the required page buffer affordable.
+                ASSERT_TRUE(tracker->try_consume(512));
+                tracker->release(512);
+            }
             if (peer_fill) {
                 // A second query publishes after planning and before the first child opens.
                 cache.get()->insert(parent.TEST_condition_cache_key(),
@@ -4972,7 +4979,7 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
             const auto& ctx = fake->condition_cache_ctx;
             ASSERT_NE(ctx, nullptr);
             EXPECT_EQ(ctx->is_hit, hit || (peer_fill && child == 0));
-            if (peer_fill || (cancel && child == 1)) {
+            if (peer_fill || (cancel_child == 0 && child == 1)) {
                 EXPECT_FALSE(options.condition_cache_split_context->fine);
                 EXPECT_FALSE(ctx->fine);
                 EXPECT_EQ(tracker->consumption(), 0);
@@ -4980,14 +4987,14 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
                 ASSERT_EQ(ctx->fine, options.condition_cache_split_context->fine);
                 if (ctx->fine) ctx->fine->keep[child * 256] = marker;
             }
-            if (hit && filters_ready && !no_budget) {
+            if (hit && filters_ready && !no_budget && !small_cache) {
                 ASSERT_TRUE(ctx->fine);
                 EXPECT_EQ(ctx->fine->keep[0], marker);
                 EXPECT_EQ(ctx->fine->keep[256], marker);
             } else if (hit) {
                 EXPECT_FALSE(ctx->fine);
             }
-            if (!(child == 0 && cancel)) {
+            if (child != cancel_child) {
                 auto last = build_table_block(columns);
                 ASSERT_TRUE(reader.get_block(&last, &eos).ok());
             }
@@ -4996,7 +5003,7 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
             segment_v2::ConditionCacheHandle handle;
             if (peer_fill && child == 0) cache.get()->erase(key.encode());
             ASSERT_EQ(cache.get()->lookup(key, &handle),
-                      hit || (child + 1 == children && !cancel && !peer_fill));
+                      hit || (child + 1 == children && cancel_child < 0 && !peer_fill));
         }
     };
     scan("merged.example", {.coalesce = true});
@@ -5010,7 +5017,8 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
     scan("ok.example", {.hit = true});
     scan("ok.example", {.hit = true, .serial = true});
     scan("ok.example", {.hit = true, .filters_ready = false});
-    scan("cancel.example", {.cancel = true});
+    scan("cancel-first.example", {.cancel_child = 0});
+    scan("cancel-last.example", {.cancel_child = 1});
     scan("peer.example", {.peer_fill = true});
     scan("mixed.example", {.mixed = true});
     scan("serial.example", {.serial = true});
@@ -5021,6 +5029,12 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
     identity.clear();
     scan("ok.example", {.hit = true, .filters_ready = false});
     identity.assign(32, 'a');
+    // 4 KiB / four shards / four = 256 bytes per hint. The query could fund 512.
+    cache.get()->adjust_capacity_weighted(1.0 / 256);
+    ASSERT_EQ(cache.get()->get_capacity(), 4096);
+    small_cache = true;
+    scan("small-cache.example");
+    scan("small-cache.example", {.hit = true});
     ScopedConditionCacheForTest disabled(0);
     scan("disabled.example");
 }
@@ -5028,16 +5042,30 @@ TEST(TableReaderTest, ConditionCacheFineScope) {
 TEST(TableReaderTest, ConditionCacheFineSurvivesCompetingCoarseFill) {
     ScopedConditionCacheForTest cache;
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
-    for (bool fine_first : {false, true}) {
-        segment_v2::ConditionCache::ExternalCacheKey key("race", 1, 1, fine_first, 0, 1, 1);
+    for (int order : {0, 1, 2}) {
+        segment_v2::ConditionCache::ExternalCacheKey key("race", 1, 1, order, 0, 1, 1);
         auto coarse = std::make_shared<std::vector<bool>>(2, true);
         auto fine = FineFilter::create(4, 2, tracker);
         ASSERT_TRUE(fine);
         fine->keep[0] = 1;
-        // Both readers missed before either published. Simulate both EOF orders.
-        if (fine_first) cache.get()->insert(key, coarse, 4, fine);
-        cache.get()->insert(key, std::make_shared<std::vector<bool>>(2, true), 4);
-        if (!fine_first) cache.get()->insert(key, coarse, 4, fine);
+        // Both readers missed before either published. Exercise both orders and a race.
+        auto publish_coarse = [&] {
+            cache.get()->insert(key, std::make_shared<std::vector<bool>>(2, true), 4);
+        };
+        if (order == 2) {
+            std::barrier start(2);
+            auto writer = std::async(std::launch::async, [&] {
+                start.arrive_and_wait();
+                publish_coarse();
+            });
+            start.arrive_and_wait();
+            cache.get()->insert(key, coarse, 4, fine);
+            writer.get();
+        } else {
+            if (order == 0) publish_coarse();
+            cache.get()->insert(key, coarse, 4, fine);
+            if (order == 1) publish_coarse();
+        }
         segment_v2::ConditionCacheHandle handle;
         ASSERT_TRUE(cache.get()->lookup(key, &handle));
         EXPECT_EQ(handle.get_filter_result(), coarse);
@@ -5113,9 +5141,13 @@ TEST(TableReaderTest, ConditionCacheFineFallsBackDuringResize) {
     EXPECT_TRUE(cache.get()->can_build_fine(coarse->size()));
     // A busy resize lock must not stall publication of a coarse result.
     std::unique_lock guard(cache.get()->_resize_guard);
+    auto planner = std::async(std::launch::async,
+                              [&] { return cache.get()->can_build_fine(coarse->size()); });
+    EXPECT_EQ(planner.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     auto writer = std::async(std::launch::async, publish, 1);
     EXPECT_EQ(writer.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     guard.unlock();
+    EXPECT_FALSE(planner.get());
     writer.get();
     cache.get()->adjust_capacity_weighted(0.1);
     EXPECT_FALSE(cache.get()->can_build_fine(coarse->size()));
@@ -5159,6 +5191,27 @@ TEST(TableReaderTest, ConditionCacheFineProtectsBothResizePaths) {
     cache.probes = 0;
     cache.reset_initial_capacity(0.5);
     EXPECT_GT(cache.probes, 0);
+}
+
+TEST(TableReaderTest, ConditionCacheFineSharesBuilderBudgetAcrossQueries) {
+    ScopedConditionCacheForTest cache;
+    auto first = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "first");
+    auto second = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "second");
+    // Four 64 KiB builders fill the 256 KiB in-flight budget of this 1 MiB cache.
+    std::vector<std::shared_ptr<FineFilter>> held;
+    for (int i = 0; i < 4; ++i) {
+        held.push_back(cache.get()->try_build_fine(i, 256, first));
+        ASSERT_TRUE(held.back());
+    }
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second));
+    held.pop_back();
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 256, second));
+    cache.get()->reset_initial_capacity(0.5);
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second));
+    held.clear();
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 128, second));
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 0);
 }
 
 TEST(TableReaderTest, ConditionCacheFineBudget) {

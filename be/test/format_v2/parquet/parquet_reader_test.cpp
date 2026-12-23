@@ -4432,17 +4432,14 @@ TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
                     EXPECT_EQ(fine->keep[32], 0xff);
                     EXPECT_EQ(counter->value(), hit ? 256 : 0);
                 }
-                // With a 1152-row cap, the last 2048-row range is shorter than two batches.
-                if (hit && batch == 1152 && threshold == 4070) {
-                    auto* batches = profile.get_counter("TotalBatches");
-                    ASSERT_NE(batches, nullptr);
-                    EXPECT_EQ(batches->value(), 1);
+                if (hit && threshold == 4070 && (batch == 1152 || batch == 512)) {
+                    // The empty prefix now uses normal batch accounting. Only one
+                    // batch reaches the predicate, regardless of the starting cap.
+                    EXPECT_EQ(profile.get_counter("TotalBatches")->value(), 2);
+                    EXPECT_EQ(profile.get_counter("EmptySelectionBatches")->value(), 1);
                 }
-                if (hit && batch == 512 && (threshold == -1 || threshold == 4070)) {
-                    // All rows in the dense case. Only the final granule in the sparse case.
-                    auto* batches = profile.get_counter("TotalBatches");
-                    ASSERT_NE(batches, nullptr);
-                    EXPECT_EQ(batches->value(), threshold == -1 ? 8 : 1);
+                if (hit && batch == 512 && threshold == -1) {
+                    EXPECT_EQ(profile.get_counter("TotalBatches")->value(), 8);
                 }
                 if (hit && threshold == 4070) {
                     // In the last coarse granule only IDs 4071..4095 need a predicate check.

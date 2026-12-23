@@ -2023,8 +2023,8 @@ Status TableReader::build_physical_splits(const FileScanSplit& source_split,
         if (_condition_cache_ctx && !_condition_cache_ctx->is_hit &&
             _condition_cache_ctx->allow_fine && _runtime_state->get_query_ctx()) {
             auto* cache = segment_v2::ConditionCache::instance();
-            if (cache && cache->can_build_fine(_condition_cache_ctx->num_granules)) {
-                condition_cache_split_context->fine = FineFilter::create(
+            if (cache) {
+                condition_cache_split_context->fine = cache->try_build_fine(
                         _condition_cache_ctx->base_granule, _condition_cache_ctx->num_granules,
                         _runtime_state->query_mem_tracker());
             }

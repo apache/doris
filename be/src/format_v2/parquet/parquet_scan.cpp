@@ -102,12 +102,13 @@ constexpr int64_t WORD_BYTES = sizeof(uint64_t);
 constexpr int64_t WORD_ROWS = FineFilter::BYTE_ROWS * WORD_BYTES;
 static_assert(ConditionCacheContext::GRANULE_SIZE % WORD_ROWS == 0);
 
-// Join only consecutive sparse batches. A zero result lets the caller skip
-// the first empty batch without asking any column to decode a mixed span.
+// Join at most eight sparse batches. For a proven-empty prefix, skip up to the
+// reader limit in one call so a short initial probe does not split whole pages.
 static int64_t cached_batch_rows(const FineFilter& fine, int64_t first_row, int64_t remaining,
                                  int64_t batch) {
-    const int64_t limit =
-            std::min<int64_t>({remaining, 8 * batch, std::numeric_limits<uint16_t>::max()});
+    const auto available = std::min<int64_t>(remaining, std::numeric_limits<uint16_t>::max());
+    int64_t limit = std::min(available, 8 * batch);
+    bool empty = false;
     if (limit <= batch) return batch;
     for (int64_t start = 0; start < limit; start += batch) {
         const int64_t end = std::min(start + batch, limit);
@@ -122,10 +123,15 @@ static int64_t cached_batch_rows(const FineFilter& fine, int64_t first_row, int6
             const auto length = std::min(WORD_ROWS - offset, end - pos);
             const auto word = decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
             kept += std::popcount((word >> offset) & (UINT64_MAX >> (WORD_ROWS - length)));
-            if (kept * SPARSE_RATIO >= batch) return std::max(batch, start);
+            if (kept * SPARSE_RATIO >= end - start) return std::max(batch, start);
             pos += length;
         }
-        if (!kept) return start;
+        if (start == 0) {
+            empty = kept == 0;
+            if (empty) limit = available;
+        } else if (empty != (kept == 0)) {
+            return start;
+        }
     }
     return limit;
 }
@@ -150,13 +156,18 @@ static uint16_t select_cached_rows(const FineFilter& fine, int64_t first_row, ui
     return static_cast<uint16_t>(kept);
 }
 
+static bool missing_samples(const std::vector<size_t>& positions,
+                            const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
+    return std::ranges::any_of(positions, [&](size_t position) {
+        const auto it = stats.find(position);
+        return it == stats.end() || it->second.samples == 0;
+    });
+}
+
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
-    if (std::ranges::any_of(positions, [&](size_t position) {
-            const auto it = stats.find(position);
-            return it == stats.end() || it->second.samples == 0;
-        })) {
+    if (missing_samples(positions, stats)) {
         return positions;
     }
     auto ordered = positions;
@@ -174,10 +185,7 @@ std::vector<size_t> adaptive_prefetch_prefix(
         const std::vector<size_t>& ordered_positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats,
         double minimum_reach_probability) {
-    if (std::ranges::any_of(ordered_positions, [&](size_t position) {
-            const auto it = stats.find(position);
-            return it == stats.end() || it->second.samples == 0;
-        })) {
+    if (missing_samples(ordered_positions, stats)) {
         return ordered_positions;
     }
     std::vector<size_t> result;
@@ -1360,7 +1368,8 @@ void ParquetScanScheduler::reset() {
     _predicate_indices_by_position_scratch.clear();
     _materialized_predicate_positions_scratch.clear();
     _ordered_predicate_positions_scratch.clear();
-    _predicate_batch_sequence = 0;
+    // Only _restore_adaptive_state starts a new predicate sequence. Applying
+    // cached ranges must preserve the progress restored for a sibling split.
     reset_current_row_group();
 }
 
@@ -1550,7 +1559,14 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
         }
     }
     auto ordered = detail::order_adaptive_predicates(positions, _predicate_runtime_stats);
-    ordered = detail::adaptive_prefetch_prefix(ordered, _predicate_runtime_stats, 0.25);
+    // For a fine hit, defer speculative later stages until we have unfiltered samples.
+    if (detail::cached_fine_filter(_condition_cache_ctx.get()) && ordered.size() > 1 &&
+        !schedule.single_column_conjuncts.empty() &&
+        detail::missing_samples(ordered, _predicate_runtime_stats)) {
+        ordered.resize(1);
+    } else {
+        ordered = detail::adaptive_prefetch_prefix(ordered, _predicate_runtime_stats, 0.25);
+    }
     std::vector<format::LocalColumnIndex> result;
     result.reserve(ordered.size());
     for (const size_t position : ordered) {
@@ -2909,6 +2925,9 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
     }
 
     auto read_round_by_round = [&]() -> Status {
+        // A joint mask biases all stages. Even its unmasked tail is not a
+        // representative sample of an individual predicate on the full input.
+        const bool sample_predicates = !detail::cached_fine_filter(_condition_cache_ctx.get());
         // Single-column conjuncts can be evaluated immediately after their column is read. Once
         // selection shrinks, later predicate columns use ParquetColumnReader::select() so the
         // reader skips rows already rejected by earlier predicates instead of materializing them.
@@ -2937,8 +2956,9 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             const auto block_position = position_it->second.value();
             const uint16_t rows_before = *selected_rows;
             auto& stats = _predicate_runtime_stats[position];
-            const bool sample = detail::should_sample_adaptive_predicate(stats.samples,
-                                                                         predicate_batch_sequence);
+            const bool sample =
+                    sample_predicates && detail::should_sample_adaptive_predicate(
+                                                 stats.samples, predicate_batch_sequence);
             const int64_t start_ns = sample ? MonotonicNanos() : 0;
             bool used_dictionary_filter = false;
             bool used_direct_reader_filter = false;
@@ -3474,25 +3494,12 @@ Status ParquetScanScheduler::read_next_batch(
         int64_t batch_rows = std::min(row_cap, remaining_rows);
         // The non-lazy path returns before applying the bitmap in read_filter_columns().
         const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
-        if (fine && row_cap == _batch_size && !_pending_request && !_active_request->row_ids &&
+        if (fine && !_pending_request && !_active_request->row_ids &&
             !_active_request->conjuncts.empty() && _active_request->delete_conjuncts.empty() &&
             _active_request->count_star_placeholder_columns.empty() &&
             predicate_conjunct_schedule(*_active_request).supports_lazy_materialization) {
-            const auto span = detail::cached_batch_rows(*fine, batch_first_file_row, remaining_rows,
-                                                        batch_rows);
-            if (span == 0) {
-                RETURN_IF_ERROR(skip_current_row_group_rows(batch_rows));
-                _current_range_rows_read += batch_rows;
-                _raw_rows_read += batch_rows;
-                update_counter_if_not_null(_scan_profile.raw_rows_read, batch_rows);
-                update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
-                                           batch_rows);
-                if (!_current_non_predicate_columns.empty()) {
-                    update_counter_if_not_null(_scan_profile.lazy_read_filtered_rows, batch_rows);
-                }
-                continue;
-            }
-            batch_rows = span;
+            batch_rows = detail::cached_batch_rows(*fine, batch_first_file_row, remaining_rows,
+                                                   std::min(_batch_size, remaining_rows));
         }
         const int64_t physical_rows_read = batch_rows;
         size_t batch_output_rows = 0;
