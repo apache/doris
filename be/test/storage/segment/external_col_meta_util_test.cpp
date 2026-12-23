@@ -21,8 +21,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <future>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -637,7 +639,27 @@ TEST_F(VariantExternalMetaReaderTest, ColdVariantPathDoesNotRelockRootMetadata) 
     }
 }
 
-#if defined(__GLIBC__)
+TEST_F(VariantExternalMetaReaderTest, CompleteReplacementSkipsMissingPathLookup) {
+    ASSERT_NO_FATAL_FAILURE(init(1));
+    auto* cache = segment->_column_reader_cache.get();
+    cache->_erase_if_same({root_uid, {}}, reader);
+    std::shared_ptr<VariantColumnReader> replacement;
+    ASSERT_TRUE(segment->get_variant_root_reader(parent, read_opts, &replacement).ok());
+    ASSERT_NE(reader, replacement);
+    ASSERT_TRUE(replacement->load_external_meta_once(&reader_stats, &io_ctx).ok());
+    recording_fr->clear_records();
+
+    // Isolate the exact lookup from the planner's prefix probe on the original reader.
+    std::shared_lock lock(reader->_subcolumns_meta_mutex);
+    VariantColumnReader::ReadPlan plan;
+    auto st = reader->_try_build_external_leaf_plan(&plan, root_uid, PathInData("missing"), cache,
+                                                    &reader_stats, &io_ctx);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(plan.leaf_column_reader, nullptr);
+    EXPECT_TRUE(recording_fr->records().empty());
+}
+
+#if defined(__GLIBC__) && defined(_GLIBCXX_USE_PTHREAD_RWLOCK_T) && _GLIBCXX_USE_PTHREAD_RWLOCK_T
 TEST_F(VariantExternalMetaReaderTest, ConcurrentExternalMetaLoadDoesNotDeadlock) {
     ASSERT_NO_FATAL_FAILURE(init(0));
     parent.set_path_info(PathInData("v1.key0"));
@@ -650,6 +672,8 @@ TEST_F(VariantExternalMetaReaderTest, ConcurrentExternalMetaLoadDoesNotDeadlock)
     // Isolate the watchdog exit so a regression reports a failed test instead of hanging BE UT.
     ASSERT_EXIT(
             {
+                // The re-executed child skips fixture teardown on _Exit. Reads use the open fd.
+                std::filesystem::remove_all(dir.path());
                 auto& mutex = reader->_subcolumns_meta_mutex;
                 auto* rwlock = static_cast<pthread_rwlock_t*>(mutex.native_handle());
                 pthread_rwlockattr_t attr;

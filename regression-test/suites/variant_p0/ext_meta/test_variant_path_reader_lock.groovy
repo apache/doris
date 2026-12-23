@@ -16,6 +16,16 @@
 // under the License.
 
 suite("test_variant_path_reader_lock", "nonConcurrent") {
+    def backendIPs = [:]
+    def backendHttpPorts = [:]
+    getBackendIpHttpPort(backendIPs, backendHttpPorts)
+    def statusOf = { tablet ->
+        def (code, out, err) = be_show_tablet_status(
+                backendIPs["${tablet.BackendId}"], backendHttpPorts["${tablet.BackendId}"], tablet.TabletId)
+        assert code == 0 : err
+        parseJson(out)
+    }
+
     ["V2", "V3"].each { format ->
         sql "DROP TABLE IF EXISTS variant_path_reader_lock"
         sql """
@@ -38,7 +48,14 @@ suite("test_variant_path_reader_lock", "nonConcurrent") {
         quickTest "leaf_${format}", "SELECT k, v['id'], v['missing'] FROM variant_path_reader_lock ORDER BY k"
         quickTest "prefix_${format}", "SELECT k, v['obj'] FROM variant_path_reader_lock ORDER BY k"
         quickTest "root_${format}", "SELECT k, v FROM variant_path_reader_lock ORDER BY k"
+        def tablet = sql_return_maparray("SHOW TABLETS FROM variant_path_reader_lock")[0]
+        def before = statusOf(tablet)
+        assert before.rowsets.size() > 1 : before
         trigger_and_wait_compaction("variant_path_reader_lock", "full", 1800)
+        def after = statusOf(tablet)
+        quickTest "compaction_status_${format}", "SELECT '${after['last full status'].toString().replace("'", "''")}'"
+        assert after.rowsets.size() == 1 : after
+        assert after.rowsets.intersect(before.rowsets).isEmpty() : after
         quickTest "merged_${format}", """SELECT k, v['obj']['x'], v['obj']['y'], v['obj']['z'], v['rare']
                      FROM variant_path_reader_lock ORDER BY k"""
         quickTest "merged_root_${format}", "SELECT k, v FROM variant_path_reader_lock ORDER BY k"

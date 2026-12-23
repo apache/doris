@@ -17,6 +17,9 @@
 3	{"id":13,"obj":{"x":5,"z":6}}
 4	{"id":14,"obj":{"x":7,"z":8},"rare":9}
 
+-- !compaction_status_V2 --
+[OK]
+
 -- !merged_V2 --
 1	1	2	\N	7
 2	3	4	\N	\N
@@ -46,6 +49,9 @@
 2	{"id":12,"obj":{"x":3,"y":4}}
 3	{"id":13,"obj":{"x":5,"z":6}}
 4	{"id":14,"obj":{"x":7,"z":8},"rare":9}
+
+-- !compaction_status_V3 --
+[OK]
 
 -- !merged_V3 --
 1	1	2	\N	7
