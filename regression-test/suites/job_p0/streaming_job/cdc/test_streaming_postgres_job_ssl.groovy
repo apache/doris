@@ -23,6 +23,7 @@ import org.awaitility.Awaitility
 
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
@@ -72,10 +73,13 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
         byte[] caBytes = new File(context.dataPath, "root.crt").bytes
         String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
         if (!certificateHost) {
-            certificateHost = InetAddress.getLocalHost().getHostAddress()
+            // The database host may be separate from the regression runner serving the CA.
+            InetAddress externalAddress = InetAddress.getByName(externalEnvIp)
+            boolean local = !externalAddress.isLoopbackAddress() && !externalAddress.isAnyLocalAddress()
+                    && NetworkInterface.getByInetAddress(externalAddress) != null
+            certificateHost = local ? externalAddress.hostAddress : InetAddress.localHost.hostAddress
         }
-        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
-        server.createContext("/root.crt", { HttpExchange exchange ->
+        HttpHandler caHandler = { HttpExchange exchange ->
             try {
                 if (exchange.requestURI.path != "/root.crt") {
                     exchange.sendResponseHeaders(404, -1)
@@ -94,11 +98,13 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             } finally {
                 exchange.close()
             }
-        } as HttpHandler)
-        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
-                "/root.crt", null, null).toString()
-        server.start()
+        }
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
         try {
+            server.createContext("/root.crt", caHandler)
+            server.start()
+            String certificateUrl = new URI("http", null, certificateHost, server.address.port,
+                    "/root.crt", null, null).toString()
             sql """CREATE FILE "ca.pem"
                 IN ${currentDb}
                 PROPERTIES
@@ -161,23 +167,21 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             sql """DELETE FROM ${pgDB}.${pgSchema}.${table1} WHERE name = 'A1';"""
         }
 
-        Awaitility.await().atMost(180, SECONDS).pollInterval(2, SECONDS).until({
-            def rows = sql """SELECT name,age FROM ${table1} ORDER BY name"""
-            rows.size() == 2 && rows[0][0] == 'B1' && rows[0][1] == 10
-                    && rows[1][0] == 'Doris' && rows[1][1] == 18
-        })
+        Awaitility.await().atMost(180, SECONDS).pollInterval(2, SECONDS).untilAsserted {
+            def rows = sql """SELECT name, age FROM ${table1} ORDER BY name"""
+            assert rows == [['B1', 10], ['Doris', 18]] : "Last observed rows: ${rows}"
+
+            // Rows can be visible before commit_offset updates the job statistics.
+            def jobInfo = (sql """SELECT loadStatistic, status FROM jobs("type"="insert")
+                    WHERE Name='${jobName}'""")[0]
+            def loadStat = parseJson(jobInfo[0])
+            assert loadStat.scannedRows == 5
+            assert loadStat.loadBytes == 246
+            assert jobInfo[1] == "RUNNING"
+        }
 
         // check incremental data
         qt_select_binlog_table1 """ SELECT * FROM ${table1} order by name asc """
-
-        def jobInfo = sql """
-        select loadStatistic, status from jobs("type"="insert") where Name='${jobName}'
-        """
-        log.info("jobInfo: " + jobInfo)
-        def loadStat = parseJson(jobInfo.get(0).get(0))
-        assert loadStat.scannedRows == 5
-        assert loadStat.loadBytes == 246
-        assert jobInfo.get(0).get(1) == "RUNNING"
 
         sql """
             DROP JOB IF EXISTS where jobname =  '${jobName}'

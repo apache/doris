@@ -23,6 +23,7 @@ import org.awaitility.Awaitility
 
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
@@ -67,10 +68,13 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         byte[] caBytes = new File(context.dataPath, "root.crt").bytes
         String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
         if (!certificateHost) {
-            certificateHost = InetAddress.getLocalHost().getHostAddress()
+            // The database host may be separate from the regression runner serving the CA.
+            InetAddress externalAddress = InetAddress.getByName(externalEnvIp)
+            boolean local = !externalAddress.isLoopbackAddress() && !externalAddress.isAnyLocalAddress()
+                    && NetworkInterface.getByInetAddress(externalAddress) != null
+            certificateHost = local ? externalAddress.hostAddress : InetAddress.localHost.hostAddress
         }
-        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
-        server.createContext("/root.crt", { HttpExchange exchange ->
+        HttpHandler caHandler = { HttpExchange exchange ->
             try {
                 if (exchange.requestURI.path != "/root.crt") {
                     exchange.sendResponseHeaders(404, -1)
@@ -89,11 +93,13 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             } finally {
                 exchange.close()
             }
-        } as HttpHandler)
-        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
-                "/root.crt", null, null).toString()
-        server.start()
+        }
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
         try {
+            server.createContext("/root.crt", caHandler)
+            server.start()
+            String certificateUrl = new URI("http", null, certificateHost, server.address.port,
+                    "/root.crt", null, null).toString()
             sql """CREATE FILE "mysql_ca.pem"
                 IN ${currentDb}
                 PROPERTIES
