@@ -551,6 +551,27 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public Optional<List<String>> getPathPartitionKeys(ConnectorSession session, ConnectorTableHandle handle) {
+        var delta = (DeltaLakeTableHandle) handle;
+        // The initial lookup precedes MVCC pinning. Let the property path bind @incr first.
+        // Final slot classification uses the pinned window, which can span partition layouts.
+        if (delta.kind() == DeltaLakeTableKind.CHANGES && !delta.hasCdfRange()) {
+            return Optional.empty();
+        }
+        if (delta.kind().systemTable != null && delta.kind() != DeltaLakeTableKind.CHANGES) {
+            return Optional.of(List.of());
+        }
+        return Optional.of(runtime.execute(() -> pathPartitionKeys(session, delta, delta.snapshot(runtime))));
+    }
+
+    private List<String> pathPartitionKeys(ConnectorSession session, DeltaLakeTableHandle delta, Snapshot snapshot) {
+        // Column mapping allows a comma in a single logical name. Preserve it for both data and CDF.
+        return delta.kind() == DeltaLakeTableKind.CHANGES
+                ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
+                : DeltaLakePartitionValues.fields(snapshot).stream().map(field -> field.getName()).toList();
+    }
+
+    @Override
     public Map<String, String> getScanNodeProperties(ConnectorSession session, ConnectorTableHandle handle,
             List<ConnectorColumnHandle> columns, Optional<ConnectorExpression> filter) {
         return runtime.execute(() -> {
@@ -578,10 +599,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                 properties.put(SCHEMA_MAPPING, DeltaLakeSchemaBuilder.encodeMapping(snapshot.getSchema(), mode));
             }
             properties.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Native Delta Lake reads");
-            List<String> pathKeys = delta.kind() == DeltaLakeTableKind.CHANGES
-                    ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
-                    : DeltaLakePartitionValues.fields(snapshot).stream().map(field -> field.getName()).toList();
-            properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", pathKeys));
+            DeltaLakePartitionValues.partitionKeysCsv(pathPartitionKeys(session, delta, snapshot))
+                    .ifPresent(keys -> properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, keys));
             runtime.backendProperties(delta.reference())
                     .forEach((key, value) -> properties.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, value));
             return properties;

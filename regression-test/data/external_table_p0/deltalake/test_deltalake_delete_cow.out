@@ -54,6 +54,30 @@
 4	40	v4	\N	delete	6
 7	70	v7	\N	delete	7
 
+-- !comma_rewrite --
+2
+
+-- !comma_rows --
+2	west
+3	west
+5	east
+6	east
+
+-- !comma_changes --
+1	west	delete
+4	east	delete
+
+-- !comma_noop --
+0
+
+-- !comma_dv --
+1
+
+-- !comma_kept --
+3	west
+5	east
+6	east
+
 -- !split_events_delete --
 1639
 

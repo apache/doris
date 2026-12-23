@@ -84,6 +84,10 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
                 snapshot, systemTableKind, cdf, timeTravel);
     }
 
+    boolean hasCdfRange() {
+        return cdf != null;
+    }
+
     DeltaLakeCdfRange cdf() {
         if (cdf == null) {
             throw new DorisConnectorException("Delta $changes requires @incr with a start boundary"

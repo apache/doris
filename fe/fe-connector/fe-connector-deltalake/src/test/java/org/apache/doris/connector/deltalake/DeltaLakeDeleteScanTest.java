@@ -17,10 +17,12 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.scan.ConnectorColumnCategory;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -35,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
     private DeltaLakeConnector connector() {
@@ -186,6 +189,26 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
             var error = Assertions.assertThrows(DorisConnectorException.class,
                     () -> metadata.validateRowLevelDmlMode(session, handle, WriteOperation.DELETE));
             Assertions.assertTrue(error.getMessage().contains("appendOnly"), error.getMessage());
+        }
+    }
+
+    @Test
+    void partitionNamesAreNotSplitIntoUnrelatedDataColumns() throws Exception {
+        var schema = DATA.add("p", StringType.STRING).add("q", StringType.STRING).add("p,q", StringType.STRING);
+        DeltaKernelCompat.createTable(runtime.engine, location, schema,
+                DataLayoutSpec.partitioned(List.of(new Column("p,q"))), Map.of("delta.columnMapping.mode", "name"),
+                null);
+        var base = latest();
+        var handle = new DeltaLakeTableHandle("db", "t", base);
+        var session = new TestingConnectorSession("comma");
+        try (var c = connector()) {
+            var scan = c.getScanPlanProvider(handle);
+            Assertions.assertEquals(List.of("p,q"), scan.getPathPartitionKeys(session, handle).orElseThrow());
+            Assertions.assertFalse(scan.getScanNodeProperties(session, handle, List.of(), Optional.empty())
+                    .containsKey(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
+            var props = DeltaLakeSchemaBuilder.build("t", base, runtime.properties).getProperties();
+            Assertions.assertFalse(props.containsKey(ConnectorTableSchema.PARTITION_COLUMNS_KEY));
+            Assertions.assertTrue(props.get(ConnectorTableSchema.SHOW_PARTITION_CLAUSE_KEY).contains("`p,q`"));
         }
     }
 

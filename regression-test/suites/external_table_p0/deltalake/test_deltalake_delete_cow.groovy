@@ -89,6 +89,31 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
             assertTrue(batch.findAll { it.add }.every { !it.add.deletionVector })
         }
 
+        // Spark can materialize partition columns in Parquet. Rewrite both partitions first so
+        // the next scan must recover the exact logical key from each AddFile, including in CDF.
+        sql "drop table if exists comma_key"
+        String commaPath = "${warehouse}/m4_cow/comma_key"
+        String comma = "delta.`${commaPath}`"
+        reference("""create table ${comma} (id bigint, `p,q` string) using delta partitioned by (`p,q`)
+                     tblproperties ('delta.columnMapping.mode'='name','delta.enableDeletionVectors'='false',
+                                    'delta.enableChangeDataFeed'='true')""")
+        reference("""insert into ${comma} select /*+ coalesce(1) */ id, if(id<4,'west','east') from range(1,7)""")
+        sql "refresh catalog delta_delete_cow"
+        qt_comma_rewrite "delete from comma_key where id in (1,4)"
+        qt_comma_rows "select id,`p,q` from comma_key order by id"
+        String commaChanges = """select id,`p,q`,_change_type from table_changes(
+                'table'='delta_delete_cow.m4_cow.comma_key','start_version'='2','end_version'='2') order by id"""
+        assertSparkDorisResultEquals(reference("""select id,`p,q`,_change_type from
+                table_changes_by_path('${commaPath}',2,2) order by id"""), sql(commaChanges))
+        qt_comma_changes commaChanges
+        qt_comma_noop "delete from comma_key where coalesce(length(`p,q`),0)=0"
+        reference("alter table ${comma} set tblproperties ('delta.enableDeletionVectors'='true')")
+        sql "refresh catalog delta_delete_cow"
+        qt_comma_dv "delete from comma_key where concat(`p,q`,'!')='west!' and id=2"
+        qt_comma_kept "select id,`p,q` from comma_key order by id"
+        assertSparkDorisResultEquals(reference("select id,`p,q` from ${comma} order by id"),
+                sql("select id,`p,q` from comma_key order by id"))
+
         // Prior DV holes shift the in-memory row indices. Split by physical position across
         // batches, including the last row, and preserve the original identities of survivors.
         sql "drop table if exists split_events"
