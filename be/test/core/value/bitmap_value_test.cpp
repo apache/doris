@@ -2282,15 +2282,38 @@ TEST(BitmapValueTest, deserialize_with_size_limit_checks_run_and_bitset_containe
 
     // No runs, overlapping runs, runs out of order, a run past 65535, and runs that touch
     // instead of being one run, which writers such as CRoaring never emit.
-    for (const auto& runs :
-         std::vector<std::vector<std::pair<uint16_t, uint16_t>>> {{},
-                                                                  {{1, 2}, {3, 0}},
-                                                                  {{5, 0}, {1, 0}},
-                                                                  {{65535, 1}},
-                                                                  {{1, 2}, {4, 1}},
-                                                                  {{65534, 0}, {65535, 0}}}) {
+    for (const auto& runs : std::vector<std::vector<std::pair<uint16_t, uint16_t>>> {
+                 {}, {{1, 2}, {3, 0}}, {{5, 0}, {1, 0}}, {{65535, 1}}, {{1, 2}, {4, 1}}}) {
         EXPECT_TRUE(decode(portable_run_roaring(1, runs), &ok).empty());
         EXPECT_FALSE(ok);
+    }
+
+    // Cardinality mismatch is separate from the adjacent-run case below: the header
+    // claims one member while the two singleton runs name two values.
+    EXPECT_TRUE(decode(portable_run_roaring(1, {{65534, 0}, {65535, 0}}), &ok).empty());
+    EXPECT_FALSE(ok);
+
+    // Correctly counted adjacent pair. The portable format requires sorted,
+    // non-overlapping runs. Compare the bounded and stored readers: bounded
+    // deserialize currently fails CRoaring validate, while stored deserialize
+    // skips that check and keeps both members.
+    {
+        std::string payload(1, static_cast<char>(BitmapTypeCode::BITMAP32));
+        payload.append(portable_run_roaring(2, {{65534, 0}, {65535, 0}}));
+        auto check_members = [](const BitmapValue& decoded) {
+            EXPECT_FALSE(decoded.empty());
+            EXPECT_EQ(decoded.cardinality(), 2);
+            EXPECT_TRUE(decoded.contains(uint64_t {65534}));
+            EXPECT_TRUE(decoded.contains(uint64_t {65535}));
+        };
+
+        BitmapValue bounded;
+        EXPECT_FALSE(bounded.deserialize(payload.data(), payload.size()));
+        EXPECT_TRUE(bounded.empty());
+
+        BitmapValue stored;
+        EXPECT_TRUE(stored.deserialize(payload.data()));
+        check_members(stored);
     }
 
     EXPECT_EQ(decode(portable_bitset_roaring(4097, 4097), &ok).cardinality(), 4097);

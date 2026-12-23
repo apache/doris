@@ -181,6 +181,8 @@ public:
         return true;
     }
 
+    bool empty() const { return _bitmaps.empty(); }
+
     void merge(const BitmapIntersect& other) {
         for (auto& kv : other._bitmaps) {
             if (_bitmaps.find(kv.first) != _bitmaps.end()) {
@@ -285,6 +287,8 @@ public:
         return true;
     }
 
+    bool empty() const { return _bitmaps.empty(); }
+
     void merge(const BitmapIntersect& other) {
         for (auto& kv : other._bitmaps) {
             if (_bitmaps.find(kv.first) != _bitmaps.end()) {
@@ -298,6 +302,9 @@ public:
     // intersection
     BitmapValue intersect() const {
         BitmapValue result;
+        if (_bitmaps.empty()) {
+            return result;
+        }
         auto it = _bitmaps.begin();
         result |= it->second;
         it++;

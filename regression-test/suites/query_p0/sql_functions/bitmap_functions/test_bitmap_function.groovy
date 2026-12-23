@@ -1132,4 +1132,45 @@ suite("test_bitmap_function") {
         ) t
         order by v;
     """
+
+    // Two-phase string-key orthogonal_bitmap_intersect of empty bitmaps must return a
+    // non-NULL empty bitmap. Bucketed hash agg can skip serialize/deserialize on one BE.
+    sql """ DROP TABLE IF EXISTS test_orth_bitmap_string_key """
+    sql """
+        CREATE TABLE test_orth_bitmap_string_key (
+            tag VARCHAR(8),
+            members BITMAP BITMAP_UNION
+        ) AGGREGATE KEY(tag)
+        DISTRIBUTED BY HASH(tag) BUCKETS 1
+        PROPERTIES("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_orth_bitmap_string_key VALUES
+            ('a', bitmap_empty()),
+            ('b', bitmap_empty()),
+            ('c', bitmap_from_string('1,2,3')),
+            ('d', bitmap_from_string('2,3,4'));
+    """
+    sql "set agg_phase = 1"
+    qt_sql_orth_bitmap_string_one_phase_empty """
+        select bitmap_count(orthogonal_bitmap_intersect(members, tag, 'a', 'b')),
+               orthogonal_bitmap_intersect(members, tag, 'a', 'b') is null
+        from test_orth_bitmap_string_key
+        where tag in ('a', 'b');
+    """
+    sql "set agg_phase = 2"
+    sql "set enable_bucketed_hash_agg = false"
+    qt_sql_orth_bitmap_string_two_phase_empty """
+        select bitmap_count(orthogonal_bitmap_intersect(members, tag, 'a', 'b')),
+               orthogonal_bitmap_intersect(members, tag, 'a', 'b') is null
+        from test_orth_bitmap_string_key
+        where tag in ('a', 'b');
+    """
+    qt_sql_orth_bitmap_string_two_phase_nonempty """
+        select bitmap_to_string(orthogonal_bitmap_intersect(members, tag, 'c', 'd'))
+        from test_orth_bitmap_string_key
+        where tag in ('c', 'd');
+    """
+    sql "set agg_phase = 0"
+    sql "set enable_bucketed_hash_agg = true"
 }

@@ -551,6 +551,37 @@ TEST(function_bitmap_test, function_bitmap_from_base64_constant_null) {
     EXPECT_TRUE(result.is_null_at(2));
 }
 
+TEST(function_bitmap_test, function_bitmap_from_base64_constant_value) {
+    // A visible non-NULL constant must stay a ColumnConst of the logical row count.
+    // Expanding it before inspection would hide a wrapper that decoded once per row.
+    auto nested = ColumnString::create();
+    nested->insert_data("AXKHJwM=", 8);
+    auto constant_value = ColumnConst::create(
+            ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 0)), 3);
+    auto input_type = make_nullable(std::make_shared<DataTypeString>());
+    auto result_type = make_nullable(std::make_shared<DataTypeBitMap>());
+    Block block(
+            {{std::move(constant_value), input_type, "input"}, {nullptr, result_type, "result"}});
+
+    auto function = SimpleFunctionFactory::instance().get_function(
+            "bitmap_from_base64", {block.get_by_position(0)}, result_type);
+    ASSERT_NE(function, nullptr);
+    FunctionUtils utils(result_type, {input_type}, false);
+    auto* context = utils.get_fn_ctx();
+    ASSERT_TRUE(function->execute(context, block, {0}, 1, 3).ok());
+
+    const ColumnPtr& column = block.get_by_position(1).column;
+    ASSERT_TRUE(is_column_const(*column));
+    ASSERT_EQ(column->size(), 3);
+    const auto& data = assert_cast<const ColumnConst&>(*column).get_data_column();
+    ASSERT_EQ(data.size(), 1);
+    const auto& result = assert_cast<const ColumnNullable&>(data);
+    EXPECT_FALSE(result.is_null_at(0));
+    const auto& bitmaps = assert_cast<const ColumnBitmap&>(result.get_nested_column()).get_data();
+    ASSERT_EQ(bitmaps.size(), 1);
+    EXPECT_TRUE(bitmaps[0].contains(uint64_t {52922226}));
+}
+
 TEST(function_bitmap_test, function_bitmap_from_base64_all_null_rows) {
     // A column whose rows are all NULL, though not a constant, returns one constant NULL
     // rather than a bitmap per row.
