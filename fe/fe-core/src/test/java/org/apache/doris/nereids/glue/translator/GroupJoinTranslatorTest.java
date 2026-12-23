@@ -50,7 +50,7 @@ class GroupJoinTranslatorTest extends TestWithFeService {
     protected void runBeforeAll() throws Exception {
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
         createDatabase("group_join_translator_test");
-        createTable("CREATE TABLE group_join_translator_test.t (k INT, v INT) "
+        createTable("CREATE TABLE group_join_translator_test.t (k INT, v INT, s VARCHAR(16)) "
                 + "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 "
                 + "PROPERTIES('replication_num' = '1')");
         connectContext.getSessionVariable().aggPhase = 1;
@@ -67,6 +67,22 @@ class GroupJoinTranslatorTest extends TestWithFeService {
         String fallback = getSQLPlanOrErrorMsg(String.format(query, true));
         Assertions.assertFalse(fallback.contains("VGROUP JOIN"), fallback);
         Assertions.assertTrue(fallback.contains("VHASH JOIN"), fallback);
+    }
+
+    @Test
+    void testBuildLiteralUsesJoinedBatch() throws Exception {
+        String query = "EXPLAIN SELECT /*+ SET_VAR(experimental_enable_group_join_fusion=true, "
+                + "enable_spill=false, enable_force_spill=false, runtime_filter_mode='OFF', "
+                + "disable_join_reorder=true) */ l.k, GROUP_CONCAT(r.s, '|'), SUM(r.v), GROUP_CONCAT(l.s, '|') "
+                + "FROM group_join_translator_test.t l "
+                + "JOIN [shuffle] group_join_translator_test.t r ON l.k = r.k GROUP BY l.k";
+        List<GroupJoinNode> joins = getSQLPlanner(query).getFragments().stream()
+                .flatMap(fragment -> fragment.getPlanRoot()
+                        .<GroupJoinNode>collectInCurrentFragment(GroupJoinNode.class::isInstance).stream())
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, joins.size());
+        Assertions.assertEquals(List.of(TGroupJoinAggSide.JOINED, TGroupJoinAggSide.BUILD,
+                TGroupJoinAggSide.PROBE), joins.get(0).getAggSides());
     }
 
     @Test
