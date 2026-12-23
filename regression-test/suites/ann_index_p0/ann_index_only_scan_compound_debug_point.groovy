@@ -123,6 +123,21 @@ suite("ann_index_only_scan_compound_debug_point", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
 
+    // With three MATCH hits, LIMIT 2 lets ANN prune one. Neither column should be read by the scan.
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs(
+                "segment_iterator._read_columns_by_index", [column_name: "embedding,comment"])
+        qt_lazy_match_ann """
+            select id, comment
+            from ann_index_only_scan_compound_debug_point
+            where comment match_any 'people'
+            order by l2_distance_approximate(embedding, ${v})
+            limit 2;
+        """
+    } finally {
+        GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
+    }
+
     try {
         GetDebugPoint().enableDebugPointForAllBEs(
                 "segment_iterator._read_columns_by_index", [column_name: "comment"])

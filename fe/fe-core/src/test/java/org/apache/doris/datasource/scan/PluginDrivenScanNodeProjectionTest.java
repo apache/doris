@@ -60,7 +60,8 @@ public class PluginDrivenScanNodeProjectionTest {
         slot.setAllAccessPaths(ImmutableList.of(
                 ColumnAccessPath.data(ImmutableList.of("10", "*", "11"))));
 
-        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(handle, slot));
+        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(
+                handle, slot.getColumn(), slot.getAllAccessPaths()));
         Assertions.assertEquals(ImmutableSet.of(10, 11), observed.get());
     }
 
@@ -76,7 +77,8 @@ public class PluginDrivenScanNodeProjectionTest {
                 ColumnAccessPath.data(ImmutableList.of("10", "arr", "0")),
                 ColumnAccessPath.data(ImmutableList.of("10", "1"))));
 
-        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(handle, slot));
+        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(
+                handle, slot.getColumn(), slot.getAllAccessPaths()));
         Assertions.assertEquals(ImmutableSet.of(10), observed.get());
     }
 
@@ -88,7 +90,8 @@ public class PluginDrivenScanNodeProjectionTest {
         slot.setAllAccessPaths(ImmutableList.of(
                 ColumnAccessPath.data(ImmutableList.of("payload", "nested"))));
 
-        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(handle, slot));
+        Assertions.assertSame(handle, PluginDrivenScanNode.withProjectedFieldIds(
+                handle, slot.getColumn(), slot.getAllAccessPaths()));
         Assertions.assertEquals(Collections.emptySet(), observed.get());
     }
 

@@ -850,8 +850,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
             if (fileScan instanceof PhysicalLazyMaterializeFileScan) {
-                pluginScanNode.setTopnLazyMaterializedColumns(
-                        lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
+                pluginScanNode.setTopnLazyMaterializedFileSlots(
+                        ((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots());
             }
             fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied

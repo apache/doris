@@ -492,23 +492,23 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * Path keys a connector can identify before scan translation. A partition source column
      * (for example, the input to a bucket transform) can still be a regular file column.
      */
-    public Set<String> getKnownPathPartitionKeys() {
-        if (!isPartitionedTable()) {
-            return Collections.emptySet();
-        }
+    public Optional<Set<String>> getKnownPathPartitionKeys(Optional<MvccSnapshot> snapshot) {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
         return resolveConnectorTableHandle(session, metadata)
+                .map(handle -> read.execute(() -> pinPartitionViewHandle(handle, metadata, session, snapshot)))
                 .flatMap(handle -> {
                     ConnectorScanPlanProvider provider = withPluginContextClassLoader(connector,
                             () -> connector.getScanPlanProvider(handle));
-                    return withPluginContextClassLoader(provider, () -> provider.getPathPartitionKeys(session, handle));
+                    return read.execute(() -> withPluginContextClassLoader(provider,
+                            () -> provider.getPathPartitionKeys(session, handle)));
                 })
-                .orElse(Collections.emptyList()).stream()
-                .map(key -> metadata.fromRemoteColumnName(session, db.getRemoteName(), getRemoteName(), key))
-                .collect(Collectors.toSet());
+                .map(keys -> keys.stream()
+                        .map(key -> metadata.fromRemoteColumnName(session, db.getRemoteName(), getRemoteName(), key))
+                        .collect(Collectors.toSet()));
     }
 
     /**

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
@@ -46,6 +47,8 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
+import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.BiMap;
@@ -306,16 +309,23 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             }
         } else if (plan instanceof PhysicalFileScan
                 && ((PhysicalFileScan) plan).getTable() instanceof PluginDrivenExternalTable) {
-            PluginDrivenExternalTable table = (PluginDrivenExternalTable) ((PhysicalFileScan) plan).getTable();
+            PhysicalFileScan scan = (PhysicalFileScan) plan;
+            PluginDrivenExternalTable table = (PluginDrivenExternalTable) scan.getTable();
             if (table.supportsTopNLazyMaterialize()) {
-                // Different splits can share a file and row ID but supply different partition values.
-                Set<String> pathKeys = table.getKnownPathPartitionKeys();
-                for (Slot slot : plan.getOutput()) {
-                    Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
-                    if (column.isPresent() && pathKeys.contains(column.get().getName())) {
-                        requiredMaterializedSlots.add(slot);
-                    }
+                Optional<Set<String>> keys = table.getKnownPathPartitionKeys(
+                        MvccUtil.getSnapshotFromContext(table, scan.getTableSnapshot(), scan.getScanParams()));
+                if (keys.isPresent()) {
+                    collectPathSlots(scan, keys.get(), requiredMaterializedSlots);
+                } else {
+                    // A provider that only names keys during scan translation cannot yet prove a safe fetch.
+                    requiredMaterializedSlots.addAll(scan.getOutput());
                 }
+            }
+        } else if (plan instanceof PhysicalTVFRelation) {
+            TableValuedFunctionIf function = ((PhysicalTVFRelation) plan).getFunction().getCatalogFunction();
+            if (function instanceof ExternalFileTableValuedFunction) {
+                List<String> keys = ((ExternalFileTableValuedFunction) function).getPathPartitionKeys();
+                collectPathSlots(plan, new HashSet<>(keys), requiredMaterializedSlots);
             }
         } else if (plan instanceof PhysicalCatalogRelation) {
             PhysicalCatalogRelation relation = (PhysicalCatalogRelation) plan;
@@ -345,6 +355,16 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
         for (Plan child : plan.children()) {
             collectProjectAndScanInputs(child, requiredMaterializedSlots);
+        }
+    }
+
+    private static void collectPathSlots(Plan scan, Set<String> pathKeys, Set<Slot> requiredMaterializedSlots) {
+        // Different splits can share a file and row ID but supply different partition values.
+        for (Slot slot : scan.getOutput()) {
+            Optional<Column> column = ((SlotReference) slot).getOriginalColumn();
+            if (column.isPresent() && pathKeys.contains(column.get().getName())) {
+                requiredMaterializedSlots.add(slot);
+            }
         }
     }
 
