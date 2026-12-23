@@ -491,8 +491,6 @@ public class HeartbeatMgr extends MasterDaemon {
                     BackendHbResponse response = new BackendHbResponse(backendId, bePort, httpPort, brpcPort,
                             System.currentTimeMillis(), beStartTime, version, nodeRole,
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
-                    response.setPaimonRustReaderV2Supported(tBackendInfo.isSetSupportsPaimonRustReaderV2()
-                            && tBackendInfo.isSupportsPaimonRustReaderV2());
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
                     response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()

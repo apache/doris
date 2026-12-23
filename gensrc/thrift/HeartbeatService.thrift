@@ -68,8 +68,6 @@ struct TBackendInfo {
     10: optional i64 be_mem // The physical memory available for use by BE.
     // Reserved for the Paimon Rust reader and aligned with its branch-4.1 forward-port.
     11: optional bool supports_paimon_rust_reader
-    // Structured projection and Java-compatible schema evolution require the newer Rust reader.
-    16: optional bool supports_paimon_rust_reader_v2
     // Requires the native PME reader and authenticated, encrypted private RPC providers.
     12: optional bool supports_native_file_encryption
     // Explicit vector search modes must not be silently ignored by older readers.

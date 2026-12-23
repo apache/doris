@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.paimon;
 
-import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
@@ -54,15 +53,13 @@ final class PaimonRustReaderCapabilities {
     private static final int MAX_MERGE_FILES = 4;
     private static final int MAX_MERGE_ROWS = 1024;
     private static final long MAX_MERGE_BYTES = 1024 * 1024;
-    private final boolean extended;
     private final boolean requiresReduction;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
-    PaimonRustReaderCapabilities(FileStoreTable table, List<ConnectorColumnHandle> columns, boolean extended) {
-        this.extended = extended;
+    PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
         this.schema = table.schema();
         CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
@@ -70,7 +67,6 @@ final class PaimonRustReaderCapabilities {
                 || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
-                && (extended || hasFullNestedProjection(columns))
                 && hasCompatibleAggregates(schema);
     }
 
@@ -80,7 +76,7 @@ final class PaimonRustReaderCapabilities {
         }
         boolean primaryKey = !schema.primaryKeys().isEmpty();
         boolean merge = primaryKey && (requiresReduction || split.dataFiles().size() > 1);
-        if (merge && (!extended || split.dataFiles().size() > MAX_MERGE_FILES)) {
+        if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
             return false;
         }
         long remainingRows = MAX_MERGE_ROWS;
@@ -106,17 +102,6 @@ final class PaimonRustReaderCapabilities {
         return true;
     }
 
-    private static boolean hasFullNestedProjection(List<ConnectorColumnHandle> columns) {
-        for (ConnectorColumnHandle column : columns) {
-            // Legacy BEs project root names only. Their Arrow SerDes bind children by ordinal.
-            if (column instanceof PaimonColumnHandle
-                    && ((PaimonColumnHandle) column).hasNestedProjection()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private boolean hasCompatibleFileSchema(long id) {
         try {
             TableSchema fileSchema = table.schemaManager().schema(id);
@@ -129,10 +114,9 @@ final class PaimonRustReaderCapabilities {
         }
     }
 
-    private boolean hasCompatibleSchemaVersion(TableSchema schema) {
+    private static boolean hasCompatibleSchemaVersion(TableSchema schema) {
         // Starting with 0.6, a missing version also restores the historical bucket and ORC defaults.
-        return schema.version() > TableSchema.PAIMON_07_VERSION
-                || (extended && schema.version() == TableSchema.PAIMON_07_VERSION);
+        return schema.version() >= TableSchema.PAIMON_07_VERSION;
     }
 
     static boolean hasRustCompatibleTimestamps(List<DataField> fields) {
@@ -164,7 +148,7 @@ final class PaimonRustReaderCapabilities {
         return true;
     }
 
-    private boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
+    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
@@ -178,7 +162,7 @@ final class PaimonRustReaderCapabilities {
         return false;
     }
 
-    private boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
@@ -201,7 +185,7 @@ final class PaimonRustReaderCapabilities {
         int newWidth = integerWidth(newRoot);
         if (oldWidth > 0) {
             // 0.6 narrows signed integers using Java low-bit truncation at nested leaves too.
-            return !((newWidth >= oldWidth || (extended && newWidth > 0)) || newRoot == DataTypeRoot.FLOAT
+            return !(newWidth > 0 || newRoot == DataTypeRoot.FLOAT
                     || newRoot == DataTypeRoot.DOUBLE || newRoot == DataTypeRoot.DECIMAL);
         }
         if (oldRoot == DataTypeRoot.FLOAT && newRoot == DataTypeRoot.DOUBLE) {

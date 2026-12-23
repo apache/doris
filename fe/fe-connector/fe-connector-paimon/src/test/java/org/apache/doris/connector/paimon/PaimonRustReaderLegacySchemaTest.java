@@ -61,7 +61,7 @@ public class PaimonRustReaderLegacySchemaTest {
             write.write(GenericRow.of(7));
             commit.commit(write.prepareCommit());
         }
-        assertReadable(table, true);
+        assertReadable(table);
         // Exercise both the current descriptor and the on-disk schema reopened after evolution.
         java.nio.file.Path schemaFile = directory.resolve("schema/schema-0");
         // Fixture I/O must also work with the FE test compilation target of Java 8.
@@ -71,24 +71,20 @@ public class PaimonRustReaderLegacySchemaTest {
         Files.write(schemaFile, legacy.getBytes(StandardCharsets.UTF_8));
         table = FileStoreTableFactory.create(fileIO, location);
         Assertions.assertEquals(1, table.schema().version());
-        assertReadable(table, false);
+        assertReadable(table);
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.addColumn("extra", DataTypes.STRING())));
         table = FileStoreTableFactory.create(fileIO, location);
         Assertions.assertTrue(table.schema().version() > 0);
-        assertReadable(table, false);
+        assertReadable(table);
     }
 
-    private static void assertReadable(FileStoreTable table, boolean legacyBackendExpected) throws Exception {
+    private static void assertReadable(FileStoreTable table) throws Exception {
         List<Split> splits = table.newScan().plan().splits();
         Assertions.assertFalse(splits.isEmpty());
-        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList(), true);
-        PaimonRustReaderCapabilities legacy = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList(), false);
+        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
         List<Integer> actual = new ArrayList<>();
         for (Split split : splits) {
-            Assertions.assertEquals(legacyBackendExpected, legacy.canRead((DataSplit) split));
             Assertions.assertTrue(capabilities.canRead((DataSplit) split));
             try (RecordReader<InternalRow> reader = table.newRead().createReader(split)) {
                 reader.forEachRemaining(row -> actual.add(row.getInt(0)));

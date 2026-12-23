@@ -327,7 +327,7 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
-    public void testMergeAdmissionAcrossCommitsAndBackendVersions() throws Exception {
+    public void testMergeAdmissionAcrossCommits() throws Exception {
         FileStoreTable table = table(DataTypes.INT(), aggregate("sum"));
         for (int version = 1; version <= 5; ++version) {
             commit(table, GenericRow.of(1, 1));
@@ -335,8 +335,6 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(1, splits.size());
             DataSplit split = (DataSplit) splits.get(0);
             Assertions.assertEquals(version, split.dataFiles().size());
-            Assertions.assertFalse(new PaimonRustReaderCapabilities(table, Collections.emptyList(), false)
-                    .canRead(split));
             assertRead(table, version <= 4, row -> row.getInt(1), Collections.singletonList(version));
         }
     }
@@ -350,7 +348,7 @@ public class PaimonRustReaderCompatibilityTest {
         }
         commit(table, rows);
         commit(table, rows);
-        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table, Collections.emptyList(), true);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
         for (int count = 1024; count <= 1025; ++count) {
             List<Split> splits = table.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(1, splits.size());
@@ -361,6 +359,22 @@ public class PaimonRustReaderCompatibilityTest {
                 commit(table, GenericRow.of(1, 7));
             }
         }
+    }
+
+    @Test
+    public void testStoredBytesAccumulateAcrossSmallRowCounts() throws Exception {
+        FileStoreTable table = table(DataTypes.STRING(), ImmutableMap.of("file.compression", "uncompressed"));
+        for (String value : Arrays.asList("x", "y")) {
+            String payload = String.join("", Collections.nCopies(600000, value));
+            commit(table, GenericRow.of(1, BinaryString.fromString(payload)));
+        }
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        DataSplit split = (DataSplit) splits.get(0);
+        Assertions.assertEquals(2, split.dataFiles().size());
+        split.dataFiles().forEach(file -> Assertions.assertTrue(file.fileSize() < 1024 * 1024));
+        Assertions.assertTrue(split.dataFiles().stream().mapToLong(file -> file.fileSize()).sum() > 1024 * 1024);
+        Assertions.assertFalse(new PaimonRustReaderCapabilities(table).canRead(split));
     }
 
     @Test
@@ -528,8 +542,7 @@ public class PaimonRustReaderCompatibilityTest {
         ReadBuilder builder = table.newReadBuilder();
         List<Split> splits = builder.newScan().plan().splits();
         Assertions.assertFalse(splits.isEmpty(), "Persisted files must reach scan planning");
-        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table,
-                Collections.emptyList(), true);
+        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
         List<T> actual = new ArrayList<>();
         for (Split split : splits) {
             Assertions.assertEquals(rustExpected, capabilities.canRead((DataSplit) split),

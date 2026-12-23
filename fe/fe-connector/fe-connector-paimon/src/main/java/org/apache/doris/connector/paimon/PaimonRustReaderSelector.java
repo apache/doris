@@ -18,7 +18,6 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.paimon.CoreOptions;
@@ -36,7 +35,6 @@ import org.apache.paimon.types.RowType;
 
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -49,19 +47,6 @@ import java.util.Set;
  */
 final class PaimonRustReaderSelector {
     static final String BACKEND_CAPABILITY = "paimon-rust-reader";
-    static final String EXTENDED_CAPABILITY = "paimon-rust-reader-v2";
-
-    enum Version {
-        NONE, BASIC, EXTENDED;
-
-        static Version from(Set<String> capabilities) {
-            if (!capabilities.contains(BACKEND_CAPABILITY)) {
-                return NONE;
-            }
-            return capabilities.contains(EXTENDED_CAPABILITY) ? EXTENDED : BASIC;
-        }
-    }
-
     private static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
     private static final String FORCE_JNI_SCANNER = "force_jni_scanner";
     private static final String DELETION_VECTORS_MERGE_ON_READ = "deletion-vectors.merge-on-read";
@@ -80,8 +65,8 @@ final class PaimonRustReaderSelector {
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
-    PaimonRustReaderSelector(ConnectorSession session, Version version,
-            FileStoreTable table, List<ConnectorColumnHandle> columns,
+    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
+            FileStoreTable table,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
         this.table = table;
@@ -111,7 +96,7 @@ final class PaimonRustReaderSelector {
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode);
 
         scanCompatible = enabled && !forceJniScanner
-                && version != Version.NONE
+                && backendsSupportRust
                 && !usesFallbackRead && !incrementalRead && !projectedVariant
                 && !options.queryAuthEnabled() && !restTokenTable
                 && !(partialUpdateOrAggregateWithDeletionVectors && deletionVectorsMergeOnRead)
@@ -121,7 +106,7 @@ final class PaimonRustReaderSelector {
                 && (!isHdfsLocationScheme(location)
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
-        capabilities = new PaimonRustReaderCapabilities(table, columns, version == Version.EXTENDED);
+        capabilities = new PaimonRustReaderCapabilities(table);
     }
 
     boolean canPlanVectorSearch() {

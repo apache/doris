@@ -197,6 +197,38 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         3.times { check(nestedQuery, [[1,66,22,33,11],[2,null,null,null,null]], true) }
         check(nestedQuery, [[1,66,22,33,11],[2,null,null,null,null]], false, true)
 
+        // An omitted sibling can still be needed for a filter. Compare both pruning modes.
+        [false, true].each { prune ->
+            sql "set enable_prune_nested_column=${prune}"
+            check("""select struct_element(v,'b'),struct_element(arr[1],'b')
+                    from nested_values where struct_element(v,'a')=11""", [[22,44]], true)
+            check("select id from nested_values where struct_element(m[1],'b') is null", [[2]], true)
+        }
+
+        // A filter on stale values must not resurrect an older version of the same key.
+        createPk("sequence_values", "v INT, seq INT", ", 'sequence.field'='seq'")
+        sql "INSERT INTO sequence_values VALUES (1,10,1), (2,40,4)"
+        sql "INSERT INTO sequence_values VALUES (1,20,2), (2,30,3)"
+        check("select id,v from sequence_values order by id", [[1,20],[2,40]], true)
+        check("select id from sequence_values where v in (10,30)", [], true)
+        check("select id from sequence_values where v=40", [[2]], true)
+
+        createPk("patch_values", "a INT, b INT", ", 'merge-engine'='partial-update'")
+        sql "INSERT INTO patch_values VALUES (1,11,NULL), (2,NULL,22)"
+        sql "INSERT INTO patch_values VALUES (1,NULL,33), (2,44,NULL)"
+        check("select id,a,b from patch_values order by id", [[1,11,33],[2,44,22]], true)
+        check("select b from patch_values where a=11", [[33]], true)
+
+        // Aggregation and filtering must run in this order even if the key is not projected.
+        createPk("mixed_aggregates", "lo INT, hi INT, total BIGINT, flags BOOLEAN, any_flag BOOLEAN",
+                ", 'merge-engine'='aggregation', 'fields.lo.aggregate-function'='min', " +
+                "'fields.hi.aggregate-function'='max', 'fields.total.aggregate-function'='sum', " +
+                "'fields.flags.aggregate-function'='bool_and', 'fields.any_flag.aggregate-function'='bool_or'")
+        sql "INSERT INTO mixed_aggregates VALUES (1,7,8,11,true,false)"
+        sql "INSERT INTO mixed_aggregates VALUES (1,5,6,22,false,true)"
+        check("""select lo,hi,cast(flags as int),cast(any_flag as int)
+                from mixed_aggregates where total=33""", [[5,8,0,1]], true)
+
         createPk("narrow_values", "v BIGINT NULL", "")
         sql "INSERT INTO narrow_values VALUES (1,383), (2,-129), (3,NULL)"
         check("select id,v from narrow_values order by id", [[1,383],[2,-129],[3,null]], true)
@@ -300,6 +332,21 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             sql "INSERT INTO merge_limit VALUES (1,1)"
             check("select v from merge_limit", [[n]], n <= 4)
         }
+
+        // The budget counts input rows across files, including overwritten keys.
+        [512, 513].each { second ->
+            def name = "merge_rows_${second}"
+            createPk(name, "v INT", "")
+            sql "INSERT INTO ${name} SELECT number, 1 FROM numbers('number'='512')"
+            sql "INSERT INTO ${name} SELECT number, 2 FROM numbers('number'='${second}')"
+            check("select count(*),sum(v) from ${name} where v>0", [[second,2*second]], second == 512)
+        }
+        // Two uncompressed values cross the stored-byte budget while the row count stays small.
+        createPk("merge_bytes", "v STRING", ", 'file.compression'='uncompressed'")
+        ["x","y"].each { value ->
+            sql "INSERT INTO merge_bytes SELECT 1, repeat('${value}',600000)"
+        }
+        check("select length(v),left(v,1) from merge_bytes", [[600000,"y"]], false)
 
         createPk("insert_only_runs", "v STRING", ", 'read.batch-size'='1'")
         3.times { run ->

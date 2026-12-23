@@ -2116,11 +2116,6 @@ public class PaimonScanPlanProviderTest {
                             .backendCapabilities(Collections.singleton(
                                     PaimonRustReaderSelector.BACKEND_CAPABILITY))
                             .build());
-            List<ConnectorScanRange> upgraded = provider.planScan(session,
-                    ConnectorScanRequest.builder(latest, Collections.singletonList(fullColumn))
-                            .backendCapabilities(new HashSet<>(Arrays.asList(
-                                    PaimonRustReaderSelector.BACKEND_CAPABILITY,
-                                    PaimonRustReaderSelector.EXTENDED_CAPABILITY))).build());
             List<ConnectorScanRange> aggregated = provider.planScan(session,
                     scanOf(latest).aggregatePushdown(true).build());
             List<ConnectorScanRange> limited = provider.planScan(session, scanOf(latest).limit(1).build());
@@ -2134,8 +2129,7 @@ public class PaimonScanPlanProviderTest {
                     scanOf(latest).build());
 
             List<List<ConnectorScanRange>> plans = Arrays.asList(plain, atS1, atS2, delta, filtered, otherFilter,
-                    projected, nestedProjected, rustBackendProjected, upgraded, aggregated, limited, count,
-                    onBranch, otherCatalog);
+                    projected, nestedProjected, rustBackendProjected, aggregated, limited, count, onBranch, otherCatalog);
             Set<List<ConnectorScanRange>> distinct = Collections.newSetFromMap(new IdentityHashMap<>());
             distinct.addAll(plans);
             Assertions.assertEquals(plans.size(), distinct.size(),
@@ -2217,6 +2211,48 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertNotSame(first, second);
             Assertions.assertFalse(scope.contains(PaimonScanPlanProvider.SCAN_REUSE_NAMESPACE + ":0:q"),
                     "a system table must not be planned through the statement reuse memo");
+        }
+    }
+
+    @Test
+    public void prunedSecondStructFieldCanUseRust(
+            @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "rust_nested");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("v", DataTypes.ROW(DataTypes.FIELD(1, "a", DataTypes.INT()),
+                            DataTypes.FIELD(2, "b", DataTypes.INT())))
+                    .option("bucket", "-1")
+                    .option("file.format", "parquet")
+                    .build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(GenericRow.of(11, 22)));
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "rust_nested", Collections.emptyList(), Collections.emptyList());
+            List<ConnectorColumnHandle> columns = Collections.singletonList(
+                    new PaimonColumnHandle("v", 0).withProjectedFieldIds(Collections.singleton(2)));
+
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, columns)
+                    .backendCapabilities(Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .build();
+            Map<String, String> properties = new HashMap<>();
+            properties.put("enable_paimon_rust_reader", "true");
+            for (boolean forceJni : Arrays.asList(false, true)) {
+                properties.put("force_jni_scanner", Boolean.toString(forceJni));
+                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(properties), request);
+                Assertions.assertFalse(ranges.isEmpty());
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(!forceJni, "PAIMON_RUST".equals(
+                            range.getProperties().get("paimon.reader_type")));
+                }
+            }
         }
     }
 

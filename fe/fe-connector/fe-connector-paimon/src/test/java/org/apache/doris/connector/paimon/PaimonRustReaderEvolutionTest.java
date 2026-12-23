@@ -205,8 +205,7 @@ public class PaimonRustReaderEvolutionTest {
         DataSplit split = DataSplit.builder().withPartition(BinaryRow.EMPTY_ROW).withBucket(0)
                 .withBucketPath("file:///warehouse/table/bucket-0")
                 .withDataFiles(Collections.singletonList(file)).build();
-        return new PaimonRustReaderCapabilities(table,
-                Collections.emptyList(), true).canRead(split);
+        return new PaimonRustReaderCapabilities(table).canRead(split);
     }
 
     private TableSchema schema(long id, DataType valueType) {
