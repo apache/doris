@@ -45,8 +45,10 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
@@ -72,6 +74,7 @@ import org.apache.doris.nereids.types.GeographyType;
 import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
@@ -905,6 +908,22 @@ public class RuntimeFilterTest extends SSBTestBase {
         List<RuntimeFilter> filters = getRuntimeFilters(sql).get();
         Assertions.assertEquals(0, filters.size(),
                 "substring() on varchar should not generate scan-level RF");
+    }
+
+    @Test
+    public void testJoinFilterStopsAtNondeterministicAliasAboveAggregate() {
+        PhysicalPlan grouped = planAfterPostProcess(
+                "SELECT lo_custkey, count(*) FROM lineorder GROUP BY lo_custkey");
+        Alias alias = new Alias(new Cast(new AIFilter(new StringLiteral("resource"),
+                new Cast(grouped.getOutput().get(0), StringType.INSTANCE)), IntegerType.INSTANCE), "p");
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(alias), null, grouped);
+        RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                RuntimeFilterId.createGenerator());
+        PushDownContext pushDown = PushDownContext.createPushDownContext(context, newHashJoinBuilder(false),
+                new SlotReference("source_key", IntegerType.INSTANCE), alias.toSlot(), TRuntimeFilterType.IN,
+                false, 1, 0);
+        Assertions.assertFalse(new RuntimeFilterPushDownVisitor().pushDown(project, pushDown));
+        Assertions.assertTrue(context.getNereidsRuntimeFilter().isEmpty());
     }
 
     @Test
