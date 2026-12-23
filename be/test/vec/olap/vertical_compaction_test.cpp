@@ -26,6 +26,7 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <iostream>
@@ -375,6 +376,75 @@ private:
     string absolute_dir;
     DataDir* _data_dir = nullptr;
 };
+
+TEST(VerticalMaskMergeIteratorTest, SplitStringRuns) {
+    class StringInput final : public RowwiseIterator {
+    public:
+        StringInput(const Schema& schema, std::vector<const char*> values)
+                : _schema(schema), _values(std::move(values)) {}
+
+        Status init(const StorageReadOptions&) override { return Status::OK(); }
+        [[nodiscard]] const Schema& schema() const override { return _schema; }
+
+        Status next_batch(Block* block) override {
+            if (_values.empty()) {
+                return Status::EndOfFile("end of input");
+            }
+            auto ids = block->get_by_position(0).column->assume_mutable();
+            auto strings = block->get_by_position(1).column->assume_mutable();
+            for (const char* value : _values) {
+                ids->insert_data(value ? value : "-", 1);
+                strings->insert_data(value, value ? strlen(value) : 0);
+            }
+            _values.clear();
+            return Status::OK();
+        }
+
+    private:
+        const Schema& _schema;
+        std::vector<const char*> _values;
+    };
+
+    const auto agg = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
+    Schema schema({TabletColumn(agg, FieldType::OLAP_FIELD_TYPE_STRING, false),
+                   TabletColumn(agg, FieldType::OLAP_FIELD_TYPE_STRING, true)},
+                  0);
+    std::vector<RowwiseIteratorUPtr> inputs;
+    inputs.push_back(
+            std::make_unique<StringInput>(schema, std::vector<const char*> {"aaa", "bb", nullptr}));
+    inputs.push_back(
+            std::make_unique<StringInput>(schema, std::vector<const char*> {"ddd", "eeee"}));
+    RowSourcesBuffer sources(1, "", ReaderType::READER_BASE_COMPACTION);
+    ASSERT_TRUE(sources.append({0, 1, 0, 0, 1}).ok());
+    ASSERT_TRUE(sources.flush().ok());
+    ASSERT_TRUE(sources.seek_to_begin().ok());
+    VerticalMaskMergeIterator iter(std::move(inputs), 2, &sources);
+    ASSERT_TRUE(iter.init(StorageReadOptions()).ok());
+    Block block;
+    for (auto* field : schema.columns()) {
+        auto type = Schema::get_data_type_ptr(*field);
+        block.insert({type->create_column(), type, field->name()});
+    }
+
+    // Use a six-byte limit so the first two runs fit exactly. The next two-row run
+    // must be deferred intact, including its first column, which still has room.
+    ASSERT_TRUE(iter._next_batch(&block, 6).ok());
+    ASSERT_EQ(2, block.rows());
+    EXPECT_EQ("a", block.get_by_position(0).column->get_data_at(0).to_string());
+    EXPECT_EQ("d", block.get_by_position(0).column->get_data_at(1).to_string());
+    EXPECT_EQ("aaa", block.get_by_position(1).column->get_data_at(0).to_string());
+    EXPECT_EQ("ddd", block.get_by_position(1).column->get_data_at(1).to_string());
+
+    block.clear_column_data();
+    ASSERT_TRUE(iter._next_batch(&block, 6).is<END_OF_FILE>());
+    ASSERT_EQ(3, block.rows());
+    EXPECT_EQ("b", block.get_by_position(0).column->get_data_at(0).to_string());
+    EXPECT_EQ("-", block.get_by_position(0).column->get_data_at(1).to_string());
+    EXPECT_EQ("e", block.get_by_position(0).column->get_data_at(2).to_string());
+    EXPECT_EQ("bb", block.get_by_position(1).column->get_data_at(0).to_string());
+    EXPECT_TRUE(block.get_by_position(1).column->is_null_at(1));
+    EXPECT_EQ("eeee", block.get_by_position(1).column->get_data_at(2).to_string());
+}
 
 TEST_F(VerticalCompactionTest, TestRowSourcesBuffer) {
     RowSourcesBuffer buffer(100, absolute_dir, ReaderType::READER_CUMULATIVE_COMPACTION);

@@ -21,6 +21,7 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <stdlib.h>
 
+#include <limits>
 #include <ostream>
 
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
@@ -30,6 +31,9 @@
 #include "olap/field.h"
 #include "olap/olap_common.h"
 #include "vec/columns/column.h"
+#include "vec/columns/column_nullable.h"
+#include "vec/columns/column_string.h"
+#include "vec/common/assert_cast.h"
 #include "vec/common/string_ref.h"
 #include "vec/core/column_with_type_and_name.h"
 #include "vec/core/types.h"
@@ -275,6 +279,26 @@ bool VerticalMergeIteratorContext::compare(const VerticalMergeIteratorContext& r
     auto result = (col_cmp_res == 0) ? (_order < rhs.order()) : (col_cmp_res < 0);
     result ? set_is_same(true) : rhs.set_is_same(true);
     return result;
+}
+
+bool VerticalMergeIteratorContext::would_overflow_string(const Block& dst,
+                                                         const std::vector<size_t>& string_columns,
+                                                         size_t count, size_t max_bytes) const {
+    const auto string_column = [](const IColumn& column) -> const ColumnString& {
+        return assert_cast<const ColumnString&>(
+                column.is_nullable()
+                        ? assert_cast<const ColumnNullable&>(column).get_nested_column()
+                        : column);
+    };
+    for (size_t i : string_columns) {
+        const auto& column = *dst.get_by_position(i).column;
+        const auto& offsets = string_column(*_block->get_by_position(i).column).get_offsets();
+        const size_t bytes = offsets[_index_in_block + count - 1] - offsets[_index_in_block - 1];
+        if (UNLIKELY(string_column(column).get_chars().size() + bytes > max_bytes)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Status VerticalMergeIteratorContext::copy_rows(Block* block, size_t count) {
@@ -713,7 +737,18 @@ Status VerticalMaskMergeIterator::unique_key_next_row(vectorized::IteratorRowRef
 }
 
 Status VerticalMaskMergeIterator::next_batch(Block* block) {
+    return _next_batch(block, std::numeric_limits<IColumn::Offset>::max());
+}
+
+Status VerticalMaskMergeIterator::_next_batch(Block* block, size_t max_string_bytes) {
     DCHECK(_row_sources_buf);
+    // Identify string columns once per block, even when sources alternate on every row.
+    _string_columns.clear();
+    for (size_t i = 0; i < _ori_return_cols; ++i) {
+        if (block->get_by_position(i).column->is_column_string()) {
+            _string_columns.push_back(i);
+        }
+    }
     size_t rows = 0;
     auto st = _row_sources_buf->has_remaining();
     while (rows < _block_row_max && st.ok()) {
@@ -730,6 +765,13 @@ Status VerticalMaskMergeIterator::next_batch(Block* block) {
         // find max same source count in cur ctx
         size_t limit = std::min(ctx->remain_rows(), _block_row_max - rows);
         auto same_source_cnt = _row_sources_buf->same_source_count(order, limit);
+        // A run from a single input block always fits an empty output block. Leave both
+        // cursors on this run if appending it would overflow a string column.
+        if (rows > 0 && !_string_columns.empty() &&
+            ctx->would_overflow_string(*block, _string_columns, same_source_cnt,
+                                       max_string_bytes)) {
+            return Status::OK();
+        }
         _row_sources_buf->advance(same_source_cnt);
         // copy rows to block
         RETURN_IF_ERROR(ctx->copy_rows(block, same_source_cnt));
