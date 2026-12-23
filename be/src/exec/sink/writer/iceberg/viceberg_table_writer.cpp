@@ -28,10 +28,12 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
 #include "exec/sink/writer/iceberg/iceberg_write_validator.h"
@@ -44,6 +46,7 @@
 #include "format/table/iceberg/schema_parser.h"
 #include "io/fs/file_system.h"
 #include "runtime/runtime_state.h"
+#include "util/hash_util.hpp"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -430,6 +433,45 @@ Status VIcebergTableWriter::_process_row_lineage_columns(Block& block) {
     return Status::OK();
 }
 
+namespace {
+
+// The transformed block owns the data and null maps for the duration of dispatch.
+struct PartitionRouteField {
+    const IColumn* values;
+    const UInt8* nulls;
+
+    std::optional<StringRef> value_at(size_t row) const {
+        if (nulls && nulls[row]) {
+            return std::nullopt;
+        }
+        return values->get_data_at(row);
+    }
+};
+
+// Store only the first row number of each tuple. Check the full tuple on hash collisions,
+// including NULLs and field boundaries (e.g. ("a", "bc") and ("ab", "c")).
+auto make_partition_routes(const DorisVector<PartitionRouteField>& keys) {
+    auto hash = [&keys](size_t row) {
+        size_t seed = 0;
+        for (const auto& field : keys) {
+            HashUtil::hash_combine(seed, field.value_at(row));
+        }
+        return seed;
+    };
+    auto equal = [&keys](size_t lhs, size_t rhs) {
+        for (const auto& field : keys) {
+            if (field.value_at(lhs) != field.value_at(rhs)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    return flat_hash_map<size_t, IColumn::Permutation*, decltype(hash), decltype(equal)>(0, hash,
+                                                                                         equal);
+}
+
+} // namespace
+
 Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     RETURN_IF_ERROR(_process_row_lineage_columns(output_block));
     RETURN_IF_ERROR(iceberg::validate_write_block(*_schema, output_block));
@@ -529,7 +571,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     }
 
     // Case 3: Partitioned table - handle multiple partitions
-    {
+    try {
         Block transformed_block;
         SCOPED_RAW_TIMER(&_partition_writers_dispatch_ns);
         transformed_block.reserve(_iceberg_partition_columns.size());
@@ -575,33 +617,56 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                                                                                      0));
             }
         }
-        for (int i = 0; i < output_block.rows(); ++i) {
-            std::optional<IcebergPartitionData> partition_data;
-            try {
-                partition_data = _get_partition_data(&transformed_block, i);
-            } catch (doris::Exception& e) {
-                return e.to_status();
+        DorisVector<PartitionRouteField> fields;
+        fields.reserve(transformed_block.columns());
+        for (size_t i = 0; i < transformed_block.columns(); ++i) {
+            // Static and void fields stay in the partition metadata but cannot distinguish rows.
+            const auto* column = transformed_block.get_by_position(i).column.get();
+            if (_iceberg_partition_columns[i].source_idx() < 0 || is_column_const(*column)) {
+                continue;
             }
-            std::string partition_name;
-            try {
-                partition_name = _partition_to_writer_key(partition_data.value());
-            } catch (doris::Exception& e) {
-                return e.to_status();
+            if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+                fields.push_back(
+                        {&nullable->get_nested_column(), nullable->get_null_map_data().data()});
+            } else {
+                fields.push_back({column, nullptr});
             }
+        }
+
+        // Keep the direct integer lookup for common transforms such as month and bucket.
+        const auto* keys =
+                fields.size() == 1 ? check_and_get_column<ColumnInt32>(fields[0].values) : nullptr;
+        // A pending list stays in writer_positions through dispatch, including across rehashes.
+        // A miss must still use the canonical writer key: different bit patterns can name the
+        // same partition (e.g. NaNs), and the first row must check limits and rollover.
+        flat_hash_map<std::optional<Int32>, IColumn::Permutation*> int_routes;
+        auto routes = make_partition_routes(fields);
+        const auto capacity = std::min(output_block.rows(), _partitions_to_writers.size());
+        if (keys) {
+            int_routes.reserve(capacity);
+        } else {
+            routes.reserve(capacity);
+        }
+        auto route_at = [&](size_t row) -> IColumn::Permutation*& {
+            if (!keys) {
+                return routes[row];
+            }
+            if (fields[0].nulls && fields[0].nulls[row]) {
+                return int_routes[std::nullopt];
+            }
+            return int_routes[keys->get_data()[row]];
+        };
+        auto resolve_route = [&](int i, IColumn::Permutation*& positions) -> Status {
+            const auto partition_name =
+                    _partition_to_writer_key(_get_partition_data(&transformed_block, i));
             auto create_and_open_writer =
-                    [&](const std::string& partition_name, int position,
-                        const std::string* file_name, int file_name_index,
-                        std::shared_ptr<IPartitionWriterBase>& writer_ptr) -> Status {
-                try {
-                    auto writer = _create_partition_writer(&transformed_block, position, file_name,
-                                                           file_name_index);
-                    RETURN_IF_ERROR(writer->open(_state, _operator_profile, _row_desc));
-                    _partitions_to_writers.insert({partition_name, writer});
-                    _publish_active_writers();
-                    writer_ptr = writer;
-                } catch (doris::Exception& e) {
-                    return e.to_status();
-                }
+                    [&](const std::string* file_name, int file_name_index,
+                        std::shared_ptr<IPartitionWriterBase>& writer) -> Status {
+                writer =
+                        _create_partition_writer(&transformed_block, i, file_name, file_name_index);
+                RETURN_IF_ERROR(writer->open(_state, _operator_profile, _row_desc));
+                _partitions_to_writers.emplace(partition_name, writer);
+                _publish_active_writers();
                 return Status::OK();
             };
 
@@ -620,7 +685,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                             _partitions_to_writers.size(), _partitions_to_writers.size() + 1,
                             config::table_sink_partition_write_max_partition_nums_per_writer);
                 }
-                RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
+                RETURN_IF_ERROR(create_and_open_writer(nullptr, 0, writer));
             } else {
                 // Keep writers with pending rows open until the write loop below, even if
                 // the file header alone exceeds the target during dispatch.
@@ -634,20 +699,32 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                     }
                     _partitions_to_writers.erase(writer_iter);
                     _publish_active_writers();
-                    RETURN_IF_ERROR(create_and_open_writer(partition_name, i, &file_name,
-                                                           file_name_index + 1, writer));
+                    RETURN_IF_ERROR(
+                            create_and_open_writer(&file_name, file_name_index + 1, writer));
                 } else {
                     writer = writer_iter->second;
                 }
             }
-            auto writer_pos_iter = writer_positions.find(writer);
-            if (writer_pos_iter == writer_positions.end()) {
-                IColumn::Permutation rows {static_cast<size_t>(i)};
-                writer_positions.insert({writer, std::move(rows)});
-            } else {
-                writer_pos_iter->second.push_back(static_cast<size_t>(i));
+            // Construct the first row in place to avoid a 4 KiB allocation for a short list.
+            auto [it, inserted] = writer_positions.try_emplace(writer, 1, static_cast<size_t>(i));
+            positions = &it->second;
+            if (!inserted) {
+                // A different route can resolve to the same writer.
+                positions->push_back(i);
             }
+            return Status::OK();
+        };
+
+        for (int i = 0; i < output_block.rows(); ++i) {
+            auto& positions = route_at(i);
+            if (!positions) {
+                RETURN_IF_ERROR(resolve_route(i, positions));
+                continue;
+            }
+            positions->push_back(i);
         }
+    } catch (const doris::Exception& e) {
+        return e.to_status();
     }
     SCOPED_RAW_TIMER(&_partition_writers_write_ns);
     output_block.erase(_non_write_columns_indices);
