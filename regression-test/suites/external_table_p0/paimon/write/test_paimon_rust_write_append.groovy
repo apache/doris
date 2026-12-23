@@ -129,7 +129,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             UNION ALL SELECT 2, NULL, NULL, NULL"""
         checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
         // Compare each commit with the rows supplied to the writer, including null containers.
-        def nestedProjection = "id, struct_element(items[1],'a'), struct_element(items[1],'b'), attrs['key']"
+        // A missing child reads as NULL for both null and empty containers. Check the containers too.
+        def nestedProjection = """id, items IS NULL, attrs IS NULL,
+                struct_element(items[1],'a'), struct_element(items[1],'b'), attrs['key']"""
         def batches = []
         3.times { n ->
             def batch = """SELECT ${n} AS id, array(named_struct('a',${n},'b','item')) AS items,
@@ -145,7 +147,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         assertEquals(nestedRows.findAll { it[0] in [1, 11] },
                 sql("SELECT ${nestedProjection} FROM t_nested WHERE id IN (1,11) ORDER BY id"))
         assertSparkDorisResultEquals(
-                spark_paimon("""SELECT id, get(items, 0).a, get(items, 0).b, attrs['key']
+                spark_paimon("""SELECT id, items IS NULL, attrs IS NULL,
+                        get(items, 0).a, get(items, 0).b, attrs['key']
                         FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), nestedRows)
         // Fail before commit and then replace the same nested table with empty and nullable children.
         def nestedSnapshots = sql("SELECT COUNT(*) FROM t_nested\$snapshots")
