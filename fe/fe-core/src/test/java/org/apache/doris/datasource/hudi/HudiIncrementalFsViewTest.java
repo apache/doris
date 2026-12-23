@@ -89,14 +89,19 @@ public class HudiIncrementalFsViewTest {
 
     // Write real timeline metadata. The view only needs file names and lengths, not Parquet contents.
     private void addFile(HoodieCommitMetadata metadata, String id, String name) throws Exception {
-        String path = PARTITION + "/" + name;
+        addFile(metadata, PARTITION, id, name);
+    }
+
+    private void addFile(HoodieCommitMetadata metadata, String partition, String id, String name) throws Exception {
+        Files.createDirectories(root.resolve(partition));
+        String path = partition + "/" + name;
         Files.write(root.resolve(path), new byte[] {1});
         HoodieWriteStat stat = new HoodieWriteStat();
         stat.setPath(path);
-        stat.setPartitionPath(PARTITION);
+        stat.setPartitionPath(partition);
         stat.setFileId(id);
         stat.setFileSizeInBytes(1L);
-        metadata.addWriteStat(PARTITION, stat);
+        metadata.addWriteStat(partition, stat);
     }
 
     private void commit(String action, String time, HoodieCommitMetadata metadata) {
@@ -179,6 +184,41 @@ public class HudiIncrementalFsViewTest {
             Mockito.verify(storage, Mockito.times(1)).listDirectEntries(
                     Mockito.argThat((StoragePath path) -> PARTITION.equals(path.getName())),
                     Mockito.any(StoragePathFilter.class));
+        }
+    }
+
+    @Test
+    public void testDeltaSharesOneTimelineAcrossLoadedPartitions() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE);
+        HoodieStorage storage = Mockito.spy(client.getStorage());
+        HoodieTableMetaClient reader = Mockito.spy(client);
+        Mockito.doReturn(storage).when(reader).getStorage();
+        List<String> partitions = ImmutableList.of(PARTITION, "p=2", "p=3");
+        try (HoodieTableFileSystemView view = HudiExternalMetaCache.createFileSystemView(reader, true)) {
+            view.sync();
+            for (String partition : partitions) {
+                Files.createDirectories(root.resolve(partition));
+                view.getLatestBaseFiles(partition).count();
+            }
+            for (String time : ImmutableList.of(SECOND, "20260101120200000")) {
+                HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+                metadata.setOperationType(WriteOperationType.INSERT);
+                for (String partition : partitions) {
+                    String id = UUID.randomUUID() + "-0";
+                    addFile(metadata, partition, id, id + "_0-0-0_" + time + ".parquet");
+                }
+                commit(HoodieTimeline.COMMIT_ACTION, time, metadata);
+                view.sync();
+                HoodieTimeline shared = view.getAllFileGroups(PARTITION).findFirst().get().getTimeline();
+                Assert.assertEquals(time, shared.lastInstant().get().requestedTime());
+                for (String partition : partitions) {
+                    Assert.assertTrue(view.getLatestBaseFiles(partition).anyMatch(f -> time.equals(f.getCommitTime())));
+                    view.getAllFileGroups(partition).forEach(group -> Assert.assertSame(shared, group.getTimeline()));
+                    Mockito.verify(storage, Mockito.times(1)).listDirectEntries(
+                            Mockito.argThat((StoragePath path) -> partition.equals(path.getName())),
+                            Mockito.any(StoragePathFilter.class));
+                }
+            }
         }
     }
 

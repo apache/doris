@@ -37,7 +37,6 @@ import org.apache.doris.datasource.metacache.MetaCacheEntryInvalidation;
 
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.hadoop.hive.common.FileUtils;
-import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -45,10 +44,8 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
-import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
-import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -276,16 +273,7 @@ public class HudiExternalMetaCache extends AbstractExternalMetaCache {
         if (!incrementalSync) {
             return FileSystemViewManager.createInMemoryFileSystemView(ctx, tableMetaClient, metadataConfig);
         }
-        // Hudi 1.0.2's shortcut above always disables incremental sync.
-        FileSystemViewStorageConfig viewConfig = FileSystemViewStorageConfig.newBuilder()
-                .withIncrementalTimelineSync(incrementalSync)
-                .withStorageType(FileSystemViewStorageType.MEMORY)
-                .build();
-        FileSystemViewManager manager = FileSystemViewManager.createViewManager(ctx, metadataConfig,
-                viewConfig, HoodieCommonConfig.newBuilder().build(),
-                client -> HoodieTableMetadata.create(ctx, client.getStorage(), metadataConfig,
-                        client.getBasePath().toString()));
-        return (HoodieTableFileSystemView) manager.getFileSystemView(tableMetaClient);
+        return HudiIncrementalFileSystemView.create(ctx, tableMetaClient, metadataConfig);
     }
 
     private HoodieTableMetaClient createHoodieTableMetaClient(HudiMetaClientCacheKey key) {
