@@ -456,7 +456,7 @@ final class CdcClientWriteHarness implements AutoCloseable {
         return MAPPER.readValue(offsetStr, new TypeReference<List<Map<String, String>>>() {});
     }
 
-    private WriteRecordRequest buildRequest(Map<String, Object> meta) {
+    WriteRecordRequest buildRequest(Map<String, Object> meta) {
         WriteRecordRequest req = new WriteRecordRequest();
         req.setJobId(jobId);
         req.setDataSource(dataSource);

@@ -331,6 +331,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     private synchronized SplitReadResult prepareSnapshotSplits(
             List<MySqlSnapshotSplit> splits, JobBaseRecordRequest baseReq) throws Exception {
 
+        checkNotReleased();
         LOG.info("Preparing {} snapshot split(s) for reading", splits.size());
 
         // Cancel any active poll operations
@@ -429,6 +430,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     /** Prepare binlog split */
     private synchronized SplitReadResult prepareBinlogSplit(
             Map<String, Object> offsetMeta, JobBaseRecordRequest baseReq) throws Exception {
+        checkNotReleased();
         Tuple2<MySqlSplit, Boolean> splitFlag = createBinlogSplit(offsetMeta, baseReq);
         MySqlBinlogSplit newBinlogSplit = (MySqlBinlogSplit) splitFlag.f0;
 
@@ -499,6 +501,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             // Binlog split mode
             return pollRecordsFromBinlogReader();
         } else {
+            checkNotReleased();
             throw new RuntimeException("No active snapshot or binlog reader available");
         }
     }
@@ -940,8 +943,12 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                 ConfigUtil.resolveServerIdRange(
                         jobId, parallelism, cdcConfig.get(DataSourceConfigKeys.SERVER_ID));
         configFactory.serverId(serverIdRange.toString());
-        configFactory.serverTimeZone(
-                ConfigUtil.getTimeZoneFromProps(cu.getOriginalProperties()).toString());
+        String serverTimeZone =
+                ConfigUtil.getTimeZoneFromProps(cu.getOriginalProperties()).toString();
+        configFactory.serverTimeZone(serverTimeZone);
+        Properties dbzProps = ConfigUtil.getDefaultDebeziumProps();
+        dbzProps.setProperty("database.connectionTimeZone", serverTimeZone);
+        configFactory.debeziumProperties(dbzProps);
 
         boolean schemaChangeEnabled =
                 Boolean.parseBoolean(
@@ -1009,7 +1016,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         jdbcProperteis.putAll(cu.getOriginalProperties());
         configFactory.jdbcProperties(jdbcProperteis);
 
-        Properties dbzProps = ConfigUtil.getDefaultDebeziumProps();
         // Snapshot backfill also reads binlog, but must stop at the split's high watermark.
         if (isStreamingReader) {
             dbzProps.setProperty(
@@ -1067,7 +1073,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             dbzProps.setProperty("dorisYear.type", MySqlYearConverter.class.getName());
         }
 
-        configFactory.debeziumProperties(dbzProps);
         configFactory.heartbeatInterval(Duration.ofMillis(DEBEZIUM_HEARTBEAT_INTERVAL_MS));
 
         configFactory.splitSize(
@@ -1233,7 +1238,10 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
 
     @Override
     public FetchEndOffsetResult fetchEndOffset(FetchEndOffsetRequest request) {
-        MySqlSourceConfig sourceConfig = getSourceConfig(request);
+        // Use the default startup mode only for this lookup to avoid resolving a start position.
+        Map<String, String> config = new HashMap<>(request.getConfig());
+        config.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_INITIAL);
+        MySqlSourceConfig sourceConfig = generateMySqlConfig(config, request.getJobId(), 0);
         try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
             Map<String, String> endOffset = DebeziumUtils.currentBinlogOffset(jdbc).getOffset();
             long lagBytes;
@@ -1246,6 +1254,12 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                         request.getJobId(),
                         exception);
             }
+            LOG.info(
+                    "Fetched end offset for job {}, file={}, pos={}, lagBytes={}",
+                    request.getJobId(),
+                    endOffset.get(BinlogOffset.BINLOG_FILENAME_OFFSET_KEY),
+                    endOffset.get(BinlogOffset.BINLOG_POSITION_OFFSET_KEY),
+                    lagBytes);
             return new FetchEndOffsetResult(endOffset, lagBytes);
         } catch (SQLException exception) {
             throw new RuntimeException(exception);

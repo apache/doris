@@ -29,6 +29,7 @@ import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
@@ -42,6 +43,7 @@ import io.debezium.document.DocumentWriter;
 import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.Setter;
 import org.slf4j.Logger;
@@ -67,6 +69,10 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     protected Map<TableId, TableChanges.TableChange> tableSchemas;
     protected boolean schemaReportRequired;
 
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private volatile boolean released;
+
     private final Map<String, Class<?>> splitKeyClassCache = new ConcurrentHashMap<>();
 
     /** Keep the reader and deserializer on the same schema baseline. */
@@ -79,9 +85,23 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     public synchronized void release(JobBaseConfig jobConfig) {
         // Stop the engine but keep source-side state (e.g. the PG replication slot) for another
         // backend to take over.
+        released = true;
         LOG.info("Release source reader for job {}", jobConfig.getJobId());
         finishSplitRecords();
         shutdownSnapshotPollExecutor();
+    }
+
+    // Split startup checks this under the release monitor. Polling runs without that lock.
+    protected void checkNotReleased() {
+        if (released) {
+            throw new ReaderReleasedException();
+        }
+    }
+
+    public static final class ReaderReleasedException extends CancellationException {
+        private ReaderReleasedException() {
+            super("Source reader has been released");
+        }
     }
 
     /** Stop the snapshot-phase poll thread pool; called when this reader instance is discarded. */

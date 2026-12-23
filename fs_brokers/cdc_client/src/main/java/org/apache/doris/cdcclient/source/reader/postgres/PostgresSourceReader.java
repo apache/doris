@@ -494,6 +494,11 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
                         request.getJobId(),
                         exception);
             }
+            LOG.info(
+                    "Fetched end offset for job {}, lsn={}, lagBytes={}",
+                    request.getJobId(),
+                    lsn,
+                    lagBytes);
             return new FetchEndOffsetResult(endOffset, lagBytes);
         } catch (Exception exception) {
             throw new RuntimeException(exception);

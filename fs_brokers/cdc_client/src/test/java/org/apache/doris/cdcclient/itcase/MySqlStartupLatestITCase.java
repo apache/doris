@@ -21,8 +21,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.cdcclient.source.reader.mysql.MySqlSourceReader;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
+import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
+import org.apache.doris.job.cdc.request.WriteRecordRequest;
+import org.apache.doris.job.cdc.split.BinlogSplit;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -31,6 +35,8 @@ import org.apache.flink.cdc.connectors.mysql.debezium.task.context.StatefulTaskC
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -39,10 +45,15 @@ import org.testcontainers.utility.DockerImageName;
 import java.lang.reflect.Field;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -150,6 +161,131 @@ class MySqlStartupLatestITCase {
                     assertThat(row.get("city").asText()).isEqualTo("shanghai");
                 }
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void releaseDuringRebuildPreventsLateSplitStartup(boolean snapshot) throws Exception {
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness = latestHarness(mock).withBinlogOptions(4, 32, false)) {
+            Env env = Env.getCurrentEnv();
+            Map<String, Object> meta = snapshot
+                    ? Map.of("splits", List.of(Map.of("splitId", "t_user:0",
+                            "tableId", database + ".t_user", "splitKey", List.of("id"))))
+                    : Map.of("splitId", BinlogSplit.BINLOG_SPLIT_ID);
+            WriteRecordRequest request = harness.buildRequest(meta);
+            var previous = env.getReaderAndClaim(request, "previous");
+            request.setRebuildReader(true);
+            PipelineCoordinator coordinator = new PipelineCoordinator(1);
+            FutureTask<Void> write = new FutureTask<>(() -> {
+                coordinator.writeRecords(request);
+                return null;
+            });
+            MySqlSourceReader released;
+            // Pause after the replacement is claimed, while the writer is closing its predecessor.
+            synchronized (previous) {
+                new Thread(write).start();
+                await().atMost(Duration.ofSeconds(10)).until(() -> env.isOwner(jobId, request.getTaskId()));
+                released = (MySqlSourceReader) env.detachReaderIfOwner(jobId, request.getTaskId());
+                released.release(request);
+            }
+            try {
+                write.get(30, TimeUnit.SECONDS);
+                assertThat(released.getBinlogReader()).isNull();
+                assertThat(released.getSnapshotReaderContexts()).isEmpty();
+                assertThat(released.getSnapshotPollExecutor()).isNull();
+                assertThat(mock.committedOffset()).isNull();
+            } finally {
+                released.release(request);
+                coordinator.closeJobStreamLoad(jobId);
+            }
+
+            harness.enterBinlogFromStartupMode();
+            assertLiveReader(4, 32, false);
+            insert("INSERT INTO t_user VALUES (3,'carol')");
+            assertThat(ids(harness.continueBinlog(1, Duration.ofSeconds(30)))).containsExactly(3);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void releaseAfterSplitStartSkipsCommit(boolean afterFirstRow) throws Exception {
+        PipelineCoordinator coordinator = new PipelineCoordinator(1);
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness = latestHarness(mock).withBinlogOptions(4, 32, false)) {
+            WriteRecordRequest request = harness.buildRequest(Map.of());
+            request.setMaxInterval(60);
+            Map<String, String> start = new MySqlSourceReader()
+                    .fetchEndOffset(endOffsetRequest(request))
+                    .getEndOffset();
+            request.setMeta(Map.of("splitId", BinlogSplit.BINLOG_SPLIT_ID, "startingOffset", start));
+            insert("INSERT INTO t_user VALUES (3,'carol')");
+            FutureTask<Void> write = new FutureTask<>(() -> {
+                coordinator.writeRecords(request);
+                return null;
+            });
+            Thread writer = new Thread(write);
+            String taskId = request.getTaskId();
+            Env env = Env.getCurrentEnv();
+            if (afterFirstRow) {
+                writer.start();
+                await().atMost(Duration.ofSeconds(30))
+                        .until(() -> coordinator.getTaskStatus(taskId).getScannedRows() > 0);
+                env.detachReaderIfOwner(jobId, taskId).release(request);
+            } else {
+                // Hold the sink lock until the old writer is queued, then give the job to a successor.
+                synchronized (coordinator) {
+                    writer.start();
+                    await().atMost(Duration.ofSeconds(30)).until(() -> Arrays.stream(writer.getStackTrace())
+                            .anyMatch(frame -> frame.getMethodName().equals("getOrCreateBatchStreamLoad")));
+                    env.detachReaderIfOwner(jobId, taskId).release(request);
+                    env.getReaderAndClaim(request, "successor");
+                }
+            }
+            write.get(30, TimeUnit.SECONDS);
+            if (!afterFirstRow) {
+                assertThat(env.isOwner(jobId, "successor")).isTrue();
+                Field sinks = PipelineCoordinator.class.getDeclaredField("batchStreamLoadMap");
+                sinks.setAccessible(true);
+                assertThat((Map<?, ?>) sinks.get(coordinator)).isEmpty();
+            }
+            assertThat(coordinator.getTaskStatus(taskId).getScannedRows()).isEqualTo(-1);
+            assertThat(mock.committedOffset()).isNull();
+            assertThat(mock.loadedRecords()).isEmpty();
+        } finally {
+            coordinator.closeJobStreamLoad(jobId);
+        }
+    }
+
+    @Test
+    void fetchEndOffsetOpensOneConnectionRegardlessOfStartupMode() throws Exception {
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness = latestHarness(mock);
+                Connection observer = rootConnection(database);
+                Statement st = observer.createStatement()) {
+            WriteRecordRequest job = harness.buildRequest(Map.of());
+            MySqlSourceReader reader = new MySqlSourceReader();
+            for (String mode : List.of("latest", "earliest", "1700000000000", "initial")) {
+                job.getConfig().put(DataSourceConfigKeys.OFFSET, mode);
+                FetchEndOffsetRequest request = endOffsetRequest(job);
+                long before = connectionCount(st);
+                assertThat(reader.fetchEndOffset(request).getEndOffset()).containsKeys("file", "pos");
+                assertThat(connectionCount(st) - before).as("connections for %s", mode).isEqualTo(1);
+                assertThat(job.getConfig()).containsEntry(DataSourceConfigKeys.OFFSET, mode);
+            }
+        }
+    }
+
+    private FetchEndOffsetRequest endOffsetRequest(WriteRecordRequest job) {
+        return new FetchEndOffsetRequest(jobId, job.getDataSource(), job.getConfig(), null, null);
+    }
+
+    private static long connectionCount(Statement st) throws Exception {
+        // This class has a dedicated MySQL container. Reuse the observer across both samples.
+        try (ResultSet rs = st.executeQuery("SHOW GLOBAL STATUS LIKE 'Connections'")) {
+            assertThat(rs.next()).isTrue();
+            return rs.getLong(2);
         }
     }
 

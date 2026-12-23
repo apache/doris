@@ -276,6 +276,22 @@ public class MySqlSourceReaderTest {
     }
 
     @Test
+    void missingReaderWithoutReleaseIsStillAnError() {
+        MySqlSourceReader reader = new MySqlSourceReader();
+        RuntimeException error = assertThrows(RuntimeException.class, reader::pollRecords);
+        assertEquals("No active snapshot or binlog reader available", error.getMessage());
+    }
+
+    @Test
+    void legacyServerTimezoneUsesTheSameConnectionTimeZone() throws Exception {
+        MySqlSourceConfig config = sourceConfig("initial", Map.of(
+                DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost:3306/testdb?serverTimezone=Asia/Shanghai"));
+        assertEquals("Asia/Shanghai", config.getServerTimeZone());
+        assertEquals(config.getServerTimeZone(),
+                config.getDbzConfiguration().getString("database.connectionTimeZone"));
+    }
+
+    @Test
     void streamingReaderUsesDefaultBinlogSettings() throws Exception {
         var defaults = sourceConfig(new MySqlSourceReader(), "initial", Map.of(), false, true)
                 .getDbzConfiguration();

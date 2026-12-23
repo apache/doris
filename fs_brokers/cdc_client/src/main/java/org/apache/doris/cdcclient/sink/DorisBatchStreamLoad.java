@@ -383,6 +383,13 @@ public class DorisBatchStreamLoad implements Serializable {
                         }
                     }
                 } catch (Exception e) {
+                    if (e instanceof InterruptedException && !started.get()) {
+                        LOG.info(
+                                "LoadAsyncExecutor interrupted during shutdown for jobId {}",
+                                jobId);
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                     LOG.error("worker running error", e);
                     exception.set(e);
                     // clear queue to avoid writer thread blocking
