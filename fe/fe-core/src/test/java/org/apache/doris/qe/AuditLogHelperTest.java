@@ -22,6 +22,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
@@ -30,9 +31,12 @@ import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
 import com.google.common.base.Strings;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -170,11 +174,77 @@ public class AuditLogHelperTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "OK,  ,        false, true",
+            "EOF, ,        false, true",
+            "OK,  OK,      false, true",
+            "OK,  EOF,     false, true",
+            "OK,  ERR,     false, false",
+            "OK,  UNKNOWN, false, false",
+            "ERR, OK,      false, false",
+            "ERR, ,        false, false",
+            "OK,  ,        true,  false"
+    })
+    public void testInsertSelectAuditDigest(QueryState.MysqlStateType localState, String proxyStatus,
+            boolean internal, boolean expectDigest) {
+        ConnectContext ctx = Mockito.spy(createMockContext(false, internal));
+        Mockito.doReturn(System.currentTimeMillis() - Config.sql_digest_generation_threshold_ms - 1)
+                .when(ctx).getStartTime();
+        ctx.changeDefaultCatalog("internal");
+        ctx.setDatabase("db1");
+        try {
+            ctx.setThreadLocalInfo();
+            if (localState == QueryState.MysqlStateType.ERR) {
+                ctx.getState().setError("insert failed");
+            } else if (localState == QueryState.MysqlStateType.EOF) {
+                ctx.getState().setEof();
+            }
+            if (proxyStatus != null) {
+                StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+                Mockito.when(executor.getSummaryProfile()).thenReturn(Mockito.mock(SummaryProfile.class));
+                Mockito.when(executor.hasForwardedToMaster()).thenReturn(true);
+                Mockito.when(executor.getProxyStatus()).thenReturn(proxyStatus);
+                ctx.setExecutor(executor);
+            }
+            NereidsParser parser = new NereidsParser();
+            String select = "SELECT a FROM src WHERE b > 10";
+            String sql = "INSERT INTO dst " + select;
+            StatementBase parsed = parser.parseSQL(sql).get(0);
+            long queries = MetricRepo.COUNTER_QUERY_ALL.getValue();
+            AuditEvent event = auditAndCapture(ctx, sql, parsed);
+            Assertions.assertEquals(expectDigest ? DigestUtils.md5Hex(parser.parseSingle(select).toDigest()) : "",
+                    event.sqlDigest);
+            Assertions.assertFalse(event.isQuery);
+            Assertions.assertEquals("INSERT", event.stmtType);
+            Assertions.assertEquals(queries, MetricRepo.COUNTER_QUERY_ALL.getValue());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testFastInsertSelectHasNoDigest() {
+        ConnectContext ctx = Mockito.spy(createMockContext(false, false));
+        Mockito.doAnswer(invocation -> System.currentTimeMillis()).when(ctx).getStartTime();
+        try {
+            ctx.setThreadLocalInfo();
+            String sql = "INSERT INTO internal.mysql.dst SELECT 1";
+            StatementBase parsed = new NereidsParser().parseSQL(sql).get(0);
+            Assertions.assertTrue(auditAndCapture(ctx, sql, parsed).sqlDigest.isEmpty());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     // Runs logAuditLog for a statement and returns the event it submitted.
     private AuditEvent auditAndCapture(String stmt) {
         ConnectContext ctx = createMockContext(false, false);
         ctx.getState().setOk();
+        return auditAndCapture(ctx, stmt, null);
+    }
 
+    private AuditEvent auditAndCapture(ConnectContext ctx, String stmt, StatementBase parsed) {
         Env env = Mockito.mock(Env.class);
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
         CatalogIf catalog = Mockito.mock(CatalogIf.class);
@@ -186,7 +256,7 @@ public class AuditLogHelperTest {
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
 
-            AuditLogHelper.logAuditLog(ctx, stmt, null, null, true);
+            AuditLogHelper.logAuditLog(ctx, stmt, parsed, null, true);
 
             ArgumentCaptor<AuditEvent> captor = ArgumentCaptor.forClass(AuditEvent.class);
             Mockito.verify(statusMgr).submitFinishQueryToAudit(captor.capture());
