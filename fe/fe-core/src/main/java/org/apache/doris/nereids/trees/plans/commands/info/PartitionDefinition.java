@@ -107,6 +107,13 @@ public abstract class PartitionDefinition {
      */
     public void validate(Map<String, String> otherProperties) {
         try {
+            // The tde algorithm is a table level property, partitions always inherit it from the table.
+            // Check the partition's own properties before they are merged with the table properties.
+            if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM)) {
+                throw new AnalysisException("Property " + PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM
+                        + " cannot be specified for a partition, partitions always inherit the tde algorithm"
+                        + " of the table");
+            }
             if (PropertyAnalyzer.analyzeUniqueKeyMergeOnWrite(otherProperties)) {
                 String storagePolicy = PropertyAnalyzer.analyzeStoragePolicy(properties);
                 if (!storagePolicy.isEmpty()) {
@@ -137,6 +144,8 @@ public abstract class PartitionDefinition {
             if (this.properties != null) {
                 mergedMap.putAll(this.properties);
             }
+            // Do not turn an inherited table property into a partition override on revalidation.
+            mergedMap.remove(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM);
             this.properties = mergedMap;
 
             // analyze data property
