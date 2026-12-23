@@ -145,7 +145,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         assertEquals(nestedRows.findAll { it[0] in [1, 11] },
                 sql("SELECT ${nestedProjection} FROM t_nested WHERE id IN (1,11) ORDER BY id"))
         assertSparkDorisResultEquals(
-                spark_paimon("""SELECT id, items[0].a, items[0].b, attrs['key']
+                spark_paimon("""SELECT id, get(items, 0).a, get(items, 0).b, attrs['key']
                         FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), nestedRows)
         // Fail before commit and then replace the same nested table with empty and nullable children.
         def nestedSnapshots = sql("SELECT COUNT(*) FROM t_nested\$snapshots")
@@ -169,7 +169,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
         def replaced = sql("SELECT ${projection} FROM t_nested ORDER BY id")
         assertEquals(expectedRows, replaced)
-        assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), items[0].b, attrs['key']
+        // Spark ANSI mode throws on items[0] for an empty array. get returns NULL like Doris.
+        assertSparkDorisResultEquals(spark_paimon("""SELECT id, size(items), size(attrs), get(items, 0).b, attrs['key']
                 FROM paimon.test_paimon_rust_write_db.t_nested ORDER BY id"""), replaced)
 
         // Write the same nullable input under distinct keys to compare Rust defaults with Java.
