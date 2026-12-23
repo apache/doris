@@ -1716,6 +1716,7 @@ Status SegmentIterator::_apply_index_expr() {
                 _row_bitmap, ann_index_stats, enable_ann_index_result_cache,
                 &ann_range_search_executed));
         if (ann_range_search_executed) {
+            _ann_range_search_executed = true;
             _opts.stats->ann_index_range_search_cnt++;
         }
         _opts.stats->rows_ann_index_range_filtered += (origin_rows - _row_bitmap.cardinality());
@@ -3532,9 +3533,12 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
-    // Score and ANN may supply their own result columns through VirtualColumnIterator.
+    // An ANN range search can supply an index distance without a TopN request.
+    // A residual predicate computes the distance from the raw vector. Publishing that
+    // value or a column derived from it would hide the result of VirtualColumnIterator.
     std::optional<VirtualColumnCache> cache;
-    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
+    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime &&
+        !_ann_range_search_executed) {
         cache.emplace(block, selected_size);
     }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
@@ -4034,11 +4038,12 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
             RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
                                                                 _selected_size, result_column));
 
-            // The materialized value is cached in the block and later consumed as the slot's
-            // concrete column type, so do not let a ColumnConst cross this boundary.
-            result_column = result_column->convert_to_full_column_if_const();
             block->replace_by_position(materialized_pos, std::move(result_column));
         }
+        // Both the filter cache and the expression can supply a constant. Expand it only
+        // after the filter and the read limit have determined the final number of rows.
+        // The output slot requires a concrete column.
+        block->replace_by_position_if_const(materialized_pos);
     }
     return Status::OK();
 }

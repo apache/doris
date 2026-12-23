@@ -81,9 +81,8 @@ void VirtualColumnCache::publish_full_columns(Block& block, std::vector<uint32_t
     for (auto& [cid, entry] : _entries) {
         if (entry.full) {
             DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
-            block.replace_by_position(cid, entry.full->convert_to_full_column_if_const());
-            // Drop our reference before Block::filter_block_internal checks exclusive ownership.
-            entry.full.reset();
+            // Transfer ownership before Block::filter_block_internal checks for shared columns.
+            block.replace_by_position(cid, std::move(entry.full));
             if (std::ranges::find(ordinals, cid) == ordinals.end()) {
                 ordinals.push_back(cid);
             }
@@ -115,7 +114,7 @@ void VirtualColumnCache::publish_subsets(Block& block, const IColumn::Filter& fi
                 }
             }
             if (subset.rows == selected) {
-                block.replace_by_position(cid, subset.column->convert_to_full_column_if_const());
+                block.replace_by_position(cid, std::move(subset.column));
                 break;
             }
         }

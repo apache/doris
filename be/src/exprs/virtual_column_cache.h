@@ -84,14 +84,17 @@ public:
     void store(int cid, const IColumn::Selector* selector, const ColumnPtr& result);
 
     // Before Block compaction, replace each placeholder that has a full result.
-    // Expand constant columns and release the cache reference before compaction.
+    // Keep one copy of a constant value until the scan applies its filter and read limit.
+    // For example, a filter can keep one row from 4096 rows with the same 1 MiB string.
+    // Expanding the string before the filter would exceed the 32-bit column size limit.
     // Include each column position in ordinals so the filter applies to the result once.
     // For example, the filter [1, 0, 1] reduces [11, 21, 31] to [11, 31].
     void publish_full_columns(Block& block, std::vector<uint32_t>& ordinals);
 
     // After Block compaction, return immediately if no rows survived.
     // Otherwise, use a subset only if its positions match all surviving input positions in order.
-    // Do not apply the filter to the subset again.
+    // Do not apply the filter to the subset again. Keep constants compact here too.
+    // The scan can still discard rows to satisfy its read limit.
     // For the filter [1, 0, 1], subset [0, 2] matches.
     // Subset [0, 1] has the same size but contains the wrong second row.
     // If no subset matches, leave the placeholder. SegmentIterator computes the column later.

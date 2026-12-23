@@ -492,6 +492,7 @@ private:
     ScoreRuntimeSPtr _score_runtime;
 
     std::shared_ptr<segment_v2::AnnTopNRuntime> _ann_topn_runtime;
+    bool _ann_range_search_executed = false;
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;
