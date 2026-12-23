@@ -27,9 +27,11 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -44,15 +46,16 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "exec/scan/file_scanner_v2.h"
+#include "exec/scan/scanner_scheduler.h"
 #include "format_v2/table/lance_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"      // ExecEnv
 #include "runtime/fragment_mgr.h"  // FragmentMgr
 #include "runtime/runtime_state.h" // RuntimeState
+#include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
-#include "semaphore"
 #include "service/backend_options.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
@@ -60,6 +63,7 @@
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "util/countdown_latch.h"
 #include "util/jsonb/serialize.h"
 #include "util/pretty_printer.h"
 
@@ -566,14 +570,15 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
         std::vector<RowIdStorageReader::ExternalFetchStatistics>& fetch_statistics,
         const TFileScanRangeParams& rpc_scan_params,
         const std::unordered_map<std::string, int>& colname_to_slot_id,
-        std::counting_semaphore<>& semaphore, TupleDescriptor& tuple_desc) {
-    SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
-    signal::set_signal_task_id(query_id);
-
-    // Release the concurrency permit on every exit path (including error returns
-    // and exceptions). Completion accounting and status publishing are owned by
-    // the caller, so the status is always published before the waiter is woken.
-    Defer defer([&] { semaphore.release(); });
+        TupleDescriptor& tuple_desc) {
+    SCOPED_INIT_THREAD_CONTEXT();
+    std::optional<AttachTask> attachment;
+    // The RPC worker already has the row-ID tracker attached. A worker that claims
+    // a file range from the scheduler needs its own attachment.
+    if (!thread_context()->is_attach_task()) {
+        attachment.emplace(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
+        signal::set_signal_task_id(query_id);
+    }
 
     std::vector<uint64_t> read_ids;
     // Generate an ordered, deduplicated list with the help of the multimap ordering.
@@ -687,54 +692,55 @@ std::string RowIdStorageReader::source_column_key(const SlotDescriptor& slot, ui
     return fmt::to_string(key);
 }
 
-Status RowIdStorageReader::submit_external_scan_tasks(
-        ScannerScheduler* scheduler, std::counting_semaphore<>& semaphore, size_t task_count,
+Status RowIdStorageReader::run_external_scan_tasks(
+        ScannerScheduler* scheduler, int max_workers, size_t task_count,
         const std::function<std::string(size_t)>& make_task_id,
-        const std::function<Status(size_t)>& run_task) {
-    // `completed_count` is a plain counter guarded by `mtx`; the same mutex guards
-    // the wait predicate below, so a worker can never notify between the waiter's
-    // predicate check and its wait.
-    AtomicStatus scan_status;
-    std::condition_variable cv;
-    std::mutex mtx;
-    size_t completed_count = 0;
+        std::function<Status(size_t)> read_range) {
+    DORIS_CHECK_GT(max_workers, 0);
+    struct ScanState {
+        ScanState(size_t count, std::function<Status(size_t)> read)
+                : remaining(cast_set<int>(count)), read_range(std::move(read)) {}
 
-    // Only tasks the scheduler actually accepted are waited for. If a submission
-    // fails we stop submitting, but still wait for the already-accepted tasks so
-    // their workers cannot outlive the locals they capture by reference.
-    size_t submitted_count = 0;
-    for (size_t idx = 0; idx < task_count; ++idx) {
-        semaphore.acquire();
-        auto run_one_task = [&, idx]() -> bool {
-            Status task_status = Status::OK();
-            // Publish the status before the completion signal wakes the waiter, on every
-            // path. A scanner that throws would otherwise leave scan_status OK while this
-            // Defer still counts the task as finished, and the caller would report success
-            // over a half-filled result block.
-            Defer complete([&] {
-                scan_status.update(task_status);
-                std::lock_guard<std::mutex> lock(mtx);
-                ++completed_count;
-                cv.notify_one();
-            });
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(task_status = run_task(idx), task_status);
-            return true;
-        };
-        Status submit_st = scheduler->submit_scan_task(
-                SimplifiedScanTask(run_one_task, nullptr, nullptr), make_task_id(idx));
-        if (!submit_st.ok()) {
-            scan_status.update(submit_st);
-            semaphore.release();
-            break;
+        std::atomic<size_t> next_range {0};
+        CountDownLatch remaining;
+        AtomicStatus status;
+        std::function<Status(size_t)> read_range;
+    };
+    auto state = std::make_shared<ScanState>(task_count, std::move(read_range));
+    auto read_ranges = [state, task_count] {
+        for (size_t idx = state->next_range.fetch_add(1); idx < task_count;
+             idx = state->next_range.fetch_add(1)) {
+            Status status;
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = state->read_range(idx), status);
+            state->status.update(status);
+            state->remaining.count_down();
         }
-        ++submitted_count;
-    }
+        return true;
+    };
 
+    // The RPC already owns a worker in this scheduler. Use it to drain unclaimed
+    // ranges before waiting. With one worker, it reads every range and queued
+    // helpers cannot keep it from finishing. After it drains the ranges, only
+    // active readers can still owe a completion. Late helpers only see an
+    // exhausted cursor and never touch the range callback's stack references.
     {
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&] { return completed_count == submitted_count; });
+        Defer finish([&] {
+            read_ranges();
+            state->remaining.wait();
+            state->read_range = nullptr;
+        });
+        const auto workers = std::min(static_cast<size_t>(max_workers), task_count);
+        for (size_t idx = 1; idx < workers; ++idx) {
+            const auto status = scheduler->submit_scan_task(
+                    SimplifiedScanTask(read_ranges, nullptr, nullptr), make_task_id(idx));
+            // Helpers are optional. If the queue is full, the RPC worker can
+            // finish every range that another worker has not yet claimed.
+            if (!status.ok()) {
+                break;
+            }
+        }
     }
-    return scan_status.ok() ? Status::OK() : scan_status.status();
+    return state->status.status();
 }
 
 TFileScanRangeParams RowIdStorageReader::build_external_scan_params(
@@ -961,9 +967,6 @@ Status RowIdStorageReader::read_batch_external_row(
     int64_t scan_running_time = 0;
     RETURN_IF_ERROR(scope_timer_run(
             [&]() -> Status {
-                //semaphore: Limit the number of scan tasks submitted at one time
-                std::counting_semaphore semaphore {max_file_scanners};
-
                 std::vector<
                         std::pair<std::multimap<uint64_t, size_t>, std::shared_ptr<FileMapping>>>
                         scan_info_list;
@@ -972,18 +975,21 @@ Status RowIdStorageReader::read_batch_external_row(
                     scan_info_list.emplace_back(scan_info);
                 }
 
-                return submit_external_scan_tasks(
-                        remote_scan_sched, semaphore, scan_rows.size(),
+                // TaskExecutor removes helpers by task ID. A helper still queued from
+                // the previous batch must not remove the next batch's registration.
+                auto batch_id = UniqueId::gen_uid().to_string();
+                return run_external_scan_tasks(
+                        remote_scan_sched, max_file_scanners, scan_rows.size(),
                         [&](size_t idx) {
-                            return fmt::format("{}-read_batch_external_row-{}", print_id(query_id),
-                                               idx);
+                            return fmt::format("{}-read_batch_external_row-{}-{}",
+                                               print_id(query_id), batch_id, idx);
                         },
                         [&](size_t idx) -> Status {
                             const auto& [row_ids, file_mapping] = scan_info_list[idx];
                             return read_external_row_from_file_mapping(
                                     idx, row_ids, file_mapping, scan_slots, query_id, runtime_state,
                                     scan_blocks, row_id_block_idx, fetch_statistics,
-                                    rpc_scan_params, colname_to_slot_id, semaphore, tuple_desc);
+                                    rpc_scan_params, colname_to_slot_id, tuple_desc);
                         });
             },
             &scan_running_time));

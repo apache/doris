@@ -19,6 +19,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
@@ -365,21 +368,91 @@ public:
     }
 };
 
-// submit_external_scan_tasks() signals completion from a Defer, so a worker that leaves
-// without publishing its status would still wake the waiter and the caller would report
-// success over a partially filled result block.
 class SubmitExternalScanTasksTest : public RowIdStorageReaderTest {
 protected:
-    static constexpr size_t kTaskCount = 3;
+    static constexpr int kRangeCount = 3;
 
-    static Status run_tasks(const std::function<Status(size_t)>& run_task) {
+    static Status run_tasks(ScannerScheduler& scheduler,
+                            const std::function<Status(size_t)>& read_range) {
+        return RowIdStorageReader::run_external_scan_tasks(
+                &scheduler, kRangeCount, kRangeCount,
+                [](size_t idx) { return fmt::format("file-range-{}", idx); }, read_range);
+    }
+
+    static Status run_tasks(const std::function<Status(size_t)>& read_range) {
         InlineScanScheduler scheduler;
-        std::counting_semaphore<> semaphore {kTaskCount};
-        return RowIdStorageReader::submit_external_scan_tasks(
-                &scheduler, semaphore, kTaskCount,
-                [](size_t idx) { return fmt::format("task-{}", idx); }, run_task);
+        return run_tasks(scheduler, read_range);
+    }
+
+    static void check_requests_on_pool(int initial_limit, int final_limit, int request_count) {
+        using namespace std::chrono_literals;
+        ThreadPoolSimplifiedScanScheduler scheduler(
+                testing::UnitTest::GetInstance()->current_test_info()->name(), nullptr);
+        CountDownLatch started(request_count);
+        CountDownLatch finished(request_count);
+        std::vector<std::array<std::atomic<int>, kRangeCount>> reads(request_count);
+        std::vector<Status> results(request_count);
+        std::atomic<int> active_reads {0};
+
+        ASSERT_TRUE(scheduler.start(initial_limit, initial_limit, 16, 1).ok());
+        Defer stop([&] { scheduler.stop(); });
+        ASSERT_EQ(scheduler.thread_debug_info().back(), initial_limit);
+        scheduler.reset_thread_num(final_limit, final_limit, 1);
+        ASSERT_EQ(scheduler.thread_debug_info().back(), final_limit);
+
+        for (int request = 0; request < request_count; ++request) {
+            auto run_request = [&, request] {
+                Defer done([&] { finished.count_down(); });
+                started.count_down();
+                // Each request holds a scan slot before it tries to read a file. With
+                // two requests on two workers, neither has a spare worker to rely on.
+                if (!started.wait_for(5s)) {
+                    results[request] = Status::InternalError("requests did not fill the scan pool");
+                    return true;
+                }
+
+                results[request] = run_tasks(scheduler, [&](size_t idx) {
+                    EXPECT_LT(active_reads.fetch_add(1), final_limit);
+                    ++reads[request][idx];
+                    --active_reads;
+                    return Status::OK();
+                });
+                return true;
+            };
+            const auto status =
+                    scheduler.submit_scan_task(SimplifiedScanTask(run_request, nullptr, nullptr));
+            ASSERT_TRUE(status.ok()) << status;
+        }
+
+        const bool completed_under_limit = finished.wait_for(5s);
+        // Rescue the unfixed scheduler before joining its threads. Otherwise the
+        // regression would leave the test process stuck after the assertion.
+        if (!completed_under_limit) {
+            scheduler.reset_thread_num(final_limit + 1, 1, 1);
+            finished.wait_for(5s);
+        }
+        EXPECT_TRUE(completed_under_limit);
+        scheduler.stop();
+        for (int request = 0; request < request_count; ++request) {
+            EXPECT_TRUE(results[request].ok()) << results[request];
+            for (const auto& read_count : reads[request]) {
+                EXPECT_EQ(1, read_count.load());
+            }
+        }
     }
 };
+
+TEST_F(SubmitExternalScanTasksTest, FixedSingleRemoteWorker) {
+    check_requests_on_pool(1, 1, 1);
+}
+
+TEST_F(SubmitExternalScanTasksTest, RemotePoolShrunkToOneWorker) {
+    check_requests_on_pool(2, 1, 1);
+}
+
+TEST_F(SubmitExternalScanTasksTest, ConcurrentRequestsFillRemotePool) {
+    check_requests_on_pool(2, 2, 2);
+}
 
 TEST_F(SubmitExternalScanTasksTest, AllTasksSucceedingReturnsOk) {
     size_t ran = 0;
@@ -387,13 +460,13 @@ TEST_F(SubmitExternalScanTasksTest, AllTasksSucceedingReturnsOk) {
                     ++ran;
                     return Status::OK();
                 }).ok());
-    EXPECT_EQ(ran, kTaskCount);
+    EXPECT_EQ(ran, kRangeCount);
 }
 
 TEST_F(SubmitExternalScanTasksTest, ReturnedErrorReachesTheCaller) {
     const Status result = run_tasks([](size_t idx) -> Status {
-        return idx == kTaskCount - 1 ? Status::InternalError("scanner returned an error")
-                                     : Status::OK();
+        return idx == kRangeCount - 1 ? Status::InternalError("scanner returned an error")
+                                      : Status::OK();
     });
     EXPECT_FALSE(result.ok());
     EXPECT_NE(result.to_string().find("scanner returned an error"), std::string::npos);
@@ -403,7 +476,7 @@ TEST_F(SubmitExternalScanTasksTest, ThrownExceptionReachesTheCaller) {
     // The last task is the interesting one: it is the completion that releases the
     // waiter, so a status lost here is a status the caller never sees.
     const Status result = run_tasks([](size_t idx) -> Status {
-        if (idx == kTaskCount - 1) {
+        if (idx == kRangeCount - 1) {
             throw Exception(ErrorCode::INTERNAL_ERROR, "scanner threw");
         }
         return Status::OK();

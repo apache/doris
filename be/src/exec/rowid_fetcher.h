@@ -19,12 +19,9 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
-#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <semaphore>
 #include <string>
 #include <utility>
 #include <vector>
@@ -140,7 +137,7 @@ private:
             std::vector<ExternalFetchStatistics>& fetch_statistics,
             const TFileScanRangeParams& rpc_scan_params,
             const std::unordered_map<std::string, int>& colname_to_slot_id,
-            std::counting_semaphore<>& semaphore, TupleDescriptor& tuple_desc);
+            TupleDescriptor& tuple_desc);
 
     static TFileRangeDesc build_external_fetch_range(const TFileRangeDesc& source_range);
 
@@ -153,11 +150,10 @@ private:
 
     friend class RowIdStorageReaderTest;
 
-    static Status submit_external_scan_tasks(ScannerScheduler* scheduler,
-                                             std::counting_semaphore<>& semaphore,
-                                             size_t task_count,
-                                             const std::function<std::string(size_t)>& make_task_id,
-                                             const std::function<Status(size_t)>& run_task);
+    static Status run_external_scan_tasks(ScannerScheduler* scheduler, int max_workers,
+                                          size_t task_count,
+                                          const std::function<std::string(size_t)>& make_task_id,
+                                          std::function<Status(size_t)> read_range);
 
     // Reports InitReaderAvgTime and GetBlockAvgTime of one request block: the mean reader-init
     // and block-read times over its scan ranges, e.g. 20ms and 200ms for two ranges that took
