@@ -59,6 +59,7 @@ jobs:
               - 'docs/**'
             cdc_client_changes:
               - 'fs_brokers/cdc_client/**'
+              - '.github/workflows/build-extension.yml'
   build-broker:
     name: Build Broker
     needs: changes
@@ -111,7 +112,7 @@ jobs:
           java-version: '17'
 
       - name: Setup thrift
-        run: |
+        run: &setup-cdc-thrift |
           pushd thirdparty
           branch="${{ github.base_ref }}"
           if [[ -z "${branch}" ]] || [[ "${branch}" == 'master' || "${branch}" == 'branch-4.1'|| "${branch}" == 'branch-4.0' || "${branch}" == 'branch-3.0' || "${branch}" == 'branch-2.1' ]]; then
@@ -145,9 +146,13 @@ jobs:
           distribution: adopt
           java-version: '17'
 
+      - name: Setup thrift
+        run: *setup-cdc-thrift
+
       - name: Run cdc client integration tests
         run: |
-          cd fe && mvn -Pflatten install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
+          ./generated-source.sh noclean
+          cd fe && mvn install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
           cd ../fs_brokers/cdc_client && mvn -B verify
   # build-docs:
   #   name: Build Documents
