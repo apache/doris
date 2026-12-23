@@ -3646,7 +3646,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // Evaluate them on matched row pairs even when they reference only one side.
             boolean hasComputedArgument = translated.getChildren().stream()
                     .anyMatch(arg -> !(arg instanceof SlotRef || arg instanceof LiteralExpr));
-            if ((fromBuild && fromProbe) || hasComputedArgument) {
+            // BUILD expands literals over the entire build partition. JOINED bounds them
+            // to one match batch, while PROBE already evaluates one input block at a time.
+            boolean hasBuildLiteral = fromBuild && translated.getChildren().stream()
+                    .anyMatch(LiteralExpr.class::isInstance);
+            if ((fromBuild && fromProbe) || hasComputedArgument || hasBuildLiteral) {
                 aggSides.add(TGroupJoinAggSide.JOINED);
             } else {
                 aggSides.add(fromBuild ? TGroupJoinAggSide.BUILD : TGroupJoinAggSide.PROBE);
