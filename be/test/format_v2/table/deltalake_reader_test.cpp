@@ -62,7 +62,9 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/timezone_utils.h"
+#include "util/uid_util.h"
 
 namespace doris::format {
 namespace {
@@ -751,6 +753,50 @@ TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
     ASSERT_EQ(fields[1].name, "time");
     EXPECT_TRUE(remove_nullable(fields[1].type)->equals(*instant)) << fields[1].type->get_name();
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(DeltaReaderTest, RewriteRejectsOutOfRangeDatesWithoutChangingQueryMode) {
+    const auto path = (std::filesystem::temp_directory_path() /
+                       ("delta_date_" + UniqueId::gen_uid().to_string() + ".parquet"))
+                              .string();
+    Defer cleanup([&] { std::filesystem::remove(path); });
+    arrow::Date32Builder builder;
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.Append(2932896).ok()); // 9999-12-31
+    ASSERT_TRUE(builder.Append(2932897).ok()); // +10000-01-01
+    std::shared_ptr<arrow::Array> dates;
+    ASSERT_TRUE(builder.Finish(&dates).ok());
+    auto table = arrow::Table::Make(arrow::schema({arrow::field("d", arrow::date32())}), {dates});
+    auto output = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(output.ok()) << output.status();
+    ASSERT_TRUE(
+            ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output, 3).ok());
+    ASSERT_TRUE((*output)->Close().ok());
+    const auto metadata = ::parquet::ParquetFileReader::OpenFile(path)->metadata();
+    ASSERT_TRUE(metadata->RowGroup(0)->ColumnChunk(0)->has_dictionary_page());
+    auto options = split(table_params(), path.c_str());
+    columns = {typed_column(0, "d", std::make_shared<DataTypeDateV2>())};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_FALSE(state.enable_strict_mode());
+    ASSERT_TRUE(reader.prepare_rewrite(options, nullptr, false, std::nullopt).ok());
+    Block block;
+    block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+    bool eos = false;
+    auto status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("Parquet dictionary entry"), std::string::npos) << status;
+    ASSERT_TRUE(reader.close().ok());
+
+    // A different reader sharing this RuntimeState must still honor permissive SELECT.
+    EXPECT_FALSE(state.enable_strict_mode());
+    deltalake::DeltaReader query;
+    ASSERT_TRUE(init(&query).ok());
+    ASSERT_TRUE(query.prepare_split(options).ok());
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&query, &rows);
+    EXPECT_EQ(rows, (std::vector<std::vector<std::string>> {{"NULL"}, {"9999-12-31"}, {"NULL"}}));
+    ASSERT_TRUE(query.close().ok());
 }
 
 TEST_F(DeltaReaderTest, InstantProjectionMatchesRenamedFieldsWithoutReusingDroppedIds) {

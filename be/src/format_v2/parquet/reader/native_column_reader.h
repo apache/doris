@@ -80,7 +80,8 @@ public:
                          io::IOContext* io_ctx, RuntimeState* runtime_state, bool enable_page_cache,
                          const std::string& page_cache_file_key, bool enable_dictionary_filter,
                          ParquetColumnReaderProfile profile,
-                         std::unique_ptr<ParquetColumnReader>* reader);
+                         std::unique_ptr<ParquetColumnReader>* reader,
+                         bool require_strict_conversion = false);
 
     ~NativeColumnReader() override;
 
@@ -119,7 +120,7 @@ private:
                 const std::unordered_map<int, tparquet::OffsetIndex>& offset_indexes,
                 const cctz::time_zone* timezone,
                 std::optional<const cctz::time_zone*> int96_timezone_override,
-                io::IOContext* io_ctx, RuntimeState* runtime_state, bool enable_page_cache,
+                io::IOContext* io_ctx, bool enable_strict_mode, bool enable_page_cache,
                 const std::string& page_cache_file_key, bool enable_dictionary_filter);
 
     Status read_with_filter(int64_t rows, const uint8_t* filter_data, bool filter_all,

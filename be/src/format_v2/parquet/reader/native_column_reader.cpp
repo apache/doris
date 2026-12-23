@@ -298,7 +298,7 @@ Status NativeColumnReader::create(
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
         RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
         bool enable_dictionary_filter, ParquetColumnReaderProfile profile,
-        std::unique_ptr<ParquetColumnReader>* reader) {
+        std::unique_ptr<ParquetColumnReader>* reader, bool require_strict_conversion) {
     if (reader == nullptr) {
         return Status::InvalidArgument("Native parquet reader result is null");
     }
@@ -348,8 +348,10 @@ Status NativeColumnReader::create(
     RETURN_IF_ERROR(native_reader->init(
             std::move(file), metadata, row_group_id, field, std::move(schema_node),
             std::move(projected_ids), selected_ranges, offset_indexes, timezone,
-            int96_timezone_override, io_ctx, runtime_state, enable_page_cache, page_cache_file_key,
-            enable_dictionary_filter));
+            int96_timezone_override, io_ctx,
+            require_strict_conversion ||
+                    (runtime_state != nullptr && runtime_state->enable_strict_mode()),
+            enable_page_cache, page_cache_file_key, enable_dictionary_filter));
     *reader = std::move(native_reader);
     return Status::OK();
 }
@@ -361,7 +363,7 @@ Status NativeColumnReader::init(
         const std::unordered_map<int, tparquet::OffsetIndex>& offset_indexes,
         const cctz::time_zone* timezone,
         std::optional<const cctz::time_zone*> int96_timezone_override, io::IOContext* io_ctx,
-        RuntimeState* runtime_state, bool enable_page_cache, const std::string& page_cache_file_key,
+        bool enable_strict_mode, bool enable_page_cache, const std::string& page_cache_file_key,
         bool enable_dictionary_filter) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(metadata != nullptr);
@@ -408,8 +410,7 @@ Status NativeColumnReader::init(
                         .compat = native::parquet_reader_compat(thrift_metadata.__isset.created_by
                                                                         ? thrift_metadata.created_by
                                                                         : ""),
-                        .enable_strict_mode =
-                                runtime_state != nullptr && runtime_state->enable_strict_mode()},
+                        .enable_strict_mode = enable_strict_mode},
             .file_crypto = metadata->encryption().get()};
     RETURN_IF_ERROR(native::ColumnReader::create(context, field, false, _native_reader));
     DORIS_CHECK(_native_reader != nullptr);

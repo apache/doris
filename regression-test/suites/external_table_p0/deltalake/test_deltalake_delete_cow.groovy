@@ -130,6 +130,39 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         assertEquals(beforeConflict, reference("select * from ${conflict} order by id"))
         qt_global_id_version 'select max(version) from `global_id_name$history`'
 
+        // Spark DATE can represent +10000-01-01. A permissive SELECT may return NULL, but
+        // DELETE must not commit that substitution to survivors, CDF or a deletion vector.
+        for (boolean cdf in [false, true]) {
+            String name = cdf ? "date_event" : "date_survivor"
+            String target = "delta.`${warehouse}/m4_cow/${name}`"
+            sql "drop table if exists ${name}"
+            reference("""create table ${target} (id int, d date) using delta tblproperties
+                         ('delta.enableDeletionVectors'='false','delta.enableChangeDataFeed'='${cdf}',
+                          'delta.dataSkippingNumIndexedCols'='1')""")
+            reference("""insert into ${target} select /*+ coalesce(1) */ id,
+                         case when id=1 then date'9999-12-31' when id=2 then date_add(date'9999-12-31',1) end
+                         from values (1),(2),(3) as orders(id)""")
+            sql "refresh catalog delta_delete_cow"
+            String snapshot = "select id,cast(d as string) from ${target} order by id"
+            def before = reference(snapshot)
+            test {
+                sql "delete from ${name} where id=${cdf ? 2 : 1}"
+                exception "Parquet DATE value is out of range"
+            }
+            assertEquals(before, reference(snapshot))
+            quickTest("date_abort_${name}", "select max(version) from `${name}\$history`")
+            if (!cdf) {
+                reference("alter table ${target} set tblproperties ('delta.enableDeletionVectors'='true')")
+                sql "refresh catalog delta_delete_cow"
+                test {
+                    sql "delete from date_survivor where d is null"
+                    exception "Parquet DATE value is out of range"
+                }
+                assertEquals(before, reference(snapshot))
+                qt_date_dv_abort 'select max(version) from `date_survivor$history`'
+            }
+        }
+
         // Prior DV holes shift the in-memory row indices. Split by physical position across
         // batches, including the last row, and preserve the original identities of survivors.
         sql "drop table if exists split_events"

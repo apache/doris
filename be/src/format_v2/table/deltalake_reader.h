@@ -57,6 +57,7 @@ private:
     int64_t _split_schema_id = -1;
     std::optional<size_t> _row_id_output;
     std::optional<RowTracking> _rewrite_tracking;
+    bool _is_rewrite = false;
     bool _append_rewrite_positions = false;
     std::optional<size_t> _materialized_id;
     std::optional<size_t> _materialized_version;

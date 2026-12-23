@@ -98,6 +98,7 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
+        _is_rewrite = false;
         _rewrite_tracking.reset();
         _append_rewrite_positions = false;
         const auto& params = options.current_range.table_format_params;
@@ -173,6 +174,7 @@ Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
     RETURN_IF_ERROR(prepare_split(options));
     _deletion_vector = std::move(positions);
     _deletion_vector_keep_only = keep_only;
+    _is_rewrite = true;
     _rewrite_tracking = std::move(tracking);
     _append_rewrite_positions = append_positions;
     return Status::OK();
@@ -194,8 +196,9 @@ TableColumnMappingMode DeltaReader::mapping_mode() const {
 bool DeltaReader::_should_enable_condition_cache(const FileScanRequest& file_request) const {
     // System table splits have virtual paths and no persistent file row offsets.
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
-    return !delta.__isset.sys_table_batch && !delta.__isset.cdf &&
-           TableReader::_should_enable_condition_cache(file_request);
+    // A permissive SELECT may have cached a different result for e.g. date_col IS NULL.
+    return !file_request.require_strict_conversion && !delta.__isset.sys_table_batch &&
+           !delta.__isset.cdf && TableReader::_should_enable_condition_cache(file_request);
 }
 
 Status DeltaReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
@@ -291,6 +294,10 @@ void DeltaReader::configure_mapper_options(TableColumnMapperOptions* options) co
 
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
+    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    // A failed conversion must never select a row for DELETE or become a persisted NULL
+    // in a survivor or change event. Pure CoW rewrites may need neither tracking nor positions.
+    file_request->require_strict_conversion = _is_rewrite || delta.__isset.original_file_path;
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
     if (_rewrite_tracking) {
@@ -322,7 +329,6 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
         _position_in_file_block = file_request->local_positions.at(position).value();
         return Status::OK();
     }
-    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
     // Only the target projects a synthesized locator. Ordinary scans use the same format.
     const auto& mappings = _data_reader.column_mapper->mappings();
     for (size_t i = 0; i < mappings.size(); ++i) {

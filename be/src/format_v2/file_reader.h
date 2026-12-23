@@ -81,6 +81,9 @@ struct FileScanRequest {
 
     std::string debug_string() const;
 
+    // A write may require lossless decoding even when the session permits failed casts to NULL.
+    bool require_strict_conversion = false;
+
     // Columns that must be read before row-level filtering. They are materialized eagerly because
     // conjuncts/delete_conjuncts need them to decide the selected rows.
     std::vector<LocalColumnIndex> predicate_columns;
