@@ -706,8 +706,10 @@ TEST_F(SniiBkdAdapterTest, ColumnReaderBoundsDocIdsByItsOwnRowCount) {
     column_reader._meta_type = column_reader._type = kFieldType;
     column_reader._num_rows = rows.size();
     std::unique_ptr<IndexIterator> iterator;
-    assert_ok(column_reader.new_index_iterator(open_file_reader(path), &_meta, "column_reader",
-                                               /*segment_id=*/0, /*rows_of_segment=*/3, &iterator));
+    ASSERT_NO_FATAL_FAILURE(assert_ok(
+            column_reader.new_index_iterator(open_file_reader(path), &_meta, "column_reader",
+                                             /*segment_id=*/0, /*rows_of_segment=*/3, &iterator)));
+    ASSERT_NE(iterator, nullptr);
     auto reader = std::dynamic_pointer_cast<SniiBkdIndexReader>(
             column_reader._index_readers.at(_meta.index_id()));
     ASSERT_NE(reader, nullptr);
@@ -726,8 +728,10 @@ TEST_F(SniiBkdAdapterTest, ConstantColumnReaderQueriesAnIndexOfItsDefault) {
 
     ConstantColumnReader column_reader(int64_field(7), kFieldType, rows.size());
     std::unique_ptr<IndexIterator> iterator;
-    assert_ok(column_reader.new_index_iterator(open_file_reader(path), &_meta, "constant_column",
-                                               /*segment_id=*/0, rows.size(), &iterator));
+    ASSERT_NO_FATAL_FAILURE(assert_ok(
+            column_reader.new_index_iterator(open_file_reader(path), &_meta, "constant_column",
+                                             /*segment_id=*/0, rows.size(), &iterator)));
+    ASSERT_NE(iterator, nullptr);
     auto reader = std::dynamic_pointer_cast<SniiBkdIndexReader>(
             column_reader._index_readers.at(_meta.index_id()));
     ASSERT_NE(reader, nullptr);

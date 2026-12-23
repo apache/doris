@@ -229,8 +229,8 @@ Outcome probe(const Image& image) {
 
     BkdQueryScratch scratch;
     roaring::Roaring hits;
-    // The verdict below is on Status only. range() rejects doc ids at or past kSweepRows, but a
-    // damaged leaf can still decode to other rows below it, which no checksum of bkd_data catches.
+    // A damaged leaf can still decode to other rows below kSweepRows, which no checksum of bkd_data
+    // catches, so an answer is only checked to hold no doc id at or past it.
     for (const auto& [low, high] : query_battery()) {
         const std::vector<uint8_t> lower = sortable_bigint(low);
         const std::vector<uint8_t> upper = sortable_bigint(high);
@@ -240,6 +240,7 @@ Outcome probe(const Image& image) {
             outcome.query_status = status;
             break;
         }
+        EXPECT_TRUE(hits.isEmpty() || hits.maximum() < kSweepRows) << hits.maximum();
     }
     if (outcome.query_status.ok()) {
         // Both sides unbounded: every leaf, including the last one, whose tail
@@ -247,6 +248,8 @@ Outcome probe(const Image& image) {
         const Status status = reader->range(Slice(), true, Slice(), true, &hits, &scratch);
         if (!status.ok()) {
             outcome.query_status = status;
+        } else {
+            EXPECT_TRUE(hits.isEmpty() || hits.maximum() < kSweepRows) << hits.maximum();
         }
     }
     return outcome;
@@ -1003,7 +1006,7 @@ TEST(BkdCorruptionTest, LeafDocIdAtTheRowCountIsRejectedOnEveryReadPath) {
                     above_seven.add(point.doc_id);
                 }
             }
-            for (const uint32_t doc_id_end : {past_end, past_end + 1}) {
+            for (const uint32_t doc_id_end : {past_end - 1, past_end, past_end + 1}) {
                 SCOPED_TRACE("doc_id_end " + std::to_string(doc_id_end));
                 MemoryFileReader file(image.bytes);
                 std::unique_ptr<BkdReader> reader;
@@ -1016,7 +1019,7 @@ TEST(BkdCorruptionTest, LeafDocIdAtTheRowCountIsRejectedOnEveryReadPath) {
                 const Status whole_status =
                         reader->range(Slice(seven), false, Slice(), true, &whole);
                 const Status lookup_status = reader->lookup_many({Slice(key)}, &looked_up);
-                if (doc_id_end == past_end) {
+                if (doc_id_end <= past_end) {
                     EXPECT_TRUE(is_rejected(boundary_status, "boundary leaf"));
                     EXPECT_TRUE(is_rejected(whole_status, "whole leaves"));
                     EXPECT_TRUE(is_rejected(lookup_status, "lookup_many"));
