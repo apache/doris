@@ -475,8 +475,8 @@ public:
         bool col_const[4];
         ColumnPtr argument_columns[4];
         ColumnUInt8::Ptr result_null_map_col;
-        if (extract_arguments_and_null_map(block, arguments, input_rows_count, argument_columns,
-                                           col_const, result_null_map_col)) {
+        if (extract_arguments_and_null_map(block, arguments, argument_columns, col_const,
+                                           result_null_map_col)) {
             auto& result_column = block.get_by_position(result);
             result_column.column =
                     result_column.type->create_column_const(input_rows_count, Field());
@@ -529,11 +529,12 @@ private:
     // Unpacks const/nullable wrappers for all 4 arguments and merges row-level null maps.
     // Returns true if any argument is all-NULL (short-circuiting the batch to const NULL).
     static bool extract_arguments_and_null_map(const Block& block, const ColumnNumbers& arguments,
-                                               size_t input_rows_count,
                                                ColumnPtr (&argument_columns)[4],
                                                bool (&col_const)[4],
                                                ColumnUInt8::Ptr& result_null_map_col) {
-        ColumnUInt8::MutablePtr mutable_null_map_col;
+        // Borrow maps from the block until we know that no later argument is all-NULL.
+        const ColumnUInt8* null_maps[4];
+        size_t num_null_maps = 0;
         for (int i = 0; i < 4; ++i) {
             const auto& arg = block.get_by_position(arguments[i]);
             if (arg.type->is_nullable()) {
@@ -545,27 +546,22 @@ private:
                 if (info.has_null) {
                     // A const nullable column with a NULL is caught by info.only_null above.
                     DCHECK(!info.is_const);
-                    const auto& null_map_column = arg.get_nullable_null_map_column();
-                    if (!result_null_map_col && !mutable_null_map_col) {
-                        result_null_map_col = null_map_column;
-                    } else {
-                        if (!mutable_null_map_col) {
-                            mutable_null_map_col = ColumnUInt8::create(input_rows_count);
-                            memcpy(mutable_null_map_col->get_data().data(),
-                                   result_null_map_col->get_data().data(), input_rows_count);
-                            result_null_map_col.reset();
-                        }
-                        VectorizedUtils::update_null_map(mutable_null_map_col->get_data(),
-                                                         null_map_column->get_data());
-                    }
+                    null_maps[num_null_maps++] = arg.get_nullable_null_map_column().get();
                 }
             }
             std::tie(argument_columns[i], col_const[i]) = unpack_if_const(arg.column);
             argument_columns[i] = remove_nullable(argument_columns[i]);
         }
 
-        if (mutable_null_map_col) {
-            result_null_map_col = std::move(mutable_null_map_col);
+        // Share a single map. With multiple maps, only mutate a private copy of the first.
+        if (num_null_maps == 1) {
+            result_null_map_col = ColumnUInt8::cast_to_column_ptr(null_maps[0]);
+        } else if (num_null_maps > 1) {
+            auto merged = ColumnUInt8::create(*null_maps[0]);
+            for (size_t i = 1; i < num_null_maps; ++i) {
+                VectorizedUtils::update_null_map(merged->get_data(), null_maps[i]->get_data());
+            }
+            result_null_map_col = std::move(merged);
         }
         return false;
     }

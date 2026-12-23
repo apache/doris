@@ -38,6 +38,7 @@
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
 #include "exprs/function/simple_function_factory.h"
+#include "runtime/thread_context.h"
 #include "util/defer_op.h"
 #include "util/encryption_util.h"
 #include "util/md5.h"
@@ -4065,6 +4066,51 @@ TEST(function_string_test, function_overlay_nullable_no_nulls_and_only_null_test
         ASSERT_EQ(res_col->size(), 2);
         EXPECT_TRUE(res_col->is_null_at(0));
         EXPECT_TRUE(res_col->is_null_at(1));
+    }
+}
+
+TEST(function_string_test, function_overlay_late_all_null_skips_map_merge) {
+    constexpr size_t kRows = 64 * 1024;
+    auto str_type = std::make_shared<DataTypeString>();
+    auto str_nullable = make_nullable(str_type);
+    auto int_nullable = make_nullable(std::make_shared<DataTypeInt32>());
+    auto origin = ColumnString::create();
+    origin->insert_many_defaults(kRows);
+    auto origin_nulls = ColumnUInt8::create(kRows, 0);
+    auto pos_nulls = ColumnUInt8::create(kRows, 0);
+    origin_nulls->get_data()[0] = 1;
+    pos_nulls->get_data()[1] = 1;
+
+    ColumnsWithTypeAndName args = {
+            {ColumnNullable::create(std::move(origin), std::move(origin_nulls)), str_nullable,
+             "origin"},
+            {ColumnNullable::create(ColumnInt32::create(kRows, 1), std::move(pos_nulls)),
+             int_nullable, "pos"},
+            {ColumnNullable::create(ColumnInt32::create(kRows, 0), ColumnUInt8::create(kRows, 1)),
+             int_nullable, "len"},
+            {str_type->create_column_const(kRows,
+                                           Field::create_field<TYPE_STRING>(std::string("X"))),
+             str_type, "insert"}};
+
+    for (const auto* name : {"overlay", "insert"}) {
+        SCOPED_TRACE(name);
+        auto func = SimpleFunctionFactory::instance().get_function(name, args, str_nullable);
+        ASSERT_NE(func, nullptr);
+        Block block(args);
+        block.insert({nullptr, str_nullable, "res"});
+        int64_t peak_bytes = 0;
+        {
+            SCOPED_PEAK_MEM(&peak_bytes);
+            auto status = func->execute(nullptr, block, {0, 1, 2, 3}, 4, kRows);
+            ASSERT_TRUE(status.ok()) << status;
+        }
+        // Merging origin and pos before checking len would allocate at least one byte per row.
+        EXPECT_LT(peak_bytes, static_cast<int64_t>(kRows));
+        const auto& result = block.get_by_position(4).column;
+        ASSERT_NE(result.get(), nullptr);
+        ASSERT_TRUE(is_column_const(*result));
+        EXPECT_EQ(result->size(), kRows);
+        EXPECT_TRUE(result->only_null());
     }
 }
 
