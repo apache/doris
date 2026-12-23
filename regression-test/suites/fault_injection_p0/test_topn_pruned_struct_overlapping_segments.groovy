@@ -35,7 +35,7 @@
 // the rule bails, e.g. light_schema_change=false tables) exposes it.
 //
 // Layout construction: MemTable.need_flush debug point forces one segment per
-// inserted block (batch_size=500, 2000 rows -> 4 segments, below the
+// inserted block (batch_size=8192, 32768 rows -> 4 segments, below the
 // segcompaction_batch_size=10 threshold so segcompaction never merges them), and
 // the NULL k1 rows in every block make every segment's key lower bound NULL, so
 // the segments overlap and the rowset is marked OVERLAPPING.
@@ -66,9 +66,12 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
 
     try {
         GetDebugPoint().enableDebugPointForAllBEs("MemTable.need_flush")
-        // 4 blocks of 500 rows -> 4 segments per tablet; k1 NULL every 20 rows so
+        // 4 blocks of 8192 rows -> 4 segments per tablet. Smaller blocks do not work on the
+        // legacy sink, the only one in cloud mode: it sends at least 8192 rows at once
+        // (VNodeChannel floors its batch size), so one write takes them all. k1 NULL every 20 rows so
         // every segment starts at NULL -> overlapping key ranges -> OVERLAPPING rowset.
-        sql "SET batch_size = 500"
+        sql "SET parallel_pipeline_task_num = 1"
+        sql "SET batch_size = 8192"
         sql """
             INSERT INTO ${dictTable}
             SELECT if(number % 20 = 0, NULL, number),
@@ -76,7 +79,7 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
                        'col1', CAST(number AS INT),
                        'col2', CAST(number % 127 AS TINYINT),
                        'col17', concat('s', number))))
-            FROM numbers('number' = '2000')
+            FROM numbers('number' = '32768')
         """
         sql """
             INSERT INTO ${intTable}
@@ -85,7 +88,7 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
                        'col1', CAST(number + 1000000 AS INT),
                        'col2', CAST(number + 2000000 AS INT),
                        'col3', CAST(number + 3000000 AS INT))))
-            FROM numbers('number' = '2000')
+            FROM numbers('number' = '32768')
         """
     } finally {
         GetDebugPoint().disableDebugPointForAllBEs("MemTable.need_flush")
@@ -93,10 +96,11 @@ suite("test_topn_pruned_struct_overlapping_segments", "nonConcurrent") {
 
     // Self-check the storage layout: the test is void unless the rowset really is
     // a multi-segment OVERLAPPING one. BetaRowsetReader::is_merge_iterator() needs
-    // both the OVERLAPPING flag and num_segments > 1, so assert both.
+    // both the OVERLAPPING flag and num_segments > 1, so assert both. In cloud mode the
+    // tablet header has no rowsets unless include_cloud_rowsets asks for them.
     for (def tbl : [dictTable, intTable]) {
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = opsGet(tablets[0].MetaUrl)
+        def (code, out, err) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
         assertEquals(0, code)
         def jsonMeta = parseJson(out.trim())
         def hasMergeLayout = jsonMeta.rs_metas.any { meta ->
