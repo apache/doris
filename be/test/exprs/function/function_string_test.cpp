@@ -175,9 +175,9 @@ TEST(function_string_test, function_auto_partition_name_case_insensitive_test) {
                                             Consted {PrimitiveType::TYPE_VARCHAR}};
     const DataSet range_data_set = {
             {{std::string("RANGE"), std::string("MONTH"), std::string("2022-12-12 19:20:30")},
-             std::string("p20221201000000")},
+             std::string("p202212")},
             {{std::string("rAnGe"), std::string("dAy"), std::string("2022-12-12 19:20:30")},
-             std::string("p20221212000000")},
+             std::string("p20221212")},
     };
     for (const auto& data : range_data_set) {
         ASSERT_TRUE(check_function<DataTypeString>("auto_partition_name", range_input_types, {data})

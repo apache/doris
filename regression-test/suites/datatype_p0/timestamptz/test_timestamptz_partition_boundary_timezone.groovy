@@ -211,7 +211,7 @@ suite("test_timestamptz_partition_boundary_timezone") {
 
     def bug113Create = sql "SHOW CREATE TABLE bug113_auto_tz_range"
     assertTrue(bug113Create[0][1].contains(
-            "PARTITION p20240615000000 VALUES [('2024-06-15 00:00:00.000000+00:00'), ('2024-06-16 00:00:00.000000+00:00'))"))
+            "PARTITION p20240615 VALUES [('2024-06-15 00:00:00.000000+00:00'), ('2024-06-16 00:00:00.000000+00:00'))"))
 
     order_qt_bug113_auto_tz_range """
         SELECT CAST(ts_tz AS STRING), id
