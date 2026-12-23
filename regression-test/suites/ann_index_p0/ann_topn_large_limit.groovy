@@ -20,8 +20,7 @@ suite("ann_topn_large_limit", "nonConcurrent") {
     sql "SET enable_segment_limit_pushdown = true"
     sql "SET enable_no_need_read_data_opt = true"
     sql "SET enable_sql_cache = false"
-    sql "SET ann_index_candidate_rows_threshold = 0"
-    sql "SET ann_index_candidate_rows_percent_threshold = 0"
+    sql "SET ann_index_max_distance_computations = 0"
     sql "SET hnsw_ef_search = 256"
     sql "SET ivf_nprobe = 1"
 

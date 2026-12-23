@@ -1053,7 +1053,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Zero candidates: nothing for TopN to select, and the residual
         // conjuncts that used to veto this path may have been consumed by the
         // proved-empty short circuit. Fall back before touching the ANN index
-        // (the small-candidate fallback may be disabled by its thresholds).
+        // (the distance budget may be disabled).
         return Status::OK();
     }
 
@@ -1142,13 +1142,11 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     const auto& user_params = _ann_topn_runtime->user_params();
-    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
+    const size_t dimension = ann_index_reader->get_dimension();
+    if (user_params.should_fallback_by_distance_budget(pre_size, dimension)) {
         VLOG_DEBUG << fmt::format(
-                "Ann topn predicate input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                pre_size, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN TopN for {} candidates of dimension {} within distance budget {}",
+                pre_size, dimension, user_params.ann_index_max_distance_computations);
         // Disable index-only scan on ann indexed column.
         _need_read_data_indices[src_cid] = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
@@ -1673,9 +1671,7 @@ Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         if (_row_bitmap.isEmpty()) {
             // A range search intersects into the bitmap; with zero candidates
-            // it cannot add rows, so loading and searching the ANN index
-            // (bypassing the small-candidate fallback when its thresholds are
-            // disabled) would be pure waste.
+            // it cannot add rows, even when the distance budget is disabled.
             break;
         }
         segment_v2::AnnIndexStats ann_index_stats;

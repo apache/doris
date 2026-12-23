@@ -20,8 +20,7 @@ import org.apache.doris.regression.util.Http
 suite("non_nullable_mv_rewrite") {
     sql "SET enable_sql_cache = false"
     sql "SET enable_segment_limit_pushdown = true"
-    sql "SET ann_index_candidate_rows_threshold = 0"
-    sql "SET ann_index_candidate_rows_percent_threshold = 0"
+    sql "SET ann_index_max_distance_computations = 0"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_mv"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_part_mv"
     sql "DROP TABLE IF EXISTS non_nullable_base"

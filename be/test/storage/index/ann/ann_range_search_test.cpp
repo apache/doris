@@ -131,6 +131,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch) {
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.user_params, user_params);
     ASSERT_TRUE(range_search_ctx->_ann_range_search_runtime.is_ann_range_search == true);
@@ -233,6 +234,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch2) {
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_TRUE(range_search_ctx->_ann_range_search_runtime.is_ann_range_search == true);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.is_le_or_lt, true);
@@ -337,6 +339,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchStateDoesNotLeakAcrossClones)
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
 
     VExprContextSPtr segment_with_ann_ctx;
@@ -436,6 +439,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchUsesSourceColumnIndexForSlotM
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.src_col_idx, 1);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.dst_col_idx, 3);

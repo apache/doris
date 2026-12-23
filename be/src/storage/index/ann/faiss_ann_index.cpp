@@ -800,7 +800,8 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
                     "HNSW search parameters should not be null for HNSW index");
         }
         faiss::SearchParametersHNSW* param = new faiss::SearchParametersHNSW();
-        param->efSearch = hnsw_params->ef_search;
+        // Keep the HNSW search budget at least as large as the requested TopN.
+        param->efSearch = std::max(hnsw_params->ef_search, k);
         param->check_relative_distance = hnsw_params->check_relative_distance;
         // FAISS's unbounded HNSW search ignores the selector and can return filtered-out rows.
         param->bounded_queue = hnsw_params->bounded_queue || id_sel != nullptr;

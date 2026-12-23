@@ -1043,10 +1043,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
     public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
-            "ann_index_candidate_rows_threshold";
-    public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
-            "ann_index_candidate_rows_percent_threshold";
+    public static final String ANN_INDEX_MAX_DISTANCE_COMPUTATIONS =
+            "ann_index_max_distance_computations";
 
     public static final String DEBUG_VARIANT_MAX_SUBCOLUMNS_COUNT = "debug_variant_max_subcolumns_count";
 
@@ -3912,35 +3910,17 @@ public class SessionVariable implements Serializable, Writable {
                     + "Zero probes one list."})
     public double ivfNprobeRatio = 0.05;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsThreshold",
-            description = {"Skip ANN index when candidate rows before ANN search are less "
-                    + "than this threshold. 0 disables the absolute row threshold",
-                    "Skip ANN index when candidate rows before ANN search are less "
-                            + "than this threshold. 0 disables the absolute row threshold"})
-    public long annIndexCandidateRowsThreshold = 0;
+    @VariableMgr.VarAttr(name = ANN_INDEX_MAX_DISTANCE_COMPUTATIONS, needForward = true,
+            checker = "checkAnnIndexMaxDistanceComputations",
+            description = {"当一个 Segment 内的候选行数与向量维度的乘积不超过该值时，使用精确计算。设为 0 禁用此回退。",
+                    "Use exact vector evaluation when candidate rows times vector dimension "
+                            + "in a segment is at most this value. 0 disables this fallback."})
+    public long annIndexMaxDistanceComputations = 2_048_000L;
 
-    @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD, needForward = true,
-            checker = "checkAnnIndexCandidateRowsPercentThreshold",
-            description = {"Skip ANN index when candidate row ratio before ANN search is less "
-                    + "than this threshold",
-                    "Skip ANN index when candidate row ratio before ANN search is less "
-                            + "than this threshold"})
-    public double annIndexCandidateRowsPercentThreshold = 0.3;
-
-    public void checkAnnIndexCandidateRowsThreshold(String value) {
-        long threshold = Long.parseLong(value);
-        if (threshold < 0) {
+    public void checkAnnIndexMaxDistanceComputations(String value) {
+        if (Long.parseLong(value) < 0) {
             throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_THRESHOLD + " should be greater than or equal to 0");
-        }
-    }
-
-    public void checkAnnIndexCandidateRowsPercentThreshold(String value) {
-        double threshold = Double.parseDouble(value);
-        if (Double.isNaN(threshold) || Double.isInfinite(threshold) || threshold < 0 || threshold > 1) {
-            throw new InvalidParameterException(
-                    ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD + " should be between 0 and 1");
+                    ANN_INDEX_MAX_DISTANCE_COMPUTATIONS + " should be greater than or equal to 0");
         }
     }
 
@@ -6162,8 +6142,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
         tResult.setIvfNprobeRatio(ivfNprobeRatio);
-        tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
-        tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
+        tResult.setAnnIndexMaxDistanceComputations(annIndexMaxDistanceComputations);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
         tResult.setEnableExtendedRegex(enableExtendedRegex);
         tResult.setEnableHyperscanFallback(enableHyperscanFallback);

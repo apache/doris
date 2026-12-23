@@ -493,11 +493,7 @@ struct TQueryOptions {
   // Default 8MB. Sent by FE session variable preferred_block_size_bytes.
   218: optional i64 preferred_block_size_bytes = 8388608
 
-  // ANN search falls back to exact vector distance evaluation when candidate rows
-  // before ANN search are less than this value. 0 disables the absolute threshold.
-  219: optional i64 ann_index_candidate_rows_threshold = 0
-  // Candidate row ratio threshold against segment rows. Existing default is 0.3.
-  220: optional double ann_index_candidate_rows_percent_threshold = 0.3
+  // 219 and 220 are reserved for the retired ANN candidate row count and ratio thresholds.
 
   // Controls expression-based ZoneMap pruning for readers that honor this option.
   // FileScannerV2 always enables safe expression ZoneMap pruning.
@@ -551,6 +547,9 @@ struct TQueryOptions {
   // 0 keeps the absolute ivf_nprobe. Segments built with adaptive nlist differ in nlist, so a
   // ratio keeps the probed fraction (and recall) consistent across segment sizes.
   1009: optional double ivf_nprobe_ratio = 0.0;
+  // Inclusive per-segment budget for exact evaluation (candidate rows * vector dimension).
+  // Zero disables this fallback.
+  1010: optional i64 ann_index_max_distance_computations = 2048000;
 }
 
 
