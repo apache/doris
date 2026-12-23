@@ -72,6 +72,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -168,16 +170,21 @@ class FileScanStatsTest {
                 ConnectorMvccSnapshot.builder().snapshotId(1).statistics(stats).build()));
     }
 
-    private PhysicalFileScan historicalScan(long rows) {
-        PhysicalFileScan historical = Mockito.mock(PhysicalFileScan.class);
+    private Optional<TableSnapshot> pinHistorical(long rows) {
         Optional<TableSnapshot> version = Optional.of(TableSnapshot.versionOf("2"));
-        Mockito.when(historical.getTable()).thenReturn(table);
-        Mockito.when(historical.getTableSnapshot()).thenReturn(version);
-        Mockito.when(historical.getOutput()).thenReturn(List.of(key));
         String selector = MvccReadSelector.of(version, Optional.empty()).getKey();
         ConnectorSnapshotStatistics older = new ConnectorSnapshotStatistics(rows, Map.of(7, new ColumnNdv(25, 500)));
         ctx.getStatementContext().setSnapshot(new MvccTableInfo(table, selector), PluginDrivenMvccSnapshot.deferred(
                 ConnectorMvccSnapshot.builder().snapshotId(2).statistics(older).build()));
+        return version;
+    }
+
+    private PhysicalFileScan historicalScan(long rows) {
+        Optional<TableSnapshot> version = pinHistorical(rows);
+        PhysicalFileScan historical = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(historical.getTable()).thenReturn(table);
+        Mockito.when(historical.getTableSnapshot()).thenReturn(version);
+        Mockito.when(historical.getOutput()).thenReturn(List.of(key));
         return historical;
     }
 
@@ -222,14 +229,35 @@ class FileScanStatsTest {
         Assertions.assertEquals(40, currentKey().ndv);
     }
 
+    private CascadesContext joinReorderContext() {
+        CascadesContext context = Mockito.mock(CascadesContext.class);
+        Mockito.when(context.getConnectContext()).thenReturn(ctx);
+        Mockito.when(context.getStatementContext()).thenReturn(ctx.getStatementContext());
+        return context;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-100, true", "-2, true", "-1, true", "0, false", "100, false"})
+    void joinReorderUsesTheSelectedSnapshotRowCount(long rows, boolean disabled) {
+        pinLatest();
+        Mockito.when(table.getRowCount()).thenReturn(1000L);
+        Optional<TableSnapshot> version = pinHistorical(rows);
+        Mockito.when(scan.getTableSnapshot()).thenReturn(version);
+
+        Optional<String> reason = StatsCalculator.disableJoinReorderIfStatsInvalid(
+                List.of(scan), joinReorderContext());
+        Assertions.assertEquals(disabled, reason.isPresent());
+        Assertions.assertEquals(disabled, ctx.getSessionVariable().isDisableJoinReorder());
+        Assertions.assertEquals(disabled, ctx.getStatementContext().isJoinReorderDisabledByStats());
+        Mockito.verify(table, Mockito.never()).getRowCount();
+    }
+
     @Test
     void coldTableCacheDoesNotDisableJoinReorderWhenThePinHasRows() {
         pinLatest();
         cache("k", ColumnStatistic.UNKNOWN);
         Mockito.when(table.getRowCount()).thenReturn(-1L);
-        CascadesContext context = Mockito.mock(CascadesContext.class);
-        Mockito.when(context.getConnectContext()).thenReturn(ctx);
-        Mockito.when(context.getStatementContext()).thenReturn(ctx.getStatementContext());
+        CascadesContext context = joinReorderContext();
         Assertions.assertTrue(StatsCalculator.disableJoinReorderIfStatsInvalid(List.of(scan), context).isEmpty());
         Assertions.assertFalse(ctx.getSessionVariable().isDisableJoinReorder());
         Assertions.assertEquals(100, StatsCalculator.getMaxTableRowCount(List.of(scan), context));

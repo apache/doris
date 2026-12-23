@@ -244,8 +244,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         boolean enableDebugLog = LOG.isDebugEnabled();
         for (CatalogRelation scan : scans) {
             double rowCount = calculator.getTableRowCount(scan);
-            // row count not available
-            if (rowCount == -1) {
+            // Snapshot counts can fall below -1 when position deletes outnumber live records.
+            // Never reorder joins using the one-row fallback for an unknown count.
+            if (rowCount < 0) {
                 if (enableDebugLog) {
                     LOG.debug("disable join reorder since row count not available: "
                             + scan.getTable().getNameWithFullQualifiers());
