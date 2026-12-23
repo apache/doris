@@ -91,7 +91,8 @@ def inputs(version, *, exporting=False):
             continue
         require(re.fullmatch(common.HEX, digest), "invalid fixture archive digest")
         archives.append(entry)
-    require(len(archives) == (6 if version == "hive2" else 8), "unexpected Hive fixture archives")
+    expected_archives = len(OSS_TARGETS - excluded)
+    require(expected_archives > 0 and len(archives) == expected_archives, "unexpected Hive fixture archives")
     return common.ordered(names), common.ordered(archives)
 
 

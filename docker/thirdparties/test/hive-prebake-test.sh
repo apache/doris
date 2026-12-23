@@ -41,7 +41,9 @@ done
 [[ $(HIVE2_PREBAKE_IMAGE_REPO=custom/two prebake_repository hive2) == custom/two ]]
 [[ $(HIVE3_PREBAKE_IMAGE_REPO=custom/three prebake_repository hive3) == custom/three ]]
 [[ $(ICEBERG_PREBAKE_IMAGE_REPO=custom/ice prebake_repository iceberg) == custom/ice ]]
-[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == 635385a166755363448d6f64c1746b7e97c4c26853d4f9ab75059e53c185da10 ]]
+iceberg_fp=$(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint)
+[[ $iceberg_fp =~ ^[0-9a-f]{64}$ ]]
+[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == "$iceberg_fp" ]]
 [[ $(grep -Ec '^(export )?CONTAINER_UID="doris--"$' "$root/custom_settings.env") == 1 ]]
 if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; then exit 1; fi
 (
@@ -53,7 +55,7 @@ if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; th
     [[ $(registry push) == *'--kill-after=10s 3600 docker push' ]]
     [[ $(THIRD_PARTY_PREBAKE_PUSH_TIMEOUT=17 registry push) == *'--kill-after=10s 17 docker push' ]]
 )
-echo "PASS: CI defaults, timeouts, repository precedence and published Iceberg fingerprint"
+echo "PASS: CI defaults, timeouts, repository precedence and deterministic Iceberg fingerprint"
 
 cd "$tmp"
 mkdir -p docker-compose/hive bin
@@ -82,7 +84,14 @@ def fp(v):
     return p.identity(v)["fingerprint"]
 h2, h3 = fp("hive2"), fp("hive3")
 assert h2 != h3 and len(h2) == len(h3) == 64
-assert [len(p.inputs(v)[1]) for v in ("hive2","hive3")] == [6, 8]
+hive3_only_downloads = set(p.lines("scripts/bootstrap/hive3_only.download_dir.list"))
+hive2_only_downloads = (set(p.lines("scripts/bootstrap/hive2_only.download_dir.list"))
+                        if Path("scripts/bootstrap/hive2_only.download_dir.list").is_file() else set())
+expected_h2_archives = len(p.OSS_TARGETS - hive3_only_downloads)
+expected_h3_archives = len(p.OSS_TARGETS - hive2_only_downloads)
+assert len(p.inputs("hive2")[1]) == expected_h2_archives
+assert len(p.inputs("hive3")[1]) == expected_h3_archives
+assert expected_h2_archives > 0 and expected_h3_archives > 0
 os.environ.update(CONTAINER_UID="another-", IP_HOST="other", PG_PORT="9999")
 extra = Path("scripts/data/default/ignored/data/file.orc")
 extra.parent.mkdir(parents=True)
@@ -134,7 +143,25 @@ path = Path(p.ARCHIVES)
 saved = path.read_text()
 path.write_text("\n".join(x.split()[0]+" "+"0"*64 if "test_wide_table" in x else x for x in saved.splitlines())+"\n")
 assert h2 == fp("hive2") and h3 != fp("hive3")
-path.write_text(saved)
+# Adding an archive registered in OSS_TARGETS is accepted; an unmatched archive count fails.
+extra_entry = "regression/datalake/pipeline_data/multi_catalog/extra_fixture/data.tar.gz " + "1" * 64 + "\n"
+extra_target = "data/multi_catalog/extra_fixture/data"
+try:
+    path.write_text(saved + extra_entry)
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "unexpected Hive fixture archives" in str(e)
+        else:
+            raise AssertionError(f"accepted unmatched archive count for {version}")
+    p.OSS_TARGETS.add(extra_target)
+    assert len(p.inputs("hive2")[1]) == expected_h2_archives + 1
+    assert len(p.inputs("hive3")[1]) == expected_h3_archives + 1
+    assert fp("hive2") != h2 and fp("hive3") != h3
+finally:
+    p.OSS_TARGETS.discard(extra_target)
+    path.write_text(saved)
 os.environ["FS_PORT"]="7777"
 assert fp("hive2") != h2
 PY

@@ -77,10 +77,15 @@ done
 for pid in "${pids[@]}"; do wait "$pid"; done
 dir=$(cat "$tmp/dir1")
 [[ $(sort -u "$tmp"/dir? | wc -l) -eq 1 ]]
-[[ $(find "$dir" -name '*.jar' -type f | wc -l) -eq 17 ]]
+manifest_jars=$(wc -l <"$hive/fixture-jars.manifest")
+auxlib_jars=$(for pack in "$scripts"/auxlib/*.tar.gz; do tar -tzf "$pack"; done | grep -c '\.jar$')
+expected_requests=$((manifest_jars + 1))
+expected_jars=$((expected_requests + auxlib_jars))
+[[ $manifest_jars -gt 0 && $auxlib_jars -gt 0 ]]
+[[ $(find "$dir" -name '*.jar' -type f | wc -l) -eq $expected_jars ]]
 [[ -z $(find "$scripts/auxlib" -name '*.jar') ]]
 [[ -z $(find "$hive/cache" -name '.auxlib.*') ]]
-if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq 15 ]]; fi
+if command -v flock >/dev/null; then [[ $(wc -l <"$REQUESTS") -eq $expected_requests ]]; fi
 echo "PASS: bad digest, HTTP 404 and concurrent auxlib preparation"
 
 while read -r path _; do
@@ -97,13 +102,22 @@ while read -r path _; do
 done <"$src/fixture-archives.manifest" >"$hive/fixture-archives.manifest"
 mkdir -p "$scripts"/data/{multi_catalog/{test_complex_types,test_compress_partitioned,test_wide_table,logs1_parquet},tvf/{test_hdfs_tvf_compression,test_tvf},test/t}
 tar -czf "$scripts/data/test/t/data.tar.gz" -C "$tmp/src" data
+total_archives=$(wc -l <"$hive/fixture-archives.manifest")
+hive3_only_archives=$(awk 'NF && $1 !~ /^#/' "$scripts/bootstrap/hive3_only.download_dir.list" | wc -l)
+hive2_archives=$((total_archives - hive3_only_archives))
+[[ $hive2_archives -gt 0 && $hive3_only_archives -gt 0 && $hive2_archives -lt $total_archives ]]
 : >"$REQUESTS"
 bash "$scripts/prepare-hive-data.sh"
-[[ $(wc -l <"$REQUESTS") -eq 6 && -f "$scripts/data/test/t/data/input" ]]
-if grep -Eq 'test_wide_table|logs1_parquet' "$REQUESTS"; then exit 1; fi
+[[ $(wc -l <"$REQUESTS") -eq $hive2_archives && -f "$scripts/data/test/t/data/input" ]]
+while read -r rel; do
+    [[ -n $rel && $rel != \#* ]] || continue
+    suite=${rel#data/}
+    suite=${suite%/data}
+    if grep -Fq "$suite" "$REQUESTS"; then exit 1; fi
+done <"$scripts/bootstrap/hive3_only.download_dir.list"
 HIVE_BOOTSTRAP_GROUPS=common,hive3_only bash "$scripts/prepare-hive-data.sh"
-[[ $(wc -l <"$REQUESTS") -eq 8 && -s "$scripts/data/multi_catalog/test_wide_table/data/input" ]]
-echo "PASS: Hive2 selects six archives and Hive3 adds only the other two"
+[[ $(wc -l <"$REQUESTS") -eq $total_archives && -s "$scripts/data/multi_catalog/test_wide_table/data/input" ]]
+echo "PASS: Hive2 skips hive3_only archives and Hive3 adds only the remaining archives"
 
 
 # Each local tar owns exactly its data/ child. Existing suite sources stay put.
@@ -193,7 +207,7 @@ git -C "$hive" rm --cached -q scripts/data/test/t/data/protected
 touch "$scripts/tpch1.db/old_partition"
 : >"$REQUESTS"
 HIVE_PREBAKE_BUILD=1 prepare
-[[ ! -e "$scripts/tpch1.db/old_partition" && $(wc -l <"$REQUESTS") -eq 6 ]]
+[[ ! -e "$scripts/tpch1.db/old_partition" && $(wc -l <"$REQUESTS") -eq $hive2_archives ]]
 cmp "$suite/data.tar.gz" "$tmp/valid.tar.gz"
 echo "PASS: clean local data, rejected unsafe archives, tracked paths and fresh export inputs"
 
