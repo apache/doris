@@ -17,11 +17,6 @@
 
 suite("iceberg_rest_storage_test", "p2,external") {
 
-    def storageEndpoint = { String key ->
-        String endpoint = requireConf(key)
-        endpoint ==~ /(?i)https?:\/\/.+/ ? endpoint : "https://${endpoint}"
-    }
-
     def testQueryAndInsert = { String catalogProperties, String prefix ->
 
         // =======  BASIC CATALOG AND DATABASE SETUP  =======

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_paimon_deletion_vector_oss", "p0,external") {
+suite("test_paimon_deletion_vector_oss", "p2,external") {
 
     logger.info("start paimon test")
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
@@ -26,10 +26,10 @@ suite("test_paimon_deletion_vector_oss", "p0,external") {
 
     try {
         String catalog_name = "test_paimon_deletion_vector_oss"
-        String ossAccessKey = context.config.otherConfigs.get("ossAccessKey")
-        String ossSecretKey = context.config.otherConfigs.get("ossSecretKey")
-        String ossEndpoint = context.config.otherConfigs.get("ossEndpoint")
-        String bucket = context.config.otherConfigs.get("ossBucket")
+        String ossAccessKey = requireConf("ossAccessKey")
+        String ossSecretKey = requireConf("ossSecretKey")
+        String ossEndpoint = requireConf("ossEndpoint")
+        String bucket = requireConf("ossBucket")
 
         sql """drop catalog if exists ${catalog_name}"""
         sql """create catalog if not exists ${catalog_name} properties (

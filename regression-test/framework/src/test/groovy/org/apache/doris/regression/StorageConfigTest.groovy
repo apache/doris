@@ -28,6 +28,25 @@ class StorageConfigTest {
     File configDirectory
 
     @Test
+    void storageEndpointsPreserveExplicitSchemes() {
+        assertEquals("https://s3.example.test", StorageConfig.endpointUrl("s3.example.test"))
+        assertEquals("https://s3.example.test", StorageConfig.endpointUrl("https://s3.example.test/"))
+        assertEquals("http://localhost:9000", StorageConfig.endpointUrl("http://localhost:9000"))
+    }
+
+    @Test
+    void fixtureUrlsUseContainerPathsForAzureAndVirtualHostsForS3() {
+        assertEquals("https://example.blob.core.windows.net/fixtures",
+                StorageConfig.fixtureUrl("Azure", "fixtures", "https://example.blob.core.windows.net/", "https"))
+        assertEquals("https://fixtures.s3.example.test",
+                StorageConfig.fixtureUrl("S3", "fixtures", "s3.example.test", "https"))
+        assertEquals("https://fixtures.s3.example.test",
+                StorageConfig.fixtureUrl("S3", "fixtures", "https://s3.example.test/", "http"))
+        assertEquals("http://fixtures.s3.example.test",
+                StorageConfig.fixtureUrl("S3", "fixtures", "s3.example.test", "http"))
+    }
+
+    @Test
     void awsFixtureSettingsAreAvailableWhenLoadedFromConf() {
         File conf = new File(configDirectory, "regression-conf.groovy")
         File custom = new File(configDirectory, "regression-conf-custom.groovy")

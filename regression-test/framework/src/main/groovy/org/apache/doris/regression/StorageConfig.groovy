@@ -29,6 +29,20 @@ final class StorageConfig {
         oss: "OSS", cos: "COS", obs: "OBS", aws: "S3", gcs: "GCP", azure: "Azure"
     ]
 
+    static String endpointUrl(String endpoint, String defaultScheme = "https") {
+        String url = endpoint.replaceFirst('/+$', '')
+        return url.contains("://") ? url : "${defaultScheme}://${url}".toString()
+    }
+
+    static String fixtureUrl(String provider, String bucket, String endpoint, String defaultScheme) {
+        String url = endpointUrl(endpoint, defaultScheme)
+        if (provider.equalsIgnoreCase("azure")) {
+            return "${url}/${bucket}"
+        }
+        int host = url.indexOf("://") + 3
+        return "${url.substring(0, host)}${bucket}.${url.substring(host)}"
+    }
+
     static String selectFixtureProvider(Properties properties) {
         String provider = configured(properties, "fixtureStorageProvider")
         if (provider == null) {

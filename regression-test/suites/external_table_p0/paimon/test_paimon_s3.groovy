@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_paimon_s3", "p0,external") {
+suite("test_paimon_s3", "p2,external") {
     def testQuery = { String catalogProperties, String prefix, String dbName ->
         def catalog_name = "test_paimon_on_fs_${prefix}_catalog"
         sql """
@@ -60,8 +60,8 @@ suite("test_paimon_s3", "p0,external") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String s3_warehouse = "s3://${requireConf("awsBucket")}/paimon_warehouse"
-        String aws_ak = context.config.otherConfigs.get("awsAccessKey")
-        String aws_sk = context.config.otherConfigs.get("awsSecretKey")
+        String aws_ak = requireConf("awsAccessKey")
+        String aws_sk = requireConf("awsSecretKey")
         String aws_endpoint = requireConf("awsEndpoint")
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',

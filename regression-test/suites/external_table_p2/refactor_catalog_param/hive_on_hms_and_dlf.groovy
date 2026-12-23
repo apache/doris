@@ -400,7 +400,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     /*-----S3------*/
     String s3_ak = context.config.otherConfigs.get("awsAccessKey")
     String s3_sk = context.config.otherConfigs.get("awsSecretKey")
-    String s3_endpoint = "http://${requireConf("awsEndpoint")}/"
+    String s3_endpoint = storageEndpoint("awsEndpoint")
     String s3_region = requireConf("awsRegion")
     String s3_parent_path = "${requireConf("awsBucket")}/refactor-test"
     String s3_storage_properties = """

@@ -351,7 +351,7 @@ suite("iceberg_and_hive_on_glue", "p2,external") {
     /*--------GLUE START-----------*/
     String s3_ak = requireConf("awsAccessKey")
     String s3_sk = requireConf("awsSecretKey")
-    String s3_endpoint = "http://${requireConf("awsEndpoint")}/"
+    String s3_endpoint = storageEndpoint("awsEndpoint")
     String glueEndpoint = requireConf("awsGlueEndpoint")
     String s3_warehouse = "s3://${requireConf("awsBucket")}/iceberg-glue/"
 

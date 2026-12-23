@@ -40,6 +40,7 @@ import org.apache.doris.regression.util.RowsetMetaUtils
 import org.apache.doris.thrift.TNetworkAddress
 import org.apache.doris.thrift.TSyncLoadForTabletsRequest
 import org.apache.doris.regression.RegressionTest
+import org.apache.doris.regression.StorageConfig
 import org.apache.doris.regression.action.FlightRecordAction
 import org.apache.doris.regression.action.BenchmarkAction
 import org.apache.doris.regression.action.ProfileAction
@@ -1434,16 +1435,13 @@ class Suite implements GroovyInterceptable {
         return sk
     }
 
-    String getS3Url() {
-        String bucket = requireConf("s3BucketName")
-        String endpoint = requireConf("s3Endpoint").replaceFirst('/+$', '')
-        int separator = endpoint.indexOf("://")
-        String scheme = separator < 0 ? "http" : endpoint.substring(0, separator)
-        String authority = separator < 0 ? endpoint : endpoint.substring(separator + 3)
-        if (requireConf("s3Provider").equalsIgnoreCase("AZURE")) {
-            return "${scheme}://${authority}/${bucket}"
-        }
-        return "${scheme}://${bucket}.${authority}"
+    String storageEndpoint(String key) {
+        return StorageConfig.endpointUrl(requireConf(key))
+    }
+
+    String getS3Url(String defaultScheme = "http") {
+        return StorageConfig.fixtureUrl(requireConf("s3Provider"), requireConf("s3BucketName"),
+                requireConf("s3Endpoint"), defaultScheme)
     }
 
     synchronized AmazonS3 getS3Client() {

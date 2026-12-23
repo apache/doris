@@ -39,7 +39,7 @@ configuration. Check enable flags and unconditional skip guards before provision
 | JDBC and CDC | DB2, OceanBase, SQLServer and matching drivers; OceanBase CDC service for CDC suites | Reuse thirdparties initialization scripts; many cases create rows themselves |
 | Trino connector | Doris embedded connector artifacts plus Hive TPC-H ORC/Parquet or SQLServer fixtures | Hive suites read eight tables in `tpch1_orc` and `tpch1_parquet`; these suites do not require a standalone Trino server |
 | Paimon filesystem | Configured OSS/COS/OBS/GCS containers and Azure ADLS container | Doris creates the tables and any required snapshots during the suites. Azure validates both `abfs` and `abfss`. |
-| Paimon HMS | HMS and the selected HDFS or object-storage provider | The provider-specific suites create their own data. Include `kerberos` in `PAIMON_HMS_PROVIDERS` to run its separate suite with the authenticated HMS and HDFS services. |
+| Paimon HMS | HMS and the selected HDFS or object-storage provider | The provider-specific suites create their own data. The HDFS suite also uses HiveServer2 to register an external alias with an explicit location. Include `kerberos` in `PAIMON_HMS_PROVIDERS` to run its separate suite with the authenticated HMS and HDFS services. |
 | Iceberg V3 row lineage | Docker Iceberg REST catalog and storage | Use the matching Docker bootstrap and Iceberg version |
 | Glue and S3Tables | AWS Glue, S3Tables namespace/buckets and permissions | Active Glue-backed variants need AWS resources; Aliyun OSS does not exercise this path |
 | Multi-cloud storage | AWS, COS, OBS, Azure Blob/ADLS and GCS access, endpoints and buckets | Storage parameter, TVF and export suites generally create their own files; preserve the transport-specific variants |
@@ -70,7 +70,7 @@ regression and Docker steps when rolling out this revision.
 | AWS Glue | Set `awsGlueEndpoint` alongside the AWS bucket and credentials. |
 | MaxCompute P2 | Set `enableMaxComputeTest`, `mcEndpoint`, `mcAccessKey`, `mcSecretKey`, `mcStorageQuota`, and each project used by the selected suites (`mcDefaultProject`, `mcCrossProject`, `mcSchemaProject`, `mcWriteProject`). The write project needs schema, table and data-write permissions. |
 | Iceberg legacy DLF | Set `dlf_uid`, `dlf_catalog_id`, `dlf_region`, `dlf_endpoint`, `dlf_access_key`, `dlf_secret_key` and `icebergDlfWarehouse`. The metadata-only read variants use the registered table described in the DLF fixture instructions. |
-| Non-default Hive and Kerberos deployments | Override `externalEnvIp`, `hive2HmsPort`, `hive3HmsPort`, `hive3HdfsPort`, `kerberosPrimaryHmsPort`, `kerberosPrimaryHdfsPort` and `kerberosPrimaryKeytabDir` as needed. The primary settings refer to the first Kerberos Docker stack. |
+| Non-default Hive and Kerberos deployments | Override `externalEnvIp`, `hive2HmsPort`, `hive3HmsPort`, `hive3HdfsPort`, `hive3ServerPort`, `kerberosPrimaryHmsPort`, `kerberosPrimaryHdfsPort` and `kerberosPrimaryKeytabDir` as needed. The primary settings refer to the first Kerberos Docker stack. |
 | Rootless CI managed fixtures and backups | Set `ciFixtureBaseUrl` to the base URL of the published fixture bucket. When enabling managed backups, set `ciBackupRepositoryEnabled` and the corresponding bucket, endpoint, region, profile and prefix in the External conf. |
 
 ## Reuse published bootstrap data

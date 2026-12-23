@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.junit.jupiter.api.Assertions
+import org.junit.jupiter.api.function.Executable
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
 import software.amazon.awssdk.core.exception.SdkClientException
@@ -34,32 +36,55 @@ private static void createCatalog(Suite suite, String name, String properties) {
     """
 }
 
+// Exercise Hive's storage descriptor independently of the cloud location-in-properties path.
+private static void checkHiveRegistration(Suite suite, String catalog, String dbName, List expected) {
+    suite.setHivePrefix("hive3")
+    def description = suite.hive_docker("DESCRIBE FORMATTED ${dbName}.external_test_table")
+    String location = description.find { it[0]?.trim() == "Location:" }[1].trim()
+    String alias = "${dbName}.hive_registered"
+    suite.hive_docker """
+        CREATE EXTERNAL TABLE ${alias}
+        STORED BY 'org.apache.paimon.hive.PaimonStorageHandler'
+        LOCATION '${location}'
+    """
+    try {
+        suite.assertEquals(expected, suite.sql("SELECT a, b FROM ${catalog}.${alias} ORDER BY a, b"))
+    } finally {
+        suite.hive_docker "DROP TABLE ${alias}"
+    }
+}
+
 Suite.metaClass.checkPaimonHmsFixture = { String writer, String writerProperties, String dbName,
                                         String runId, int count, String label, Map<String, String> readers ->
     Suite suite = delegate as Suite
-    List<String> catalogs = []
+    List<Executable> cleanup = []
     Map<String, List> warmRows = [:]
     String writerTable = "${writer}.${dbName}.external_test_table"
 
     try {
         createCatalog(suite, writer, writerProperties)
-        catalogs.add(writer)
+        cleanup.add({ suite.sql "DROP CATALOG ${writer}" } as Executable)
         suite.sql "CREATE DATABASE ${writer}.${dbName}"
+        cleanup.add({ suite.sql "DROP DATABASE IF EXISTS ${writer}.${dbName}" } as Executable)
         suite.sql """
             CREATE TABLE ${writerTable} (a INT, b STRING) ENGINE=paimon
             PROPERTIES ("bucket" = "-1")
         """
+        cleanup.add({ suite.sql "DROP TABLE IF EXISTS ${writerTable}" } as Executable)
         String rows = Collections.nCopies(count, "(11111111, '${label}')".toString()).join(", ")
         suite.sql "INSERT INTO ${writerTable} VALUES ${rows}"
 
         readers.each { String tag, String properties ->
             String catalog = "ph_${tag}_${runId}"
             createCatalog(suite, catalog, properties + ", 'meta.cache.paimon.table.ttl-second' = '3600'")
-            catalogs.add(catalog)
+            cleanup.add({ suite.sql "DROP CATALOG ${catalog}" } as Executable)
             String selectRows = "SELECT a, b FROM ${catalog}.${dbName}.external_test_table"
             suite.sql "SET force_jni_scanner=false"
             suite."order_qt_${tag}"(selectRows)
             warmRows[catalog] = suite.sql "${selectRows} ORDER BY a, b"
+            if (tag == "hdfs") {
+                checkHiveRegistration(suite, catalog, dbName, warmRows[catalog])
+            }
             suite.sql "SET force_jni_scanner=true"
             suite."order_qt_${tag}"(selectRows)
         }
@@ -92,7 +117,8 @@ Suite.metaClass.checkPaimonHmsFixture = { String writer, String writerProperties
             suite.assertEquals([[1L, (long) original.size()], [2L, (long) latest.size()]], snapshots)
         }
     } finally {
-        catalogs.reverseEach { String catalog -> suite.sql "DROP CATALOG ${catalog}" }
+        // Unwind only resources created by this run, even if an earlier drop fails.
+        Assertions.assertAll(cleanup.reverse())
     }
 }
 
@@ -171,8 +197,12 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
                 .build()
         try {
             gcsClient.putObject({ request -> request.bucket(bucket).key(probeKey) }, RequestBody.fromString(runId))
-            def probe = gcsClient.getObjectAsBytes { request -> request.bucket(bucket).key(probeKey) }
-            suite.assertEquals(runId, probe.asUtf8String())
+            try {
+                def probe = gcsClient.getObjectAsBytes { request -> request.bucket(bucket).key(probeKey) }
+                suite.assertEquals(runId, probe.asUtf8String())
+            } finally {
+                gcsClient.deleteObject { request -> request.bucket(bucket).key(probeKey) }
+            }
         } catch (S3Exception e) {
             throw new IllegalStateException(
                     "GCS fixture preflight failed for ${fixturePrefix}: HTTP ${e.statusCode()}, ${e.awsErrorDetails().errorCode()}")

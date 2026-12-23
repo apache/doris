@@ -317,7 +317,7 @@ def deploymentKeys = [
     "dlf_uid", "dlf_catalog_id", "dlf_endpoint", "dlf_region", "dlf_access_key", "dlf_secret_key",
     "dlfWarehouse", "icebergDlfWarehouse", "icebergEqualDeleteWarehouse",
     "ossHdfsBucket", "ossHdfsEndpoint", "ossHdfsRegion",
-    "externalEnvIp", "hive2HmsPort", "hive3HmsPort", "hive3HdfsPort",
+    "externalEnvIp", "hive2HmsPort", "hive3HmsPort", "hive3HdfsPort", "hive3ServerPort",
     "kerberosPrimaryHmsPort", "kerberosPrimaryHdfsPort", "kerberosPrimaryKeytabDir",
     "enableExternalHiveTest", "enableExternalIcebergTest", "enableOssHdfsHmsCatalogTest",
     "iceberg_rest_uri_port_s3", "emrHmsProps",

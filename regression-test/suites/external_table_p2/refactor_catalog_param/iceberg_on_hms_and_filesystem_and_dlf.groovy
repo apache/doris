@@ -396,13 +396,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     /*-----S3------*/
     String s3_ak = context.config.otherConfigs.get("awsAccessKey")
     String s3_sk = context.config.otherConfigs.get("awsSecretKey")
-    String s3_endpoint = context.config.otherConfigs.get("awsEndpoint")
+    String s3_endpoint = storageEndpoint("awsEndpoint")
     String s3_region = context.config.otherConfigs.get("awsRegion")
     String s3_parent_path = "${requireConf("awsBucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
-      's3.endpoint' = 'http://${s3_endpoint}'
+      's3.endpoint' = '${s3_endpoint}'
     """
     String s3_region_param = """
      's3.region' = '${s3_region}',
