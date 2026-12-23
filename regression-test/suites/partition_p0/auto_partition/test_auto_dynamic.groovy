@@ -128,9 +128,9 @@ suite("test_auto_dynamic", "nonConcurrent") {
         if (insertException != null) {
             part_result = sql " show partitions from auto_dynamic "
             def partitionNames = part_result.collect { it[1] }
-            def expectedSurvivingPartitions = ["p20240101000000", "p29000101000000", "p30000101000000"]
+            def expectedSurvivingPartitions = ["p2024", "p2900", "p3000"]
             // A stale short-interval run can only delete the out-of-range p1900 partition before commit.
-            assertTrue(!partitionNames.contains("p19000101000000")
+            assertTrue(!partitionNames.contains("p1900")
                 && partitionNames.containsAll(expectedSurvivingPartitions),
                 "Unexpected insert failure: ${insertException}, partitions: ${partitionNames}")
             return true
@@ -141,13 +141,13 @@ suite("test_auto_dynamic", "nonConcurrent") {
         for (int retry = 0; retry < 1200; retry++) {
             part_result = sql " show partitions from auto_dynamic "
             partitionNames = part_result.collect { it[1] }
-            if (!partitionNames.contains("p19000101000000")) {
+            if (!partitionNames.contains("p1900")) {
                 break
             }
             sleep(1000)
         }
         // Changing the interval does not wake a scheduler that is already sleeping.
-        assertTrue(!partitionNames.contains("p19000101000000"),
+        assertTrue(!partitionNames.contains("p1900"),
             "Dynamic partition scheduler did not recycle p1900 within 1200 seconds, partitions: ${partitionNames}")
         log.info("${part_result}".toString())
         assertTrue(part_result.size() == 3 || part_result.size() == 4,

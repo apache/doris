@@ -267,7 +267,21 @@ private:
         std::transform(range_type.begin(), range_type.end(), range_type.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-        res_data.resize(15 * input_rows_count);
+        size_t date_fields = 6;
+        if (range_type == "year") {
+            date_fields = 1;
+        } else if (range_type == "month") {
+            date_fields = 2;
+        } else if (range_type == "day") {
+            date_fields = 3;
+        } else if (range_type == "hour") {
+            date_fields = 4;
+        } else if (range_type == "minute") {
+            date_fields = 5;
+        }
+        // 'p', four year digits, and two digits for each subsequent field.
+        const size_t name_len = 5 + 2 * (date_fields - 1);
+        res_data.resize(name_len * input_rows_count);
         for (int i = 0; i < input_rows_count; i++) {
             const auto& current_offsets = *offsets_list[2];
             const auto& current_chars = *chars_list[2];
@@ -290,40 +304,14 @@ private:
             for (int ni = 5, j = 1; ni <= size; ni += 3, j++) {
                 date_str[j] = to_split_s.substr(ni, 2);
             }
-            int curr_len = 0;
-
             res_data[res_offset[i - 1]] = 'p';
-            // raw => 2022-12-12 11:30:20
-            // year => 2022 01 01 00 00 00
-            // month => 2022 12 01 00 00 00
-            // day => 2022 12 12 00 00 00
-            // hour => 2022 12 12 11 00 00
-            // minute => 2022 12  11 30 00
-            // second => 2022 12 12 12 30 20
-
-            if (range_type == "year") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 1);
-                memcpy(&res_data[res_offset[i - 1]] + curr_len, "0101", 4);
-                curr_len += 4;
-            } else if (range_type == "month") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 2);
-                memcpy(&res_data[res_offset[i - 1]] + curr_len, "01", 2);
-                curr_len += 2;
-            } else if (range_type == "day") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 3);
-            } else if (range_type == "hour") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 4);
-            } else if (range_type == "minute") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 5);
-            } else if (range_type == "second") {
-                curr_len += _copy_date_str_of_len_to_res_data(res_data, res_offset, date_str, i, 6);
+            const size_t curr_len = _copy_date_str_of_len_to_res_data(res_data, res_offset,
+                                                                      date_str, i, date_fields);
+            if (curr_len < name_len) {
+                // DATE values do not include time fields.
+                std::fill_n(&res_data[res_offset[i - 1]] + curr_len, name_len - curr_len, '0');
             }
-
-            // fill in zero
-            int zero = 15 - curr_len;
-            std::fill_n(&res_data[res_offset[i - 1]] + curr_len, zero, '0');
-            curr_len += zero;
-            res_offset[i] = res_offset[i - 1] + curr_len;
+            res_offset[i] = res_offset[i - 1] + name_len;
         }
         block.get_by_position(result).column = std::move(res);
         return Status::OK();

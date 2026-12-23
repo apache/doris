@@ -171,10 +171,7 @@ public class PartitionExprUtil {
                 LocalDateTime beginLocalDateTime = beginDateTime instanceof DateLiteral
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
-                partitionName += String.format(DATETIME_NAME_FORMATTER,
-                        beginLocalDateTime.getYear(), beginLocalDateTime.getMonthValue(),
-                        beginLocalDateTime.getDayOfMonth(), beginLocalDateTime.getHour(),
-                        beginLocalDateTime.getMinute(), beginLocalDateTime.getSecond());
+                partitionName += formatRangePartitionName(beginLocalDateTime, intervalInfo);
                 LocalDateTime rangeStart = isMinimumTimeStampNs(beginDateTime)
                         && "date_trunc".equals(intervalInfo.fnName)
                         ? dateTrunc(beginLocalDateTime, intervalInfo.timeUnit) : beginLocalDateTime;
@@ -298,6 +295,32 @@ public class PartitionExprUtil {
     private static boolean isMinimumTimeStampNs(LiteralExpr value) {
         return value instanceof TimeStampNsLiteral
                 && ((Number) value.getRealValue()).longValue() == Long.MIN_VALUE;
+    }
+
+    private static String formatRangePartitionName(LocalDateTime start, FunctionIntervalInfo intervalInfo) {
+        if ("date_trunc".equals(intervalInfo.fnName)) {
+            switch (intervalInfo.timeUnit) {
+                case "year":
+                    return String.format("%04d", start.getYear());
+                case "month":
+                    return String.format("%04d%02d", start.getYear(), start.getMonthValue());
+                case "day":
+                    return String.format("%04d%02d%02d", start.getYear(), start.getMonthValue(),
+                            start.getDayOfMonth());
+                case "hour":
+                    return String.format("%04d%02d%02d%02d", start.getYear(), start.getMonthValue(),
+                            start.getDayOfMonth(), start.getHour());
+                case "minute":
+                    return String.format("%04d%02d%02d%02d%02d", start.getYear(), start.getMonthValue(),
+                            start.getDayOfMonth(), start.getHour(), start.getMinute());
+                default:
+                    break;
+            }
+        }
+        // Keep second precision for other expressions, and for week and quarter where the
+        // scalar auto_partition_name function does not support naming those units.
+        return String.format(DATETIME_NAME_FORMATTER, start.getYear(), start.getMonthValue(),
+                start.getDayOfMonth(), start.getHour(), start.getMinute(), start.getSecond());
     }
 
     private static LocalDateTime dateTrunc(LocalDateTime value, String timeUnit) throws AnalysisException {
