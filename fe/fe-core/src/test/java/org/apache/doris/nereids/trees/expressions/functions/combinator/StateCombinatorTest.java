@@ -25,8 +25,11 @@ import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.PercentileReservoir;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.AggStateType;
@@ -45,6 +48,31 @@ class StateCombinatorTest {
     @BeforeEach
     void setUp() {
         MemoTestUtils.createConnectContext();
+    }
+
+    @Test
+    void testNullExtendedStateInput() {
+        SlotReference value = new SlotReference("v", DoubleType.INSTANCE, false);
+        Sum sum = new Sum(value);
+        AggStateType type = AggStateType.fromAggregateFunction(sum);
+        SlotReference state = new SlotReference("s", type, false);
+        MergeCombinator merge = new MergeCombinator(ImmutableList.of(state), sum);
+        Assertions.assertFalse(merge.nullable());
+
+        SlotReference extended = state.withNullable(true);
+        MergeCombinator afterJoin = merge.withChildren(ImmutableList.of(extended));
+        Assertions.assertTrue(afterJoin.nullable());
+        Assertions.assertFalse(afterJoin.withChildren(ImmutableList.of(state)).nullable());
+        Assertions.assertEquals(merge.getDataType(), afterJoin.getDataType());
+        Assertions.assertFalse(afterJoin.getNestedFunction().nullable());
+
+        UnionCombinator union = new UnionCombinator(ImmutableList.of(extended), sum);
+        Assertions.assertFalse(union.nullable());
+        Assertions.assertEquals(type, union.getDataType());
+
+        Count count = new Count(value);
+        SlotReference countState = new SlotReference("c", AggStateType.fromAggregateFunction(count), true);
+        Assertions.assertFalse(new MergeCombinator(ImmutableList.of(countState), count).nullable());
     }
 
     @Test

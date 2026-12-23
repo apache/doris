@@ -115,6 +115,8 @@ public:
 
     std::string get_function_name() const { return _function_name; }
 
+    bool get_result_is_nullable() const { return _result_is_nullable; }
+
     PrimitiveType get_primitive_type() const override { return PrimitiveType::TYPE_AGG_STATE; }
 
     const DataTypes& get_sub_types() const { return _sub_types; }

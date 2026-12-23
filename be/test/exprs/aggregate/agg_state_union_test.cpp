@@ -182,7 +182,7 @@ protected:
                                             nested, nested->get_argument_types(), state_type)
                                   : nested;
             auto checked = std::make_shared<ScratchCheckingAggregateFunction>(
-                    reader, DataTypes {state_type}, state_type);
+                    reader, state_type, DataTypes {state_type});
             EXPECT_EQ(checked->needs_deserialize_and_merge_scratch(),
                       nested->needs_deserialize_and_merge_scratch());
             EXPECT_EQ(checked->deserialize_and_merge_scratch_size(inputs[0]->size()),
