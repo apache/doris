@@ -2889,16 +2889,23 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
                                     .io_ctx = nullptr,
                                     .runtime_state = &state,
                                     .scanner_profile = &profile,
+                                    .push_down_agg_type = TPushAggOp::NONE,
+                                    .push_down_count_columns = std::vector<GlobalIndex> {},
+                                    .count_star_projection_only = true,
                             })
                         .ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_path("fake-table-reader-input");
+    split_options.all_runtime_filters_applied = false;
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     Block block = build_table_block(projected_columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     ASSERT_FALSE(eos);
+    ASSERT_GT(block.rows(), 0);
+    ASSERT_NE(fake_state->last_request, nullptr);
+    EXPECT_FALSE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(1)));
 
     // A reader with no updater leaves filtering to the scanner without rebuilding the request.
     fake_state->accept_runtime_filters = false;
@@ -2911,10 +2918,14 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     fake_state->accept_runtime_filters = true;
     VExprContextSPtrs refreshed {VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 1)))};
-    ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed)).ok());
+    ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed), std::nullopt,
+                                         /*all_runtime_filters_applied=*/true)
+                        .ok());
     EXPECT_EQ(fake_state->scan_request_count, 2);
     ASSERT_EQ(fake_state->refresh_count, 1);
     ASSERT_NE(fake_state->pending_request, nullptr);
+    EXPECT_FALSE(fake_state->pending_request->is_count_star_placeholder(LocalColumnId(0)));
+    EXPECT_TRUE(fake_state->pending_request->is_count_star_placeholder(LocalColumnId(1)));
     EXPECT_EQ(fake_state->pending_request->local_positions,
               fake_state->last_request->local_positions);
     EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->predicate_columns),

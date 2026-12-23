@@ -1315,11 +1315,6 @@ Status NativeTableReader::refresh_conjuncts(
     refreshed_request->output_bindings = _data_reader.output_bindings;
     refreshed_request->row_ids = _row_ids;
     refreshed_request->predicate_snapshot = _predicate_snapshot;
-    // A refresh does not prove that every future runtime filter has arrived. Keep carrier values
-    // available whenever the split started with pending filters.
-    if (_count_star_projection && _all_runtime_filters_applied_for_split) {
-        refreshed_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(refreshed_request.get()));
     RETURN_IF_ERROR(
             refreshed_mapper->reconcile_scan_request_after_customization(refreshed_request.get()));
@@ -2429,17 +2424,6 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
         RETURN_IF_ERROR(close_current_reader());
         return Status::OK();
     }
-    // COUNT(*) has no semantic column argument, but Nereids retains a minimum-width scan slot
-    // so the scan node still has an output tuple. Record only the current non-predicate file
-    // columns before table-format hooks add row-position or equality-delete dependencies. This
-    // marker is independent of aggregate eligibility: with position deletes, for example,
-    // metadata COUNT must fall back to reading rows, but an arbitrary unsupported TIME_MILLIS
-    // placeholder still must not be validated or decoded merely to carry the surviving count.
-    // Pending runtime filters may later target this retained slot, so placeholder values are
-    // safe only after every filter for the split has arrived.
-    if (_count_star_projection && _all_runtime_filters_applied_for_split) {
-        file_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(file_request));
     RETURN_IF_ERROR(
             _data_reader.column_mapper->reconcile_scan_request_after_customization(file_request));
@@ -2649,6 +2633,13 @@ bool NativeTableReader::_filter_result_filters_all(const ColumnPtr& filter_colum
 }
 
 Status NativeTableReader::customize_file_scan_request(FileScanRequest* file_request) {
+    // Mark unused COUNT(*) slots only after the last runtime filter and before adding delete
+    // dependencies. Encrypted Parquet needs a physical column reader: with only placeholders
+    // it can return row-group counts without ever reading the encrypted data pages.
+    if (_count_star_projection && _all_runtime_filters_applied_for_split &&
+        !(_format == FileFormat::PARQUET && _current_file_encryption.has_value())) {
+        file_request->mark_count_star_placeholders();
+    }
     return _append_delete_predicate(file_request);
 }
 

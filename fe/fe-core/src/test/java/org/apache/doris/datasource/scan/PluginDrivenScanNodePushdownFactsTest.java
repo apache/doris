@@ -19,16 +19,39 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.iceberg.IcebergCatalogOps;
+import org.apache.doris.connector.iceberg.IcebergCatalogProperties;
+import org.apache.doris.connector.iceberg.IcebergScanPlanProvider;
+import org.apache.doris.connector.iceberg.IcebergTableHandle;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.encryption.StandardEncryptionManager;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -40,6 +63,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -93,25 +117,24 @@ public class PluginDrivenScanNodePushdownFactsTest {
         Assertions.assertTrue(planningPredicates.isEmpty());
     }
 
-    private static PluginDrivenScanNode nativeNode(ConnectorScanPlanProvider provider, TFileFormatType format,
+    private static PluginDrivenScanNode nativeNode(ConnectorScanPlanProvider provider, ConnectorTableHandle handle,
             Map<String, String> properties) throws Exception {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
         Connector connector = Mockito.mock(Connector.class);
-        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
         Mockito.when(connector.getScanPlanProvider(handle)).thenReturn(provider);
         Deencapsulation.setField(node, "connector", connector);
         Deencapsulation.setField(node, "currentHandle", handle);
         Deencapsulation.setField(node, "scanNodeProperties", properties);
         Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
         node.params = new TFileScanRangeParams();
-        Mockito.doReturn(format).when(node).getFileFormatType();
         return node;
     }
 
     private static String parquetIdentity(Map<String, String> properties, Map<String, String> overrides)
             throws Exception {
         ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
-        PluginDrivenScanNode node = nativeNode(provider, TFileFormatType.FORMAT_PARQUET, properties);
+        PluginDrivenScanNode node = nativeNode(provider, Mockito.mock(ConnectorTableHandle.class), properties);
+        Mockito.doReturn(TFileFormatType.FORMAT_PARQUET).when(node).getFileFormatType();
         Mockito.doAnswer(invocation -> {
             TFileScanRangeParams params = invocation.getArgument(0);
             overrides.forEach(params::putToProperties);
@@ -152,7 +175,8 @@ public class PluginDrivenScanNodePushdownFactsTest {
             throws Exception {
         for (TFileType first : List.of(TFileType.FILE_HDFS, TFileType.FILE_S3)) {
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
-            PluginDrivenScanNode node = nativeNode(provider, format, Map.of());
+            PluginDrivenScanNode node = nativeNode(provider, Mockito.mock(ConnectorTableHandle.class), Map.of());
+            Mockito.doReturn(format).when(node).getFileFormatType();
             Map<String, String> storage = Map.of("storage.setting", "object-store", "dfs.nameservices", "warehouse");
             Mockito.doAnswer(invocation -> {
                 TFileScanRangeParams params = invocation.getArgument(0);
@@ -175,6 +199,61 @@ public class PluginDrivenScanNodePushdownFactsTest {
             setStorage.invoke(node, null,
                     first == TFileType.FILE_HDFS ? TFileType.FILE_S3 : TFileType.FILE_HDFS, storage);
             Assertions.assertEquals(publishedProperties, node.params.getProperties());
+        }
+    }
+
+    @Test
+    public void protectedIcebergPlanPublishesHdfsDeleteSettingsWithOnlyS3Data() throws Exception {
+        try (InMemoryCatalog catalog = new InMemoryCatalog()) {
+            catalog.initialize("test", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+            Table table = catalog.createTable(TableIdentifier.of("db", "tbl"), schema,
+                    PartitionSpec.unpartitioned(), null, Map.of("format-version", "3"));
+            String data = "s3://bucket/data.parquet";
+            String delete = "hdfs://warehouse/delete.parquet";
+            table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(data)
+                    .withFileSizeInBytes(128).withRecordCount(10).build()).commit();
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(1)
+                    .withPath(delete).withFileSizeInBytes(64).withRecordCount(1).build()).commit();
+
+            // A protected table can contain plaintext files. Planning these needs no key service.
+            TableOperations operations = Mockito.spy(((BaseTable) table).operations());
+            Mockito.doReturn(Mockito.mock(StandardEncryptionManager.class)).when(operations).encryption();
+            IcebergCatalogOps ops = Mockito.mock(IcebergCatalogOps.class);
+            Mockito.when(ops.loadTable("db", "tbl")).thenReturn(new BaseTable(operations, table.name()));
+            HdfsProperties hdfs = new HdfsProperties(Map.of("dfs.nameservices", "warehouse",
+                    "dfs.ha.namenodes.warehouse", "a,b", "dfs.namenode.rpc-address.warehouse.a", "a.example:8020",
+                    "dfs.namenode.rpc-address.warehouse.b", "b.example:8020",
+                    "dfs.client.failover.proxy.provider.warehouse", "org.apache.hadoop.hdfs.server.namenode.ha."
+                            + "ConfiguredFailoverProxyProvider"));
+            hdfs.initNormalizeAndCheckProps();
+            ConnectorStorageContext storage = Mockito.mock(ConnectorStorageContext.class, Mockito.CALLS_REAL_METHODS);
+            Mockito.when(storage.supportsNativeFileEncryption()).thenReturn(true);
+            Mockito.when(storage.getStorageProperties()).thenReturn(List.of(hdfs, S3FileSystemProperties.of(
+                    Map.of("s3.endpoint", "s3.example", "s3.region", "us-east-1", "s3.credentials_provider_type",
+                            "ANONYMOUS"))));
+            ConnectorContext context = Mockito.mock(ConnectorContext.class, Mockito.CALLS_REAL_METHODS);
+            Mockito.doReturn(storage).when(context).getStorageContext();
+            Mockito.when(context.getConnectorConfig()).thenReturn(Map.of("enable_encryption_read", "true"));
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")), ops, context);
+            IcebergTableHandle handle = new IcebergTableHandle("db", "tbl");
+            PluginDrivenScanNode node = nativeNode(provider, handle,
+                    provider.getScanNodeProperties(null, handle, List.of(), Optional.empty()));
+            Assertions.assertEquals(TFileFormatType.FORMAT_PARQUET_PME, node.getFileFormatType());
+            node.prepareScanRangeParams(node.getLocationProperties());
+            Assertions.assertTrue(node.params.isSetHdfsParams());
+            Assertions.assertTrue(node.params.getHdfsParams().getHdfsConf().stream()
+                    .anyMatch(conf -> "dfs.nameservices".equals(conf.getKey()) && "warehouse".equals(conf.getValue())));
+            Assertions.assertEquals("s3.example", node.params.getProperties().get("AWS_ENDPOINT"));
+
+            var ranges = provider.planScan(null, ConnectorScanRequest.builder(handle, List.of()).build());
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(Optional.of(data), ranges.get(0).getPath());
+            TTableFormatFileDesc desc = new TTableFormatFileDesc();
+            ranges.get(0).populateRangeParams(desc, new TFileRangeDesc());
+            Assertions.assertEquals(delete, desc.getIcebergParams().getDeleteFiles().get(0).getPath());
         }
     }
 
