@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <set>
 #include <string>
@@ -140,7 +141,8 @@ static void check_expanded_probe_batches(NestedLoopJoinProbeOperatorX& op, Runti
 }
 
 template <TJoinOp::type JoinOp>
-static void check_probe_batches(size_t build_rows, auto check_output, uint64_t build_mask = 2) {
+static void check_probe_batches(size_t build_rows, auto check_output,
+                                std::initializer_list<uint64_t> build_masks = {2}) {
     constexpr int operator_id = -1;
     constexpr int batch_size = 8;
     const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
@@ -171,11 +173,15 @@ static void check_probe_batches(size_t build_rows, auto check_output, uint64_t b
     NestedLoopJoinSharedState shared;
     shared.join_op_variants = std::integral_constant<TJoinOp::type, JoinOp> {};
     if (build_rows > 0) {
-        Block build {{ColumnInt32::create(build_rows, 29), int_type, "build"}};
-        build.set_applied_runtime_filters({build_mask});
-        shared.append_build_block(std::move(build));
-        if constexpr (JoinOp == TJoinOp::RIGHT_OUTER_JOIN) {
-            shared.build_side_visited_flags.emplace_back(ColumnUInt8::create(build_rows, 0));
+        for (auto build_mask : build_masks) {
+            Block build {{ColumnInt32::create(build_rows, 29), int_type, "build"}};
+            build.set_applied_runtime_filters({build_mask});
+            shared.append_build_block(std::move(build));
+            if constexpr (JoinOp == TJoinOp::RIGHT_OUTER_JOIN ||
+                          JoinOp == TJoinOp::RIGHT_SEMI_JOIN ||
+                          JoinOp == TJoinOp::RIGHT_ANTI_JOIN) {
+                shared.build_side_visited_flags.emplace_back(ColumnUInt8::create(build_rows, 0));
+            }
         }
     }
     TQueryOptions options;
@@ -252,7 +258,7 @@ static void check_single_output_per_probe(NestedLoopJoinProbeOperatorX& op, Runt
 }
 
 TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
-    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe, 1);
+    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe, {1});
 }
 
 TEST(NestedLoopJoinProbeTest, CrossJoinPreservesProbeFilterAcrossBatches) {
@@ -283,7 +289,7 @@ static void check_right_outer_probe(size_t rows, bool lazy) {
                 OperatorHelper::check_exchange_filter(output, 1, {29}, expected_rows,
                                                       expected_rows);
             },
-            1);
+            {1});
 }
 
 TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsBuildFiltersAndOnlyValidProbeFilters) {
@@ -291,6 +297,41 @@ TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsBuildFiltersAndOnlyValidProbeFi
         for (const size_t rows : {0, 1, 2}) {
             SCOPED_TRACE(testing::Message() << "lazy=" << lazy << ", probe rows=" << rows);
             check_right_outer_probe(rows, lazy);
+        }
+    }
+}
+
+template <TJoinOp::type JoinOp>
+static void check_right_semi_anti_filters(bool lazy, uint64_t second_mask) {
+    check_probe_batches<JoinOp>(
+            1,
+            [lazy, second_mask](auto& op, RuntimeState& state) {
+                op._enable_lazy_materialize = lazy;
+                op._enable_lazy_build_finalize = lazy;
+                op._materialize_column_ids = {0, 1};
+                // With no conjunct, one probe matches both blocks. An empty probe leaves both unvisited.
+                auto& probe = *op.get_local_state(&state)._child_block;
+                constexpr size_t rows = JoinOp == TJoinOp::RIGHT_SEMI_JOIN ? 1 : 0;
+                probe = Block {
+                        {ColumnInt32::create(rows, 7), std::make_shared<DataTypeInt32>(), "probe"}};
+                probe.set_applied_runtime_filters({8});
+                Block output;
+                ASSERT_NO_FATAL_FAILURE(run_probe_batch(op, state, true, output));
+                ASSERT_EQ(output.rows(), 2);
+                EXPECT_EQ(output.applied_runtime_filters().bits, 3 & second_mask);
+                OperatorHelper::check_exchange_filter(output, 1, {29}, 2, second_mask == 0 ? 0 : 2);
+            },
+            {3, second_mask});
+}
+
+TEST(NestedLoopJoinProbeTest, RightSemiAntiKeepOnlyCommonBuildFilters) {
+    for (bool lazy : {false, true}) {
+        for (uint64_t second_mask : {0, 5}) {
+            SCOPED_TRACE(testing::Message() << "lazy=" << lazy << ", second mask=" << second_mask);
+            ASSERT_NO_FATAL_FAILURE(
+                    check_right_semi_anti_filters<TJoinOp::RIGHT_SEMI_JOIN>(lazy, second_mask));
+            ASSERT_NO_FATAL_FAILURE(
+                    check_right_semi_anti_filters<TJoinOp::RIGHT_ANTI_JOIN>(lazy, second_mask));
         }
     }
 }
