@@ -196,17 +196,15 @@ class CdcClientHttpTest {
             assertThat(coordinator.getTaskStatus("waiting").getFailReason()).isEmpty();
         }
 
+        // Let the single snapshot worker finish unregistering the cancelled task.
+        coordinator.streams.put("barrier", output -> {});
+        assertThat(CLIENT.send(jobRequest("barrier"), HttpResponse.BodyHandlers.ofString()).statusCode())
+                .isEqualTo(200);
         // A timed-out request must not keep the task id registered.
         coordinator.streams.put("waiting", output -> {});
-        await().atMost(Duration.ofSeconds(3)).until(() -> {
-            var retry = CLIENT.send(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
-            if (retry.statusCode() == 500 && retry.body().contains("CDC task already active")) {
-                return false;
-            }
-            assertThat(retry.statusCode()).isEqualTo(200);
-            assertThat(retry.body()).isEmpty();
-            return true;
-        });
+        var retry = CLIENT.send(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
+        assertThat(retry.statusCode()).isEqualTo(200);
+        assertThat(retry.body()).isEmpty();
     }
 
     @Test
@@ -242,23 +240,6 @@ class CdcClientHttpTest {
             disconnected.countDown();
         }
         assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
-    }
-
-    @Test
-    void jobTvfInitialSubmitFailureReportsSqlStateWithoutConnectionDetails() throws Exception {
-        var coordinator = context.getBean(StreamCoordinator.class);
-        coordinator.streams.put("submit-failed", output -> {
-            var submit = java.util.concurrent.CompletableFuture.failedFuture(
-                    new java.sql.SQLException("connection failed, password=secret", "08006"));
-            try {
-                submit.get();
-            } catch (Exception failure) {
-                throw new StreamException(failure);
-            }
-        });
-        var response = CLIENT.send(jobRequest("submit-failed"), HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode()).isEqualTo(500);
-        assertThat(response.body()).contains("submit-failed", "SQLState=08006").doesNotContain("secret");
     }
 
     @Test

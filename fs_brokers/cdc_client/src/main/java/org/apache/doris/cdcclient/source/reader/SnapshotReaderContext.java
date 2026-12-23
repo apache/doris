@@ -21,6 +21,7 @@ import org.apache.doris.cdcclient.common.ManagedReader;
 
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceScanFetcher;
+import org.apache.flink.cdc.connectors.mysql.debezium.reader.SnapshotSplitReader;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.util.Iterator;
@@ -38,8 +39,7 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
     private ManagedReader<R> managedReader;
     private CompletableFuture<Void> submitFuture;
     @Setter private CompletableFuture<Iterator<SourceRecord>> pollFuture;
-    private boolean closed;
-    private Thread submitThread;
+    private volatile boolean closed;
 
     public SnapshotReaderContext(S split, ST splitState) {
         this.split = split;
@@ -52,18 +52,8 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
         submitFuture =
                 CompletableFuture.runAsync(
                         () -> {
-                            synchronized (this) {
-                                if (closed) {
-                                    return;
-                                }
-                                submitThread = Thread.currentThread();
-                            }
-                            try {
+                            if (!closed) {
                                 submitSplit.run();
-                            } finally {
-                                synchronized (this) {
-                                    submitThread = null;
-                                }
                             }
                         },
                         executor);
@@ -80,16 +70,15 @@ public class SnapshotReaderContext<S extends SourceSplit, R, ST> implements Auto
 
     @Override
     public void close() {
-        synchronized (this) {
-            closed = true;
-            if (submitThread != null
-                    && managedReader.getReader() instanceof IncrementalSourceScanFetcher fetcher) {
-                // A JDBC driver may ignore interruption in configure(). Fence the later execute().
-                fetcher.getExecutorService().shutdownNow();
-                submitThread.interrupt();
-            }
-        }
+        closed = true;
         if (submitFuture != null && !submitFuture.isDone()) {
+            // Prevent a cancelled split from starting a scan after configure() returns.
+            R reader = managedReader.getReader();
+            if (reader instanceof IncrementalSourceScanFetcher fetcher) {
+                fetcher.getExecutorService().shutdownNow();
+            } else if (reader instanceof SnapshotSplitReader mysqlReader) {
+                mysqlReader.getExecutorService().shutdownNow();
+            }
             // An in-flight submit may still open a connection; close it after submit returns.
             submitFuture.whenComplete((ignored, failure) -> managedReader.close());
         } else if (managedReader != null) {

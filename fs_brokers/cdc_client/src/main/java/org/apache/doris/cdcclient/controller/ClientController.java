@@ -35,7 +35,6 @@ import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
 import java.io.IOException;
-import java.sql.SQLException;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -157,28 +156,8 @@ public class ClientController {
                 (ignored, failure) -> {
                     if (failure == null) {
                         response.setResult(null);
-                    } else if (failure instanceof CommonException) {
-                        response.setErrorResult(failure);
-                    } else if (failure instanceof StreamException
-                            && !servletResponse.isCommitted()) {
-                        // An async split submission can fail on the first poll. Never expose JDBC
-                        // details.
-                        Throwable cause = ExceptionUtils.getRootCause(failure);
-                        String detail =
-                                cause instanceof SQLException sql
-                                        ? "SQLState=" + sql.getSQLState()
-                                        : (cause == null ? failure : cause)
-                                                .getClass()
-                                                .getSimpleName();
-                        servletResponse.resetBuffer();
-                        response.setErrorResult(
-                                new CommonException(
-                                        "CDC job TVF failed before first response, taskId="
-                                                + taskId
-                                                + ", "
-                                                + detail,
-                                        failure));
-                    } else if (failure instanceof StreamException) {
+                    } else if (failure instanceof CommonException
+                            || failure instanceof StreamException) {
                         response.setErrorResult(failure);
                     } else {
                         response.setErrorResult(new StreamException(failure));
