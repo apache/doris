@@ -54,12 +54,11 @@ public class CdcResourceManager {
     }
 
     CdcResourceManager(long heapBytes, Properties config) {
-        String defaultRatio = Double.toString(1.0 / 3);
         double sinkRatio =
-                Double.parseDouble(config.getProperty("cdc.sink.memory.ratio", defaultRatio));
-        double snapshotRatio =
                 Double.parseDouble(
-                        config.getProperty("cdc.snapshot.reader.memory.ratio", defaultRatio));
+                        config.getProperty("cdc.sink.memory.ratio", Double.toString(1.0 / 3)));
+        double snapshotRatio =
+                Double.parseDouble(config.getProperty("cdc.snapshot.reader.memory.ratio", "0.4"));
         sinkByteLimit = (long) (heapBytes * sinkRatio);
         snapshotQuotaBytes = (long) (heapBytes * snapshotRatio);
         if (sinkByteLimit <= 0 || snapshotQuotaBytes <= 0 || !(sinkRatio + snapshotRatio < 1)) {

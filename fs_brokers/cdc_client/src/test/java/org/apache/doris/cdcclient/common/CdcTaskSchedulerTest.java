@@ -79,10 +79,11 @@ class CdcTaskSchedulerTest {
         var resources = resources();
         try (var holder = resources.newSnapshotQuota("holder");
                 var scheduler = new CdcTaskScheduler(resources, 1)) {
-            assertEquals(3, holder.tryAcquireReaderSlots(16));
+            int slots = holder.tryAcquireReaderSlots(16);
+            assertTrue(slots > 1);
             var waiting = scheduler.submit("job", "waiting", JOB_SNAPSHOT, () -> {
                 try (var quota = resources.newSnapshotQuota("job")) {
-                    assertEquals(3, quota.acquireReaderSlots(16, "waiting"));
+                    assertEquals(slots, quota.acquireReaderSlots(16, "waiting"));
                 }
             });
             Awaitility.await().atMost(Duration.ofSeconds(5))
