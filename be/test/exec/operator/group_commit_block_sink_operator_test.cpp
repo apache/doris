@@ -39,6 +39,30 @@
 
 namespace doris {
 
+TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
+    const bool origin_sync_before_ack = config::group_commit_wal_sync_before_ack;
+    config::group_commit_wal_sync_before_ack = false;
+    Defer restore_config([origin_sync_before_ack]() {
+        config::group_commit_wal_sync_before_ack = origin_sync_before_ack;
+    });
+    RowDescriptor row_desc;
+    std::vector<TExpr> expressions;
+    GroupCommitBlockSinkOperatorX sink(0, row_desc, expressions);
+    RuntimeState state;
+    GroupCommitBlockSinkLocalState local(&sink, &state);
+    std::string label = "async_eos";
+    auto queue = std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1,
+                                                  std::make_shared<std::atomic_size_t>(0), false,
+                                                  60000, 1, DataTypes {});
+    local._load_block_queue = queue;
+    local._group_commit_mode = TGroupCommitMode::ASYNC_MODE;
+    const UniqueId id(0, 1);
+    ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    queue->cancel(Status::Cancelled("internal load cancelled after append"));
+    EXPECT_TRUE(local._finish_load(id).ok());
+    EXPECT_FALSE(queue->contain_load_id(id));
+}
+
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:
     RowDescriptor row_desc;
