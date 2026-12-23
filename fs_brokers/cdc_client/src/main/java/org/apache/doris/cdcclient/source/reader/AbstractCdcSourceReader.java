@@ -126,10 +126,12 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     protected void prepareSnapshotReaders(
             SnapshotQuota quota, JobBaseRecordRequest request, int splitCount, String ownerTaskId) {
         String jobId = request.getJobId();
+        long acquireStartNanos = System.nanoTime();
         int readerSlots =
                 ownerTaskId == null
                         ? quota.tryAcquireReaderSlots(splitCount)
                         : quota.acquireReaderSlots(splitCount, ownerTaskId);
+        long slotAcquireMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - acquireStartNanos);
         if (readerSlots == 0) {
             CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
             throw new IllegalStateException(
@@ -156,11 +158,12 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
                             });
         }
         LOG.info(
-                "Snapshot task admitted, jobId={}, taskId={}, splits={}, readerSlots={}",
+                "Snapshot task admitted, jobId={}, taskId={}, splits={}, readerSlots={}, slotAcquireMs={}",
                 jobId,
                 ownerTaskId,
                 splitCount,
-                readerSlots);
+                readerSlots,
+                slotAcquireMs);
     }
 
     /** The reader lock protects the handoff from a completed poll to the downstream consumer. */
