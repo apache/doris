@@ -3130,11 +3130,17 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     public EncryptionAlgorithmPB getTDEAlgorithmPB() {
-        return tableProperty.getTDEAlgorithmPB();
+        if (tableProperty != null) {
+            return tableProperty.getTDEAlgorithmPB();
+        }
+        return EncryptionAlgorithmPB.PLAINTEXT;
     }
 
     public TEncryptionAlgorithm getTDEAlgorithm() {
-        return tableProperty.getTDEAlgorithm();
+        if (tableProperty != null) {
+            return tableProperty.getTDEAlgorithm();
+        }
+        return TEncryptionAlgorithm.PLAINTEXT;
     }
 
     public void setEncryptionAlgorithm(TEncryptionAlgorithm algorithm) {

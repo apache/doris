@@ -110,6 +110,7 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.encryption.TdeAlgorithmPolicy;
 import org.apache.doris.event.DropPartitionEvent;
 import org.apache.doris.foundation.type.ResultOr;
 import org.apache.doris.info.TableNameInfoUtils;
@@ -1653,9 +1654,6 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
             if (!properties.containsKey(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY)) {
                 properties.put(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY, olapTable.getStoragePolicy());
-            }
-            if (!properties.containsKey(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM)) {
-                properties.put(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM, olapTable.getTDEAlgorithm().name());
             }
 
             singlePartitionDesc.analyze(partitionInfo.getPartitionColumns().size(), properties);
@@ -3305,6 +3303,9 @@ public class InternalCatalog implements CatalogIf<Database> {
 
         try {
             TEncryptionAlgorithm tdeAlgorithm = PropertyAnalyzer.analyzeTDEAlgorithm(properties);
+            // An encrypted table can only be created when the master key of its algorithm is ready on FE,
+            // otherwise BE cannot generate data keys and every load into the table would fail.
+            TdeAlgorithmPolicy.checkMasterKeysReady(tdeAlgorithm);
             olapTable.setEncryptionAlgorithm(tdeAlgorithm);
         } catch (Exception e) {
             throw new DdlException(e.getMessage());

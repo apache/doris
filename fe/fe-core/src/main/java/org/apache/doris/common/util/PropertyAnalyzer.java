@@ -44,6 +44,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.encryption.TdeAlgorithmPolicy;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.policy.Policy;
 import org.apache.doris.policy.StoragePolicy;
@@ -2681,33 +2682,12 @@ public class PropertyAnalyzer {
         }
     }
 
+    /**
+     * Resolves the tde algorithm of a new table from the FE config doris_tde_algorithm and the table property
+     * tde_algorithm, the property is consumed. See {@link TdeAlgorithmPolicy} for the rules.
+     */
     public static TEncryptionAlgorithm analyzeTDEAlgorithm(Map<String, String> properties) throws AnalysisException {
-        String name;
-        //if (properties == null || !properties.containsKey(PROPERTIES_TDE_ALGORITHM)) {
-        //    name = Config.doris_tde_algorithm;
-        //} else if (!PLAINTEXT.equals(Config.doris_tde_algorithm)) {
-        //    throw new AnalysisException("Cannot create a table on encrypted FE,"
-        //            + " please set Config.doris_tde_algorithm to PLAINTEXT");
-        //} else {
-        //    name = properties.remove(PROPERTIES_TDE_ALGORITHM);
-        //}
-        //
-        if (properties == null || !properties.containsKey(PROPERTIES_TDE_ALGORITHM)) {
-            name = Config.doris_tde_algorithm;
-        } else {
-            throw new AnalysisException("Do not support tde_algorithm property currently");
-        }
-
-        if (AES256.equalsIgnoreCase(name)) {
-            return TEncryptionAlgorithm.AES256;
-        }
-        if (SM4.equalsIgnoreCase(name)) {
-            return TEncryptionAlgorithm.SM4;
-        }
-        if (PLAINTEXT.equalsIgnoreCase(name)) {
-            return TEncryptionAlgorithm.PLAINTEXT;
-        }
-        throw new AnalysisException("Invalid tde algorithm: " + name + ", only support AES256 and SM4 currently");
+        return TdeAlgorithmPolicy.resolveForNewTable(properties);
     }
 
     public static Integer analyzeVerticalCompactionNumColumnsPerGroup(Map<String, String> properties)

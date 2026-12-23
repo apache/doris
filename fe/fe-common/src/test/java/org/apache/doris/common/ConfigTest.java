@@ -227,6 +227,25 @@ public class ConfigTest {
     }
 
     @Test
+    public void testTdeAlgorithmOptions() throws Exception {
+        String original = Config.doris_tde_algorithm;
+        try {
+            Config config = new Config();
+            config.init(configFile("doris_tde_algorithm=sm4\n").toString());
+            Assertions.assertEquals("SM4", Config.doris_tde_algorithm);
+            ConfigBase.setMutableConfig("doris_tde_algorithm", "aes256");
+            Assertions.assertEquals("AES256", Config.doris_tde_algorithm);
+            Assertions.assertThrows(ConfigException.class,
+                    () -> ConfigBase.setMutableConfig("doris_tde_algorithm", "AES128"));
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> config.init(configFile("doris_tde_algorithm=invalid\n").toString()));
+            Assertions.assertEquals("AES256", Config.doris_tde_algorithm);
+        } finally {
+            Config.doris_tde_algorithm = original;
+        }
+    }
+
+    @Test
     public void testOptionsConfigAcceptsItsOptionsOnly() throws ConfigException {
         String original = Config.mysql_caching_sha2_password_clients;
         try {
