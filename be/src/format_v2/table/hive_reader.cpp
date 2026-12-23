@@ -178,21 +178,20 @@ Status HiveReader::annotate_projected_column(const TFileScanSlotInfo& slot_info,
     return Status::OK();
 }
 
-Status HiveReader::validate_projected_columns(
+#ifndef NDEBUG
+void HiveReader::validate_projected_columns(
         const format::ProjectedColumnBuildContext& context) const {
     if (!use_column_position_mapping(context)) {
-        return Status::OK();
+        return;
     }
-    DORIS_CHECK(context.scan_params != nullptr);
-    if (context.scan_params->__isset.column_idxs &&
-        context.next_file_column_idx != context.scan_params->column_idxs.size()) {
-        return Status::InvalidArgument(
-                "Hive positional column mapping has unused file indexes: consumed={}, "
-                "column_idxs_size={}",
-                context.next_file_column_idx, context.scan_params->column_idxs.size());
-    }
-    return Status::OK();
+    DCHECK(context.scan_params != nullptr);
+    DCHECK(!context.scan_params->__isset.column_idxs ||
+           context.next_file_column_idx == context.scan_params->column_idxs.size())
+            << "Hive positional column mapping has unused file indexes: consumed="
+            << context.next_file_column_idx
+            << ", column_idxs_size=" << context.scan_params->column_idxs.size();
 }
+#endif
 
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);

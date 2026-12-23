@@ -38,6 +38,9 @@ public class JdbcUuidMappingTest {
 
     @Test
     public void nativeUuidAndNestedArrays() throws Exception {
+        JdbcMySQLClient mysql = Mockito.mock(JdbcMySQLClient.class, Mockito.CALLS_REAL_METHODS);
+        Assert.assertEquals(Type.UUID, mysql.jdbcTypeToDoris(field("uuid", Types.OTHER, 0)));
+        Assert.assertEquals(Type.UUID, mysql.jdbcTypeToDoris(field("UUID", Types.CHAR, 0)));
         JdbcPostgreSQLClient postgres = Mockito.mock(JdbcPostgreSQLClient.class, Mockito.CALLS_REAL_METHODS);
         JdbcSQLServerClient sqlServer = Mockito.mock(JdbcSQLServerClient.class, Mockito.CALLS_REAL_METHODS);
         JdbcTrinoClient trino = Mockito.mock(JdbcTrinoClient.class, Mockito.CALLS_REAL_METHODS);

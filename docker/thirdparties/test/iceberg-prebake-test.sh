@@ -30,7 +30,7 @@ mkdir -p "$sandbox/bin" "$ice/scripts" "$fixture/docker-compose/hive/scripts/boo
 cp "$root"/{run-thirdparties-docker.sh,prebake-common.sh,prebake-common.py,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
 cp "$root/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh" "$fixture/docker-compose/hive/scripts/bootstrap"
 src="$root/docker-compose/iceberg"
-[[ $(python3 "$src/prebake.py" fingerprint) == 8ac8f8fe4915e7d6fc577481030edc22f29ce5a692831bb7a4588c09930a7f90 ]]
+[[ $(python3 "$src/prebake.py" fingerprint) == 048462dd83266b70a143d1b69a9e3779406cf2c98a00e7dfe335a14157af2d07 ]]
 awk '
     /^  [a-z-]+:/ {service=$1}
     /ICEBERG_PREBAKE_RESTORED=/ {count[service]++; total++}
@@ -239,8 +239,8 @@ import prebake as p
 import shutil, os
 root = Path.cwd()
 paths = [s for s in p.input_files(root) if s.startswith("scripts/") and s != "scripts/init-warehouse.sh"]
-assert len(paths) == 849
-assert p.file_hash(root, paths).hexdigest() == "4f75486cce620a5a7b67c23a11fca349785fe6aff570c3b84810d6c2a21fb615"
+assert len(paths) == 857
+assert p.file_hash(root, paths).hexdigest() == "58fd829309539583d58e68e0b23214c23e44c0dc42f1de9c527cb8e206e075bd"
 other = Path(os.environ["sandbox"]) / "reverse"
 for name in reversed(p.input_files(root)):
     (other / name).parent.mkdir(parents=True, exist_ok=True)
@@ -299,6 +299,8 @@ seen 'compose:1:up -d --wait'
 seen 'prepare-jars'
 seen 'lance-rest:8080/health'
 seen 'mc stat minio/warehouse/lance/'
+seen 'mc stat minio/warehouse/lance_uuid/uuid_canonical.lance/_versions/latest_version_hint.json'
+seen 'mc stat minio/warehouse/lance_uuid/uuid_metadata.lance/_versions/latest_version_hint.json'
 absent 'mc cp'
 absent 'mc mirror'
 [[ ! -e data/input/minio && -f data/input/pgdata/PG_VERSION ]]

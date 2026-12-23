@@ -336,9 +336,9 @@ Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) c
     return Status::OK();
 }
 
-Status LoadTableReader::finalize_chunk(Block* block, size_t physical_rows) {
+Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
     _source = Block(_source_tuple->slots(), 0);
-    RETURN_IF_ERROR(TableReader::finalize_chunk(&_source, physical_rows));
+    RETURN_IF_ERROR(TableReader::materialize_output(&_source, physical_rows));
     RETURN_IF_ERROR(_materialize_missing_values());
     const auto rows = _source.rows();
     RETURN_IF_ERROR(

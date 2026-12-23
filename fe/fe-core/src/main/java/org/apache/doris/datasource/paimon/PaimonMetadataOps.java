@@ -44,19 +44,32 @@ import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Catalog.DatabaseNotEmptyException;
 import org.apache.paimon.catalog.Catalog.DatabaseNotExistException;
 import org.apache.paimon.catalog.Catalog.TableAlreadyExistException;
 import org.apache.paimon.catalog.Catalog.TableNotExistException;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.CatalogUtils;
+import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.format.OrcOptions;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.ResolvingFileIO;
+import org.apache.paimon.hive.HiveCatalog;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.rest.RESTCatalog;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -277,8 +290,8 @@ public class PaimonMetadataOps implements ExternalMetadataOps {
         try {
             // Let Paimon report a concurrent winner so callers can distinguish an existing table
             // from the table created by this statement before deciding whether rollback is owned.
-            catalog.createTable(new Identifier(createTableInfo.getDbName(), createTableInfo.getTableName()),
-                    schema, false);
+            createTableWithOrcDefaults(catalog, new Identifier(createTableInfo.getDbName(),
+                    createTableInfo.getTableName()), schema, false);
         } catch (TableAlreadyExistException e) {
             if (createTableInfo.isIfNotExists()) {
                 LOG.info("create table[{}] which already exists", tableName);
@@ -293,16 +306,70 @@ public class PaimonMetadataOps implements ExternalMetadataOps {
         return false;
     }
 
+    static void createTableWithOrcDefaults(Catalog catalog, Identifier identifier, Schema schema,
+            boolean ignoreIfExists)
+            throws Catalog.TableAlreadyExistException, Catalog.DatabaseNotExistException {
+        // Legacy ORC LTZ encoding depends on the writer and reader JVM time zones. Persist the
+        // portable default only for new tables, preserving explicit table and effective catalog policy.
+        String legacyKey = OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key();
+        Map<String, String> options = new HashMap<>(schema.options());
+        if (!options.containsKey(legacyKey)) {
+            String catalogDefault = catalog.options().get(Catalog.TABLE_DEFAULT_OPTION_PREFIX + legacyKey);
+            if (catalogDefault != null) {
+                options.put(legacyKey, catalogDefault);
+            } else if (!registersExistingStorage(catalog, identifier, schema)) {
+                options.put(legacyKey, "false");
+            }
+        }
+        Schema createSchema = new Schema(schema.fields(), schema.partitionKeys(), schema.primaryKeys(),
+                options, schema.comment());
+        catalog.createTable(identifier, createSchema, ignoreIfExists);
+    }
+
+    private static boolean registersExistingStorage(Catalog catalog, Identifier identifier, Schema schema) {
+        Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+        if (!(rootCatalog instanceof RESTCatalog) && !(rootCatalog instanceof HiveCatalog)) {
+            return false;
+        }
+        // The SDK merges catalog defaults before inference, with statement options winning.
+        Map<String, String> effective = new HashMap<>(CatalogUtils.tableDefaultOptions(catalog.options()));
+        effective.putAll(schema.options());
+        Options effectiveOptions = Options.fromMap(effective);
+        String location = effectiveOptions.get(CoreOptions.PATH);
+        TableType type = effectiveOptions.get(CoreOptions.TYPE);
+        if (type == TableType.FORMAT_TABLE && location != null) {
+            // Both REST and HMS format tables can wrap existing raw ORC files without a Paimon schema.
+            return true;
+        }
+        // HMS registers both ordinary and materialized tables through the same storage path.
+        if (type != TableType.TABLE && !(rootCatalog instanceof HiveCatalog
+                && type == TableType.MATERIALIZED_TABLE)) {
+            return false;
+        }
+        if (rootCatalog instanceof HiveCatalog) {
+            // HMS can register storage at SQL LOCATION (normalized to path) or its database default.
+            // Reuse the catalog's path-specific FileIO and Hadoop configuration for that schema probe.
+            HiveCatalog hive = (HiveCatalog) rootCatalog;
+            Path path = location == null ? hive.getTableLocation(identifier) : new Path(location);
+            return hive.tableSchemaInFileSystem(path, Identifier.DEFAULT_MAIN_BRANCH).isPresent();
+        }
+        if (location == null) {
+            return false;
+        }
+        // REST validates supplied options against the stored schema during registration. An
+        // injected encoding option would reject old storage or reinterpret its existing files.
+        try (FileIO fileIO = new ResolvingFileIO()) {
+            fileIO.configure(CatalogContext.create(Options.fromMap(catalog.options())));
+            return new FileSystemSchemaManager(fileIO, new Path(location)).latest().isPresent();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     private Schema toPaimonSchema(List<Column> columns, PartitionDesc partitionDesc, Map<String, String> properties) {
         Map<String, String> normalizedProperties = new HashMap<>(properties);
         normalizedProperties.remove(PRIMARY_KEY_IDENTIFIER);
         normalizedProperties.remove(PROP_COMMENT);
-        // Legacy ORC LTZ encoding depends on the writer and reader JVM time zones. Persist the
-        // portable encoding for new tables only; changing an existing table can reinterpret its files.
-        // Explicit table options take precedence over catalog defaults, including a legacy opt-in.
-        String orcTimestampLegacyKey = OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key();
-        normalizedProperties.putIfAbsent(orcTimestampLegacyKey, catalog.options().getOrDefault(
-                Catalog.TABLE_DEFAULT_OPTION_PREFIX + orcTimestampLegacyKey, "false"));
         if (normalizedProperties.containsKey(PROP_LOCATION)) {
             String path = normalizedProperties.remove(PROP_LOCATION);
             normalizedProperties.put(CoreOptions.PATH.key(), path);

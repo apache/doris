@@ -433,6 +433,11 @@ public class ExternalMetaCacheMgr {
         });
     }
 
+    // Mutation coordination needs a nonblocking attempt before it can safely retain the catalog monitor.
+    Lock getCatalogLifecycleLock(long catalogId) {
+        return catalogLifecycleLocks.get(catalogId);
+    }
+
     /**
      * Run an action under the same per-catalog lifecycle fence that guards lazy initialization
      * and group retirement. The stripe lock is reentrant, so fenced actions may call back into

@@ -20,6 +20,7 @@ package org.apache.doris.datasource.jdbc.source;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.Expr;
@@ -32,6 +33,7 @@ import org.apache.doris.analysis.LikePredicate;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.VarBinaryLiteral;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
@@ -164,7 +166,28 @@ public class JdbcScanNodeTest {
         SlotRef slot = new SlotRef(null, "u");
         slot.setType(Type.UUID);
         Expr literal = new org.apache.doris.analysis.UuidLiteral("80000000-0000-0000-0000-000000000000");
-        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.SQLSERVER, TOdbcTableType.CLICKHOUSE)) {
+        SlotRef values = new SlotRef(null, "values");
+        values.setType(ArrayType.create(ArrayType.create(Type.UUID, true), true));
+        Type text = ArrayType.create(ArrayType.create(Type.STRING, true), true);
+        Expr cast = new CastExpr(text, values, null);
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
+                new BinaryPredicate(Operator.NE, cast, cast)));
+        SlotRef other = new SlotRef(null, "v");
+        other.setType(Type.UUID);
+        Expr range = new BinaryPredicate(Operator.GT, slot, other);
+        range.setType(Type.BOOLEAN);
+        Expr comparison = new BinaryPredicate(Operator.GT, new IntLiteral(2), new IntLiteral(1));
+        comparison.setType(Type.BOOLEAN);
+        Expr rejected = new org.apache.doris.analysis.UuidLiteral("00000000-0000-8000-0100-000000000000");
+        Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL,
+                new BinaryPredicate(Operator.NE, slot, rejected)));
+        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.SQLSERVER, TOdbcTableType.CLICKHOUSE,
+                TOdbcTableType.MYSQL)) {
+            for (Operator operator : Arrays.asList(Operator.EQ, Operator.NE)) {
+                Assert.assertEquals(false, method.invoke(null, dialect,
+                        new BinaryPredicate(operator, range, comparison)));
+                Assert.assertEquals(true, method.invoke(null, dialect, new BinaryPredicate(operator, slot, other)));
+            }
             for (Operator operator : Arrays.asList(Operator.LT, Operator.LE, Operator.GT, Operator.GE)) {
                 Assert.assertEquals(false, method.invoke(null, dialect,
                         new BinaryPredicate(operator, slot, literal)));

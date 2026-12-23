@@ -62,6 +62,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/orc_timestamp_decode_context.h"
@@ -4883,6 +4884,48 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
     const auto array = remove_nullable(reader->_convert_to_doris_type(*list));
     const auto& array_type = assert_cast<const DataTypeArray&>(*array);
     EXPECT_EQ(remove_nullable(array_type.get_nested_type())->get_primitive_type(), TYPE_UUID);
+}
+
+TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
+    auto reader = create_reader();
+    auto fresh_reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string,plain:binary>");
+    format::ColumnDefinition column;
+    for (int i = 0; i < 3; ++i) {
+        format::ColumnDefinition child;
+        child.local_id = i;
+        child.type = make_nullable(i == 2 ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                          : DataTypePtr(std::make_shared<DataTypeUUID>()));
+        column.children.push_back(std::move(child));
+    }
+    reader->_apply_uuid_types(*type, &column);
+    const auto& converted = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(remove_nullable(converted.get_element(0))->get_primitive_type(), TYPE_UUID);
+    EXPECT_EQ(remove_nullable(converted.get_element(1))->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(converted.get_element(2))->get_primitive_type(), TYPE_VARBINARY);
+    EXPECT_EQ(reader->_uuid_column_ids.size(), 1);
+    EXPECT_EQ(remove_nullable(fresh_reader->_convert_to_doris_type(*type->getSubtype(0)))
+                      ->get_primitive_type(),
+              TYPE_VARBINARY);
+    EXPECT_FALSE(type->getSubtype(0)->hasAttributeKey("doris.logical_type"));
+}
+
+TEST_F(NewOrcReaderTest, UuidOverrideRetainsUnchangedNestedSiblingTypes) {
+    auto reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString(
+            "struct<uuid:binary,ordinary:struct<a:array<struct<b:array<bigint>>>>>");
+    format::ColumnDefinition column;
+    ASSERT_TRUE(reader->_fill_schema_field(*type, 0, "root", &column).ok());
+    const auto ordinary_type = column.children[1].type;
+    const auto nested_type = column.children[1].children[0].type;
+    column.children[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    reader->_apply_uuid_types(*type, &column);
+    EXPECT_EQ(ordinary_type.get(), column.children[1].type.get());
+    EXPECT_EQ(nested_type.get(), column.children[1].children[0].type.get());
+    const auto& structure = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(TYPE_UUID, remove_nullable(structure.get_element(0))->get_primitive_type());
+    EXPECT_EQ(ordinary_type.get(), structure.get_element(1).get());
+    EXPECT_EQ(1, reader->_uuid_column_ids.size());
 }
 
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
@@ -12373,8 +12416,9 @@ TEST_F(NewOrcReaderTest, ReadProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -12436,8 +12480,9 @@ TEST_F(NewOrcReaderTest, ReadLazyProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "lazy_orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -12666,6 +12711,40 @@ TEST_F(NewOrcReaderTest, DateInteriorLeapDayDisablesAggregateAndSarg) {
     format::FileAggregateResult result;
     EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
                         .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
+TEST_F(NewOrcReaderTest, CountMappedUuidRequiresWidthValidation) {
+    const auto path = (_test_dir / "count_uuid.orc").string();
+    write_multi_stripe_orc_binary_file(path);
+    auto reader = create_reader_for_path(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    schema[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    ASSERT_TRUE(reader->apply_uuid_types(&schema[0]).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(0), field_projection(1)};
+    ASSERT_TRUE(reader->open(request).ok());
+
+    format::FileAggregateRequest aggregate;
+    aggregate.agg_type = TPushAggOp::type::COUNT;
+    format::FileAggregateResult result;
+    ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+    EXPECT_EQ(result.count, 400);
+    aggregate.columns.push_back({.projection = field_projection(1)});
+    ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+    EXPECT_EQ(result.count, 400);
+    aggregate.columns[0].projection = field_projection(0);
+    const auto status = reader->get_aggregate_result(aggregate, &result);
+    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    const auto scan_status = reader->get_block(&block, &rows, &eof);
+    EXPECT_NE(scan_status.to_string().find("invalid ORC UUID binary length"), std::string::npos)
+            << scan_status;
 }
 
 TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {

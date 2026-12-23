@@ -45,3 +45,12 @@ reference and test a clean reset with all seven services, including Lance REST a
 Trino. Check `verify --mode full` and repeat after modifying the data. Only then use
 `promote "$candidate" "$fingerprint"` and repeat without the candidate override.
 Use a new builder revision if a change outside the fingerprint inputs alters the stored data.
+
+## Canonical UUID fixture
+
+Using `scripts/lance_fixture_requirements.txt`, run
+`python scripts/lance_build_uuid.py scripts/preinstalled_data/lance_uuid` to
+regenerate the committed fixtures in a clean output directory. The MinIO setup
+mirrors that directory into `warehouse/lance_uuid` before `test_lance_uuid`. The
+generator independently reopens both canonical and metadata-only Arrow inputs
+and verifies scalar/list/struct/map UUIDs, NULLs, and ordinary fixed16 controls.

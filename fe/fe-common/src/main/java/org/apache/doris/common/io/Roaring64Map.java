@@ -770,8 +770,6 @@ public class Roaring64Map {
      * @param x2 other bitmap
      */
     public void xor(final Roaring64Map x2) {
-        boolean firstBucket = true;
-
         for (Map.Entry<Integer, BitmapDataProvider> e2 : x2.highToBitmap.entrySet()) {
             // Keep object to prevent auto-boxing
             Integer high = e2.getKey();
@@ -809,13 +807,8 @@ public class Roaring64Map {
                         ".or is not between " + this.getClass() + " and " + lowBitmap2.getClass());
             }
 
-            if (firstBucket) {
-                firstBucket = false;
-
-                // Invalidate the lowest high as lowest not valid
-                firstHighNotValid = Math.min(firstHighNotValid, high);
-                allValid = false;
-            }
+            // The operand may iterate high words in a different order from this map.
+            invalidateAboveHigh(high);
         }
     }
 
@@ -1341,8 +1334,8 @@ public class Roaring64Map {
      * @throws IOException Signals that an I/O exception has occurred.
      */
     public void deserialize(DataInput in, int bitmapType) throws IOException {
+        // Keep the constructor's comparator so cardinality lookups use the same high-word order.
         this.clear();
-        highToBitmap = new TreeMap<>();
 
         if (bitmapType == BitmapValue.BITMAP32) {
             RoaringBitmap provider = new RoaringBitmap();

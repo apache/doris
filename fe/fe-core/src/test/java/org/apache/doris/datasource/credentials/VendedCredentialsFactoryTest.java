@@ -33,6 +33,42 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class VendedCredentialsFactoryTest {
+    @Test
+    public void explicitNullGcsCredentialsMustEscapeTheFactoryFallback() {
+        IcebergRestProperties properties = Mockito.mock(IcebergRestProperties.class);
+        Mockito.when(properties.getType()).thenReturn(MetastoreProperties.Type.ICEBERG);
+        Mockito.when(properties.isIcebergRestVendedCredentialsEnabled()).thenReturn(true);
+        Table table = Mockito.mock(Table.class);
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(table.io()).thenReturn(fileIO);
+        Map<Type, StorageProperties> base = new HashMap<>();
+        base.put(Type.S3, Mockito.mock(StorageProperties.class));
+        for (String key : new String[] {"gs.oauth2.token", "gcs.oauth2.token",
+                "gs.oauth2.token-expires-at", "gcs.oauth2.token-expires-at"}) {
+            Map<String, String> invalid = new HashMap<>();
+            invalid.put(key, null);
+            Mockito.when(fileIO.properties()).thenReturn(invalid);
+            IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> VendedCredentialsFactory.getStoragePropertiesMapWithVendedCredentials(properties, base, table));
+            Assertions.assertEquals("Invalid vended GCS credential: " + key, failure.getMessage());
+            Assertions.assertNull(failure.getCause());
+        }
+    }
+
+    @Test
+    public void optionalCredentialExtractionFailureStillUsesBaseProperties() {
+        IcebergRestProperties properties = Mockito.mock(IcebergRestProperties.class);
+        Mockito.when(properties.getType()).thenReturn(MetastoreProperties.Type.ICEBERG);
+        Mockito.when(properties.isIcebergRestVendedCredentialsEnabled()).thenReturn(true);
+        Table table = Mockito.mock(Table.class);
+        FileIO fileIO = Mockito.mock(FileIO.class);
+        Mockito.when(table.io()).thenReturn(fileIO);
+        Mockito.when(fileIO.properties()).thenThrow(new IllegalStateException("fixture extraction failure"));
+        Map<Type, StorageProperties> base = new HashMap<>();
+        Assertions.assertSame(base,
+                VendedCredentialsFactory.getStoragePropertiesMapWithVendedCredentials(properties, base, table));
+    }
+
 
     @Test
     public void testGetStoragePropertiesMapWithVendedCredentialsForIceberg() {

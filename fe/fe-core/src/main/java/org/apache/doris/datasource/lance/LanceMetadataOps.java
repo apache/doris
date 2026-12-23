@@ -414,6 +414,11 @@ public class LanceMetadataOps implements ExternalMetadataOps {
         Column currentColumn = requireColumn(dorisTable, column.getName());
         List<AlterColumnsEntry> alterations = new ArrayList<>();
         boolean typeChanged = !currentColumn.getType().equals(column.getType());
+        if (typeChanged && (currentColumn.getType().isUuid() || currentColumn.getType().isJsonbType())) {
+            // A physical cast keeps extension metadata and would mislabel the replacement storage.
+            throw new UserException("Lance MODIFY COLUMN cannot change a "
+                    + currentColumn.getType().getPrimitiveType().name() + " extension type");
+        }
         if (typeChanged && StringUtils.isNotEmpty(currentColumn.getComment())) {
             throw new UserException("Lance MODIFY COLUMN does not support changing the type "
                     + "of a column with a comment");

@@ -30,6 +30,8 @@ if [ "${ICEBERG_PREBAKE_RESTORED:-0}" = 1 ]; then
     echo "Checking restored warehouse (read-only)"
     mc ls minio/warehouse >/dev/null
     for key in \
+        lance_uuid/uuid_canonical.lance/_versions/latest_version_hint.json \
+        lance_uuid/uuid_metadata.lance/_versions/latest_version_hint.json \
         lance/all_types.lance/_versions/latest_version_hint.json \
         wh/multi_catalog/equality_delete_par_1/metadata/00011-f7268cac-dd2f-4061-a2c9-b5aa54ab52f4.metadata.json; do
         mc stat "minio/warehouse/$key" >/dev/null
@@ -49,6 +51,7 @@ else
 fi
 
 # Lance version names sort newest first. Remove stale manifests from a reused bucket.
+mc mirror --overwrite --remove /mnt/preinstalled_data/lance_uuid/ minio/warehouse/lance_uuid/
 mc mirror --overwrite --remove /mnt/preinstalled_data/lance/ minio/warehouse/lance/
 mc mv --recursive minio/warehouse/lance/unicode_branch.lance/tree/dev_u1c89/ minio/warehouse/lance/unicode_branch.lance/tree/devᲉ/
 mc cp -r /mnt/preinstalled_data/iceberg/ minio/warehouse/wh/multi_catalog/

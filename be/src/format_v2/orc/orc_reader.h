@@ -27,6 +27,7 @@
 
 #include "common/status.h"
 #include "core/column/column.h"
+#include "core/custom_allocator.h"
 #include "format_v2/file_reader.h"
 #include "runtime/runtime_profile.h"
 
@@ -75,6 +76,7 @@ public:
     Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
                                  bool* was_split) const override;
     Status get_schema(std::vector<format::ColumnDefinition>* const file_schema) const override;
+    Status apply_uuid_types(format::ColumnDefinition* file_column) override;
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
     bool supports_rowid_fetch() const override { return true; }
@@ -123,6 +125,7 @@ private:
     void _collect_profile() const;
 
     DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
+    bool _apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column);
     DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;
@@ -205,6 +208,7 @@ private:
     OrcProfile _orc_profile; // RuntimeProfile counters
     std::optional<format::GlobalRowIdContext> _global_rowid_context;
     bool _enable_mapping_timestamp_tz = false;
+    std::set<uint64_t, std::less<>, CustomStdAllocator<uint64_t>> _uuid_column_ids;
     std::shared_ptr<const FileContext> _file_context;
 };
 

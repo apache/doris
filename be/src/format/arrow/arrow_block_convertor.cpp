@@ -219,38 +219,6 @@ bool contains_extension_type(const std::shared_ptr<arrow::DataType>& type) {
     return false;
 }
 
-std::shared_ptr<arrow::DataType> extension_storage_type(
-        const std::shared_ptr<arrow::DataType>& type) {
-    switch (type->id()) {
-    case arrow::Type::EXTENSION: {
-        const auto& extension = static_cast<const arrow::ExtensionType&>(*type);
-        return extension_storage_type(extension.storage_type());
-    }
-    case arrow::Type::LIST: {
-        const auto& list = assert_cast<const arrow::ListType&>(*type);
-        return std::make_shared<arrow::ListType>(
-                list.value_field()->WithType(extension_storage_type(list.value_type())));
-    }
-    case arrow::Type::MAP: {
-        const auto& map = assert_cast<const arrow::MapType&>(*type);
-        return std::make_shared<arrow::MapType>(
-                map.key_field()->WithType(extension_storage_type(map.key_type())),
-                map.item_field()->WithType(extension_storage_type(map.item_type())),
-                map.keys_sorted());
-    }
-    case arrow::Type::STRUCT: {
-        std::vector<std::shared_ptr<arrow::Field>> fields;
-        fields.reserve(type->num_fields());
-        for (const auto& field : type->fields()) {
-            fields.push_back(field->WithType(extension_storage_type(field->type())));
-        }
-        return arrow::struct_(std::move(fields));
-    }
-    default:
-        return type;
-    }
-}
-
 // `type` is the Doris logical type; `plain_arrow_type` is its ordinary SerDe mapping;
 // `target_type` is the Arrow representation requested by the consumer. For example,
 // DATETIMEV2(6) may bind timestamp(us) without a timezone, but TIMESTAMPTZ(6) must
@@ -446,8 +414,8 @@ Status ArrowBlockConvertor::write_plain_arrow_column(const std::shared_ptr<const
     RETURN_IF_ERROR(
             DorisArrowSchemaConvertor(ctz.name()).convert_to_arrow_type(type, &plain_arrow_type));
     // SerDe writes extension storage, including UUID children of nested types.
-    const auto plain_storage_type = extension_storage_type(plain_arrow_type);
-    const auto storage_type = extension_storage_type(field->type());
+    const auto plain_storage_type = arrow_storage_type(plain_arrow_type);
+    const auto storage_type = arrow_storage_type(field->type());
     // This is an exact binding check selected by the target converter, not a recovery path. A
     // mismatch returns without invoking SerDe, and a SerDe error is never retried elsewhere.
     if (!is_declared_plain_arrow_binding(type, plain_storage_type, storage_type)) {
@@ -571,7 +539,7 @@ Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPo
         auto target_arrow_type = schema->field(idx)->type();
         const bool has_extension = contains_extension_type(target_arrow_type);
         auto builder_arrow_type =
-                has_extension ? extension_storage_type(target_arrow_type) : target_arrow_type;
+                has_extension ? arrow_storage_type(target_arrow_type) : target_arrow_type;
         if (builder_arrow_type->id() == arrow::Type::STRING &&
             column->byte_size() >= MAX_ARROW_UTF8) {
             builder_arrow_type = arrow::large_utf8();
