@@ -160,13 +160,14 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
                     CoreOptions.fromMap(table.options()).mergeEngine());
         }
         PaimonConnectorTransaction transaction = currentTransaction(session);
+        Map<String, String> hadoopConfig = buildHadoopConfig();
         PaimonWriteBinding binding = PaimonWriteBinding.create(
-                tableHandle, table, buildHadoopConfig(), handle, charPaddingEnabled(session));
+                tableHandle, table, withJniUser(hadoopConfig), handle, charPaddingEnabled(session));
         transaction.bind(binding);
 
         TPaimonTableSink sink = new TPaimonTableSink();
         List<String> columns = outputColumnNames(handle);
-        Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
+        Map<String, String> storageOptions = new LinkedHashMap<>(hadoopConfig);
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
             storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
         }
@@ -582,6 +583,12 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
                 config.put("fs.defaultFS", uri.getScheme() + "://" + uri.getAuthority());
             }
         }
+        return config;
+    }
+
+    // The default JNI user is not an explicit impersonation request from the catalog.
+    private static Map<String, String> withJniUser(Map<String, String> properties) {
+        Map<String, String> config = new LinkedHashMap<>(properties);
         String user = config.getOrDefault("hadoop.username",
                 config.getOrDefault("hadoop.user.name", "hadoop"));
         config.put("hadoop.username", user);

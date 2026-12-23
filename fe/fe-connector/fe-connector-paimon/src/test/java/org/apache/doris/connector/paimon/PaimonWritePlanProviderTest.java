@@ -68,6 +68,23 @@ public class PaimonWritePlanProviderTest {
         Assertions.assertEquals(Optional.of("rust_writer_disabled"), PaimonWritePlanProvider.rustWriterFallbackReason(
                 new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
                 table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE));
+        table.options().put("changelog-producer", "input");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG));
+        table.options().put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().remove("changelog-file.format");
+        table.options().put("changelog-producer", "lookup");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND));
+        table.options().remove("changelog-producer");
         table.options().put("merge-engine", "first-row");
         Assertions.assertEquals(Optional.of("first_row_requires_compaction"),
                 PaimonWritePlanProvider.rustWriterFallbackReason(

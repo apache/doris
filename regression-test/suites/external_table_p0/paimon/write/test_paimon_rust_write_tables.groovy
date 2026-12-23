@@ -50,6 +50,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_append (id INT, region STRING)
         USING paimon PARTITIONED BY (region)
         TBLPROPERTIES ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_input;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_input (id INT, v INT)
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'changelog-producer'='input',
+            'write-only'='true', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_partial;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_partial (id INT, name STRING, score INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='2',
@@ -101,6 +105,21 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)), 'java-negative'"""
         checkWriter("Java JNI", "rust_writer_disabled")
         sql "SET enable_paimon_rust_writer=true"
+
+        // Input changelog files retain both inserts even when batch reads collapse the keys.
+        [11, 22].each { value ->
+            sql "INSERT INTO t_input SELECT 1, ${value}"
+            checkWriter()
+            assertEquals([[1,value]], sql("SELECT * FROM t_input"))
+        }
+        assertEquals(2L, sql("SELECT SUM(changelog_record_count) FROM t_input\$snapshots")[0][0] as long)
+        assertSparkDorisResultEquals(spark_paimon("SELECT * FROM paimon.test_paimon_rust_tables_db.t_input"),
+                sql("SELECT * FROM t_input"))
+
+        sql "INSERT OVERWRITE TABLE t_input SELECT 2, 33"
+        checkWriter("Rust FFI", "supported_overwrite")
+        assertEquals([[2,33]], sql("SELECT * FROM t_input"))
+        compareWithSpark("t_input")
 
         // The higher user sequence must win even if the lower sequence arrives later.
         sql """INSERT INTO t_fixed SELECT 1, 'east', 20, 'new'
