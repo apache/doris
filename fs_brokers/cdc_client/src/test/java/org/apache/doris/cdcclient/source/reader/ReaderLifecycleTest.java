@@ -69,10 +69,12 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -80,6 +82,31 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Isolated
 class ReaderLifecycleTest {
     private final CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
+
+    private static CdcResourceManager twoSlotManager() throws Exception {
+        var constructor = CdcResourceManager.class.getDeclaredConstructor(long.class, Properties.class);
+        constructor.setAccessible(true);
+        Properties properties = new Properties();
+        properties.setProperty("cdc.snapshot.reader.memory.ratio", "0.375");
+        return constructor.newInstance(512L * 1024 * 1024, properties);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void firstSnapshotThreadStartFailureReleasesReaderAndQuota(boolean mysql) {
+        Fixture fixture = new Fixture(mysql);
+        fixture.failThreadStart = true;
+        WriteRecordRequest req = request(mysql, 100);
+        try {
+            var failure = assertThrows(InvocationTargetException.class,
+                    () -> prepareSnapshots(fixture.source, mysql, req, 1));
+            assertSame(fixture.startFailure, failure.getCause());
+            assertEquals(1, fixture.closed.get());
+            assertEquals(0, resources.getReservedSnapshotBytes());
+        } finally {
+            fixture.source.release(req);
+        }
+    }
 
     @Test
     void canConfirmTerminationOfPostgresSnapshotExecutor() {
@@ -135,7 +162,8 @@ class ReaderLifecycleTest {
     @ValueSource(booleans = {true, false})
     void partialSnapshotCreationRetainsQuotaUntilStartedSubmitReturns(boolean mysql)
             throws Exception {
-        Fixture fixture = new Fixture(mysql);
+        CdcResourceManager resources = twoSlotManager();
+        Fixture fixture = new Fixture(mysql, resources);
         fixture.failSecondCreation = true;
         fixture.submitStarted = new CountDownLatch(1);
         fixture.finishSubmit = new CountDownLatch(1);
@@ -154,7 +182,11 @@ class ReaderLifecycleTest {
         try {
             assertTrue(fixture.submitStarted.await(5, TimeUnit.SECONDS));
             task.get(5, TimeUnit.SECONDS);
-            assertTrue(resources.getReservedSnapshotBytes() > 0);
+            if (!mysql) {
+                assertTrue(fixture.submitInterrupted.await(5, TimeUnit.SECONDS));
+                assertTrue(fixture.scanExecutor.isShutdown());
+            }
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             assertEquals(0, fixture.closed.get());
         } finally {
             fixture.finishSubmit.countDown();
@@ -328,42 +360,53 @@ class ReaderLifecycleTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void finishedSplitLetsNextSplitStartWhileSiblingIsStillReading(boolean mysql) throws Exception {
-        Fixture fixture = new Fixture(mysql);
+        CdcResourceManager resources = twoSlotManager();
+        Fixture fixture = new Fixture(mysql, resources);
         fixture.emitWatermarks = true;
         WriteRecordRequest request = request(mysql, 100);
-        int slots =
-                (int)
-                        (resources.getSnapshotQuotaBytes()
-                                / resources.getBytesPerSnapshotReader());
-        assertTrue(slots >= 2, "The test JVM must allow at least two readers");
-        try (CdcResourceManager.SnapshotQuota occupied = resources.newSnapshotQuota("holder")) {
-            assertEquals(slots - 2, occupied.tryAcquireReaderSlots(slots - 2));
-            try {
-                SplitReadResult result = prepareSnapshots(fixture.source, mysql, request, 5);
-                assertEquals(5, result.getSplits().size());
-                assertEquals(2, fixture.created.get());
-                await().atMost(Duration.ofSeconds(5))
-                        .until(
-                                () -> {
-                                    pollWatermarks(fixture);
-                                    return fixture.created.get() == 5;
-                                });
-                assertTrue(fixture.closed.get() >= 3);
-                assertFalse(fixture.source.isSnapshotFinished());
-                fixture.finishFirstSplit.set(true);
-                await().atMost(Duration.ofSeconds(5))
-                        .until(
-                                () -> {
-                                    pollWatermarks(fixture);
-                                    return fixture.source.isSnapshotFinished();
-                                });
-                assertEquals(5, fixture.closed.get());
-                assertEquals(
-                        (slots - 2) * resources.getBytesPerSnapshotReader(),
-                        resources.getReservedSnapshotBytes());
-            } finally {
-                fixture.source.release(request);
-            }
+        try {
+            SplitReadResult result = prepareSnapshots(fixture.source, mysql, request, 5);
+            assertEquals(5, result.getSplits().size());
+            assertEquals(2, fixture.created.get());
+            await().atMost(Duration.ofSeconds(5)).until(() -> {
+                pollWatermarks(fixture);
+                return fixture.created.get() == 5;
+            });
+            assertTrue(fixture.closed.get() >= 3);
+            assertFalse(fixture.source.isSnapshotFinished());
+            fixture.finishFirstSplit.set(true);
+            await().atMost(Duration.ofSeconds(5)).until(() -> {
+                pollWatermarks(fixture);
+                return fixture.source.isSnapshotFinished();
+            });
+            assertEquals(5, fixture.closed.get());
+            assertEquals(0, resources.getReservedSnapshotBytes());
+        } finally {
+            fixture.source.release(request);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void singleSlotDrainsPendingSplitsInOrder(boolean mysql) throws Exception {
+        CdcResourceManager resources = twoSlotManager();
+        Fixture fixture = new Fixture(mysql, resources);
+        fixture.emitWatermarks = true;
+        fixture.finishFirstSplit.set(true);
+        WriteRecordRequest request = request(mysql, 100);
+        try (var holder = resources.newSnapshotQuota("holder")) {
+            assertEquals(1, holder.tryAcquireReaderSlots(1));
+            prepareSnapshots(fixture.source, mysql, request, 3);
+            assertEquals(1, fixture.created.get());
+            await().atMost(Duration.ofSeconds(5)).until(() -> {
+                pollWatermarks(fixture);
+                assertTrue(fixture.created.get() - fixture.closed.get() <= 1);
+                return fixture.source.isSnapshotFinished();
+            });
+            assertEquals(3, fixture.closed.get());
+            assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
+        } finally {
+            fixture.source.release(request);
         }
     }
 
@@ -448,6 +491,8 @@ class ReaderLifecycleTest {
         boolean emitWatermarks;
         boolean failSubmit;
         boolean failSecondCreation;
+        boolean failThreadStart;
+        final Error startFailure = new OutOfMemoryError("unable to create native thread");
         boolean skipWorkerShutdown;
         CountDownLatch pollStarted;
         final CountDownLatch unblockPoll = new CountDownLatch(1);
@@ -455,10 +500,26 @@ class ReaderLifecycleTest {
         CountDownLatch submitStarted;
         CountDownLatch finishSubmit;
 
+        final CountDownLatch submitInterrupted = new CountDownLatch(1);
+        java.util.concurrent.ExecutorService scanExecutor;
+
         Fixture(boolean mysql) {
+            this(mysql, null);
+        }
+
+        Fixture(boolean mysql, CdcResourceManager manager) {
             source =
                     mysql
                             ? new MySqlSourceReader() {
+                                @Override
+                                protected CdcResourceManager.SnapshotQuota newSnapshotQuota(String jobId) {
+                                    if (manager == null) {
+                                        return super.newSnapshotQuota(jobId);
+                                    }
+                                    snapshotQuota = manager.newSnapshotQuota(jobId);
+                                    return snapshotQuota;
+                                }
+
                                 @Override
                                 protected SnapshotSplitReader getSnapshotSplitReader(
                                         JobBaseConfig request, int index) {
@@ -472,6 +533,15 @@ class ReaderLifecycleTest {
                                 }
                             }
                             : new PostgresSourceReader() {
+                                @Override
+                                protected CdcResourceManager.SnapshotQuota newSnapshotQuota(String jobId) {
+                                    if (manager == null) {
+                                        return super.newSnapshotQuota(jobId);
+                                    }
+                                    snapshotQuota = manager.newSnapshotQuota(jobId);
+                                    return snapshotQuota;
+                                }
+
                                 @Override
                                 protected IncrementalSourceScanFetcher getSnapshotSplitReader(
                                         JobBaseConfig request, int index) {
@@ -516,6 +586,11 @@ class ReaderLifecycleTest {
 
         @SuppressWarnings("unchecked")
         private <R> R fakeReader(boolean mysql, boolean snapshot) {
+            if (failThreadStart) {
+                ((ThreadPoolExecutor) source.getSnapshotPollExecutor()).setThreadFactory(r -> {
+                    throw startFailure;
+                });
+            }
             int index = created.getAndIncrement();
             if (index == 1 && failSecondCreation) {
                 try {
@@ -531,6 +606,7 @@ class ReaderLifecycleTest {
                         new IncrementalSourceScanFetcher(null, 0) {
                             @Override
                             public void submitTask(FetchTask<SourceSplitBase> task) {
+                                scanExecutor = getExecutorService();
                                 submitted();
                             }
 
@@ -665,8 +741,10 @@ class ReaderLifecycleTest {
                 try {
                     assertTrue(finishSubmit.await(5, TimeUnit.SECONDS));
                 } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException(e);
+                    // Simulate a driver which stays in configure() after interruption.
+                    submitInterrupted.countDown();
+                    assertTrue(com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly(
+                            finishSubmit, 5, TimeUnit.SECONDS));
                 }
             }
         }

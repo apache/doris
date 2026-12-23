@@ -295,12 +295,8 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
                     splits.size(),
                     baseReq.getJobId());
             return result;
-        } catch (RuntimeException failure) {
-            synchronized (this) {
-                if (isCurrentSnapshot(quota)) {
-                    finishSplitRecords();
-                }
-            }
+        } catch (RuntimeException | Error failure) {
+            closeFailedSnapshot(quota, failure);
             throw failure;
         }
     }

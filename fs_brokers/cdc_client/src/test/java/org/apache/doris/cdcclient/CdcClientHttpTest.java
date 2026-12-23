@@ -189,16 +189,24 @@ class CdcClientHttpTest {
             var response = CLIENT.sendAsync(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
             await().atMost(Duration.ofSeconds(2)).untilAsserted(() ->
                     assertThat(coordinator.getTaskStatus("waiting").getFailReason()).contains("reader memory quota"));
-            assertThat(response.get(10, TimeUnit.SECONDS).statusCode()).isGreaterThanOrEqualTo(500);
+            var timeout = response.get(10, TimeUnit.SECONDS);
+            assertThat(timeout.statusCode()).isGreaterThanOrEqualTo(500);
+            assertThat(timeout.body()).contains("Waiting for CDC snapshot reader memory quota");
             await().atMost(Duration.ofSeconds(2)).until(() -> !resources.isWaitingForSnapshot("waiting"));
             assertThat(coordinator.getTaskStatus("waiting").getFailReason()).isEmpty();
         }
 
         // A timed-out request must not keep the task id registered.
         coordinator.streams.put("waiting", output -> {});
-        var retry = CLIENT.send(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
-        assertThat(retry.statusCode()).isEqualTo(200);
-        assertThat(retry.body()).isEmpty();
+        await().atMost(Duration.ofSeconds(3)).until(() -> {
+            var retry = CLIENT.send(jobRequest("waiting"), HttpResponse.BodyHandlers.ofString());
+            if (retry.statusCode() == 500 && retry.body().contains("CDC task already active")) {
+                return false;
+            }
+            assertThat(retry.statusCode()).isEqualTo(200);
+            assertThat(retry.body()).isEmpty();
+            return true;
+        });
     }
 
     @Test
@@ -234,6 +242,23 @@ class CdcClientHttpTest {
             disconnected.countDown();
         }
         assertThat(stopped.await(2, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void jobTvfInitialSubmitFailureReportsSqlStateWithoutConnectionDetails() throws Exception {
+        var coordinator = context.getBean(StreamCoordinator.class);
+        coordinator.streams.put("submit-failed", output -> {
+            var submit = java.util.concurrent.CompletableFuture.failedFuture(
+                    new java.sql.SQLException("connection failed, password=secret", "08006"));
+            try {
+                submit.get();
+            } catch (Exception failure) {
+                throw new StreamException(failure);
+            }
+        });
+        var response = CLIENT.send(jobRequest("submit-failed"), HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertThat(response.body()).contains("submit-failed", "SQLState=08006").doesNotContain("secret");
     }
 
     @Test

@@ -186,6 +186,64 @@ class DorisBatchStreamLoadTest {
     }
 
     @Test
+    void failedWorkerStartCanBeRetriedOnTheSameWriter() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        DorisBatchStreamLoad writer = new DorisBatchStreamLoad("start-failure") {
+            @Override
+            Thread newWorker() {
+                if (attempts.incrementAndGet() == 1) {
+                    return new Thread() {
+                        @Override
+                        public synchronized void start() {
+                            throw new OutOfMemoryError("unable to create native thread");
+                        }
+                    };
+                }
+                return super.newWorker();
+            }
+        };
+        try {
+            assertThrows(OutOfMemoryError.class, () -> writer.prepareTask(request("1")));
+            assertTrue(writer.isIdle());
+            writer.prepareTask(request("2"));
+            assertEquals(2, attempts.get());
+            CompletableFuture.runAsync(() -> writer.forceFlush("2")).get(5, SECONDS);
+        } finally {
+            writer.close();
+        }
+    }
+
+    @Test
+    void lateIdleCallbackCannotRetireAReactivatedWriter() throws Exception {
+        CountDownLatch retiring = new CountDownLatch(1);
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        CompletableFuture<Boolean> stillIdle = new CompletableFuture<>();
+        DorisBatchStreamLoad writer = new DorisBatchStreamLoad("reactivated", idle -> {
+            retiring.countDown();
+            resume.join();
+            stillIdle.complete(idle.isIdle());
+        }) {
+            @Override
+            long idleTimeoutNanos() {
+                return java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50);
+            }
+        };
+        try {
+            writer.prepareTask(request("1"));
+            assertFalse(retiring.await(150, java.util.concurrent.TimeUnit.MILLISECONDS));
+            writer.closeTask("1");
+            assertTrue(retiring.await(5, SECONDS));
+            writer.prepareTask(request("2"));
+            resume.complete(null);
+            assertFalse(stillIdle.get(5, SECONDS));
+            CompletableFuture.runAsync(() -> writer.forceFlush("2")).get(5, SECONDS);
+        } finally {
+            resume.complete(null);
+            writer.close();
+        }
+    }
+
+    @Test
     void interruptedWriterStartupDoesNotLeaveALoadThread() throws Exception {
         String jobId = "cancel-during-start";
         FutureTask<Void> start =
@@ -466,12 +524,20 @@ class DorisBatchStreamLoadTest {
         Env env = Env.getCurrentEnv();
         CdcResourceManager resources = env.getCdcResourceManager();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        AtomicInteger requests = new AtomicInteger();
+        var committed = captureCommit(server);
+        List<String> labels = new CopyOnWriteArrayList<>();
         server.createContext("/", exchange -> {
             try {
                 exchange.getRequestBody().readAllBytes();
-                requests.incrementAndGet();
-                exchange.sendResponseHeaders(503, -1);
+                labels.add(exchange.getRequestHeaders().getFirst("label"));
+                if (labels.size() <= 4) {
+                    exchange.sendResponseHeaders(503, -1);
+                    return;
+                }
+                byte[] body = ("{\"Status\":\"Success\",\"NumberLoadedRows\":1,"
+                        + "\"NumberFilteredRows\":0,\"LoadBytes\":7}").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
             } finally {
                 exchange.close();
             }
@@ -485,8 +551,23 @@ class DorisBatchStreamLoadTest {
             job.writeRecord("16", "a", new byte[2]);
             job.writeRecord("16", "b", new byte[3]);
             assertThrows(StreamLoadException.class, () -> job.forceFlush("16"));
-            assertEquals(4, requests.get());
+            assertEquals(4, labels.size());
+            assertEquals(1L, labels.stream().distinct().count());
             await().atMost(5, SECONDS).until(() -> resources.getSinkBufferedBytes() == 0);
+            job.closeTask("16");
+            WriteRecordRequest next = request("17");
+            next.setFrontendAddress("127.0.0.1:" + server.getAddress().getPort());
+            job.prepareTask(next);
+            job.writeRecord("17", "a", new byte[7]);
+            CompletableFuture.runAsync(() -> job.forceFlush("17")).get(5, SECONDS);
+            assertEquals(5, labels.size());
+            assertTrue(labels.get(4).startsWith("4_17_"));
+            job.commitOffset("17", Collections.emptyList(), 1, null);
+            JsonNode stats = committed.get(5, SECONDS);
+            assertEquals(17, stats.get("taskId").asLong());
+            assertEquals(1, stats.get("loadedRows").asLong());
+            assertEquals(7, stats.get("loadBytes").asLong());
+            assertEquals(0, resources.getSinkBufferedBytes());
         } finally {
             job.close();
             env.setBackendHttpPort(previousPort);

@@ -34,7 +34,8 @@ import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 
-import java.io.OutputStream;
+import java.io.IOException;
+import java.sql.SQLException;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -105,16 +106,18 @@ public class ClientController {
                 recordReq.getJobId(),
                 recordReq.getTaskId());
         // Spring MVC 7.0.11 suppresses flush on the callback stream. Flush before reader cleanup.
-        var servletOutput = response.getOutputStream();
         if (ConfigUtil.isJobDrivenTvf(recordReq.getJobId())) {
-            return deferJobTvfResponse(recordReq, request, servletOutput);
+            return deferJobTvfResponse(recordReq, request, response);
         }
+        var servletOutput = response.getOutputStream();
         StreamingResponseBody body = pipelineCoordinator.fetchRecordStream(recordReq);
         return (StreamingResponseBody) ignored -> body.writeTo(servletOutput);
     }
 
     private DeferredResult<Void> deferJobTvfResponse(
-            FetchRecordRequest recordReq, HttpServletRequest request, OutputStream output) {
+            FetchRecordRequest recordReq,
+            HttpServletRequest request,
+            HttpServletResponse servletResponse) {
         // Submit only after Servlet async processing starts, without occupying an MVC worker.
         WebAsyncUtils.getAsyncManager(request)
                 .registerDeferredResultInterceptor(
@@ -122,26 +125,60 @@ public class ClientController {
                         new DeferredResultProcessingInterceptor() {
                             @Override
                             public <T> void preProcess(
-                                    NativeWebRequest webRequest, DeferredResult<T> response) {
-                                startJobTvf(recordReq, output, response);
+                                    NativeWebRequest webRequest, DeferredResult<T> response)
+                                    throws IOException {
+                                startJobTvf(recordReq, servletResponse, response);
                             }
                         });
         return new DeferredResult<>();
     }
 
     private void startJobTvf(
-            FetchRecordRequest request, OutputStream output, DeferredResult<?> response) {
-        var task = pipelineCoordinator.submitJobTvf(request, output);
-        Runnable cancel = () -> pipelineCoordinator.cancelJobTvf(request.getTaskId(), task);
-        response.onTimeout(cancel);
+            FetchRecordRequest request,
+            HttpServletResponse servletResponse,
+            DeferredResult<?> response)
+            throws IOException {
+        var task = pipelineCoordinator.submitJobTvf(request, servletResponse.getOutputStream());
+        String taskId = request.getTaskId();
+        Runnable cancel = () -> pipelineCoordinator.cancelJobTvf(taskId, task);
+        response.onTimeout(
+                () -> {
+                    String reason = pipelineCoordinator.getJobTvfWaitReason(taskId, task);
+                    if (!reason.isEmpty() && !servletResponse.isCommitted()) {
+                        // Cancelling the task also completes its future. Publish the timeout first.
+                        response.setErrorResult(
+                                new CommonException("CDC job TVF timed out. " + reason));
+                    }
+                    cancel.run();
+                });
         response.onError(error -> cancel.run());
         response.onCompletion(cancel);
         task.whenComplete(
                 (ignored, failure) -> {
                     if (failure == null) {
                         response.setResult(null);
-                    } else if (failure instanceof CommonException
-                            || failure instanceof StreamException) {
+                    } else if (failure instanceof CommonException) {
+                        response.setErrorResult(failure);
+                    } else if (failure instanceof StreamException
+                            && !servletResponse.isCommitted()) {
+                        // An async split submission can fail on the first poll. Never expose JDBC
+                        // details.
+                        Throwable cause = ExceptionUtils.getRootCause(failure);
+                        String detail =
+                                cause instanceof SQLException sql
+                                        ? "SQLState=" + sql.getSQLState()
+                                        : (cause == null ? failure : cause)
+                                                .getClass()
+                                                .getSimpleName();
+                        servletResponse.resetBuffer();
+                        response.setErrorResult(
+                                new CommonException(
+                                        "CDC job TVF failed before first response, taskId="
+                                                + taskId
+                                                + ", "
+                                                + detail,
+                                        failure));
+                    } else if (failure instanceof StreamException) {
                         response.setErrorResult(failure);
                     } else {
                         response.setErrorResult(new StreamException(failure));
