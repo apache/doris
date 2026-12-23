@@ -39,11 +39,19 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsFalse;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.IsTrue;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.WindowFrame;
+import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundType;
+import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundary;
+import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameUnitsType;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -400,6 +408,35 @@ public class NereidsParserTest extends ParserTestBase {
         String windowSql3 = "select rank() over from t1";
         parsePlan(windowSql3).assertThrowsExactly(SyntaxParseException.class)
                     .assertMessageContains("mismatched input 'from' expecting '('");
+    }
+
+    @Test
+    public void testParseWindowFrameWithIntervalOffset() {
+        NereidsParser nereidsParser = new NereidsParser();
+        String windowSql = "SELECT sum(k2) OVER (ORDER BY k10 "
+                + "RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND INTERVAL '1' HOUR FOLLOWING) FROM t1";
+        LogicalPlan logicalPlan = (LogicalPlan) nereidsParser.parseSingle(windowSql).child(0);
+        Assertions.assertEquals(PlanType.LOGICAL_PROJECT, logicalPlan.getType());
+        NamedExpression project = ((LogicalProject<?>) logicalPlan).getProjects().get(0);
+        WindowExpression window = (WindowExpression) project.child(0);
+        WindowFrame frame = window.getWindowFrame().get();
+
+        Assertions.assertEquals(FrameUnitsType.RANGE, frame.getFrameUnits());
+        FrameBoundary left = frame.getLeftBoundary();
+        Assertions.assertEquals(FrameBoundType.PRECEDING, left.getFrameBoundType());
+        Assertions.assertTrue(left.isIntervalOffset());
+        Assertions.assertEquals(Interval.TimeUnit.DAY, left.getInterval().timeUnit());
+        Assertions.assertEquals(new IntegerLiteral(7), left.getInterval().value());
+        FrameBoundary right = frame.getRightBoundary();
+        Assertions.assertEquals(FrameBoundType.FOLLOWING, right.getFrameBoundType());
+        Assertions.assertTrue(right.isIntervalOffset());
+        Assertions.assertEquals(Interval.TimeUnit.HOUR, right.getInterval().timeUnit());
+        Assertions.assertEquals(new IntegerLiteral(1), right.getInterval().value());
+
+        String badIntervalValueSql = "SELECT sum(k2) OVER (ORDER BY k10 "
+                + "RANGE BETWEEN INTERVAL 'abc' DAY PRECEDING AND CURRENT ROW) FROM t1";
+        parsePlan(badIntervalValueSql).assertThrowsExactly(ParseException.class)
+                .assertMessageContains("Unsupported interval value in WindowFrame");
     }
 
     @Test

@@ -42,9 +42,12 @@ import org.apache.doris.nereids.trees.expressions.functions.window.Rank;
 import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
+import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -128,9 +131,12 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
      * 1. (unbounded following, xxx) || (offset following, !following)
      * 2. (xxx, unbounded preceding) || (!preceding, offset preceding)
      * 3. RANGE && ( (offset preceding, xxx) || (xxx, offset following) || (current row, current row) )
+     *    RANGE with INTERVAL offset boundaries is supported when the offset boundaries are
+     *    all INTERVAL offsets and the order by clause has exactly one temporal column
      *
      * WindowFrame boundOffset check:
-     * 4. check value of boundOffset: Literal; Positive; Integer (for ROWS) or Numeric (for RANGE)
+     * 4. check value of boundOffset: Literal; Positive; Integer (for ROWS) or Numeric (for RANGE);
+     *    INTERVAL offset must be non-negative with a supported time unit (for RANGE)
      * 5. check that boundOffset of left <= boundOffset of right
      */
     private void checkWindowFrameBeforeFunc(WindowFrame windowFrame) {
@@ -167,9 +173,18 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
         }
 
         // case 3
-        // this case will be removed when RANGE with offset boundaries is supported
+        // RANGE offset boundaries must all be INTERVAL offsets
         if (windowFrame.getFrameUnits() == FrameUnitsType.RANGE) {
-            if (left.hasOffset() || right.hasOffset()
+            if (left.isIntervalOffset() || right.isIntervalOffset()) {
+                for (FrameBoundary boundary : ImmutableList.of(left, right)) {
+                    if (boundary.hasOffset() && !boundary.isIntervalOffset()) {
+                        throw new AnalysisException("WindowFrame with RANGE must use both UNBOUNDED boundary or "
+                                + "one UNBOUNDED boundary and one CURRENT ROW, or INTERVAL offset boundaries, "
+                                + "but got numeric offset: " + boundary.toSql());
+                    }
+                }
+                checkRangeIntervalFrame(windowFrame);
+            } else if (left.hasOffset() || right.hasOffset()
                     || (left.getFrameBoundType() == FrameBoundType.CURRENT_ROW
                     && right.getFrameBoundType() == FrameBoundType.CURRENT_ROW)) {
                 throw new AnalysisException("WindowFrame with RANGE must use both UNBOUNDED boundary or "
@@ -188,8 +203,16 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
         // case 5
         // check correctness of left boundary and right boundary
         if (left.hasOffset() && right.hasOffset()) {
-            BigDecimal leftOffsetValue = getBoundOffsetValue(left);
-            BigDecimal rightOffsetValue = getBoundOffsetValue(right);
+            if ((left.asPreceding() && right.asPreceding() || left.asFollowing() && right.asFollowing())
+                    && left.isIntervalOffset() && right.isIntervalOffset()
+                    && left.getInterval().timeUnit() != right.getInterval().timeUnit()) {
+                // different units cannot be ordered; every frame would silently be empty
+                throw new AnalysisException("WindowFrame with both PRECEDING or both FOLLOWING"
+                    + " INTERVAL boundaries requires the same time unit, but got "
+                    + left.getInterval().timeUnit() + " and " + right.getInterval().timeUnit());
+            }
+            BigDecimal leftOffsetValue = offsetValue(left);
+            BigDecimal rightOffsetValue = offsetValue(right);
             if (left.asPreceding() && right.asPreceding()) {
                 Preconditions.checkArgument(leftOffsetValue.compareTo(rightOffsetValue) >= 0, "WindowFrame with "
                         + "PRECEDING boundary requires that leftBoundOffset >= rightBoundOffset");
@@ -203,6 +226,50 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
     }
 
     /**
+     * the numeric value of a frame boundary offset: the parsed number for a plain
+     * offset, the interval magnitude for an interval offset
+     */
+    private BigDecimal offsetValue(FrameBoundary boundary) {
+        if (boundary.isIntervalOffset()) {
+            return BigDecimal.valueOf(((IntegerLikeLiteral) boundary.getInterval().value()).getLongValue());
+        }
+        return getBoundOffsetValue(boundary);
+    }
+
+    /**
+     * semantic checks for RANGE frame with INTERVAL offset boundaries:
+     * 1. the order by clause must have exactly one column
+     * 2. the order by column must be a temporal type
+     * 3. a DATE order by column only supports YEAR/MONTH/DAY units; a DATETIME column
+     *    supports YEAR/MONTH/DAY/HOUR/MINUTE/SECOND
+     */
+    private void checkRangeIntervalFrame(WindowFrame windowFrame) {
+        List<OrderExpression> orderKeys = windowExpression.getOrderKeys();
+        if (orderKeys.size() != 1) {
+            throw new AnalysisException("RANGE WindowFrame with INTERVAL offset requires "
+                + "exactly one ORDER BY column, but got " + orderKeys.size());
+        }
+        Expression orderExpr = orderKeys.get(0).getOrderKey().getExpr();
+        DataType orderType = orderExpr.getDataType();
+        if (!orderType.isDateType() && !orderType.isDateTimeType()
+                && !orderType.isDateV2Type() && !orderType.isDateTimeV2Type()) {
+            throw new AnalysisException("RANGE WindowFrame with INTERVAL offset requires "
+                + "ORDER BY column of type DATE, DATEV2, DATETIME or DATETIMEV2, but got "
+                + orderType.toSql());
+        }
+        boolean isDateColumn = !orderType.isDateTimeType() && !orderType.isDateTimeV2Type();
+        for (FrameBoundary boundary : ImmutableList.of(windowFrame.getLeftBoundary(),
+                windowFrame.getRightBoundary())) {
+            Interval.TimeUnit timeUnit = boundary.isIntervalOffset()
+                    ? boundary.getInterval().timeUnit() : null;
+            if (isDateColumn && timeUnit != null && timeUnit.isDateTimeUnit()) {
+                throw new AnalysisException("RANGE WindowFrame with INTERVAL offset on a DATE "
+                    + "column only supports YEAR/MONTH/DAY time units, but got " + timeUnit);
+            }
+        }
+    }
+
+    /**
      * check boundOffset of FrameBoundary if it exists:
      * 1 boundOffset should be Literal, but this restriction can be removed after completing FoldConstant
      * 2 boundOffset should be an INTEGER if FrameUnitsType == ROWS
@@ -210,6 +277,10 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
      * 4 boundOffset should be positive
      */
     private void checkFrameBoundOffset(FrameBoundary frameBoundary) {
+        if (frameBoundary.isIntervalOffset()) {
+            checkFrameBoundIntervalOffset(frameBoundary);
+            return;
+        }
         Expression offset = frameBoundary.getBoundOffset().get();
 
         // case 1
@@ -241,6 +312,48 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
 
     private BigDecimal getBoundOffsetValue(FrameBoundary frameBoundary) {
         return new BigDecimal(((Literal) frameBoundary.getBoundOffset().get()).getStringValue());
+    }
+
+    /**
+     * check INTERVAL boundOffset of FrameBoundary:
+     * 1 INTERVAL offset is only supported in RANGE WindowFrame
+     * 2 the interval value should be a non-negative integer
+     * 3 the time unit should be YEAR/MONTH/DAY/HOUR/MINUTE/SECOND
+     */
+    private void checkFrameBoundIntervalOffset(FrameBoundary frameBoundary) {
+        Interval interval = frameBoundary.getInterval();
+
+        // case 1
+        FrameUnitsType frameUnits = windowExpression.getWindowFrame().get().getFrameUnits();
+        if (frameUnits == FrameUnitsType.ROWS) {
+            throw new AnalysisException("WindowFrame with ROWS cannot use INTERVAL offset: "
+                    + frameBoundary.toSql() + ", INTERVAL offset is only supported in RANGE WindowFrame");
+        }
+
+        // case 2: the value is normalized to an integral literal by LogicalPlanBuilder
+        Preconditions.checkArgument(interval.value() instanceof IntegerLikeLiteral,
+                "Interval offset of WindowFrame must be an integer literal: " + frameBoundary.toSql());
+        long intervalOffsetValue = ((IntegerLikeLiteral) interval.value()).getLongValue();
+        Preconditions.checkArgument(intervalOffsetValue >= 0,
+                "Interval offset of WindowFrame must not be negative: " + frameBoundary.toSql());
+
+        // case 3
+        switch (interval.timeUnit()) {
+            case YEAR:
+            case MONTH:
+            case DAY:
+            case HOUR:
+                // the backend registers years/months/days/hours_add and _sub with an INT offset only
+                Preconditions.checkArgument(intervalOffsetValue <= Integer.MAX_VALUE,
+                        "Interval offset of WindowFrame is too large: " + frameBoundary.toSql());
+                break;
+            case MINUTE:
+            case SECOND:
+                break;
+            default:
+                throw new AnalysisException("Unsupported time unit in WindowFrame INTERVAL offset: "
+                        + interval.timeUnit() + ", supported time unit: YEAR/MONTH/DAY/HOUR/MINUTE/SECOND");
+        }
     }
 
     /* ********************************************************************************************
@@ -329,19 +442,25 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
         Optional<WindowFrame> windowFrame = windowExpression.getWindowFrame();
         if (windowFrame.isPresent()) {
             WindowFrame wf = windowFrame.get();
-            if (wf.getLeftBoundary().isNot(FrameBoundType.UNBOUNDED_PRECEDING)
-                    && wf.getLeftBoundary().isNot(FrameBoundType.PRECEDING)) {
-                windowExpression = windowExpression.withWindowFrame(
-                        wf.withFrameUnits(FrameUnitsType.ROWS).withRightBoundary(wf.getLeftBoundary()));
-                LastValue lastValue = new LastValue(firstValue.children());
-                windowExpression = windowExpression.withFunction(lastValue);
-                return lastValue;
-            }
+            // keep the original frame of a RANGE frame with INTERVAL offsets: the rewrites
+            // below assume ROWS-like semantics and would silently change its meaning
+            boolean isRangeIntervalFrame = wf.getFrameUnits() == FrameUnitsType.RANGE
+                    && (wf.getLeftBoundary().isIntervalOffset() || wf.getRightBoundary().isIntervalOffset());
+            if (!isRangeIntervalFrame) {
+                if (wf.getLeftBoundary().isNot(FrameBoundType.UNBOUNDED_PRECEDING)
+                        && wf.getLeftBoundary().isNot(FrameBoundType.PRECEDING)) {
+                    windowExpression = windowExpression.withWindowFrame(
+                            wf.withFrameUnits(FrameUnitsType.ROWS).withRightBoundary(wf.getLeftBoundary()));
+                    LastValue lastValue = new LastValue(firstValue.children());
+                    windowExpression = windowExpression.withFunction(lastValue);
+                    return lastValue;
+                }
 
-            if (wf.getLeftBoundary().is(FrameBoundType.UNBOUNDED_PRECEDING)
-                    && wf.getRightBoundary().isNot(FrameBoundType.PRECEDING)) {
-                windowExpression = windowExpression.withWindowFrame(
-                        wf.withRightBoundary(FrameBoundary.newCurrentRowBoundary()));
+                if (wf.getLeftBoundary().is(FrameBoundType.UNBOUNDED_PRECEDING)
+                        && wf.getRightBoundary().isNot(FrameBoundType.PRECEDING)) {
+                    windowExpression = windowExpression.withWindowFrame(
+                            wf.withRightBoundary(FrameBoundary.newCurrentRowBoundary()));
+                }
             }
         } else {
             windowExpression = windowExpression.withWindowFrame(new WindowFrame(FrameUnitsType.ROWS,

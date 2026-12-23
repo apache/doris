@@ -1872,6 +1872,10 @@ struct TAnalyticWindow {
 
   // Absence indicates window end is UNBOUNDED FOLLOWING.
   3: optional TAnalyticWindowBoundary window_end
+
+  // Sort direction of the single ORDER BY key, used to advance RANGE windows with
+  // INTERVAL offsets; ascending when unset.
+  4: optional bool order_by_is_ascending
 }
 
 // Defines a group of one or more analytic functions that share the same window,

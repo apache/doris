@@ -149,6 +149,12 @@ private:
     void _find_next_order_by_ends();
     int64_t find_first_not_equal(IColumn* reference_column, IColumn* compared_column,
                                  int64_t target, int64_t start, int64_t end);
+    // advance the frame start/end pointers of RANGE frames with INTERVAL offsets;
+    // the bounds are not monotone (MONTH/YEAR arithmetic clamps to the month end),
+    // so each pointer steps back then forward inside the partition's non-NULL span
+    void _update_range_frame_bounds();
+    // locate the NULL order-by group of the current partition; computed once per partition
+    void _init_null_group_range();
 
     std::vector<VExprContextSPtrs> _agg_expr_ctxs;
     VExprContextSPtrs _partition_by_eq_expr_ctxs;
@@ -162,6 +168,10 @@ private:
     size_t _order_by_exprs_size = 0;
     BoundaryPose _partition_by_pose;
     BoundaryPose _order_by_pose;
+    // NULL order-by group [start, end) of the current partition; start < 0 means
+    // not computed yet
+    int64_t _range_null_group_start = -1;
+    int64_t _range_null_group_end = -1;
     PartitionStatistics _partition_column_statistics;
     PartitionStatistics _order_by_column_statistics;
     std::queue<int64_t> _next_partition_ends;
@@ -332,6 +342,8 @@ private:
     bool _has_range_window;
     bool _has_window_start;
     bool _has_window_end;
+    // sort direction of the single ORDER BY key; ascending when the thrift flag is unset
+    bool _order_by_is_ascending = true;
     bool _enable_spill_analytic = false;
     std::string _window_spill_unsupported_reason;
     std::vector<WindowSpillStrategy> _window_spill_strategies;

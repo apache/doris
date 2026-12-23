@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.plans.algebra;
 
 import org.apache.doris.analysis.AnalyticWindow;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.TimestampArithmeticExpr;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
@@ -32,6 +33,9 @@ import org.apache.doris.nereids.trees.expressions.WindowFrame;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundType;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameBoundary;
 import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameUnitsType;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 
@@ -74,10 +78,25 @@ public interface Window {
         FrameBoundType boundType = boundary.getFrameBoundType();
         BigDecimal offsetValue = null;
         Expr e = null;
+        TimestampArithmeticExpr.TimeUnit intervalUnit = null;
         if (boundary.hasOffset()) {
-            Expression boundOffset = boundary.getBoundOffset().get();
-            offsetValue = new BigDecimal(((Literal) boundOffset).getStringValue());
-            e = ExpressionTranslator.translate(boundOffset, context);
+            if (boundary.isIntervalOffset()) {
+                // toThrift only reads offsetValue for ROWS windows, so it stays null
+                Interval interval = boundary.getInterval();
+                intervalUnit = TimestampArithmeticExpr.TimeUnit.valueOf(interval.timeUnit().toString());
+                Expression value = interval.value();
+                // the backend registers minutes_add/sub and seconds_add/sub with a BIGINT
+                // offset only, the other units with INT
+                if (intervalUnit == TimestampArithmeticExpr.TimeUnit.MINUTE
+                        || intervalUnit == TimestampArithmeticExpr.TimeUnit.SECOND) {
+                    value = new BigIntLiteral(((IntegerLikeLiteral) value).getLongValue());
+                }
+                e = ExpressionTranslator.translate(value, context);
+            } else {
+                Expression boundOffset = boundary.getBoundOffset().get();
+                offsetValue = new BigDecimal(((Literal) boundOffset).getStringValue());
+                e = ExpressionTranslator.translate(boundOffset, context);
+            }
         }
 
         switch (boundType) {
@@ -88,9 +107,11 @@ public interface Window {
             case CURRENT_ROW:
                 return new AnalyticWindow.Boundary(AnalyticWindow.BoundaryType.CURRENT_ROW, null);
             case PRECEDING:
-                return new AnalyticWindow.Boundary(AnalyticWindow.BoundaryType.PRECEDING, e, offsetValue);
+                return new AnalyticWindow.Boundary(
+                        AnalyticWindow.BoundaryType.PRECEDING, e, offsetValue, intervalUnit);
             case FOLLOWING:
-                return new AnalyticWindow.Boundary(AnalyticWindow.BoundaryType.FOLLOWING, e, offsetValue);
+                return new AnalyticWindow.Boundary(
+                        AnalyticWindow.BoundaryType.FOLLOWING, e, offsetValue, intervalUnit);
             default:
                 throw new AnalysisException("This WindowFrame hasn't be resolved in REWRITE");
         }
