@@ -534,7 +534,9 @@ public class CollectRelation implements AnalysisRuleFactory {
             if (!isTransparentFilterChild(context, plan.child(0), relation)) {
                 return false;
             }
-            if (context.getConnectContext().getCurrentUserIdentity().isSystemUser()) {
+            if (context.getConnectContext().getCurrentUserIdentity().isSystemUser()
+                    || context.getStatementContext().getMtmvRefreshTargetId() != -1L
+                    || context.getStatementContext().isForceRecordTmpPlan()) {
                 TableIf table = context.getStatementContext().getTables().get(
                         context.getStatementContext().qualifyViewRelation(relation.getNameParts()));
                 if (table instanceof PluginDrivenExternalTable) {

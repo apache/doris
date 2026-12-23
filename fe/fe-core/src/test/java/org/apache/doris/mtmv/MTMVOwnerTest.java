@@ -29,6 +29,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.common.JobStatus;
@@ -42,8 +43,14 @@ import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.analysis.CollectRelation;
+import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -321,6 +328,38 @@ public class MTMVOwnerTest {
         } finally {
             Deencapsulation.setField(Env.getCurrentEnv(), "auth", originalAuth);
             Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
+        }
+    }
+
+    @Test
+    public void testOwnerRefreshAllowsSelectiveExternalPartitionPreload() {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        ConnectContext ctx = new ConnectContext();
+        ctx.setEnv(Env.getCurrentEnv());
+        ctx.setCurrentUserIdentity(alice);
+        ctx.setThreadLocalInfo();
+        try (StatementContext stmtCtx = new StatementContext(ctx, null)) {
+            stmtCtx.setMtmvRefreshTargetId(42L);
+            List<String> nameParts = Lists.newArrayList("hive_ctl", "db1", "t_part");
+            PluginDrivenExternalTable externalTable = Mockito.mock(PluginDrivenExternalTable.class);
+            stmtCtx.getTables().put(nameParts, externalTable);
+
+            RelationId relationId = new RelationId(7);
+            UnboundRelation relation = new UnboundRelation(relationId, nameParts);
+            LogicalCheckPolicy<UnboundRelation> checkPolicy = new LogicalCheckPolicy<>(relation);
+
+            CascadesContext cascadesContext = Mockito.mock(CascadesContext.class);
+            Mockito.when(cascadesContext.getConnectContext()).thenReturn(ctx);
+            Mockito.when(cascadesContext.getStatementContext()).thenReturn(stmtCtx);
+
+            CollectRelation collector = new CollectRelation(false);
+            Boolean transparent = Deencapsulation.invoke(
+                    collector, "isTransparentFilterChild", cascadesContext, checkPolicy, relation);
+            Assertions.assertTrue(transparent);
+            Map<RelationId, UserIdentity> registered = Deencapsulation.getField(stmtCtx, "systemPartitionFilterUsers");
+            Assertions.assertEquals(alice, registered.get(relationId));
+        } finally {
+            ConnectContext.remove();
         }
     }
 }
