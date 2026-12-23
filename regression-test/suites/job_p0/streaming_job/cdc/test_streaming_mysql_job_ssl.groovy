@@ -136,10 +136,12 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         def showTables = sql """ show tables from ${currentDb} like '${table1}'; """
         assert showTables.size() == 1
 
-        // An idle source may not finish a second task until the first incremental write.
+        // Snapshot rows can be visible before the first task commits its offset.
         try {
             Awaitility.await().atMost(300, SECONDS).pollInterval(1, SECONDS).until({
-                (sql "SELECT COUNT(*) FROM ${table1}")[0][0] == 2
+                def committed = sql """SELECT 1 FROM jobs("type"="insert")
+                        WHERE Name='${jobName}' AND SucceedTaskCount > 0"""
+                !committed.isEmpty() && (sql "SELECT COUNT(*) FROM ${table1}")[0][0] == 2
             })
         } catch (Exception ex){
             def showjob = sql """select * from jobs("type"="insert") where Name='${jobName}'"""
