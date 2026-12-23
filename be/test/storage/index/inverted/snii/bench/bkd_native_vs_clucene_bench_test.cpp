@@ -390,6 +390,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_BuildAndQuery) {
     // stream, so the two sub-files are concatenated exactly as the container
     // lays them out.
     std::vector<uint8_t> concatenated = native_index_bytes;
+    sections.has_leaf_crcs = true;
     sections.leaf_crc_offset = concatenated.size();
     sections.leaf_crc_length = native_leaf_crc_bytes.size();
     concatenated.insert(concatenated.end(), native_leaf_crc_bytes.begin(),
@@ -504,6 +505,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_InListManyValues) {
     BkdSections sections;
     sections.index_offset = 0;
     sections.index_length = index_bytes.size();
+    sections.has_leaf_crcs = true;
     sections.leaf_crc_offset = concatenated.size();
     sections.leaf_crc_length = leaf_crc_bytes.size();
     concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
@@ -613,6 +615,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_ResultMaterializationFloor) {
     BkdSections sections;
     sections.index_offset = 0;
     sections.index_length = index_bytes.size();
+    sections.has_leaf_crcs = true;
     sections.leaf_crc_offset = concatenated.size();
     sections.leaf_crc_length = leaf_crc_bytes.size();
     concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
@@ -745,6 +748,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_PointsPerLeafSweep) {
         BkdSections sections;
         sections.index_offset = 0;
         sections.index_length = index_bytes.size();
+        sections.has_leaf_crcs = true;
         sections.leaf_crc_offset = concatenated.size();
         sections.leaf_crc_length = leaf_crc_bytes.size();
         concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());

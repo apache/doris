@@ -212,6 +212,7 @@ void open_index(const std::string& prefix, OpenedIndex* out) {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
         } else if (blob.name == "bkd_leaf_crc") {
+            sections.has_leaf_crcs = true;
             sections.leaf_crc_offset = blob.offset;
             sections.leaf_crc_length = blob.length;
         } else if (blob.name == "bkd_nulls") {
@@ -493,10 +494,9 @@ TEST_F(SniiBkdAdapterTest, EncodesThroughTheIndexFieldTypeNotTheWidestOne) {
 // reader and cannot pass or fail because of another test's cache entry.
 class QueryContextFixture {
 public:
-    explicit QueryContextFixture(bool enable_query_cache = true) {
+    QueryContextFixture() {
         TQueryOptions query_options;
         query_options.enable_inverted_index_searcher_cache = false;
-        query_options.enable_inverted_index_query_cache = enable_query_cache;
         _runtime_state.set_query_options(query_options);
         _context->io_ctx = &_io_ctx;
         _context->stats = &_stats;
@@ -590,15 +590,15 @@ TEST_F(SniiBkdAdapterTest, EveryDamagedLeafByteIsReported) {
         file.seekp(static_cast<std::streamoff>(offset)).put(static_cast<char>(byte ^ 1)).flush();
         ASSERT_TRUE(file.good());
     };
-    // The whole column, so that every leaf is read, and never an answer cached before the damage.
+    // The whole column, so that every leaf is read.
     const auto query = [&] {
-        QueryContextFixture fixture(/*enable_query_cache=*/false);
+        QueryContextFixture fixture;
         auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
         auto bitmap = std::make_shared<roaring::Roaring>();
         return reader->query(fixture.context(), "c1", int64_field(-50),
                              InvertedIndexQueryType::GREATER_EQUAL_QUERY, bitmap);
     };
-    assert_ok(query());
+    // The intact file comes last: its answer is cached, and a failed query must not be.
     for (uint64_t i = 0; i < data.length; ++i) {
         ASSERT_NO_FATAL_FAILURE(flip(data.offset + i));
         const Status status = query();

@@ -262,6 +262,7 @@ public:
         sections.index_offset = image.size();
         sections.index_length = index_bytes_.size();
         image.insert(image.end(), index_bytes_.begin(), index_bytes_.end());
+        sections.has_leaf_crcs = true;
         sections.leaf_crc_offset = image.size();
         sections.leaf_crc_length = leaf_crcs.size();
         image.insert(image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());

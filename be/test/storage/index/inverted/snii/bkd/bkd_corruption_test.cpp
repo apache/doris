@@ -184,6 +184,7 @@ Status build_image(const std::vector<Point>& points, uint32_t points_per_leaf, I
 // Adds a bkd_leaf_crc sub-file. The sweeps over bkd_data run without one, as a file written before it
 // existed does, so that the damage reaches the leaf decoder.
 Image with_leaf_crcs(Image image, const std::vector<uint8_t>& leaf_crc_bytes) {
+    image.sections.has_leaf_crcs = true;
     image.sections.leaf_crc_offset = image.bytes.size();
     image.sections.leaf_crc_length = leaf_crc_bytes.size();
     image.bytes.insert(image.bytes.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
@@ -503,8 +504,7 @@ TEST(BkdCorruptionTest, DamagedBkdLeafCrcIsRejectedAtOpen) {
         damaged[offset] ^= 0x01;
         EXPECT_TRUE(is_rejected(open_status(damaged), "flip at byte " + std::to_string(offset)));
     }
-    // A zero-length sub-file is an index written without checksums, so the truncations start at 1.
-    for (size_t length = 1; length < intact.size(); ++length) {
+    for (size_t length = 0; length < intact.size(); ++length) {
         const std::vector<uint8_t> truncated(intact.begin(),
                                              intact.begin() + static_cast<long>(length));
         EXPECT_TRUE(is_rejected(open_status(truncated), "truncated to " + std::to_string(length)));

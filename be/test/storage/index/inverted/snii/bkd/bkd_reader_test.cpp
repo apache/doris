@@ -165,6 +165,7 @@ Status build_container(const std::vector<Point>& points, uint32_t points_per_lea
     out->index_begin = out->image.size();
     out->image.insert(out->image.end(), index_bytes.begin(), index_bytes.end());
     // Right after bkd_index, as the writer places it.
+    out->sections.has_leaf_crcs = true;
     out->sections.leaf_crc_offset = out->image.size();
     out->sections.leaf_crc_length = leaf_crcs.size();
     out->image.insert(out->image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());

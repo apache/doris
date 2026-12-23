@@ -434,6 +434,7 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
         } else if (blob.name == "bkd_leaf_crc") {
+            sections.has_leaf_crcs = true;
             sections.leaf_crc_offset = blob.offset;
             sections.leaf_crc_length = blob.length;
         } else if (blob.name == "bkd_nulls") {

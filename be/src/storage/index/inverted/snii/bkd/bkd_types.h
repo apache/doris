@@ -117,13 +117,14 @@ struct BkdStats {
     uint64_t peak_merge_buffer_bytes = 0;
 };
 
-// Extents of BKD sub-files in the SNII container. A zero-length bkd_data is valid for an empty index,
-// and a zero-length bkd_leaf_crc for an index written without one.
+// Extents of BKD sub-files in the SNII container. A zero-length bkd_data is valid for an empty index.
 struct BkdSections {
     uint64_t index_offset = 0;
     uint64_t index_length = 0;
     uint64_t data_offset = 0;
     uint64_t data_length = 0;
+    // False for an index written without a bkd_leaf_crc, whose leaves are read unchecked.
+    bool has_leaf_crcs = false;
     uint64_t leaf_crc_offset = 0;
     uint64_t leaf_crc_length = 0;
 };

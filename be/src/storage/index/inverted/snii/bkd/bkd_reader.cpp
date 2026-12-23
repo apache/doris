@@ -362,11 +362,11 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections,
                                  "the bkd_leaf_crc extent does not fit the file"));
 
     // The writer puts bkd_leaf_crc right after bkd_index, so one read takes both.
-    const bool has_leaf_crcs = sections.leaf_crc_length > 0;
     io::BatchRangeFetcher fetcher(file);
     const size_t index = fetcher.add(sections.index_offset, sections.index_length);
     const size_t leaf_crcs =
-            has_leaf_crcs ? fetcher.add(sections.leaf_crc_offset, sections.leaf_crc_length) : 0;
+            sections.has_leaf_crcs ? fetcher.add(sections.leaf_crc_offset, sections.leaf_crc_length)
+                                   : 0;
     RETURN_IF_ERROR(fetcher.fetch());
 
     auto reader = std::unique_ptr<BkdReader>(new BkdReader(file, sections));
@@ -374,7 +374,7 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections,
     // section.
     RETURN_IF_ERROR(
             BkdIndexBlockReader::open(fetcher.get(index), sections.data_length, &reader->block_));
-    if (has_leaf_crcs) {
+    if (sections.has_leaf_crcs) {
         RETURN_IF_ERROR(reader->block_.read_leaf_crcs(fetcher.get(leaf_crcs)));
     }
     // Published only once everything is valid, so a failed open leaves the
