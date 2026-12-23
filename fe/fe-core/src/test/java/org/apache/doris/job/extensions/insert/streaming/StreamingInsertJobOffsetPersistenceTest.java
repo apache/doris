@@ -813,8 +813,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
 
             alterOffset(job, "{\"lsn\":\"1001\"}");
 
-            Assertions.assertEquals("1001", parsePersistedLsn(job));
-            Assertions.assertEquals(1, job.journalCount);
+            Assert.assertEquals("1001", parsePersistedLsn(job));
+            Assert.assertEquals(1, job.journalCount);
             Mockito.verifyNoInteractions(ms);
         }
     }
@@ -828,7 +828,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
             Deencapsulation.setField(job, "dbId", 1L);
             Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
             Deencapsulation.setField(job, "sourceProperties",
-                    Map.of(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db"));
+                    ImmutableMap.of(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db"));
             // Reproduce a historical ALTER checkpoint, followed by successful consumption.
             alterOffset(job, "{\"lsn\":\"1001\"}");
             job.setJobStatus(JobStatus.RUNNING);
@@ -872,19 +872,19 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 config.when(Config::isCloudMode).thenReturn(true);
                 proxy.when(MetaServiceProxy::getInstance).thenReturn(ms);
                 frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
-                AlterJobCommand command = new AlterJobCommand("test_job", Map.of("max_interval", "60"),
+                AlterJobCommand command = new AlterJobCommand("test_job", ImmutableMap.of("max_interval", "60"),
                         null, null, null, Collections.emptyMap(), Collections.emptyMap());
                 resumed.alterJob(command);
                 resumed.setJobStatus(JobStatus.PENDING);
 
                 new StreamingJobSchedulerTask(resumed).run();
 
-                Assertions.assertEquals(JobStatus.RUNNING, resumed.getJobStatus());
-                Assertions.assertEquals(persisted, resumed.getOffsetProviderPersist());
+                Assert.assertEquals(JobStatus.RUNNING, resumed.getJobStatus());
+                Assert.assertEquals(persisted, resumed.getOffsetProviderPersist());
                 JdbcSourceOffsetProvider restored = Deencapsulation.getField(resumed, "offsetProvider");
-                Assertions.assertEquals("1100",
+                Assert.assertEquals("1100",
                         GsonUtils.GSON.fromJson(restored.getShowCurrentOffset(), Map.class).get("lsn"));
-                Assertions.assertEquals("{\"lsn\":\"1001\"}",
+                Assert.assertEquals("{\"lsn\":\"1001\"}",
                         resumed.getProperties().get(StreamingJobProperties.OFFSET_PROPERTY));
                 Mockito.verifyNoInteractions(ms);
             }
@@ -911,14 +911,14 @@ public class StreamingInsertJobOffsetPersistenceTest {
             frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
 
             alterOffset(job, "{\"fileName\":\"1001.csv\"}");
-            Assertions.assertEquals("{\"fileName\":\"1001.csv\"}", job.offsetProvider.getShowCurrentOffset());
+            Assert.assertEquals("{\"fileName\":\"1001.csv\"}", job.offsetProvider.getShowCurrentOffset());
             Mockito.verify(ms).resetStreamingJobOffset(Mockito.argThat(
                     request -> request.getJobId() == 9001L && request.getOffset().contains("1001.csv")));
 
             job.replayOnCloudMode();
 
-            Assertions.assertEquals("{\"fileName\":\"1100.csv\"}", job.offsetProvider.getShowCurrentOffset());
-            Assertions.assertTrue(job.getOffsetProviderPersist().contains("1100.csv"));
+            Assert.assertEquals("{\"fileName\":\"1100.csv\"}", job.offsetProvider.getShowCurrentOffset());
+            Assert.assertTrue(job.getOffsetProviderPersist().contains("1100.csv"));
             Mockito.verify(ms).getStreamingTaskCommitAttach(Mockito.any());
         }
     }
