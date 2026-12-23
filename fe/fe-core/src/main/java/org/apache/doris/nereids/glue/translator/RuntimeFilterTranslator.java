@@ -387,7 +387,7 @@ public class RuntimeFilterTranslator {
         exchangeExpressions.forEach((planId, expression) -> {
             ExchangeNode exchange = exchangeNodes.get(planId);
             if (exchange == null) {
-                // Bucketed aggregation fusion can remove a PhysicalDistribute during translation.
+                // Recursive terms omit receiver targets. Bucketed aggregation fusion can remove the exchange.
                 return;
             }
             if (cteSinkIds.contains(exchange.getId())) {
