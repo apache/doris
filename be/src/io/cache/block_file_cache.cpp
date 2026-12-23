@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <iterator>
 #include <unordered_set>
 
 #include "common/status.h"
@@ -2288,6 +2289,10 @@ bool LRUQueue::pop_front(std::lock_guard<std::mutex>& /* cache_lock */) {
 }
 
 void LRUQueue::move_to_end(Iterator queue_it, std::lock_guard<std::mutex>& /* cache_lock */) {
+    // A hit on the tail leaves it in place. Advancing the cursor would skip it in the next batch.
+    if (std::next(queue_it) == queue.end()) {
+        return;
+    }
     skip_sweep_cursor(queue_it);
     queue.splice(queue.end(), queue, queue_it);
 }

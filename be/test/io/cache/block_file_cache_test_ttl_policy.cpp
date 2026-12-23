@@ -751,6 +751,36 @@ TEST_F(BlockFileCacheTest, ttl_policy_first_start_judges_by_written_deadlines) {
     EXPECT_EQ(cache._ttl_legacy_v2_protected_bytes->get_value(), 0);
 }
 
+TEST_F(BlockFileCacheTest, ttl_policy_sweep_visits_tail_after_hit) {
+    TtlPolicyTestGuard guard;
+    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
+    auto settings = ttl_policy_test_settings();
+    settings.storage = "memory";
+    BlockFileCache cache(cache_base_path, settings);
+    ASSERT_NO_FATAL_FAILURE(open_cache(cache));
+    const int64_t now = UnixSeconds();
+    TabletCachePolicyRegistry::instance()->upsert(1, {3600, now});
+    ReadStatistics stats;
+    auto context = context_of(1, FileCacheType::NORMAL, 0, &stats);
+    const auto hash = BlockFileCache::hash("t1");
+    ASSERT_NO_FATAL_FAILURE(
+            complete_into_memory(cache.get_or_set(hash, 0, 2 * kBlockSize, context)));
+
+    // Both blocks expire together. Leave the cursor on the tail between batches.
+    const int64_t deadline = now + 3600;
+    cache.start_queue_sweeps(deadline);
+    {
+        std::lock_guard<std::mutex> cache_lock(cache._mutex);
+        ASSERT_EQ(cache.sweep_queue(FileCacheType::TTL, 1, deadline, cache_lock), 1);
+    }
+    cache.get_or_set(hash, kBlockSize, kBlockSize, context);
+    {
+        std::lock_guard<std::mutex> cache_lock(cache._mutex);
+        EXPECT_EQ(cache.sweep_queue(FileCacheType::TTL, 1, deadline, cache_lock), 1);
+    }
+    EXPECT_EQ(queue_size(cache, FileCacheType::NORMAL), 2 * kBlockSize);
+}
+
 // Blocks touched or added during a pass go to the hot end of the queue, behind the cursor's way;
 // however busy the queue, they cannot keep the pass from ending.
 TEST_F(BlockFileCacheTest, ttl_policy_sweep_pass_ends_on_a_busy_queue) {
