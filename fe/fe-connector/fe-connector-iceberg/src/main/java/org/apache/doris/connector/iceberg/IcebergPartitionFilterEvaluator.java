@@ -30,9 +30,10 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.expressions.ResidualEvaluator;
+import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 
@@ -60,7 +61,7 @@ final class IcebergPartitionFilterEvaluator {
     private final Schema schema;
     private final IcebergPredicateConverter converter;
     private final List<ConnectorExpression> conjuncts;
-    private final Map<Integer, Map<Integer, ResidualEvaluator>> evaluators = new HashMap<>();
+    private final Map<Integer, Map<Integer, Evaluator>> evaluators = new HashMap<>();
 
     IcebergPartitionFilterEvaluator(Schema schema, ZoneId zone, ConnectorExpression filter) {
         this.schema = schema;
@@ -73,31 +74,36 @@ final class IcebergPartitionFilterEvaluator {
         if (spec.isUnpartitioned() || partition == null) {
             return Collections.emptySet();
         }
-        Map<Integer, ResidualEvaluator> byIndex = evaluators.computeIfAbsent(spec.specId(), id -> prepare(spec));
-        if (byIndex.isEmpty()) {
-            return Collections.emptySet();
-        }
-        Set<Integer> result = new LinkedHashSet<>();
-        byIndex.forEach((index, evaluator) -> {
-            if (evaluator.residualFor(partition).op() == Expression.Operation.TRUE) {
-                result.add(index);
+        Map<Integer, Evaluator> byIndex = evaluators.computeIfAbsent(spec.specId(), id -> prepare(spec));
+        Set<Integer> result = null;
+        for (Map.Entry<Integer, Evaluator> entry : byIndex.entrySet()) {
+            if (entry.getValue().eval(partition)) {
+                if (result == null) {
+                    result = new LinkedHashSet<>();
+                }
+                result.add(entry.getKey());
             }
-        });
-        return Collections.unmodifiableSet(result);
+        }
+        return result == null ? Collections.emptySet() : Collections.unmodifiableSet(result);
     }
 
-    private Map<Integer, ResidualEvaluator> prepare(PartitionSpec spec) {
+    private Map<Integer, Evaluator> prepare(PartitionSpec spec) {
         // Historical specs retain old names. Rebind by field ID only when source types agree.
         if (spec.fields().stream().anyMatch(field -> schema.findType(field.sourceId()) == null
                 || !schema.findType(field.sourceId()).equals(spec.schema().findType(field.sourceId())))) {
             return Collections.emptyMap();
         }
         PartitionSpec bound = PartitionSpecParser.fromJson(schema, PartitionSpecParser.toJson(spec));
-        Map<Integer, ResidualEvaluator> result = new LinkedHashMap<>();
+        Map<Integer, Evaluator> result = new LinkedHashMap<>();
         for (int index = 0; index < conjuncts.size(); index++) {
             Expression predicate = exactPredicate(spec, conjuncts.get(index));
             if (predicate != null) {
-                result.put(index, ResidualEvaluator.of(bound, predicate, true));
+                // Only a strict projection can prove every row matches. Bind it once per spec so
+                // large IN lists are not transformed again for each file.
+                Expression projected = Projections.strict(bound, true).project(predicate);
+                if (projected.op() != Expression.Operation.FALSE) {
+                    result.put(index, new Evaluator(bound.partitionType(), projected, true));
+                }
             }
         }
         return result;

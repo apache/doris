@@ -52,6 +52,7 @@ suite("test_iceberg_partition_enforced_filters",
         AS SELECT * FROM demo.partition_enforced_filters_db.transformed;
         CREATE TABLE demo.partition_enforced_filters_db.daily
         USING iceberg PARTITIONED BY (days(ts))
+        TBLPROPERTIES ('format-version'='2')
         AS SELECT * FROM demo.partition_enforced_filters_db.transformed;
         CREATE TABLE demo.partition_enforced_filters_db.numeric_truncated (
             id INT, big_id BIGINT, amount INT
@@ -94,8 +95,30 @@ suite("test_iceberg_partition_enforced_filters",
             sql "select sum(amount) from ${db}.daily where ${wholeDay} and ts >= '2026-10-12 13:00:00'"
             contains "PREDICATES:"
         }
+        // Both old month and new day partitions prove October, but only the latter prove a single day.
+        explain {
+            verbose true
+            sql """select sum(amount) from ${db}.transformed
+                    where ts >= '2026-10-01 00:00:00' and ts < '2026-11-01 00:00:00'"""
+            notContains "PREDICATES:"
+            contains "col=amount,"
+            notContains "col=ts,"
+        }
+        explain {
+            verbose true
+            sql "select sum(amount) from ${db}.transformed where ${wholeDay}"
+            contains "PREDICATES:"
+            contains "col=ts,"
+        }
         [false, true].each { batch ->
             sql "set enable_external_table_batch_mode = ${batch}"
+            if (batch) {
+                explain {
+                    sql "select sum(amount) from ${db}.daily where ${wholeDay}"
+                    contains "(approximate)inputSplitNum="
+                    contains "PREDICATES:"
+                }
+            }
             queries.each { query ->
                 // The unpartitioned copy cannot supply a partition proof. Compare real rows
                 // across old month/new day specs, batch modes, projection shapes and RF joins.
@@ -107,10 +130,9 @@ suite("test_iceberg_partition_enforced_filters",
             // Missing column bounds must not let an overflowing truncate partition remove
             // the row filter, whether the filtered column is projected or used only by it.
             ["id", "big_id"].each { column ->
-                def rows = sql "select ${column} from ${db}.numeric_truncated where ${column} >= 0"
-                assertEquals(["7"], rows.collect { it[0].toString() })
-                def sums = sql "select sum(amount) from ${db}.numeric_truncated where ${column} >= 0"
-                assertEquals("30", sums[0][0].toString())
+                String mode = batch ? "batch" : "eager"
+                "qt_${mode}_${column}" "select ${column} from ${db}.numeric_truncated where ${column} >= 0"
+                "qt_${mode}_${column}_sum" "select sum(amount) from ${db}.numeric_truncated where ${column} >= 0"
             }
         }
     } finally {
