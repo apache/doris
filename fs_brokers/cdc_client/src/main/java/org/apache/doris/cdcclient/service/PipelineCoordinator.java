@@ -152,13 +152,7 @@ public class PipelineCoordinator {
     protected void streamJobTvf(FetchRecordRequest request, OutputStream outputStream) {
         String taskId = request.getTaskId();
         BooleanSupplier cancelled = taskScheduler.getCancellationSignal(taskId);
-        SourceReader reader;
-        try {
-            reader = Env.getCurrentEnv().getReaderAndClaim(request, taskId, cancelled);
-        } catch (RuntimeException failure) {
-            throw new CommonException(
-                    "Failed to claim CDC job TVF reader for task " + taskId, failure);
-        }
+        SourceReader reader = Env.getCurrentEnv().getReaderAndClaim(request, taskId, cancelled);
         SplitReadResult readResult = prepareTvfReader(request, reader, taskId, cancelled);
         taskScheduler.onReaderPrepared(taskId);
         streamTvfRecords(reader, request, readResult, outputStream, cancelled);
@@ -542,24 +536,6 @@ public class PipelineCoordinator {
     public void writeRecords(WriteRecordRequest writeRecordRequest) throws Exception {
         try {
             executeWrite(writeRecordRequest);
-        } catch (Error failure) {
-            LOG.error(
-                    "CDC write failed, jobId={}, taskId={}",
-                    writeRecordRequest.getJobId(),
-                    writeRecordRequest.getTaskId(),
-                    failure);
-            SourceReader reader =
-                    Env.getCurrentEnv()
-                            .detachReaderIfOwner(
-                                    writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
-            if (reader != null) {
-                try {
-                    reader.release(writeRecordRequest);
-                } catch (RuntimeException cleanupFailure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
-            }
-            throw failure;
         } finally {
             // The next round can run on another backend, or start before this commit RPC returns.
             closeTaskStreamLoad(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
@@ -594,28 +570,38 @@ public class PipelineCoordinator {
                         .getReaderAndClaim(
                                 writeRecordRequest, writeRecordRequest.getTaskId(), cancelled);
         if (cancelled.getAsBoolean()) {
-            Env.getCurrentEnv()
-                    .detachReaderIfOwner(
-                            writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
-            releaseDetachedReader(writeRecordRequest, sourceReader);
+            detachAndReleaseReader(writeRecordRequest, sourceReader);
             return;
         }
+        String jobId = writeRecordRequest.getJobId();
         String taskId = writeRecordRequest.getTaskId();
+        // 1. submit split async
+        SplitReadResult readResult = null;
         DorisBatchStreamLoad batchStreamLoad;
+        try {
+            readResult = sourceReader.prepareAndSubmitSplit(writeRecordRequest, taskId);
+            taskScheduler.onReaderPrepared(taskId);
+            batchStreamLoad = getOrCreateBatchStreamLoad(writeRecordRequest, cancelled);
+        } catch (Error failure) {
+            LOG.error("CDC startup failed, jobId={}, taskId={}", jobId, taskId, failure);
+            try {
+                detachAndReleaseReader(writeRecordRequest, sourceReader);
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+            throw failure;
+        } catch (Exception failure) {
+            finishWriteReader(writeRecordRequest, sourceReader, readResult, cancelled);
+            throw failure;
+        }
+
         long scannedRows = 0L;
         int heartbeatCount = 0;
         int ddlCount = 0;
-        SplitReadResult readResult = null;
         boolean hasSchemaChanges = false;
         boolean isSnapshotSplit = false;
-        boolean stillOwner = false;
+        boolean stillOwner;
         try {
-            // 1. submit split async
-            readResult =
-                    sourceReader.prepareAndSubmitSplit(
-                            writeRecordRequest, writeRecordRequest.getTaskId());
-            taskScheduler.onReaderPrepared(writeRecordRequest.getTaskId());
-            batchStreamLoad = getOrCreateBatchStreamLoad(writeRecordRequest, cancelled);
             if (batchStreamLoad == null) {
                 return;
             }
@@ -797,21 +783,7 @@ public class PipelineCoordinator {
                     writeRecordRequest.getTaskId());
 
         } finally {
-            stillOwner =
-                    Env.getCurrentEnv()
-                            .isOwner(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
-            // A displaced task must not touch the reader (finishSplitRecords would kill the
-            // successor's fetcher) nor commit anything.
-            if (stillOwner) {
-                cleanupReaderResources(
-                        sourceReader,
-                        writeRecordRequest.getJobId(),
-                        readResult,
-                        writeRecordRequest.isReuseReader());
-            } else if (cancelled.getAsBoolean()) {
-                // Cancellation may detach the source just before prepare opens its reader.
-                releaseDetachedReader(writeRecordRequest, sourceReader);
-            }
+            stillOwner = finishWriteReader(writeRecordRequest, sourceReader, readResult, cancelled);
         }
         if (!stillOwner) {
             LOG.info(
@@ -843,6 +815,29 @@ public class PipelineCoordinator {
             tableSchemas = sourceReader.serializeTableSchemas();
         }
         batchStreamLoad.commitOffset(taskId, metaResponse, scannedRows, tableSchemas);
+    }
+
+    private boolean finishWriteReader(
+            WriteRecordRequest request,
+            SourceReader reader,
+            SplitReadResult readResult,
+            BooleanSupplier cancelled) {
+        // A displaced task must not touch the reader (finishSplitRecords would kill the
+        // successor's fetcher) nor commit anything.
+        if (Env.getCurrentEnv().isOwner(request.getJobId(), request.getTaskId())) {
+            cleanupReaderResources(reader, request.getJobId(), readResult, request.isReuseReader());
+            return true;
+        }
+        if (cancelled.getAsBoolean()) {
+            // Cancellation may detach the source just before prepare opens its reader.
+            releaseDetachedReader(request, reader);
+        }
+        return false;
+    }
+
+    private void detachAndReleaseReader(WriteRecordRequest request, SourceReader reader) {
+        Env.getCurrentEnv().detachReaderIfOwner(request.getJobId(), request.getTaskId());
+        releaseDetachedReader(request, reader);
     }
 
     private void releaseDetachedReader(WriteRecordRequest request, SourceReader reader) {
@@ -973,20 +968,10 @@ public class PipelineCoordinator {
             LOG.info("Skip writer acquisition for displaced job {} task {}", jobId, taskId);
             return null;
         }
-        DorisBatchStreamLoad writer = batchStreamLoadMap.get(jobId);
-        if (writer == null) {
-            writer = new DorisBatchStreamLoad(jobId, idle -> removeIdleWriter(jobId, idle));
-        }
+        DorisBatchStreamLoad writer =
+                batchStreamLoadMap.computeIfAbsent(jobId, DorisBatchStreamLoad::new);
         writer.prepareTask(request);
-        batchStreamLoadMap.put(jobId, writer);
         return writer;
-    }
-
-    private synchronized void removeIdleWriter(String jobId, DorisBatchStreamLoad writer) {
-        // A successor may already have restarted this writer since its old worker exited.
-        if (writer.isIdle()) {
-            batchStreamLoadMap.remove(jobId, writer);
-        }
     }
 
     private synchronized void closeTaskStreamLoad(String jobId, String taskId) {

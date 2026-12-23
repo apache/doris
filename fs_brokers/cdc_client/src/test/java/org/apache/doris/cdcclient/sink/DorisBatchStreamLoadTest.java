@@ -204,41 +204,10 @@ class DorisBatchStreamLoadTest {
         };
         try {
             assertThrows(OutOfMemoryError.class, () -> writer.prepareTask(request("1")));
-            assertTrue(writer.isIdle());
             writer.prepareTask(request("2"));
             assertEquals(2, attempts.get());
             CompletableFuture.runAsync(() -> writer.forceFlush("2")).get(5, SECONDS);
         } finally {
-            writer.close();
-        }
-    }
-
-    @Test
-    void lateIdleCallbackCannotRetireAReactivatedWriter() throws Exception {
-        CountDownLatch retiring = new CountDownLatch(1);
-        CompletableFuture<Void> resume = new CompletableFuture<>();
-        CompletableFuture<Boolean> stillIdle = new CompletableFuture<>();
-        DorisBatchStreamLoad writer = new DorisBatchStreamLoad("reactivated", idle -> {
-            retiring.countDown();
-            resume.join();
-            stillIdle.complete(idle.isIdle());
-        }) {
-            @Override
-            long idleTimeoutNanos() {
-                return java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(50);
-            }
-        };
-        try {
-            writer.prepareTask(request("1"));
-            assertFalse(retiring.await(150, java.util.concurrent.TimeUnit.MILLISECONDS));
-            writer.closeTask("1");
-            assertTrue(retiring.await(5, SECONDS));
-            writer.prepareTask(request("2"));
-            resume.complete(null);
-            assertFalse(stillIdle.get(5, SECONDS));
-            CompletableFuture.runAsync(() -> writer.forceFlush("2")).get(5, SECONDS);
-        } finally {
-            resume.complete(null);
             writer.close();
         }
     }

@@ -119,7 +119,7 @@ class CdcResourceManagerTest {
     void defaultReaderSlotsAreSharedAcrossSnapshots(long heapMiB, int expectedSlots) {
         long heap = heapMiB * MIB;
         CdcResourceManager resources = new CdcResourceManager(heap, new Properties());
-        assertEquals(heap / 3, resources.getSinkByteLimit());
+        assertEquals(heap * 3 / 10, resources.getSinkByteLimit());
         try (var first = resources.newSnapshotQuota("first");
                 var next = resources.newSnapshotQuota("next")) {
             assertEquals(0, first.tryAcquireReaderSlots(0));

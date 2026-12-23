@@ -49,7 +49,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -81,8 +80,6 @@ public class DorisBatchStreamLoad implements Serializable {
     private final BlockingQueue<LoadBatch> flushQueue = new LinkedBlockingDeque<>(FLUSH_QUEUE_SIZE);
     private volatile TaskState currentTask;
     private Thread worker;
-    private long idleSinceNanos;
-    private final Consumer<DorisBatchStreamLoad> onIdle;
     private final long maxBlockedBytes = STREAM_LOAD_MAX_BYTES * 2;
     private final AtomicLong currentCacheBytes = new AtomicLong(0L);
     private final Lock lock = new ReentrantLock();
@@ -114,26 +111,11 @@ public class DorisBatchStreamLoad implements Serializable {
     private record LoadBatch(TaskState task, BatchRecordBuffer buffer) {}
 
     public DorisBatchStreamLoad(String jobId) {
-        this(jobId, ignored -> {});
-    }
-
-    public DorisBatchStreamLoad(String jobId, Consumer<DorisBatchStreamLoad> onIdle) {
         this.jobId = jobId;
-        this.onIdle = onIdle;
     }
 
     Thread newWorker() {
         return new DefaultThreadFactory("stream-load-executor-" + jobId).newThread(this::run);
-    }
-
-    long idleTimeoutNanos() {
-        return TimeUnit.MINUTES.toNanos(2);
-    }
-
-    public boolean isIdle() {
-        synchronized (stateLock) {
-            return currentTask == null && worker == null;
-        }
     }
 
     public void prepareTask(WriteRecordRequest request) {
@@ -158,7 +140,6 @@ public class DorisBatchStreamLoad implements Serializable {
         synchronized (stateLock) {
             if (currentTask != null && taskId.equals(currentTask.taskId)) {
                 currentTask = null;
-                idleSinceNanos = System.nanoTime();
                 clearPendingBuffers();
             }
         }
@@ -353,28 +334,20 @@ public class DorisBatchStreamLoad implements Serializable {
     private void run() {
         LOG.info("LoadAsyncExecutor start for jobId {}", jobId);
         String stopReason;
-        long waitNanos = idleTimeoutNanos();
         while (true) {
             LoadBatch batch;
             try {
-                batch = flushQueue.poll(waitNanos, TimeUnit.NANOSECONDS);
-                waitNanos = idleTimeoutNanos();
+                batch = flushQueue.poll(60, TimeUnit.SECONDS);
                 if (batch == null) {
-                    // Start the idle interval at task completion, even during a long empty poll.
+                    // A job can move to another backend without closing this writer.
                     synchronized (stateLock) {
-                        if (currentTask != null) {
-                            continue;
+                        if (currentTask == null) {
+                            worker = null;
+                            stopReason = "idle_timeout";
+                            break;
                         }
-                        waitNanos -= System.nanoTime() - idleSinceNanos;
-                        if (waitNanos > 0) {
-                            continue;
-                        }
-                        worker = null;
                     }
-                    // The coordinator acquires its lock before stateLock during takeover.
-                    onIdle.accept(this);
-                    stopReason = "idle_timeout";
-                    break;
+                    continue;
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

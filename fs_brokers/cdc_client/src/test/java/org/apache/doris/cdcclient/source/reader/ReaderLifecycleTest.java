@@ -182,10 +182,7 @@ class ReaderLifecycleTest {
         try {
             assertTrue(fixture.submitStarted.await(5, TimeUnit.SECONDS));
             task.get(5, TimeUnit.SECONDS);
-            if (!mysql) {
-                assertTrue(fixture.submitInterrupted.await(5, TimeUnit.SECONDS));
-                assertTrue(fixture.scanExecutor.isShutdown());
-            }
+            assertTrue(fixture.scanExecutor.isShutdown());
             assertEquals(resources.getBytesPerSnapshotReader(), resources.getReservedSnapshotBytes());
             assertEquals(0, fixture.closed.get());
         } finally {
@@ -499,8 +496,6 @@ class ReaderLifecycleTest {
         final CountDownLatch pollInterrupted = new CountDownLatch(1);
         CountDownLatch submitStarted;
         CountDownLatch finishSubmit;
-
-        final CountDownLatch submitInterrupted = new CountDownLatch(1);
         java.util.concurrent.ExecutorService scanExecutor;
 
         Fixture(boolean mysql) {
@@ -650,6 +645,7 @@ class ReaderLifecycleTest {
                         new SnapshotSplitReader((StatefulTaskContext) null, 0) {
                             @Override
                             public void submitSplit(MySqlSplit split) {
+                                scanExecutor = getExecutorService();
                                 submitted();
                             }
 
@@ -741,10 +737,8 @@ class ReaderLifecycleTest {
                 try {
                     assertTrue(finishSubmit.await(5, TimeUnit.SECONDS));
                 } catch (InterruptedException e) {
-                    // Simulate a driver which stays in configure() after interruption.
-                    submitInterrupted.countDown();
-                    assertTrue(com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly(
-                            finishSubmit, 5, TimeUnit.SECONDS));
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
                 }
             }
         }

@@ -70,7 +70,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-import java.util.UUID;
 import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -111,7 +110,7 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
     @Override
     public void createSourceResources(
             String jobId, DataSource dataSource, Map<String, String> config) {
-        PostgresSourceConfig sourceConfig = generatePostgresConfig(config, jobId, null);
+        PostgresSourceConfig sourceConfig = generatePostgresConfig(config, jobId, 0);
         PostgresDialect dialect = new PostgresDialect(sourceConfig);
         // Doris-owned publication: pre-create it covering all include_tables (autocreate is
         // DISABLED).
@@ -220,7 +219,7 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
 
     @Override
     protected PostgresSourceConfig getSourceConfig(JobBaseConfig config) {
-        return generatePostgresConfig(config.getConfig(), config.getJobId(), null);
+        return generatePostgresConfig(config);
     }
 
     @Override
@@ -228,8 +227,14 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
         return generatePostgresConfig(config.getConfig(), config.getJobId(), subtaskId);
     }
 
+    /** Generate PostgreSQL source config from JobBaseConfig */
+    private PostgresSourceConfig generatePostgresConfig(JobBaseConfig config) {
+        return generatePostgresConfig(config.getConfig(), config.getJobId(), 0);
+    }
+
+    /** Generate PostgreSQL source config from Map config */
     private PostgresSourceConfig generatePostgresConfig(
-            Map<String, String> cdcConfig, String jobId, Integer snapshotIndex) {
+            Map<String, String> cdcConfig, String jobId, int subtaskId) {
         PostgresSourceConfigFactory configFactory = new PostgresSourceConfigFactory();
 
         // Parse JDBC URL to extract connection info
@@ -314,14 +319,6 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
         // loss.
         String publicationName = resolvePublicationName(cdcConfig, jobId);
         String slotName = resolveSlotName(cdcConfig, jobId);
-        if (snapshotIndex != null) {
-            // pgJDBC socket reads in configure() do not necessarily respond to interruption.
-            dbzProps.setProperty("database.socketTimeout", "30");
-            if (!Boolean.parseBoolean(cdcConfig.get(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL))) {
-                // A previous attempt can still be dropping its backfill slot for this split index.
-                slotName = "doris_snapshot_" + UUID.randomUUID().toString().replace("-", "");
-            }
-        }
         dbzProps.put(PostgresConnectorConfig.PUBLICATION_NAME.name(), publicationName);
         dbzProps.put(
                 PostgresConnectorConfig.PUBLICATION_AUTOCREATE_MODE.name(),
@@ -356,7 +353,8 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
         configFactory.skipSnapshotBackfill(
                 Boolean.parseBoolean(cdcConfig.get(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL)));
 
-        return configFactory.create(snapshotIndex == null ? 0 : snapshotIndex);
+        // subtaskId use pg create slot in snapshot phase, slotname is slot_name_subtaskId
+        return configFactory.create(subtaskId);
     }
 
     private String resolveSlotName(Map<String, String> config, String jobId) {
@@ -390,19 +388,7 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
         PostgresSourceConfig sourceConfig = getSourceConfig(config, subtaskId);
         PostgresDialect dialect = new PostgresDialect(sourceConfig);
         PostgresSourceFetchTaskContext taskContext =
-                new PostgresSourceFetchTaskContext(sourceConfig, dialect) {
-                    @Override
-                    public void configure(SourceSplitBase split) {
-                        super.configure(split);
-                        try {
-                            // A long snapshot query must not inherit the setup read timeout.
-                            getConnection().connection().setNetworkTimeout(Runnable::run, 0);
-                        } catch (SQLException ex) {
-                            throw new CdcClientException(
-                                    "Failed to restore snapshot connection timeout", ex);
-                        }
-                    }
-                };
+                new PostgresSourceFetchTaskContext(sourceConfig, dialect);
         LOG.info(
                 "create snapshot reader for job {}, thread tag = debezium-snapshot-reader-{}",
                 config.getJobId(),
