@@ -19,6 +19,7 @@
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
+#include <arrow/util/key_value_metadata.h>
 #include <gtest/gtest.h>
 #include <parquet/api/reader.h>
 #include <parquet/api/writer.h>
@@ -2465,6 +2466,74 @@ TEST_F(NewParquetReaderTest, InMemoryStagedFilesDeclinePhysicalSplitRefinement) 
     ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &ordinary_reader).ok());
     file_context.native_file = std::move(ordinary_reader);
     EXPECT_TRUE(file_context.can_refine_physical_splits());
+}
+
+TEST_F(NewParquetReaderTest, FooterLookupsUseInitializedMetadataAndRespectPhysicalSplits) {
+    arrow::Date32Builder dates;
+    ASSERT_TRUE(dates.Append(19723).ok());
+    ASSERT_TRUE(dates.Append(-141428).ok());
+    auto local = arrow::timestamp(arrow::TimeUnit::MICRO);
+    auto instant = arrow::timestamp(arrow::TimeUnit::MICRO, "UTC");
+    auto schema = arrow::schema({arrow::field("day", arrow::date32()), arrow::field("local", local),
+                                 arrow::field("instant", instant)},
+                                arrow::key_value_metadata({"marker", "writer"}, {"", "example"}));
+    auto table =
+            arrow::Table::Make(schema, {finish_array(&dates), build_timestamp_array(local, {0, 1}),
+                                        build_timestamp_array(instant, {0, 1})});
+    auto output = arrow::io::FileOutputStream::Open(_file_path);
+    ASSERT_TRUE(output.ok()) << output.status();
+    auto props = ::parquet::ArrowWriterProperties::Builder().store_schema()->build();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output, 1,
+                                             ::parquet::default_writer_properties(), props)
+                        .ok());
+    ASSERT_TRUE((*output)->Close().ok());
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto io_ctx = std::make_shared<io::IOContext>();
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    io_ctx->file_reader_stats = &stats;
+    io_ctx->file_cache_stats = &cache_stats;
+    auto reader = create_reader(0, -1, nullptr, false, io_ctx, std::nullopt, true);
+    ASSERT_TRUE(reader->init(&state).ok());
+    const auto calls = stats.read_calls;
+    const auto bytes = stats.read_bytes;
+    EXPECT_FALSE(reader->file_metadata_value("missing").has_value());
+    EXPECT_EQ(reader->file_metadata_value("marker"), std::string_view(""));
+    EXPECT_EQ(reader->file_metadata_value("writer"), std::string_view("example"));
+    EXPECT_EQ(reader->timestamp_utc_annotation(std::array {1}), false);
+    EXPECT_EQ(reader->timestamp_utc_annotation(std::array {2}), true);
+    EXPECT_FALSE(reader->date_lower_bound_days(format::LocalColumnId(1)).has_value());
+    EXPECT_EQ(reader->date_lower_bound_days(format::LocalColumnId(0)), -141428);
+    EXPECT_EQ(stats.read_calls, calls);
+    EXPECT_EQ(stats.read_bytes, bytes);
+
+    std::vector<format::PhysicalFileSplit> splits;
+    bool refined = false;
+    ASSERT_TRUE(reader->build_physical_splits(&splits, &refined).ok());
+    ASSERT_TRUE(refined);
+    ASSERT_EQ(splits.size(), 2);
+    ASSERT_TRUE(reader->close().ok());
+    for (const auto& split : splits) {
+        auto child = create_reader(split.start_offset, split.size, nullptr, false, io_ctx,
+                                   std::nullopt, true, false, {}, 0, std::nullopt, false,
+                                   split.file_context, split.format_split_id);
+        ASSERT_TRUE(child->init(&state).ok());
+        EXPECT_EQ(child->date_lower_bound_days(format::LocalColumnId(0)),
+                  split.format_split_id == 0 ? 19723 : -141428);
+        EXPECT_EQ(stats.read_calls, calls);
+        EXPECT_EQ(stats.read_bytes, bytes);
+        EXPECT_TRUE(child->close().ok());
+    }
+}
+
+TEST_F(NewParquetReaderTest, Int96HasNoOriginalUtcAnnotation) {
+    write_int96_timestamp_parquet_file(_file_path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto reader = create_reader(0, -1, nullptr, true);
+    ASSERT_TRUE(reader->init(&state).ok());
+    EXPECT_FALSE(reader->timestamp_utc_annotation(std::array {0}).has_value());
+    EXPECT_TRUE(reader->close().ok());
 }
 
 TEST_F(NewParquetReaderTest, GetSchemaReturnsFileLocalColumns) {

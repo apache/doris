@@ -22,7 +22,10 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -391,6 +394,24 @@ public:
 
     // Initialize file reader and parse file metadata.
     virtual Status init(RuntimeState* state);
+
+    // Query already parsed metadata after init(). The borrowed view expires at close().
+    // A present empty value is distinct from an absent key. Neither lookup performs I/O.
+    virtual std::optional<std::string_view> file_metadata_value(std::string_view) const {
+        return std::nullopt;
+    }
+
+    // Lower bound in days since the Unix epoch for a top-level DATE in this scan.
+    // Missing or unusable bounds give no proof. Like file_metadata_value, no I/O.
+    virtual std::optional<int32_t> date_lower_bound_days(LocalColumnId) const {
+        return std::nullopt;
+    }
+
+    // The original file annotation for a timestamp leaf identified by semantic local ordinals.
+    // Missing means an unannotated timestamp, independent of the requested table type.
+    virtual std::optional<bool> timestamp_utc_annotation(std::span<const int>) const {
+        return std::nullopt;
+    }
 
     // Optionally refine the prepared file range into format-specific physical children after
     // metadata initialization. The default keeps non-columnar formats on their original range.
