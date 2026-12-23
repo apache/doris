@@ -39,7 +39,9 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
+#include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/function_variant_element_v2.h"
 #include "io/fs/file_reader.h"
@@ -647,46 +649,44 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
     return Status::OK();
 }
 
-bool VariantColumnReader::has_prefix_path(const PathInData& relative_path,
-                                          OlapReaderStatistics* stats,
-                                          const io::IOContext* io_ctx) const {
+Status VariantColumnReader::has_prefix_path(const PathInData& relative_path, bool* has_prefix,
+                                            OlapReaderStatistics* stats,
+                                            const io::IOContext* io_ctx) const {
     std::shared_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    return _has_prefix_path_unlocked(relative_path, stats, io_ctx);
+    return _has_prefix_path_unlocked(relative_path, has_prefix, stats, io_ctx);
 }
 
-bool VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_path,
-                                                    OlapReaderStatistics* stats,
-                                                    const io::IOContext* io_ctx) const {
+Status VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_path,
+                                                      bool* has_prefix, OlapReaderStatistics* stats,
+                                                      const io::IOContext* io_ctx) const {
+    *has_prefix = true;
     if (relative_path.empty()) {
-        return true;
+        return Status::OK();
     }
-    const std::string path = relative_path.get_path();
+    auto has_children = [&](const PathInData& path) {
+        const auto* node = _subcolumns_meta_info->find_exact(path);
+        return node && !node->children.empty();
+    };
+    // A legacy lookup of ['a.b'] can read the tuple a -> b from a stored a.b.c.
+    auto has_dot = [](const auto& part) { return part.key.find('.') != std::string_view::npos; };
+    if (has_children(relative_path) ||
+        (_path_encoding == 0 && std::ranges::any_of(relative_path.get_parts(), has_dot) &&
+         has_children(PathInData(relative_path.get_path())))) {
+        return Status::OK();
+    }
+
     const std::string dot_prefix = relative_path.get_path() + ".";
-
-    // 1) exact node exists and has children.
-    if (const auto* node = _subcolumns_meta_info->find_exact(relative_path)) {
-        if (!node->children.empty()) {
-            return true;
-        }
-    }
-
-    // 2) Check sparse column stats: use lower_bound to test the `p.` prefix range
-    // example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
-    // then we must read the sparse columns
+    // Sparse descendants are not in the extracted path tree.
     if (_statistics->has_prefix_path_in_sparse_column(dot_prefix)) {
-        return true;
+        return Status::OK();
     }
 
-    // 3) Check external meta store (if available).
-    if (_ext_meta_reader && _ext_meta_reader->available()) {
-        bool has = false;
-        // Pass strict prefix `p.` to avoid false positives like `a.b` matching `a.bc`.
-        if (_ext_meta_reader->has_prefix(dot_prefix, &has, stats, io_ctx).ok() && has) {
-            return true;
-        }
+    // Use the strict prefix "p." so "a.b" does not match "a.bc".
+    if (_ext_meta_reader && _ext_meta_reader->available() && !_has_complete_path_tree()) {
+        return _ext_meta_reader->has_prefix(dot_prefix, has_prefix, stats, io_ctx);
     }
-
-    return false;
+    *has_prefix = false;
+    return Status::OK();
 }
 
 bool VariantColumnReader::_need_read_flat_leaves(const StorageReadOptions* opts,
@@ -919,14 +919,15 @@ Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_
                                                           ColumnReaderCache* column_reader_cache,
                                                           OlapReaderStatistics* stats,
                                                           const io::IOContext* io_ctx) {
-    if (!_ext_meta_reader || !_ext_meta_reader->available()) {
+    // The caller already checked the tree. Path readers can also resolve nested group children.
+    if (!_ext_meta_reader || !_ext_meta_reader->available() ||
+        (_has_complete_path_tree() && _nested_group_readers.empty())) {
         return Status::OK();
     }
 
     std::shared_ptr<ColumnReader> leaf_column_reader;
     Status st = column_reader_cache->get_path_column_reader(
             col_uid, relative_path, &leaf_column_reader, stats, nullptr, io_ctx);
-    DCHECK(!_has_prefix_path_unlocked(relative_path, stats, io_ctx));
     if (st.ok()) {
         plan->kind = ReadKind::LEAF;
         plan->type = leaf_column_reader->get_vec_data_type();
@@ -1031,10 +1032,12 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
     // Check if path is prefix, example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
     // Or access root path. If sparse stats reached the configured limit, an exact sparse path can
     // still have unrecorded sparse children such as a.b.c.
-    const bool has_prefix_path = _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx);
-    const bool sparse_stats_may_have_unrecorded_children =
-            exceeded_sparse_column_limit && existed_in_sparse_column;
-    if (has_prefix_path || sparse_stats_may_have_unrecorded_children) {
+    bool use_hierarchical = exceeded_sparse_column_limit && existed_in_sparse_column;
+    if (!use_hierarchical) {
+        RETURN_IF_ERROR(_has_prefix_path_unlocked(relative_path, &use_hierarchical, opt->stats,
+                                                  &opt->io_ctx));
+    }
+    if (use_hierarchical) {
         // Example {"b" : {"c":456,"e":7.111}}
         // b.c is sparse column, b.e is subcolumn, so b is both the prefix of sparse column and
         // subcolumn
@@ -1588,6 +1591,8 @@ Status VariantColumnReader::create_path_reader(
         const io::FileReaderSPtr& file_reader, uint64_t num_rows,
         std::shared_ptr<ColumnReader>* out, OlapReaderStatistics* stats,
         const io::IOContext* source_io_ctx) {
+    // Snapshot completeness before looking up the node, in case a concurrent merge finishes.
+    const bool complete = _has_complete_path_tree();
     // 1) Try inline subcolumn meta if available (footer_ordinal >= 0)
     const auto* node = get_subcolumn_meta_by_path(relative_path);
     if (node != nullptr && node->data.footer_ordinal >= 0) {
@@ -1599,9 +1604,12 @@ Status VariantColumnReader::create_path_reader(
         return ColumnReader::create(opts, meta, num_rows, file_reader, out);
     }
 
-    // 2) Try external meta layout (if available)
-    Status st = create_reader_from_external_meta(relative_path.get_path(), opts, file_reader,
-                                                 num_rows, out, stats, source_io_ctx);
+    // External leaves still need their ColumnMetaPB on a reader-cache miss.
+    Status st =
+            !node && complete
+                    ? Status::Error<ErrorCode::NOT_FOUND, false>("variant meta key not found")
+                    : create_reader_from_external_meta(relative_path.get_path(), opts, file_reader,
+                                                       num_rows, out, stats, source_io_ctx);
     if (st.is<ErrorCode::NOT_FOUND>()) {
         // 3) Try nested group readers (array-of-objects / nested search paths).
         // relative_path is already popped of the variant root, so it can directly match
@@ -1648,26 +1656,38 @@ Status VariantColumnReader::healthy_status() const {
 
 Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
                                                     const io::IOContext* source_io_ctx) {
-    if (!_ext_meta_reader || !_ext_meta_reader->available()) {
+    if (!_ext_meta_reader || !_ext_meta_reader->available() ||
+        _external_meta_loaded.load(std::memory_order_acquire)) {
         return Status::OK();
     }
-    // Ensure only one writer can populate `_subcolumns_meta_info` / `_statistics`
-    // while readers of these structures hold shared locks.
-    std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    // A partial merge may already have modified the tree/statistics. Rebuild the
-    // cached reader after any failure instead of retrying that shared state.
-    return _load_with_health_check([&] {
-        return _external_meta_load_once.call([&] {
-            const auto& root_col = _tablet_schema->column_by_uid(_root_unique_id);
-            VariantStatistics* variant_stats =
-                    variant_util::should_record_variant_path_stats(root_col) ? _statistics.get()
-                                                                             : nullptr;
-            RETURN_IF_ERROR(_ext_meta_reader->load_all(_subcolumns_meta_info.get(), variant_stats,
-                                                       stats, source_io_ctx));
-            return check_variant_serialize_type_layout(
-                    *_tablet_schema, root_col, *_subcolumns_meta_info, _segment_file_reader);
-        });
-    });
+    TEST_SYNC_POINT("VariantColumnReader::load_external_meta_once:before_lock");
+    std::unique_lock lock(_subcolumns_meta_mutex);
+    if (_external_meta_loaded.load(std::memory_order_relaxed)) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(_healthy_status.status());
+
+    const auto& root_col = _tablet_schema->column_by_uid(_root_unique_id);
+    auto* variant_stats =
+            variant_util::should_record_variant_path_stats(root_col) ? _statistics.get() : nullptr;
+    Status retryable;
+    RETURN_IF_ERROR(_load_with_health_check([&] {
+        TEST_SYNC_POINT("VariantColumnReader::load_external_meta_once:before_merge");
+        bool merge_started = false;
+        auto st = _ext_meta_reader->load_all(_subcolumns_meta_info.get(), variant_stats, stats,
+                                             source_io_ctx, &merge_started);
+        // A caller's memory limit before the first mutation leaves the shared reader healthy.
+        if (!merge_started && st.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+            retryable = std::move(st);
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(st);
+        RETURN_IF_ERROR(check_variant_serialize_type_layout(
+                *_tablet_schema, root_col, *_subcolumns_meta_info, _segment_file_reader));
+        _external_meta_loaded.store(true, std::memory_order_release);
+        return Status::OK();
+    }));
+    return retryable;
 }
 
 TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletColumn& column,

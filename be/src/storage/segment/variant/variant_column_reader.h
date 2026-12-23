@@ -20,6 +20,7 @@
 #include <gen_cpp/segment_v2.pb.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,7 +42,6 @@
 #include "storage/segment/variant/variant_statistics.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/json/path_in_data.h"
-#include "util/once.h"
 
 namespace roaring {
 class Roaring;
@@ -281,8 +281,9 @@ public:
     // 1) Extracted subcolumns in `_subcolumns_meta_info`
     // 2) Sparse column statistics in `_statistics->sparse_column_non_null_size`
     // 3) Externalized metas via `_ext_meta_reader`
-    bool has_prefix_path(const PathInData& relative_path, OlapReaderStatistics* stats = nullptr,
-                         const io::IOContext* io_ctx = nullptr) const;
+    Status has_prefix_path(const PathInData& relative_path, bool* has_prefix,
+                           OlapReaderStatistics* stats = nullptr,
+                           const io::IOContext* io_ctx = nullptr) const;
 
     // NestedGroup support
     // Get NestedGroup reader for a given array path
@@ -307,11 +308,16 @@ public:
     const NestedGroupReaders& get_nested_group_readers() const { return _nested_group_readers; }
 
 private:
+    // Legacy external keys flatten literal dots, so a tree miss alone is inconclusive.
+    bool _has_complete_path_tree() const {
+        return _path_encoding == 1 && _external_meta_loaded.load(std::memory_order_acquire);
+    }
+
     // Internal unlocked helpers. Caller must hold `_subcolumns_meta_mutex` when using them.
     bool _is_exceeded_sparse_column_limit_unlocked() const;
-    bool _has_prefix_path_unlocked(const PathInData& relative_path,
-                                   OlapReaderStatistics* stats = nullptr,
-                                   const io::IOContext* io_ctx = nullptr) const;
+    Status _has_prefix_path_unlocked(const PathInData& relative_path, bool* has_prefix,
+                                     OlapReaderStatistics* stats = nullptr,
+                                     const io::IOContext* io_ctx = nullptr) const;
 
     // Describe how a variant sub-path should be read. This is a logical plan only and
     // does not create any concrete ColumnIterator.
@@ -428,9 +434,9 @@ private:
             PathToBinaryColumnCache* binary_column_cache_ptr, const std::string& path,
             std::shared_ptr<ColumnReader> binary_column_reader);
 
-    // Protect the external meta load guard, subcolumn metadata and statistics.
+    // Protect subcolumn metadata and statistics during external metadata loading.
     mutable std::shared_mutex _subcolumns_meta_mutex;
-    DorisCallOnce<Status> _external_meta_load_once;
+    std::atomic<bool> _external_meta_loaded {false};
     std::unique_ptr<SubcolumnColumnMetaInfo> _subcolumns_meta_info;
     // Sparse column readers (single or bucketized)
     std::shared_ptr<BinaryColumnReader> _binary_column_reader;
