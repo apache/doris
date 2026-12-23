@@ -26,6 +26,7 @@
 #include <parquet/encryption/encryption.h>
 
 #include <algorithm>
+#include <any>
 #include <array>
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
@@ -70,6 +71,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/uuid_value.h"
+#include "cpp/sync_point.h"
 #include "exec/common/endian.h"
 #include "exec/scan/access_path_parser.h"
 #include "exprs/runtime_filter_expr.h"
@@ -11574,6 +11576,23 @@ TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncrypt
         const auto prepared = reader.prepare_split(split);
         ASSERT_TRUE(prepared.ok()) << prepared;
         EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+
+        // Deletes have already opened. Inspect the data decoder before output defaults can hide
+        // an unnecessary payload allocation.
+        ::avro::NodePtr projection;
+        auto* sync = SyncPoint::get_instance();
+        SyncPoint::CallbackGuard guard;
+        sync->set_call_back(
+                "AvroContainerReader::projected_schema",
+                [&](auto&& args) { projection = std::any_cast<::avro::NodePtr>(args.front()); },
+                &guard);
+        Defer restore([sync, enabled = sync->get_enable()] {
+            if (!enabled) {
+                sync->disable_processing();
+            }
+        });
+        sync->enable_processing();
+
         bool eof = false;
         size_t rows = 0;
         while (!eof) {
@@ -11588,6 +11607,12 @@ TEST(IcebergAvroEncryptionTest, PhysicalCountSkipsUnusedPayloadAndAppliesEncrypt
             }
         }
         EXPECT_EQ(rows, 2);
+        ASSERT_NE(projection, nullptr);
+        ASSERT_EQ(projection->leaves(), filters_ready ? 1U : 2U);
+        EXPECT_EQ(projection->nameAt(0), "id");
+        if (!filters_ready) {
+            EXPECT_EQ(projection->nameAt(1), "payload");
+        }
         ASSERT_TRUE(reader.close().ok());
     }
 }
