@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/object_pool.h"
 #include "core/block/block.h"
 #include "core/column/column_nothing.h"
 #include "core/column/column_string.h"
@@ -39,6 +40,7 @@
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/olap_common.h"
@@ -109,15 +111,14 @@ public:
     mutable size_t calls = 0;
 };
 
-std::shared_ptr<CountingVirtualFunction> make_virtual_function(const std::string& name,
-                                                               const DataTypePtr& type,
-                                                               const VExprSPtrs& args) {
+TExprNode virtual_function_node(const std::string& name, const DataTypePtr& type,
+                                const DataTypes& args) {
     TFunction fn;
     fn.name.__set_function_name(name);
     fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
     fn.__set_ret_type(type->to_thrift());
     for (const auto& arg : args) {
-        fn.arg_types.push_back(arg->data_type()->to_thrift());
+        fn.arg_types.push_back(arg->to_thrift());
     }
     TExprNode node;
     node.__set_node_type(TExprNodeType::FUNCTION_CALL);
@@ -125,6 +126,17 @@ std::shared_ptr<CountingVirtualFunction> make_virtual_function(const std::string
     node.__set_is_nullable(type->is_nullable());
     node.__set_fn(fn);
     node.__set_num_children(args.size());
+    return node;
+}
+
+std::shared_ptr<CountingVirtualFunction> make_virtual_function(const std::string& name,
+                                                               const DataTypePtr& type,
+                                                               const VExprSPtrs& args) {
+    DataTypes types;
+    for (const auto& arg : args) {
+        types.push_back(arg->data_type());
+    }
+    auto node = virtual_function_node(name, type, types);
     auto call = std::make_shared<CountingVirtualFunction>(node);
     for (const auto& arg : args) {
         call->add_child(arg);
@@ -159,6 +171,125 @@ void check_projected_column(SegmentIterator& iter, Block& block,
 }
 
 } // namespace
+
+TEST(SegmentIteratorVirtualColumnTest, PrepareFromDescriptorAndSelectNull) {
+    // Let VirtualSlotRef::prepare build both definitions. Setting the flag in
+    // the test would hide a missing call to _init_column_reuse in prepare().
+    TTupleDescriptorBuilder tuple;
+    auto add_slot = [&](const std::string& name, const DataTypePtr& type, int id,
+                        const std::vector<TExprNode>& nodes = {}) {
+        auto desc = TSlotDescriptorBuilder()
+                            .type(type->get_primitive_type())
+                            .nullable(type->is_nullable())
+                            .column_name(name)
+                            .column_pos(id)
+                            .build();
+        if (!nodes.empty()) {
+            TExpr expr;
+            expr.__set_nodes(nodes);
+            desc.__set_virtual_column_expr(expr);
+        }
+        tuple.add_slot(desc);
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::SLOT_REF);
+        node.__set_type(type->to_thrift());
+        node.__set_is_nullable(type->is_nullable());
+        TSlotRef ref;
+        ref.__set_slot_id(id);
+        node.__set_slot_ref(ref);
+        return node;
+    };
+    auto str = make_nullable(std::make_shared<DataTypeString>());
+    auto flag = std::make_shared<DataTypeUInt8>();
+    auto integer = std::make_shared<DataTypeInt32>();
+    auto s = add_slot("s", str, 0);
+    auto take = add_slot("take", flag, 1);
+    auto seconds = add_slot("seconds", integer, 2);
+    add_slot("normalized", str, 3, {virtual_function_node("lower", str, {str}), s});
+    // IF is eligible on its own. Its ordinary child SLEEP must veto reuse.
+    TExprNode no;
+    no.__set_node_type(TExprNodeType::BOOL_LITERAL);
+    no.__set_type(flag->to_thrift());
+    no.__set_is_nullable(false);
+    TBoolLiteral literal;
+    literal.__set_value(false);
+    no.__set_bool_literal(literal);
+    add_slot("delay", flag, 4,
+             {virtual_function_node("if", flag, {flag, flag, flag}), take,
+              virtual_function_node("sleep", flag, {integer}), seconds, no});
+    TDescriptorTableBuilder builder;
+    tuple.build(&builder);
+    ObjectPool pool;
+    DescriptorTbl* descriptors = nullptr;
+    auto table = builder.desc_tbl();
+    ASSERT_TRUE(DescriptorTbl::create(&pool, table, &descriptors).ok());
+    RuntimeState state;
+    state.set_desc_tbl(descriptors);
+    RowDescriptor row(*descriptors, {0});
+
+    Block block;
+    auto strings = str->create_column();
+    strings->insert_data("A", 1);
+    strings->insert_default();
+    block.insert({std::move(strings), str, "s"});
+    block.insert({ColumnUInt8::create(2, 1), flag, "take"});
+    block.insert({ColumnInt32::create(2, 0), integer, "seconds"});
+    block.insert({ColumnNothing::create(0), str, "normalized"});
+    block.insert({ColumnNothing::create(0), flag, "delay"});
+    VirtualColumnCache cache(&block, 2);
+    for (int id : {3, 4}) {
+        auto slot = std::make_shared<VirtualSlotRef>(descriptors->get_slot_descriptor(id));
+        VExprContext context(slot);
+        auto status = context.prepare(&state, row);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_TRUE(context.open(&state).ok());
+        VirtualColumnCache::Scope scope(context, cache);
+        ColumnPtr result;
+        ASSERT_TRUE(slot->execute_column(&context, &block, nullptr, 2, result).ok());
+        ColumnPtr hit;
+        if (id == 4) {
+            EXPECT_FALSE(slot->can_reuse_column());
+            EXPECT_FALSE(cache.lookup(id, nullptr, 2, hit));
+            continue;
+        }
+        ASSERT_TRUE(cache.lookup(id, nullptr, 2, hit));
+        EXPECT_EQ(result.get(), hit.get());
+        EXPECT_EQ(hit->get_data_at(0).to_string(), "a");
+        // The full result is a nullable vector. TRIM needs the constant NULL
+        // that LOWER produces when the second branch sees only row 1.
+        Selector null_row = {1};
+        EXPECT_FALSE(cache.lookup(id, &null_row, 1, hit));
+        ASSERT_TRUE(slot->execute_column(&context, &block, &null_row, 1, result).ok());
+        ASSERT_TRUE(is_column_const(*result));
+        EXPECT_TRUE(result->only_null());
+        ASSERT_TRUE(cache.lookup(id, &null_row, 1, hit));
+        EXPECT_EQ(result.get(), hit.get());
+    }
+}
+
+TEST(SegmentIteratorVirtualColumnTest, LimitCapacityAcrossSlotsAndSelectors) {
+    // Keep just one byte of data in a column with a larger backing buffer.
+    // A filter can leave the same amount of unused space after compaction.
+    auto strings = ColumnString::create();
+    strings->get_chars().reserve(1024);
+    strings->insert_data("x", 1);
+    ColumnPtr value = std::move(strings);
+    const size_t bytes = value->allocated_bytes();
+    ASSERT_GT(bytes, value->byte_size());
+    Block block;
+    ColumnPtr result;
+    VirtualColumnCache too_small(&block, 1, bytes - 1);
+    too_small.store(0, nullptr, value);
+    EXPECT_FALSE(too_small.lookup(0, nullptr, 1, result));
+
+    // Each column fits alone. The selector positions count toward the same limit.
+    Selector row = {0};
+    VirtualColumnCache cache(&block, 1, 2 * bytes);
+    cache.store(0, &row, value);
+    ASSERT_TRUE(cache.lookup(0, &row, 1, result));
+    cache.store(1, nullptr, value);
+    EXPECT_FALSE(cache.lookup(1, nullptr, 1, result));
+}
 
 TEST(SegmentIteratorVirtualColumnTest, ReuseAddWithCustomConstantHandling) {
     RuntimeState state;

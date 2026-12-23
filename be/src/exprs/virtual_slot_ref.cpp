@@ -33,7 +33,6 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nothing.h"
-#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vexpr_fwd.h"
 #include "exprs/virtual_column_cache.h"
@@ -52,6 +51,8 @@ namespace {
 // - Each VectorizedFnCall must be a built-in that allows skipping repeated calls.
 //   For example, a + b handles constant columns itself but can share its result.
 //   Reusing sleep(seconds) would skip an observable delay even for a column argument.
+// - Removing rows must preserve each value and each error. For example, a mixed batch
+//   can lose the sign of negative zero in floating-point COALESCE.
 // - All children must pass. Two REGEXP predicates that reference the same slot for
 //   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
 //   the entire definition ineligible even though trim itself passes.
@@ -66,10 +67,8 @@ bool supports_virtual_column_reuse(const VExpr& expr) {
         expr.node_type() == TExprNodeType::SEARCH_EXPR) {
         return false;
     }
-    if (const auto* call = dynamic_cast<const VectorizedFnCall*>(&expr)) {
-        if (call->fn().binary_type != TFunctionBinaryType::BUILTIN || !call->can_reuse_result()) {
-            return false;
-        }
+    if (!expr.can_reuse_result()) {
+        return false;
     }
     return std::ranges::all_of(expr.children(), [](const auto& child) {
         return supports_virtual_column_reuse(*child);

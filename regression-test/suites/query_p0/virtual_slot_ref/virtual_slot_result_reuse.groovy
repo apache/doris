@@ -16,6 +16,8 @@
 // under the License.
 
 suite("virtual_slot_result_reuse") {
+    // The query text is the same with and without virtual slots. Run both scans.
+    sql "set enable_sql_cache=false"
     sql "set experimental_enable_virtual_slot_for_cse=true"
     sql "drop table if exists virtual_slot_result_reuse"
     sql """

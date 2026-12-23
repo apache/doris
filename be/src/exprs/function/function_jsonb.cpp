@@ -2521,6 +2521,11 @@ private:
 
 public:
     static constexpr auto name = "json_search";
+
+    // A one-row batch validates the mode before it checks for a NULL document.
+    // The vector path skips the mode check for a NULL document.
+    bool can_reuse_result() const override { return false; }
+
     static FunctionPtr create() { return std::make_shared<FunctionJsonSearch>(); }
 
     String get_name() const override { return name; }

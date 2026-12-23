@@ -45,7 +45,11 @@ class VirtualColumnCache {
 public:
     // Use the row count after storage filters and before the scan predicates.
     // Block::rows() can return zero if the first column is a ColumnNothing placeholder.
-    VirtualColumnCache(const Block* block, size_t rows) : _block(block), _rows(rows) {}
+    // Limit all slots together to the default target size of one scan block (8 MiB).
+    // A wide temporary must not stay alive while the next predicate allocates its result.
+    static constexpr size_t MAX_RETAINED_BYTES = 8 * 1024 * 1024;
+    VirtualColumnCache(const Block* block, size_t rows, size_t byte_budget = MAX_RETAINED_BYTES)
+            : _block(block), _rows(rows), _remaining_bytes(byte_budget) {}
 
     // Attach the cache to one expression context for one execute_filter() call.
     // The destructor detaches the cache on success or error.
@@ -70,13 +74,17 @@ public:
     }
 
     // Return true and set result if the cache can supply the requested rows.
-    // A full column can supply any selector, including repeated positions.
+    // A full column can supply repeated positions. If a selection has only NULLs,
+    // evaluate it separately. A function such as LOWER can return a constant NULL
+    // for that selection. A caller such as TRIM can require a constant argument.
     // For example, selector [2, 0, 2] selects [31, 11, 31] from [11, 21, 31].
     // A subset requires an exact match. A result for [0, 2] cannot supply [2, 0],
     // [0], or a request for the full column.
     bool lookup(int cid, const IColumn::Selector* selector, size_t count, ColumnPtr& result) const;
 
-    // Store only successful results. A full column replaces all subsets for cid.
+    // Store only successful results. Charge column capacity and copied row numbers.
+    // Do not refund earlier charges when a full column replaces subsets. A caller
+    // can still hold a reference to a subset until its expression finishes.
     // For a subset, copy the positions because the caller can change the selector.
     // Skip empty subsets. Keep at most _rows positions across all subsets for one cid.
     // For example, if _rows is 3 and [0, 2] is in the cache, skip [1, 2].
@@ -113,6 +121,7 @@ private:
     };
     const Block* _block;
     size_t _rows;
+    size_t _remaining_bytes;
     DorisMap<int, Entry> _entries;
 };
 } // namespace doris

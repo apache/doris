@@ -237,6 +237,10 @@ public:
                 _children, [](const VExprSPtr& child) { return child->is_deterministic(); });
     }
 
+    // Can a scan reuse this node's result after it removes rows from a batch?
+    // VirtualSlotRef checks the children and determinism separately.
+    [[nodiscard]] virtual bool can_reuse_result() const { return true; }
+
     [[nodiscard]] virtual bool is_safe_to_execute_on_selected_rows() const {
         return is_deterministic() && std::ranges::all_of(_children, [](const VExprSPtr& child) {
                    return child->is_safe_to_execute_on_selected_rows();

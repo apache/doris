@@ -561,6 +561,10 @@ public:
 
     FunctionMultiply() = default;
 
+    // Filtering can turn an IF operand into a constant. Decimal multiplication
+    // can round a scaled product differently for constant and vector operands.
+    bool can_reuse_result() const override { return !result_is_decimal; }
+
     String get_name() const override { return name; }
 
     bool need_replace_null_data_to_default() const override {

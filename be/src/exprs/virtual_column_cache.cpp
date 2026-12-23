@@ -25,6 +25,7 @@
 #include "core/column/column_nothing.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "runtime/thread_context.h"
 
 namespace doris {
 
@@ -46,7 +47,11 @@ bool VirtualColumnCache::lookup(int cid, const IColumn::Selector* selector, size
         return false;
     }
     const auto& entry = it->second;
-    if (entry.full) {
+    // An all-NULL gather preserves the values but can lose ColumnConst. Use
+    // only an exact subset hit in that case. Otherwise let the expression decide.
+    if (entry.full &&
+        !(selector && entry.full->is_nullable() && !is_column_const(*entry.full) &&
+          std::ranges::all_of(*selector, [&](auto row) { return entry.full->is_null_at(row); }))) {
         result = VExpr::filter_column_with_selector(entry.full, selector, count);
         return true;
     }
@@ -63,17 +68,35 @@ bool VirtualColumnCache::lookup(int cid, const IColumn::Selector* selector, size
 
 void VirtualColumnCache::store(int cid, const IColumn::Selector* selector,
                                const ColumnPtr& result) {
+    // A filter can shrink 128 MiB of strings to one byte without releasing
+    // the buffer. Check capacity before keeping any reference, even for a subset.
+    const size_t bytes =
+            result->allocated_bytes() + (selector ? selector->size() * sizeof((*selector)[0]) : 0);
+    if (bytes > _remaining_bytes) {
+        return;
+    }
+    // The current result already counts against the query limit. Leave space
+    // for another result of the same size, for example a second REPEAT.
+    const auto* tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker();
+    if (tracker->limit() > 0 &&
+        tracker->limit() - tracker->consumption() < static_cast<int64_t>(bytes)) {
+        return;
+    }
     auto& entry = _entries[cid];
     if (!selector) {
         DCHECK_EQ(result->size(), _rows);
         entry.subsets.clear();
+        entry.retained_rows = 0;
         entry.full = result;
     } else if (!selector->empty() && entry.retained_rows + selector->size() <= _rows) {
         // The caller can reuse the selector for a different branch. Own the row numbers
         // and retain at most one batch of subset rows per virtual column.
         entry.subsets.push_back({{selector->begin(), selector->end()}, result});
         entry.retained_rows += selector->size();
+    } else {
+        return;
     }
+    _remaining_bytes -= bytes;
 }
 
 void VirtualColumnCache::publish_full_columns(Block& block, std::vector<uint32_t>& ordinals) {
@@ -99,6 +122,11 @@ void VirtualColumnCache::publish_subsets(Block& block, const IColumn::Filter& fi
     }
     DorisVector<uint32_t> selected;
     for (auto& [cid, entry] : _entries) {
+        // A full result already moved into the block. A separately evaluated
+        // all-NULL subset is only for callers inside the filter.
+        if (!check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get())) {
+            continue;
+        }
         for (auto& subset : entry.subsets) {
             if (subset.rows.size() != survivors) {
                 continue;

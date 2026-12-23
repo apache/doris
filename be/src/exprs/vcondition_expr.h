@@ -146,6 +146,13 @@ public:
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override;
     VectorizedCoalesceExpr(const TExprNode& node) : VConditionExpr(node) {}
+
+    // Mixed rows add the selected value to zero. A uniform batch forwards the
+    // input column. Only the latter preserves the sign of a negative zero.
+    bool can_reuse_result() const override {
+        return !is_float_or_double(_data_type->get_primitive_type());
+    }
+
     const std::string& expr_name() const override { return NAME; }
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
