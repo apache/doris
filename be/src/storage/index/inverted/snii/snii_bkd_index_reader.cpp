@@ -19,11 +19,8 @@
 
 #include <fmt/format.h>
 
-#include <utility>
-
 #include "common/cast_set.h"
 #include "common/check.h"
-#include "common/config.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/bkd_field_encoding.h"
 #include "storage/index/index_file_reader.h"
@@ -103,21 +100,6 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     return Status::OK();
 }
 
-Status SniiBkdIndexReader::_check_bkd_data(const ::doris::snii::bkd::BkdSearcher& searcher) {
-    if (_bkd_data_passed || searcher.data_passed || !searcher.data_crc32c.has_value() ||
-        std::cmp_greater(searcher.reader->data_length(),
-                         config::snii_bkd_data_crc_check_max_bytes)) {
-        return Status::OK();
-    }
-    std::lock_guard lock(_bkd_data_check_mutex);
-    if (!_bkd_data_passed) {
-        RETURN_IF_ERROR(searcher.reader->check_data_crc32c(*searcher.data_crc32c));
-        _bkd_data_passed = true;
-    }
-    searcher.data_passed = true;
-    return Status::OK();
-}
-
 Status SniiBkdIndexReader::_encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
                                                const Field& query_value, std::string* out) {
     // The type comes out of the index HEADER, so the coder that reads is the one
@@ -162,14 +144,11 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
         return Status::OK();
     }
 
-    Status status = _check_bkd_data(*searcher);
-    if (status.ok()) {
-        status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
-                                         bounds.upper_inclusive, bit_map.get());
-    }
     // The segment iterator only logs this status before it evaluates the predicate row by row, so
     // the status names the file to rebuild.
-    if (!status.ok()) {
+    if (Status status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
+                                                bounds.upper_inclusive, bit_map.get());
+        !status.ok()) {
         return status.prepend(fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
                                           _index_file_reader->get_index_file_path(&_index_meta)));
     }

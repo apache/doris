@@ -432,10 +432,6 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
-            // Reading all of bkd_data to check it is cheap only for a local file.
-            if (_fs->type() == io::FileSystemType::LOCAL) {
-                searcher->data_crc32c = blob.crc32c;
-            }
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;

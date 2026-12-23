@@ -17,9 +17,7 @@
 
 #pragma once
 
-#include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "common/factory_creator.h"
@@ -61,18 +59,10 @@ private:
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
                          const ::doris::snii::bkd::BkdSearcher** searcher);
 
-    // Checks bkd_data against its crc32c until it passes once for this reader or for `searcher`,
-    // because a damaged leaf can still decode to wrong rows. Skips a remote file and one above
-    // snii_bkd_data_crc_check_max_bytes.
-    Status _check_bkd_data(const ::doris::snii::bkd::BkdSearcher& searcher);
-
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.
     static Status _encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
                                       const Field& query_value, std::string* out);
-
-    std::mutex _bkd_data_check_mutex;
-    std::atomic<bool> _bkd_data_passed {false};
 };
 
 } // namespace doris::segment_v2

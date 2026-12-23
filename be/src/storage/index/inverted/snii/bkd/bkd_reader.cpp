@@ -29,9 +29,7 @@
 #include <vector>
 
 #include "common/check.h"
-#include "core/custom_allocator.h"
 #include "roaring/roaring.hh"
-#include "storage/index/inverted/snii/encoding/crc32c.h"
 
 namespace doris::snii::bkd {
 
@@ -380,28 +378,6 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32
     // Published only once everything is valid, so a failed open leaves the
     // caller's unique_ptr untouched.
     *out = std::move(reader);
-    return Status::OK();
-}
-
-Status BkdReader::check_data_crc32c(uint32_t expected) const {
-    constexpr uint64_t kChunkBytes = 1U << 20;
-    DorisVector<uint8_t> chunk(static_cast<size_t>(std::min(sections_.data_length, kChunkBytes)));
-    uint32_t crc = 0;
-    for (uint64_t done = 0; done < sections_.data_length; done += chunk.size()) {
-        chunk.resize(static_cast<size_t>(std::min(sections_.data_length - done, kChunkBytes)));
-        // The unreadable bytes may lie outside the leaves the query needs, so this counts as a
-        // damaged index, which a predicate survives by row by row evaluation.
-        if (const Status status =
-                    file_->read_into(sections_.data_offset + done, chunk.data(), chunk.size());
-            !status.ok()) {
-            return bkd_reader_corrupted(
-                    fmt::format("cannot read bkd_data: {}", status.to_string_no_stack()));
-        }
-        crc = crc32c_extend(crc, Slice(chunk.data(), chunk.size()));
-    }
-    if (crc != expected) {
-        return bkd_reader_corrupted("bkd_data does not match its crc32c");
-    }
     return Status::OK();
 }
 

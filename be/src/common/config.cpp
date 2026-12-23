@@ -1523,11 +1523,6 @@ DEFINE_mInt32(snii_spill_max_run_files_per_buffer, "64");
 DEFINE_mInt64(snii_postings_workspace_bytes, "33554432");
 DEFINE_Validator(snii_postings_workspace_bytes,
                  [](const int64_t value) -> bool { return value > 0; });
-// The first query on a local SNII BKD index checks all of its bkd_data against its crc32c, unless
-// bkd_data is longer than this many bytes. 0 turns the check off.
-DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "67108864");
-DEFINE_Validator(snii_bkd_data_crc_check_max_bytes,
-                 [](const int64_t value) -> bool { return value >= 0; });
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
 // The kuromoji (Japanese) analyzer

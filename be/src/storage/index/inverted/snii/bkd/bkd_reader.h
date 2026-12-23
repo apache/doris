@@ -72,10 +72,6 @@ public:
     static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
-    // Reads all of bkd_data and compares its crc32c with `expected`. A mismatch or a failed read
-    // returns INVERTED_INDEX_FILE_CORRUPTED.
-    Status check_data_crc32c(uint32_t expected) const;
-
     ~BkdReader() = default;
 
     BkdReader(const BkdReader&) = delete;
@@ -106,8 +102,6 @@ public:
     io::FileReader* reader() const { return file_; }
 
     const BkdIndexHeader& header() const { return block_.header(); }
-
-    uint64_t data_length() const { return sections_.data_length; }
 
     uint64_t point_count() const { return block_.header().point_count; }
     uint32_t doc_count() const { return block_.header().doc_count; }

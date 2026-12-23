@@ -230,7 +230,7 @@ Outcome probe(const Image& image) {
     BkdQueryScratch scratch;
     roaring::Roaring hits;
     // The verdict below is on Status only. range() rejects doc ids at or past kSweepRows, but a
-    // damaged leaf can still decode to other rows below it, which only check_data_crc32c() catches.
+    // damaged leaf can still decode to other rows below it, which no checksum of bkd_data catches.
     for (const auto& [low, high] : query_battery()) {
         const std::vector<uint8_t> lower = sortable_bigint(low);
         const std::vector<uint8_t> upper = sortable_bigint(high);
@@ -425,64 +425,6 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsAStatusNeverACrash) {
             EXPECT_TRUE(survives(damaged)) << "flip at data byte " << offset << " mask 0x"
                                            << std::hex << static_cast<int>(mask);
         }
-    }
-}
-
-uint32_t data_crc32c_of(const Image& image) {
-    return crc32c(Slice(image.bytes.data() + image.data_begin, image.data_size));
-}
-
-// Opens `image`, whose bkd_index is intact, and compares its bkd_data with `expected`.
-Status check_data(const Image& image, uint32_t doc_id_end, uint32_t expected) {
-    MemoryFileReader file(image.bytes);
-    std::unique_ptr<BkdReader> reader;
-    RETURN_IF_ERROR(BkdReader::open(&file, image.sections, doc_id_end, &reader));
-    return reader->check_data_crc32c(expected);
-}
-
-TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsRejectedByItsChecksum) {
-    Image original;
-    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
-    ASSERT_GT(original.data_size, 0U);
-    const uint32_t expected = data_crc32c_of(original);
-    const Status intact = check_data(original, kSweepRows, expected);
-    ASSERT_TRUE(intact.ok()) << intact;
-
-    for (size_t offset = 0; offset < original.data_size; ++offset) {
-        for (const uint8_t mask : {uint8_t {0x01}, uint8_t {0x40}, uint8_t {0xFF}}) {
-            Image damaged = original;
-            damaged.bytes[damaged.data_begin + offset] ^= mask;
-            EXPECT_TRUE(is_rejected(check_data(damaged, kSweepRows, expected),
-                                    "flip at data byte " + std::to_string(offset)));
-        }
-    }
-}
-
-// bkd_data is read 1 MiB at a time, so flips at the end of the first read, at the start of the
-// second and in the last byte must all be caught.
-TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
-    constexpr uint64_t kCheckReadBytes = 1U << 20;
-    constexpr uint32_t kRows = 160000;
-    std::vector<Point> points;
-    points.reserve(kRows);
-    for (uint32_t i = 0; i < kRows; ++i) {
-        // Values spread over the whole int64 range keep leaves from packing into a few bytes.
-        points.push_back(
-                Point {.value = static_cast<int64_t>(i * 0x9E3779B97F4A7C15ULL), .doc_id = i});
-    }
-    Image original;
-    ASSERT_TRUE(build_image(points, 512, &original).ok());
-    ASSERT_GT(original.data_size, kCheckReadBytes);
-    const uint32_t expected = data_crc32c_of(original);
-    const Status intact = check_data(original, kRows, expected);
-    ASSERT_TRUE(intact.ok()) << intact;
-
-    for (const uint64_t offset :
-         std::vector<uint64_t> {kCheckReadBytes - 1, kCheckReadBytes, original.data_size - 1}) {
-        Image damaged = original;
-        damaged.bytes[damaged.data_begin + offset] ^= 0x01;
-        EXPECT_TRUE(is_rejected(check_data(damaged, kRows, expected),
-                                "flip at data byte " + std::to_string(offset)));
     }
 }
 
