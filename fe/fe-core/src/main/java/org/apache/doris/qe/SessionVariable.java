@@ -3353,17 +3353,21 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = FILE_CACHE_QUERY_LIMIT_PERCENT, needForward = true,
             checker = "checkFileCacheQueryLimitPercent",
             description = {"限制用户的单个查询能使用的 FILE_CACHE 比例 "
-                    + "（用户设置，取值范围 1 到 Config.file_cache_query_limit_max_percent）。",
+                    + "（-1 表示沿用 Config.file_cache_query_limit_max_percent，其他取值范围为 1 到 "
+                    + "Config.file_cache_query_limit_max_percent）。",
                     "Limit the FILE_CACHE percent that a single query of a user can use "
-                    + "(set by user via session variables, range: 1 to Config.file_cache_query_limit_max_percent)."})
+                    + "(-1 follows Config.file_cache_query_limit_max_percent; otherwise range: 1 to "
+                    + "Config.file_cache_query_limit_max_percent)."})
     public int fileCacheQueryLimitPercent = -1;
 
     public void checkFileCacheQueryLimitPercent(String fileCacheQueryLimitPercentStr) {
         int fileCacheQueryLimitPct = Integer.valueOf(fileCacheQueryLimitPercentStr);
-        if (fileCacheQueryLimitPct < 1 || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent) {
+        if (fileCacheQueryLimitPct != -1
+                && (fileCacheQueryLimitPct < 1
+                        || fileCacheQueryLimitPct > Config.file_cache_query_limit_max_percent)) {
             throw new InvalidParameterException(
-                String.format("file_cache_query_limit_percent should be between 1 and %d",
-                Config.file_cache_query_limit_max_percent));
+                    String.format("file_cache_query_limit_percent should be -1 or between 1 and %d",
+                            Config.file_cache_query_limit_max_percent));
         }
     }
 
