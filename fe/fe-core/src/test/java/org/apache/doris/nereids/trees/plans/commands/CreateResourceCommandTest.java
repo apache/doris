@@ -37,7 +37,12 @@ import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 public class CreateResourceCommandTest extends TestWithFeService {
     @Test
@@ -99,7 +104,9 @@ public class CreateResourceCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void testCreateResource() {
+    public void testCreateResource(@TempDir Path tempDir) throws IOException {
+        // Resource creation reads the driver file only to compute its checksum.
+        String driverUrl = Files.createFile(tempDir.resolve("test-driver.jar")).toUri().toASCIIString();
         String es = "CREATE RESOURCE \"es_resource\"\n"
                 + "PROPERTIES\n"
                 + "(\n"
@@ -116,7 +123,7 @@ public class CreateResourceCommandTest extends TestWithFeService {
                 + " \"user\" = \"jdbc_user\",\n"
                 + " \"password\" = \"jdbc_passwd\",\n"
                 + " \"jdbc_url\" = \"jdbc:mysql://127.0.0.1:3316/doris_test?useSSL=false\",\n"
-                + " \"driver_url\" = \"https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/jdbc_driver/mysql-connector-java-8.0.25.jar\",\n"
+                + " \"driver_url\" = \"" + driverUrl + "\",\n"
                 + " \"driver_class\" = \"com.mysql.cj.jdbc.Driver\"\n"
                 + ");";
 
