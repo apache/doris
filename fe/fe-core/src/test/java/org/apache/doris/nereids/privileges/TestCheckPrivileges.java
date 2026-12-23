@@ -117,12 +117,36 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                 + ")");
 
         createDatabase("internal_db");
+        String internalDb = "internal_db";
         String table1 = "test_tbl1";
         String table2 = "test_tbl2";
         String table4 = "test_tbl4";
+        String internalTable2 = "internal_tbl2";
+        String internalTable3 = "internal_tbl3";
+        createTable("create table " + internalDb + "." + internalTable2
+                + " (id int, name varchar(10)) distributed by hash(id) buckets 1"
+                + " properties('replication_num' = '1')");
+        createTable("create table " + internalDb + "." + internalTable3
+                + " (id int, name varchar(10)) distributed by hash(id) buckets 1"
+                + " properties('replication_num' = '1')");
+
+        String view1 = "query_tbl2_view1";
+        createView("create view " + internalDb + "."
+                + view1 + " as select * from " + internalDb + "." + internalTable2);
+        String view2 = "query_tbl2_view2";
+        createView("create view " + internalDb + "."
+                + view2 + " as select * from " + internalDb + "." + internalTable2);
+        String view3 = "query_tbl2_view3";
+        createView("create view " + internalDb + "."
+                + view3 + " as select * from " + internalDb + "." + internalTable3);
+        String view4 = "query_tbl2_view4";
+        createView("create view " + internalDb + "."
+                + view4 + " as select * from " + internalDb + "." + view3);
 
         String user = "test_nereids_privilege_user";
+        String otherUser = "test_nereids_privilege_other_user";
         addUser(user, true);
+        addUser(otherUser, true);
         useUser(user);
 
         List<MakeTablePrivileges> privileges = ImmutableList.of(
@@ -130,8 +154,16 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                 MakePrivileges.table(catalog, db, table1).allowSelectTable(user),
                 MakePrivileges.table(catalog, db, table2).allowSelectColumns(user, ImmutableSet.of("id")),
 
+                // view privileges
+                MakePrivileges.table("internal", internalDb, view1).allowSelectTable(user),
+                MakePrivileges.table("internal", internalDb, view2)
+                        .allowSelectColumns(user, ImmutableSet.of("name")),
+                MakePrivileges.table("internal", internalDb, view4)
+                        .allowSelectColumns(user, ImmutableSet.of("id")),
+
                 // data masking and row policy
                 MakePrivileges.table(catalog, db, table4).allowSelectTable(user)
+                        .allowSelectTable(otherUser)
                         .addRowPolicy(user, "id = 1")
                         .addDataMasking(user, "id", "concat(id, '_****_', id)")
         );
@@ -174,6 +206,61 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                     Assertions.assertThrows(AnalysisException.class, () ->
                             query("select * from custom_catalog.test_db.test_tbl3")
                     );
+                }
+
+                // test view
+                {
+                    // has view privilege; policies configured on test_tbl4 must not leak onto this view
+                    PlanChecker.from(connectContext)
+                            .parse("select * from " + internalDb + "." + view1)
+                            .analyze()
+                            .rewrite()
+                            .nonMatch(logicalFilter())
+                            .nonMatch(logicalProject().when(p ->
+                                    p.getProjects().stream().anyMatch(e -> e instanceof Alias)));
+
+                    // has view name privilege
+                    query("select name from " + internalDb + "." + view2);
+
+                    // no id column privilege
+                    AnalysisException view2IdError = Assertions.assertThrows(AnalysisException.class, () ->
+                            query("select id from " + internalDb + "." + view2)
+                    );
+                    Assertions.assertTrue(
+                            view2IdError.getMessage().contains("[internal].[internal_db].[" + view2 + "].[id]"),
+                            view2IdError.getMessage());
+
+                    // select * requires unauthorized id column
+                    AnalysisException view2StarError = Assertions.assertThrows(AnalysisException.class, () ->
+                            query("select * from " + internalDb + "." + view2)
+                    );
+                    Assertions.assertTrue(
+                            view2StarError.getMessage().contains("[internal].[internal_db].[" + view2 + "].[id]"),
+                            view2StarError.getMessage());
+
+                    // no view privilege
+                    Assertions.assertThrows(AnalysisException.class, () ->
+                            query("select * from " + internalDb + "." + view3)
+                    );
+
+                    // nested view: has id column privilege
+                    query("select id from " + internalDb + "." + view4);
+
+                    // nested view: no name column privilege
+                    AnalysisException view4NameError = Assertions.assertThrows(AnalysisException.class, () ->
+                            query("select name from " + internalDb + "." + view4)
+                    );
+                    Assertions.assertTrue(
+                            view4NameError.getMessage().contains("[internal].[internal_db].[" + view4 + "].[name]"),
+                            view4NameError.getMessage());
+
+                    // nested view: select * requires unauthorized name column
+                    AnalysisException view4StarError = Assertions.assertThrows(AnalysisException.class, () ->
+                            query("select * from " + internalDb + "." + view4)
+                    );
+                    Assertions.assertTrue(
+                            view4StarError.getMessage().contains("[internal].[internal_db].[" + view4 + "].[name]"),
+                            view4StarError.getMessage());
                 }
 
                 // test CTE with JOIN privilege checking
@@ -259,7 +346,28 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                                 }
                                 return projects.get(3) instanceof Slot && projects.get(3).getName().equals("name");
                             }));
+
+                    // policies configured on test_tbl4 must not leak onto unrelated tables
+                    PlanChecker.from(connectContext)
+                            .parse("select id, name from custom_catalog.test_db.test_tbl1")
+                            .analyze()
+                            .rewrite()
+                            .nonMatch(logicalFilter())
+                            .nonMatch(logicalProject().when(p ->
+                                    p.getProjects().stream().anyMatch(e -> e instanceof Alias)));
                 }
+        });
+
+        // policies configured for user on test_tbl4 must not leak onto another user
+        useUser(otherUser);
+        withPrivileges(privileges, () -> {
+            PlanChecker.from(connectContext)
+                    .parse("select id, name from custom_catalog.test_db.test_tbl4")
+                    .analyze()
+                    .rewrite()
+                    .nonMatch(logicalFilter())
+                    .nonMatch(logicalProject().when(p ->
+                            p.getProjects().stream().anyMatch(e -> e instanceof Alias)));
         });
     }
 
@@ -409,7 +517,7 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
             }
 
             for (CustomDataMaskingPolicy dataMaskingPolicy : dataMaskingPolicies) {
-                if (dataMaskingPolicy.column.equalsIgnoreCase(col)) {
+                if (dataMaskingPolicy.matches(currentUser, ctl, db, tbl, col)) {
                     return Optional.of(dataMaskingPolicy.toSpec());
                 }
             }
@@ -424,6 +532,7 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                 return ImmutableList.of();
             }
             return customRowPolicies.stream()
+                    .filter(p -> p.matches(currentUser, ctl, db, tbl))
                     .map(CustomRowPolicy::toSpec)
                     .collect(Collectors.toList());
         }
@@ -466,12 +575,12 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
         }
 
         public MakeTablePrivileges addRowPolicy(String user, String filter) {
-            rowPolicies.add(new CustomRowPolicy(user, filter));
+            rowPolicies.add(new CustomRowPolicy(catalog, db, table, user, filter));
             return this;
         }
 
         public MakeTablePrivileges addDataMasking(String user, String column, String project) {
-            dataMaskingPolicies.add(new CustomDataMaskingPolicy(user, column, project));
+            dataMaskingPolicies.add(new CustomDataMaskingPolicy(catalog, db, table, user, column, project));
             return this;
         }
     }
@@ -532,16 +641,25 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
     }
 
     private static class CustomRowPolicy {
+        private final String catalog;
+        private final String db;
+        private final String table;
         private final String user;
         private final String filter;
 
-        public CustomRowPolicy(String user, String filter) {
+        public CustomRowPolicy(String catalog, String db, String table, String user, String filter) {
+            this.catalog = catalog;
+            this.db = db;
+            this.table = table;
             this.user = user;
             this.filter = filter;
         }
 
-        public String getUser() {
-            return user;
+        public boolean matches(UserIdentity currentUser, String ctl, String db, String tbl) {
+            return StringUtils.equals(this.catalog, ctl)
+                    && StringUtils.equals(this.db, db)
+                    && StringUtils.equals(this.table, tbl)
+                    && StringUtils.equals(this.user, currentUser.getUser());
         }
 
         // Restrictive, which is what this fixture has always produced: the policy object the controller used
@@ -552,18 +670,29 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
     }
 
     private static class CustomDataMaskingPolicy {
+        private final String catalog;
+        private final String db;
+        private final String table;
         private final String user;
         private final String column;
         private final String project;
 
-        public CustomDataMaskingPolicy(String user, String name, String project) {
+        public CustomDataMaskingPolicy(String catalog, String db, String table,
+                String user, String name, String project) {
+            this.catalog = catalog;
+            this.db = db;
+            this.table = table;
             this.user = user;
             this.column = name;
             this.project = project;
         }
 
-        public String getUser() {
-            return user;
+        public boolean matches(UserIdentity currentUser, String ctl, String db, String tbl, String col) {
+            return StringUtils.equals(this.catalog, ctl)
+                    && StringUtils.equals(this.db, db)
+                    && StringUtils.equals(this.table, tbl)
+                    && StringUtils.equals(this.user, currentUser.getUser())
+                    && this.column.equalsIgnoreCase(col);
         }
 
         public DataMaskSpec toSpec() {
