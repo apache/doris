@@ -17,11 +17,54 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cstdint>
+
 #include "exec/common/hash_table/hash.h"
+#include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exprs/function/array/function_array_hash.h"
 #include "parallel_hashmap/phmap.h"
 
 namespace doris {
+
+TEST(DefaultHashTest, FlatContainersRespectFloatingPointEquality) {
+    auto check = []<typename Float, typename Bits>(Bits first_bits, Bits second_bits) {
+        const auto first = std::bit_cast<Float>(first_bits);
+        const auto second = std::bit_cast<Float>(second_bits);
+        flat_hash_set<Float> keys;
+        EXPECT_TRUE(keys.key_eq()(first, second));
+        EXPECT_EQ(keys.hash(first), keys.hash(second));
+        keys.insert(first);
+        EXPECT_TRUE(keys.contains(second));
+        EXPECT_FALSE(keys.insert(second).second);
+        EXPECT_EQ(std::bit_cast<Bits>(*keys.begin()), first_bits);
+
+        flat_hash_map<Float, int> counts;
+        counts[first] += 2;
+        counts[second] += 3;
+        EXPECT_EQ(counts.size(), 1);
+        EXPECT_EQ(counts.at(first), 5);
+    };
+    // Different quiet NaN payloads, then opposite signs of zero.
+    check.operator()<float>(uint32_t {0x7fc00001}, uint32_t {0x7fc00002});
+    check.operator()<double>(uint64_t {0x7ff8000000000001}, uint64_t {0x7ff8000000000002});
+    check.operator()<float>(uint32_t {0x80000000}, uint32_t {0});
+    check.operator()<double>(uint64_t {0x8000000000000000}, uint64_t {0});
+}
+
+TEST(DefaultHashTest, ExplicitHashesRespectFloatingPointEquality) {
+    flat_hash_set<float, HashCRC32<float>> crc_keys;
+    crc_keys.insert(-0.0F);
+    EXPECT_TRUE(crc_keys.contains(0.0F));
+
+    const auto first = std::bit_cast<double>(uint64_t {0x7ff8000000000001});
+    const auto second = std::bit_cast<double>(uint64_t {0xfff8000000000002});
+    flat_hash_map<double, int, ArraySetHash<double>> counts;
+    ++counts[first];
+    ++counts[second];
+    EXPECT_EQ(counts.size(), 1);
+    EXPECT_EQ(counts.at(first), 2);
+}
 
 TEST(DefaultHashTest, UuidUsesBothHalves) {
     const DefaultHash<UUIDValueType> hasher;

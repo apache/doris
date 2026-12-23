@@ -193,7 +193,7 @@ public:
     void deserialize(StringRef* keys, const size_t num_rows) override;
     void serialize(StringRef* keys, size_t num_rows) const override;
     size_t get_max_row_byte_size() const override;
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
     template <bool positive>
     struct less;
 };

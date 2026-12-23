@@ -84,6 +84,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunction;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FractionalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -1251,7 +1252,8 @@ public class ExpressionUtils {
             expression.children().forEach(child -> builder.putAll(extractUniformSlot(child)));
         }
         if (expression instanceof EqualTo) {
-            if (isInjective(expression.child(0)) && expression.child(1).isConstant()) {
+            if (isInjective(expression.child(0)) && expression.child(1).isConstant()
+                    && canInferSlotValue((Slot) expression.child(0), expression.child(1))) {
                 builder.put((Slot) expression.child(0), expression.child(1));
             } else {
                 // length(str_col)=0 => str_col=''
@@ -1265,6 +1267,21 @@ public class ExpressionUtils {
             }
         }
         return builder.build();
+    }
+
+    /**
+     * Whether a match of slot = value permits substituting value in arbitrary expressions.
+     * In particular x = 0 admits both signs, so it does not determine SIGNBIT(x).
+     */
+    public static boolean canInferSlotValue(Slot slot, Expression value) {
+        if (value instanceof NullLiteral) {
+            return true;
+        }
+        if (slot.getDataType().isFloatLikeType() && value instanceof FractionalLiteral) {
+            double number = ((FractionalLiteral) value).getDouble();
+            return number != 0.0 && !Double.isNaN(number);
+        }
+        return slot.getDataType().supportsValuePreservingGrouping();
     }
 
     // TODO: Add more injective functions

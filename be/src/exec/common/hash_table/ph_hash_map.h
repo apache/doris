@@ -30,11 +30,11 @@ ALWAYS_INLINE inline auto lookup_result_get_mapped(std::pair<const Key, Mapped>*
     return &(it->second);
 }
 
-template <typename Key, typename Mapped, typename HashMethod = DefaultHash<Key>>
+template <typename Key, typename Mapped, typename Hasher = DefaultHash<Key>>
 class PHHashMap : private boost::noncopyable {
 public:
     using Self = PHHashMap;
-    using Hash = HashMethod;
+    using Hash = Hasher;
     using cell_type = std::pair<const Key, Mapped>;
     using HashMapImpl = doris::flat_hash_map<Key, Mapped, Hash>;
 

@@ -22,35 +22,15 @@
 
 #include "common/cast_set.h"
 #include "common/status.h"
-#include "core/data_type/primitive_type.h"
-#include "exec/common/hash_table/hash.h"
+#include "exec/common/aggregate_groups.h"
+#include "exec/common/grouping_keys.h"
 #include "exec/operator/operator.h"
-#include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 
 namespace doris {
-/// The minimum reduction factor (input rows divided by output rows) to grow hash tables
-/// in a streaming preaggregation, given that the hash tables are currently the given
-/// size or above. The sizes roughly correspond to hash table sizes where the bucket
-/// arrays will fit in  a cache level. Intuitively, we don't want the working set of the
-/// aggregation to expand to the next level of cache unless we're reducing the input
-/// enough to outweigh the increased memory latency we'll incur for each hash table
-/// lookup.
-///
-/// Note that the current reduction achieved is not always a good estimate of the
-/// final reduction. It may be biased either way depending on the ordering of the
-/// input. If the input order is random, we will underestimate the final reduction
-/// factor because the probability of a row having the same key as a previous row
-/// increases as more input is processed.  If the input order is correlated with the
-/// key, skew may bias the estimate. If high cardinality keys appear first, we
-/// may overestimate and if low cardinality keys appear first, we underestimate.
-/// To estimate the eventual reduction achieved, we estimate the final reduction
-/// using the planner's estimated input cardinality and the assumption that input
-/// is in a random order. This means that we assume that the reduction factor will
-/// increase over time.
 AggSinkLocalState::AggSinkLocalState(DataSinkOperatorXBase* parent, RuntimeState* state)
         : Base(parent, state) {}
 
@@ -92,10 +72,10 @@ Status AggSinkLocalState::open(RuntimeState* state) {
     Base::_shared_state->make_nullable_keys = p._make_nullable_keys;
     Base::_shared_state->probe_expr_ctxs.resize(p._probe_expr_ctxs.size());
 
-    Base::_shared_state->limit = p._limit;
-    Base::_shared_state->do_sort_limit = p._do_sort_limit;
-    Base::_shared_state->null_directions = p._null_directions;
-    Base::_shared_state->order_directions = p._order_directions;
+    if (p._do_sort_limit && p._limit > 0) {
+        _shared_state->ordered_limit =
+                std::make_unique<GroupingLimit>(p._limit, p._order_directions, p._null_directions);
+    }
     for (size_t i = 0; i < Base::_shared_state->probe_expr_ctxs.size(); i++) {
         RETURN_IF_ERROR(
                 p._probe_expr_ctxs[i]->clone(state, Base::_shared_state->probe_expr_ctxs[i]));
@@ -106,21 +86,18 @@ Status AggSinkLocalState::open(RuntimeState* state) {
                 Base::_shared_state->agg_profile_arena.aligned_alloc(
                         p._total_size_of_aggregate_states, p._align_aggregate_states));
 
-        if (p._is_merge) {
-            _executor = std::make_unique<Executor<true, true>>();
-        } else {
-            _executor = std::make_unique<Executor<true, false>>();
-        }
     } else {
-        RETURN_IF_ERROR(_init_hash_method(Base::_shared_state->probe_expr_ctxs));
+        RETURN_IF_ERROR(init_hash_table_context(
+                _agg_data, get_data_types(Base::_shared_state->probe_expr_ctxs),
+                grouping_hash_for_phase(p._is_first_phase)));
 
         std::visit(Overload {[&](std::monostate& arg) {
                                  throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                         "uninited hash table");
                              },
-                             [&](auto& agg_method) {
-                                 using HashTableType = std::decay_t<decltype(agg_method)>;
-                                 using KeyType = typename HashTableType::Key;
+                             [&](auto& context) {
+                                 using Context = std::decay_t<decltype(context)>;
+                                 using KeyType = typename Context::Key;
 
                                  /// some aggregate functions (like AVG for decimal) have align issues.
                                  Base::_shared_state->aggregate_data_container =
@@ -131,12 +108,7 @@ Status AggSinkLocalState::open(RuntimeState* state) {
                                                   p._align_aggregate_states) *
                                                          p._align_aggregate_states);
                              }},
-                   _agg_data->method_variant);
-        if (p._is_merge) {
-            _executor = std::make_unique<Executor<false, true>>();
-        } else {
-            _executor = std::make_unique<Executor<false, false>>();
-        }
+                   _agg_data->context);
 
         _should_limit_output = p._limit != -1 &&       // has limit
                                (!p._have_conjuncts) && // no having conjunct
@@ -148,12 +120,10 @@ Status AggSinkLocalState::open(RuntimeState* state) {
     for (auto& evaluator : Base::_shared_state->aggregate_evaluators) {
         evaluator->set_timer(_merge_timer, _expr_timer);
     }
-    // move _create_agg_status to open not in during prepare,
-    // because during prepare and open thread is not the same one,
-    // this could cause unable to get JVM
-    if (Base::_shared_state->probe_expr_ctxs.empty()) {
-        // _create_agg_status may acquire a lot of memory, may allocate failed when memory is very few
-        RETURN_IF_ERROR(_create_agg_status(_agg_data->without_key));
+    // An aggregate may need the JVM of the thread running open().
+    if (_shared_state->probe_expr_ctxs.empty()) {
+        create_aggregate_states(_agg_data->without_key, _shared_state->aggregate_evaluators,
+                                _shared_state->offsets_of_aggregate_states);
         _shared_state->agg_data_created_without_key = true;
     }
 
@@ -184,46 +154,22 @@ Status AggSinkLocalState::open(RuntimeState* state) {
     return Status::OK();
 }
 
-Status AggSinkLocalState::_create_agg_status(AggregateDataPtr data) {
-    auto& shared_state = *Base::_shared_state;
-    for (int i = 0; i < shared_state.aggregate_evaluators.size(); ++i) {
-        try {
-            shared_state.aggregate_evaluators[i]->create(
-                    data + shared_state.offsets_of_aggregate_states[i]);
-        } catch (...) {
-            for (int j = 0; j < i; ++j) {
-                shared_state.aggregate_evaluators[j]->destroy(
-                        data + shared_state.offsets_of_aggregate_states[j]);
-            }
-            throw;
+Status AggSinkLocalState::_execute_without_key(Block* block) {
+    DCHECK(_agg_data->without_key != nullptr);
+    auto& shared = *_shared_state;
+    for (size_t i = 0; i < shared.aggregate_evaluators.size(); ++i) {
+        auto* evaluator = shared.aggregate_evaluators[i];
+        auto* state = _agg_data->without_key + shared.offsets_of_aggregate_states[i];
+        if (evaluator->is_merge()) {
+            const auto slot = AggSharedState::get_slot_column_id(evaluator);
+            SCOPED_TIMER(_deserialize_data_timer);
+            evaluator->deserialize_and_merge_from_column(
+                    state, *block->get_by_position(slot).column, shared.agg_arena_pool);
+        } else {
+            RETURN_IF_ERROR(evaluator->execute_single_add(block, state, shared.agg_arena_pool));
         }
     }
     return Status::OK();
-}
-
-Status AggSinkLocalState::_execute_without_key(Block* block) {
-    DCHECK(_agg_data->without_key != nullptr);
-    SCOPED_TIMER(_build_timer);
-    _memory_usage_last_executing = 0;
-    SCOPED_PEAK_MEM(&_memory_usage_last_executing);
-    for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-        RETURN_IF_ERROR(Base::_shared_state->aggregate_evaluators[i]->execute_single_add(
-                block,
-                _agg_data->without_key + Base::_parent->template cast<AggSinkOperatorX>()
-                                                 ._offsets_of_aggregate_states[i],
-                Base::_shared_state->agg_arena_pool));
-    }
-    return Status::OK();
-}
-
-Status AggSinkLocalState::_merge_with_serialized_key(Block* block) {
-    _memory_usage_last_executing = 0;
-    SCOPED_PEAK_MEM(&_memory_usage_last_executing);
-    if (_shared_state->reach_limit) {
-        return _merge_with_serialized_key_helper<true, false>(block);
-    } else {
-        return _merge_with_serialized_key_helper<false, false>(block);
-    }
 }
 
 size_t AggSinkLocalState::_memory_usage() const {
@@ -241,11 +187,10 @@ size_t AggSinkLocalState::_memory_usage() const {
                              throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                     "uninited hash table");
                          },
-                         [&](auto& agg_method) -> void {
-                             auto data = agg_method.hash_table;
-                             usage += data->get_buffer_size_in_bytes();
+                         [&](auto& context) -> void {
+                             usage += context.table().get_buffer_size_in_bytes();
                          }},
-               _agg_data->method_variant);
+               _agg_data->context);
 
     return usage;
 }
@@ -256,13 +201,13 @@ bool AggSinkLocalState::is_blockable() const {
                        [](const AggFnEvaluator* evaluator) { return evaluator->is_blockable(); });
 }
 
-void AggSinkLocalState::_update_memusage_with_serialized_key() {
+void AggSinkLocalState::_update_memusage_with_keys() {
     std::visit(
             Overload {[&](std::monostate& arg) -> void {
                           throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                       },
-                      [&](auto& agg_method) -> void {
-                          auto& data = *agg_method.hash_table;
+                      [&](auto& context) -> void {
+                          auto& data = context.table();
                           int64_t memory_usage_arena = Base::_shared_state->agg_arena_pool.size();
                           int64_t memory_usage_container =
                                   _shared_state->aggregate_data_container->memory_usage();
@@ -278,179 +223,103 @@ void AggSinkLocalState::_update_memusage_with_serialized_key() {
                                                                     memory_usage_container +
                                                                     hash_table_memory_usage);
                       }},
-            _agg_data->method_variant);
+            _agg_data->context);
 }
 
-Status AggSinkLocalState::_destroy_agg_status(AggregateDataPtr data) {
-    auto& shared_state = *Base::_shared_state;
-    for (int i = 0; i < shared_state.aggregate_evaluators.size(); ++i) {
-        shared_state.aggregate_evaluators[i]->destroy(data +
-                                                      shared_state.offsets_of_aggregate_states[i]);
+Status AggSinkLocalState::_execute_with_keys(Block* block) {
+    auto& shared = *_shared_state;
+    std::vector<int> slots;
+    {
+        SCOPED_TIMER(_expr_timer);
+        RETURN_IF_ERROR(evaluate_grouping_exprs(*block, shared.probe_expr_ctxs, slots));
     }
-    return Status::OK();
-}
-
-template <bool limit, bool for_spill>
-Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
-    SCOPED_TIMER(_merge_timer);
-
-    size_t key_size = Base::_shared_state->probe_expr_ctxs.size();
-    ColumnRawPtrs key_columns(key_size);
-    std::vector<int> key_locs(key_size);
-
-    for (int i = 0; i < key_size; ++i) {
-        if constexpr (for_spill) {
-            key_locs[i] = i;
-        } else {
-            int& result_column_id = key_locs[i];
-            RETURN_IF_ERROR(
-                    Base::_shared_state->probe_expr_ctxs[i]->execute(block, &result_column_id));
-            block->replace_by_position_if_const(result_column_id);
-        }
-        {
-            auto mutable_col =
-                    IColumn::mutate(std::move(block->get_by_position(key_locs[i]).column));
-            mutable_col->replace_float_special_values();
-            block->get_by_position(key_locs[i]).column = std::move(mutable_col);
-            key_columns[i] = block->get_by_position(key_locs[i]).column.get();
+    if (shared.ordered_limit && shared.ordered_limit->ready()) {
+        SCOPED_TIMER(_hash_table_limit_compute_timer);
+        shared.ordered_limit->filter(*block, slots);
+        if (block->empty()) {
+            return Status::OK();
         }
     }
 
-    size_t rows = block->rows();
-    if (_places.size() < rows) {
-        _places.resize(rows);
+    const auto columns = [&] {
+        SCOPED_TIMER(_expr_timer);
+        return EqualityKeyColumns(*block, slots);
+    }();
+    const AggregateLookup lookup {.data = *_agg_data,
+                                  .compute_timer = _hash_table_compute_timer,
+                                  .emplace_timer = _hash_table_emplace_timer,
+                                  .input_counter = _hash_table_input_counter};
+    if (shared.use_simple_count) {
+        // Inline COUNT is enabled only when there is no limit or spill.
+        const auto* evaluator = shared.aggregate_evaluators.front();
+        const IColumn* counts =
+                evaluator->is_merge()
+                        ? block->get_by_position(AggSharedState::get_slot_column_id(evaluator))
+                                  .column.get()
+                        : nullptr;
+        lookup.count(columns, shared.agg_arena_pool, counts);
+        return Status::OK();
     }
 
-    if (limit && !_shared_state->do_sort_limit) {
-        _find_in_hash_table(_places.data(), key_columns, (uint32_t)rows);
-
-        for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-            if (Base::_shared_state->aggregate_evaluators[i]->is_merge()) {
-                int col_id = AggSharedState::get_slot_column_id(
-                        Base::_shared_state->aggregate_evaluators[i]);
-                auto column = block->get_by_position(col_id).column;
-
-                const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
-                AggregateDataPtr scratch = nullptr;
-                if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
-                    _deserialize_arena.clear();
-                    scratch = _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
-                }
-
-                {
-                    SCOPED_TIMER(_deserialize_data_timer);
-                    Base::_shared_state->aggregate_evaluators[i]
-                            ->deserialize_and_merge_vec_selected(
-                                    _places.data(),
-                                    Base::_parent->template cast<AggSinkOperatorX>()
-                                            ._offsets_of_aggregate_states[i],
-                                    scratch, column.get(), Base::_shared_state->agg_arena_pool,
-                                    rows);
-                }
-            } else {
-                RETURN_IF_ERROR(
-                        Base::_shared_state->aggregate_evaluators[i]->execute_batch_add_selected(
-                                block,
-                                Base::_parent->template cast<AggSinkOperatorX>()
-                                        ._offsets_of_aggregate_states[i],
-                                _places.data(), Base::_shared_state->agg_arena_pool));
-            }
-        }
+    _places.resize(block->rows());
+    // An unordered LIMIT freezes the set of groups. With ORDER BY, an
+    // unseen key can still replace the current boundary.
+    const bool existing_only = shared.reach_limit && !shared.ordered_limit;
+    if (existing_only) {
+        lookup.find(columns, _places.data());
     } else {
-        bool need_do_agg = true;
-        if (limit) {
-            need_do_agg = _emplace_into_hash_table_limit(_places.data(), block, key_locs,
-                                                         key_columns, (uint32_t)rows);
-            rows = block->rows();
-        } else {
-            if (_shared_state->use_simple_count) {
-                DCHECK(!for_spill);
+        lookup.emplace(columns, AggregateGroups::from(shared), _places.data());
+    }
+    RETURN_IF_ERROR(_update_groups(block, existing_only));
 
-                auto col_id = AggSharedState::get_slot_column_id(
-                        Base::_shared_state->aggregate_evaluators[0]);
-
-                auto column = block->get_by_position(col_id).column;
-                _merge_into_hash_table_inline_count(key_columns, column.get(), (uint32_t)rows);
-                need_do_agg = false;
-            } else {
-                _emplace_into_hash_table(_places.data(), key_columns, (uint32_t)rows);
-            }
+    if (_should_limit_output && !shared.reach_limit) {
+        const auto& parent = _parent->cast<AggSinkOperatorX>();
+        auto threshold = parent._limit;
+        if (shared.ordered_limit && !parent._is_merge) {
+            threshold *= config::topn_agg_limit_multiplier;
         }
-
-        if (need_do_agg) {
-            for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-                if (Base::_shared_state->aggregate_evaluators[i]->is_merge() || for_spill) {
-                    size_t col_id = 0;
-                    if constexpr (for_spill) {
-                        col_id = Base::_shared_state->probe_expr_ctxs.size() + i;
-                    } else {
-                        col_id = AggSharedState::get_slot_column_id(
-                                Base::_shared_state->aggregate_evaluators[i]);
-                    }
-                    auto column = block->get_by_position(col_id).column;
-
-                    const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
-                    AggregateDataPtr scratch = nullptr;
-                    if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
-                        _deserialize_arena.clear();
-                        scratch =
-                                _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
-                    }
-
-                    {
-                        SCOPED_TIMER(_deserialize_data_timer);
-                        Base::_shared_state->aggregate_evaluators[i]->deserialize_and_merge_vec(
-                                _places.data(),
-                                Base::_parent->template cast<AggSinkOperatorX>()
-                                        ._offsets_of_aggregate_states[i],
-                                scratch, column.get(), Base::_shared_state->agg_arena_pool, rows);
-                    }
-                } else {
-                    RETURN_IF_ERROR(Base::_shared_state->aggregate_evaluators[i]->execute_batch_add(
-                            block,
-                            Base::_parent->template cast<AggSinkOperatorX>()
-                                    ._offsets_of_aggregate_states[i],
-                            _places.data(), Base::_shared_state->agg_arena_pool));
-                }
-            }
-        }
-
-        if (!limit && _should_limit_output) {
-            const size_t hash_table_size = get_hash_table_size();
-            _shared_state->reach_limit =
-                    hash_table_size >= Base::_parent->template cast<AggSinkOperatorX>()._limit;
-            if (_shared_state->do_sort_limit && _shared_state->reach_limit) {
-                _shared_state->build_limit_heap(hash_table_size);
-            }
+        shared.reach_limit = get_hash_table_size() >= threshold;
+        if (shared.reach_limit && shared.ordered_limit) {
+            shared.ordered_limit->build(*_agg_data, *shared.aggregate_data_container,
+                                        shared.probe_expr_ctxs);
         }
     }
-
     return Status::OK();
 }
 
-Status AggSinkLocalState::_merge_without_key(Block* block) {
-    SCOPED_TIMER(_merge_timer);
-    DCHECK(_agg_data->without_key != nullptr);
+// A single plan node can merge intermediate states for some aggregates
+// and evaluate original arguments for others.
+Status AggSinkLocalState::_update_groups(Block* block, bool existing_only) {
+    auto& shared = *_shared_state;
+    const size_t rows = block->rows();
+    for (size_t i = 0; i < shared.aggregate_evaluators.size(); ++i) {
+        auto* evaluator = shared.aggregate_evaluators[i];
+        const auto offset = shared.offsets_of_aggregate_states[i];
+        if (!evaluator->is_merge()) {
+            if (existing_only) {
+                RETURN_IF_ERROR(evaluator->execute_batch_add_selected(block, offset, _places.data(),
+                                                                      shared.agg_arena_pool));
+            } else {
+                RETURN_IF_ERROR(evaluator->execute_batch_add(block, offset, _places.data(),
+                                                             shared.agg_arena_pool));
+            }
+            continue;
+        }
 
-    _memory_usage_last_executing = 0;
-    SCOPED_PEAK_MEM(&_memory_usage_last_executing);
-    for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-        if (Base::_shared_state->aggregate_evaluators[i]->is_merge()) {
-            int col_id = AggSharedState::get_slot_column_id(
-                    Base::_shared_state->aggregate_evaluators[i]);
-            auto column = block->get_by_position(col_id).column;
-
-            SCOPED_TIMER(_deserialize_data_timer);
-            Base::_shared_state->aggregate_evaluators[i]->deserialize_and_merge_from_column(
-                    _agg_data->without_key + Base::_parent->template cast<AggSinkOperatorX>()
-                                                     ._offsets_of_aggregate_states[i],
-                    *column, Base::_shared_state->agg_arena_pool);
+        const auto slot = AggSharedState::get_slot_column_id(evaluator);
+        const auto* column = block->get_by_position(slot).column.get();
+        AggregateDataPtr scratch = nullptr;
+        if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
+            _deserialize_arena.clear();
+            scratch = _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
+        }
+        SCOPED_TIMER(_deserialize_data_timer);
+        if (existing_only) {
+            evaluator->deserialize_and_merge_vec_selected(_places.data(), offset, scratch, column,
+                                                          shared.agg_arena_pool, rows);
         } else {
-            RETURN_IF_ERROR(Base::_shared_state->aggregate_evaluators[i]->execute_single_add(
-                    block,
-                    _agg_data->without_key + Base::_parent->template cast<AggSinkOperatorX>()
-                                                     ._offsets_of_aggregate_states[i],
-                    Base::_shared_state->agg_arena_pool));
+            evaluator->deserialize_and_merge_vec(_places.data(), offset, scratch, column,
+                                                 shared.agg_arena_pool, rows);
         }
     }
     return Status::OK();
@@ -462,357 +331,10 @@ void AggSinkLocalState::_update_memusage_without_key() {
     COUNTER_SET(_serialize_key_arena_memory_usage, arena_memory_usage);
 }
 
-Status AggSinkLocalState::_execute_with_serialized_key(Block* block) {
-    _memory_usage_last_executing = 0;
-    SCOPED_PEAK_MEM(&_memory_usage_last_executing);
-    if (_shared_state->reach_limit) {
-        return _execute_with_serialized_key_helper<true>(block);
-    } else {
-        return _execute_with_serialized_key_helper<false>(block);
-    }
-}
-
-template <bool limit>
-Status AggSinkLocalState::_execute_with_serialized_key_helper(Block* block) {
-    SCOPED_TIMER(_build_timer);
-    DCHECK(!Base::_shared_state->probe_expr_ctxs.empty());
-
-    size_t key_size = Base::_shared_state->probe_expr_ctxs.size();
-    ColumnRawPtrs key_columns(key_size);
-    std::vector<int> key_locs(key_size);
-    {
-        SCOPED_TIMER(_expr_timer);
-        for (size_t i = 0; i < key_size; ++i) {
-            int& result_column_id = key_locs[i];
-            RETURN_IF_ERROR(
-                    Base::_shared_state->probe_expr_ctxs[i]->execute(block, &result_column_id));
-            block->get_by_position(result_column_id).column =
-                    block->get_by_position(result_column_id)
-                            .column->convert_to_full_column_if_const();
-            {
-                auto mutable_col =
-                        IColumn::mutate(std::move(block->get_by_position(result_column_id).column));
-                mutable_col->replace_float_special_values();
-                block->get_by_position(result_column_id).column = std::move(mutable_col);
-            }
-            key_columns[i] = block->get_by_position(result_column_id).column.get();
-        }
-    }
-
-    auto rows = (uint32_t)block->rows();
-    if (_places.size() < rows) {
-        _places.resize(rows);
-    }
-
-    if (limit && !_shared_state->do_sort_limit) {
-        _find_in_hash_table(_places.data(), key_columns, rows);
-
-        for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-            RETURN_IF_ERROR(
-                    Base::_shared_state->aggregate_evaluators[i]->execute_batch_add_selected(
-                            block,
-                            Base::_parent->template cast<AggSinkOperatorX>()
-                                    ._offsets_of_aggregate_states[i],
-                            _places.data(), Base::_shared_state->agg_arena_pool));
-        }
-    } else {
-        auto do_aggregate_evaluators = [&] {
-            for (int i = 0; i < Base::_shared_state->aggregate_evaluators.size(); ++i) {
-                RETURN_IF_ERROR(Base::_shared_state->aggregate_evaluators[i]->execute_batch_add(
-                        block,
-                        Base::_parent->template cast<AggSinkOperatorX>()
-                                ._offsets_of_aggregate_states[i],
-                        _places.data(), Base::_shared_state->agg_arena_pool));
-            }
-            return Status::OK();
-        };
-
-        if constexpr (limit) {
-            if (_emplace_into_hash_table_limit(_places.data(), block, key_locs, key_columns,
-                                               rows)) {
-                RETURN_IF_ERROR(do_aggregate_evaluators());
-            }
-        } else {
-            _emplace_into_hash_table(_places.data(), key_columns, rows);
-            if (!_shared_state->use_simple_count) {
-                RETURN_IF_ERROR(do_aggregate_evaluators());
-            }
-
-            if (_should_limit_output && !Base::_shared_state->enable_spill) {
-                const size_t hash_table_size = get_hash_table_size();
-
-                _shared_state->reach_limit =
-                        hash_table_size >=
-                        (_shared_state->do_sort_limit
-                                 ? Base::_parent->template cast<AggSinkOperatorX>()._limit *
-                                           config::topn_agg_limit_multiplier
-                                 : Base::_parent->template cast<AggSinkOperatorX>()._limit);
-                if (_shared_state->reach_limit && _shared_state->do_sort_limit) {
-                    _shared_state->build_limit_heap(hash_table_size);
-                }
-            }
-        }
-    }
-    return Status::OK();
-}
-
 size_t AggSinkLocalState::get_hash_table_size() const {
     return std::visit(Overload {[&](std::monostate& arg) -> size_t { return 0; },
-                                [&](auto& agg_method) { return agg_method.hash_table->size(); }},
-                      _agg_data->method_variant);
-}
-
-void AggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
-                                                 ColumnRawPtrs& key_columns, uint32_t num_rows) {
-    if (_shared_state->use_simple_count) {
-        _emplace_into_hash_table_inline_count(key_columns, num_rows);
-        return;
-    }
-
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) -> void {
-                             SCOPED_TIMER(_hash_table_compute_timer);
-                             using HashMethodType = std::decay_t<decltype(agg_method)>;
-                             using AggState = typename HashMethodType::State;
-                             AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
-
-                             auto creator = [this](const auto& ctor, auto& key, auto& origin) {
-                                 HashMethodType::try_presis_key_and_origin(
-                                         key, origin, Base::_shared_state->agg_arena_pool);
-                                 auto mapped =
-                                         Base::_shared_state->aggregate_data_container->append_data(
-                                                 origin);
-                                 auto st = _create_agg_status(mapped);
-                                 if (!st) {
-                                     throw Exception(st.code(), st.to_string());
-                                 }
-                                 ctor(key, mapped);
-                             };
-
-                             auto creator_for_null_key = [&](auto& mapped) {
-                                 mapped = Base::_shared_state->agg_arena_pool.aligned_alloc(
-                                         Base::_parent->template cast<AggSinkOperatorX>()
-                                                 ._total_size_of_aggregate_states,
-                                         Base::_parent->template cast<AggSinkOperatorX>()
-                                                 ._align_aggregate_states);
-                                 auto st = _create_agg_status(mapped);
-                                 if (!st) {
-                                     throw Exception(st.code(), st.to_string());
-                                 }
-                             };
-
-                             SCOPED_TIMER(_hash_table_emplace_timer);
-                             lazy_emplace_batch(
-                                     agg_method, state, num_rows, creator, creator_for_null_key,
-                                     [&](uint32_t row, auto& mapped) { places[row] = mapped; });
-
-                             COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                         }},
-               _agg_data->method_variant);
-}
-
-// For the agg hashmap<key, value>, the value is a char* type which is exactly 64 bits.
-// Here we treat it as a uint64 counter: each time the same key is encountered, the counter
-// is incremented by 1. This avoids storing the full aggregate state, saving memory and computation overhead.
-void AggSinkLocalState::_emplace_into_hash_table_inline_count(ColumnRawPtrs& key_columns,
-                                                              uint32_t num_rows) {
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) -> void {
-                             SCOPED_TIMER(_hash_table_compute_timer);
-                             using HashMethodType = std::decay_t<decltype(agg_method)>;
-                             using AggState = typename HashMethodType::State;
-                             AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
-
-                             auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                                 HashMethodType::try_presis_key_and_origin(
-                                         key, origin, Base::_shared_state->agg_arena_pool);
-                                 AggregateDataPtr mapped = nullptr;
-                                 ctor(key, mapped);
-                             };
-
-                             auto creator_for_null_key = [&](auto& mapped) { mapped = nullptr; };
-
-                             SCOPED_TIMER(_hash_table_emplace_timer);
-                             lazy_emplace_batch(agg_method, state, num_rows, creator,
-                                                creator_for_null_key, [&](uint32_t, auto& mapped) {
-                                                    ++reinterpret_cast<UInt64&>(mapped);
-                                                });
-
-                             COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                         }},
-               _agg_data->method_variant);
-}
-
-void AggSinkLocalState::_merge_into_hash_table_inline_count(ColumnRawPtrs& key_columns,
-                                                            const IColumn* merge_column,
-                                                            uint32_t num_rows) {
-    std::visit(
-            Overload {[&](std::monostate& arg) -> void {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                      },
-                      [&](auto& agg_method) -> void {
-                          SCOPED_TIMER(_hash_table_compute_timer);
-                          using HashMethodType = std::decay_t<decltype(agg_method)>;
-                          using AggState = typename HashMethodType::State;
-                          AggState state(key_columns);
-                          agg_method.init_serialized_keys(key_columns, num_rows);
-
-                          const auto& col =
-                                  assert_cast<const ColumnFixedLengthObject&>(*merge_column);
-                          const auto* col_data =
-                                  reinterpret_cast<const AggregateFunctionCountData*>(
-                                          col.get_data().data());
-
-                          auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                              HashMethodType::try_presis_key_and_origin(
-                                      key, origin, Base::_shared_state->agg_arena_pool);
-                              AggregateDataPtr mapped = nullptr;
-                              ctor(key, mapped);
-                          };
-
-                          auto creator_for_null_key = [&](auto& mapped) { mapped = nullptr; };
-
-                          SCOPED_TIMER(_hash_table_emplace_timer);
-                          lazy_emplace_batch(agg_method, state, num_rows, creator,
-                                             creator_for_null_key, [&](uint32_t i, auto& mapped) {
-                                                 reinterpret_cast<UInt64&>(mapped) +=
-                                                         col_data[i].count;
-                                             });
-
-                          COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                      }},
-            _agg_data->method_variant);
-}
-
-bool AggSinkLocalState::_emplace_into_hash_table_limit(AggregateDataPtr* places, Block* block,
-                                                       const std::vector<int>& key_locs,
-                                                       ColumnRawPtrs& key_columns,
-                                                       uint32_t num_rows) {
-    return std::visit(
-            Overload {[&](std::monostate& arg) {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                          return true;
-                      },
-                      [&](auto&& agg_method) -> bool {
-                          SCOPED_TIMER(_hash_table_compute_timer);
-                          using HashMethodType = std::decay_t<decltype(agg_method)>;
-                          using AggState = typename HashMethodType::State;
-
-                          bool need_filter = false;
-                          {
-                              SCOPED_TIMER(_hash_table_limit_compute_timer);
-                              need_filter =
-                                      _shared_state->do_limit_filter(block, num_rows, &key_locs);
-                          }
-
-                          auto& need_computes = _shared_state->need_computes;
-                          if (auto need_agg =
-                                      std::find(need_computes.begin(), need_computes.end(), 1);
-                              need_agg != need_computes.end()) {
-                              if (need_filter) {
-                                  Block::filter_block_internal(block, need_computes);
-                                  for (int i = 0; i < key_locs.size(); ++i) {
-                                      key_columns[i] =
-                                              block->get_by_position(key_locs[i]).column.get();
-                                  }
-                                  num_rows = (uint32_t)block->rows();
-                              }
-
-                              AggState state(key_columns);
-                              agg_method.init_serialized_keys(key_columns, num_rows);
-                              size_t i = 0;
-
-                              auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                                  try {
-                                      HashMethodType::try_presis_key_and_origin(
-                                              key, origin, Base::_shared_state->agg_arena_pool);
-                                      _shared_state->refresh_top_limit(i, key_columns);
-                                      auto mapped =
-                                              _shared_state->aggregate_data_container->append_data(
-                                                      origin);
-                                      auto st = _create_agg_status(mapped);
-                                      if (!st) {
-                                          throw Exception(st.code(), st.to_string());
-                                      }
-                                      ctor(key, mapped);
-                                  } catch (...) {
-                                      // Exception-safety - if it can not allocate memory or create status,
-                                      // the destructors will not be called.
-                                      ctor(key, nullptr);
-                                      throw;
-                                  }
-                              };
-
-                              auto creator_for_null_key = [&](auto& mapped) {
-                                  auto* new_state =
-                                          Base::_shared_state->agg_arena_pool.aligned_alloc(
-                                                  Base::_parent->template cast<AggSinkOperatorX>()
-                                                          ._total_size_of_aggregate_states,
-                                                  Base::_parent->template cast<AggSinkOperatorX>()
-                                                          ._align_aggregate_states);
-                                  auto st = _create_agg_status(new_state);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
-                                  commit_aggregate_state(
-                                          mapped, new_state,
-                                          [&] { _shared_state->refresh_top_limit(i, key_columns); },
-                                          [&](auto* state) {
-                                              static_cast<void>(_destroy_agg_status(state));
-                                          });
-                              };
-
-                              SCOPED_TIMER(_hash_table_emplace_timer);
-                              lazy_emplace_batch(
-                                      agg_method, state, num_rows, creator, creator_for_null_key,
-                                      [&](uint32_t row) { i = row; },
-                                      [&](uint32_t row, auto& mapped) { places[row] = mapped; });
-                              COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                              return true;
-                          }
-                          return false;
-                      }},
-            _agg_data->method_variant);
-}
-
-void AggSinkLocalState::_find_in_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
-                                            uint32_t num_rows) {
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) -> void {
-                             using HashMethodType = std::decay_t<decltype(agg_method)>;
-                             using AggState = typename HashMethodType::State;
-                             AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
-
-                             /// For all rows.
-                             find_batch(agg_method, state, num_rows,
-                                        [&](uint32_t row, auto& find_result) {
-                                            if (find_result.is_found()) {
-                                                places[row] = find_result.get_mapped();
-                                            } else {
-                                                places[row] = nullptr;
-                                            }
-                                        });
-                         }},
-               _agg_data->method_variant);
-}
-
-Status AggSinkLocalState::_init_hash_method(const VExprContextSPtrs& probe_exprs) {
-    RETURN_IF_ERROR(init_hash_method<AggregatedDataVariants>(
-            _agg_data, get_data_types(probe_exprs),
-            Base::_parent->template cast<AggSinkOperatorX>()._is_first_phase));
-    return Status::OK();
+                                [&](auto& context) { return context.table().size(); }},
+                      _agg_data->context);
 }
 
 size_t AggSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) const {
@@ -822,10 +344,10 @@ size_t AggSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) co
                 if constexpr (std::is_same_v<HashTableCtxType, std::monostate>) {
                     return 0;
                 } else {
-                    return arg.hash_table->estimate_memory(state->batch_size());
+                    return arg.table().estimate_memory(state->batch_size());
                 }
             },
-            _agg_data->method_variant);
+            _agg_data->context);
 
     size_to_reserve += _memory_usage_last_executing;
     return size_to_reserve;
@@ -995,8 +517,22 @@ Status AggSinkOperatorX::sink_impl(doris::RuntimeState* state, Block* in_block, 
     COUNTER_UPDATE(local_state.rows_input_counter(), (int64_t)in_block->rows());
     local_state._shared_state->input_num_rows += in_block->rows();
     if (in_block->rows() > 0) {
-        RETURN_IF_ERROR(local_state._executor->execute(&local_state, in_block));
-        local_state._executor->update_memusage(&local_state);
+        local_state._memory_usage_last_executing = 0;
+        const bool grouped = !local_state._shared_state->probe_expr_ctxs.empty();
+        {
+            SCOPED_PEAK_MEM(&local_state._memory_usage_last_executing);
+            SCOPED_TIMER(_is_merge ? local_state._merge_timer : local_state._build_timer);
+            if (grouped) {
+                RETURN_IF_ERROR(local_state._execute_with_keys(in_block));
+            } else {
+                RETURN_IF_ERROR(local_state._execute_without_key(in_block));
+            }
+        }
+        if (grouped) {
+            local_state._update_memusage_with_keys();
+        } else {
+            local_state._update_memusage_without_key();
+        }
         COUNTER_SET(local_state._hash_table_size_counter,
                     (int64_t)local_state.get_hash_table_size());
     }
@@ -1036,7 +572,6 @@ Status AggSinkLocalState::close(RuntimeState* state, Status exec_status) {
     if (Base::_closed) {
         return Status::OK();
     }
-    _preagg_block.clear();
     PODArray<AggregateDataPtr> tmp_places;
     _places.swap(tmp_places);
     _deserialize_arena.clear(true);

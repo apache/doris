@@ -108,11 +108,12 @@ void ColumnConst::get_permutation(bool /*reverse*/, size_t /*limit*/, int /*nan_
     }
 }
 
-void ColumnConst::replace_float_special_values() {
-    // COW: get exclusive ownership of data before mutating
-    auto mutable_data = IColumn::mutate(std::move(static_cast<ColumnPtr&>(data)));
-    mutable_data->replace_float_special_values();
-    data = std::move(mutable_data);
+ColumnPtr ColumnConst::as_equality_key_column(size_t* copied_bytes) const {
+    auto nested = data->as_equality_key_column(copied_bytes);
+    if (nested.get() == data.get()) {
+        return get_ptr();
+    }
+    return ColumnConst::create(nested, s);
 }
 
 std::pair<ColumnPtr, size_t> check_column_const_set_readability(const IColumn& column,

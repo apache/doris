@@ -37,6 +37,25 @@ struct StringHashMapSubKeys {
     using T2 = StringKey4;
     using T3 = StringKey8;
     using T4 = StringKey16;
+
+    // Single-key dispatch and pre-grouped batches must pick the same table.
+    // Packed keys derive their length from trailing zeros, so a string ending
+    // in a zero byte must stay in the variable-length table.
+    static ALWAYS_INLINE int index(const doris::StringRef& key) {
+        if (key.size == 0) {
+            return 0;
+        }
+        if (key.size > sizeof(T4) || key.data[key.size - 1] == 0) {
+            return 5;
+        }
+        if (key.size <= sizeof(T1)) {
+            return 1;
+        }
+        if (key.size <= sizeof(T2)) {
+            return 2;
+        }
+        return key.size <= sizeof(T3) ? 3 : 4;
+    }
 };
 
 template <typename StringKey>
@@ -531,31 +550,20 @@ public:
     template <typename Self, typename KeyHolder, typename Func>
     static auto ALWAYS_INLINE dispatch(Self& self, KeyHolder&& key, size_t hash_value,
                                        Func&& func) {
-        const size_t sz = key.size;
-        if (sz == 0) {
+        switch (StringHashMapSubKeys::index(key)) {
+        case 0:
             return func(self.m0, std::forward<KeyHolder>(key), key, 0);
-        }
-
-        if (key.data[sz - 1] == 0) {
-            // Strings with trailing zeros are not representable as fixed-size
-            // string keys. Put them to the generic table.
+        case 1:
+            return func(self.m1, to_string_key<StringHashMapSubKeys::T1>(key), key, hash_value);
+        case 2:
+            return func(self.m2, to_string_key<StringHashMapSubKeys::T2>(key), key, hash_value);
+        case 3:
+            return func(self.m3, to_string_key<StringHashMapSubKeys::T3>(key), key, hash_value);
+        case 4:
+            return func(self.m4, to_string_key<StringHashMapSubKeys::T4>(key), key, hash_value);
+        default:
             return func(self.ms, std::forward<KeyHolder>(key), key, hash_value);
         }
-
-        if (sz <= sizeof(StringHashMapSubKeys::T1)) {
-            return func(self.m1, to_string_key<StringHashMapSubKeys::T1>(key), key, hash_value);
-        }
-        if (sz <= sizeof(StringHashMapSubKeys::T2)) {
-            return func(self.m2, to_string_key<StringHashMapSubKeys::T2>(key), key, hash_value);
-        }
-        if (sz <= sizeof(StringHashMapSubKeys::T3)) {
-            return func(self.m3, to_string_key<StringHashMapSubKeys::T3>(key), key, hash_value);
-        }
-        if (sz <= sizeof(StringHashMapSubKeys::T4)) {
-            return func(self.m4, to_string_key<StringHashMapSubKeys::T4>(key), key, hash_value);
-        }
-
-        return func(self.ms, std::forward<KeyHolder>(key), key, hash_value);
     }
 
     struct EmplaceCallable {

@@ -51,6 +51,7 @@
 #include "core/types.h"
 #include "core/uint128.h"
 #include "exec/common/columns_hashing.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/hash_table/hash.h"
 #include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/util.hpp"
@@ -260,7 +261,7 @@ public:
                         block.get_by_position(arguments[0]).type->get_name()));
             }
         } else {
-            _execute_by_hash<MethodSerialized<PHHashMap<StringRef, Int64>>, false>(
+            _execute_by_hash<SerializedKeyContext<PHHashMap<StringRef, Int64>>, false>(
                     data_columns, *offsets, nullptr, dst_values);
         }
 
@@ -287,18 +288,15 @@ private:
                           [[maybe_unused]] const NullMap* null_map,
                           ColumnInt64::Container& dst_values) const {
         HashTableContext ctx;
-        ctx.init_serialized_keys(columns, static_cast<uint32_t>(columns[0]->size()),
-                                 null_map ? null_map->data() : nullptr);
-
-        using KeyGetter = typename HashTableContext::State;
-        KeyGetter key_getter(columns);
+        const EqualityKeyColumns key_columns(columns);
+        const auto keys = ctx.prepare_keys(key_columns, null_map ? null_map->data() : nullptr);
 
         auto creator = [&](const auto& ctor, auto& key, auto& origin) { ctor(key, 0); };
         auto creator_for_null_key = [&](auto& mapped) { mapped = 0; };
 
         ColumnArray::Offset64 prev_off = 0;
         for (size_t off : offsets) {
-            ctx.hash_table->clear_and_shrink();
+            ctx.table().clear_and_shrink();
             Int64 null_count = 0;
             for (ColumnArray::Offset64 j = prev_off; j < off; ++j) {
                 if constexpr (is_nullable) {
@@ -307,7 +305,7 @@ private:
                         continue;
                     }
                 }
-                auto& mapped = *ctx.lazy_emplace(key_getter, j, creator, creator_for_null_key);
+                auto& mapped = *keys.lazy_emplace(ctx.table(), j, creator, creator_for_null_key);
                 mapped++;
                 dst_values[j] = mapped;
             }
@@ -320,23 +318,22 @@ private:
                          const NullMapType* null_map, ColumnInt64::Container& dst_values) const {
         using NestType = typename ColumnType::value_type;
         using ElementNativeType = typename NativeType<NestType>::Type;
-        using HashMethod =
-                MethodOneNumber<ElementNativeType,
-                                PHHashMap<ElementNativeType, Int64, HashCRC32<ElementNativeType>>>;
+        using Context = SingleFixedKeyContext<
+                PHHashMap<ElementNativeType, Int64, HashCRC32<ElementNativeType>>>;
         if (null_map != nullptr) {
-            _execute_by_hash<HashMethod, true>(columns, offsets, null_map, dst_values);
+            _execute_by_hash<Context, true>(columns, offsets, null_map, dst_values);
         } else {
-            _execute_by_hash<HashMethod, false>(columns, offsets, nullptr, dst_values);
+            _execute_by_hash<Context, false>(columns, offsets, nullptr, dst_values);
         }
     }
 
     void _execute_string(const ColumnRawPtrs& columns, const ColumnArray::Offsets64& offsets,
                          const NullMapType* null_map, ColumnInt64::Container& dst_values) const {
-        using HashMethod = MethodStringNoCache<PHHashMap<StringRef, Int64>>;
+        using Context = StringKeyContext<PHHashMap<StringRef, Int64>>;
         if (null_map != nullptr) {
-            _execute_by_hash<HashMethod, true>(columns, offsets, null_map, dst_values);
+            _execute_by_hash<Context, true>(columns, offsets, null_map, dst_values);
         } else {
-            _execute_by_hash<HashMethod, false>(columns, offsets, nullptr, dst_values);
+            _execute_by_hash<Context, false>(columns, offsets, nullptr, dst_values);
         }
     }
 };

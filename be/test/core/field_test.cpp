@@ -20,6 +20,9 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <bit>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <string>
 
@@ -63,6 +66,22 @@ TEST(VFieldTest, detects_floating_point_nan) {
     EXPECT_FALSE(Field::create_field<TYPE_DOUBLE>(-0.0).is_nan());
     EXPECT_FALSE(Field::create_field<TYPE_INT>(0).is_nan());
     EXPECT_FALSE(Field().is_nan());
+}
+
+TEST(VFieldTest, hash_respects_floating_point_equality) {
+    auto check = []<PrimitiveType Type, typename Bits>(Bits lhs, Bits rhs) {
+        using Float = typename PrimitiveTypeTraits<Type>::CppType;
+        const auto first = Field::create_field<Type>(std::bit_cast<Float>(lhs));
+        const auto second = Field::create_field<Type>(std::bit_cast<Float>(rhs));
+        EXPECT_EQ(first, second);
+        EXPECT_EQ(std::hash<Field> {}(first), std::hash<Field> {}(second));
+        EXPECT_EQ(std::bit_cast<Bits>(first.template get<Type>()), lhs);
+        EXPECT_EQ(std::bit_cast<Bits>(second.template get<Type>()), rhs);
+    };
+    check.operator()<TYPE_FLOAT>(uint32_t {0x80000000}, uint32_t {0});
+    check.operator()<TYPE_DOUBLE>(uint64_t {0x8000000000000000}, uint64_t {0});
+    check.operator()<TYPE_FLOAT>(uint32_t {0x7fc00001}, uint32_t {0xffc00002});
+    check.operator()<TYPE_DOUBLE>(uint64_t {0x7ff8000000000001}, uint64_t {0xfff8000000000002});
 }
 
 TEST(VFieldTest, field_string) {

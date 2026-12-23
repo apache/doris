@@ -122,30 +122,26 @@ template <typename T>
 using PartitionData = PHHashMap<T, PartitionDataPtr, HashCRC32<T>>;
 
 template <typename T>
-using PartitionDataSingle = MethodOneNumber<T, PartitionData<T>>;
+using PartitionFixedKeyContext = SingleFixedKeyContext<PartitionData<T>>;
 
 template <typename T>
-using PartitionDataSingleNullable =
-        MethodSingleNullableColumn<MethodOneNumber<T, DataWithNullKey<PartitionData<T>>>>;
+using NullablePartitionFixedKeyContext = SingleFixedKeyContext<DataWithNullKey<PartitionData<T>>>;
 
-using PartitionedMethodVariants = std::variant<
-        std::monostate, MethodSerialized<PartitionDataWithStringKey>, PartitionDataSingle<UInt8>,
-        PartitionDataSingle<UInt16>, PartitionDataSingle<UInt32>, PartitionDataSingle<UInt64>,
-        PartitionDataSingle<UInt128>, PartitionDataSingle<UInt256>,
-        PartitionDataSingleNullable<UInt8>, PartitionDataSingleNullable<UInt16>,
-        PartitionDataSingleNullable<UInt32>, PartitionDataSingleNullable<UInt64>,
-        PartitionDataSingleNullable<UInt128>, PartitionDataSingleNullable<UInt256>,
-        MethodKeysFixed<PartitionData<UInt64>>, MethodKeysFixed<PartitionData<UInt72>>,
-        MethodKeysFixed<PartitionData<UInt96>>, MethodKeysFixed<PartitionData<UInt104>>,
-        MethodKeysFixed<PartitionData<UInt128>>, MethodKeysFixed<PartitionData<UInt136>>,
-        MethodKeysFixed<PartitionData<UInt256>>,
-        MethodStringNoCache<PartitionDataWithShortStringKey>,
-        MethodSingleNullableColumn<
-                MethodStringNoCache<DataWithNullKey<PartitionDataWithShortStringKey>>>>;
+using PartitionSortContextVariant = std::variant<
+        std::monostate, SerializedKeyContext<PartitionDataWithStringKey>,
+        PartitionFixedKeyContext<UInt8>, PartitionFixedKeyContext<UInt16>,
+        PartitionFixedKeyContext<UInt32>, PartitionFixedKeyContext<UInt64>,
+        PartitionFixedKeyContext<UInt128>, PartitionFixedKeyContext<UInt256>,
+        NullablePartitionFixedKeyContext<UInt8>, NullablePartitionFixedKeyContext<UInt16>,
+        NullablePartitionFixedKeyContext<UInt32>, NullablePartitionFixedKeyContext<UInt64>,
+        NullablePartitionFixedKeyContext<UInt128>, NullablePartitionFixedKeyContext<UInt256>,
+        PackedKeyContext<PartitionData<UInt64>>, PackedKeyContext<PartitionData<UInt72>>,
+        PackedKeyContext<PartitionData<UInt96>>, PackedKeyContext<PartitionData<UInt104>>,
+        PackedKeyContext<PartitionData<UInt128>>, PackedKeyContext<PartitionData<UInt136>>,
+        PackedKeyContext<PartitionData<UInt256>>, StringKeyContext<PartitionDataWithShortStringKey>,
+        StringKeyContext<DataWithNullKey<PartitionDataWithShortStringKey>>>;
 
-struct PartitionedHashMapVariants
-        : public DataVariants<PartitionedMethodVariants, MethodSingleNullableColumn,
-                              MethodOneNumber, DataWithNullKey> {
+struct PartitionedHashMapVariants : public DataVariants<PartitionSortContextVariant> {
     void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
         bool nullable = data_types.size() == 1 && data_types[0]->is_nullable();
         switch (type) {
@@ -153,69 +149,62 @@ struct PartitionedHashMapVariants
             break;
         }
         case HashKeyType::serialized: {
-            method_variant.emplace<MethodSerialized<PartitionDataWithStringKey>>();
+            context.emplace<SerializedKeyContext<PartitionDataWithStringKey>>();
             break;
         }
         case HashKeyType::int8_key: {
-            emplace_single<UInt8, PartitionData<UInt8>>(nullable);
+            emplace_single_fixed<PartitionData<UInt8>>(nullable);
             break;
         }
         case HashKeyType::int16_key: {
-            emplace_single<UInt16, PartitionData<UInt16>>(nullable);
+            emplace_single_fixed<PartitionData<UInt16>>(nullable);
             break;
         }
         case HashKeyType::int32_key: {
-            emplace_single<UInt32, PartitionData<UInt32>>(nullable);
+            emplace_single_fixed<PartitionData<UInt32>>(nullable);
             break;
         }
         case HashKeyType::int64_key: {
-            emplace_single<UInt64, PartitionData<UInt64>>(nullable);
+            emplace_single_fixed<PartitionData<UInt64>>(nullable);
             break;
         }
         case HashKeyType::int128_key: {
-            emplace_single<UInt128, PartitionData<UInt128>>(nullable);
+            emplace_single_fixed<PartitionData<UInt128>>(nullable);
             break;
         }
         case HashKeyType::int256_key: {
-            emplace_single<UInt256, PartitionData<UInt256>>(nullable);
+            emplace_single_fixed<PartitionData<UInt256>>(nullable);
             break;
         }
         case HashKeyType::string_key: {
             if (nullable) {
-                method_variant.emplace<MethodSingleNullableColumn<
-                        MethodStringNoCache<DataWithNullKey<PartitionDataWithShortStringKey>>>>();
+                context.emplace<
+                        StringKeyContext<DataWithNullKey<PartitionDataWithShortStringKey>>>();
             } else {
-                method_variant.emplace<MethodStringNoCache<PartitionDataWithShortStringKey>>();
+                context.emplace<StringKeyContext<PartitionDataWithShortStringKey>>();
             }
             break;
         }
         case HashKeyType::fixed64:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt64>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt64>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed72:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt72>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt72>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed96:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt96>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt96>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed104:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt104>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt104>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed128:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt128>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt128>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed136:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt136>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt136>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed256:
-            method_variant.emplace<MethodKeysFixed<PartitionData<UInt256>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<PartitionData<UInt256>>>(get_key_sizes(data_types));
             break;
         default:
             throw Exception(ErrorCode::INTERNAL_ERROR,

@@ -165,10 +165,10 @@ TEST_F(PartitionedAggSharedStateTest, AggSharedStateCreatesNonNullAggData) {
     EXPECT_NE(agg_state.agg_data, nullptr);
 }
 
-// Hash table contribution: default method_variant is monostate (index 0) → 0 bytes.
+// Hash table contribution: default context is monostate (index 0) → 0 bytes.
 TEST_F(PartitionedAggSharedStateTest, AggSharedStateDefaultVariantIsMonostate) {
     AggSharedState agg_state;
-    EXPECT_EQ(agg_state.agg_data->method_variant.index(), 0);
+    EXPECT_EQ(agg_state.agg_data->context.index(), 0);
 }
 
 // Container contribution: aggregate_data_container defaults to null → 0 bytes.
@@ -203,7 +203,7 @@ TEST_F(PartitionedAggSharedStateTest, PartitionedAggStateLinkedToAggStateWithDef
     EXPECT_NE(state._in_mem_shared_state, nullptr);
     EXPECT_NE(state._in_mem_shared_state->agg_data, nullptr);
     // monostate → hash table contributes 0 bytes
-    EXPECT_EQ(state._in_mem_shared_state->agg_data->method_variant.index(), 0);
+    EXPECT_EQ(state._in_mem_shared_state->agg_data->context.index(), 0);
     // null container → container contributes 0 bytes
     EXPECT_EQ(state._in_mem_shared_state->aggregate_data_container, nullptr);
 }

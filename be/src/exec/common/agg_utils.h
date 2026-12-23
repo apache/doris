@@ -22,8 +22,7 @@
 #include <vector>
 
 #include "core/arena.h"
-#include "exec/common/hash_table/hash_map_context.h"
-#include "exec/common/hash_table/hash_map_util.h"
+#include "exec/common/grouping_context.h"
 #include "exec/common/hash_table/ph_hash_map.h"
 #include "exec/common/hash_table/string_hash_map.h"
 
@@ -41,8 +40,8 @@ void commit_aggregate_state(AggregateDataPtr& mapped, AggregateDataPtr new_state
     mapped = new_state;
 }
 
-template <typename T>
-using AggData = PHHashMap<T, AggregateDataPtr, HashCRC32<T>>;
+template <typename T, typename Hash = HashCRC32<T>>
+using AggData = PHHashMap<T, AggregateDataPtr, Hash>;
 template <typename T>
 using AggDataNullable = DataWithNullKey<AggData<T>>;
 
@@ -50,166 +49,29 @@ using AggregatedDataWithoutKey = AggregateDataPtr;
 using AggregatedDataWithStringKey = PHHashMap<StringRef, AggregateDataPtr>;
 using AggregatedDataWithShortStringKey = StringHashMap<AggregateDataPtr>;
 
-using AggregatedDataWithUInt32KeyPhase2 =
-        PHHashMap<UInt32, AggregateDataPtr, HashMixWrapper<UInt32>>;
-using AggregatedDataWithUInt64KeyPhase2 =
-        PHHashMap<UInt64, AggregateDataPtr, HashMixWrapper<UInt64>>;
-
-using AggregatedDataWithNullableUInt32KeyPhase2 =
-        DataWithNullKey<AggregatedDataWithUInt32KeyPhase2>;
-using AggregatedDataWithNullableUInt64KeyPhase2 =
-        DataWithNullKey<AggregatedDataWithUInt64KeyPhase2>;
 using AggregatedDataWithNullableShortStringKey = DataWithNullKey<AggregatedDataWithShortStringKey>;
-using AggregatedDataWithNullableStringKey = DataWithNullKey<AggregatedDataWithStringKey>;
 
-/// Parameterized method variant for aggregation hash tables.
-/// StringData / NullableStringData control which hash map is used for string keys:
-///   - AggregatedDataVariants uses StringHashMap (AggregatedDataWithShortStringKey)
-///   - BucketedAggDataVariants uses PHHashMap<StringRef> (AggregatedDataWithStringKey)
-///     to avoid StringHashMap's sub-table complexity and unify the emplace interface.
-template <typename StringData, typename NullableStringData>
-using AggMethodVariantsBase = std::variant<
-        std::monostate, MethodSerialized<AggregatedDataWithStringKey>,
-        MethodOneNumber<UInt8, AggData<UInt8>>, MethodOneNumber<UInt16, AggData<UInt16>>,
-        MethodOneNumber<UInt32, AggData<UInt32>>, MethodOneNumber<UInt64, AggData<UInt64>>,
-        MethodStringNoCache<StringData>, MethodOneNumber<UInt128, AggData<UInt128>>,
-        MethodOneNumber<UInt256, AggData<UInt256>>,
-        MethodOneNumber<UInt32, AggregatedDataWithUInt32KeyPhase2>,
-        MethodOneNumber<UInt64, AggregatedDataWithUInt64KeyPhase2>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt8, AggDataNullable<UInt8>>>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt16, AggDataNullable<UInt16>>>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt32, AggDataNullable<UInt32>>>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt64, AggDataNullable<UInt64>>>,
-        MethodSingleNullableColumn<
-                MethodOneNumber<UInt32, AggregatedDataWithNullableUInt32KeyPhase2>>,
-        MethodSingleNullableColumn<
-                MethodOneNumber<UInt64, AggregatedDataWithNullableUInt64KeyPhase2>>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt128, AggDataNullable<UInt128>>>,
-        MethodSingleNullableColumn<MethodOneNumber<UInt256, AggDataNullable<UInt256>>>,
-        MethodSingleNullableColumn<MethodStringNoCache<NullableStringData>>,
-        MethodKeysFixed<AggData<UInt64>>, MethodKeysFixed<AggData<UInt72>>,
-        MethodKeysFixed<AggData<UInt96>>, MethodKeysFixed<AggData<UInt104>>,
-        MethodKeysFixed<AggData<UInt128>>, MethodKeysFixed<AggData<UInt136>>,
-        MethodKeysFixed<AggData<UInt256>>>;
-
-using AggregatedMethodVariants = AggMethodVariantsBase<AggregatedDataWithShortStringKey,
-                                                       AggregatedDataWithNullableShortStringKey>;
-
-/// Bucketed agg uses PHHashMap<StringRef> for string keys instead of StringHashMap.
-/// This avoids StringHashMap's sub-table complexity and unifies the emplace interface
-/// (3-arg PHHashMap::emplace), while still using HashMethodString for correct
-/// single-column string key extraction.
-using BucketedAggMethodVariants =
-        AggMethodVariantsBase<AggregatedDataWithStringKey, AggregatedDataWithNullableStringKey>;
-
-/// Intermediate base that adds the shared init logic for aggregation data
-/// variants.  Only the string_key case differs between AggregatedDataVariants
-/// and BucketedAggDataVariants; all other key types are identical.  The
-/// StringData/NullableStringData template parameters control which hash map
-/// type is emplaced for string_key.
-template <typename MethodVariants, typename StringData, typename NullableStringData>
-struct AggDataVariantsBase : public DataVariants<MethodVariants, MethodSingleNullableColumn,
-                                                 MethodOneNumber, DataWithNullKey> {
-    void init_agg_data(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
-        bool nullable = data_types.size() == 1 && data_types[0]->is_nullable();
-
-        switch (type) {
-        case HashKeyType::without_key:
-            break;
-        case HashKeyType::serialized:
-            this->method_variant.template emplace<MethodSerialized<AggregatedDataWithStringKey>>();
-            break;
-        case HashKeyType::int8_key:
-            this->template emplace_single<UInt8, AggData<UInt8>>(nullable);
-            break;
-        case HashKeyType::int16_key:
-            this->template emplace_single<UInt16, AggData<UInt16>>(nullable);
-            break;
-        case HashKeyType::int32_key:
-            this->template emplace_single<UInt32, AggData<UInt32>>(nullable);
-            break;
-        case HashKeyType::int32_key_phase2:
-            this->template emplace_single<UInt32, AggregatedDataWithUInt32KeyPhase2>(nullable);
-            break;
-        case HashKeyType::int64_key:
-            this->template emplace_single<UInt64, AggData<UInt64>>(nullable);
-            break;
-        case HashKeyType::int64_key_phase2:
-            this->template emplace_single<UInt64, AggregatedDataWithUInt64KeyPhase2>(nullable);
-            break;
-        case HashKeyType::int128_key:
-            this->template emplace_single<UInt128, AggData<UInt128>>(nullable);
-            break;
-        case HashKeyType::int256_key:
-            this->template emplace_single<UInt256, AggData<UInt256>>(nullable);
-            break;
-        case HashKeyType::string_key:
-            if (nullable) {
-                this->method_variant.template emplace<
-                        MethodSingleNullableColumn<MethodStringNoCache<NullableStringData>>>();
-            } else {
-                this->method_variant.template emplace<MethodStringNoCache<StringData>>();
-            }
-            break;
-        case HashKeyType::fixed64:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt64>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed72:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt72>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed96:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt96>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed104:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt104>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed128:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt128>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed136:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt136>>>(
-                    get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed256:
-            this->method_variant.template emplace<MethodKeysFixed<AggData<UInt256>>>(
-                    get_key_sizes(data_types));
-            break;
-        default:
-            throw Exception(ErrorCode::INTERNAL_ERROR, "meet invalid agg key type, type={}", type);
-        }
-    }
-};
-
-struct AggregatedDataVariants
-        : public AggDataVariantsBase<AggregatedMethodVariants, AggregatedDataWithShortStringKey,
-                                     AggregatedDataWithNullableShortStringKey> {
+struct AggregatedDataVariants : GroupingDataVariants<AggData, AggregatedDataWithStringKey,
+                                                     AggregatedDataWithShortStringKey> {
     AggregatedDataWithoutKey without_key = nullptr;
 
     bool is_fixed_key = true;
 
-    void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
+    void init(const std::vector<DataTypePtr>& data_types, HashKeyType type, GroupingHash hash) {
         is_fixed_key = !(type == HashKeyType::without_key || type == HashKeyType::EMPTY ||
                          type == HashKeyType::serialized || type == HashKeyType::string_key);
-        this->init_agg_data(data_types, type);
+        if (type != HashKeyType::without_key) {
+            GroupingDataVariants::init(data_types, type, hash);
+        }
     }
 };
 
 using AggregatedDataVariantsUPtr = std::unique_ptr<AggregatedDataVariants>;
 using ArenaUPtr = std::unique_ptr<Arena>;
 
-/// Data variants for bucketed hash aggregation.
-/// Uses BucketedAggMethodVariants (PHHashMap for string keys).
+// Bucketed aggregation uses one PHHashMap per bucket, including for short strings.
 struct BucketedAggDataVariants
-        : public AggDataVariantsBase<BucketedAggMethodVariants, AggregatedDataWithStringKey,
-                                     AggregatedDataWithNullableStringKey> {
-    void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
-        this->init_agg_data(data_types, type);
-    }
+        : GroupingDataVariants<AggData, AggregatedDataWithStringKey, AggregatedDataWithStringKey> {
 };
 
 using BucketedAggDataVariantsUPtr = std::unique_ptr<BucketedAggDataVariants>;

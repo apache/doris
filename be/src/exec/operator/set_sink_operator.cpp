@@ -18,10 +18,13 @@
 #include "exec/operator/set_sink_operator.h"
 
 #include <memory>
+#include <utility>
 
+#include "common/cast_set.h"
 #include "core/block/materialize_block.h"
-#include "exec/common/hash_table/hash_table_set_build.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/set_utils.h"
+#include "exec/common/template_helpers.hpp"
 #include "exec/operator/operator.h"
 
 namespace doris {
@@ -125,8 +128,7 @@ Status SetSinkOperatorX<is_intersect>::sink_impl(RuntimeState* state, Block* in_
 template <bool is_intersect>
 Status SetSinkOperatorX<is_intersect>::_process_build_block(
         SetSinkLocalState<is_intersect>& local_state, Block& block, RuntimeState* state) {
-    size_t rows = block.rows();
-    if (rows == 0) {
+    if (block.rows() == 0) {
         return Status::OK();
     }
 
@@ -135,64 +137,61 @@ Status SetSinkOperatorX<is_intersect>::_process_build_block(
     for (auto& data : block) {
         data.column = std::move(*data.column).mutate()->convert_column_if_overflow();
     }
-    ColumnRawPtrs raw_ptrs(_child_exprs.size());
-    RETURN_IF_ERROR(_extract_build_column(local_state, block, raw_ptrs, rows));
-    auto st = Status::OK();
-    std::visit(
-            [&](auto&& arg) {
-                using HashTableCtxType = std::decay_t<decltype(arg)>;
-                if constexpr (!std::is_same_v<HashTableCtxType, std::monostate>) {
-                    HashTableBuild<HashTableCtxType, is_intersect> hash_table_build_process(
-                            &local_state, uint32_t(rows), raw_ptrs, state);
-                    st = hash_table_build_process(arg, local_state._shared_state->arena);
-                } else {
-                    LOG(FATAL) << "FATAL: uninited hash table";
-                    __builtin_unreachable();
-                }
-            },
-            local_state._shared_state->hash_table_variants->method_variant);
-
-    return st;
+    std::vector<int> slots(_child_exprs.size());
+    RETURN_IF_ERROR(_extract_build_column(local_state, block, slots));
+    // Keep the original row for output. Only the lookup key is normalized.
+    const EqualityKeyColumns columns(block, slots);
+    auto& shared = *local_state._shared_state;
+    auto build = [&](auto& context) -> Status {
+        const auto keys = context.prepare_keys(columns);
+        constexpr size_t check_frequency = 65536;
+        for (size_t row = 0; row < keys.size(); ++row) {
+            if (row % check_frequency == 0) {
+                RETURN_IF_CANCELLED(state);
+            }
+            keys.lazy_emplace(
+                    context.table(), row,
+                    [&](const auto& ctor, auto key, auto&) {
+                        persist_key(key, shared.arena);
+                        ctor(key, RowRefWithFlag(row));
+                    },
+                    [&](auto& mapped) { mapped = RowRefWithFlag(row); });
+        }
+        return Status::OK();
+    };
+    return std::visit(Overload {[](std::monostate&) {
+                                    return Status::InternalError("Uninitialized set hash table");
+                                },
+                                std::move(build)},
+                      shared.hash_table_variants->context);
 }
 
 template <bool is_intersect>
 Status SetSinkOperatorX<is_intersect>::_extract_build_column(
-        SetSinkLocalState<is_intersect>& local_state, Block& block, ColumnRawPtrs& raw_ptrs,
-        size_t& rows) {
-    // use local state child exprs
+        SetSinkLocalState<is_intersect>& local_state, Block& block, std::vector<int>& slots) {
     auto& child_expr = local_state._child_exprs;
-    std::vector<int> result_locs(child_expr.size(), -1);
     bool is_all_const = true;
 
     for (size_t i = 0; i < child_expr.size(); ++i) {
-        RETURN_IF_ERROR(child_expr[i]->execute(&block, &result_locs[i]));
-        is_all_const &= is_column_const(*block.get_by_position(result_locs[i]).column);
+        RETURN_IF_ERROR(child_expr[i]->execute(&block, &slots[i]));
+        is_all_const &= is_column_const(*block.get_by_position(slots[i]).column);
     }
-    rows = is_all_const ? 1 : rows;
 
     for (size_t i = 0; i < child_expr.size(); ++i) {
-        size_t result_col_id = result_locs[i];
-
-        if (is_all_const) {
-            block.get_by_position(result_col_id).column =
-                    assert_cast<const ColumnConst&>(*block.get_by_position(result_col_id).column)
-                            .get_data_column_ptr();
-        } else {
-            block.get_by_position(result_col_id).column =
-                    block.get_by_position(result_col_id).column->convert_to_full_column_if_const();
+        auto& slot = slots[i];
+        auto& entry = block.get_by_position(slot);
+        if (is_column_const(*entry.column)) {
+            entry.column =
+                    is_all_const
+                            ? assert_cast<const ColumnConst&>(*entry.column).get_data_column_ptr()
+                            : entry.column->convert_to_full_column_if_const();
         }
-        // Do make nullable should not change the origin column and type in origin block
-        // which may cause coredump problem
-        if (local_state._shared_state->build_not_ignore_null[i]) {
-            auto column_ptr = make_nullable(block.get_by_position(result_col_id).column, false);
-            block.insert(
-                    {column_ptr, make_nullable(block.get_by_position(result_col_id).type), ""});
-            result_col_id = block.columns() - 1;
+        // Keep the original type in the input block when another child is nullable.
+        if (local_state._shared_state->build_not_ignore_null[i] && !entry.column->is_nullable()) {
+            block.insert({make_nullable(entry.column, false), make_nullable(entry.type), ""});
+            slot = cast_set<int>(block.columns() - 1);
         }
-
-        raw_ptrs[i] = block.get_by_position(result_col_id).column.get();
-        DCHECK_GE(result_col_id, 0);
-        local_state._shared_state->build_col_idx.insert({i, result_col_id});
+        local_state._shared_state->build_col_idx.emplace(cast_set<int>(i), slot);
     }
     return Status::OK();
 }
@@ -272,10 +271,10 @@ size_t SetSinkOperatorX<is_intersect>::get_reserve_mem_size(RuntimeState* state,
                 if constexpr (std::is_same_v<HashTableCtxType, std::monostate>) {
                     return 0;
                 } else {
-                    return arg.hash_table->estimate_memory(state->batch_size());
+                    return arg.table().estimate_memory(state->batch_size());
                 }
             },
-            local_state._shared_state->hash_table_variants->method_variant);
+            local_state._shared_state->hash_table_variants->context);
 
     size_to_reserve += local_state._mutable_block.allocated_bytes();
     for (auto& _child_expr : _child_exprs) {

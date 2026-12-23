@@ -562,10 +562,21 @@ size_t ColumnStruct::get_max_row_byte_size() const {
     return max_row_byte_sz;
 }
 
-void ColumnStruct::replace_float_special_values() {
-    for (auto& col : columns) {
-        col->replace_float_special_values();
+ColumnPtr ColumnStruct::as_equality_key_column(size_t* copied_bytes) const {
+    Columns grouped;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        auto field = columns[i]->as_equality_key_column(copied_bytes);
+        if (field.get() != columns[i].get()) {
+            if (grouped.empty()) {
+                grouped = get_columns_copy();
+            }
+            grouped[i] = std::move(field);
+        }
     }
+    if (grouped.empty()) {
+        return get_ptr();
+    }
+    return ColumnStruct::create(grouped);
 }
 
 } // namespace doris

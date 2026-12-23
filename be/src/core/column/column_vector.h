@@ -182,7 +182,8 @@ public:
             hash = HashUtil::zlib_crc_hash(buf, len, hash);
 
         } else {
-            hash = HashUtil::zlib_crc_hash(&data[idx], sizeof(value_type), hash);
+            const auto value = _equality_key_value(idx);
+            hash = HashUtil::zlib_crc_hash(&value, sizeof(value_type), hash);
         }
     }
 
@@ -349,7 +350,7 @@ public:
 
     bool support_replace_column_null_data() const override { return true; }
 
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 
     void sort_column(const ColumnSorter* sorter, EqualFlags& flags, IColumn::Permutation& perms,
                      EqualRange& range, bool last_column) const override;
@@ -378,6 +379,15 @@ public:
     }
 
 protected:
+    // Shuffle must route equal nested keys such as [-0.0] and [+0.0] together.
+    value_type _equality_key_value(size_t row) const {
+        auto value = data[row];
+        if constexpr (is_float_or_double(T)) {
+            NormalizeFloat(value);
+        }
+        return value;
+    }
+
     uint32_t _zlib_crc32_hash(uint32_t hash, size_t idx) const;
     uint32_t _crc32c_hash_value(uint32_t hash, const value_type& value) const;
     uint32_t _crc32c_hash(uint32_t hash, size_t idx) const;

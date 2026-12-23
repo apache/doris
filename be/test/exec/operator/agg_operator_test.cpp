@@ -20,10 +20,12 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/config.h"
 #include "common/exception.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
@@ -238,8 +240,7 @@ TEST(AggOperatorBlockableTest, bucketed_agg_follows_blockable_aggregate) {
 }
 
 // Two sink instances and one running source instance on a single BucketedAggSharedState,
-// wired the same way as PipelineFragmentContext does it. The aggregation is
-// "select key, sum(key) group by key" over one Int64 column.
+// wired the same way as PipelineFragmentContext does it.
 struct BucketedAggOperatorTest : public testing::Test {
     static constexpr int SOURCE_OPERATOR_ID = 0;
     static constexpr int NUM_INSTANCES = 2;
@@ -247,18 +248,22 @@ struct BucketedAggOperatorTest : public testing::Test {
             "BucketedAggLocalState._merge_bucket.fail_merge";
 
     void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(setup_grouping(std::make_shared<DataTypeInt64>(),
+                                               create_mock_agg_fn_evaluator(pool),
+                                               BUCKETED_AGG_NUM_BUCKETS));
+    }
+
+    void setup_grouping(const DataTypePtr& key_type, AggFnEvaluator* evaluator, int num_buckets) {
         sink_op = std::make_shared<BucketedAggSinkOperatorX>(&pool, 1, SOURCE_OPERATOR_ID,
                                                              TPlanNode {}, DescriptorTbl {});
-        auto* evaluator = create_mock_agg_fn_evaluator(pool);
+        sink_op->_num_buckets = num_buckets;
         sink_op->_aggregate_evaluators.push_back(evaluator);
-        sink_op->_probe_expr_ctxs =
-                MockSlotRef::create_mock_contexts(std::make_shared<DataTypeInt64>());
+        sink_op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(key_type);
         sink_op->_offsets_of_aggregate_states = {0};
         sink_op->_total_size_of_aggregate_states = evaluator->size_of_data();
         sink_op->_align_aggregate_states = evaluator->align_of_data();
 
-        MockDescriptorTbl source_descs {
-                {std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeInt64>()}, &pool};
+        MockDescriptorTbl source_descs {{key_type, std::make_shared<DataTypeInt64>()}, &pool};
         TPlanNode source_tnode;
         source_tnode.row_tuples.push_back(0);
         source_tnode.nullable_tuples.push_back(false);
@@ -348,14 +353,17 @@ struct BucketedAggOperatorTest : public testing::Test {
         for (auto& instance : shared_state->per_instance_data) {
             for (auto& bucket : instance.bucket_agg_data) {
                 std::visit(Overload {[&](std::monostate& arg) -> void {},
-                                     [&](auto& agg_method) -> void {
-                                         agg_method.hash_table->for_each_mapped([&](auto& mapped) {
+                                     [&](auto& context) -> void {
+                                         context.table().for_each_mapped([&](auto& mapped) {
                                              if (mapped) {
                                                  ++live_states;
                                              }
                                          });
+                                         if (context.table().has_null_key_data()) {
+                                             ++live_states;
+                                         }
                                      }},
-                           bucket->method_variant);
+                           bucket->context);
             }
         }
         return live_states;
@@ -379,6 +387,61 @@ TEST_F(BucketedAggOperatorTest, merges_two_sinks) {
     ASSERT_TRUE(sink(1, {1, 2, 4}, true).ok());
 
     EXPECT_EQ(read_until_eos(), (std::map<int64_t, int64_t> {{1, 2}, {2, 4}, {3, 3}, {4, 4}}));
+}
+
+struct BucketedNullableAggOperatorTest : BucketedAggOperatorTest {
+    void SetUp() override {
+        const auto value_type = std::make_shared<DataTypeInt64>();
+        auto* sum = create_mock_agg_fn_evaluator(pool,
+                                                 MockSlotRef::create_mock_contexts(1, value_type));
+        // A single bucket and one-row output blocks force the same iterator
+        // to resume after outputting the separate NULL slot.
+        source_ctx.state._batch_size = 1;
+        ASSERT_NO_FATAL_FAILURE(setup_grouping(make_nullable(value_type), sum, 1));
+    }
+
+    Status sink_nullable(int instance, const std::vector<int64_t>& keys,
+                         const std::vector<UInt8>& nulls, const std::vector<int64_t>& values) {
+        Block block {ColumnHelper::create_nullable_column_with_name<DataTypeInt64>(keys, nulls),
+                     ColumnHelper::create_column_with_name<DataTypeInt64>(values)};
+        return sink_op->sink(&sink_ctxs[instance].state, &block, true);
+    }
+};
+
+TEST_F(BucketedNullableAggOperatorTest, NullSlotAndIteratorShareBatchLimit) {
+    ASSERT_TRUE(sink_nullable(0, {91, 0, 2}, {1, 0, 0}, {10, 20, 30}).ok());
+    ASSERT_TRUE(sink_nullable(1, {0, 92}, {0, 1}, {3, 7}).ok());
+    ASSERT_EQ(count_live_states(), 5);
+    std::map<std::optional<int64_t>, int64_t> sums;
+    bool eos = false;
+    for (int i = 0; i < 5 && !eos; ++i) {
+        Block block;
+        ASSERT_TRUE(source_op->get_block(&source_ctx.state, &block, &eos).ok());
+        if (block.rows() == 0) {
+            continue;
+        }
+        ASSERT_EQ(block.rows(), 1);
+        const auto& column = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        std::optional<int64_t> key;
+        if (!column.is_null_at(0)) {
+            key = column.get_nested_column().get_int(0);
+        }
+        ASSERT_TRUE(sums.emplace(key, block.get_by_position(1).column->get_int(0)).second);
+    }
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(count_live_states(), 3);
+    EXPECT_EQ(sums, (decltype(sums) {{std::nullopt, 17}, {0, 23}, {2, 30}}));
+}
+
+TEST_F(BucketedNullableAggOperatorTest, FailedNullMergeKeepsBothStatesForCleanup) {
+    ASSERT_TRUE(sink_nullable(0, {1}, {1}, {10}).ok());
+    ASSERT_TRUE(sink_nullable(1, {2}, {1}, {20}).ok());
+    DebugPoints::instance()->add(FAIL_MERGE_DEBUG_POINT);
+    Block block;
+    bool eos = false;
+    EXPECT_THROW(static_cast<void>(source_op->get_block(&source_ctx.state, &block, &eos)),
+                 Exception);
+    EXPECT_EQ(count_live_states(), 2);
 }
 
 // A merge that throws must leave the source state in its slot, so that the shared state
@@ -955,10 +1018,59 @@ TEST(AggOperatorTestWithOutGroupBy, other_case_2) {
                                                          {1, 2, 3}, {false, false, false})));
 }
 
-TEST_F(AggOperatorTestWithGroupBy, other_case_2) {
+TEST_F(AggOperatorTestWithGroupBy, NullableOutputDoesNotChangePackedKeyLayout) {
+    test::set_config(config::topn_agg_limit_multiplier, int16_t {2});
+    for (bool ordered : {false, true}) {
+        SCOPED_TRACE(ordered);
+        OperatorContext ctx;
+        auto key_type = std::make_shared<DataTypeInt16>();
+        auto sum_type = std::make_shared<DataTypeInt64>();
+        auto sink = std::make_shared<MockAggsinkOperator>();
+        sink->_pool = &ctx.pool;
+        sink->_aggregate_evaluators.push_back(create_mock_agg_fn_evaluator(
+                ctx.pool, MockSlotRef::create_mock_contexts(2, sum_type)));
+        sink->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(DataTypes {key_type, key_type});
+        // Only the output tuple widens the first key to nullable. The packed input has no bitmap.
+        sink->_make_nullable_keys = {0};
+        sink->_have_conjuncts = false;
+        sink->_limit = ordered ? 1 : -1;
+        sink->_do_sort_limit = ordered;
+        sink->_order_directions = {1, 1};
+        sink->_null_directions = {1, 1};
+        ASSERT_TRUE(sink->prepare(&ctx.state));
+
+        auto source = std::make_shared<MockAggSourceOperator>();
+        source->set_mock_row_descriptor(
+                new MockRowDescriptor {{make_nullable(key_type), key_type, sum_type}, &ctx.pool});
+        source->_without_key = false;
+        source->_needs_finalize = true;
+        ASSERT_TRUE(source->prepare(&ctx.state));
+        auto shared_state = init_sink_and_source(sink, source, ctx);
+        Block input {ColumnHelper::create_column_with_name<DataTypeInt16>({257, 257, 258}),
+                     ColumnHelper::create_column_with_name<DataTypeInt16>({512, 512, 513}),
+                     ColumnHelper::create_column_with_name<DataTypeInt64>({2, 5, 9})};
+        ASSERT_TRUE(sink->sink(&ctx.state, &input, true));
+        ASSERT_EQ(shared_state->cast<AggSharedState>()->reach_limit, ordered);
+        Block output;
+        bool eos = false;
+        ASSERT_TRUE(source->get_block(&ctx.state, &output, &eos));
+        ASSERT_TRUE(eos);
+        Block expected {ColumnHelper::create_nullable_column_with_name<DataTypeInt16>(
+                                {257, 258}, {false, false}),
+                        ColumnHelper::create_column_with_name<DataTypeInt16>({512, 513}),
+                        ColumnHelper::create_column_with_name<DataTypeInt64>({7, 9})};
+        if (ordered) {
+            expected.set_num_rows(1);
+        }
+        EXPECT_TRUE(ColumnHelper::block_equal(output, expected)) << output.dump_data();
+    }
+}
+
+TEST_F(AggOperatorTestWithGroupBy, NullableKeysShareOneNullGroup) {
     OperatorContext ctx;
     auto sink_op = std::make_shared<MockAggsinkOperator>();
-    sink_op->_aggregate_evaluators.push_back(create_mock_agg_fn_evaluator(ctx.pool, false, false));
+    sink_op->_aggregate_evaluators.push_back(create_mock_agg_fn_evaluator(
+            ctx.pool, MockSlotRef::create_mock_contexts(1, std::make_shared<DataTypeInt64>())));
     sink_op->_pool = &ctx.pool;
     EXPECT_TRUE(sink_op->prepare(&ctx.state).ok());
     sink_op->_probe_expr_ctxs = MockSlotRef::create_mock_contexts(
@@ -976,20 +1088,32 @@ TEST_F(AggOperatorTestWithGroupBy, other_case_2) {
     auto shared_state = init_sink_and_source(sink_op, source_op, ctx);
 
     {
-        Block block = ColumnHelper::create_nullable_block<DataTypeInt64>(
-                {1, 2, 3, 1, 2, 3}, {false, false, false, true, true, true});
+        Block block {ColumnHelper::create_nullable_column_with_name<DataTypeInt64>(
+                             {1, 2, 3, 1, 2, 3}, {false, false, false, true, true, true}),
+                     ColumnHelper::create_column_with_name<DataTypeInt64>({1, 2, 3, 4, 5, 6})};
         auto* local_state =
                 static_cast<AggSinkOperatorX::LocalState*>(ctx.state.get_sink_local_state());
 
-        ColumnRawPtrs key_columns;
-        key_columns.push_back(block.get_by_position(0).column.get());
-
-        local_state->_places.resize(block.rows());
-        local_state->_emplace_into_hash_table(local_state->_places.data(), key_columns,
-                                              block.rows());
-
+        ASSERT_TRUE(sink_op->sink(&ctx.state, &block, true).ok());
         EXPECT_EQ(local_state->get_hash_table_size(), 4); // [1,2,3,null]
+        EXPECT_EQ(local_state->_places[3], local_state->_places[4]);
+        EXPECT_EQ(local_state->_places[4], local_state->_places[5]);
     }
+
+    // The three ordinary keys fill the first intermediate block exactly.
+    // A spill or a streaming consumer must receive the NULL group on the next pull.
+    ctx.state._batch_size = 3;
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(source_op->get_serialized_block(&ctx.state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_FALSE(eos);
+    output.clear_column_data();
+    ASSERT_TRUE(source_op->get_serialized_block(&ctx.state, &output, &eos).ok());
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(
+            assert_cast<const ColumnNullable&>(*output.get_by_position(0).column).is_null_at(0));
 }
 
 TEST_F(AggOperatorTestWithGroupBy, other_case_3) {

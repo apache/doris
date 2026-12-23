@@ -33,95 +33,91 @@ struct RowRefWithFlag {
     RowRefWithFlag(size_t row_num_count, bool is_visited = false)
             : visited(is_visited), row_num(row_num_count) {}
 #include "common/compile_check_avoid_end.h"
+
+    // INTERSECT retains matches, EXCEPT retains unmatched rows.
+    bool is_result(bool is_intersect) const { return visited == is_intersect; }
 };
 
 template <typename T>
 using SetData = PHHashMap<T, RowRefWithFlag, HashCRC32<T>>;
 
 template <typename T>
-using SetFixedKeyHashTableContext = MethodKeysFixed<SetData<T>>;
+using SetPackedKeyContext = PackedKeyContext<SetData<T>>;
 
 template <typename T>
-using SetPrimaryTypeHashTableContext = MethodOneNumber<T, SetData<T>>;
+using SetFixedKeyContext = SingleFixedKeyContext<SetData<T>>;
 
 template <typename T>
-using SetPrimaryTypeHashTableContextNullable =
-        MethodSingleNullableColumn<MethodOneNumber<T, DataWithNullKey<SetData<T>>>>;
+using NullableSetFixedKeyContext = SingleFixedKeyContext<DataWithNullKey<SetData<T>>>;
 
-using SetSerializedHashTableContext = MethodSerialized<PHHashMap<StringRef, RowRefWithFlag>>;
-using SetMethodOneString = MethodStringNoCache<PHHashMap<StringRef, RowRefWithFlag>>;
-using SetMethodOneStringNullable = MethodSingleNullableColumn<
-        MethodStringNoCache<DataWithNullKey<PHHashMap<StringRef, RowRefWithFlag>>>>;
+using SetSerializedKeyContext = SerializedKeyContext<PHHashMap<StringRef, RowRefWithFlag>>;
+using SetStringKeyContext = StringKeyContext<PHHashMap<StringRef, RowRefWithFlag>>;
+using NullableSetStringKeyContext =
+        StringKeyContext<DataWithNullKey<PHHashMap<StringRef, RowRefWithFlag>>>;
 
-using SetHashTableVariants =
-        std::variant<std::monostate, SetSerializedHashTableContext, SetMethodOneString,
-                     SetMethodOneStringNullable, SetPrimaryTypeHashTableContextNullable<UInt8>,
-                     SetPrimaryTypeHashTableContextNullable<UInt16>,
-                     SetPrimaryTypeHashTableContextNullable<UInt32>,
-                     SetPrimaryTypeHashTableContextNullable<UInt64>,
-                     SetPrimaryTypeHashTableContextNullable<UInt128>,
-                     SetPrimaryTypeHashTableContextNullable<UInt256>,
-                     SetPrimaryTypeHashTableContext<UInt8>, SetPrimaryTypeHashTableContext<UInt16>,
-                     SetPrimaryTypeHashTableContext<UInt32>, SetPrimaryTypeHashTableContext<UInt64>,
-                     SetPrimaryTypeHashTableContext<UInt128>,
-                     SetPrimaryTypeHashTableContext<UInt256>, SetFixedKeyHashTableContext<UInt64>,
-                     SetFixedKeyHashTableContext<UInt72>, SetFixedKeyHashTableContext<UInt96>,
-                     SetFixedKeyHashTableContext<UInt104>, SetFixedKeyHashTableContext<UInt128>,
-                     SetFixedKeyHashTableContext<UInt256>, SetFixedKeyHashTableContext<UInt136>>;
+using SetContextVariant = std::variant<
+        std::monostate, SetSerializedKeyContext, SetStringKeyContext, NullableSetStringKeyContext,
+        NullableSetFixedKeyContext<UInt8>, NullableSetFixedKeyContext<UInt16>,
+        NullableSetFixedKeyContext<UInt32>, NullableSetFixedKeyContext<UInt64>,
+        NullableSetFixedKeyContext<UInt128>, NullableSetFixedKeyContext<UInt256>,
+        SetFixedKeyContext<UInt8>, SetFixedKeyContext<UInt16>, SetFixedKeyContext<UInt32>,
+        SetFixedKeyContext<UInt64>, SetFixedKeyContext<UInt128>, SetFixedKeyContext<UInt256>,
+        SetPackedKeyContext<UInt64>, SetPackedKeyContext<UInt72>, SetPackedKeyContext<UInt96>,
+        SetPackedKeyContext<UInt104>, SetPackedKeyContext<UInt128>, SetPackedKeyContext<UInt256>,
+        SetPackedKeyContext<UInt136>>;
 
-struct SetDataVariants : public DataVariants<SetHashTableVariants, MethodSingleNullableColumn,
-                                             MethodOneNumber, DataWithNullKey> {
+struct SetDataVariants : public DataVariants<SetContextVariant> {
     void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
         bool nullable = data_types.size() == 1 && data_types[0]->is_nullable();
         switch (type) {
         case HashKeyType::serialized:
-            method_variant.emplace<SetSerializedHashTableContext>();
+            context.emplace<SetSerializedKeyContext>();
             break;
         case HashKeyType::int8_key:
-            emplace_single<UInt8, SetData<UInt8>>(nullable);
+            emplace_single_fixed<SetData<UInt8>>(nullable);
             break;
         case HashKeyType::int16_key:
-            emplace_single<UInt16, SetData<UInt16>>(nullable);
+            emplace_single_fixed<SetData<UInt16>>(nullable);
             break;
         case HashKeyType::int32_key:
-            emplace_single<UInt32, SetData<UInt32>>(nullable);
+            emplace_single_fixed<SetData<UInt32>>(nullable);
             break;
         case HashKeyType::int64_key:
-            emplace_single<UInt64, SetData<UInt64>>(nullable);
+            emplace_single_fixed<SetData<UInt64>>(nullable);
             break;
         case HashKeyType::int128_key:
-            emplace_single<UInt128, SetData<UInt128>>(nullable);
+            emplace_single_fixed<SetData<UInt128>>(nullable);
             break;
         case HashKeyType::int256_key:
-            emplace_single<UInt256, SetData<UInt256>>(nullable);
+            emplace_single_fixed<SetData<UInt256>>(nullable);
             break;
         case HashKeyType::string_key:
             if (nullable) {
-                method_variant.emplace<SetMethodOneStringNullable>();
+                context.emplace<NullableSetStringKeyContext>();
             } else {
-                method_variant.emplace<SetMethodOneString>();
+                context.emplace<SetStringKeyContext>();
             }
             break;
         case HashKeyType::fixed64:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt64>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt64>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed72:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt72>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt72>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed96:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt96>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt96>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed104:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt104>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt104>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed128:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt128>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt128>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed136:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt136>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt136>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed256:
-            method_variant.emplace<SetFixedKeyHashTableContext<UInt256>>(get_key_sizes(data_types));
+            context.emplace<SetPackedKeyContext<UInt256>>(get_key_sizes(data_types));
             break;
         default:
             throw Exception(ErrorCode::INTERNAL_ERROR,

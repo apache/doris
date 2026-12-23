@@ -23,13 +23,14 @@
 #include "common/status.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h" // IWYU pragma: keep
+#include "exec/common/equality_key_columns.h"
 #include "exprs/function/dictionary.h"
 
 namespace doris {
 ComplexHashMapDictionary::~ComplexHashMapDictionary() {
     if (_mem_tracker) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
-        _hash_map_method.method_variant.emplace<std::monostate>();
+        _index.context.emplace<std::monostate>();
         ColumnPtrs {}.swap(_key_columns);
     }
 }
@@ -37,10 +38,10 @@ ComplexHashMapDictionary::~ComplexHashMapDictionary() {
 size_t ComplexHashMapDictionary::allocated_bytes() const {
     size_t bytes = 0;
     std::visit(Overload {[&](const std::monostate& arg) { bytes = 0; },
-                         [&](const auto& dict_method) {
-                             bytes = dict_method.hash_table->get_buffer_size_in_bytes();
+                         [&](const auto& context) {
+                             bytes = context.table().get_buffer_size_in_bytes();
                          }},
-               _hash_map_method.method_variant);
+               _index.context);
 
     for (const auto& column : _key_columns) {
         bytes += column->allocated_bytes();
@@ -50,7 +51,7 @@ size_t ComplexHashMapDictionary::allocated_bytes() const {
 void ComplexHashMapDictionary::load_data(const ColumnPtrs& key_columns, const DataTypes& key_types,
                                          const std::vector<ColumnPtr>& values_column) {
     // load key column
-    THROW_IF_ERROR(init_hash_method<DictionaryHashMapMethod>(&_hash_map_method, key_types, true));
+    THROW_IF_ERROR(init_hash_table_context(&_index, key_types));
 
     // save key columns
     _key_columns = key_columns;
@@ -59,18 +60,15 @@ void ComplexHashMapDictionary::load_data(const ColumnPtrs& key_columns, const Da
             Overload {[&](std::monostate& arg) {
                           throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                       },
-                      [&](auto&& dict_method) {
-                          using HashMethodType = std::decay_t<decltype(dict_method)>;
-                          using State = typename HashMethodType::State;
-
+                      [&](auto&& context) {
                           ColumnRawPtrs key_raw_columns;
                           for (const auto& column : key_columns) {
                               key_raw_columns.push_back(column.get());
                           }
-                          State state(key_raw_columns);
 
                           auto rows = uint32_t(key_columns[0]->size());
-                          dict_method.init_serialized_keys(key_raw_columns, rows);
+                          const EqualityKeyColumns columns(key_raw_columns);
+                          const auto keys = context.prepare_keys(columns);
                           size_t input_rows = 0;
                           for (int i = 0; i < rows; i++) {
                               auto creator = [&](const auto& ctor, auto& key, auto& origin) {
@@ -81,7 +79,7 @@ void ComplexHashMapDictionary::load_data(const ColumnPtrs& key_columns, const Da
                               auto creator_for_null_key = [&](auto& mapped) {
                                   throw doris::Exception(ErrorCode::INTERNAL_ERROR, "no null key");
                               };
-                              dict_method.lazy_emplace(state, i, creator, creator_for_null_key);
+                              keys.lazy_emplace(context.table(), i, creator, creator_for_null_key);
                           }
                           if (input_rows < rows) {
                               throw doris::Exception(
@@ -90,34 +88,30 @@ void ComplexHashMapDictionary::load_data(const ColumnPtrs& key_columns, const Da
                                               "The key has duplicate data in HashMapDictionary");
                           }
                       }},
-            _hash_map_method.method_variant);
+            _index.context);
 
     // load value column
     load_values(values_column);
 }
 
-void ComplexHashMapDictionary::init_find_hash_map(DictionaryHashMapMethod& find_hash_map_method,
-                                                  const DataTypes& key_types) const {
-    THROW_IF_ERROR(
-            init_hash_method<DictionaryHashMapMethod>(&find_hash_map_method, key_types, true));
+void ComplexHashMapDictionary::init_lookup_data(DictionaryDataVariants& lookup_data,
+                                                const DataTypes& key_types) const {
+    THROW_IF_ERROR(init_hash_table_context(&lookup_data, key_types));
 
     std::visit(Overload {[&](const std::monostate& arg) {
                              throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                     "uninited hash table");
                          },
-                         [&](auto&& dict_method) {
-                             using HashMethodType =
-                                     std::remove_cvref_t<std::decay_t<decltype(dict_method)>>;
-                             if (!std::holds_alternative<HashMethodType>(
-                                         find_hash_map_method.method_variant)) {
+                         [&](auto&& context) {
+                             using Context = std::remove_cvref_t<decltype(context)>;
+                             if (!std::holds_alternative<Context>(lookup_data.context)) {
                                  throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                         "key column not match");
                              }
-                             auto& find_hash_map =
-                                     std::get<HashMethodType>(find_hash_map_method.method_variant);
-                             find_hash_map.hash_table = dict_method.hash_table;
+                             auto& lookup_context = std::get<Context>(lookup_data.context);
+                             lookup_context.share_table_from(context);
                          }},
-               _hash_map_method.method_variant);
+               _index.context);
 }
 
 ColumnPtrs ComplexHashMapDictionary::get_tuple_columns(
@@ -135,9 +129,9 @@ ColumnPtrs ComplexHashMapDictionary::get_tuple_columns(
     // if key is not found, or key is null , wiil set true
     NullMap key_not_found = NullMap(rows, false);
 
-    DictionaryHashMapMethod find_hash_map;
-    // In init_find_hash_map, hashtable will be shared, similar to shared_hashtable in join
-    init_find_hash_map(find_hash_map, key_types);
+    DictionaryDataVariants lookup_data;
+    // In init_lookup_data, hashtable will be shared, similar to shared_hashtable in join
+    init_lookup_data(lookup_data, key_types);
 
     bool key_hash_nullable = false;
 
@@ -166,11 +160,9 @@ ColumnPtrs ComplexHashMapDictionary::get_tuple_columns(
                        [&](std::monostate& arg, auto key_hash_nullable) {
                            throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                        },
-                       [&](auto&& dict_method, auto key_hash_nullable) {
-                           using HashMethodType = std::decay_t<decltype(dict_method)>;
-                           using State = typename HashMethodType::State;
-                           State state(key_raw_columns);
-                           dict_method.init_serialized_keys(key_raw_columns, rows);
+                       [&](auto&& context, auto key_hash_nullable) {
+                           const EqualityKeyColumns columns(key_raw_columns);
+                           const auto keys = context.prepare_keys(columns);
                            for (size_t i = 0; i < rows; ++i) {
                                if constexpr (key_hash_nullable) {
                                    // if any key is null, we will not find it in the hash table
@@ -179,15 +171,15 @@ ColumnPtrs ComplexHashMapDictionary::get_tuple_columns(
                                        continue;
                                    }
                                }
-                               auto find_result = dict_method.find(state, i);
-                               if (find_result.is_found()) {
-                                   value_index[i] = find_result.get_mapped();
+                               const auto* found = keys.find(context.table(), i);
+                               if (found) {
+                                   value_index[i] = *found;
                                } else {
                                    key_not_found[i] = true;
                                }
                            }
                        }},
-               find_hash_map.method_variant, make_bool_variant(key_hash_nullable));
+               lookup_data.context, make_bool_variant(key_hash_nullable));
 
     ColumnPtrs columns;
     for (size_t i = 0; i < attribute_names.size(); ++i) {

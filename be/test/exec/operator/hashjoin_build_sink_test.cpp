@@ -37,6 +37,7 @@
 #include "core/column/column_const.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/common/join_utils.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
@@ -282,6 +283,25 @@ TEST_F(HashJoinBuildSinkTest, Init) {
     };
 
     run_test_block(test_block);
+}
+
+TEST_F(HashJoinBuildSinkTest, PrepareRetainsSingleBuildKeyWithoutOutputSlots) {
+    // A count-only join projects no build columns. Its lookup still borrows
+    // the single key, and all sink tasks must see this before any task closes.
+    auto node = _helper.create_test_plan_node(TJoinOp::INNER_JOIN, {TPrimitiveType::INT}, {false},
+                                              {false});
+    node.hash_join_node.__set_hash_output_slot_ids({});
+    const auto [probe, sink] = _helper.create_operators(node);
+    auto* state = _helper.runtime_state.get();
+    ASSERT_TRUE(sink->init(node, state));
+    ASSERT_TRUE(sink->prepare(state));
+
+    const auto slot =
+            node.hash_join_node.eq_join_conjuncts.front().right.nodes.front().slot_ref.slot_id;
+    const int column = sink->child()->operator_row_desc_after_projection().get_column_id(slot);
+    ASSERT_GE(column, 0);
+    ASSERT_LT(column, sink->_should_keep_column_flags.size());
+    EXPECT_TRUE(sink->_should_keep_column_flags[column]);
 }
 
 TEST_F(HashJoinBuildSinkTest, RejectBroadcastJoinThatRequiresBuildSideFinalize) {
@@ -686,7 +706,7 @@ TEST_F(SharedHashTableSignalTest, BuilderTerminatedDoesNotSignal) {
     ASSERT_TRUE(
             std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
                                                            ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+                                                           ->context));
 
     // Step 1-2: Simulate the builder being terminated (wake_up_early path).
     // In the real code path, pipeline_task.cpp's execute() Defer calls terminate()
@@ -726,7 +746,7 @@ TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
     ASSERT_TRUE(
             std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
                                                            ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+                                                           ->context));
 
     auto st = setup.sink_op->close(setup.builder_state, Status::OK());
     ASSERT_TRUE(st.ok()) << st.to_string();
@@ -766,11 +786,13 @@ TEST_F(SharedHashTableSignalTest, BuilderNormalCompletionSignals) {
     st = setup.sink_op->sink(setup.builder_state, &empty_block, true);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
-    // Hash table should have been built (no longer monostate)
-    ASSERT_FALSE(
-            std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
-                                                           ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+    // Only the builder initializes a table before publication.
+    const auto& variants =
+            setup.shared_state->cast<HashJoinSharedState>()->hash_table_variant_vector;
+    ASSERT_EQ(variants.size(), 2);
+    using Context = DirectJoinContext<UInt32>;
+    ASSERT_TRUE(std::holds_alternative<Context>(variants[0]->context));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(variants[1]->context));
 
     // Builder closes normally (not terminated)
     ASSERT_FALSE(builder_local_state->_terminated);
@@ -786,6 +808,12 @@ TEST_F(SharedHashTableSignalTest, BuilderNormalCompletionSignals) {
     st = setup.sink_op->sink(non_builder_state, &empty_block, true);
     ASSERT_TRUE(st.ok()) << "Non-builder should succeed when builder signaled, got: "
                          << st.to_string();
+    const auto& builder = std::get<Context>(variants[0]->context);
+    const auto& reader = std::get<Context>(variants[1]->context);
+    EXPECT_EQ(&reader.table(), &builder.table());
+    EXPECT_EQ(reader.direct_mapping_range(), 4);
+    EXPECT_TRUE(reader.bucket_nums.empty());
+    EXPECT_EQ(reader.join_keys, nullptr);
 
     // Clean up
     st = setup.sink_op->close(non_builder_state, Status::OK());

@@ -1024,8 +1024,12 @@ MutableColumnPtr ColumnArray::permute(const Permutation& perm, size_t limit) con
     return res;
 }
 
-void ColumnArray::replace_float_special_values() {
-    get_data().replace_float_special_values();
+ColumnPtr ColumnArray::as_equality_key_column(size_t* copied_bytes) const {
+    auto nested = get_data().as_equality_key_column(copied_bytes);
+    if (nested.get() == data.get()) {
+        return get_ptr();
+    }
+    return ColumnArray::create(nested, get_offsets_ptr());
 }
 
 } // namespace doris

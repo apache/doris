@@ -30,50 +30,49 @@ namespace doris {
 
 class DistinctAggUtilsTest : public testing::Test {
 protected:
-    void SetUp() override {}
-    void TearDown() override {}
+    template <typename Table>
+    void check_single_key(const DataTypePtr& type, GroupingHash hash) {
+        DistinctDataVariants variants;
+        EXPECT_TRUE(init_hash_table_context(&variants, {type}, hash).ok());
+        EXPECT_TRUE(std::holds_alternative<SingleFixedKeyContext<Table>>(variants.context));
+        EXPECT_TRUE(init_hash_table_context(&variants, {make_nullable(type)}, hash).ok());
+        EXPECT_TRUE(std::holds_alternative<NullableFixedKeyContext<Table>>(variants.context));
+    }
 
-    template <typename T, typename TT>
-    void test_function(const DataTypePtr& data_type, HashKeyType key_type);
+    template <typename Key>
+    void check_packed(const DataTypes& types, HashKeyType expected) {
+        EXPECT_EQ(get_hash_key_type(types), expected);
+        for (const auto hash : {GroupingHash::Default, GroupingHash::Mixed}) {
+            DistinctDataVariants variants;
+            EXPECT_TRUE(init_hash_table_context(&variants, types, hash).ok());
+            EXPECT_TRUE(
+                    std::holds_alternative<PackedKeyContext<DistinctData<Key>>>(variants.context));
+        }
+    }
 };
 
-// Test DistinctHashSetType template specializations
 TEST_F(DistinctAggUtilsTest, TestDistinctHashSetType) {
-    // Test default template
-    static_assert(std::is_same_v<typename DistinctHashSetType<UInt32>::HashSet,
-                                 PHHashSet<UInt32, HashCRC32<UInt32>>>);
-
-    // Test UInt8 specialization
-    static_assert(std::is_same_v<typename DistinctHashSetType<UInt8>::HashSet,
-                                 SmallFixedSizeHashSet<UInt8>>);
-
-    // Test Int8 specialization
-    static_assert(std::is_same_v<typename DistinctHashSetType<Int8>::HashSet,
-                                 SmallFixedSizeHashSet<Int8>>);
+    static_assert(std::is_same_v<DistinctData<UInt32>, PHHashSet<UInt32, HashCRC32<UInt32>>>);
+    static_assert(std::is_same_v<DistinctData<UInt8>, SmallFixedSizeHashSet<UInt8>>);
+    static_assert(std::is_same_v<DistinctData<Int8>, SmallFixedSizeHashSet<Int8>>);
 }
 
-// Test DistinctPhase2HashSetType template specializations
 TEST_F(DistinctAggUtilsTest, TestDistinctPhase2HashSetType) {
-    // Test default template
-    static_assert(std::is_same_v<typename DistinctPhase2HashSetType<UInt32>::HashSet,
+    static_assert(std::is_same_v<DistinctData<UInt32, HashMixWrapper<UInt32>>,
                                  PHHashSet<UInt32, HashMixWrapper<UInt32>>>);
-
-    // Test UInt8 specialization
-    static_assert(std::is_same_v<typename DistinctPhase2HashSetType<UInt8>::HashSet,
+    static_assert(std::is_same_v<DistinctData<UInt8, HashMixWrapper<UInt8>>,
                                  SmallFixedSizeHashSet<UInt8>>);
-
-    // Test Int8 specialization
-    static_assert(std::is_same_v<typename DistinctPhase2HashSetType<Int8>::HashSet,
-                                 SmallFixedSizeHashSet<Int8>>);
+    static_assert(
+            std::is_same_v<DistinctData<Int8, HashMixWrapper<Int8>>, SmallFixedSizeHashSet<Int8>>);
 }
 
 TEST_F(DistinctAggUtilsTest, TestDistinctDataVariantsInitSerialized) {
     DistinctDataVariants variants;
     std::vector<DataTypePtr> data_types = {std::make_shared<DataTypeString>()};
 
-    ASSERT_NO_THROW(variants.init(data_types, HashKeyType::serialized));
-    ASSERT_TRUE(std::holds_alternative<MethodSerialized<DistinctDataWithStringKey>>(
-            variants.method_variant));
+    ASSERT_NO_THROW(variants.init(data_types, HashKeyType::serialized, GroupingHash::Default));
+    ASSERT_TRUE(std::holds_alternative<SerializedKeyContext<DistinctDataWithStringKey>>(
+            variants.context));
 }
 
 TEST_F(DistinctAggUtilsTest, TestDistinctDataVariantsInitString) {
@@ -81,123 +80,51 @@ TEST_F(DistinctAggUtilsTest, TestDistinctDataVariantsInitString) {
         DistinctDataVariants variants;
         auto data_type = std::make_shared<DataTypeString>();
 
-        ASSERT_NO_THROW(variants.init({data_type}, HashKeyType::string_key));
-        ASSERT_TRUE(std::holds_alternative<MethodStringNoCache<DistinctDataWithShortStringKey>>(
-                variants.method_variant));
+        ASSERT_NO_THROW(variants.init({data_type}, HashKeyType::string_key, GroupingHash::Default));
+        ASSERT_TRUE(std::holds_alternative<StringKeyContext<DistinctDataWithShortStringKey>>(
+                variants.context));
     }
 
     {
         DistinctDataVariants variants;
         auto data_type = std::make_shared<DataTypeString>();
 
-        ASSERT_NO_THROW(variants.init({make_nullable(data_type)}, HashKeyType::string_key));
-        ASSERT_TRUE(std::holds_alternative<MethodSingleNullableColumn<
-                            MethodStringNoCache<DataWithNullKey<DistinctDataWithShortStringKey>>>>(
-                variants.method_variant));
+        ASSERT_NO_THROW(variants.init({make_nullable(data_type)}, HashKeyType::string_key,
+                                      GroupingHash::Default));
+        ASSERT_TRUE(std::holds_alternative<
+                    StringKeyContext<DataWithNullKey<DistinctDataWithShortStringKey>>>(
+                variants.context));
     }
 }
 
-template <typename T, typename TT>
-void DistinctAggUtilsTest::test_function(const DataTypePtr& data_type, HashKeyType key_type) {
-    {
-        DistinctDataVariants variants;
-        variants.init({data_type}, key_type);
-        // Check if the method_variant is of the expected type
-        auto value = std::holds_alternative<MethodOneNumber<T, TT>>(variants.method_variant);
-        ASSERT_TRUE(value) << "key type: " << static_cast<int32_t>(key_type) << " test failed";
-    }
-
-    {
-        DistinctDataVariants variants;
-        variants.init({make_nullable(data_type)}, key_type);
-        // Check if the method_variant is of the expected type
-        auto value = std::holds_alternative<
-                MethodSingleNullableColumn<MethodOneNumber<T, DataWithNullKey<TT>>>>(
-                variants.method_variant);
-        ASSERT_TRUE(value) << "key type: " << static_cast<int32_t>(key_type) << " test failed";
-    }
-}
-
-// Test DistinctDataVariants::init() with different data types and hash key types
 TEST_F(DistinctAggUtilsTest, TestDistinctDataVariantsInitNumerics) {
-    test_function<UInt8, DistinctData<UInt8>>(std::make_shared<DataTypeUInt8>(),
-                                              HashKeyType::int8_key);
-    test_function<UInt16, DistinctData<UInt16>>(std::make_shared<DataTypeInt16>(),
-                                                HashKeyType::int16_key);
-    test_function<UInt32, DistinctData<UInt32>>(std::make_shared<DataTypeInt32>(),
-                                                HashKeyType::int32_key);
-    test_function<UInt32, DistinctDataPhase2<UInt32>>(std::make_shared<DataTypeInt32>(),
-                                                      HashKeyType::int32_key_phase2);
-    test_function<UInt64, DistinctData<UInt64>>(std::make_shared<DataTypeInt64>(),
-                                                HashKeyType::int64_key);
-    test_function<UInt64, DistinctDataPhase2<UInt64>>(std::make_shared<DataTypeInt64>(),
-                                                      HashKeyType::int64_key_phase2);
-    test_function<UInt128, DistinctData<UInt128>>(std::make_shared<DataTypeInt128>(),
-                                                  HashKeyType::int128_key);
-    test_function<UInt256, DistinctData<UInt256>>(std::make_shared<DataTypeDecimal256>(),
-                                                  HashKeyType::int256_key);
+    for (const auto hash : {GroupingHash::Default, GroupingHash::Mixed}) {
+        check_single_key<DistinctData<UInt8>>(std::make_shared<DataTypeUInt8>(), hash);
+        check_single_key<DistinctData<UInt16>>(std::make_shared<DataTypeInt16>(), hash);
+        check_single_key<DistinctData<UInt128>>(std::make_shared<DataTypeInt128>(), hash);
+        check_single_key<DistinctData<UInt256>>(std::make_shared<DataTypeDecimal256>(), hash);
+    }
+    const auto int32 = std::make_shared<DataTypeInt32>();
+    const auto int64 = std::make_shared<DataTypeInt64>();
+    check_single_key<DistinctData<UInt32>>(int32, GroupingHash::Default);
+    check_single_key<DistinctData<UInt64>>(int64, GroupingHash::Default);
+    check_single_key<DistinctData<UInt32, HashMixWrapper<UInt32>>>(int32, GroupingHash::Mixed);
+    check_single_key<DistinctData<UInt64, HashMixWrapper<UInt64>>>(int64, GroupingHash::Mixed);
 }
 
 TEST_F(DistinctAggUtilsTest, TestDistinctDataVariantsInitFixedKeys) {
-    auto test_block = [](const std::vector<DataTypePtr>& data_types, HashKeyType key_type) {
-        auto key_type_ = get_hash_key_type_fixed(data_types);
-        ASSERT_EQ(key_type, key_type_) << "key type mismatch: " << static_cast<int32_t>(key_type)
-                                       << " vs " << static_cast<int32_t>(key_type_);
-        DistinctDataVariants variants;
-        ASSERT_NO_THROW(variants.init(data_types, key_type_));
-
-        switch (key_type) {
-        case HashKeyType::fixed64:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt64>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed72:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt72>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed96:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt96>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed104:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt104>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed128:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt128>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed136:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt136>>>(
-                    variants.method_variant));
-            break;
-        case HashKeyType::fixed256:
-            ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<DistinctData<UInt256>>>(
-                    variants.method_variant));
-            break;
-        default:
-            throw Exception(ErrorCode::INTERNAL_ERROR,
-                            "AggregatedDataVariants meet invalid key type, type={}", key_type);
-        }
-    };
-
-    test_block({std::make_shared<DataTypeUInt8>(), std::make_shared<DataTypeUInt8>()},
-               HashKeyType::fixed64);
-
-    test_block({std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt32>()},
-               HashKeyType::fixed64);
-
-    test_block({std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeUInt8>()},
-               HashKeyType::fixed72);
-
-    test_block({std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeInt64>()},
-               HashKeyType::fixed128);
-
-    test_block({std::make_shared<DataTypeInt128>(), std::make_shared<DataTypeUInt8>()},
-               HashKeyType::fixed136);
-
-    test_block({std::make_shared<DataTypeInt128>(), std::make_shared<DataTypeInt128>()},
-               HashKeyType::fixed256);
+    const auto byte = std::make_shared<DataTypeUInt8>();
+    const auto int32 = std::make_shared<DataTypeInt32>();
+    const auto int64 = std::make_shared<DataTypeInt64>();
+    const auto int128 = std::make_shared<DataTypeInt128>();
+    check_packed<UInt64>({byte, byte}, HashKeyType::fixed64);
+    check_packed<UInt64>({int32, int32}, HashKeyType::fixed64);
+    check_packed<UInt72>({int64, byte}, HashKeyType::fixed72);
+    check_packed<UInt96>({int64, int32}, HashKeyType::fixed96);
+    check_packed<UInt104>({int64, int32, byte}, HashKeyType::fixed104);
+    check_packed<UInt128>({int64, int64}, HashKeyType::fixed128);
+    check_packed<UInt136>({int128, byte}, HashKeyType::fixed136);
+    check_packed<UInt256>({int128, int128}, HashKeyType::fixed256);
 }
 
 // Test error handling for invalid hash key type
@@ -205,7 +132,8 @@ TEST_F(DistinctAggUtilsTest, TestInvalidHashKeyType) {
     DistinctDataVariants variants;
     std::vector<DataTypePtr> data_types = {std::make_shared<DataTypeString>()};
 
-    ASSERT_THROW({ variants.init(data_types, static_cast<HashKeyType>(-1)); }, Exception);
+    ASSERT_THROW({ variants.init(data_types, HashKeyType::EMPTY, GroupingHash::Default); },
+                 Exception);
 }
 
 } // namespace doris

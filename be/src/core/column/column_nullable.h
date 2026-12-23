@@ -354,7 +354,7 @@ public:
         return _nested_column->support_replace_column_data_range();
     }
 
-    void replace_float_special_values() override { _nested_column->replace_float_special_values(); }
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 
     MutableColumnPtr convert_to_predicate_column_if_dictionary() override {
         _nested_column = get_nested_column().convert_to_predicate_column_if_dictionary();

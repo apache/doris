@@ -777,9 +777,10 @@ public:
      */
     virtual bool try_replace_null_payload_with_default_without_cow() const { return false; }
 
-    // For float/double types, replace -0.0 with 0.0, set NaN to quiet NaN,
-    // used to ensure data hash equality for -0.0 and +0.0, e.g. aggregate and join
-    virtual void replace_float_special_values() {}
+    /// Return a read-only representation for bytewise equality, sharing unchanged data.
+    /// The original remains available to expressions such as SIGNBIT.
+    /// Count only new data buffers, excluding shared children such as NULL maps.
+    virtual Ptr as_equality_key_column(size_t* copied_bytes = nullptr) const { return get_ptr(); }
 
 protected:
     template <typename Derived>

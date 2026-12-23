@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "core/column/column.h"
 #include "core/column/common_column_test.h"
@@ -473,6 +474,25 @@ TEST_F(ColumnVectorTest, replace_column_data) {
 
 TEST_F(ColumnVectorTest, replace_column_null_data) {
     _column_vector_common_test(assert_column_vector_replace_column_null_data_callback);
+}
+
+TEST(ColumnVectorGroupingTest, NaNBoundaryUsesTheSameOrderForHeapAndFilter) {
+    auto values = ColumnFloat64::create();
+    values->insert_value(2.0);
+    values->insert_value(std::numeric_limits<double>::quiet_NaN());
+    auto tie_breaker = ColumnInt32::create();
+    tie_breaker->insert_value(9);
+    tie_breaker->insert_value(1);
+
+    // With (NaN, 1) as the ascending limit boundary, (2.0, 9) must survive.
+    // Treating the first column as tied would incorrectly use 9 > 1.
+    std::vector<uint8_t> compared(2);
+    IColumn::Filter keep(2, 0);
+    values->compare_internal(1, *values, 1, 1, compared, keep.data());
+    tie_breaker->compare_internal(1, *tie_breaker, 1, 1, compared, keep.data());
+    EXPECT_LT(values->compare_at(0, 1, *values, 1), 0);
+    EXPECT_EQ(keep[0], 1);
+    EXPECT_EQ(compared[1], 0);
 }
 
 TEST_F(ColumnVectorTest, compare_internal) {

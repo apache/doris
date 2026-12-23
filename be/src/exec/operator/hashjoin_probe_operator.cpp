@@ -274,10 +274,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
                     }
                 },
                 local_state._shared_state->hash_table_variant_vector.size() == 1
-                        ? local_state._shared_state->hash_table_variant_vector[0]->method_variant
+                        ? local_state._shared_state->hash_table_variant_vector[0]->context
                         : local_state._shared_state
                                   ->hash_table_variant_vector[local_state._task_idx]
-                                  ->method_variant,
+                                  ->context,
                 *local_state._process_hashtable_ctx_variants);
     } else if (local_state._probe_eos) {
         if (_is_right_semi_anti || (_is_outer_join && _join_op != TJoinOp::LEFT_OUTER_JOIN)) {
@@ -297,11 +297,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
                         }
                     },
                     local_state._shared_state->hash_table_variant_vector.size() == 1
-                            ? local_state._shared_state->hash_table_variant_vector[0]
-                                      ->method_variant
+                            ? local_state._shared_state->hash_table_variant_vector[0]->context
                             : local_state._shared_state
                                       ->hash_table_variant_vector[local_state._task_idx]
-                                      ->method_variant,
+                                      ->context,
                     *local_state._process_hashtable_ctx_variants);
         } else {
             *eos = true;

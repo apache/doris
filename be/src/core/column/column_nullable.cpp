@@ -116,6 +116,14 @@ ColumnNullable::ColumnNullable(SharedTag, ColumnPtr nested_column_, ColumnPtr nu
                          *static_cast<const ColumnUInt8::Ptr&>(_null_map));
 }
 
+ColumnPtr ColumnNullable::as_equality_key_column(size_t* copied_bytes) const {
+    auto nested = _nested_column->as_equality_key_column(copied_bytes);
+    if (nested.get() == _nested_column.get()) {
+        return get_ptr();
+    }
+    return ColumnNullable::create(nested, get_null_map_column_ptr());
+}
+
 void ColumnNullable::replace_columns(ColumnPtr nested_column, ColumnPtr null_map) {
     check_nullable_sizes(*nested_column, *null_map);
     static_cast<IColumn::Ptr&>(_nested_column) = std::move(nested_column);

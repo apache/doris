@@ -327,11 +327,5 @@ struct FieldWithDataType {
 
 template <>
 struct std::hash<doris::Field> {
-    size_t operator()(const doris::Field& field) const {
-        if (field.is_null()) {
-            return 0;
-        }
-        std::hash<std::string_view> hasher;
-        return hasher(field.as_string_view());
-    }
+    size_t operator()(const doris::Field& field) const;
 };

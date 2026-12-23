@@ -25,6 +25,7 @@
 #include "runtime/runtime_profile.h"
 
 namespace doris {
+class EqualityKeyColumns;
 
 class BucketedAggSinkOperatorX;
 
@@ -50,11 +51,7 @@ private:
     friend class BucketedAggSinkOperatorX;
 
     Status _execute_with_serialized_key(Block* block);
-    void _emplace_into_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
-                                  uint32_t num_rows);
-    Status _create_agg_status(AggregateDataPtr data);
-    Status _destroy_agg_status(AggregateDataPtr data);
-    Status _init_hash_method(const VExprContextSPtrs& probe_exprs);
+    void _emplace_into_hash_table(const EqualityKeyColumns& key_columns);
     size_t _get_hash_table_size() const;
     void _update_memusage();
 

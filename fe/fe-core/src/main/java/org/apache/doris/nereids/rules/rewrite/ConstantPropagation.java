@@ -728,6 +728,10 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
     // for example: a = 10 and a = 20, when add 'a = 10', return true,
     // but later add 'a = 20' will meet a conflict and return false
     private boolean addConstant(Map<Slot, Literal> constants, Slot slot, Literal value) {
+        // An equality that cannot determine a value is not a contradiction.
+        if (!ExpressionUtils.canInferSlotValue(slot, value)) {
+            return true;
+        }
         Literal existValue = constants.get(slot);
         if (existValue == null) {
             constants.put(slot, value);

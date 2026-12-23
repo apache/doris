@@ -20,9 +20,12 @@
 #include <glog/logging.h>
 
 #include <memory>
+#include <utility>
 
-#include "exec/common/hash_table/hash_table_set_probe.h"
+#include "common/cast_set.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/set_utils.h"
+#include "exec/common/template_helpers.hpp"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
 
@@ -71,27 +74,33 @@ Status SetProbeSinkOperatorX<is_intersect>::sink_impl(RuntimeState* state, Block
     COUNTER_UPDATE(local_state.rows_input_counter(), (int64_t)in_block->rows());
     SCOPED_PEAK_MEM(&local_state._estimate_memory_usage);
 
-    const auto probe_rows = cast_set<uint32_t>(in_block->rows());
-    if (probe_rows > 0) {
+    if (in_block->rows() > 0) {
+        std::vector<int> slots(_child_exprs.size());
         {
             SCOPED_TIMER(local_state._extract_probe_data_timer);
-            RETURN_IF_ERROR(_extract_probe_column(local_state, *in_block,
-                                                  local_state._probe_columns, _cur_child_id));
+            RETURN_IF_ERROR(_extract_probe_column(local_state, *in_block, slots));
         }
-        RETURN_IF_ERROR(std::visit(
-                [&](auto&& arg) -> Status {
-                    using HashTableCtxType = std::decay_t<decltype(arg)>;
-                    if constexpr (!std::is_same_v<HashTableCtxType, std::monostate>) {
-                        SCOPED_TIMER(local_state._probe_timer);
-                        HashTableProbe<HashTableCtxType, is_intersect> process_hashtable_ctx(
-                                &local_state, probe_rows);
-                        return process_hashtable_ctx.mark_data_in_hashtable(arg);
-                    } else {
-                        LOG(WARNING) << "Uninited hash table in Set Probe Sink Operator";
-                        return Status::OK();
-                    }
-                },
-                local_state._shared_state->hash_table_variants->method_variant));
+
+        SCOPED_TIMER(local_state._probe_timer);
+        const EqualityKeyColumns columns(*in_block, slots);
+        auto& shared = *local_state._shared_state;
+        auto probe = [&](auto& context) -> Status {
+            const auto keys = context.prepare_keys(columns);
+            for (size_t row = 0; row < keys.size(); ++row) {
+                auto* match = keys.find(context.table(), row);
+                if (match && !match->visited) {
+                    match->visited = true;
+                    shared.valid_element_in_hash_tbl += is_intersect ? 1 : -1;
+                }
+            }
+            return Status::OK();
+        };
+        RETURN_IF_ERROR(std::visit(Overload {[](std::monostate&) {
+                                                 return Status::InternalError(
+                                                         "Uninitialized set hash table");
+                                             },
+                                             std::move(probe)},
+                                   shared.hash_table_variants->context));
     }
 
     if (eos && !local_state._terminated) {
@@ -131,47 +140,25 @@ template <bool is_intersect>
 Status SetProbeSinkLocalState<is_intersect>::open(RuntimeState* state) {
     SCOPED_TIMER(exec_time_counter());
     SCOPED_TIMER(_open_timer);
-    RETURN_IF_ERROR(Base::open(state));
-
-    _probe_columns.resize(_child_exprs.size());
-    return Status::OK();
+    return Base::open(state);
 }
 
 template <bool is_intersect>
 Status SetProbeSinkOperatorX<is_intersect>::_extract_probe_column(
-        SetProbeSinkLocalState<is_intersect>& local_state, Block& block, ColumnRawPtrs& raw_ptrs,
-        int child_id) {
-    auto& build_not_ignore_null = local_state._shared_state->build_not_ignore_null;
-
-    auto& child_exprs = local_state._child_exprs;
-    for (size_t i = 0; i < child_exprs.size(); ++i) {
-        int result_col_id = -1;
-        RETURN_IF_ERROR(child_exprs[i]->execute(&block, &result_col_id));
-
-        block.get_by_position(result_col_id).column =
-                block.get_by_position(result_col_id).column->convert_to_full_column_if_const();
-        const auto* column = block.get_by_position(result_col_id).column.get();
-
-        if (const auto* nullable = check_and_get_column<ColumnNullable>(*column)) {
-            if (!build_not_ignore_null[i]) {
-                return Status::InternalError(
-                        "SET operator expects a nullable : {} column in column {}, but the "
-                        "computed "
-                        "output is a nullable : {} column",
-                        build_not_ignore_null[i], i,
-                        nullable->get_nested_column_ptr()->is_nullable());
+        SetProbeSinkLocalState<is_intersect>& local_state, Block& block, std::vector<int>& slots) {
+    const auto& nullable = local_state._shared_state->build_not_ignore_null;
+    for (size_t i = 0; i < local_state._child_exprs.size(); ++i) {
+        auto& slot = slots[i];
+        RETURN_IF_ERROR(local_state._child_exprs[i]->execute(&block, &slot));
+        auto& entry = block.get_by_position(slot);
+        entry.column = entry.column->convert_to_full_column_if_const();
+        if (entry.column->is_nullable()) {
+            if (!nullable[i]) {
+                return Status::InternalError("Unexpected nullable column {} in set probe", i);
             }
-            raw_ptrs[i] = nullable;
-        } else {
-            if (build_not_ignore_null[i]) {
-                auto column_ptr = make_nullable(block.get_by_position(result_col_id).column, false);
-                local_state._probe_column_inserted_id.emplace_back(block.columns());
-                block.insert(
-                        {column_ptr, make_nullable(block.get_by_position(result_col_id).type), ""});
-                column = column_ptr.get();
-            }
-
-            raw_ptrs[i] = column;
+        } else if (nullable[i]) {
+            block.insert({make_nullable(entry.column, false), make_nullable(entry.type), ""});
+            slot = cast_set<int>(block.columns() - 1);
         }
     }
     return Status::OK();
@@ -180,23 +167,27 @@ Status SetProbeSinkOperatorX<is_intersect>::_extract_probe_column(
 template <bool is_intersect>
 void SetProbeSinkOperatorX<is_intersect>::_finalize_probe(
         SetProbeSinkLocalState<is_intersect>& local_state) {
-    auto& valid_element_in_hash_tbl = local_state._shared_state->valid_element_in_hash_tbl;
-    if (_cur_child_id != (local_state._shared_state->child_quantity - 1)) {
+    auto& shared = *local_state._shared_state;
+    const size_t next_child = _cur_child_id + 1;
+    const bool last = next_child == shared.child_quantity;
+    if (!last) {
         _refresh_hash_table(local_state);
-        uint64_t hash_table_size = local_state._shared_state->get_hash_table_size();
-        valid_element_in_hash_tbl = is_intersect ? 0 : hash_table_size;
-        local_state._probe_columns.resize(
-                local_state._shared_state->child_exprs_lists[_cur_child_id + 1].size());
-        local_state._shared_state->probe_finished_children_dependency[_cur_child_id + 1]
-                ->set_ready();
-    } else {
-        local_state._shared_state->set_ready_to_read();
     }
 
-    // record hash table
-    COUNTER_SET(local_state._hash_table_size,
-                (int64_t)local_state._shared_state->get_hash_table_size());
-    COUNTER_SET(local_state._valid_element_in_hash_table, valid_element_in_hash_tbl);
+    // The next probe can change the count and replace the table as soon as it runs.
+    COUNTER_SET(local_state._hash_table_size, static_cast<int64_t>(shared.get_hash_table_size()));
+    COUNTER_SET(local_state._valid_element_in_hash_table, shared.valid_element_in_hash_tbl);
+    if (last) {
+        shared.set_ready_to_read();
+        return;
+    }
+
+    // INTERSECT counts matches afresh. EXCEPT keeps the surviving count even
+    // when the table still contains previously excluded rows.
+    if constexpr (is_intersect) {
+        shared.valid_element_in_hash_tbl = 0;
+    }
+    shared.probe_finished_children_dependency[next_child]->set_ready();
 }
 
 template <bool is_intersect>
@@ -205,105 +196,67 @@ size_t SetProbeSinkOperatorX<is_intersect>::get_reserve_mem_size(RuntimeState* s
     return local_state._estimate_memory_usage;
 }
 
+namespace {
+
+// Build the next child's table without changing the source. Its visit flags
+// start clear, including the separate NULL slot that the iterator skips.
+template <bool is_intersect, typename Table>
+std::shared_ptr<Table> shrink_set_table(const Table& table, size_t remaining) {
+    auto next = std::make_shared<Table>();
+    next->reserve(remaining);
+    if constexpr (stores_null_key<Table>) {
+        if (table.has_null_key_data()) {
+            const auto& row = table.template get_null_key_data<RowRefWithFlag>();
+            if (row.is_result(is_intersect)) {
+                next->has_null_key_data() = true;
+                next->template get_null_key_data<RowRefWithFlag>() = RowRefWithFlag(row.row_num);
+            }
+        }
+    }
+    for (const auto& entry : table) {
+        const auto& row = entry.get_second();
+        if (row.is_result(is_intersect)) {
+            next->insert(entry.get_first(), RowRefWithFlag(row.row_num));
+        }
+    }
+    return next;
+}
+
+} // namespace
+
 template <bool is_intersect>
 void SetProbeSinkOperatorX<is_intersect>::_refresh_hash_table(
         SetProbeSinkLocalState<is_intersect>& local_state) {
-    auto& valid_element_in_hash_tbl = local_state._shared_state->valid_element_in_hash_tbl;
-    auto& hash_table_variants = local_state._shared_state->hash_table_variants;
-    std::visit(
-            [&](auto&& arg) {
-                using HashTableCtxType = std::decay_t<decltype(arg)>;
-                if constexpr (!std::is_same_v<HashTableCtxType, std::monostate>) {
-                    arg.init_iterator();
-                    auto& iter = arg.begin;
-
-                    constexpr double need_shrink_ratio = 0.25;
-                    bool is_need_shrink =
-                            is_intersect
-                                    ? (valid_element_in_hash_tbl <
-                                       arg.hash_table
-                                               ->size()) // When intersect, shrink as long as the element decreases
-                                    : ((double)valid_element_in_hash_tbl <
-                                       (double)arg.hash_table->size() *
-                                               need_shrink_ratio); // When except, element decreases need to within the 'need_shrink_ratio' before shrinking
-
-                    if (is_need_shrink) {
-                        auto tmp_hash_table =
-                                std::make_shared<typename HashTableCtxType::HashMapType>();
-                        tmp_hash_table->reserve(
-                                local_state._shared_state->valid_element_in_hash_tbl);
-
-                        // Handle null key separately since iterator does not cover it
-                        using NullMappedType =
-                                std::decay_t<decltype(arg.hash_table->template get_null_key_data<
-                                                      RowRefWithFlag>())>;
-                        if constexpr (std::is_same_v<NullMappedType, RowRefWithFlag>) {
-                            if (arg.hash_table->has_null_key_data()) {
-                                auto& null_mapped =
-                                        arg.hash_table
-                                                ->template get_null_key_data<RowRefWithFlag>();
-                                if constexpr (is_intersect) {
-                                    if (null_mapped.visited) {
-                                        null_mapped.visited = false;
-                                        tmp_hash_table->has_null_key_data() = true;
-                                        tmp_hash_table
-                                                ->template get_null_key_data<RowRefWithFlag>() =
-                                                null_mapped;
-                                    }
-                                } else {
-                                    if (!null_mapped.visited) {
-                                        tmp_hash_table->has_null_key_data() = true;
-                                        tmp_hash_table
-                                                ->template get_null_key_data<RowRefWithFlag>() =
-                                                null_mapped;
-                                    }
-                                }
-                            }
-                        }
-
-                        while (iter != arg.end) {
-                            auto& mapped = iter.get_second();
-                            auto* it = &mapped;
-
-                            if constexpr (is_intersect) {
-                                if (it->visited) {
-                                    it->visited = false;
-                                    tmp_hash_table->insert(iter);
-                                }
-                            } else {
-                                if (!it->visited) {
-                                    tmp_hash_table->insert(iter);
-                                }
-                            }
-                            ++iter;
-                        }
-                        arg.hash_table = std::move(tmp_hash_table);
-                    } else if (is_intersect) {
-                        DCHECK_EQ(valid_element_in_hash_tbl, arg.hash_table->size());
-                        // Reset null key's visited flag separately
-                        using NullMappedType =
-                                std::decay_t<decltype(arg.hash_table->template get_null_key_data<
-                                                      RowRefWithFlag>())>;
-                        if constexpr (std::is_same_v<NullMappedType, RowRefWithFlag>) {
-                            if (arg.hash_table->has_null_key_data()) {
-                                arg.hash_table->template get_null_key_data<RowRefWithFlag>()
-                                        .visited = false;
-                            }
-                        }
-                        while (iter != arg.end) {
-                            auto& mapped = iter.get_second();
-                            auto* it = &mapped;
-                            it->visited = false;
-                            ++iter;
-                        }
-                    }
-
-                    arg.inited_iterator = false;
-                } else {
-                    LOG(WARNING) << "Uninited hash table in Set Probe Sink Operator";
+    const auto& state = *local_state._shared_state;
+    const auto remaining = cast_set<size_t>(state.valid_element_in_hash_tbl);
+    auto refresh = [remaining]<typename Context>(Context& context) {
+        using Table = typename Context::TableType;
+        auto& table = context.table();
+        // INTERSECT removes every miss. EXCEPT can keep its marks until fewer
+        // than a quarter of the rows remain.
+        constexpr double shrink_ratio = 0.25;
+        const bool shrink = is_intersect ? remaining < table.size()
+                                         : static_cast<double>(remaining) <
+                                                   static_cast<double>(table.size()) * shrink_ratio;
+        if (shrink) {
+            context.replace_table(shrink_set_table<is_intersect>(table, remaining));
+        } else if constexpr (is_intersect) {
+            DCHECK_EQ(remaining, table.size());
+            if constexpr (stores_null_key<Table>) {
+                if (table.has_null_key_data()) {
+                    table.template get_null_key_data<RowRefWithFlag>().visited = false;
                 }
-            },
-            hash_table_variants->method_variant);
+            }
+            for (auto& entry : table) {
+                entry.get_second().visited = false;
+            }
+        }
+    };
+    std::visit(Overload {[](std::monostate&) {
+                             LOG(WARNING) << "Uninited hash table in Set Probe Sink Operator";
+                         },
+                         std::move(refresh)},
+               state.hash_table_variants->context);
 }
 
 template class SetProbeSinkLocalState<true>;

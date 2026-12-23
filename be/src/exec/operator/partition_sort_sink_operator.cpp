@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include "common/status.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/hash_table/hash.h"
 #include "exec/operator/partition_sort_source_operator.h"
 #include "exprs/vexpr.h"
@@ -43,7 +44,6 @@ Status PartitionSortSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo
         RETURN_IF_ERROR(p._partition_expr_ctxs[i]->clone(state, _partition_expr_ctxs[i]));
     }
     _topn_phase = p._topn_phase;
-    _partition_exprs_num = p._partition_exprs_num;
     _hash_table_size_counter = ADD_COUNTER(custom_profile(), "HashTableSize", TUnit::UNIT);
     _serialize_key_arena_memory_usage = custom_profile()->AddHighWaterMarkCounter(
             "MemoryUsageSerializeKeyArena", TUnit::BYTES, "", 1);
@@ -64,8 +64,7 @@ Status PartitionSortSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo
     custom_profile()->add_info_string("PartitionTopNPhase", to_string(p._topn_phase));
     custom_profile()->add_info_string("PartitionTopNLimit",
                                       std::to_string(p._partition_inner_limit));
-    RETURN_IF_ERROR(_init_hash_method());
-    return Status::OK();
+    return init_hash_table_context(_partitioned_data.get(), get_data_types(_partition_expr_ctxs));
 }
 
 PartitionSortSinkOperatorX::PartitionSortSinkOperatorX(ObjectPool* pool, int operator_id,
@@ -75,7 +74,6 @@ PartitionSortSinkOperatorX::PartitionSortSinkOperatorX(ObjectPool* pool, int ope
           _pool(pool),
           _row_descriptor(descs, tnode.row_tuples),
           _limit(tnode.limit),
-          _partition_exprs_num(static_cast<int>(tnode.partition_sort_node.partition_exprs.size())),
           _topn_phase(tnode.partition_sort_node.ptopn_phase),
           _has_global_limit(tnode.partition_sort_node.has_global_limit),
           _top_n_algorithm(tnode.partition_sort_node.top_n_algorithm),
@@ -118,7 +116,7 @@ Status PartitionSortSinkOperatorX::sink_impl(RuntimeState* state, Block* input_b
     SCOPED_TIMER(local_state.exec_time_counter());
     if (current_rows > 0) {
         COUNTER_UPDATE(local_state.rows_input_counter(), (int64_t)input_block->rows());
-        if (UNLIKELY(_partition_exprs_num == 0)) {
+        if (UNLIKELY(local_state._partition_expr_ctxs.empty())) {
             if (UNLIKELY(local_state._value_places.empty())) {
                 local_state._value_places.push_back(_pool->add(new PartitionBlocks(
                         local_state._partition_sort_info, local_state._value_places.empty())));
@@ -185,49 +183,46 @@ Status PartitionSortSinkOperatorX::sink_impl(RuntimeState* state, Block* input_b
 
 Status PartitionSortSinkOperatorX::_split_block_by_partition(
         Block* input_block, PartitionSortSinkLocalState& local_state, bool eos) {
-    ColumnRawPtrs key_columns_raw_ptr(_partition_exprs_num);
-    Columns key_columns(_partition_exprs_num);
-    for (int i = 0; i < _partition_exprs_num; ++i) {
-        RETURN_IF_ERROR(_partition_expr_ctxs[i]->execute(input_block, key_columns[i]));
-        key_columns_raw_ptr[i] = key_columns[i].get();
+    const auto& exprs = local_state._partition_expr_ctxs;
+    Columns keys(exprs.size());
+    ColumnRawPtrs raw(exprs.size());
+    for (size_t i = 0; i < exprs.size(); ++i) {
+        RETURN_IF_ERROR(exprs[i]->execute(input_block, keys[i]));
+        // Fixed-width layouts read one physical value per input row.
+        keys[i] = keys[i]->convert_to_full_column_if_const();
+        raw[i] = keys[i].get();
     }
-    RETURN_IF_ERROR(_emplace_into_hash_table(key_columns_raw_ptr, input_block, local_state, eos));
-    return Status::OK();
+    const EqualityKeyColumns columns(raw);
+    return _emplace_into_hash_table(columns, input_block, local_state, eos);
 }
 
 size_t PartitionSortSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos) {
     auto& local_state = get_local_state(state);
     auto rows = state->batch_size();
-    size_t reserve_mem_size =
-            std::visit(Overload {[&](std::monostate&) -> size_t { return 0; },
-                                 [&](auto& agg_method) -> size_t {
-                                     return agg_method.hash_table->estimate_memory(rows);
-                                 }},
-                       local_state._partitioned_data->method_variant);
+    size_t reserve_mem_size = std::visit(Overload {[&](std::monostate&) -> size_t { return 0; },
+                                                   [&](auto& context) -> size_t {
+                                                       return context.table().estimate_memory(rows);
+                                                   }},
+                                         local_state._partitioned_data->context);
     reserve_mem_size += rows * sizeof(size_t); // hash values
     return reserve_mem_size;
 }
 
 Status PartitionSortSinkOperatorX::_emplace_into_hash_table(
-        const ColumnRawPtrs& key_columns, Block* input_block,
+        const EqualityKeyColumns& key_columns, Block* input_block,
         PartitionSortSinkLocalState& local_state, bool eos) {
     return std::visit(
             Overload {
                     [&](std::monostate& arg) -> Status {
                         return Status::InternalError("Unit hash table");
                     },
-                    [&](auto& agg_method) -> Status {
+                    [&](auto& context) -> Status {
                         SCOPED_TIMER(local_state._build_timer);
-                        using HashMethodType = std::decay_t<decltype(agg_method)>;
-                        using AggState = typename HashMethodType::State;
+                        const auto keys = context.prepare_keys(key_columns);
+                        const auto num_rows = keys.size();
 
-                        AggState state(key_columns);
-                        uint32_t num_rows = (uint32_t)input_block->rows();
-                        agg_method.init_serialized_keys(key_columns, num_rows);
-
-                        auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                            HashMethodType::try_presis_key(key, origin,
-                                                           *local_state._agg_arena_pool);
+                        auto creator = [&](const auto& ctor, auto key, auto&) {
+                            persist_key(key, *local_state._agg_arena_pool);
                             auto* aggregate_data = _pool->add(
                                     new PartitionBlocks(local_state._partition_sort_info,
                                                         local_state._value_places.empty()));
@@ -246,8 +241,8 @@ Status PartitionSortSinkOperatorX::_emplace_into_hash_table(
                         SCOPED_TIMER(local_state._emplace_key_timer);
                         int64_t row = num_rows;
                         for (row = row - 1; row >= 0 && !local_state._is_need_passthrough; --row) {
-                            auto& mapped = *agg_method.lazy_emplace(state, row, creator,
-                                                                    creator_for_null_key);
+                            auto& mapped = *keys.lazy_emplace(context.table(), row, creator,
+                                                              creator_for_null_key);
                             mapped->add_row_idx(row);
                             local_state._sorted_partition_input_rows++;
                             local_state._is_need_passthrough =
@@ -275,18 +270,10 @@ Status PartitionSortSinkOperatorX::_emplace_into_hash_table(
                         local_state._serialize_key_arena_memory_usage->set(
                                 (int64_t)local_state._agg_arena_pool->size());
                         COUNTER_SET(local_state._hash_table_memory_usage,
-                                    (int64_t)agg_method.hash_table->get_buffer_size_in_bytes());
+                                    (int64_t)context.table().get_buffer_size_in_bytes());
                         return Status::OK();
                     }},
-            local_state._partitioned_data->method_variant);
-}
-
-constexpr auto init_partition_hash_method = init_hash_method<PartitionedHashMapVariants>;
-
-Status PartitionSortSinkLocalState::_init_hash_method() {
-    RETURN_IF_ERROR(init_partition_hash_method(_partitioned_data.get(),
-                                               get_data_types(_partition_expr_ctxs), true));
-    return Status::OK();
+            local_state._partitioned_data->context);
 }
 
 // NOLINTBEGIN(readability-simplify-boolean-expr)

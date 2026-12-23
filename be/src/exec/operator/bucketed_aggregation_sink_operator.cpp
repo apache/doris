@@ -22,7 +22,8 @@
 #include <string>
 
 #include "common/status.h"
-#include "exec/common/hash_table/hash.h"
+#include "exec/common/aggregate_groups.h"
+#include "exec/common/grouping_keys.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
@@ -135,34 +136,11 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
         _bucket_agg_data[b] = inst.bucket_agg_data[b].get();
     }
 
-    // Initialize hash method for all bucket hash tables. Each bucket uses
-    // the same hash key type. We use per-instance _probe_expr_ctxs here (read-only
-    // for data types), which is safe since they were cloned above.
-    RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
-
-    return Status::OK();
-}
-
-Status BucketedAggSinkLocalState::_create_agg_status(AggregateDataPtr data) {
-    auto& shared_state = *Base::_shared_state;
-    for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-        try {
-            _aggregate_evaluators[i]->create(data + shared_state.offsets_of_aggregate_states[i]);
-        } catch (...) {
-            for (int j = 0; j < i; ++j) {
-                _aggregate_evaluators[j]->destroy(data +
-                                                  shared_state.offsets_of_aggregate_states[j]);
-            }
-            throw;
-        }
-    }
-    return Status::OK();
-}
-
-Status BucketedAggSinkLocalState::_destroy_agg_status(AggregateDataPtr data) {
-    auto& shared_state = *Base::_shared_state;
-    for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-        _aggregate_evaluators[i]->destroy(data + shared_state.offsets_of_aggregate_states[i]);
+    // A batch is prepared once and reused across all buckets. Every bucket
+    // must use the same layout and hash as the one that prepared the batch.
+    const auto key_types = get_data_types(_probe_expr_ctxs);
+    for (auto* bucket : _bucket_agg_data) {
+        RETURN_IF_ERROR(init_hash_table_context(bucket, key_types, GroupingHash::Default));
     }
     return Status::OK();
 }
@@ -175,24 +153,15 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
 
     auto& shared_state = *Base::_shared_state;
     auto& p = Base::_parent->template cast<BucketedAggSinkOperatorX>();
-    size_t key_size = _probe_expr_ctxs.size();
-    ColumnRawPtrs key_columns(key_size);
-
+    std::vector<int> slots;
     {
         SCOPED_TIMER(_expr_timer);
-        for (size_t i = 0; i < key_size; ++i) {
-            int result_column_id = -1;
-            RETURN_IF_ERROR(_probe_expr_ctxs[i]->execute(block, &result_column_id));
-            block->get_by_position(result_column_id).column =
-                    block->get_by_position(result_column_id)
-                            .column->convert_to_full_column_if_const();
-            auto mutable_column =
-                    IColumn::mutate(std::move(block->get_by_position(result_column_id).column));
-            mutable_column->replace_float_special_values();
-            block->get_by_position(result_column_id).column = std::move(mutable_column);
-            key_columns[i] = block->get_by_position(result_column_id).column.get();
-        }
+        RETURN_IF_ERROR(evaluate_grouping_exprs(*block, _probe_expr_ctxs, slots));
     }
+    const auto key_columns = [&] {
+        SCOPED_TIMER(_expr_timer);
+        return EqualityKeyColumns(*block, slots);
+    }();
 
     auto rows = (uint32_t)block->rows();
     // Inline COUNT updates mapped counters and never reads the places array.
@@ -200,7 +169,8 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
         _places.resize(rows);
     }
 
-    _emplace_into_hash_table(_places.data(), key_columns, rows);
+    _emplace_into_hash_table(key_columns);
+    COUNTER_UPDATE(_hash_table_input_counter, rows);
 
     if (!shared_state.use_simple_count) {
         for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
@@ -212,161 +182,81 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     return Status::OK();
 }
 
-void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
-                                                         ColumnRawPtrs& key_columns,
-                                                         uint32_t num_rows) {
-    auto& p = Base::_parent->template cast<BucketedAggSinkOperatorX>();
+void BucketedAggSinkLocalState::_emplace_into_hash_table(const EqualityKeyColumns& key_columns) {
+    const auto& shared = *Base::_shared_state;
+    const AggregateGroups groups {.arena = *_arena,
+                                  .evaluators = _aggregate_evaluators,
+                                  .offsets = shared.offsets_of_aggregate_states,
+                                  .state_size = shared.total_size_of_aggregate_states,
+                                  .alignment = shared.align_aggregate_states,
+                                  .container = nullptr,
+                                  .limit = nullptr};
 
-    // Use bucket 0's method to compute keys and hash values for all rows.
-    // All buckets use the same hash key type, so the hash function is identical.
-    std::visit(
-            Overload {[&](std::monostate& arg) -> void {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                      },
-                      [&](auto& agg_method) -> void {
-                          using HashMethodType = std::decay_t<decltype(agg_method)>;
-                          using AggState = typename HashMethodType::State;
-                          AggState state(key_columns);
-
-                          {
-                              SCOPED_TIMER(_hash_table_compute_timer);
-                              agg_method.init_serialized_keys(key_columns, num_rows);
-                          }
-
-                          const bool use_simple_count = Base::_shared_state->use_simple_count;
-
-                          auto creator = [this, &p, use_simple_count](const auto& ctor, auto& key,
-                                                                      auto& origin) {
-                              HashMethodType::try_presis_key_and_origin(key, origin, *_arena);
-                              if (use_simple_count) {
-                                  AggregateDataPtr mapped = nullptr;
-                                  ctor(key, mapped);
-                              } else {
-                                  auto mapped =
-                                          _arena->aligned_alloc(p._total_size_of_aggregate_states,
-                                                                p._align_aggregate_states);
-                                  auto st = _create_agg_status(mapped);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
-                                  ctor(key, mapped);
-                              }
-                          };
-
-                          auto creator_for_null_key = [this, &p, use_simple_count](auto& mapped) {
-                              if (use_simple_count) {
-                                  mapped = nullptr;
-                              } else {
-                                  mapped = _arena->aligned_alloc(p._total_size_of_aggregate_states,
-                                                                 p._align_aggregate_states);
-                                  auto st = _create_agg_status(mapped);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
-                              }
-                          };
-
-                          {
-                              SCOPED_TIMER(_hash_table_emplace_timer);
-
-                              // A single bucket can consume the whole batch without scattering.
-                              if (_num_buckets == 1) {
-                                  lazy_emplace_batch(agg_method, state, num_rows, creator,
-                                                     creator_for_null_key,
-                                                     [&](uint32_t row, auto& mapped) {
-                                                         if (use_simple_count) {
-                                                             ++reinterpret_cast<UInt64&>(mapped);
-                                                         } else {
-                                                             places[row] = mapped;
-                                                         }
-                                                     });
-                                  COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                                  return;
-                              }
-
-                              // Phase 1: Group rows by bucket to turn random scatter into sequential batches.
-                              {
-                                  SCOPED_TIMER(_partition_timer);
-                                  for (int b = 0; b < _num_buckets; ++b) {
-                                      _bucket_row_indices[b].clear();
-                                  }
-                                  for (uint32_t i = 0; i < num_rows; ++i) {
-                                      int bucket =
-                                              static_cast<int>(BucketedAggSharedState::bucket_index(
-                                                      agg_method.hash_values[i], _num_buckets));
-                                      _bucket_row_indices[bucket].push_back(i);
-                                  }
-                              }
-
-                              // Phase 2: Process each bucket's rows as a batch for cache locality and prefetch.
-                              for (int b = 0; b < _num_buckets; ++b) {
-                                  auto& indices = _bucket_row_indices[b];
-                                  if (indices.empty()) {
-                                      continue;
-                                  }
-
-                                  auto& bucket_method = std::get<HashMethodType>(
-                                          _bucket_agg_data[b]->method_variant);
-                                  auto& bucket_ht = *bucket_method.hash_table;
-
-                                  for (size_t j = 0; j < indices.size(); ++j) {
-                                      if (j + HASH_MAP_PREFETCH_DIST < indices.size()) {
-                                          uint32_t prefetch_row =
-                                                  indices[j + HASH_MAP_PREFETCH_DIST];
-                                          bucket_ht.template prefetch<false>(
-                                                  agg_method.keys[prefetch_row],
-                                                  agg_method.hash_values[prefetch_row]);
-                                      }
-                                      uint32_t row = indices[j];
-                                      auto* mapped = state.lazy_emplace_key(
-                                              bucket_ht, row, agg_method.keys[row],
-                                              agg_method.hash_values[row], creator,
-                                              creator_for_null_key);
-                                      if (use_simple_count) {
-                                          ++reinterpret_cast<UInt64&>(*mapped);
-                                      } else {
-                                          places[row] = *mapped;
-                                      }
-                                  }
-                              }
-                          }
-
-                          COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                      }},
-            _bucket_agg_data[0]->method_variant);
+    // All buckets have the same key representation and hash. Compute them once.
+    std::visit(Overload {[](std::monostate&) {
+                             throw Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
+                         },
+                         [&](auto& context) {
+                             using Context = std::decay_t<decltype(context)>;
+                             auto keys = [&] {
+                                 SCOPED_TIMER(_hash_table_compute_timer);
+                                 return context.prepare_keys(key_columns);
+                             }();
+                             auto process = [&](uint32_t row, auto insert) {
+                                 if (shared.use_simple_count) {
+                                     update_inline_count(insert, *_arena, 1);
+                                 } else {
+                                     _places[row] = groups.get_or_create<typename Context::Key>(
+                                             key_columns, row, insert);
+                                 }
+                             };
+                             SCOPED_TIMER(_hash_table_emplace_timer);
+                             if (_num_buckets == 1) {
+                                 keys.for_each_key(context.table(), process);
+                                 return;
+                             }
+                             {
+                                 SCOPED_TIMER(_partition_timer);
+                                 for (int b = 0; b < _num_buckets; ++b) {
+                                     _bucket_row_indices[b].clear();
+                                 }
+                                 for (uint32_t row = 0; row < keys.size(); ++row) {
+                                     auto bucket = BucketedAggSharedState::bucket_index(
+                                             keys.hash_at(row), _num_buckets);
+                                     _bucket_row_indices[bucket].push_back(row);
+                                 }
+                             }
+                             for (int b = 0; b < _num_buckets; ++b) {
+                                 if (!_bucket_row_indices[b].empty()) {
+                                     auto& bucket = std::get<Context>(_bucket_agg_data[b]->context);
+                                     keys.for_each_key(bucket.table(), _bucket_row_indices[b],
+                                                       process);
+                                 }
+                             }
+                         }},
+               _bucket_agg_data[0]->context);
 }
 
 size_t BucketedAggSinkLocalState::_get_hash_table_size() const {
     size_t total = 0;
     for (int b = 0; b < _num_buckets; ++b) {
-        total += std::visit(Overload {[&](std::monostate& arg) -> size_t { return 0; },
-                                      [&](auto& agg_method) -> size_t {
-                                          return agg_method.hash_table->size();
-                                      }},
-                            _bucket_agg_data[b]->method_variant);
+        total += std::visit(
+                Overload {[&](std::monostate& arg) -> size_t { return 0; },
+                          [&](auto& context) -> size_t { return context.table().size(); }},
+                _bucket_agg_data[b]->context);
     }
     return total;
-}
-
-Status BucketedAggSinkLocalState::_init_hash_method(const VExprContextSPtrs& probe_exprs) {
-    // Initialize all bucket hash tables with the same hash key type.
-    auto data_types = get_data_types(probe_exprs);
-    for (int b = 0; b < _num_buckets; ++b) {
-        RETURN_IF_ERROR(init_hash_method<BucketedAggDataVariants>(_bucket_agg_data[b], data_types,
-                                                                  true /* is_first_phase */));
-    }
-    return Status::OK();
 }
 
 void BucketedAggSinkLocalState::_update_memusage() {
     int64_t hash_table_memory_usage = 0;
     for (int b = 0; b < _num_buckets; ++b) {
         std::visit(Overload {[&](std::monostate& arg) -> void {},
-                             [&](auto& agg_method) -> void {
+                             [&](auto& context) -> void {
                                  hash_table_memory_usage +=
-                                         agg_method.hash_table->get_buffer_size_in_bytes();
+                                         context.table().get_buffer_size_in_bytes();
                              }},
-                   _bucket_agg_data[b]->method_variant);
+                   _bucket_agg_data[b]->context);
     }
     int64_t arena_memory_usage = _arena->size();
 
@@ -382,12 +272,12 @@ size_t BucketedAggSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool
     for (int b = 0; b < _num_buckets; ++b) {
         size_to_reserve += std::visit(
                 Overload {[&](std::monostate& arg) -> size_t { return 0; },
-                          [&](auto& agg_method) -> size_t {
+                          [&](auto& context) -> size_t {
                               auto per_bucket_rows = std::max<size_t>(
                                       1, state->batch_size() / std::max(1, _num_buckets / 2));
-                              return agg_method.hash_table->estimate_memory(per_bucket_rows);
+                              return context.table().estimate_memory(per_bucket_rows);
                           }},
-                _bucket_agg_data[b]->method_variant);
+                _bucket_agg_data[b]->context);
     }
     size_to_reserve += _memory_usage_last_executing;
     return size_to_reserve;

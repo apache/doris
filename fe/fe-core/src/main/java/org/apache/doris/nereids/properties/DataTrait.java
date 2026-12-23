@@ -20,6 +20,7 @@ package org.apache.doris.nereids.properties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.ImmutableEqualSet;
 
 import com.google.common.collect.ImmutableMap;
@@ -326,7 +327,13 @@ public class DataTrait {
                 }
             }
             for (Slot equal : equalSet) {
-                uniformSet.add(equal, expr);
+                // Equality gives one distinct value, but a join to zero still admits both signs.
+                // Keep each slot's own literal when the other one cannot be substituted.
+                if (expr != null && ExpressionUtils.canInferSlotValue(equal, expr)) {
+                    uniformSet.add(equal, expr);
+                } else {
+                    uniformSet.add(equal);
+                }
             }
         }
 

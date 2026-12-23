@@ -19,6 +19,8 @@
 
 #include <gen_cpp/PlanNodes_types.h>
 
+#include <utility>
+
 #include "common/cast_set.h"
 #include "common/status.h"
 #include "core/column/column_const.h"
@@ -111,14 +113,16 @@ void ProcessHashTableProbe<JoinOpType>::build_side_output_column(MutableColumns&
         return;
     }
 
-    if (!build_index_has_zero && _build_column_has_null.empty()) {
-        _build_column_has_null.resize(_right_output_slot_flags.size());
-        for (int i = 0; i < _right_col_len; i++) {
+    if (!build_index_has_zero && _can_skip_build_null_map.empty()) {
+        _can_skip_build_null_map.resize(_right_output_slot_flags.size());
+        for (size_t i = 0; i < _right_col_len; ++i) {
+            if (!_right_output_slot_flags[i]) {
+                continue;
+            }
             const auto& column = *_build_block->safe_get_by_position(i).column;
-            _build_column_has_null[i] = false;
-            if (_right_output_slot_flags[i] && is_column_nullable(column)) {
+            if (is_column_nullable(column)) {
                 const auto& nullable = assert_cast<const ColumnNullable&>(column);
-                _build_column_has_null[i] = !simd::contain_one(
+                _can_skip_build_null_map[i] = !simd::contain_one(
                         nullable.get_null_map_data().data() + 1, nullable.size() - 1);
             }
         }
@@ -126,23 +130,23 @@ void ProcessHashTableProbe<JoinOpType>::build_side_output_column(MutableColumns&
 
     // For ASOF JOIN optimized path, skip lazy materialization check since we already found best match
     constexpr bool is_asof_join = is_asof_join_op_v<JoinOpType>;
-    for (int i = 0; i < _right_col_len && i + _right_col_idx < mcol.size(); i++) {
-        const auto& column = *_build_block->safe_get_by_position(i).column;
-        bool should_output = _right_output_slot_flags[i] &&
-                             (is_asof_join || !_parent_operator->is_lazy_materialized_column(
-                                                      i + (int)_right_col_idx));
+    for (size_t i = 0; i < _right_col_len && i + _right_col_idx < mcol.size(); ++i) {
+        const auto output_idx = i + _right_col_idx;
+        const bool should_output = _right_output_slot_flags[i] &&
+                                   (is_asof_join || !_parent_operator->is_lazy_materialized_column(
+                                                            cast_set<int>(output_idx)));
         if (should_output) {
-            if (!build_index_has_zero && _build_column_has_null[i]) {
-                assert_cast<ColumnNullable*>(mcol[i + _right_col_idx].get())
+            const auto& column = *_build_block->safe_get_by_position(i).column;
+            if (!build_index_has_zero && _can_skip_build_null_map[i]) {
+                assert_cast<ColumnNullable*>(mcol[output_idx].get())
                         ->insert_indices_from_not_has_null(column, _build_indexs.get_data().data(),
                                                            _build_indexs.get_data().data() + size);
             } else {
-                mcol[i + _right_col_idx]->insert_indices_from(
-                        column, _build_indexs.get_data().data(),
-                        _build_indexs.get_data().data() + size);
+                mcol[output_idx]->insert_indices_from(column, _build_indexs.get_data().data(),
+                                                      _build_indexs.get_data().data() + size);
             }
-        } else if (i + _right_col_idx != _parent->_mark_column_id) {
-            mock_column_size(mcol[i + _right_col_idx], size);
+        } else if (output_idx != _parent->_mark_column_id) {
+            mock_column_size(mcol[output_idx], size);
         }
     }
     if (_parent->_mark_column_id != -1) {
@@ -211,8 +215,9 @@ void ProcessHashTableProbe<JoinOpType>::probe_side_output_column(MutableColumns&
 
 template <TJoinOp::type JoinOpType>
 template <typename HashTableType>
-typename HashTableType::State ProcessHashTableProbe<JoinOpType>::_init_probe_side(
-        HashTableType& hash_table_ctx, uint32_t probe_rows, const uint8_t* null_map) {
+void ProcessHashTableProbe<JoinOpType>::_init_probe_side(HashTableType& hash_table_ctx,
+                                                         uint32_t probe_rows,
+                                                         const uint8_t* null_map) {
     // may over batch size 1 for some outer join case
     _probe_indexs.resize(_batch_size + 1);
     _build_indexs.resize(_batch_size + 1);
@@ -224,30 +229,18 @@ typename HashTableType::State ProcessHashTableProbe<JoinOpType>::_init_probe_sid
 
     if (!_parent->_ready_probe) {
         _parent->_ready_probe = true;
-        hash_table_ctx.arena.clear();
-        // A retained NULL bucket compares key payloads. Keep the normalized probe key alive
-        // across pulls, since the input may also be an output column (e.g. NULLIF(a, 1)).
-        // String keys already produce an empty StringRef for NULL during serialization.
-        if (_parent->_probe_columns.size() == 1 && null_map &&
-            hash_table_ctx.hash_table->keep_null_key() &&
-            !_parent->_probe_columns[0]->is_column_string() &&
-            simd::contain_one(null_map, probe_rows)) {
-            const auto* key = _parent->_probe_columns[0];
-            auto normalized = IColumn::mutate(key->get_ptr());
-            normalized->replace_column_null_data(null_map);
-            _parent->_key_columns_holder.emplace_back(std::move(normalized));
-            _parent->_probe_columns[0] = _parent->_key_columns_holder.back().get();
-        }
-
-        hash_table_ctx.init_serialized_keys(_parent->_probe_columns, probe_rows, null_map, true,
-                                            false, hash_table_ctx.hash_table->get_bucket_size());
-        hash_table_ctx.hash_table->pre_build_idxs(hash_table_ctx.bucket_nums);
-        int64_t arena_memory_usage = hash_table_ctx.serialized_keys_size(false);
+        const auto columns = EqualityKeyColumns::for_join(
+                _parent->_probe_columns,
+                hash_table_ctx.table().keep_null_key() ? null_map : nullptr);
+        const auto key_bytes =
+                hash_table_ctx.prepare_join_keys(JoinSide::Probe, columns, probe_rows, null_map,
+                                                 hash_table_ctx.table().get_bucket_size());
+        _parent->estimate_memory_usage() += columns.copied_bytes();
+        hash_table_ctx.table().pre_build_idxs(hash_table_ctx.bucket_nums);
+        const auto arena_memory_usage = static_cast<int64_t>(key_bytes);
         COUNTER_SET(_parent->_probe_arena_memory_usage, arena_memory_usage);
         COUNTER_UPDATE(_parent->_memory_used_counter, arena_memory_usage);
     }
-
-    return typename HashTableType::State(_parent->_probe_columns);
 }
 
 // ASOF JOIN optimized: two-phase probe with prefetch and compile-time dispatch.
@@ -316,8 +309,8 @@ Status ProcessHashTableProbe<JoinOpType>::
                 typename std::remove_reference_t<decltype(asof_groups)>::value_type::int_type;
         const auto& probe_data = typed_probe_col->get_data();
 
-        const auto& next_arr = hash_table_ctx.hash_table->get_next();
-        const auto* build_keys = hash_table_ctx.hash_table->get_build_keys();
+        const auto& next_arr = hash_table_ctx.table().get_next();
+        const auto* build_keys = hash_table_ctx.table().get_build_keys();
         const auto* bucket_row_to_group = shared_state->asof_build_row_to_bucket.data();
 
         // Determine the batch range: [probe_index, batch_end)
@@ -375,7 +368,7 @@ Status ProcessHashTableProbe<JoinOpType>::
                 uint32_t match = 0;
                 while (row != 0) {
                     DCHECK(row < next_arr.size());
-                    if (build_keys[row] == hash_table_ctx.keys[pi]) {
+                    if (build_keys[row] == hash_table_ctx.join_keys[pi]) {
                         match = row;
                         break;
                     }
@@ -554,16 +547,16 @@ Status ProcessHashTableProbe<JoinOpType>::process(HashTableType& hash_table_ctx,
                 return Status::InternalError(
                         "null_map is nullptr or null_map[probe_index] is false");
             }
-            current_offset = _process_probe_null_key(probe_index);
+            current_offset = _process_probe_null_key(probe_index, hash_table_ctx.table().size());
             if (!_build_index_for_null_probe_key) {
                 probe_index++;
                 build_index = 0;
             }
         } else {
             auto [new_probe_idx, new_build_idx, new_current_offset, picking_null_keys] =
-                    hash_table_ctx.hash_table->find_null_aware_with_other_conjuncts(
-                            hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(), probe_index,
-                            build_index, probe_rows, _probe_indexs.get_data().data(),
+                    hash_table_ctx.table().find_null_aware_with_other_conjuncts(
+                            hash_table_ctx.join_keys, hash_table_ctx.bucket_nums.data(),
+                            probe_index, build_index, probe_rows, _probe_indexs.get_data().data(),
                             _build_indexs.get_data().data(), _null_flags.data(), _picking_null_keys,
                             null_map);
             probe_index = new_probe_idx;
@@ -574,7 +567,8 @@ Status ProcessHashTableProbe<JoinOpType>::process(HashTableType& hash_table_ctx,
             if (probe_index < probe_rows && null_map && null_map[probe_index]) {
                 _build_index_for_null_probe_key = 1;
                 if (current_offset == 0) {
-                    current_offset = _process_probe_null_key(probe_index);
+                    current_offset =
+                            _process_probe_null_key(probe_index, hash_table_ctx.table().size());
                     if (!_build_index_for_null_probe_key) {
                         probe_index++;
                         build_index = 0;
@@ -585,8 +579,8 @@ Status ProcessHashTableProbe<JoinOpType>::process(HashTableType& hash_table_ctx,
     } else {
         SCOPED_TIMER(_search_hashtable_timer);
         auto [new_probe_idx, new_build_idx, new_current_offset] =
-                hash_table_ctx.hash_table->template find_batch<JoinOpType>(
-                        hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(), probe_index,
+                hash_table_ctx.table().template find_batch<JoinOpType>(
+                        hash_table_ctx.join_keys, hash_table_ctx.bucket_nums.data(), probe_index,
                         build_index, cast_set<int32_t>(probe_rows), _probe_indexs.get_data().data(),
                         _probe_visited, _build_indexs.get_data().data(), null_map,
                         _have_other_join_conjunct, is_mark_join,
@@ -620,38 +614,40 @@ Status ProcessHashTableProbe<JoinOpType>::process(HashTableType& hash_table_ctx,
         bool ignore_null_map =
                 (JoinOpType == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
                  JoinOpType == TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) &&
-                hash_table_ctx.hash_table
-                        ->empty_build_side(); // empty build side will return false to instead null
+                hash_table_ctx.table()
+                        .empty_build_side(); // empty build side will return false to instead null
 
         if constexpr (JoinOpType == TJoinOp::RIGHT_SEMI_JOIN ||
                       JoinOpType == TJoinOp::RIGHT_ANTI_JOIN) {
             if (mark_join_flags.empty()) {
-                mark_join_flags.resize(hash_table_ctx.hash_table->size(), 0);
+                mark_join_flags.resize(hash_table_ctx.table().size(), 0);
             }
         }
 
         return do_mark_join_conjuncts(output_block, ignore_null_map ? nullptr : null_map);
     } else if (_have_other_join_conjunct) {
-        return do_other_join_conjuncts(output_block, hash_table_ctx.hash_table->get_visited());
+        return do_other_join_conjuncts(output_block, hash_table_ctx.table().get_visited());
     }
 
     return Status::OK();
 }
 
 template <TJoinOp::type JoinOpType>
-uint32_t ProcessHashTableProbe<JoinOpType>::_process_probe_null_key(uint32_t probe_index) {
-    const auto rows = _build_block->rows();
-
-    DCHECK_LT(_build_index_for_null_probe_key, rows);
+uint32_t ProcessHashTableProbe<JoinOpType>::_process_probe_null_key(uint32_t probe_index,
+                                                                    size_t build_rows) {
+    // The table retains one index per build row, including the sentinel. The build block
+    // can already have released its first column, so its rows() is no longer reliable.
+    DCHECK_LE(_build_index_for_null_probe_key, build_rows);
     DCHECK_LT(0, _build_index_for_null_probe_key);
     uint32_t matched_cnt = 0;
-    for (; _build_index_for_null_probe_key < rows && matched_cnt < _batch_size; ++matched_cnt) {
+    for (; _build_index_for_null_probe_key < build_rows && std::cmp_less(matched_cnt, _batch_size);
+         ++matched_cnt) {
         _probe_indexs.get_element(matched_cnt) = probe_index;
         _build_indexs.get_element(matched_cnt) = _build_index_for_null_probe_key++;
         _null_flags[matched_cnt] = 1;
     }
 
-    if (_build_index_for_null_probe_key == rows) {
+    if (_build_index_for_null_probe_key == build_rows) {
         _build_index_for_null_probe_key = 0;
         _probe_indexs.get_element(matched_cnt) = probe_index;
         _build_indexs.get_element(matched_cnt) = 0;
@@ -708,8 +704,11 @@ Status ProcessHashTableProbe<JoinOpType>::finalize_block_with_filter(Block* outp
             output_block->get_by_position(output_column_id).column = std::move(dst);
         }
     };
-    do_lazy_materialize(_right_output_slot_flags, _build_indexs, (int)_right_col_idx,
-                        _build_block.get(), false);
+    // A left semi or anti join drops its build columns after evaluating the extra predicates.
+    if (column_to_keep > _right_col_idx) {
+        do_lazy_materialize(_right_output_slot_flags, _build_indexs, (int)_right_col_idx,
+                            _build_block.get(), false);
+    }
     // Probe-side indices are incremental, so check whether they form a contiguous range.
     do_lazy_materialize(_left_output_slot_flags, _probe_indexs, 0, &_parent->_probe_block, true);
     return Status::OK();
@@ -1030,11 +1029,11 @@ Status ProcessHashTableProbe<
     if (is_mark_join) {
         std::unique_ptr<ColumnFilterHelper> mark_column =
                 std::make_unique<ColumnFilterHelper>(*mcol[mcol.size() - 1]);
-        *eos = hash_table_ctx.hash_table->template iterate_map<JoinOpType, true>(_build_indexs,
-                                                                                 mark_column.get());
+        *eos = hash_table_ctx.table().template iterate_map<JoinOpType, true>(_build_indexs,
+                                                                             mark_column.get());
     } else {
-        *eos = hash_table_ctx.hash_table->template iterate_map<JoinOpType, false>(_build_indexs,
-                                                                                  nullptr);
+        *eos = hash_table_ctx.table().template iterate_map<JoinOpType, false>(_build_indexs,
+                                                                              nullptr);
     }
 
     auto block_size = _build_indexs.size();
@@ -1061,7 +1060,7 @@ Status ProcessHashTableProbe<
                       JoinOpType == TJoinOp::RIGHT_SEMI_JOIN) {
             if (is_mark_join) {
                 if (mark_join_flags.empty()) {
-                    mark_join_flags.resize(hash_table_ctx.hash_table->size(), 0);
+                    mark_join_flags.resize(hash_table_ctx.table().size(), 0);
                 }
 
                 // mark column is nullable
@@ -1100,51 +1099,41 @@ Status ProcessHashTableProbe<
     return Status::OK();
 }
 
-template <typename T>
-struct ExtractType;
+#define INSTANTIATION(JoinOpType, Context)                                                  \
+    template Status ProcessHashTableProbe<JoinOpType>::process<Context>(                    \
+            Context & hash_table_ctx, const uint8_t* null_map, MutableBlock& mutable_block, \
+            Block* output_block, uint32_t probe_rows, bool is_mark_join);                   \
+    template void ProcessHashTableProbe<JoinOpType>::process_direct_return<Context>(        \
+            Context & hash_table_ctx, MutableBlock & mutable_block, Block * output_block,   \
+            uint32_t probe_rows);                                                           \
+    template Status ProcessHashTableProbe<JoinOpType>::finish_probing<Context>(             \
+            Context & hash_table_ctx, MutableBlock & mutable_block, Block * output_block,   \
+            bool* eos, bool is_mark_join);
 
-template <typename T, typename U>
-struct ExtractType<T(U)> {
-    using Type = U;
-};
-
-#define INSTANTIATION(JoinOpType, T)                                                               \
-    template Status ProcessHashTableProbe<JoinOpType>::process<ExtractType<void(T)>::Type>(        \
-            ExtractType<void(T)>::Type & hash_table_ctx, const uint8_t* null_map,                  \
-            MutableBlock& mutable_block, Block* output_block, uint32_t probe_rows,                 \
-            bool is_mark_join);                                                                    \
-    template void                                                                                  \
-    ProcessHashTableProbe<JoinOpType>::process_direct_return<ExtractType<void(T)>::Type>(          \
-            ExtractType<void(T)>::Type & hash_table_ctx, MutableBlock & mutable_block,             \
-            Block * output_block, uint32_t probe_rows);                                            \
-    template Status ProcessHashTableProbe<JoinOpType>::finish_probing<ExtractType<void(T)>::Type>( \
-            ExtractType<void(T)>::Type & hash_table_ctx, MutableBlock & mutable_block,             \
-            Block * output_block, bool* eos, bool is_mark_join);
-
-#define INSTANTIATION_FOR(JoinOpType)                                        \
-    template struct ProcessHashTableProbe<JoinOpType>;                       \
-                                                                             \
-    INSTANTIATION(JoinOpType, (SerializedHashTableContext));                 \
-    INSTANTIATION(JoinOpType, (DirectPrimaryTypeHashTableContext<UInt8>));   \
-    INSTANTIATION(JoinOpType, (DirectPrimaryTypeHashTableContext<UInt16>));  \
-    INSTANTIATION(JoinOpType, (DirectPrimaryTypeHashTableContext<UInt32>));  \
-    INSTANTIATION(JoinOpType, (DirectPrimaryTypeHashTableContext<UInt64>));  \
-    INSTANTIATION(JoinOpType, (DirectPrimaryTypeHashTableContext<UInt128>)); \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt8>));         \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt16>));        \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt32>));        \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt64>));        \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt128>));       \
-    INSTANTIATION(JoinOpType, (PrimaryTypeHashTableContext<UInt256>));       \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt64>));           \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt72>));           \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt96>));           \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt104>));          \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt128>));          \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt136>));          \
-    INSTANTIATION(JoinOpType, (FixedKeyHashTableContext<UInt256>));          \
-    INSTANTIATION(JoinOpType, (MethodOneString));                            \
-    INSTANTIATION(JoinOpType, (PackedStringJoinContext<UInt32>));            \
-    INSTANTIATION(JoinOpType, (PackedStringJoinContext<UInt64>));            \
-    INSTANTIATION(JoinOpType, (PackedStringJoinContext<UInt128>));
+#define INSTANTIATION_FOR(JoinOpType)                           \
+    template struct ProcessHashTableProbe<JoinOpType>;          \
+                                                                \
+    INSTANTIATION(JoinOpType, SerializedJoinContext);           \
+    INSTANTIATION(JoinOpType, DirectJoinContext<UInt8>);        \
+    INSTANTIATION(JoinOpType, DirectJoinContext<UInt16>);       \
+    INSTANTIATION(JoinOpType, DirectJoinContext<UInt32>);       \
+    INSTANTIATION(JoinOpType, DirectJoinContext<UInt64>);       \
+    INSTANTIATION(JoinOpType, DirectJoinContext<UInt128>);      \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt8>);   \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt16>);  \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt32>);  \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt64>);  \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt128>); \
+    INSTANTIATION(JoinOpType, SingleFixedJoinContext<UInt256>); \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt64>);       \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt72>);       \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt96>);       \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt104>);      \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt128>);      \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt136>);      \
+    INSTANTIATION(JoinOpType, PackedJoinContext<UInt256>);      \
+    INSTANTIATION(JoinOpType, StringJoinContext);               \
+    INSTANTIATION(JoinOpType, PackedStringJoinContext<UInt32>); \
+    INSTANTIATION(JoinOpType, PackedStringJoinContext<UInt64>); \
+    INSTANTIATION(JoinOpType, PackedStringJoinContext<UInt128>);
 } // namespace doris

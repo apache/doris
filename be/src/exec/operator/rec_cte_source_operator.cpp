@@ -44,8 +44,8 @@ Status RecCTESourceLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     auto& p = _parent->cast<Parent>();
     if (!_parent->cast<RecCTESourceOperatorX>()._is_union_all) {
         _shared_state->agg_data = std::make_unique<DistinctDataVariants>();
-        RETURN_IF_ERROR(init_hash_method<DistinctDataVariants>(_shared_state->agg_data.get(),
-                                                               p._hash_table_key_types, false));
+        RETURN_IF_ERROR(init_hash_table_context(_shared_state->agg_data.get(),
+                                                p._hash_table_key_types, GroupingHash::Mixed));
     }
 
     _shared_state->hash_table_compute_timer =

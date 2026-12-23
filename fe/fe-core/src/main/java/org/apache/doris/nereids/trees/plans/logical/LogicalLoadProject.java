@@ -287,21 +287,6 @@ public class LogicalLoadProject<CHILD_TYPE extends Plan> extends LogicalUnary<CH
     }
 
     @Override
-    public void computeFd(DataTrait.Builder builder) {
-        builder.addFuncDepsDG(child().getLogicalProperties().getTrait());
-        for (NamedExpression expr : getProjects()) {
-            if (!(expr instanceof Alias)) {
-                continue;
-            }
-            // a+random(1,10) should continue, otherwise the a(determinant), a+random(1,10) (dependency) will be added.
-            if (expr.containsVolatileExpression()) {
-                continue;
-            }
-            builder.addDeps(expr.getInputSlots(), ImmutableSet.of(expr.toSlot()));
-        }
-    }
-
-    @Override
     public boolean canProcessProject(List<NamedExpression> parentProjects) {
         return false;
     }

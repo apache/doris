@@ -335,7 +335,7 @@ public:
         return ret;
     }
 
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 };
 
 // For example, DataType may not correspond to a type and const,

@@ -831,9 +831,13 @@ size_t ColumnMap::get_max_row_byte_size() const {
     return sizeof(size_t) + max_size;
 }
 
-void ColumnMap::replace_float_special_values() {
-    keys_column->replace_float_special_values();
-    values_column->replace_float_special_values();
+ColumnPtr ColumnMap::as_equality_key_column(size_t* copied_bytes) const {
+    auto keys = keys_column->as_equality_key_column(copied_bytes);
+    auto values = values_column->as_equality_key_column(copied_bytes);
+    if (keys.get() == keys_column.get() && values.get() == values_column.get()) {
+        return get_ptr();
+    }
+    return ColumnMap::create(keys, values, get_offsets_ptr());
 }
 
 } // namespace doris

@@ -25,6 +25,8 @@
 #include <glog/logging.h>
 #include <pdqsort.h>
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <ostream>
 #include <string>
@@ -179,8 +181,9 @@ void ColumnVector<T>::compare_internal(size_t rhs_row_id, const IColumn& rhs,
     while (begin < sz) {
         size_t end = simd::find_one(cmp_res, begin + 1);
         for (size_t row_id = begin; row_id < end; row_id++) {
-            auto value_a = data[row_id];
-            int res = value_a > cmp_base ? 1 : (value_a < cmp_base ? -1 : 0);
+            // Use the heap's order: a NaN and a number must not tie and fall
+            // through to the next sort key.
+            int res = Compare::compare(data[row_id], cmp_base);
             cmp_res[row_id] = (res != 0);
             filter[row_id] = (res * direction < 0);
         }
@@ -239,7 +242,9 @@ uint32_t ColumnVector<T>::_crc32c_hash_value(uint32_t hash, const value_type& va
 
 template <PrimitiveType T>
 uint32_t ColumnVector<T>::_crc32c_hash(uint32_t hash, size_t idx) const {
-    return _crc32c_hash_value(hash, data[idx]);
+    // A STRUCT hashes its fields in batches, whereas ARRAY and MAP use the range path.
+    // Both paths must route equal keys such as STRUCT(-0.0) and STRUCT(+0.0) together.
+    return _crc32c_hash_value(hash, _equality_key_value(idx));
 }
 
 template <PrimitiveType T>
@@ -554,13 +559,27 @@ void ColumnVector<T>::replace_column_null_data(const uint8_t* __restrict null_ma
 }
 
 template <PrimitiveType T>
-void ColumnVector<T>::replace_float_special_values() {
+ColumnPtr ColumnVector<T>::as_equality_key_column(size_t* copied_bytes) const {
     if constexpr (is_float_or_double(T)) {
-        auto s = size();
-        for (size_t i = 0; i < s; ++i) {
-            NormalizeFloat(data[i]);
+        for (size_t i = 0; i < data.size(); ++i) {
+            const auto value = _equality_key_value(i);
+            // Numeric equality misses the sign bit of zero and rejects canonical NaNs.
+            if (std::memcmp(&value, &data[i], sizeof(value)) == 0) {
+                continue;
+            }
+            auto result = Self::create(data.size());
+            if (copied_bytes) {
+                *copied_bytes += result->allocated_bytes();
+            }
+            std::copy_n(data.begin(), i, result->data.begin());
+            result->data[i] = value;
+            for (size_t j = i + 1; j < data.size(); ++j) {
+                result->data[j] = _equality_key_value(j);
+            }
+            return result;
         }
     }
+    return this->get_ptr();
 }
 
 /// Explicit template instantiations - to avoid code bloat in headers.

@@ -27,11 +27,11 @@ ALWAYS_INLINE inline void* lookup_result_get_mapped(void*) {
     return nullptr;
 }
 
-template <typename Key, typename HashMethod = DefaultHash<Key>>
+template <typename Key, typename Hasher = DefaultHash<Key>>
 class PHHashSet : private boost::noncopyable {
 public:
     using Self = PHHashSet;
-    using Hash = HashMethod;
+    using Hash = Hasher;
     using HashSetImpl = doris::flat_hash_set<Key, Hash>;
 
     using key_type = Key;

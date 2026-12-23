@@ -21,6 +21,7 @@
 #include <sys/types.h>
 
 #include <boost/iterator/iterator_facade.hpp>
+#include <cmath>
 #include <memory>
 #include <ostream>
 #include <utility>
@@ -38,6 +39,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/primitive_type.h"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/hash_table/hash.h"
@@ -59,9 +61,8 @@ template <typename T>
 class ColumnStr;
 using ColumnString = ColumnStr<UInt32>;
 
-// Keep phmap's equality semantics; doris::EqualTo treats floating-point NaNs as equal.
 template <typename T>
-using OverlapHashSet = doris::flat_hash_set<T, DefaultHash<T>, phmap::priv::hash_default_eq<T>>;
+using OverlapHashSet = flat_hash_set<T, DefaultHash<T>>;
 
 template <PrimitiveType PType>
 struct OverlapSetImpl {
@@ -78,7 +79,15 @@ struct OverlapSetImpl {
                 has_null = true;
                 continue;
             }
-            set.insert(array.value_at(i));
+            const auto& value = array.value_at(i);
+            if constexpr (is_float_or_double(PType)) {
+                // NaNs never overlap, even with themselves. Keep them out of the
+                // set rather than using a non-reflexive key comparison.
+                if (std::isnan(value)) {
+                    continue;
+                }
+            }
+            set.insert(value);
         }
     }
 

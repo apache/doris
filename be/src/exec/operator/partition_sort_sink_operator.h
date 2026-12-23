@@ -25,6 +25,7 @@
 #include "exprs/vexpr_fwd.h"
 
 namespace doris {
+class EqualityKeyColumns;
 
 class PartitionSortSinkOperatorX;
 class PartitionSortSinkLocalState : public PipelineXSinkLocalState<PartitionSortNodeSharedState> {
@@ -49,7 +50,6 @@ private:
     int _num_partition = 0;
     std::unique_ptr<PartitionedHashMapVariants> _partitioned_data;
     std::unique_ptr<Arena> _agg_arena_pool;
-    int _partition_exprs_num = 0;
     std::shared_ptr<PartitionSortInfo> _partition_sort_info = nullptr;
     TPartTopNPhase::type _topn_phase;
     bool _is_need_passthrough = false;
@@ -63,7 +63,6 @@ private:
     RuntimeProfile::Counter* _sorted_partition_input_rows_counter = nullptr;
     RuntimeProfile::Counter* _hash_table_memory_usage = nullptr;
     RuntimeProfile::HighWaterMarkCounter* _serialize_key_arena_memory_usage = nullptr;
-    Status _init_hash_method();
     bool check_whether_need_passthrough();
 };
 
@@ -73,11 +72,10 @@ public:
                                const TPlanNode& tnode, const DescriptorTbl& descs);
 
 #ifdef BE_TEST
-    PartitionSortSinkOperatorX(ObjectPool* pool, int limit, int partition_exprs_num,
-                               bool has_global_limit, int partition_inner_limit)
+    PartitionSortSinkOperatorX(ObjectPool* pool, int limit, bool has_global_limit,
+                               int partition_inner_limit)
             : _pool(pool),
               _limit(limit),
-              _partition_exprs_num(partition_exprs_num),
               _topn_phase(TPartTopNPhase::ONE_PHASE_GLOBAL),
               _has_global_limit(has_global_limit),
               _partition_inner_limit(partition_inner_limit),
@@ -108,7 +106,6 @@ private:
     ObjectPool* _pool = nullptr;
     const RowDescriptor _row_descriptor;
     const int64_t _limit = -1;
-    const int _partition_exprs_num = 0;
     const TPartTopNPhase::type _topn_phase;
     const bool _has_global_limit = false;
     const TopNAlgorithm::type _top_n_algorithm = TopNAlgorithm::ROW_NUMBER;
@@ -123,7 +120,7 @@ private:
 
     Status _split_block_by_partition(Block* input_block, PartitionSortSinkLocalState& local_state,
                                      bool eos);
-    Status _emplace_into_hash_table(const ColumnRawPtrs& key_columns, Block* input_block,
+    Status _emplace_into_hash_table(const EqualityKeyColumns& key_columns, Block* input_block,
                                     PartitionSortSinkLocalState& local_state, bool eos);
 };
 

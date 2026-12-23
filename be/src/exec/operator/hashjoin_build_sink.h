@@ -23,6 +23,7 @@
 #include "exec/runtime_filter/runtime_filter_producer_helper.h"
 
 namespace doris {
+class EqualityKeyColumns;
 class HashJoinBuildSinkOperatorX;
 
 class HashJoinBuildSinkLocalState MOCK_REMOVE(final)
@@ -53,22 +54,19 @@ public:
     [[nodiscard]] MOCK_FUNCTION size_t get_reserve_mem_size(RuntimeState* state, bool eos);
 
 protected:
-    Status _hash_table_init(RuntimeState* state, const ColumnRawPtrs& raw_ptrs);
+    Status _hash_table_init(const EqualityKeyColumns& columns, const uint8_t* nulls);
     void _set_build_side_has_external_nullmap(Block& block, const std::vector<int>& res_col_ids);
     Status _do_evaluate(Block& block, VExprContextSPtrs& exprs,
                         RuntimeProfile::Counter& expr_call_timer, std::vector<int>& res_col_ids,
                         bool is_mock = false);
     std::vector<uint16_t> _convert_block_to_null(Block& block);
-    Status _extract_join_column(Block& block, ColumnUInt8::MutablePtr& null_map,
-                                ColumnRawPtrs& raw_ptrs, const std::vector<int>& res_col_ids);
+    ColumnRawPtrs _extract_join_column(const Block& block, ColumnUInt8* null_map,
+                                       Columns& nullable_wrappers);
     friend class HashJoinBuildSinkOperatorX;
     friend class PartitionedHashJoinSinkLocalState;
-    template <class HashTableContext>
-    friend struct ProcessHashTableBuild;
 
     // build expr
     VExprContextSPtrs _build_expr_ctxs;
-    std::vector<ColumnPtr> _key_columns_holder;
 
     bool _should_build_hash_table = true;
 
@@ -166,7 +164,12 @@ public:
         return (is_shuffled_operator() && !is_colocated_operator()) ||
                _followed_by_shuffled_operator;
     }
-    std::vector<bool>& is_null_safe_eq_join() { return _is_null_safe_eq_join; }
+    bool keep_null_key() const {
+        return (_is_null_safe_eq_join.size() == 1 && _is_null_safe_eq_join[0]) ||
+               ((_join_op == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
+                 _join_op == TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) &&
+                _have_other_join_conjunct);
+    }
 
     bool allow_left_semi_direct_return(RuntimeState* state) const {
         // only single join conjunct and left semi join can direct return
@@ -193,7 +196,6 @@ private:
 
     std::vector<SlotId> _hash_output_slot_ids;
     std::vector<bool> _should_keep_column_flags;
-    bool _should_keep_hash_key_column = false;
 
     // ASOF JOIN: build-side expression extracted from MATCH_CONDITION's right child
     // Prepared against build child's row_desc directly (no intermediate tuple needed)
@@ -205,79 +207,6 @@ private:
     AnnotatedMutex _mutex;
     std::vector<std::shared_ptr<Dependency>> _finish_dependencies GUARDED_BY(_mutex);
     std::map<int, std::shared_ptr<RuntimeFilterWrapper>> _runtime_filters;
-};
-
-template <class HashTableContext>
-struct ProcessHashTableBuild {
-    ProcessHashTableBuild(uint32_t rows, ColumnRawPtrs& build_raw_ptrs,
-                          HashJoinBuildSinkLocalState* parent, int batch_size, RuntimeState* state)
-            : _rows(rows),
-              _build_raw_ptrs(build_raw_ptrs),
-              _parent(parent),
-              _batch_size(batch_size),
-              _state(state) {}
-
-    template <TJoinOp::type JoinOpType>
-    Status run(HashTableContext& hash_table_ctx, ConstNullMapPtr null_map, bool* has_null_key,
-               bool short_circuit_for_null, bool with_other_conjuncts) {
-        if (null_map) {
-            // first row is mocked and is null
-            if (simd::contain_one(null_map->data() + 1, _rows - 1)) {
-                *has_null_key = true;
-            }
-            if (short_circuit_for_null && *has_null_key) {
-                return Status::OK();
-            }
-        }
-
-        SCOPED_TIMER(_parent->_build_table_insert_timer);
-        hash_table_ctx.hash_table->template prepare_build<JoinOpType>(
-                _rows, _batch_size, *has_null_key, hash_table_ctx.direct_mapping_range());
-
-        // In order to make the null keys equal when using single null eq, all null keys need to be set to default value.
-        if (_build_raw_ptrs.size() == 1 && null_map && *has_null_key) {
-            const_cast<IColumn*>(_build_raw_ptrs[0])->replace_column_null_data(null_map->data());
-        }
-
-        hash_table_ctx.init_serialized_keys(_build_raw_ptrs, _rows,
-                                            null_map ? null_map->data() : nullptr, true, true,
-                                            hash_table_ctx.hash_table->get_bucket_size());
-        // only 2 cases need to access the null value in hash table
-        bool keep_null_key = false;
-        if ((JoinOpType == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
-             JoinOpType == TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) &&
-            with_other_conjuncts) {
-            // null aware join with other conjuncts
-            keep_null_key = true;
-        } else if (_parent->parent()
-                                   ->cast<HashJoinBuildSinkOperatorX>()
-                                   .is_null_safe_eq_join()
-                                   .size() == 1 &&
-                   _parent->parent()
-                           ->cast<HashJoinBuildSinkOperatorX>()
-                           .is_null_safe_eq_join()[0]) {
-            // single null safe eq
-            keep_null_key = true;
-        }
-
-        hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
-                                         _rows, keep_null_key);
-        hash_table_ctx.bucket_nums.resize(_batch_size);
-        hash_table_ctx.bucket_nums.shrink_to_fit();
-
-        COUNTER_SET(_parent->_hash_table_memory_usage,
-                    (int64_t)hash_table_ctx.hash_table->get_byte_size());
-        COUNTER_SET(_parent->_build_arena_memory_usage,
-                    (int64_t)hash_table_ctx.serialized_keys_size(true));
-        return Status::OK();
-    }
-
-private:
-    const uint32_t _rows;
-    ColumnRawPtrs& _build_raw_ptrs;
-    HashJoinBuildSinkLocalState* _parent = nullptr;
-    int _batch_size;
-    RuntimeState* _state = nullptr;
 };
 
 /// Instantiated once in join_build_sink_operator.cpp; suppresses per-TU implicit

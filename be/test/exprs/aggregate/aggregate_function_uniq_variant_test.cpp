@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -153,6 +154,37 @@ int64_t result(const IAggregateFunction& function, ConstAggregateDataPtr place) 
     auto output = ColumnInt64::create();
     function.insert_result_into(place, *output);
     return output->get_data().front();
+}
+
+TEST(AggregateFunctionUniqKeyTest, EqualFloatsUseOneSetEntryAcrossInputAndMerge) {
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "multi_distinct_count", {std::make_shared<DataTypeFloat64>()},
+            std::make_shared<DataTypeInt64>(), false, BeExecVersionManager::get_newest_version());
+    ASSERT_NE(function, nullptr);
+    auto values = ColumnFloat64::create();
+    for (double value : {-0.0, std::nan("1"), 0.0, std::nan("2")}) {
+        values->insert_value(value);
+    }
+    const IColumn* columns[] = {values.get()};
+    AggregateState first(*function);
+    AggregateState second(*function);
+    function->add_batch_single_place(2, first.place, columns, first.arena);
+    function->add(second.place, columns, 2, second.arena);
+    function->add(second.place, columns, 3, second.arena);
+    ASSERT_EQ(result(*function, first.place), 2);
+    ASSERT_EQ(result(*function, second.place), 2);
+
+    ColumnString bytes;
+    function->serialize_without_key_to_column(second.place, bytes);
+    function->merge(first.place, second.place, first.arena);
+    EXPECT_EQ(result(*function, first.place), 2);
+
+    function->reset(first.place);
+    function->add_batch_single_place(2, first.place, columns, first.arena);
+    VectorBufferReader reader(bytes.get_data_at(0));
+    function->deserialize(first.place, reader, first.arena);
+    EXPECT_EQ(result(*function, first.place), 2);
+    EXPECT_TRUE(std::signbit(values->get_data().front()));
 }
 
 TEST(AggregateFunctionUniqVariantTest, CanonicalExactStateCoversEncodedAndTypedValues) {

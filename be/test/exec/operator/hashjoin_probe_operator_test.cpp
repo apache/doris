@@ -116,6 +116,7 @@ public:
         bool is_broadcast_join {false};
         bool null_safe_equal {false};
         bool has_other_join_conjuncts {false};
+        bool omit_build_keys_from_output {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -127,6 +128,13 @@ public:
                 join_params.join_op_type, key_types, left_keys_nullable, right_keys_nullable,
                 join_params.is_mark_join, join_params.mark_join_conjuncts_size,
                 join_params.null_safe_equal, join_params.has_other_join_conjuncts);
+
+        if (join_params.omit_build_keys_from_output) {
+            for (const auto& condition : tnode.hash_join_node.eq_join_conjuncts) {
+                std::erase(tnode.hash_join_node.hash_output_slot_ids,
+                           condition.right.nodes.front().slot_ref.slot_id);
+            }
+        }
 
         bool should_build_hash_table = true;
         if (join_params.is_broadcast_join) {
@@ -239,7 +247,9 @@ public:
 
         std::cout << "probe debug string: " << probe_operator->debug_string(0) << std::endl;
 
+        size_t build_rows = 0;
         for (auto& build_block : build_blocks) {
+            build_rows += build_block.rows();
             st = sink_operator->sink(_helper.runtime_state.get(), &build_block, false);
             ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
         }
@@ -274,39 +284,33 @@ public:
                 std::dynamic_pointer_cast<MockSourceOperator>(probe_operator->child());
         ASSERT_TRUE(source_operator);
 
-        bool eos = false;
-        Block tmp_output_block;
+        // One probe block can take several pulls, including an empty pull while
+        // processing a NULL key. Bound the loop by candidate pairs and unmatched rows.
+        size_t max_pulls = build_rows + 1;
+        for (const auto& block : probe_blocks) {
+            max_pulls += block.rows() * (build_rows + 1) + 1;
+        }
+        auto* state = _helper.runtime_state.get();
+        size_t next = 0;
         MutableBlock output_block_mutable;
-        for (auto& probe_block : probe_blocks) {
-            source_operator->set_block(std::move(probe_block));
-            st = probe_operator->get_block_after_projects(_helper.runtime_state.get(),
-                                                          &tmp_output_block, &eos);
-            ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
-
-            if (tmp_output_block.empty()) {
-                continue;
+        bool eos = false;
+        for (size_t pull = 0; pull < max_pulls && !eos; ++pull) {
+            if (probe_operator->need_more_input_data(state)) {
+                if (next < probe_blocks.size()) {
+                    source_operator->set_block(std::move(probe_blocks[next++]));
+                } else {
+                    source_operator->set_eos();
+                }
             }
-
-            st = output_block_mutable.merge(std::move(tmp_output_block));
-            tmp_output_block.clear();
-            ASSERT_TRUE(st.ok()) << "merge failed: " << st.to_string();
+            Block tmp_output_block;
+            st = probe_operator->get_block_after_projects(state, &tmp_output_block, &eos);
+            ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
+            if (!tmp_output_block.empty()) {
+                st = output_block_mutable.merge(std::move(tmp_output_block));
+                ASSERT_TRUE(st.ok()) << "merge failed: " << st.to_string();
+            }
         }
-
-        if (eos) {
-            return;
-        }
-
-        source_operator->set_eos();
-
-        st = probe_operator->get_block(_helper.runtime_state.get(), &tmp_output_block, &eos);
-        ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
         ASSERT_TRUE(eos);
-
-        if (!tmp_output_block.empty()) {
-            st = output_block_mutable.merge(std::move(tmp_output_block));
-            ASSERT_TRUE(st.ok()) << "merge failed: " << st.to_string();
-        }
-
         output_block = output_block_mutable.to_block();
     }
 
@@ -904,17 +908,19 @@ TEST_F(HashJoinProbeOperatorTest, RightSemiJoinMarkJoin) {
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
     ASSERT_EQ(sorted_block.rows(), 5);
+    // The projection keeps the two build columns and the mark.
+    ASSERT_EQ(sorted_block.columns(), 3);
 
-    check_column_values(*sorted_block.get_by_position(2).column,
+    check_column_values(*sorted_block.get_by_position(0).column,
                         {Field::create_field<TYPE_INT>(1), Field::create_field<TYPE_INT>(2),
                          Field::create_field<TYPE_INT>(3), Field::create_field<TYPE_INT>(4),
                          Field::create_field<TYPE_INT>(5)});
     check_column_values(
-            *sorted_block.get_by_position(3).column,
+            *sorted_block.get_by_position(1).column,
             {Field(), Field::create_field<TYPE_STRING>("b"), Field::create_field<TYPE_STRING>("c"),
              Field::create_field<TYPE_STRING>("d"), Field()});
     check_column_values(
-            *sorted_block.get_by_position(4).column,
+            *sorted_block.get_by_position(2).column,
             {Field::create_field<TYPE_BOOLEAN>(0), Field(), Field::create_field<TYPE_BOOLEAN>(1),
              Field::create_field<TYPE_BOOLEAN>(1), Field::create_field<TYPE_BOOLEAN>(0)});
 }
@@ -1035,6 +1041,40 @@ TEST_F(HashJoinProbeOperatorTest, NullAwareLeftAntiJoinOtherConjuncts2) {
     auto sorted_block = sort_block_by_columns(output_block);
     std::cout << "Output block: " << sorted_block.dump_data() << std::endl;
     ASSERT_EQ(sorted_block.rows(), 0);
+}
+
+TEST_F(HashJoinProbeOperatorTest, NullAwareProbeAfterReleasingBuildKeys) {
+    // The first two build columns can be discarded after serializing the key.
+    // Only the second build row passes the extra predicate (value > 50).
+    auto build = ColumnHelper::create_block<DataTypeInt32>({1, 2});
+    build.insert(ColumnHelper::create_column_with_name<DataTypeString>({"a", "a"}));
+    build.insert(ColumnHelper::create_nullable_column_with_name<DataTypeInt32>({49, 51}, {0, 0}));
+    auto probe = ColumnHelper::create_nullable_block<DataTypeInt32>({0, 3}, {1, 0});
+    probe.insert(ColumnHelper::create_column_with_name<DataTypeString>({"a", "a"}));
+    probe.insert(ColumnHelper::create_nullable_column_with_name<DataTypeInt32>({101, 101}, {0, 0}));
+    std::vector<Block> build_blocks {build};
+    std::vector<Block> probe_blocks {probe};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN,
+                                      .has_other_join_conjuncts = true,
+                                      .omit_build_keys_from_output = true},
+                                     {TPrimitiveType::INT, TPrimitiveType::STRING}, {true, false},
+                                     {false, false}, build_blocks, probe_blocks, output));
+    ASSERT_EQ(output.rows(), 1);
+    check_column_values(*output.get_by_position(0).column, {Field::create_field<TYPE_INT>(3)});
+}
+
+TEST_F(HashJoinProbeOperatorTest, NullAwareProbeWithOtherConjunctsAndEmptyBuild) {
+    auto probe = ColumnHelper::create_nullable_block<DataTypeInt32>({0}, {1});
+    probe.insert(ColumnHelper::create_nullable_column_with_name<DataTypeInt32>({101}, {0}));
+    std::vector<Block> build_blocks;
+    std::vector<Block> probe_blocks {probe};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test(
+            {.join_op_type = TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN, .has_other_join_conjuncts = true},
+            {TPrimitiveType::INT}, {true}, {false}, build_blocks, probe_blocks, output));
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(0));
 }
 
 TEST_F(HashJoinProbeOperatorTest, LeftAntiJoin2) {

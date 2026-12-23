@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.algebra;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -30,6 +31,7 @@ import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.Collection;
 import java.util.HashSet;
@@ -43,6 +45,22 @@ import java.util.stream.Collectors;
  * Common interface for logical/physical project.
  */
 public interface Project extends ProjectMergeable {
+
+    @Override
+    default void computeFd(DataTrait.Builder builder) {
+        builder.addFuncDepsDG(child(0).getLogicalProperties().getTrait());
+        for (NamedExpression expr : getProjects()) {
+            if (!(expr instanceof Alias) || expr.containsVolatileExpression()) {
+                continue;
+            }
+            // Deterministic expressions may still distinguish values in the same group.
+            // For example, GROUP BY x, SIGNBIT(x) needs both keys for the two signed zeros.
+            Set<Slot> inputs = expr.getInputSlots();
+            if (inputs.stream().allMatch(slot -> slot.getDataType().supportsValuePreservingGrouping())) {
+                builder.addDeps(inputs, ImmutableSet.of(expr.toSlot()));
+            }
+        }
+    }
 
     @Override
     default boolean canProcessProject(List<NamedExpression> parentProjects) {

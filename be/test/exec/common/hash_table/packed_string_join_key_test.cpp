@@ -17,10 +17,16 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
+#include <vector>
 
 #include "core/column/column_string.h"
+#include "core/data_type/data_type_string.h"
+#include "exec/common/equality_key_columns.h"
+#include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/join_utils.h"
 
 namespace doris {
@@ -50,15 +56,20 @@ void check_packed_join() {
     }
     const size_t max_length = max_key_length(*build);
     ASSERT_EQ(max_length, sizeof(Key));
-    PackedStringJoinContext<Key> context(max_length);
     constexpr uint8_t build_nulls[] {1, 0, 0, 0, 0, 0, 1};
-    auto& table = *context.hash_table;
+    const EqualityKeyColumns build_keys({build.get()});
+    JoinDataVariants build_state;
+    ASSERT_TRUE(init_hash_table_context(&build_state, {std::make_shared<DataTypeString>()},
+                                        build_keys, build_nulls));
+    auto& builder = std::get<PackedStringJoinContext<Key>>(build_state.context);
+    auto& table = builder.table();
     table.template prepare_build<TJoinOp::INNER_JOIN>(build->size(), 16, true, 0);
     const auto bucket_size = table.get_bucket_size();
     const auto build_rows = static_cast<uint32_t>(build->size());
-    context.init_serialized_keys({build.get()}, build_rows, build_nulls, true, true, bucket_size);
-    table.build(context.keys, context.bucket_nums.data(), build_rows, true);
-    EXPECT_EQ(context.serialized_keys_size(true), build->size() * sizeof(Key));
+    const auto key_bytes = builder.prepare_join_keys(JoinSide::Build, build_keys, build_rows,
+                                                     build_nulls, bucket_size);
+    table.build(builder.join_keys, builder.bucket_nums.data(), build_rows, true);
+    EXPECT_EQ(key_bytes, build->size() * sizeof(Key));
 
     const std::string too_long(sizeof(Key) + 1, 'x');
     append(probe, "");
@@ -71,7 +82,11 @@ void check_packed_join() {
     append(probe, "");
     constexpr uint8_t probe_nulls[] {0, 0, 0, 0, 0, 0, 0, 1};
     const auto probe_rows = static_cast<uint32_t>(probe->size());
-    context.init_serialized_keys({probe.get()}, probe_rows, probe_nulls, true, false, bucket_size);
+    const EqualityKeyColumns probe_keys({probe.get()});
+    JoinDataVariants probe_state;
+    ASSERT_TRUE(probe_state.init_probe(build_state));
+    auto& context = std::get<PackedStringJoinContext<Key>>(probe_state.context);
+    context.prepare_join_keys(JoinSide::Probe, probe_keys, probe_rows, probe_nulls, bucket_size);
     EXPECT_EQ(context.bucket_nums[3], table.no_match_bucket(bucket_size));
     EXPECT_EQ(context.bucket_nums[6], table.no_match_bucket(bucket_size));
     EXPECT_EQ(context.bucket_nums[7], bucket_size);
@@ -84,7 +99,7 @@ void check_packed_join() {
     uint32_t build_indexes[16] {};
     bool probe_visited = false;
     const auto [probe_pos, build_pos, matched] = table.template find_batch<TJoinOp::INNER_JOIN>(
-            context.keys, context.bucket_nums.data(), 0, 0, probe_rows, probe_indexes,
+            context.join_keys, context.bucket_nums.data(), 0, 0, probe_rows, probe_indexes,
             probe_visited, build_indexes, nullptr, false, false, false);
     EXPECT_EQ(probe_pos, probe->size());
     EXPECT_EQ(build_pos, 0);
@@ -99,9 +114,9 @@ void check_packed_join() {
 }
 
 TEST(PackedStringJoinKeyTest, KeyWidthsAndNoMatchBucket) {
-    check_packed_join<UInt32, ColumnString>();
-    check_packed_join<UInt64, ColumnString>();
-    check_packed_join<UInt128, ColumnString64>();
+    ASSERT_NO_FATAL_FAILURE((check_packed_join<UInt32, ColumnString>()));
+    ASSERT_NO_FATAL_FAILURE((check_packed_join<UInt64, ColumnString>()));
+    ASSERT_NO_FATAL_FAILURE((check_packed_join<UInt128, ColumnString64>()));
 }
 
 TEST(PackedStringJoinKeyTest, BuildWithLongValueKeepsStringKeys) {
@@ -109,6 +124,11 @@ TEST(PackedStringJoinKeyTest, BuildWithLongValueKeepsStringKeys) {
     build->insert_default();
     build->insert_data("abcdefghijklmnopq", 17);
     EXPECT_EQ(max_key_length(*build), 0);
+    const EqualityKeyColumns columns({build.get()});
+    JoinDataVariants state;
+    ASSERT_TRUE(init_hash_table_context(&state, {std::make_shared<DataTypeString>()}, columns,
+                                        nullptr));
+    EXPECT_TRUE(std::holds_alternative<StringJoinContext>(state.context));
 }
 
 } // namespace

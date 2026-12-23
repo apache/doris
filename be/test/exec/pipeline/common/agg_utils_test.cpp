@@ -22,8 +22,11 @@
 #include <cstdint>
 #include <new>
 
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "exec/common/equality_key_columns.h"
+#include "testutil/column_helper.h"
 
 namespace doris {
 
@@ -288,24 +291,24 @@ TEST_F(AggregateDataContainerTest, LargeData) {
 
 TEST_F(AggregatedDataVariantsTest, TestWithoutKey) {
     std::vector<DataTypePtr> types {std::make_shared<DataTypeInt32>()};
-    _variants->init(types, HashKeyType::without_key);
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(_variants->method_variant));
+    _variants->init(types, HashKeyType::without_key, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(_variants->context));
 }
 
 TEST_F(AggregatedDataVariantsTest, TestSerializedKey) {
     std::vector<DataTypePtr> types {std::make_shared<DataTypeString>()};
-    _variants->init(types, HashKeyType::serialized);
-    ASSERT_TRUE(std::holds_alternative<MethodSerialized<AggregatedDataWithStringKey>>(
-            _variants->method_variant));
+    _variants->init(types, HashKeyType::serialized, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<SerializedKeyContext<AggregatedDataWithStringKey>>(
+            _variants->context));
 }
 
 TEST_F(AggregatedDataVariantsTest, TestStringKey) {
     std::vector<DataTypePtr> types {std::make_shared<DataTypeString>()};
 
     // Test string key
-    _variants->init(types, HashKeyType::string_key);
-    auto value = std::holds_alternative<MethodStringNoCache<AggregatedDataWithShortStringKey>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::string_key, GroupingHash::Default);
+    auto value = std::holds_alternative<StringKeyContext<AggregatedDataWithShortStringKey>>(
+            _variants->context);
     ASSERT_TRUE(value);
 }
 
@@ -313,52 +316,82 @@ TEST_F(AggregatedDataVariantsTest, TestNumericKeys) {
     std::vector<DataTypePtr> types {std::make_shared<DataTypeInt32>()};
 
     // Test int8 key
-    _variants->init(types, HashKeyType::int8_key);
-    auto value = std::holds_alternative<MethodOneNumber<UInt8, AggData<UInt8>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int8_key, GroupingHash::Default);
+    auto value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt8>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int16 key
-    _variants->init(types, HashKeyType::int16_key);
-    value = std::holds_alternative<MethodOneNumber<UInt16, AggData<UInt16>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int16_key, GroupingHash::Default);
+    value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt16>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int32 key
-    _variants->init(types, HashKeyType::int32_key);
-    value = std::holds_alternative<MethodOneNumber<UInt32, AggData<UInt32>>>(
-            _variants->method_variant);
-    ASSERT_TRUE(value);
-
-    // Test int32 key phase2
-    _variants->init(types, HashKeyType::int32_key_phase2);
-    value = std::holds_alternative<MethodOneNumber<UInt32, AggregatedDataWithUInt32KeyPhase2>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int32_key, GroupingHash::Default);
+    value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt32>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int64 key
-    _variants->init(types, HashKeyType::int64_key);
-    value = std::holds_alternative<MethodOneNumber<UInt64, AggData<UInt64>>>(
-            _variants->method_variant);
-    ASSERT_TRUE(value);
-
-    // Test int64 key phase2
-    _variants->init(types, HashKeyType::int64_key_phase2);
-    value = std::holds_alternative<MethodOneNumber<UInt64, AggregatedDataWithUInt64KeyPhase2>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int64_key, GroupingHash::Default);
+    value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt64>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int128 key
-    _variants->init(types, HashKeyType::int128_key);
-    value = std::holds_alternative<MethodOneNumber<UInt128, AggData<UInt128>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int128_key, GroupingHash::Default);
+    value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt128>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int256 key
-    _variants->init(types, HashKeyType::int256_key);
-    value = std::holds_alternative<MethodOneNumber<UInt256, AggData<UInt256>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int256_key, GroupingHash::Default);
+    value = std::holds_alternative<SingleFixedKeyContext<AggData<UInt256>>>(_variants->context);
     ASSERT_TRUE(value);
+}
+
+template <typename Key, typename Type>
+static void check_grouping_hashes(HashKeyType expected_type) {
+    const auto type = std::make_shared<Type>();
+    const auto input = ColumnHelper::create_column<Type>({7, 42, 7});
+    const EqualityKeyColumns columns({input.get()});
+    AggregatedDataVariants local;
+    AggregatedDataVariants merge;
+    ASSERT_EQ(get_hash_key_type({type}), expected_type);
+    ASSERT_TRUE(init_hash_table_context(&local, {type}, grouping_hash_for_phase(true)).ok());
+    ASSERT_TRUE(init_hash_table_context(&merge, {type}, grouping_hash_for_phase(false)).ok());
+
+    using Local = SingleFixedKeyContext<AggData<Key>>;
+    using Merge = SingleFixedKeyContext<AggData<Key, HashMixWrapper<Key>>>;
+    auto* first = std::get_if<Local>(&local.context);
+    auto* second = std::get_if<Merge>(&merge.context);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto original = first->prepare_keys(columns);
+    const auto mixed = second->prepare_keys(columns);
+    ASSERT_EQ(original.size(), 3);
+    ASSERT_EQ(mixed.size(), original.size());
+    for (uint32_t row = 0; row < original.size(); ++row) {
+        EXPECT_EQ(original.key_at(row), mixed.key_at(row));
+        EXPECT_EQ(phmap::phmap_mix<sizeof(size_t)> {}(original.hash_at(row)), mixed.hash_at(row));
+    }
+}
+
+TEST_F(AggregatedDataVariantsTest, MergeChangesHashButPreservesSingleKey) {
+    ASSERT_NO_FATAL_FAILURE((check_grouping_hashes<UInt32, DataTypeInt32>(HashKeyType::int32_key)));
+    ASSERT_NO_FATAL_FAILURE((check_grouping_hashes<UInt64, DataTypeInt64>(HashKeyType::int64_key)));
+}
+
+TEST_F(AggregatedDataVariantsTest, MixedHashOnlyAppliesToSingle32And64BitKeys) {
+    const auto type = std::make_shared<DataTypeInt32>();
+    const auto nullable = make_nullable(type);
+    ASSERT_TRUE(init_hash_table_context(_variants.get(), {nullable}, GroupingHash::Mixed).ok());
+    using Nullable = NullableFixedKeyContext<AggData<UInt32, HashMixWrapper<UInt32>>>;
+    EXPECT_TRUE(std::holds_alternative<Nullable>(_variants->context));
+
+    // A pair of INTs occupies 64 bits, but its packed layout retains the original hash.
+    ASSERT_TRUE(init_hash_table_context(_variants.get(), {type, type}, GroupingHash::Mixed).ok());
+    EXPECT_TRUE(std::holds_alternative<PackedKeyContext<AggData<UInt64>>>(_variants->context));
+    const auto large = std::make_shared<DataTypeInt128>();
+    ASSERT_TRUE(init_hash_table_context(_variants.get(), {large}, GroupingHash::Mixed).ok());
+    EXPECT_TRUE(
+            std::holds_alternative<SingleFixedKeyContext<AggData<UInt128>>>(_variants->context));
 }
 
 TEST_F(AggregatedDataVariantsTest, TestNullableKeys) {
@@ -366,17 +399,15 @@ TEST_F(AggregatedDataVariantsTest, TestNullableKeys) {
     std::vector<DataTypePtr> types {nullable_type};
 
     // Test nullable int32
-    _variants->init(types, HashKeyType::int32_key);
-    auto value = std::holds_alternative<
-            MethodSingleNullableColumn<MethodOneNumber<UInt32, AggDataNullable<UInt32>>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::int32_key, GroupingHash::Default);
+    auto value = std::holds_alternative<SingleFixedKeyContext<AggDataNullable<UInt32>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 
     // Test nullable string
-    _variants->init(types, HashKeyType::string_key);
-    value = std::holds_alternative<MethodSingleNullableColumn<
-            MethodStringNoCache<AggregatedDataWithNullableShortStringKey>>>(
-            _variants->method_variant);
+    _variants->init(types, HashKeyType::string_key, GroupingHash::Default);
+    value = std::holds_alternative<StringKeyContext<AggregatedDataWithNullableShortStringKey>>(
+            _variants->context);
     ASSERT_TRUE(value);
 }
 
@@ -385,28 +416,24 @@ TEST_F(AggregatedDataVariantsTest, TestFixedKeys) {
                                     std::make_shared<DataTypeInt32>()};
 
     // Test fixed64
-    _variants->init(types, HashKeyType::fixed64);
-    ASSERT_TRUE(
-            std::holds_alternative<MethodKeysFixed<AggData<UInt64>>>(_variants->method_variant));
+    _variants->init(types, HashKeyType::fixed64, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<PackedKeyContext<AggData<UInt64>>>(_variants->context));
 
     // Test fixed128
-    _variants->init(types, HashKeyType::fixed128);
-    ASSERT_TRUE(
-            std::holds_alternative<MethodKeysFixed<AggData<UInt128>>>(_variants->method_variant));
+    _variants->init(types, HashKeyType::fixed128, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<PackedKeyContext<AggData<UInt128>>>(_variants->context));
 
     // Test fixed136
-    _variants->init(types, HashKeyType::fixed136);
-    ASSERT_TRUE(
-            std::holds_alternative<MethodKeysFixed<AggData<UInt136>>>(_variants->method_variant));
+    _variants->init(types, HashKeyType::fixed136, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<PackedKeyContext<AggData<UInt136>>>(_variants->context));
 
     // Test fixed256
-    _variants->init(types, HashKeyType::fixed256);
-    ASSERT_TRUE(
-            std::holds_alternative<MethodKeysFixed<AggData<UInt256>>>(_variants->method_variant));
+    _variants->init(types, HashKeyType::fixed256, GroupingHash::Default);
+    ASSERT_TRUE(std::holds_alternative<PackedKeyContext<AggData<UInt256>>>(_variants->context));
 }
 
 TEST_F(AggregatedDataVariantsTest, TestInvalidKeyType) {
     std::vector<DataTypePtr> types {std::make_shared<DataTypeInt32>()};
-    ASSERT_THROW(_variants->init(types, static_cast<HashKeyType>(-1)), Exception);
+    ASSERT_THROW(_variants->init(types, HashKeyType::EMPTY, GroupingHash::Default), Exception);
 }
 } // namespace doris

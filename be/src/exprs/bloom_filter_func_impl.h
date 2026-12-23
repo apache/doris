@@ -19,6 +19,7 @@
 
 #include <type_traits>
 
+#include "common/compare.h"
 #include "common/compiler_util.h"
 #include "core/data_type/primitive_type.h"
 #include "core/string_ref.h"
@@ -29,7 +30,11 @@ namespace doris {
 struct fixed_len_to_uint32_v2 {
     template <typename T>
     uint32_t operator()(const T& value) {
-        if constexpr (sizeof(T) <= sizeof(uint32_t)) {
+        if constexpr (std::is_floating_point_v<T>) {
+            // Both the producer and every probe must hash the same representation.
+            // Numeric conversion to uint32_t is also undefined for NaNs and infinities.
+            return static_cast<uint32_t>(NormalizedFloatHash<T, HashCRC32<T>> {}(value));
+        } else if constexpr (sizeof(T) <= sizeof(uint32_t)) {
             if constexpr (std::is_same_v<T, DateV2Value<DateV2ValueType>>) {
                 return (uint32_t)value.to_date_int_val();
             } else if constexpr (IsDecimalNumber<T>) {

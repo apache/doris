@@ -26,15 +26,14 @@
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/exception.h"
-#include "core/column/column_fixed_length_object.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "cpp/sync_point.h"
+#include "exec/common/aggregate_groups.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
-#include "exprs/aggregate/aggregate_function_count.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vslot_ref.h"
@@ -109,7 +108,8 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
 
     DCHECK(!_probe_expr_ctxs.empty());
 
-    RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
+    RETURN_IF_ERROR(init_hash_table_context(_agg_data.get(), get_data_types(_probe_expr_ctxs),
+                                            grouping_hash_for_phase(p._is_first_phase)));
 
     // Determine whether to use simple count aggregation.
     // StreamingAgg only operates in update + serialize mode: input is raw data, output is serialized intermediate state.
@@ -127,9 +127,9 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
             Overload {[&](std::monostate& arg) -> void {
                           throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                       },
-                      [&](auto& agg_method) {
-                          using HashTableType = std::decay_t<decltype(agg_method)>;
-                          using KeyType = typename HashTableType::Key;
+                      [&](auto& context) {
+                          using Context = std::decay_t<decltype(context)>;
+                          using KeyType = typename Context::Key;
 
                           if (!_use_simple_count) {
                               /// some aggregate functions (like AVG for decimal) have align issues.
@@ -140,12 +140,12 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
                                                                p._align_aggregate_states);
                           }
                       }},
-            _agg_data->method_variant);
+            _agg_data->context);
 
-    limit = p._sort_limit;
-    do_sort_limit = p._do_sort_limit;
-    null_directions = p._null_directions;
-    order_directions = p._order_directions;
+    if (p._sort_limit > 0) {
+        _ordered_limit = std::make_unique<GroupingLimit>(p._sort_limit, p._order_directions,
+                                                         p._null_directions);
+    }
 
     COUNTER_SET(_memory_use_limit, static_cast<int64_t>(p._memory_limit(state)));
 
@@ -158,8 +158,8 @@ size_t StreamingAggLocalState::_get_hash_table_size() {
                                                            "uninited hash table");
                                     return 0;
                                 },
-                                [&](auto& agg_method) { return agg_method.hash_table->size(); }},
-                      _agg_data->method_variant);
+                                [&](auto& context) { return context.table().size(); }},
+                      _agg_data->context);
 }
 
 void StreamingAggLocalState::_update_memusage_with_serialized_key() {
@@ -167,8 +167,8 @@ void StreamingAggLocalState::_update_memusage_with_serialized_key() {
                              throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                     "uninited hash table");
                          },
-                         [&](auto& agg_method) -> void {
-                             auto& data = *agg_method.hash_table;
+                         [&](auto& context) -> void {
+                             auto& data = context.table();
                              int64_t arena_memory_usage =
                                      _agg_arena_pool.size() +
                                      (_aggregate_data_container
@@ -182,14 +182,7 @@ void StreamingAggLocalState::_update_memusage_with_serialized_key() {
                              COUNTER_SET(_serialize_key_arena_memory_usage, arena_memory_usage);
                              COUNTER_SET(_hash_table_memory_usage, hash_table_memory_usage);
                          }},
-               _agg_data->method_variant);
-}
-
-Status StreamingAggLocalState::_init_hash_method(const VExprContextSPtrs& probe_exprs) {
-    RETURN_IF_ERROR(init_hash_method<AggregatedDataVariants>(
-            _agg_data.get(), get_data_types(probe_exprs),
-            Base::_parent->template cast<StreamingAggOperatorX>()._is_first_phase));
-    return Status::OK();
+               _agg_data->context);
 }
 
 Status StreamingAggLocalState::do_pre_agg(RuntimeState* state, Block* input_block,
@@ -216,8 +209,8 @@ bool StreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                         return false;
                     },
-                    [&](auto& agg_method) -> bool {
-                        auto& hash_tbl = *agg_method.hash_table;
+                    [&](auto& context) -> bool {
+                        auto& hash_tbl = context.table();
                         auto [ht_mem, ht_rows] =
                                 std::pair {hash_tbl.get_buffer_size_in_bytes(), hash_tbl.size()};
 
@@ -270,7 +263,7 @@ bool StreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         _should_expand_hash_table = current_reduction > min_reduction;
                         return _should_expand_hash_table;
                     }},
-            _agg_data->method_variant);
+            _agg_data->context);
 }
 
 size_t StreamingAggLocalState::_memory_usage() const {
@@ -281,14 +274,12 @@ size_t StreamingAggLocalState::_memory_usage() const {
         usage += _aggregate_data_container->memory_usage();
     }
 
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) {
-                             usage += agg_method.hash_table->get_buffer_size_in_bytes();
-                         }},
-               _agg_data->method_variant);
+    std::visit(
+            Overload {[&](std::monostate& arg) -> void {
+                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
+                      },
+                      [&](auto& context) { usage += context.table().get_buffer_size_in_bytes(); }},
+            _agg_data->context);
 
     return usage;
 }
@@ -310,8 +301,8 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
                     [&](std::monostate& arg) {
                         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                     },
-                    [&](auto& agg_method) {
-                        auto& hash_tbl = *agg_method.hash_table;
+                    [&](auto& context) {
+                        auto& hash_tbl = context.table();
                         /// If too much memory is used during the pre-aggregation stage,
                         /// it is better to output the data directly without performing further aggregation.
                         // do not try to do agg, just init and serialize directly return the out_block
@@ -321,7 +312,7 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
                             ret_flag = true;
                         }
                     }},
-            _agg_data->method_variant);
+            _agg_data->context);
 
     return ret_flag;
 }
@@ -373,523 +364,6 @@ IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows) {
     return starts;
 }
 
-} // namespace
-
-Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_block,
-                                                            doris::Block* out_block) {
-    SCOPED_TIMER(_build_timer);
-    DCHECK(!_probe_expr_ctxs.empty());
-
-    auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
-
-    size_t key_size = _probe_expr_ctxs.size();
-    ColumnRawPtrs key_columns(key_size);
-    {
-        SCOPED_TIMER(_expr_timer);
-        for (size_t i = 0; i < key_size; ++i) {
-            int result_column_id = -1;
-            RETURN_IF_ERROR(_probe_expr_ctxs[i]->execute(in_block, &result_column_id));
-            in_block->get_by_position(result_column_id).column =
-                    in_block->get_by_position(result_column_id)
-                            .column->convert_to_full_column_if_const();
-            auto mutable_column =
-                    IColumn::mutate(std::move(in_block->get_by_position(result_column_id).column));
-            mutable_column->replace_float_special_values();
-            in_block->get_by_position(result_column_id).column = std::move(mutable_column);
-            key_columns[i] = in_block->get_by_position(result_column_id).column.get();
-        }
-    }
-
-    uint32_t rows = (uint32_t)in_block->rows();
-
-    if (_should_not_do_pre_agg(rows)) {
-        // Compact runs can emit fewer rows than they received. None reached the hash table.
-        _bypassed_input_rows += rows;
-        if (key_size == 1 && p._is_first_phase && limit < 0 && _aggregate_evaluators.size() == 1 &&
-            _aggregate_evaluators[0]->supports_streaming_agg_run_serialization()) {
-            auto* evaluator = _aggregate_evaluators[0];
-            const auto starts = find_bigint_runs(*key_columns[0], rows);
-            if (!starts.empty()) {
-                auto key_column = key_columns[0]->clone_empty();
-                key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
-                auto values = evaluator->create_serialize_column();
-                values->reserve(starts.size());
-                RETURN_IF_ERROR(evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
-                *out_block =
-                        Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
-                                _probe_expr_ctxs[0]->root()->expr_name()},
-                               {std::move(values), evaluator->get_serialized_type(), ""}});
-                return Status::OK();
-            }
-        }
-        // Serializing a row as a single-row state may allocate from the arena (collect, map,
-        // foreach, ...). Those bytes are dead once the state is serialized, so they must not
-        // accumulate in the operator-lifetime `_agg_arena_pool` for every pass-through block.
-        Arena pass_through_arena;
-        if (limit > 0) {
-            DCHECK(do_sort_limit);
-            // The heap is only ever seeded on the aggregation path: the hash table can only
-            // grow there, and that path latches as soon as it holds `limit` groups. So here
-            // the heap either exists already or the table is still too small to build one.
-            if (need_do_sort_limit == 1) {
-                // Only drop rows that the current boundary already excludes. The boundary must
-                // not be tightened from pass-through rows: they never enter the hash table, so
-                // the heap cannot tell a new group from one it already holds and would count
-                // the same group twice, discarding a group that belongs in the TopN result.
-                // Aggregation resumed later refreshes the heap through hash table insertion.
-                if (_do_limit_filter(rows, key_columns)) {
-                    bool need_filter = std::find(need_computes.begin(), need_computes.end(), 1) !=
-                                       need_computes.end();
-                    if (need_filter) {
-                        Block::filter_block_internal(in_block, need_computes);
-                        rows = (uint32_t)in_block->rows();
-                    } else {
-                        return Status::OK();
-                    }
-                }
-            }
-        }
-        bool mem_reuse = p._make_nullable_keys.empty() && out_block->mem_reuse();
-
-        if (mem_reuse) {
-            auto columns_guard = out_block->mutate_columns_scoped();
-            MutableColumns& columns = columns_guard.mutable_columns();
-            for (int i = 0; i != _aggregate_evaluators.size(); ++i) {
-                SCOPED_TIMER(_insert_values_to_column_timer);
-                RETURN_IF_ERROR(_aggregate_evaluators[i]->streaming_agg_serialize_to_column(
-                        in_block, columns[i + key_size], rows, pass_through_arena));
-            }
-            for (int i = 0; i < key_size; ++i) {
-                columns[i]->insert_range_from(*key_columns[i], 0, rows);
-            }
-            return Status::OK();
-        }
-
-        std::vector<DataTypePtr> data_types;
-        MutableColumns value_columns;
-        for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-            auto data_type = _aggregate_evaluators[i]->get_serialized_type();
-            value_columns.emplace_back(_aggregate_evaluators[i]->create_serialize_column());
-            data_types.emplace_back(data_type);
-        }
-
-        for (int i = 0; i != _aggregate_evaluators.size(); ++i) {
-            SCOPED_TIMER(_insert_values_to_column_timer);
-            RETURN_IF_ERROR(_aggregate_evaluators[i]->streaming_agg_serialize_to_column(
-                    in_block, value_columns[i], rows, pass_through_arena));
-        }
-
-        ColumnsWithTypeAndName columns_with_schema;
-        for (int i = 0; i < key_size; ++i) {
-            columns_with_schema.emplace_back(key_columns[i]->clone_resized(rows),
-                                             _probe_expr_ctxs[i]->root()->data_type(),
-                                             _probe_expr_ctxs[i]->root()->expr_name());
-        }
-        for (int i = 0; i < value_columns.size(); ++i) {
-            columns_with_schema.emplace_back(std::move(value_columns[i]), data_types[i], "");
-        }
-        out_block->swap(Block(columns_with_schema));
-    } else {
-        _places.resize(rows);
-        bool need_agg = true;
-        if (need_do_sort_limit != 1) {
-            if (_use_simple_count) {
-                _emplace_into_hash_table_inline_count(key_columns, rows);
-                need_agg = false;
-            } else {
-                _emplace_into_hash_table(_places.data(), key_columns, rows);
-            }
-        } else {
-            need_agg = _emplace_into_hash_table_limit(_places.data(), in_block, key_columns, rows);
-        }
-
-        if (need_agg) {
-            for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-                RETURN_IF_ERROR(_aggregate_evaluators[i]->execute_batch_add(
-                        in_block, p._offsets_of_aggregate_states[i], _places.data(),
-                        _agg_arena_pool, _should_expand_hash_table));
-            }
-            if (limit > 0 && need_do_sort_limit == -1 && _get_hash_table_size() >= limit) {
-                need_do_sort_limit = 1;
-                build_limit_heap(_get_hash_table_size());
-            }
-        }
-    }
-
-    return Status::OK();
-}
-
-Status StreamingAggLocalState::_create_agg_status(AggregateDataPtr data) {
-    auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
-    for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-        try {
-            _aggregate_evaluators[i]->create(data + p._offsets_of_aggregate_states[i]);
-        } catch (...) {
-            for (int j = 0; j < i; ++j) {
-                _aggregate_evaluators[j]->destroy(data + p._offsets_of_aggregate_states[j]);
-            }
-            throw;
-        }
-    }
-    return Status::OK();
-}
-
-Status StreamingAggLocalState::_get_results_with_serialized_key(RuntimeState* state, Block* block,
-                                                                bool* eos) {
-    SCOPED_TIMER(_get_results_timer);
-    auto& p = _parent->cast<StreamingAggOperatorX>();
-    const auto key_size = _probe_expr_ctxs.size();
-    const auto agg_size = _aggregate_evaluators.size();
-    MutableColumns value_columns(agg_size);
-    DataTypes value_data_types(agg_size);
-
-    // non-nullable column(id in `_make_nullable_keys`) will be converted to nullable.
-    bool mem_reuse = p._make_nullable_keys.empty() && block->mem_reuse();
-
-    MutableColumns key_columns;
-    for (int i = 0; i < key_size; ++i) {
-        if (mem_reuse) {
-            key_columns.emplace_back(IColumn::mutate(std::move(block->get_by_position(i).column)));
-        } else {
-            key_columns.emplace_back(_probe_expr_ctxs[i]->root()->data_type()->create_column());
-        }
-    }
-
-    std::visit(
-            Overload {[&](std::monostate& arg) -> void {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                      },
-                      [&](auto& agg_method) -> void {
-                          agg_method.init_iterator();
-                          auto& data = *agg_method.hash_table;
-                          const auto size = std::min(data.size(), size_t(state->batch_size()));
-                          using KeyType = std::decay_t<decltype(agg_method)>::Key;
-                          std::vector<KeyType> keys(size);
-
-                          if (_use_simple_count) {
-                              DCHECK_EQ(_aggregate_evaluators.size(), 1);
-
-                              value_data_types[0] = _aggregate_evaluators[0]->get_serialized_type();
-                              if (mem_reuse) {
-                                  value_columns[0] = IColumn::mutate(
-                                          std::move(block->get_by_position(key_size).column));
-                              } else {
-                                  value_columns[0] =
-                                          _aggregate_evaluators[0]->create_serialize_column();
-                              }
-
-                              auto& count_col =
-                                      assert_cast<ColumnFixedLengthObject&>(*value_columns[0]);
-                              uint32_t num_rows = 0;
-                              {
-                                  SCOPED_TIMER(_hash_table_iterate_timer);
-                                  auto& it = agg_method.begin;
-                                  while (it != agg_method.end && num_rows < state->batch_size()) {
-                                      keys[num_rows] = it.get_first();
-                                      auto inline_count =
-                                              reinterpret_cast<const UInt64&>(it.get_second());
-                                      count_col.insert_data(
-                                              reinterpret_cast<const char*>(&inline_count),
-                                              sizeof(UInt64));
-                                      ++it;
-                                      ++num_rows;
-                                  }
-                              }
-
-                              {
-                                  SCOPED_TIMER(_insert_keys_to_column_timer);
-                                  agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                              }
-
-                              // Handle null key if present
-                              if (agg_method.begin == agg_method.end) {
-                                  if (agg_method.hash_table->has_null_key_data()) {
-                                      DCHECK(key_columns.size() == 1);
-                                      DCHECK(key_columns[0]->is_nullable());
-                                      if (num_rows < state->batch_size()) {
-                                          key_columns[0]->insert_data(nullptr, 0);
-                                          auto mapped =
-                                                  agg_method.hash_table->template get_null_key_data<
-                                                          AggregateDataPtr>();
-                                          count_col.resize(num_rows + 1);
-                                          *reinterpret_cast<UInt64*>(count_col.get_data().data() +
-                                                                     num_rows * sizeof(UInt64)) =
-                                                  std::bit_cast<UInt64>(mapped);
-                                          *eos = true;
-                                      }
-                                  } else {
-                                      *eos = true;
-                                  }
-                              }
-                              return;
-                          }
-
-                          if (_values.size() < size + 1) {
-                              _values.resize(size + 1);
-                          }
-
-                          uint32_t num_rows = 0;
-                          _aggregate_data_container->init_once();
-                          auto& iter = _aggregate_data_container->iterator;
-
-                          {
-                              SCOPED_TIMER(_hash_table_iterate_timer);
-                              while (iter != _aggregate_data_container->end() &&
-                                     num_rows < state->batch_size()) {
-                                  keys[num_rows] = iter.template get_key<KeyType>();
-                                  _values[num_rows] = iter.get_aggregate_data();
-                                  ++iter;
-                                  ++num_rows;
-                              }
-                          }
-
-                          {
-                              SCOPED_TIMER(_insert_keys_to_column_timer);
-                              agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                          }
-
-                          if (iter == _aggregate_data_container->end()) {
-                              if (agg_method.hash_table->has_null_key_data()) {
-                                  // only one key of group by support wrap null key
-                                  // here need additional processing logic on the null key / value
-                                  DCHECK(key_columns.size() == 1);
-                                  DCHECK(key_columns[0]->is_nullable());
-                                  if (agg_method.hash_table->has_null_key_data()) {
-                                      key_columns[0]->insert_data(nullptr, 0);
-                                      _values[num_rows] =
-                                              agg_method.hash_table->template get_null_key_data<
-                                                      AggregateDataPtr>();
-                                      ++num_rows;
-                                      *eos = true;
-                                  }
-                              } else {
-                                  *eos = true;
-                              }
-                          }
-
-                          {
-                              SCOPED_TIMER(_insert_values_to_column_timer);
-                              for (size_t i = 0; i < _aggregate_evaluators.size(); ++i) {
-                                  value_data_types[i] =
-                                          _aggregate_evaluators[i]->get_serialized_type();
-                                  if (mem_reuse) {
-                                      value_columns[i] = IColumn::mutate(std::move(
-                                              block->get_by_position(i + key_size).column));
-                                  } else {
-                                      value_columns[i] =
-                                              _aggregate_evaluators[i]->create_serialize_column();
-                                  }
-                                  _aggregate_evaluators[i]->serialize_to_column(
-                                          _values, p._offsets_of_aggregate_states[i],
-                                          value_columns[i], num_rows);
-                              }
-                          }
-                      }},
-            _agg_data->method_variant);
-
-    if (mem_reuse) {
-        MutableColumns columns(block->columns());
-        for (int i = 0; i < key_size; ++i) {
-            columns[i] = std::move(key_columns[i]);
-        }
-        for (int i = 0; i < agg_size; ++i) {
-            columns[key_size + i] = std::move(value_columns[i]);
-        }
-        block->set_columns(std::move(columns));
-    } else {
-        ColumnsWithTypeAndName columns_with_schema;
-        for (int i = 0; i < key_size; ++i) {
-            columns_with_schema.emplace_back(std::move(key_columns[i]),
-                                             _probe_expr_ctxs[i]->root()->data_type(),
-                                             _probe_expr_ctxs[i]->root()->expr_name());
-        }
-        for (int i = 0; i < agg_size; ++i) {
-            columns_with_schema.emplace_back(std::move(value_columns[i]), value_data_types[i], "");
-        }
-        *block = Block(columns_with_schema);
-    }
-
-    return Status::OK();
-}
-
-void StreamingAggLocalState::make_nullable_output_key(Block* block) {
-    if (block->rows() != 0) {
-        for (auto cid : _parent->cast<StreamingAggOperatorX>()._make_nullable_keys) {
-            block->get_by_position(cid).column = make_nullable(block->get_by_position(cid).column);
-            block->get_by_position(cid).type = make_nullable(block->get_by_position(cid).type);
-        }
-    }
-}
-
-void StreamingAggLocalState::_destroy_agg_status(AggregateDataPtr data) {
-    for (int i = 0; i < _aggregate_evaluators.size(); ++i) {
-        _aggregate_evaluators[i]->destroy(
-                data + _parent->cast<StreamingAggOperatorX>()._offsets_of_aggregate_states[i]);
-    }
-}
-
-MutableColumns StreamingAggLocalState::_get_keys_hash_table() {
-    return std::visit(
-            Overload {[&](std::monostate& arg) {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                          return MutableColumns();
-                      },
-                      [&](auto&& agg_method) -> MutableColumns {
-                          MutableColumns key_columns;
-                          for (int i = 0; i < _probe_expr_ctxs.size(); ++i) {
-                              key_columns.emplace_back(
-                                      _probe_expr_ctxs[i]->root()->data_type()->create_column());
-                          }
-                          auto& data = *agg_method.hash_table;
-                          bool has_null_key = data.has_null_key_data();
-                          const auto size = data.size() - has_null_key;
-                          using KeyType = std::decay_t<decltype(agg_method)>::Key;
-                          std::vector<KeyType> keys(size);
-
-                          uint32_t num_rows = 0;
-                          auto iter = _aggregate_data_container->begin();
-                          {
-                              while (iter != _aggregate_data_container->end()) {
-                                  keys[num_rows] = iter.get_key<KeyType>();
-                                  ++iter;
-                                  ++num_rows;
-                              }
-                          }
-                          agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                          if (has_null_key) {
-                              key_columns[0]->insert_data(nullptr, 0);
-                          }
-                          return key_columns;
-                      }},
-            _agg_data->method_variant);
-}
-
-void StreamingAggLocalState::build_limit_heap(size_t hash_table_size) {
-    limit_columns = _get_keys_hash_table();
-    for (size_t i = 0; i < hash_table_size; ++i) {
-        limit_heap.emplace(i, limit_columns, order_directions, null_directions);
-    }
-    while (hash_table_size > limit) {
-        limit_heap.pop();
-        hash_table_size--;
-    }
-    limit_columns_min = limit_heap.top()._row_id;
-}
-
-void StreamingAggLocalState::_refresh_limit_heap(size_t i, ColumnRawPtrs& key_columns) {
-    for (int j = 0; j < key_columns.size(); ++j) {
-        limit_columns[j]->insert_from(*key_columns[j], i);
-    }
-    limit_heap.emplace(limit_columns[0]->size() - 1, limit_columns, order_directions,
-                       null_directions);
-    limit_heap.pop();
-    limit_columns_min = limit_heap.top()._row_id;
-}
-
-bool StreamingAggLocalState::_emplace_into_hash_table_limit(AggregateDataPtr* places, Block* block,
-                                                            ColumnRawPtrs& key_columns,
-                                                            uint32_t num_rows) {
-    return std::visit(
-            Overload {[&](std::monostate& arg) {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                          return true;
-                      },
-                      [&](auto&& agg_method) -> bool {
-                          SCOPED_TIMER(_hash_table_compute_timer);
-                          using HashMethodType = std::decay_t<decltype(agg_method)>;
-                          using AggState = typename HashMethodType::State;
-
-                          bool need_filter = _do_limit_filter(num_rows, key_columns);
-                          if (auto need_agg =
-                                      std::find(need_computes.begin(), need_computes.end(), 1);
-                              need_agg != need_computes.end()) {
-                              if (need_filter) {
-                                  Block::filter_block_internal(block, need_computes);
-                                  num_rows = (uint32_t)block->rows();
-                              }
-
-                              AggState state(key_columns);
-                              agg_method.init_serialized_keys(key_columns, num_rows);
-                              size_t i = 0;
-
-                              auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                                  try {
-                                      HashMethodType::try_presis_key_and_origin(key, origin,
-                                                                                _agg_arena_pool);
-                                      auto mapped = _aggregate_data_container->append_data(origin);
-                                      auto st = _create_agg_status(mapped);
-                                      if (!st) {
-                                          throw Exception(st.code(), st.to_string());
-                                      }
-                                      ctor(key, mapped);
-                                      _refresh_limit_heap(i, key_columns);
-                                  } catch (...) {
-                                      // Exception-safety - if it can not allocate memory or create status,
-                                      // the destructors will not be called.
-                                      ctor(key, nullptr);
-                                      throw;
-                                  }
-                              };
-
-                              auto creator_for_null_key = [&](auto& mapped) {
-                                  auto* new_state = _agg_arena_pool.aligned_alloc(
-                                          Base::_parent->template cast<StreamingAggOperatorX>()
-                                                  ._total_size_of_aggregate_states,
-                                          Base::_parent->template cast<StreamingAggOperatorX>()
-                                                  ._align_aggregate_states);
-                                  auto st = _create_agg_status(new_state);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
-                                  commit_aggregate_state(
-                                          mapped, new_state,
-                                          [&] { _refresh_limit_heap(i, key_columns); },
-                                          [&](auto* state) { _destroy_agg_status(state); });
-                              };
-
-                              SCOPED_TIMER(_hash_table_emplace_timer);
-                              lazy_emplace_batch(
-                                      agg_method, state, num_rows, creator, creator_for_null_key,
-                                      [&](uint32_t row) { i = row; },
-                                      [&](uint32_t row, auto& mapped) { places[row] = mapped; });
-                              COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                              return true;
-                          }
-                          return false;
-                      }},
-            _agg_data->method_variant);
-}
-
-bool StreamingAggLocalState::_do_limit_filter(size_t num_rows, ColumnRawPtrs& key_columns) {
-    SCOPED_TIMER(_hash_table_limit_compute_timer);
-    if (num_rows) {
-        cmp_res.resize(num_rows);
-        need_computes.resize(num_rows);
-        memset(need_computes.data(), 0, need_computes.size());
-        memset(cmp_res.data(), 0, cmp_res.size());
-
-        const auto key_size = null_directions.size();
-        for (int i = 0; i < key_size; i++) {
-            key_columns[i]->compare_internal(limit_columns_min, *limit_columns[i],
-                                             null_directions[i], order_directions[i], cmp_res,
-                                             need_computes.data());
-        }
-
-        auto set_computes_arr = [](auto* __restrict res, auto* __restrict computes, size_t rows) {
-            for (size_t i = 0; i < rows; ++i) {
-                computes[i] = computes[i] == res[i];
-            }
-        };
-        set_computes_arr(cmp_res.data(), need_computes.data(), num_rows);
-
-        return std::find(need_computes.begin(), need_computes.end(), 0) != need_computes.end();
-    }
-
-    return false;
-}
-
-namespace {
-
 constexpr size_t MAX_COMPACT_STRING_GROUPS = 16;
 
 const uint8_t* single_byte_string_data(const IColumn& column, uint32_t rows) {
@@ -914,7 +388,7 @@ const uint8_t* single_byte_string_data(const IColumn& column, uint32_t rows) {
     return single_byte ? strings->get_chars().data() : nullptr;
 }
 
-size_t compact_short_string_groups(const ColumnRawPtrs& columns, uint32_t rows,
+size_t compact_short_string_groups(const EqualityKeyColumns& columns, uint32_t rows,
                                    PaddedPODArray<uint8_t>& group_ids,
                                    std::array<uint32_t, MAX_COMPACT_STRING_GROUPS>& first_rows) {
     if (columns.size() != 2 || rows < 256) {
@@ -983,120 +457,194 @@ size_t compact_short_string_groups(const ColumnRawPtrs& columns, uint32_t rows,
     return groups;
 }
 
-} // namespace
-
-void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
-                                                      ColumnRawPtrs& key_columns,
-                                                      const uint32_t num_rows) {
-    if (_use_simple_count) {
-        _emplace_into_hash_table_inline_count(key_columns, num_rows);
-        return;
+// Probe one representative per pair and scatter its state to the original rows.
+// Release the optional row IDs before the caller falls back to ordinary insertion.
+bool try_emplace_short_string_groups(const AggregateLookup& lookup, const AggregateGroups& groups,
+                                     const EqualityKeyColumns& columns, uint32_t rows,
+                                     AggregateDataPtr* places) {
+    PaddedPODArray<uint8_t> group_ids;
+    std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
+    const auto count = compact_short_string_groups(columns, rows, group_ids, first_rows);
+    if (count == 0) {
+        return false;
     }
 
-    // End the optional row ID buffer's lifetime before the ordinary hash path allocates keys.
+    TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
+    MutableColumns representatives;
+    ColumnRawPtrs representative_keys;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        const auto* column = columns[i];
+        auto compact = column->clone_empty();
+        for (size_t group = 0; group < count; ++group) {
+            compact->insert_from(*column, first_rows[group]);
+        }
+        representative_keys.push_back(compact.get());
+        representatives.push_back(std::move(compact));
+    }
+    std::array<AggregateDataPtr, MAX_COMPACT_STRING_GROUPS> representative_places;
+    lookup.emplace(EqualityKeyColumns(representative_keys), groups, representative_places.data());
+    for (uint32_t row = 0; row < rows; ++row) {
+        places[row] = representative_places[group_ids[row]];
+    }
+    COUNTER_UPDATE(lookup.input_counter, rows - count);
+    return true;
+}
+
+} // namespace
+
+Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_block,
+                                                            doris::Block* out_block) {
+    SCOPED_TIMER(_build_timer);
+    DCHECK(!_probe_expr_ctxs.empty());
+
+    std::vector<int> slots;
     {
-        PaddedPODArray<uint8_t> group_ids;
-        std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
-        const auto groups =
-                compact_short_string_groups(key_columns, num_rows, group_ids, first_rows);
-        if (groups != 0) {
-            TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
-            MutableColumns representatives;
-            ColumnRawPtrs representative_keys;
-            for (const auto* column : key_columns) {
-                auto compact = column->clone_empty();
-                for (size_t group = 0; group < groups; ++group) {
-                    compact->insert_from(*column, first_rows[group]);
-                }
-                representative_keys.push_back(compact.get());
-                representatives.push_back(std::move(compact));
-            }
-            std::array<AggregateDataPtr, MAX_COMPACT_STRING_GROUPS> representative_places;
-            _emplace_into_hash_table(representative_places.data(), representative_keys,
-                                     cast_set<uint32_t>(groups));
-            for (uint32_t row = 0; row < num_rows; ++row) {
-                places[row] = representative_places[group_ids[row]];
-            }
-            COUNTER_UPDATE(_hash_table_input_counter, num_rows - groups);
-            return;
+        SCOPED_TIMER(_expr_timer);
+        RETURN_IF_ERROR(evaluate_grouping_exprs(*in_block, _probe_expr_ctxs, slots));
+    }
+    const auto input_rows = cast_set<uint32_t>(in_block->rows());
+    const bool pass_through = _should_not_do_pre_agg(input_rows);
+    if (pass_through) {
+        // Count input rows before filtering or compacting runs. None reach the hash table.
+        _bypassed_input_rows += input_rows;
+    }
+    // Pass-through rows can use an existing boundary, but cannot update it:
+    // a group already in the heap could otherwise take a second slot.
+    if (_ordered_limit && _ordered_limit->ready()) {
+        SCOPED_TIMER(_hash_table_limit_compute_timer);
+        _ordered_limit->filter(*in_block, slots);
+        if (in_block->empty()) {
+            return Status::OK();
+        }
+    }
+    const auto key_columns = [&] {
+        SCOPED_TIMER(_expr_timer);
+        return EqualityKeyColumns(*in_block, slots);
+    }();
+    if (pass_through) {
+        return _serialize_pass_through(in_block, out_block, key_columns);
+    }
+
+    const AggregateLookup lookup {.data = *_agg_data,
+                                  .compute_timer = _hash_table_compute_timer,
+                                  .emplace_timer = _hash_table_emplace_timer,
+                                  .input_counter = _hash_table_input_counter};
+    if (_use_simple_count) {
+        lookup.count(key_columns, _agg_arena_pool);
+        return Status::OK();
+    }
+
+    auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
+    const auto rows = cast_set<uint32_t>(in_block->rows());
+    _places.resize(rows);
+    const AggregateGroups groups {.arena = _agg_arena_pool,
+                                  .evaluators = _aggregate_evaluators,
+                                  .offsets = p._offsets_of_aggregate_states,
+                                  .state_size = p._total_size_of_aggregate_states,
+                                  .alignment = p._align_aggregate_states,
+                                  .container = _aggregate_data_container.get(),
+                                  .limit = _ordered_limit.get()};
+    if ((_ordered_limit && _ordered_limit->ready()) ||
+        !try_emplace_short_string_groups(lookup, groups, key_columns, rows, _places.data())) {
+        lookup.emplace(key_columns, groups, _places.data());
+    }
+    for (size_t i = 0; i < _aggregate_evaluators.size(); ++i) {
+        RETURN_IF_ERROR(_aggregate_evaluators[i]->execute_batch_add(
+                in_block, p._offsets_of_aggregate_states[i], _places.data(), _agg_arena_pool,
+                _should_expand_hash_table));
+    }
+    if (_ordered_limit && !_ordered_limit->ready() &&
+        _get_hash_table_size() >= _ordered_limit->limit()) {
+        _ordered_limit->build(*_agg_data, *_aggregate_data_container, _probe_expr_ctxs);
+    }
+    return Status::OK();
+}
+
+Status StreamingAggLocalState::_serialize_pass_through(Block* in_block, Block* out_block,
+                                                       const EqualityKeyColumns& key_columns) {
+    auto& p = Base::_parent->template cast<StreamingAggOperatorX>();
+    const auto key_size = key_columns.size();
+    const auto rows = cast_set<uint32_t>(in_block->rows());
+    if (key_size == 1 && p._is_first_phase && p._sort_limit < 0 &&
+        _aggregate_evaluators.size() == 1 &&
+        _aggregate_evaluators[0]->supports_streaming_agg_run_serialization()) {
+        auto* evaluator = _aggregate_evaluators[0];
+        const auto starts = find_bigint_runs(*key_columns[0], rows);
+        if (!starts.empty()) {
+            auto key_column = key_columns[0]->clone_empty();
+            key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
+            auto values = evaluator->create_serialize_column();
+            values->reserve(starts.size());
+            RETURN_IF_ERROR(evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
+            *out_block = Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
+                                 _probe_expr_ctxs[0]->root()->expr_name()},
+                                {std::move(values), evaluator->get_serialized_type(), ""}});
+            return Status::OK();
         }
     }
 
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) -> void {
-                             SCOPED_TIMER(_hash_table_compute_timer);
-                             using HashMethodType = std::decay_t<decltype(agg_method)>;
-                             using AggState = typename HashMethodType::State;
-                             AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
+    // Single-row aggregate states can allocate scratch bytes (collect, map,
+    // foreach, ...). Release them after this block, including on failure.
+    Arena pass_through_arena;
+    auto serialize = [&](AggFnEvaluator* evaluator, MutableColumnPtr& dst) {
+        SCOPED_TIMER(_insert_values_to_column_timer);
+        return evaluator->streaming_agg_serialize_to_column(in_block, dst, rows,
+                                                            pass_through_arena);
+    };
+    if (p._make_nullable_keys.empty() && out_block->mem_reuse()) {
+        auto guard = out_block->mutate_columns_scoped();
+        auto& columns = guard.mutable_columns();
+        for (size_t i = 0; i < _aggregate_evaluators.size(); ++i) {
+            RETURN_IF_ERROR(serialize(_aggregate_evaluators[i], columns[key_size + i]));
+        }
+        for (size_t i = 0; i < key_size; ++i) {
+            columns[i]->insert_range_from(*key_columns[i], 0, rows);
+        }
+        return Status::OK();
+    }
 
-                             auto creator = [this](const auto& ctor, auto& key, auto& origin) {
-                                 HashMethodType::try_presis_key_and_origin(key, origin,
-                                                                           _agg_arena_pool);
-                                 auto mapped = _aggregate_data_container->append_data(origin);
-                                 auto st = _create_agg_status(mapped);
-                                 if (!st) {
-                                     throw Exception(st.code(), st.to_string());
-                                 }
-                                 ctor(key, mapped);
-                             };
-
-                             auto creator_for_null_key = [&](auto& mapped) {
-                                 mapped = _agg_arena_pool.aligned_alloc(
-                                         Base::_parent->template cast<StreamingAggOperatorX>()
-                                                 ._total_size_of_aggregate_states,
-                                         Base::_parent->template cast<StreamingAggOperatorX>()
-                                                 ._align_aggregate_states);
-                                 auto st = _create_agg_status(mapped);
-                                 if (!st) {
-                                     throw Exception(st.code(), st.to_string());
-                                 }
-                             };
-
-                             SCOPED_TIMER(_hash_table_emplace_timer);
-                             lazy_emplace_batch(
-                                     agg_method, state, num_rows, creator, creator_for_null_key,
-                                     [&](uint32_t row, auto& mapped) { places[row] = mapped; });
-
-                             COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                         }},
-               _agg_data->method_variant);
+    ColumnsWithTypeAndName columns;
+    columns.reserve(key_size + _aggregate_evaluators.size());
+    for (size_t i = 0; i < key_size; ++i) {
+        const auto& expr = _probe_expr_ctxs[i]->root();
+        columns.emplace_back(key_columns[i]->clone_resized(rows), expr->data_type(),
+                             expr->expr_name());
+    }
+    for (auto* evaluator : _aggregate_evaluators) {
+        auto values = evaluator->create_serialize_column();
+        RETURN_IF_ERROR(serialize(evaluator, values));
+        columns.emplace_back(std::move(values), evaluator->get_serialized_type(), "");
+    }
+    out_block->swap(Block(std::move(columns)));
+    return Status::OK();
 }
 
-void StreamingAggLocalState::_emplace_into_hash_table_inline_count(ColumnRawPtrs& key_columns,
-                                                                   uint32_t num_rows) {
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) -> void {
-                             SCOPED_TIMER(_hash_table_compute_timer);
-                             using HashMethodType = std::decay_t<decltype(agg_method)>;
-                             using AggState = typename HashMethodType::State;
-                             AggState state(key_columns);
-                             agg_method.init_serialized_keys(key_columns, num_rows);
+bool StreamingAggLocalState::_read_groups(RuntimeState* state, Block* block) {
+    SCOPED_TIMER(_get_results_timer);
+    const auto& parent = _parent->cast<StreamingAggOperatorX>();
+    using Source = AggregateGroupReader::Source;
+    const AggregateGroupReader reader {
+            .data = *_agg_data,
+            .source = _use_simple_count ? Source::inline_count()
+                                        : Source::from_states(*_aggregate_data_container),
+            .key_exprs = _probe_expr_ctxs,
+            .evaluators = _aggregate_evaluators,
+            .offsets = parent._offsets_of_aggregate_states,
+            .values = _values,
+            .iterate_timer = _hash_table_iterate_timer,
+            .insert_keys_timer = _insert_keys_to_column_timer,
+            .insert_values_timer = _insert_values_to_column_timer};
+    const bool reuse = parent._make_nullable_keys.empty() && block->mem_reuse();
+    return reader.read(*block, state->batch_size(), reuse, nullptr);
+}
 
-                             auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                                 HashMethodType::try_presis_key_and_origin(key, origin,
-                                                                           _agg_arena_pool);
-                                 AggregateDataPtr mapped = nullptr;
-                                 ctor(key, mapped);
-                             };
-
-                             auto creator_for_null_key = [&](auto& mapped) { mapped = nullptr; };
-
-                             SCOPED_TIMER(_hash_table_emplace_timer);
-                             lazy_emplace_batch(agg_method, state, num_rows, creator,
-                                                creator_for_null_key, [&](uint32_t, auto& mapped) {
-                                                    ++reinterpret_cast<UInt64&>(mapped);
-                                                });
-
-                             COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                         }},
-               _agg_data->method_variant);
+void StreamingAggLocalState::make_nullable_output_key(Block* block) {
+    if (block->rows() != 0) {
+        for (auto cid : _parent->cast<StreamingAggOperatorX>()._make_nullable_keys) {
+            block->get_by_position(cid).column = make_nullable(block->get_by_position(cid).column);
+            block->get_by_position(cid).type = make_nullable(block->get_by_position(cid).type);
+        }
+    }
 }
 
 StreamingAggOperatorX::StreamingAggOperatorX(ObjectPool* pool, int operator_id,
@@ -1167,7 +715,6 @@ Status StreamingAggOperatorX::init(const TPlanNode& tnode, RuntimeState* state) 
     if (tnode.agg_node.__isset.agg_sort_info_by_group_key) {
         _sort_limit = _limit;
         _limit = -1;
-        _do_sort_limit = true;
         const auto& agg_sort_info = tnode.agg_node.agg_sort_info_by_group_key;
         DCHECK_EQ(agg_sort_info.nulls_first.size(), agg_sort_info.is_asc_order.size());
 
@@ -1281,9 +828,6 @@ Status StreamingAggLocalState::close(RuntimeState* state) {
     }
     SCOPED_TIMER(Base::exec_time_counter());
     SCOPED_TIMER(Base::_close_timer);
-    if (Base::_closed) {
-        return Status::OK();
-    }
     _pre_aggregated_block->clear();
     PODArray<AggregateDataPtr> tmp_places;
     _places.swap(tmp_places);
@@ -1293,13 +837,16 @@ Status StreamingAggLocalState::close(RuntimeState* state) {
         std::visit(Overload {[&](std::monostate& arg) -> void {
                                  // Do nothing
                              },
-                             [&](auto& agg_method) {
+                             [&](auto& context) {
                                  COUNTER_SET(_hash_table_size_counter,
-                                             int64_t(agg_method.hash_table->size()));
+                                             int64_t(context.table().size()));
                              }},
-                   _agg_data->method_variant);
+                   _agg_data->context);
     }
-    _close_with_serialized_key();
+    if (!_use_simple_count) {
+        destroy_groups(*_agg_data, _aggregate_evaluators,
+                       _parent->cast<StreamingAggOperatorX>()._offsets_of_aggregate_states);
+    }
     _agg_arena_pool.clear(true);
     return Base::close(state);
 }
@@ -1316,7 +863,7 @@ Status StreamingAggOperatorX::pull(RuntimeState* state, Block* block, bool* eos)
         local_state._pre_aggregated_block->swap(*block);
         state->get_query_ctx()->resource_ctx()->io_context()->update_process_rows(block->rows());
     } else {
-        RETURN_IF_ERROR(local_state._get_results_with_serialized_key(state, block, eos));
+        *eos = local_state._read_groups(state, block);
         local_state.make_nullable_output_key(block);
         // dispose the having clause, should not be execute in prestreaming agg
         RETURN_IF_ERROR(local_state.filter_block(local_state._conjuncts, block));

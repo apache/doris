@@ -37,12 +37,14 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SignBit;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalBlackholeSink;
@@ -195,6 +197,21 @@ class ConstantPropagationTest {
         assertRewrite("a = 1 and a * 3 = 10", "FALSE", true);
         // `a = 1` will not propagate.
         assertRewrite("a = 1 and a * 3 = 10", "a = 1 and a * 3 = 10", false);
+    }
+
+    @Test
+    void testEqualityToZeroDoesNotDetermineFloatingPointSign() {
+        Expression zero = new EqualTo(scoreGrade, new DoubleLiteral(0.0));
+        Expression sign = new SignBit(scoreGrade);
+        LogicalFilter<?> equalToZero = new LogicalFilter<>(ImmutableSet.of(zero), score);
+        Assertions.assertFalse(equalToZero.getLogicalProperties().getTrait().isUniformAndHasConstValue(scoreGrade));
+        LogicalFilter<?> nonzero = new LogicalFilter<>(
+                ImmutableSet.of(new EqualTo(scoreGrade, new DoubleLiteral(1.5))), score);
+        Assertions.assertTrue(nonzero.getLogicalProperties().getTrait().isUniformAndHasConstValue(scoreGrade));
+
+        LogicalFilter<?> filterWithSign = new LogicalFilter<>(ImmutableSet.of(zero, sign), score);
+        Plan rewritten = executor.rewriteRoot(filterWithSign, jobContext);
+        Assertions.assertEquals(filterWithSign, rewritten);
     }
 
     @Test

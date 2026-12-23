@@ -345,16 +345,6 @@ public class PhysicalProject<CHILD_TYPE extends Plan> extends PhysicalUnary<CHIL
     }
 
     @Override
-    public void computeFd(DataTrait.Builder builder) {
-        builder.addFuncDepsDG(child().getLogicalProperties().getTrait());
-        for (NamedExpression expr : getProjects()) {
-            if (!expr.isSlot()) {
-                builder.addDeps(expr.getInputSlots(), ImmutableSet.of(expr.toSlot()));
-            }
-        }
-    }
-
-    @Override
     public List<NamedExpression> getOutputs() {
         return projects;
     }

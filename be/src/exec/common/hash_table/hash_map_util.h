@@ -32,42 +32,41 @@ inline std::vector<DataTypePtr> get_data_types(const VExprContextSPtrs& expr_con
 }
 
 template <typename DataVariants>
-Status init_hash_method(DataVariants* data, const std::vector<DataTypePtr>& data_types,
-                        bool is_first_phase) {
+Status init_hash_table_context(DataVariants* data, const std::vector<DataTypePtr>& data_types,
+                               const auto&... init_args) {
     auto type = HashKeyType::EMPTY;
     try {
-        type = get_hash_key_type_with_phase(get_hash_key_type(data_types), !is_first_phase);
-        data->init(data_types, type);
+        type = get_hash_key_type(data_types);
+        data->init(data_types, type, init_args...);
     } catch (const Exception& e) {
-        // method_variant may meet valueless_by_exception, so we set it to monostate
-        data->method_variant.template emplace<std::monostate>();
+        // A failed emplace can leave the variant valueless. Restore the empty state.
+        data->context.template emplace<std::monostate>();
         return e.to_status();
     }
 
-    CHECK(!data->method_variant.valueless_by_exception());
+    CHECK(!data->context.valueless_by_exception());
 
     if (type != HashKeyType::without_key && type != HashKeyType::EMPTY &&
-        data->method_variant.index() == 0) { // index is 0 means variant is monostate
-        return Status::InternalError("method_variant init failed");
+        std::holds_alternative<std::monostate>(data->context)) {
+        return Status::InternalError("Failed to initialize hash table context");
     }
     return Status::OK();
 }
 
-template <typename MethodVariants, template <typename> typename MethodNullable,
-          template <typename, typename> typename MethodOneNumber,
-          template <typename> typename DataNullable>
+// The operator selects one concrete table context from its supported key layouts.
+template <typename ContextVariant>
 struct DataVariants {
     DataVariants() = default;
     DataVariants(const DataVariants&) = delete;
     DataVariants& operator=(const DataVariants&) = delete;
-    MethodVariants method_variant;
+    ContextVariant context;
 
-    template <typename T, typename TT>
-    void emplace_single(bool nullable) {
+    template <typename Table>
+    void emplace_single_fixed(bool nullable) {
         if (nullable) {
-            method_variant.template emplace<MethodNullable<MethodOneNumber<T, DataNullable<TT>>>>();
+            context.template emplace<SingleFixedKeyContext<DataWithNullKey<Table>>>();
         } else {
-            method_variant.template emplace<MethodOneNumber<T, TT>>();
+            context.template emplace<SingleFixedKeyContext<Table>>();
         }
     }
 };

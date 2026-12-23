@@ -506,7 +506,6 @@ TEST_F(StreamingAggOperatorTest, sort_limit_boundary_survives_pass_through_and_r
                                                       std::make_shared<DataTypeInt64>(), false));
     op->_pool = &pool;
     op->_needs_finalize = false;
-    op->_do_sort_limit = true;
     op->_sort_limit = 2;
     op->_order_directions = {1};
     op->_null_directions = {1};
@@ -534,7 +533,8 @@ TEST_F(StreamingAggOperatorTest, sort_limit_boundary_survives_pass_through_and_r
     auto* memory_context = state->get_query_ctx()->resource_ctx()->memory_context();
 
     auto boundary_key = [&]() {
-        return local_state->limit_columns[0]->get_int(local_state->limit_columns_min);
+        const auto& limit = *local_state->_ordered_limit;
+        return limit._keys[0]->get_int(limit._heap.front());
     };
 
     {
@@ -545,7 +545,7 @@ TEST_F(StreamingAggOperatorTest, sort_limit_boundary_survives_pass_through_and_r
         auto st = op->push(state.get(), &block, false);
         EXPECT_TRUE(st.ok()) << st.msg();
         EXPECT_EQ(local_state->_get_hash_table_size(), 2);
-        EXPECT_EQ(local_state->need_do_sort_limit, 1);
+        ASSERT_TRUE(local_state->_ordered_limit->ready());
         EXPECT_EQ(boundary_key(), 20);
     }
 

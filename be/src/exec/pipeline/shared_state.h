@@ -61,6 +61,7 @@ class ObjectPool;
 
 // Heavy hash-table variant machinery (exec/common/*_utils.h) is referenced
 // through pointers only; keep it out of this header's parse cost.
+class GroupingLimit;
 struct AggregatedDataVariants;
 struct AggregateDataContainer;
 struct BucketedAggDataVariants;
@@ -130,9 +131,6 @@ public:
 
     Status reset_hash_table();
 
-    bool do_limit_filter(Block* block, size_t num_rows, const std::vector<int>* key_locs = nullptr);
-    void build_limit_heap(size_t hash_table_size);
-
     // We should call this function only at 1st phase.
     // 1st phase: is_merge=true, only have one SlotRef.
     // 2nd phase: is_merge=false, maybe have multiple exprs.
@@ -157,76 +155,10 @@ public:
     bool reach_limit = false;
 
     bool use_simple_count = false;
-    int64_t limit = -1;
-    bool do_sort_limit = false;
-    MutableColumns limit_columns;
-    int limit_columns_min = -1;
-    PaddedPODArray<uint8_t> need_computes;
-    std::vector<uint8_t> cmp_res;
-    std::vector<int> order_directions;
-    std::vector<int> null_directions;
-
-    struct HeapLimitCursor {
-        HeapLimitCursor(int row_id, MutableColumns& limit_columns,
-                        std::vector<int>& order_directions, std::vector<int>& null_directions)
-                : _row_id(row_id),
-                  _limit_columns(limit_columns),
-                  _order_directions(order_directions),
-                  _null_directions(null_directions) {}
-
-        HeapLimitCursor(const HeapLimitCursor& other) = default;
-
-        HeapLimitCursor(HeapLimitCursor&& other) noexcept
-                : _row_id(other._row_id),
-                  _limit_columns(other._limit_columns),
-                  _order_directions(other._order_directions),
-                  _null_directions(other._null_directions) {}
-
-        HeapLimitCursor& operator=(const HeapLimitCursor& other) noexcept {
-            _row_id = other._row_id;
-            return *this;
-        }
-
-        HeapLimitCursor& operator=(HeapLimitCursor&& other) noexcept {
-            _row_id = other._row_id;
-            return *this;
-        }
-
-        bool operator<(const HeapLimitCursor& rhs) const {
-            for (int i = 0; i < _limit_columns.size(); ++i) {
-                const auto& _limit_column = _limit_columns[i];
-                auto res = _limit_column->compare_at(_row_id, rhs._row_id, *_limit_column,
-                                                     _null_directions[i]) *
-                           _order_directions[i];
-                if (res < 0) {
-                    return true;
-                } else if (res > 0) {
-                    return false;
-                }
-            }
-            return false;
-        }
-
-        int _row_id;
-        MutableColumns& _limit_columns;
-        std::vector<int>& _order_directions;
-        std::vector<int>& _null_directions;
-    };
-
-    std::priority_queue<HeapLimitCursor> limit_heap;
-
-    // Refresh the top limit heap with a new row
-    void refresh_top_limit(size_t row_id, const ColumnRawPtrs& key_columns);
+    std::unique_ptr<GroupingLimit> ordered_limit;
 
     Arena agg_arena_pool;
     Arena agg_profile_arena;
-
-private:
-    MutableColumns _get_keys_hash_table();
-
-    void _close_with_serialized_key();
-    void _close_without_key();
-    void _destroy_agg_status(AggregateDataPtr data);
 };
 
 static constexpr int BUCKETED_AGG_NUM_BUCKETS = 256;
@@ -240,8 +172,8 @@ static constexpr int BUCKETED_AGG_NUM_BUCKETS = 256;
 /// it unblocks all source dependencies. Source instances scan buckets and merge data
 /// from finished sink instances into the merge target (the first sink to finish).
 /// Each bucket has a CAS lock so only one source works on a bucket at a time.
-/// After all sinks finish and all buckets are merged + output, one source handles
-/// null key merge and the pipeline completes.
+/// A single nullable key has one NULL slot in the same bucket on every sink.
+/// The source owning that bucket merges and outputs the slot exactly once.
 ///
 /// Thread safety model:
 ///  - Sink phase: each instance writes only to its own per_instance_data[task_idx]. No locking.
@@ -333,11 +265,6 @@ public:
 
     // ---- Source-side fields ----
 
-    // Null key handling: null keys are stored separately (not in any bucket).
-    // After all buckets are processed, one source instance merges and outputs
-    // all null key data. This atomic ensures exactly one source instance does it.
-    std::atomic<bool> null_key_output_claimed {false};
-
     /// Monotonically increasing counter bumped on every state change (bucket lock
     /// release, sink finish). Used by source instances to detect missed wakeups:
     /// if the generation changed between scan start and post-block() re-check,
@@ -357,10 +284,6 @@ public:
 private:
     std::once_flag _init_once;
     Status _init_status;
-
-    void _close();
-    void _close_one_agg_data(BucketedAggDataVariants& agg_data);
-    void _destroy_agg_status(AggregateDataPtr data);
 };
 
 struct PartitionedAggSharedState : public BasicSharedState,
@@ -485,14 +408,8 @@ struct HashJoinSharedState : public JoinSharedState {
     std::shared_ptr<Block> build_block;
     std::shared_ptr<std::vector<uint32_t>> build_indexes_null;
 
-    // Used by shared hash table
-    // For probe operator, hash table in _hash_table_variants is read-only if visited flags is not
-    // used. (visited flags will be used only in right / full outer join).
-    //
-    // For broadcast join, although hash table is read-only, some states in `_hash_table_variants`
-    // are still could be written. For example, serialized keys will be written in a continuous
-    // memory in `_hash_table_variants`. So before execution, we should use a local _hash_table_variants
-    // which has a shared hash table in it.
+    // Task zero builds the table. Broadcast readers attach to its completed
+    // build state after publication and use separate scratch buffers for probes.
     std::vector<std::shared_ptr<JoinDataVariants>> hash_table_variant_vector;
 
     // whether left semi join could directly return

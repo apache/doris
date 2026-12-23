@@ -15,12 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include <cmath>
+#include <functional>
+#include <limits>
+#include <type_traits>
 
 #include "common/compiler_util.h"
 #include "core/type_limit.h"
 
-#pragma once
 namespace doris {
 struct Compare {
     template <typename T>
@@ -226,12 +230,23 @@ inline bool EqualTo<float>::operator()(const float& lhs, const float& rhs) const
 template <typename T>
     requires(std::is_floating_point_v<T>)
 void NormalizeFloat(T& val) {
-    if (val == (T)0.0) {
-        // Turn negative zero into positive zero
-        val = (T)0.0;
-    } else if (std::isnan(val)) {
-        val = std::numeric_limits<T>::quiet_NaN();
+    // The ordered comparison with zero is false only for either signed
+    // zero or a NaN. Ordinary numbers need just this one comparison.
+    if (UNLIKELY(!std::islessgreater(val, T {}))) {
+        val = std::isnan(val) ? std::numeric_limits<T>::quiet_NaN() : T {};
     }
 }
+
+// Hash a copy so EqualTo's equivalence classes have one hash without changing
+// the stored value (e.g. the first key returned by MAP_AGG).
+template <typename T, typename Hash = std::hash<T>>
+struct NormalizedFloatHash {
+    [[no_unique_address]] Hash hash {};
+
+    size_t operator()(T value) const {
+        NormalizeFloat(value);
+        return hash(value);
+    }
+};
 
 } // namespace doris

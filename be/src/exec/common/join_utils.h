@@ -17,13 +17,20 @@
 
 #pragma once
 
-#include <algorithm>
+#include <concepts>
+#include <memory>
+#include <type_traits>
+#include <utility>
 #include <variant>
+#include <vector>
 
+#include "common/status.h"
+#include "exec/common/columns_hashing.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/hash_table/hash_crc32_return32.h"
 #include "exec/common/hash_table/hash_key_type.h"
-#include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/hash_table/join_hash_table.h"
+#include "exec/common/hash_table/key_layout.h"
 #include "exec/common/hash_table/packed_string_join_key.h"
 #include "exec/common/join_op_utils.h" // IWYU pragma: export (JoinOpVariants/AsofIndexGroup moved there)
 
@@ -59,227 +66,210 @@ decltype(auto) asof_column_dispatch(const IColumn* col, Func&& func) {
         return std::forward<Func>(func)(col);
     }
 }
-template <class T>
-using PrimaryTypeHashTableContext = MethodOneNumber<T, JoinHashMap<T, HashCRC32Return32<T>, false>>;
+enum class JoinSide { Build, Probe };
 
-template <class T>
-using DirectPrimaryTypeHashTableContext =
-        MethodOneNumberDirect<T, JoinHashMap<T, HashCRC32Return32<T>, true>>;
+template <typename Layout>
+struct HashedJoinKeys {
+    using Key = typename Layout::Key;
+    using Buffer = typename Layout::Buffer;
+    [[no_unique_address]] Layout layout;
+    HashedJoinKeys() = default;
+    explicit HashedJoinKeys(Sizes sizes)
+        requires std::constructible_from<Layout, Sizes>
+            : layout(std::move(sizes)) {}
 
-template <class Key>
-using FixedKeyHashTableContext = MethodKeysFixed<JoinHashMap<Key, HashCRC32Return32<Key>, false>>;
-
-using SerializedHashTableContext =
-        MethodSerialized<JoinHashMap<StringRef, HashCRC32Return32<StringRef>, false>>;
-using MethodOneString =
-        MethodStringNoCache<JoinHashMap<StringRef, HashCRC32Return32<StringRef>, false>>;
-
-template <typename F>
-decltype(auto) with_join_string_column(const IColumn& column, F&& f) {
-    const auto& nested = is_column_nullable(column)
-                                 ? assert_cast<const ColumnNullable&>(column).get_nested_column()
-                                 : column;
-    if (nested.is_column_string64()) {
-        return f(assert_cast<const ColumnString64&>(nested));
+    const Key* prepare(JoinSide, const EqualityKeyColumns& columns, uint32_t rows,
+                       const uint8_t* null_map, uint32_t bucket_size, Buffer& buffer,
+                       uint32_t* buckets, const auto& table) const {
+        const auto* keys = layout.read(columns, rows, null_map, buffer);
+        for (uint32_t i = 0; i < rows; ++i) {
+            buckets[i] =
+                    null_map && null_map[i] ? bucket_size : table.hash(keys[i]) & (bucket_size - 1);
+        }
+        return keys;
     }
-    return f(assert_cast<const ColumnString&>(nested));
-}
+};
 
-template <typename Key>
-class PackedStringJoinContext : public PrimaryTypeHashTableContext<Key> {
-    using Base = PrimaryTypeHashTableContext<Key>;
-    using Table = typename Base::HashMapType;
+template <typename K>
+struct DirectJoinKeys {
+    using Key = K;
+    using Buffer = BorrowedKeyBuffer;
+    DirectJoinKeys(Key max_key, Key min_key) : _max_key(max_key), _min_key(min_key) {}
 
-public:
-    explicit PackedStringJoinContext(size_t max_length) : _max_length(max_length) {}
+    uint32_t direct_mapping_range() const { return static_cast<uint32_t>(_max_key - _min_key + 2); }
 
-    size_t serialized_keys_size(bool is_build) const override {
-        return (is_build ? _build_keys.size() : _probe_keys.size()) * sizeof(Key);
+    const Key* prepare(JoinSide side, const EqualityKeyColumns& key_columns, uint32_t num_rows,
+                       const uint8_t* null_map, uint32_t bucket_size, Buffer& buffer,
+                       uint32_t* buckets, const auto&) const {
+        const auto* keys =
+                SingleFixedKeyLayout<Key> {}.read(key_columns, num_rows, null_map, buffer);
+        CHECK_EQ(bucket_size, direct_mapping_range());
+        // Build row zero is the join sentinel. Probe keys outside the
+        // observed build range go to the no-match bucket (zero).
+        const bool build = side == JoinSide::Build;
+        for (uint32_t i = build ? 1 : 0; i < num_rows; ++i) {
+            if (null_map && null_map[i]) {
+                buckets[i] = bucket_size;
+            } else if (!build && (keys[i] < _min_key || keys[i] > _max_key)) {
+                buckets[i] = 0;
+            } else {
+                buckets[i] = static_cast<uint32_t>(keys[i] - _min_key + 1);
+            }
+        }
+
+        return keys;
     }
 
-    size_t estimated_size(const ColumnRawPtrs& key_columns, uint32_t rows, bool is_join,
-                          bool is_build, uint32_t bucket_size) override {
-        return sizeof(Key) * rows +
-               Base::estimated_size(key_columns, rows, is_join, is_build, bucket_size);
-    }
+private:
+    Key _max_key;
+    Key _min_key;
+};
 
-    void init_serialized_keys(const ColumnRawPtrs& key_columns, uint32_t rows,
-                              const uint8_t* null_map, bool is_join, bool is_build,
-                              uint32_t bucket_size) override {
-        DCHECK(is_join);
-        auto& keys = is_build ? _build_keys : _probe_keys;
+template <typename K>
+struct ShortStringJoinKeys {
+    using Key = K;
+    using Buffer = KeyVectorBuffer<Key>;
+    explicit ShortStringJoinKeys(size_t max_length) : _max_length(max_length) {}
+
+    const Key* prepare(JoinSide side, const EqualityKeyColumns& key_columns, uint32_t rows,
+                       const uint8_t* null_map, uint32_t bucket_size, Buffer& buffer,
+                       uint32_t* buckets, const auto& table) const {
+        auto& keys = buffer.keys;
         keys.resize(rows);
-        Base::keys = keys.data();
-        Base::bucket_nums.resize(rows);
-
-        with_join_string_column(*key_columns[0], [&](const auto& column) {
+        with_string_key_column(*key_columns[0], [&](const auto& column) {
             const auto* offsets = column.get_offsets().data() - 1;
             const auto* chars = column.get_chars().data();
-            auto prepare = [&]<bool Build>() {
+            auto pack = [&]<bool Build>() {
                 packed_string_join::prepare<Build>(offsets, chars, null_map, rows, bucket_size,
-                                                   Table::no_match_bucket(bucket_size), _max_length,
-                                                   keys.data(), Base::bucket_nums.data(),
-                                                   HashCRC32Return32<Key> {});
+                                                   table.no_match_bucket(bucket_size), _max_length,
+                                                   keys.data(), buckets, HashCRC32Return32<Key> {});
             };
-            if (is_build) {
-                prepare.template operator()<true>();
+            if (side == JoinSide::Build) {
+                pack.template operator()<true>();
             } else {
-                prepare.template operator()<false>();
+                pack.template operator()<false>();
             }
         });
+
+        return keys.data();
     }
 
 private:
     size_t _max_length;
-    DorisVector<Key> _build_keys;
-    DorisVector<Key> _probe_keys;
 };
 
-using HashTableVariants = std::variant<
-        std::monostate, SerializedHashTableContext, PrimaryTypeHashTableContext<UInt8>,
-        PrimaryTypeHashTableContext<UInt16>, PrimaryTypeHashTableContext<UInt32>,
-        PrimaryTypeHashTableContext<UInt64>, PrimaryTypeHashTableContext<UInt128>,
-        PrimaryTypeHashTableContext<UInt256>, DirectPrimaryTypeHashTableContext<UInt8>,
-        DirectPrimaryTypeHashTableContext<UInt16>, DirectPrimaryTypeHashTableContext<UInt32>,
-        DirectPrimaryTypeHashTableContext<UInt64>, DirectPrimaryTypeHashTableContext<UInt128>,
-        FixedKeyHashTableContext<UInt64>, FixedKeyHashTableContext<UInt72>,
-        FixedKeyHashTableContext<UInt96>, FixedKeyHashTableContext<UInt104>,
-        FixedKeyHashTableContext<UInt128>, FixedKeyHashTableContext<UInt136>,
-        FixedKeyHashTableContext<UInt256>, MethodOneString, PackedStringJoinContext<UInt32>,
+template <typename Table, typename Preparation>
+struct JoinTableContext {
+    using Key = typename Table::key_type;
+    using Mapped = typename Table::mapped_type;
+    using TableType = Table;
+    static_assert(std::is_same_v<Key, typename Preparation::Key>);
+    using Buffer = typename Preparation::Buffer;
+
+    Table& table() & { return _build->table; }
+    const Table& table() const& { return _build->table; }
+
+    const Key* join_keys = nullptr;
+    DorisVector<uint32_t> bucket_nums;
+
+    // A broadcast probe inherits the build's exact layout and hash table.
+    // Its probe buffers and bucket numbers start empty.
+    struct ProbeFrom {
+        const JoinTableContext& builder;
+    };
+    explicit JoinTableContext(ProbeFrom source) : _build(source.builder._build) {}
+
+    JoinTableContext(const JoinTableContext&) = delete;
+    JoinTableContext& operator=(const JoinTableContext&) = delete;
+    template <typename... Args>
+        requires std::constructible_from<Preparation, Args...>
+    explicit JoinTableContext(Args&&... args)
+            : _build(std::make_shared<BuildState>(std::forward<Args>(args)...)) {}
+
+    size_t estimated_build_size(const ColumnRawPtrs& columns, uint32_t rows) const {
+        return rows * sizeof(uint32_t) + Buffer::estimate(columns, rows);
+    }
+
+    uint32_t direct_mapping_range() const {
+        if constexpr (requires { _build->preparation.direct_mapping_range(); }) {
+            return _build->preparation.direct_mapping_range();
+        } else {
+            return 0;
+        }
+    }
+
+    // Return peak key memory including temporary copies consumed by packed layouts.
+    size_t prepare_join_keys(JoinSide side, const EqualityKeyColumns& columns, uint32_t rows,
+                             const uint8_t* null_map, uint32_t bucket_size) & {
+        bucket_nums.resize(rows);
+        auto& storage = side == JoinSide::Build ? _build->keys : _probe;
+        if constexpr (std::is_same_v<Buffer, BorrowedKeyBuffer>) {
+            // The build survives every probe, including probes sharing the broadcast table.
+            // Do not pin an unmodified input here: probe output can take ownership of it.
+            storage.owner = columns.owned_single_key();
+        }
+        join_keys = _build->preparation.prepare(side, columns, rows, null_map, bucket_size, storage,
+                                                bucket_nums.data(), table());
+        return storage.bytes() + columns.copied_bytes();
+    }
+
+    void prepare_join_keys(JoinSide, const EqualityKeyColumns&&, uint32_t, const uint8_t*,
+                           uint32_t) & = delete;
+
+private:
+    struct BuildState {
+        template <typename... Args>
+        explicit BuildState(Args&&... args) : preparation(std::forward<Args>(args)...) {}
+
+        [[no_unique_address]] const Preparation preparation;
+        [[no_unique_address]] Buffer keys;
+        Table table;
+    };
+
+    std::shared_ptr<BuildState> _build;
+    [[no_unique_address]] Buffer _probe;
+};
+
+template <typename K>
+using ChainedJoinTable = JoinHashMap<K, HashCRC32Return32<K>, false>;
+
+template <typename K>
+using SingleFixedJoinContext =
+        JoinTableContext<ChainedJoinTable<K>, HashedJoinKeys<SingleFixedKeyLayout<K>>>;
+
+template <typename K>
+using DirectJoinContext =
+        JoinTableContext<JoinHashMap<K, HashCRC32Return32<K>, true>, DirectJoinKeys<K>>;
+
+template <typename K>
+using PackedJoinContext = JoinTableContext<ChainedJoinTable<K>, HashedJoinKeys<PackedKeyLayout<K>>>;
+
+using SerializedJoinContext =
+        JoinTableContext<ChainedJoinTable<StringRef>, HashedJoinKeys<SerializedKeyLayout>>;
+
+using StringJoinContext =
+        JoinTableContext<ChainedJoinTable<StringRef>, HashedJoinKeys<StringKeyLayout>>;
+
+template <typename K>
+using PackedStringJoinContext = JoinTableContext<ChainedJoinTable<K>, ShortStringJoinKeys<K>>;
+
+using JoinContextVariant = std::variant<
+        std::monostate, SerializedJoinContext, SingleFixedJoinContext<UInt8>,
+        SingleFixedJoinContext<UInt16>, SingleFixedJoinContext<UInt32>,
+        SingleFixedJoinContext<UInt64>, SingleFixedJoinContext<UInt128>,
+        SingleFixedJoinContext<UInt256>, DirectJoinContext<UInt8>, DirectJoinContext<UInt16>,
+        DirectJoinContext<UInt32>, DirectJoinContext<UInt64>, DirectJoinContext<UInt128>,
+        PackedJoinContext<UInt64>, PackedJoinContext<UInt72>, PackedJoinContext<UInt96>,
+        PackedJoinContext<UInt104>, PackedJoinContext<UInt128>, PackedJoinContext<UInt136>,
+        PackedJoinContext<UInt256>, StringJoinContext, PackedStringJoinContext<UInt32>,
         PackedStringJoinContext<UInt64>, PackedStringJoinContext<UInt128>>;
 
 struct JoinDataVariants {
-    HashTableVariants method_variant;
+    JoinContextVariant context;
 
-    void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
-        switch (type) {
-        case HashKeyType::serialized:
-            method_variant.emplace<SerializedHashTableContext>();
-            break;
-        case HashKeyType::int8_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt8>>();
-            break;
-        case HashKeyType::int16_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt16>>();
-            break;
-        case HashKeyType::int32_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt32>>();
-            break;
-        case HashKeyType::int64_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt64>>();
-            break;
-        case HashKeyType::int128_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt128>>();
-            break;
-        case HashKeyType::int256_key:
-            method_variant.emplace<PrimaryTypeHashTableContext<UInt256>>();
-            break;
-        case HashKeyType::string_key:
-            method_variant.emplace<MethodOneString>();
-            break;
-        case HashKeyType::fixed64:
-            method_variant.emplace<FixedKeyHashTableContext<UInt64>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed72:
-            method_variant.emplace<FixedKeyHashTableContext<UInt72>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed96:
-            method_variant.emplace<FixedKeyHashTableContext<UInt96>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed104:
-            method_variant.emplace<FixedKeyHashTableContext<UInt104>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed128:
-            method_variant.emplace<FixedKeyHashTableContext<UInt128>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed136:
-            method_variant.emplace<FixedKeyHashTableContext<UInt136>>(get_key_sizes(data_types));
-            break;
-        case HashKeyType::fixed256:
-            method_variant.emplace<FixedKeyHashTableContext<UInt256>>(get_key_sizes(data_types));
-            break;
-        default:
-            throw Exception(ErrorCode::INTERNAL_ERROR,
-                            "JoinDataVariants meet invalid key type, type={}", type);
-        }
-    }
+    void init(const std::vector<DataTypePtr>& data_types, HashKeyType type,
+              const EqualityKeyColumns& columns, const uint8_t* nulls);
+    Status init_probe(const JoinDataVariants& builder);
 };
-
-template <typename Method>
-void primary_to_direct_mapping(Method* context, const ColumnRawPtrs& key_columns,
-                               const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    using FieldType = typename Method::Base::Key;
-    FieldType max_key = std::numeric_limits<FieldType>::min();
-    FieldType min_key = std::numeric_limits<FieldType>::max();
-
-    size_t num_rows = key_columns[0]->size();
-    if (is_column_nullable(*key_columns[0])) {
-        const FieldType* input_keys = (FieldType*)assert_cast<const ColumnNullable*>(key_columns[0])
-                                              ->get_nested_column_ptr()
-                                              ->get_raw_data()
-                                              .data;
-        const NullMap& null_map =
-                assert_cast<const ColumnNullable*>(key_columns[0])->get_null_map_data();
-        // skip first mocked row
-        for (size_t i = 1; i < num_rows; i++) {
-            if (null_map[i]) {
-                continue;
-            }
-            max_key = std::max(max_key, input_keys[i]);
-            min_key = std::min(min_key, input_keys[i]);
-        }
-    } else {
-        const FieldType* input_keys = (FieldType*)key_columns[0]->get_raw_data().data;
-        // skip first mocked row
-        for (size_t i = 1; i < num_rows; i++) {
-            max_key = std::max(max_key, input_keys[i]);
-            min_key = std::min(min_key, input_keys[i]);
-        }
-    }
-
-    constexpr auto MAX_MAPPING_RANGE = 1 << 23;
-    bool allow_direct_mapping = (max_key >= min_key && max_key - min_key < MAX_MAPPING_RANGE - 1);
-    if (allow_direct_mapping) {
-        for (const auto& variant_ptr : variant_ptrs) {
-            variant_ptr->method_variant.emplace<DirectPrimaryTypeHashTableContext<FieldType>>(
-                    max_key, min_key);
-        }
-    }
-}
-
-template <typename Method>
-void try_convert_to_direct_mapping(
-        Method* method, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt8>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt16>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt32>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt64>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
-
-inline void try_convert_to_direct_mapping(
-        PrimaryTypeHashTableContext<UInt128>* context, const ColumnRawPtrs& key_columns,
-        const std::vector<std::shared_ptr<JoinDataVariants>>& variant_ptrs) {
-    primary_to_direct_mapping(context, key_columns, variant_ptrs);
-}
 
 } // namespace doris

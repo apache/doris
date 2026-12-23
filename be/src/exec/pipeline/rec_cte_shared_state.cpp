@@ -20,6 +20,7 @@
 #include <gen_cpp/internal_service.pb.h>
 
 #include "exec/common/distinct_agg_utils.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/template_helpers.hpp"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -38,38 +39,23 @@ Status RecCTESharedState::emplace_block(RuntimeState* state, Block&& block) {
         auto num_rows = uint32_t(block.rows());
         ColumnRawPtrs raw_columns;
         std::vector<ColumnPtr> columns = block.get_columns_and_convert();
-        for (auto& col : columns) {
+        for (const auto& col : columns) {
             raw_columns.push_back(col.get());
         }
 
+        const EqualityKeyColumns key_columns(raw_columns);
         std::visit(Overload {[&](std::monostate& arg) -> void {
                                  throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                         "uninited hash table");
                              },
-                             [&](auto& agg_method) -> void {
+                             [&](auto& context) -> void {
                                  SCOPED_TIMER(hash_table_compute_timer);
-                                 using HashMethodType = std::decay_t<decltype(agg_method)>;
-                                 using AggState = typename HashMethodType::State;
-
-                                 AggState agg_state(raw_columns);
-                                 agg_method.init_serialized_keys(raw_columns, num_rows);
-                                 distinct_row.clear();
-
-                                 size_t row = 0;
-                                 auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                                     HashMethodType::try_presis_key(key, origin, arena);
-                                     ctor(key);
-                                     distinct_row.push_back(row);
-                                 };
-                                 auto creator_for_null_key = [&]() { distinct_row.push_back(row); };
-
+                                 const auto keys = context.prepare_keys(key_columns);
                                  SCOPED_TIMER(hash_table_emplace_timer);
-                                 lazy_emplace_batch_void(agg_method, agg_state, num_rows, creator,
-                                                         creator_for_null_key,
-                                                         [&](uint32_t r) { row = r; });
+                                 collect_distinct_rows(context.table(), keys, arena, distinct_row);
                                  COUNTER_UPDATE(hash_table_input_counter, num_rows);
                              }},
-                   agg_data->method_variant);
+                   agg_data->context);
 
         if (distinct_row.size() == block.rows()) {
             blocks.emplace_back(std::move(block));

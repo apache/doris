@@ -62,6 +62,7 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_canonical.h"
 #include "core/value/variant/variant_parquet_encoding.h"
+#include "exec/common/equality_key_columns.h"
 #include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/hash_table/string_hash_map.h"
 #include "exec/common/sip_hash.h"
@@ -2229,17 +2230,19 @@ TEST(ColumnVariantV2Test, CanonicalArenaAndSerializedKeyAdaptersRoundTrip) {
         EXPECT_EQ(prefixed_buffers[row][prefixed_keys[row].size], static_cast<char>(0x5A));
     }
 
-    MethodSerialized<StringHashMap<IColumn::ColumnIndex>> method;
-    ColumnRawPtrs key_columns {column.get(), equivalent.get()};
-    method.init_serialized_keys(key_columns, column->size());
-    ASSERT_NE(method.keys, nullptr);
+    SerializedKeyContext<StringHashMap<IColumn::ColumnIndex>> context;
+    const EqualityKeyColumns key_columns({column.get(), equivalent.get()});
+    const auto prepared = context.prepare_keys(key_columns);
+    ASSERT_EQ(prepared.size(), column->size());
+    std::vector<StringRef> serialized_keys;
+    serialized_keys.reserve(prepared.size());
     for (size_t row = 0; row < column->size(); ++row) {
-        EXPECT_EQ(as_view(method.keys[row]), expected[row] + expected[row]);
+        serialized_keys.push_back(prepared.key_at(row));
+        EXPECT_EQ(as_view(serialized_keys.back()), expected[row] + expected[row]);
     }
 
     auto batch_round_trip_first = ColumnVariantV2::create();
     auto batch_round_trip_second = ColumnVariantV2::create();
-    std::vector<StringRef> serialized_keys(method.keys, method.keys + column->size());
     batch_round_trip_first->deserialize(serialized_keys.data(), serialized_keys.size());
     batch_round_trip_second->deserialize(serialized_keys.data(), serialized_keys.size());
     ASSERT_EQ(batch_round_trip_first->size(), column->size());

@@ -27,6 +27,7 @@
 #include "core/block/block.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/operator/partition_sort_source_operator.h"
+#include "exprs/vliteral.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -92,23 +93,26 @@ struct PartitionSortOperatorTest : public ::testing::Test {
         return true;
     }
 
-    void test_for_sink_and_source(int partition_exprs_num = 1, bool has_global_limit = false,
-                                  int partition_inner_limit = 0) {
+    void setup_operators(const VExprSPtr& partition_key, bool has_global_limit,
+                         int partition_inner_limit) {
         SetUp();
-        sink = std::make_unique<PartitionSortSinkOperatorX>(
-                &pool, -1, partition_exprs_num, has_global_limit, partition_inner_limit);
+        sink = std::make_unique<PartitionSortSinkOperatorX>(&pool, -1, has_global_limit,
+                                                            partition_inner_limit);
         sink->_is_asc_order = {true};
         sink->_nulls_first = {false};
 
         sink->_ordering_expr_ctxs =
                 MockSlotRef::create_mock_contexts(std::make_shared<DataTypeInt64>());
 
-        if (partition_exprs_num > 0) {
-            sink->_partition_expr_ctxs =
-                    MockSlotRef::create_mock_contexts(0, std::make_shared<DataTypeInt64>());
-        }
         _child_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(
                 std::vector<DataTypePtr> {std::make_shared<DataTypeInt64>()}, &pool));
+        if (partition_key) {
+            auto expr = VExprContext::create_shared(partition_key);
+            ASSERT_TRUE(
+                    expr->prepare(state.get(), _child_op->operator_row_desc_after_projection()));
+            ASSERT_TRUE(expr->open(state.get()));
+            sink->_partition_expr_ctxs = {expr};
+        }
 
         EXPECT_TRUE(sink->set_child(_child_op));
 
@@ -148,7 +152,7 @@ struct PartitionSortOperatorTest : public ::testing::Test {
         { EXPECT_TRUE(source_local_state->open(state.get()).ok()); }
     }
 
-    void test_partition_sort(int partition_exprs_num, int topn_num) {
+    void test_partition_sort(int topn_num) {
         std::vector<int64_t> data_val1;
         for (int j = 0; j < 5; j++) {
             for (int i = 0; i < 5; i++) {
@@ -168,7 +172,7 @@ struct PartitionSortOperatorTest : public ::testing::Test {
         Block output_block;
         EXPECT_TRUE(source->get_block(state.get(), &output_block, &eos).ok());
 
-        if (partition_exprs_num == 0) {
+        if (sink->_partition_expr_ctxs.empty()) {
             std::vector<int64_t> expect_vals;
             for (int i = 0; i < topn_num; i++) {
                 expect_vals.push_back(data_val1[0]);
@@ -179,7 +183,6 @@ struct PartitionSortOperatorTest : public ::testing::Test {
         } else {
             EXPECT_EQ(output_block.rows(), topn_num);
         }
-        std::cout << "source get block: \n" << output_block.dump_data() << std::endl;
     }
 
     void test_thread_mutex() {
@@ -226,23 +229,35 @@ struct PartitionSortOperatorTest : public ::testing::Test {
 TEST_F(PartitionSortOperatorTest, test) {
     for (int i = 0; i < 100; i++) {
         // One result per partition lets the reader check the data published at readiness.
-        test_for_sink_and_source(1, false, 1);
+        auto key = std::make_shared<MockSlotRef>(0, std::make_shared<DataTypeInt64>());
+        ASSERT_NO_FATAL_FAILURE(setup_operators(key, false, 1));
         ASSERT_NO_FATAL_FAILURE(test_thread_mutex());
     }
 }
 
 TEST_F(PartitionSortOperatorTest, test_no_partition) {
-    int partition_exprs_num = 0;
-    int topn_num = 3;
-    test_for_sink_and_source(partition_exprs_num, true, 3);
-    test_partition_sort(partition_exprs_num, topn_num);
+    ASSERT_NO_FATAL_FAILURE(setup_operators(nullptr, true, 3));
+    test_partition_sort(3);
 }
 
 TEST_F(PartitionSortOperatorTest, test_one_partition) {
-    int partition_exprs_num = 1;
-    int topn_num = 3;
-    test_for_sink_and_source(partition_exprs_num, true, 3);
-    test_partition_sort(partition_exprs_num, topn_num);
+    auto key = std::make_shared<MockSlotRef>(0, std::make_shared<DataTypeInt64>());
+    ASSERT_NO_FATAL_FAILURE(setup_operators(key, true, 3));
+    test_partition_sort(3);
+}
+
+TEST_F(PartitionSortOperatorTest, ConstantKeyKeepsAllRowsInOnePartition) {
+    auto key = VLiteral::create_shared(std::make_shared<DataTypeInt64>(),
+                                       Field::create_field<TYPE_BIGINT>(42));
+    ASSERT_NO_FATAL_FAILURE(setup_operators(key, true, 2));
+    auto input = ColumnHelper::create_block<DataTypeInt64>({4, 3, 1, 2});
+    ASSERT_TRUE(sink->sink(state.get(), &input, true));
+    ASSERT_EQ(1, sink_local_state->_num_partition);
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(source->get_block(state.get(), &output, &eos));
+    EXPECT_TRUE(
+            ColumnHelper::block_equal(ColumnHelper::create_block<DataTypeInt64>({1, 2}), output));
 }
 
 TEST_F(PartitionSortOperatorTest, TestWithoutKey) {
@@ -250,7 +265,7 @@ TEST_F(PartitionSortOperatorTest, TestWithoutKey) {
     std::unique_ptr<PartitionedHashMapVariants> _variants =
             std::make_unique<PartitionedHashMapVariants>();
     _variants->init(types, HashKeyType::without_key);
-    ASSERT_TRUE(std::holds_alternative<std::monostate>(_variants->method_variant));
+    ASSERT_TRUE(std::holds_alternative<std::monostate>(_variants->context));
 }
 
 TEST_F(PartitionSortOperatorTest, TestSerializedKey) {
@@ -258,8 +273,8 @@ TEST_F(PartitionSortOperatorTest, TestSerializedKey) {
     std::unique_ptr<PartitionedHashMapVariants> _variants =
             std::make_unique<PartitionedHashMapVariants>();
     _variants->init(types, HashKeyType::serialized);
-    ASSERT_TRUE(std::holds_alternative<MethodSerialized<PartitionDataWithStringKey>>(
-            _variants->method_variant));
+    ASSERT_TRUE(std::holds_alternative<SerializedKeyContext<PartitionDataWithStringKey>>(
+            _variants->context));
 }
 
 TEST_F(PartitionSortOperatorTest, TestNumericKeys) {
@@ -268,38 +283,38 @@ TEST_F(PartitionSortOperatorTest, TestNumericKeys) {
             std::make_unique<PartitionedHashMapVariants>();
     // Test int8 key
     _variants->init(types, HashKeyType::int8_key);
-    auto value = std::holds_alternative<MethodOneNumber<UInt8, PartitionData<UInt8>>>(
-            _variants->method_variant);
+    auto value =
+            std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt8>>>(_variants->context);
     ASSERT_TRUE(value);
 
     // Test int16 key
     _variants->init(types, HashKeyType::int16_key);
-    value = std::holds_alternative<MethodOneNumber<UInt16, PartitionData<UInt16>>>(
-            _variants->method_variant);
+    value = std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt16>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 
     // Test int32 key
     _variants->init(types, HashKeyType::int32_key);
-    value = std::holds_alternative<MethodOneNumber<UInt32, PartitionData<UInt32>>>(
-            _variants->method_variant);
+    value = std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt32>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 
     // Test int64 key
     _variants->init(types, HashKeyType::int64_key);
-    value = std::holds_alternative<MethodOneNumber<UInt64, PartitionData<UInt64>>>(
-            _variants->method_variant);
+    value = std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt64>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 
     // Test int128 key
     _variants->init(types, HashKeyType::int128_key);
-    value = std::holds_alternative<MethodOneNumber<UInt128, PartitionData<UInt128>>>(
-            _variants->method_variant);
+    value = std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt128>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 
     // Test int256 key
     _variants->init(types, HashKeyType::int256_key);
-    value = std::holds_alternative<MethodOneNumber<UInt256, PartitionData<UInt256>>>(
-            _variants->method_variant);
+    value = std::holds_alternative<SingleFixedKeyContext<PartitionData<UInt256>>>(
+            _variants->context);
     ASSERT_TRUE(value);
 }
 
@@ -310,24 +325,23 @@ TEST_F(PartitionSortOperatorTest, TestNullableKeys) {
             std::make_unique<PartitionedHashMapVariants>();
     // Test nullable int32
     _variants->init(types, HashKeyType::int32_key);
-    auto value = std::holds_alternative<MethodSingleNullableColumn<
-            MethodOneNumber<UInt32, DataWithNullKey<PartitionData<UInt32>>>>>(
-            _variants->method_variant);
+    auto value =
+            std::holds_alternative<SingleFixedKeyContext<DataWithNullKey<PartitionData<UInt32>>>>(
+                    _variants->context);
     ASSERT_TRUE(value);
 
     // Test nullable string
     _variants->init(types, HashKeyType::string_key);
-    auto value2 = std::holds_alternative<MethodSingleNullableColumn<
-            MethodStringNoCache<DataWithNullKey<PartitionDataWithShortStringKey>>>>(
-            _variants->method_variant);
+    auto value2 = std::holds_alternative<
+            StringKeyContext<DataWithNullKey<PartitionDataWithShortStringKey>>>(_variants->context);
     ASSERT_TRUE(value2);
 
     // Test not nullable string
     auto string_type = std::make_shared<DataTypeString>();
     std::vector<DataTypePtr> types2 {string_type};
     _variants->init(types2, HashKeyType::string_key);
-    auto value3 = std::holds_alternative<MethodStringNoCache<PartitionDataWithShortStringKey>>(
-            _variants->method_variant);
+    auto value3 = std::holds_alternative<StringKeyContext<PartitionDataWithShortStringKey>>(
+            _variants->context);
     ASSERT_TRUE(value3);
 }
 
@@ -338,23 +352,23 @@ TEST_F(PartitionSortOperatorTest, TestFixedKeys) {
             std::make_unique<PartitionedHashMapVariants>();
     // Test fixed64
     _variants->init(types, HashKeyType::fixed64);
-    ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<PartitionData<UInt64>>>(
-            _variants->method_variant));
+    ASSERT_TRUE(
+            std::holds_alternative<PackedKeyContext<PartitionData<UInt64>>>(_variants->context));
 
     // Test fixed128
     _variants->init(types, HashKeyType::fixed128);
-    ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<PartitionData<UInt128>>>(
-            _variants->method_variant));
+    ASSERT_TRUE(
+            std::holds_alternative<PackedKeyContext<PartitionData<UInt128>>>(_variants->context));
 
     // Test fixed136
     _variants->init(types, HashKeyType::fixed136);
-    ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<PartitionData<UInt136>>>(
-            _variants->method_variant));
+    ASSERT_TRUE(
+            std::holds_alternative<PackedKeyContext<PartitionData<UInt136>>>(_variants->context));
 
     // Test fixed256
     _variants->init(types, HashKeyType::fixed256);
-    ASSERT_TRUE(std::holds_alternative<MethodKeysFixed<PartitionData<UInt256>>>(
-            _variants->method_variant));
+    ASSERT_TRUE(
+            std::holds_alternative<PackedKeyContext<PartitionData<UInt256>>>(_variants->context));
 }
 
 TEST_F(PartitionSortOperatorTest, TestInvalidKeyType) {

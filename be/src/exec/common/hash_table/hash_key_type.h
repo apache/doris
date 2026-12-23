@@ -30,9 +30,7 @@ enum class HashKeyType {
     int8_key,
     int16_key,
     int32_key,
-    int32_key_phase2,
     int64_key,
-    int64_key_phase2,
     int128_key,
     int256_key,
     string_key,
@@ -44,19 +42,6 @@ enum class HashKeyType {
     fixed136,
     fixed256
 };
-
-inline HashKeyType get_hash_key_type_with_phase(HashKeyType t, bool phase2) {
-    if (!phase2) {
-        return t;
-    }
-    if (t == HashKeyType::int32_key) {
-        return HashKeyType::int32_key_phase2;
-    }
-    if (t == HashKeyType::int64_key) {
-        return HashKeyType::int64_key_phase2;
-    }
-    return t;
-}
 
 inline HashKeyType get_hash_key_type_with_fixed(size_t size) {
     if (size <= sizeof(UInt64)) {
@@ -79,7 +64,7 @@ inline HashKeyType get_hash_key_type_with_fixed(size_t size) {
 }
 
 inline HashKeyType get_hash_key_type_fixed(const std::vector<DataTypePtr>& data_types) {
-    if (data_types.size() >= BITSIZE) {
+    if (data_types.size() >= PACKED_KEY_BITMAP_BITS) {
         return HashKeyType::serialized;
     }
 
@@ -125,10 +110,8 @@ inline HashKeyType get_hash_key_type(const std::vector<DataTypePtr>& data_types)
         // fixed-width or string-key specialization even when it is the only grouping/join key.
         return HashKeyType::serialized;
     }
-    // serialized cannot be used in the case of single column, because the join operator will have some processing of column nullable, resulting in incorrect serialized results.
     if (!t->have_maximum_size_of_value()) {
-        if (is_string_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_ARRAY ||
-            t->get_primitive_type() == TYPE_JSONB) {
+        if (is_string_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_JSONB) {
             return HashKeyType::string_key;
         }
         throw Exception(ErrorCode::INTERNAL_ERROR, "meet invalid type, type={}", t->get_name());

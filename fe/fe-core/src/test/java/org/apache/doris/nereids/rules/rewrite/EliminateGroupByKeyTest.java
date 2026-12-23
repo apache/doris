@@ -68,8 +68,27 @@ class EliminateGroupByKeyTest extends TestWithFeService implements MemoPatternMa
                 + "distributed by hash(id) buckets 10\n"
                 + "properties('replication_num' = '1');");
         createTable("create table test.eli_gbk_t(a int, b int) distributed by hash(a) properties('replication_num'='1');");
+        createTable("create table test.grouping_sign(id int, x double, a array<double>) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num'='1');");
         connectContext.setDatabase("test");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+    }
+
+    @Test
+    void testGroupingEqualityDoesNotDetermineSignBit() {
+        // The second key must remain even when it is not projected above the aggregate.
+        PlanChecker.from(connectContext)
+                .analyze("select count(*) from grouping_sign group by x, signbit(x)")
+                .rewrite()
+                .matches(logicalAggregate().when(agg -> agg.getGroupByExpressions().size() == 2));
+        PlanChecker.from(connectContext)
+                .analyze("select signbit(a[1]), count(*) from grouping_sign group by a, signbit(a[1])")
+                .rewrite()
+                .matches(logicalAggregate().when(agg -> agg.getGroupByExpressions().size() == 2));
+        PlanChecker.from(connectContext)
+                .analyze("select count(*) from grouping_sign group by id, abs(id)")
+                .rewrite()
+                .matches(logicalAggregate().when(agg -> agg.getGroupByExpressions().size() == 1));
     }
 
     @Test

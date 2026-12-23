@@ -97,7 +97,7 @@ Status SetSourceOperatorX<is_intersect>::get_block_impl(RuntimeState* state, Blo
                         __builtin_unreachable();
                     }
                 },
-                local_state._shared_state->hash_table_variants->method_variant));
+                local_state._shared_state->hash_table_variants->context));
     }
     {
         SCOPED_TIMER(local_state._filter_timer);
@@ -130,42 +130,31 @@ Status SetSourceOperatorX<is_intersect>::_get_data_in_hashtable(
         SetSourceLocalState<is_intersect>& local_state, HashTableContext& hash_table_ctx,
         Block* output_block, const int batch_size, bool* eos) {
     size_t left_col_len = local_state._left_table_data_types.size();
-    hash_table_ctx.init_iterator();
     local_state._result_indexs.clear();
     local_state._result_indexs.reserve(batch_size);
 
-    auto add_result = [&local_state](auto value) {
-        auto* it = &value;
-        if constexpr (is_intersect) {
-            if (it->visited) { //intersected: have done probe, so visited values it's the result
-                local_state._result_indexs.push_back(value.row_num);
-            }
-        } else {
-            if (!it->visited) { //except: haven't visited values it's the needed result
-                local_state._result_indexs.push_back(value.row_num);
-            }
+    auto add_result = [&local_state](const RowRefWithFlag& row) {
+        if (row.is_result(is_intersect)) {
+            local_state._result_indexs.push_back(row.row_num);
         }
     };
 
-    // Output null key first (if present and not yet output)
-    if (!local_state._null_key_output && hash_table_ctx.hash_table->has_null_key_data()) {
-        auto value = hash_table_ctx.hash_table->template get_null_key_data<RowRefWithFlag>();
-        static_assert(std::is_same_v<RowRefWithFlag, std::decay_t<decltype(value)>> ||
-                      std::is_same_v<char*, std::decay_t<decltype(value)>>);
-        if constexpr (std::is_same_v<RowRefWithFlag, std::decay_t<decltype(value)>>) {
-            add_result(value);
+    auto& table = hash_table_ctx.table();
+    if constexpr (stores_null_key<typename HashTableContext::TableType>) {
+        if (!local_state._null_key_output && table.has_null_key_data()) {
+            add_result(table.template get_null_key_data<RowRefWithFlag>());
+            local_state._null_key_output = true;
         }
-        local_state._null_key_output = true;
     }
 
-    auto& iter = hash_table_ctx.begin;
-    while (iter != hash_table_ctx.hash_table->end() &&
-           local_state._result_indexs.size() < batch_size) {
+    auto& iter = hash_table_ctx.output_iterator();
+    const auto end = table.end();
+    while (iter != end && local_state._result_indexs.size() < static_cast<size_t>(batch_size)) {
         add_result(iter.get_second());
         ++iter;
     }
 
-    *eos = iter == hash_table_ctx.hash_table->end();
+    *eos = iter == end;
 
     COUNTER_UPDATE(local_state._get_data_from_hashtable_rows, local_state._result_indexs.size());
     local_state._add_result_columns();

@@ -36,80 +36,73 @@ namespace doris {
 template <typename KeyType>
 using DictHashMap = PHHashMap<KeyType, IColumn::ColumnIndex, HashCRC32<KeyType>>;
 
-using DictHashMapVariants = std::variant<
+using DictionaryContextVariant = std::variant<
         std::monostate,
 
-        MethodSerialized<StringHashMap<IColumn::ColumnIndex>>,
-        MethodStringNoCache<StringHashMap<IColumn::ColumnIndex>>,
+        SerializedKeyContext<StringHashMap<IColumn::ColumnIndex>>,
+        StringKeyContext<StringHashMap<IColumn::ColumnIndex>>,
 
-        MethodOneNumber<UInt8, DictHashMap<UInt8>>, MethodOneNumber<UInt16, DictHashMap<UInt16>>,
-        MethodOneNumber<UInt32, DictHashMap<UInt32>>, MethodOneNumber<UInt64, DictHashMap<UInt64>>,
-        MethodOneNumber<UInt128, DictHashMap<UInt128>>,
-        MethodOneNumber<UInt256, DictHashMap<UInt256>>,
+        SingleFixedKeyContext<DictHashMap<UInt8>>, SingleFixedKeyContext<DictHashMap<UInt16>>,
+        SingleFixedKeyContext<DictHashMap<UInt32>>, SingleFixedKeyContext<DictHashMap<UInt64>>,
+        SingleFixedKeyContext<DictHashMap<UInt128>>, SingleFixedKeyContext<DictHashMap<UInt256>>,
 
-        MethodKeysFixed<DictHashMap<UInt64>>, MethodKeysFixed<DictHashMap<UInt72>>,
-        MethodKeysFixed<DictHashMap<UInt96>>, MethodKeysFixed<DictHashMap<UInt104>>,
-        MethodKeysFixed<DictHashMap<UInt128>>, MethodKeysFixed<DictHashMap<UInt136>>,
-        MethodKeysFixed<DictHashMap<UInt256>>>;
+        PackedKeyContext<DictHashMap<UInt64>>, PackedKeyContext<DictHashMap<UInt72>>,
+        PackedKeyContext<DictHashMap<UInt96>>, PackedKeyContext<DictHashMap<UInt104>>,
+        PackedKeyContext<DictHashMap<UInt128>>, PackedKeyContext<DictHashMap<UInt136>>,
+        PackedKeyContext<DictHashMap<UInt256>>>;
 
-struct DictionaryHashMapMethod
-        : public DataVariants<DictHashMapVariants, MethodSingleNullableColumn, MethodOneNumber,
-                              DataWithNullKey> {
+struct DictionaryDataVariants : public DataVariants<DictionaryContextVariant> {
     void init(const std::vector<DataTypePtr>& data_types, HashKeyType type) {
         switch (type) {
         case HashKeyType::serialized:
-            method_variant.emplace<MethodSerialized<StringHashMap<IColumn::ColumnIndex>>>();
+            context.emplace<SerializedKeyContext<StringHashMap<IColumn::ColumnIndex>>>();
             break;
-        // Here we do not call emplace_single because we do not have a corresponding nullable type
+        // Here we do not call emplace_single_fixed because we do not have a corresponding nullable type
         case HashKeyType::int8_key:
-            method_variant.emplace<MethodOneNumber<UInt8, DictHashMap<UInt8>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt8>>>();
             break;
         case HashKeyType::int16_key:
-            method_variant.emplace<MethodOneNumber<UInt16, DictHashMap<UInt16>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt16>>>();
             break;
         case HashKeyType::int32_key:
-            method_variant.emplace<MethodOneNumber<UInt32, DictHashMap<UInt32>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt32>>>();
             break;
         case HashKeyType::int64_key:
-            method_variant.emplace<MethodOneNumber<UInt64, DictHashMap<UInt64>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt64>>>();
             break;
         case HashKeyType::int128_key:
-            method_variant.emplace<MethodOneNumber<UInt128, DictHashMap<UInt128>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt128>>>();
             break;
         case HashKeyType::int256_key:
-            method_variant.emplace<MethodOneNumber<UInt256, DictHashMap<UInt256>>>();
+            context.emplace<SingleFixedKeyContext<DictHashMap<UInt256>>>();
             break;
         case HashKeyType::string_key:
-            method_variant.emplace<MethodStringNoCache<StringHashMap<IColumn::ColumnIndex>>>();
+            context.emplace<StringKeyContext<StringHashMap<IColumn::ColumnIndex>>>();
             break;
         case HashKeyType::fixed64:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt64>>>(get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt64>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed72:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt72>>>(get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt72>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed96:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt96>>>(get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt96>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed104:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt104>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt104>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed128:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt128>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt128>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed136:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt136>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt136>>>(get_key_sizes(data_types));
             break;
         case HashKeyType::fixed256:
-            method_variant.emplace<MethodKeysFixed<DictHashMap<UInt256>>>(
-                    get_key_sizes(data_types));
+            context.emplace<PackedKeyContext<DictHashMap<UInt256>>>(get_key_sizes(data_types));
             break;
         default:
             throw Exception(ErrorCode::INTERNAL_ERROR,
-                            "DictionaryHashMapMethod meet invalid key type, type={}", type);
+                            "DictionaryDataVariants meet invalid key type, type={}", type);
         }
     }
 };

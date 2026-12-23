@@ -257,7 +257,7 @@ public:
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override;
 
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 
     template <bool positive>
     struct less;
