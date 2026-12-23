@@ -4186,8 +4186,8 @@ TEST_F(ParquetScanTest, FineCacheBoundsSparseReadsBeforeDenseTail) {
         }
         // Neither the joint survivors nor the unfiltered dense tail represent
         // the selectivity of either predicate over the entire range.
-        const auto prefix = scheduler.adaptive_predicate_prefetch_columns(
-                *request, request->predicate_columns);
+        const auto prefix =
+                scheduler.adaptive_predicate_prefetch_columns(*request, request->predicate_columns);
         EXPECT_EQ(prefix.size(), 1);
     }
     EXPECT_EQ(adaptive->restore(17).predicate_batch_sequence, 11);
