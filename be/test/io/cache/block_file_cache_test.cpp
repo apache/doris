@@ -235,6 +235,8 @@ std::string tmp_file = caches_dir / "tmp_file";
 
 DORIS_TEST_SUITE_CONFIG(BlockFileCacheTest) {
     declare_block_file_cache_test_config();
+    // Reader tests in this suite assert cache state and write statistics on read return.
+    config::enable_async_file_cache_write = false;
 }
 
 io::FileCacheSettings cached_remote_reader_cache_settings() {
