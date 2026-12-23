@@ -1299,8 +1299,31 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // renames the state to a project-local name and rebuilds the MV column by coercion, in which case
         // the MV's visible column carries the state.
         NamedExpression projected = findProjectedKey(outputs, stateSlot);
+        if (projected == null) {
+            projected = findProjectedStateThroughCast(outputs, stateSlot);
+        }
         return projected != null && mtmv.getColumn(projected.getName()) != null
                 ? projected.toSlot() : null;
+    }
+
+    private NamedExpression findProjectedStateThroughCast(List<NamedExpression> outputs, Slot stateSlot) {
+        for (NamedExpression output : outputs) {
+            if (output instanceof Alias) {
+                Expression unwrapped = unwrapCasts(((Alias) output).child());
+                if (unwrapped.equals(stateSlot)) {
+                    return output;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Expression unwrapCasts(Expression expr) {
+        Expression current = expr;
+        while (current instanceof Cast) {
+            current = ((Cast) current).child();
+        }
+        return current;
     }
 
     /**

@@ -254,8 +254,10 @@ class IvmAggDeltaHandler {
         }
 
         Set<String> zeroDefaultDeltaOutputNames = collectZeroDefaultDeltaOutputNames(aggMeta);
-        for (Slot slot : deltaAgg.getOutput()) {
-            if (zeroDefaultDeltaOutputNames.contains(slot.getName())) {
+        List<Slot> deltaAggOutputSlots = deltaAgg.getOutput();
+        for (int i = 0; i < deltaAggOutputSlots.size(); i++) {
+            Slot slot = deltaAggOutputSlots.get(i);
+            if (i >= groupKeySize && zeroDefaultDeltaOutputNames.contains(slot.getName())) {
                 topOutputs.add(new Alias(new Coalesce(slot, aggExpressionBuilder.zeroOf(slot.getDataType())),
                         slot.getName()));
             } else {

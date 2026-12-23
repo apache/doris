@@ -322,7 +322,7 @@ public class IvmDeltaRewriteHelper {
      * Applies the same type coercion and string truncation that {@link BindSink} attaches to a real
      * INSERT, so dry-run previews match what incremental refresh actually writes to the MV.
      */
-    private Expression coerceToSinkColumnType(Expression expr, DataType targetType) {
+    Expression coerceToSinkColumnType(Expression expr, DataType targetType) {
         DataType inputType = expr.getDataType();
         if (inputType.equals(targetType)) {
             return expr;

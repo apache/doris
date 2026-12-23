@@ -94,7 +94,7 @@ public class IvmDeltaRewriter {
         Optional<IvmDeltaRewriteResult> deltaResult = rewriteDelta(rootPlan, refreshContext, rewriteState);
         if (!deltaResult.isPresent()) {
             return rewriteContext.isDryRun()
-                    ? emptyDryRunPlan(sinkChild, refreshContext)
+                    ? emptyDryRunPlan(sinkChild, refreshContext, externalColumnMapping)
                     : emptyDeltaPlan(sinkChild, refreshContext);
         }
         // A non-empty delta reaches this point, and only an aggregate delta joins the MV's
@@ -137,7 +137,8 @@ public class IvmDeltaRewriter {
      * ({@code insertedColumns} plus {@code __DORIS_SEQUENCE_COL__} and {@code __DORIS_DELETE_SIGN__}),
      * so zero-row previews expose the same result-set headers as populated previews.
      */
-    private static Plan emptyDryRunPlan(Plan sinkChild, IvmIncrRefreshContext refreshContext) {
+    private Plan emptyDryRunPlan(Plan sinkChild, IvmIncrRefreshContext refreshContext,
+            Map<String, Expression> externalColumnMapping) {
         MTMV mtmv = refreshContext.getMtmv();
         List<String> insertedColumns = mtmv.getInsertedColumnNames();
         Column seqCol = mtmv.getColumn(Column.SEQUENCE_COL);
@@ -151,8 +152,13 @@ public class IvmDeltaRewriter {
             if (col == null) {
                 return emptyDeltaPlan(sinkChild, refreshContext);
             }
+            DataType targetType = DataType.fromCatalogType(col.getType());
+            Expression sourceExpr = externalColumnMapping.get(colName);
+            DataType effectiveType = sourceExpr != null
+                    ? helper.coerceToSinkColumnType(sourceExpr, targetType).getDataType()
+                    : targetType;
             outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), colName,
-                    DataType.fromCatalogType(col.getType()), col.isAllowNull(), ImmutableList.of()));
+                    effectiveType, col.isAllowNull(), ImmutableList.of()));
         }
         outputs.add(new SlotReference(StatementScopeIdGenerator.newExprId(), Column.SEQUENCE_COL,
                 DataType.fromCatalogType(seqCol.getType()), seqCol.isAllowNull(), ImmutableList.of()));

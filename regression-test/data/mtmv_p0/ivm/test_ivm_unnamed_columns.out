@@ -64,3 +64,12 @@
 1	10
 2	65533
 
+-- !shared_collide --
+10	6	3	2
+
+-- !array_widen --
+1	["a", "b"]
+
+-- !key_sum --
+30	15
+

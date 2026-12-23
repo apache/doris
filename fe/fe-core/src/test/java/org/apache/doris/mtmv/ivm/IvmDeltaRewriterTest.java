@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
@@ -909,6 +910,65 @@ class IvmDeltaRewriterTest extends IvmDeltaTestBase {
                 ImmutableList.of(Column.IVM_ROW_ID_COL, "id", "__add_1",
                         Column.SEQUENCE_COL, Column.DELETE_SIGN),
                 outputNames);
+    }
+
+    @Test
+    void testSharedSumAndAvgWithCollidingCountLabelPreservesSumOwner() {
+        LogicalOlapScan scan = buildScanForTable(127, "shared_sum_avg_collide");
+        Slot name = scan.getOutput().get(1);
+        Alias sumAlias = new Alias(new Sum(new IntegerLiteral(2)), "sum(2)", true);
+        Alias countAlias = new Alias(new Count(), "sum(2)", false);
+        Alias avgAlias = new Alias(new Avg(new IntegerLiteral(2)), "avg(2)", true);
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(name), ImmutableList.of(name, sumAlias, countAlias, avgAlias), scan);
+
+        ConnectContext createCtx = newConnectContext();
+        JobContext createJobCtx = newJobContextForRoot(agg, createCtx);
+        new IvmNormalizeUniqKeysMTMV().normalize(agg, createJobCtx);
+        IvmRewriteResult createResult = createJobCtx.getCascadesContext().getIvmRewriteResult().get();
+        Assertions.assertEquals(3, createResult.getAggMeta().getAggTargets().size());
+        // AVG(2) must borrow SUM(2)'s ExprId, not COUNT(*) AS 'sum(2)'s ExprId.
+        Slot avgSumState = createResult.getAggMeta().getAggTargets().get(2)
+                .getHiddenStateSlot(org.apache.doris.mtmv.ivm.agg.IvmAggStateKey.SUM);
+        Assertions.assertEquals(sumAlias.getExprId(), avgSumState.getExprId());
+        Assertions.assertNotEquals(countAlias.getExprId(), avgSumState.getExprId());
+    }
+
+    @Test
+    void testUnnamedAggregateStateTrackedThroughWideningSinkCast() {
+        LogicalOlapScan scan = buildScanForTable(128, "widening_sink_cast");
+        Slot id = scan.getOutput().get(0);
+        Slot name = scan.getOutput().get(1);
+        Alias sumAlias = new Alias(new Sum(id), "sum(id)", true);
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(name), ImmutableList.of(name, sumAlias), scan);
+
+        ConnectContext createCtx = newConnectContext();
+        JobContext createJobCtx = newJobContextForRoot(agg, createCtx);
+        Plan createNormalized = new IvmNormalizeUniqKeysMTMV().normalize(agg, createJobCtx);
+        List<Slot> mvSlots = createNormalized.getOutput().stream()
+                .map(s -> s.getExprId().equals(sumAlias.getExprId())
+                        ? new SlotReference(s.getExprId(), "__sum_1", LargeIntType.INSTANCE, true, ImmutableList.of())
+                        : s)
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(mvSlots);
+
+        LogicalProject<Plan> rawAdapter = new LogicalProject<>(ImmutableList.of(
+                new Alias(new BigIntLiteral(0), Column.IVM_ROW_ID_COL),
+                new Alias(name, "name"),
+                new Alias(new Cast(sumAlias.toSlot(), LargeIntType.INSTANCE), "__sum_1"),
+                new Alias(new BigIntLiteral(0), Column.IVM_AGG_COUNT_COL),
+                new Alias(new BigIntLiteral(0), "__DORIS_IVM_AGG_0_COUNT_COL__"),
+                new Alias(new BigIntLiteral(0), Column.SEQUENCE_COL),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN)),
+                agg);
+        ConnectContext refreshCtx = newConnectContext();
+        refreshCtx.getStatementContext().setIvmRewriteContext(Optional.of(IvmRewriteContext.incremental(mtmv)));
+        JobContext refreshJobCtx = newJobContextForRoot(rawAdapter, refreshCtx);
+        new IvmNormalizeUniqKeysMTMV().normalize(rawAdapter, refreshJobCtx);
+        IvmRewriteResult refreshResult = refreshJobCtx.getCascadesContext().getIvmRewriteResult().get();
+        Assertions.assertEquals("__sum_1",
+                refreshResult.getAggMeta().getAggTargets().get(0).getValueStateColumnName());
     }
 
 }

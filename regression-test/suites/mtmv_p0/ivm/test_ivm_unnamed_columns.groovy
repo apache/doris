@@ -253,10 +253,20 @@ suite("test_ivm_unnamed_columns") {
     }
 
     // Empty dry run after consuming the stream must keep the physical result schema and hidden columns.
-    def emptyDryRunMeta = sql_meta """REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN"""
-    def emptyDryRunColNames = emptyDryRunMeta.collect { it[0] }
+    def readResultMeta = { String querySql ->
+        def (rows, rsmd) = org.apache.doris.regression.util.JdbcUtils.executeToList(context.getConnection(), querySql)
+        def labels = []
+        def types = []
+        for (int i = 1; i <= rsmd.getColumnCount(); i++) {
+            labels.add(rsmd.getColumnLabel(i))
+            types.add(rsmd.getColumnTypeName(i))
+        }
+        return [rows: rows, labels: labels, types: types]
+    }
+    def emptyDryRun = readResultMeta("""REFRESH MATERIALIZED VIEW mv_unnamed_expr INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, emptyDryRun.rows.size())
     assertEquals(["__DORIS_IVM_ROW_ID_COL__", "id", "__add_1", "__DORIS_SEQUENCE_COL__", "__DORIS_DELETE_SIGN__"],
-            emptyDryRunColNames)
+            emptyDryRun.labels)
 
     order_qt_agg_basic """SELECT g, __count_1, __count_2, __sum_3, __avg_4, __min_5, __max_6 FROM mv_unnamed_agg_basic"""
     order_qt_agg_array """SELECT g, array_sort(__array_agg_1) FROM mv_unnamed_agg_array"""
@@ -349,6 +359,93 @@ suite("test_ivm_unnamed_columns") {
     def dryRunTrunc = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN"""
     assertEquals(1, dryRunTrunc.size())
     assertEquals(65533, (dryRunTrunc[0].__cast_0 as String).length())
+    def dryRunNoAutoCastPopulated = readResultMeta(
+            """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN""")
     refreshIncremental("mv_unnamed_trunc_str")
+    def dryRunNoAutoCastEmpty = readResultMeta(
+            """REFRESH /*+ SET_VAR(enable_insert_value_auto_cast=false) */ MATERIALIZED VIEW mv_unnamed_trunc_str INCREMENTAL WITH DRY RUN""")
+    assertEquals(0, dryRunNoAutoCastEmpty.rows.size())
+    assertEquals(dryRunNoAutoCastPopulated.labels, dryRunNoAutoCastEmpty.labels)
+    assertEquals(dryRunNoAutoCastPopulated.types, dryRunNoAutoCastEmpty.types)
     order_qt_trunc_str """SELECT id, length(__cast_0) FROM mv_unnamed_trunc_str"""
+
+    // 13. Shared SUM/AVG with colliding COUNT(*) AS 'SUM(2)' label must keep AVG bound to SUM(2).
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_shared_collide"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_shared_collide
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT g, SUM(2), COUNT(*) AS 'SUM(2)', AVG(2) FROM ivm_unnamed_agg_collide_base GROUP BY g;
+    """
+    refreshComplete("mv_unnamed_shared_collide")
+    sql """INSERT INTO ivm_unnamed_agg_collide_base VALUES (3, 10)"""
+    refreshIncremental("mv_unnamed_shared_collide")
+    order_qt_shared_collide """SELECT g, __sum_1, `SUM(2)`, __avg_3 FROM mv_unnamed_shared_collide"""
+
+    // 14. Unnamed ARRAY_AGG over VARCHAR(8) widened to ARRAY<VARCHAR(65533)> through BindSink Cast.
+    sql """DROP TABLE IF EXISTS ivm_unnamed_varchar_base"""
+    sql """
+        CREATE TABLE ivm_unnamed_varchar_base (
+            id INT,
+            g INT,
+            s VARCHAR(8)
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_varchar_base VALUES (1, 1, 'a')"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_array_widen"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_array_widen
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT g, ARRAY_AGG(s) FROM ivm_unnamed_varchar_base GROUP BY g;
+    """
+    refreshComplete("mv_unnamed_array_widen")
+    // EXPLAIN REFRESH immediately after COMPLETE (exhausted stream) must succeed.
+    sql """EXPLAIN REFRESH MATERIALIZED VIEW mv_unnamed_array_widen INCREMENTAL"""
+    sql """INSERT INTO ivm_unnamed_varchar_base VALUES (2, 1, 'b')"""
+    refreshIncremental("mv_unnamed_array_widen")
+    order_qt_array_widen """SELECT g, array_sort(__array_agg_1) FROM mv_unnamed_array_widen"""
+
+    // 15. Unprojected grouping key named __sum_0 alongside unnamed SUM(v), AVG(v).
+    sql """DROP TABLE IF EXISTS ivm_unnamed_key_sum_base"""
+    sql """
+        CREATE TABLE ivm_unnamed_key_sum_base (
+            id INT,
+            __sum_0 INT,
+            v INT
+        ) UNIQUE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "true",
+            "changelog.enable" = "true",
+            "changelog.need_historical_value" = "true"
+        );
+    """
+    sql """INSERT INTO ivm_unnamed_key_sum_base VALUES (1, 7, 10)"""
+    sql """DROP MATERIALIZED VIEW IF EXISTS mv_unnamed_key_sum"""
+    sql """
+        CREATE MATERIALIZED VIEW mv_unnamed_key_sum
+        BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+        AS SELECT SUM(v), AVG(v) FROM ivm_unnamed_key_sum_base GROUP BY __sum_0;
+    """
+    refreshComplete("mv_unnamed_key_sum")
+    sql """INSERT INTO ivm_unnamed_key_sum_base VALUES (2, 7, 20)"""
+    def dryRunKeySum = sql_return_maparray """REFRESH MATERIALIZED VIEW mv_unnamed_key_sum INCREMENTAL WITH DRY RUN"""
+    assertEquals(1, dryRunKeySum.size())
+    assertEquals(30L, (dryRunKeySum[0].__sum_0 as Number).longValue())
+    assertEquals(15.0d, (dryRunKeySum[0].__avg_1 as Number).doubleValue(), 1e-6d)
+    refreshIncremental("mv_unnamed_key_sum")
+    order_qt_key_sum """SELECT __sum_0, __avg_1 FROM mv_unnamed_key_sum"""
 }
