@@ -34,7 +34,6 @@ bool compare_partition(const PartitionRowBatch* left_node, const PartitionRowBat
     return left_node->get_partition_key() < right_node->get_partition_key();
 }
 
-//return new batch size,only include the size of PRowBatch
 void PartitionRowBatch::set_row_batch(const PCacheValue& value) {
     if (_cache_value != nullptr && !check_newer(value.param())) {
         LOG(WARNING) << "set old version data, cache ver:" << _cache_value->param().last_version()
@@ -45,10 +44,12 @@ void PartitionRowBatch::set_row_batch(const PCacheValue& value) {
     }
     SAFE_DELETE(_cache_value);
     _cache_value = new PCacheValue(value);
-    _data_size += _cache_value->data_size();
+    // Even an empty result retains the protobuf and its partition metadata. Size the
+    // owned copy once, since a replacement can have different row capacities.
+    _memory_size = sizeof(*this) + _cache_value->SpaceUsedLong();
     _cache_stat.update();
     LOG(INFO) << "finish set row batch, row num:" << _cache_value->rows_size()
-              << ", data size:" << _data_size;
+              << ", data size:" << _cache_value->data_size();
 }
 
 bool PartitionRowBatch::is_hit_cache(const PCacheParam& param) {
@@ -60,10 +61,10 @@ bool PartitionRowBatch::is_hit_cache(const PCacheParam& param) {
 }
 
 void PartitionRowBatch::clear() {
-    LOG(INFO) << "clear partition rowbatch.";
+    VLOG(1) << "clear partition rowbatch.";
     SAFE_DELETE(_cache_value);
     _partition_key = 0;
-    _data_size = 0;
+    _memory_size = 0;
     _cache_stat.init();
 }
 
@@ -95,37 +96,22 @@ PCacheStatus ResultNode::update_partition(const PUpdateCacheRequest* request,
 
 PCacheStatus ResultNode::update_sql_cache(const PUpdateCacheRequest* request,
                                           bool& is_update_firstkey) {
-    PartitionRowBatch* partition = nullptr;
-    if (request->values_size() > 1) {
+    // An empty SQL result still has one value with zero rows.
+    if (request->values_size() != 1) {
         return PCacheStatus::PARAM_ERROR;
     }
     is_update_firstkey = true;
+    // A SQL result replaces all partitions previously stored under this key.
+    while (!_partition_list.empty()) {
+        prune_first();
+    }
     const PCacheValue& value = request->values(0);
     PartitionKey partition_key = value.param().partition_key();
-    // no cache exist, create new cache node
-    if (_partition_map.size() == 0) {
-        partition = new PartitionRowBatch(partition_key);
-        partition->set_row_batch(value);
-        _partition_map[partition_key] = partition;
-        _partition_list.push_back(partition);
-    } else {
-        // compatible with previous version
-        for (auto it = _partition_list.begin(); it != _partition_list.end(); it++) {
-            _data_size -= (*it)->get_data_size();
-        }
-        // clear old cache, and create new cache node
-        for (auto it = _partition_list.begin(); it != _partition_list.end();) {
-            (*it)->clear();
-            SAFE_DELETE(*it);
-            it = _partition_list.erase(it);
-        }
-        _partition_map.clear();
-        partition = new PartitionRowBatch(partition_key);
-        partition->set_row_batch(value);
-        _partition_map[partition_key] = partition;
-        _partition_list.push_back(partition);
-    }
-    _data_size += partition->get_data_size();
+    auto* partition = new PartitionRowBatch(partition_key);
+    partition->set_row_batch(value);
+    _partition_map[partition_key] = partition;
+    _partition_list.push_back(partition);
+    _partition_bytes = partition->get_memory_size();
     VLOG(1) << "finish update sql cache batches:" << _partition_list.size();
     return PCacheStatus::CACHE_OK;
 }
@@ -158,7 +144,7 @@ PCacheStatus ResultNode::update_partition_cache(const PUpdateCacheRequest* reque
 #endif
         } else {
             partition = it->second;
-            _data_size -= partition->get_data_size();
+            _partition_bytes -= partition->get_memory_size();
             partition->set_row_batch(value);
 #ifdef PARTITION_CACHE_DEV
             LOG(INFO) << "update index:" << i << ", pkey:" << partition->get_partition_key()
@@ -166,7 +152,7 @@ PCacheStatus ResultNode::update_partition_cache(const PUpdateCacheRequest* reque
                       << ", map size:" << _partition_map.size();
 #endif
         }
-        _data_size += partition->get_data_size();
+        _partition_bytes += partition->get_memory_size();
     }
     _partition_list.sort(compare_partition);
     VLOG(1) << "finish update partition cache batches:" << _partition_list.size();
@@ -291,6 +277,15 @@ PCacheStatus ResultNode::fetch_partition(const PFetchCacheRequest* request,
     return status;
 }
 
+size_t ResultNode::get_memory_size() const {
+    // Each partition has a list entry (value and two links) and a hash entry (value
+    // and chain link). The bucket array stays allocated even after partial eviction.
+    constexpr size_t index_bytes = sizeof(PartitionRowBatchList::value_type) + 2 * sizeof(void*) +
+                                   sizeof(PartitionRowBatchMap::value_type) + sizeof(void*);
+    return sizeof(*this) + _partition_bytes + _partition_list.size() * index_bytes +
+           _partition_map.bucket_count() * sizeof(void*);
+}
+
 /*
 * prune first partition result
 */
@@ -299,18 +294,18 @@ size_t ResultNode::prune_first() {
         return 0;
     }
     PartitionRowBatch* part_node = *_partition_list.begin();
-    size_t prune_size = part_node->get_data_size();
+    size_t prune_size = part_node->get_memory_size();
     _partition_list.erase(_partition_list.begin());
     _partition_map.erase(part_node->get_partition_key());
     part_node->clear();
     SAFE_DELETE(part_node);
-    _data_size -= prune_size;
+    _partition_bytes -= prune_size;
     return prune_size;
 }
 
 void ResultNode::clear() {
     CacheWriteLock write_lock(_node_mtx);
-    LOG(INFO) << "clear result node:" << _sql_key;
+    VLOG(1) << "clear result node:" << _sql_key;
     _sql_key.hi = 0;
     _sql_key.lo = 0;
     for (auto it = _partition_list.begin(); it != _partition_list.end();) {
@@ -318,7 +313,7 @@ void ResultNode::clear() {
         SAFE_DELETE(*it);
         it = _partition_list.erase(it);
     }
-    _data_size = 0;
+    _partition_bytes = 0;
 }
 
 void ResultNode::append(ResultNode* tail) {

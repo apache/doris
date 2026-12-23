@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdio>
+#include <memory>
 #include <shared_mutex>
 #include <unordered_map>
 
@@ -25,6 +26,7 @@
 #include "util/uid_util.h"
 
 namespace doris {
+class MemTrackerLimiter;
 class PCacheResponse;
 class PClearCacheRequest;
 class PFetchCacheRequest;
@@ -70,18 +72,8 @@ private:
  */
 class ResultCache {
 public:
-    ResultCache(int32_t max_size, int32_t elasticity_size) {
-        _max_size = static_cast<size_t>(max_size) * 1024 * 1024;
-        _elasticity_size = static_cast<size_t>(elasticity_size) * 1024 * 1024;
-        _cache_size = 0;
-        _node_count = 0;
-        _partition_count = 0;
-    }
-
-    virtual ~ResultCache() {
-        _node_list.clear();
-        _node_map.clear();
-    }
+    ResultCache(int32_t max_size, int32_t elasticity_size);
+    virtual ~ResultCache();
 
     void update(const PUpdateCacheRequest* request, PCacheResponse* response);
     void fetch(const PFetchCacheRequest* request, PFetchCacheResult* result);
@@ -101,11 +93,11 @@ private:
     ResultNodeMap _node_map;
     //List of result nodes corresponding to SqlKey,last recently used at the tail
     ResultNodeList _node_list;
-    size_t _cache_size;
+    std::shared_ptr<MemTrackerLimiter> _mem_tracker;
+    size_t _cache_size = 0;
     size_t _max_size;
-    double _elasticity_size;
-    size_t _node_count;
-    size_t _partition_count;
+    size_t _elasticity_size;
+    size_t _partition_count = 0;
 
 private:
     ResultCache();

@@ -23,10 +23,12 @@
 
 #include <memory>
 #include <ostream>
+#include <string>
 
 #include "common/config.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/cache/result_cache.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/olap_define.h"
 #include "testutil/test_util.h"
 
@@ -117,6 +119,162 @@ PCacheStatus PartitionCacheTest::init_batch_data(int sql_num, int part_begin, in
     return st;
 }
 
+class ResultCacheMemoryTest : public testing::Test {
+protected:
+    void SetUp() override {
+        request.set_cache_type(CacheType::SQL_CACHE);
+        set_sql_key(request.mutable_sql_key(), 1, 1);
+        value = request.add_values();
+        value->mutable_param()->set_partition_key(1);
+        value->set_data_size(2);
+        value->add_rows("42");
+    }
+
+    void update() {
+        cache.update(&request, &response);
+        EXPECT_EQ(PCacheStatus::CACHE_OK, response.status());
+    }
+
+    ResultCache cache {1, 0};
+    PUpdateCacheRequest request;
+    PCacheResponse response;
+    PCacheValue* value = nullptr;
+};
+
+TEST_F(ResultCacheMemoryTest, ManyTinyResultsRespectConfiguredBudget) {
+    // 4,096 distinct results hold only 8 KiB of row data, but their nodes, indexes
+    // and protobufs exceed the 1 MiB cache constructed by this fixture.
+    for (int key = 1; key <= 4096; ++key) {
+        set_sql_key(request.mutable_sql_key(), key, 1);
+        update();
+    }
+    EXPECT_FALSE(cache.contains(UniqueId(1, 1)));
+    EXPECT_TRUE(cache.contains(UniqueId(4096, 1)));
+    EXPECT_LE(cache.get_cache_size(), 1024 * 1024);
+}
+
+TEST_F(ResultCacheMemoryTest, SmallAndEmptyResultsUseCapacity) {
+    // Even one ResultNode exceeds this budget, although both payloads fit together.
+    cache._max_size = sizeof(ResultNode) - 1;
+    update();
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(0, cache.get_cache_size());
+
+    set_sql_key(request.mutable_sql_key(), 2, 1);
+    value->set_data_size(0);
+    value->clear_rows();
+    update();
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(0, cache.get_cache_size());
+}
+
+TEST_F(ResultCacheMemoryTest, SmallResultsRespectElasticity) {
+    update();
+    const size_t charge = cache.get_cache_size();
+    EXPECT_GE(charge, sizeof(ResultNode) + sizeof(PartitionRowBatch) + value->SpaceUsedLong());
+    cache._max_size = charge;
+    cache._elasticity_size = charge;
+
+    // At the high watermark both keys fit. The next insert must evict down to one.
+    set_sql_key(request.mutable_sql_key(), 2, 1);
+    update();
+    EXPECT_EQ(2 * charge, cache.get_cache_size());
+    EXPECT_TRUE(cache.contains(UniqueId(1, 1)));
+    set_sql_key(request.mutable_sql_key(), 3, 1);
+    update();
+    EXPECT_EQ(charge, cache.get_cache_size());
+    EXPECT_FALSE(cache.contains(UniqueId(1, 1)));
+    EXPECT_FALSE(cache.contains(UniqueId(2, 1)));
+    EXPECT_TRUE(cache.contains(UniqueId(3, 1)));
+}
+
+TEST_F(ResultCacheMemoryTest, ReplacingPartitionChargesOnlyCurrentValue) {
+    request.set_cache_type(CacheType::PARTITION_CACHE);
+    auto* param = value->mutable_param();
+    param->set_last_version(1);
+    param->set_last_version_time(1);
+    update();
+    const size_t original = cache.get_cache_size();
+
+    param->set_last_version(2);
+    value->set_data_size(4096);
+    value->set_rows(0, std::string(4096, 'x'));
+    update();
+    const size_t larger = cache.get_cache_size();
+    EXPECT_GE(larger, sizeof(ResultNode) + sizeof(PartitionRowBatch) + value->SpaceUsedLong());
+
+    param->set_last_version(1);
+    value->set_data_size(2);
+    value->set_rows(0, "42");
+    update();
+    EXPECT_EQ(larger, cache.get_cache_size());
+    param->set_last_version(3);
+    update();
+    EXPECT_EQ(original, cache.get_cache_size());
+}
+
+TEST_F(ResultCacheMemoryTest, EmptyPartitionSurvivesPartialEviction) {
+    request.set_cache_type(CacheType::PARTITION_CACHE);
+    auto* second = request.add_values();
+    second->mutable_param()->set_partition_key(2);
+    second->set_data_size(0);
+    update();
+    const size_t both = cache.get_cache_size();
+    cache._max_size = both - 1;
+    PClearCacheRequest prune;
+    prune.set_clear_type(PClearType::PRUNE_CACHE);
+    cache.clear(&prune, &response);
+    EXPECT_LT(cache.get_cache_size(), both);
+    EXPECT_GT(cache.get_cache_size(), 0);
+    EXPECT_EQ(1, cache._partition_count);
+
+    PFetchCacheRequest fetch;
+    *fetch.mutable_sql_key() = request.sql_key();
+    *fetch.add_params() = second->param();
+    PFetchCacheResult result;
+    cache.fetch(&fetch, &result);
+    ASSERT_EQ(PCacheStatus::CACHE_OK, result.status());
+    ASSERT_EQ(1, result.values_size());
+    EXPECT_EQ(0, result.values(0).rows_size());
+}
+
+TEST_F(ResultCacheMemoryTest, RejectedUpdateDoesNotRetainAKey) {
+    request.add_values()->CopyFrom(*value);
+    cache.update(&request, &response);
+    EXPECT_EQ(PCacheStatus::PARAM_ERROR, response.status());
+    EXPECT_FALSE(cache.contains(request.sql_key()));
+    EXPECT_EQ(0, cache.get_cache_size());
+}
+
+TEST_F(ResultCacheMemoryTest, RejectedReplacementPreservesExistingEntry) {
+    update();
+    const size_t charge = cache.get_cache_size();
+    PUpdateCacheRequest invalid = request;
+    invalid.clear_values();
+    cache.update(&invalid, &response);
+    EXPECT_EQ(PCacheStatus::PARAM_ERROR, response.status());
+    EXPECT_TRUE(cache.contains(request.sql_key()));
+    EXPECT_EQ(charge, cache.get_cache_size());
+    EXPECT_EQ(1, cache._partition_count);
+}
+
+TEST_F(ResultCacheMemoryTest, TrackerFollowsReplacementAndClear) {
+    update();
+    const auto charge = cache._mem_tracker->consumption();
+    EXPECT_EQ(static_cast<int64_t>(cache.get_cache_size()), charge);
+    EXPECT_GT(charge, 2);
+    update();
+    EXPECT_EQ(charge, cache._mem_tracker->consumption());
+
+    PClearCacheRequest clear;
+    clear.set_clear_type(PClearType::CLEAR_ALL);
+    cache.clear(&clear, &response);
+    EXPECT_EQ(0, cache._mem_tracker->consumption());
+    EXPECT_EQ(nullptr, cache._node_list.get_tail());
+    update();
+    EXPECT_EQ(charge, cache._mem_tracker->consumption());
+}
+
 TEST_F(PartitionCacheTest, update_data) {
     init_default();
     PCacheStatus st = init_batch_data(1, 1, 1, CacheType::SQL_CACHE);
@@ -130,6 +288,7 @@ TEST_F(PartitionCacheTest, update_over_partition) {
     PCacheStatus st = init_batch_data(1, 1, config::query_cache_max_partition_count + 1,
                                       CacheType::PARTITION_CACHE);
     EXPECT_TRUE(st == PCacheStatus::PARAM_ERROR);
+    EXPECT_FALSE(_cache->contains(UniqueId(1, 1)));
     clear();
 }
 
@@ -281,10 +440,14 @@ TEST_F(PartitionCacheTest, fetch_data_overdue) {
 }
 
 TEST_F(PartitionCacheTest, prune_data) {
-    init(1, 1);
-    init_batch_data(LOOP_LESS_OR_MORE(10, 129), 1, 1024,
-                    CacheType::PARTITION_CACHE);          // 16*1024*128=2M
-    EXPECT_LE(_cache->get_cache_size(), 1 * 1024 * 1024); //cache_size <= 1M
+    // Disable elasticity so the final size is bounded regardless of the platform's
+    // per-partition overhead. The watermark boundary is tested separately.
+    init(1, 0);
+    const int sql_count = LOOP_LESS_OR_MORE(10, 129);
+    init_batch_data(sql_count, 1, 1024, CacheType::PARTITION_CACHE);
+    EXPECT_LE(_cache->get_cache_size(), 1024 * 1024);
+    EXPECT_FALSE(_cache->contains(UniqueId(1, 1)));
+    EXPECT_TRUE(_cache->contains(UniqueId(sql_count, sql_count)));
     clear();
 }
 

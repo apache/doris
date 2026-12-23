@@ -25,6 +25,7 @@
 
 #include "common/metrics/doris_metrics.h"
 #include "runtime/cache/cache_utils.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/olap_define.h"
 
 namespace doris {
@@ -77,8 +78,27 @@ void ResultNodeList::clear() {
         SAFE_DELETE(_head);
         _head = tmp_node;
     }
+    _tail = nullptr;
     _node_count = 0;
 }
+
+ResultCache::ResultCache(int32_t max_size, int32_t elasticity_size)
+        : _mem_tracker(
+                  MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::CACHE, "ResultCache")),
+          _max_size(static_cast<size_t>(max_size) * 1024 * 1024),
+          _elasticity_size(static_cast<size_t>(elasticity_size) * 1024 * 1024) {}
+
+ResultCache::~ResultCache() {
+    _node_list.clear();
+    _node_map.clear();
+    _mem_tracker->set_consumption(0);
+}
+
+static size_t cache_entry_size(const ResultNode& node) {
+    // Estimate one chain link and one bucket per key in the shared SQL index.
+    return node.get_memory_size() + sizeof(ResultNodeMap::value_type) + 2 * sizeof(void*);
+}
+
 /**
  * Find the node and update partition data
  * New node, the node updated in the first partition will move to the tail of the list
@@ -94,20 +114,25 @@ void ResultCache::update(const PUpdateCacheRequest* request, PCacheResponse* res
     auto it = _node_map.find(sql_key);
     if (it != _node_map.end()) {
         node = it->second;
-        _cache_size -= node->get_data_size();
+        _cache_size -= cache_entry_size(*node);
         _partition_count -= node->get_partition_count();
         status = node->update_partition(request, update_first);
     } else {
         node = _node_list.new_node(sql_key);
         status = node->update_partition(request, update_first);
+        // A rejected request has no partition to evict and must not leave an empty key.
+        if (status != PCacheStatus::CACHE_OK) {
+            _node_list.delete_node(&node);
+            response->set_status(status);
+            return;
+        }
         _node_list.push_back(node);
         _node_map[sql_key] = node;
-        _node_count += 1;
     }
     if (update_first) {
         _node_list.move_tail(node);
     }
-    _cache_size += node->get_data_size();
+    _cache_size += cache_entry_size(*node);
     _partition_count += node->get_partition_count();
     response->set_status(status);
 
@@ -120,12 +145,11 @@ void ResultCache::update(const PUpdateCacheRequest* request, PCacheResponse* res
  */
 void ResultCache::fetch(const PFetchCacheRequest* request, PFetchCacheResult* result) {
     bool hit_first = false;
-    ResultNodeMap::iterator node_it;
     const UniqueId sql_key = request->sql_key();
     LOG(INFO) << "fetch cache, sql key:" << sql_key;
     {
         CacheReadLock read_lock(_cache_mtx);
-        node_it = _node_map.find(sql_key);
+        auto node_it = _node_map.find(sql_key);
         if (node_it == _node_map.end()) {
             result->set_status(PCacheStatus::NO_SQL_KEY);
             LOG(INFO) << "no such sql key:" << sql_key;
@@ -156,7 +180,11 @@ void ResultCache::fetch(const PFetchCacheRequest* request, PFetchCacheResult* re
 
     if (hit_first) {
         CacheWriteLock write_lock(_cache_mtx);
-        _node_list.move_tail(node_it->second);
+        // An update may have evicted the key or rehashed the map between locks.
+        auto it = _node_map.find(sql_key);
+        if (it != _node_map.end()) {
+            _node_list.move_tail(it->second);
+        }
     }
 }
 
@@ -174,16 +202,16 @@ bool ResultCache::contains(const UniqueId& sql_key) {
  * };
  */
 void ResultCache::clear(const PClearCacheRequest* request, PCacheResponse* response) {
+    CacheWriteLock write_lock(_cache_mtx);
     LOG(INFO) << "clear cache type" << request->clear_type()
               << ", node size:" << _node_list.get_node_count() << ", map size:" << _node_map.size();
-    CacheWriteLock write_lock(_cache_mtx);
     //0 clear, 1 prune, 2 before_time,3 sql_key
     switch (request->clear_type()) {
     case PClearType::CLEAR_ALL:
         _node_list.clear();
-        _node_map.clear();
+        // Release the shared index buckets along with the keys.
+        ResultNodeMap().swap(_node_map);
         _cache_size = 0;
-        _node_count = 0;
         _partition_count = 0;
         break;
     case PClearType::PRUNE_CACHE:
@@ -240,28 +268,22 @@ void ResultCache::prune() {
             break;
         }
         result_node = find_min_time_node(result_node);
-        _cache_size -= result_node->prune_first();
-        if (result_node->get_data_size() == 0) {
-            ResultNode* next_node;
-            if (result_node->get_next()) {
-                next_node = result_node->get_next();
-            } else if (result_node->get_prev()) {
-                next_node = result_node->get_prev();
-            } else {
-                next_node = _node_list.get_head();
-            }
+        _cache_size -= cache_entry_size(*result_node);
+        _partition_count -= result_node->get_partition_count();
+        result_node->prune_first();
+        // A zero-byte result is still a cached partition. Release the key only
+        // when its final partition has been evicted.
+        if (result_node->get_partition_count() == 0) {
+            auto* next =
+                    result_node->get_next() ? result_node->get_next() : result_node->get_prev();
             remove(result_node);
-            result_node = next_node;
+            result_node = next;
+        } else {
+            _cache_size += cache_entry_size(*result_node);
+            _partition_count += result_node->get_partition_count();
         }
     }
     LOG(INFO) << "finish prune, cache_size : " << _cache_size;
-    _node_count = _node_map.size();
-    _cache_size = 0;
-    _partition_count = 0;
-    for (auto node_it = _node_map.begin(); node_it != _node_map.end(); node_it++) {
-        _partition_count += node_it->second->get_partition_count();
-        _cache_size += node_it->second->get_data_size();
-    }
 }
 
 void ResultCache::remove(ResultNode* result_node) {
@@ -274,8 +296,10 @@ void ResultCache::remove(ResultNode* result_node) {
 }
 
 void ResultCache::update_monitor() {
+    // These STL nodes and protobuf copies are allocated outside the Doris allocator.
+    _mem_tracker->set_consumption(_cache_size);
     DorisMetrics::instance()->query_cache_memory_total_byte->set_value(_cache_size);
-    DorisMetrics::instance()->query_cache_sql_total_count->set_value(_node_count);
+    DorisMetrics::instance()->query_cache_sql_total_count->set_value(_node_map.size());
     DorisMetrics::instance()->query_cache_partition_total_count->set_value(_partition_count);
 }
 
