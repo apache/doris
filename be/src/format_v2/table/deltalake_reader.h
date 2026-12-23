@@ -18,6 +18,8 @@
 #pragma once
 
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "format_v2/table_reader.h"
 
@@ -46,6 +48,7 @@ protected:
     TableColumnMappingMode mapping_mode() const override;
     void configure_mapper_options(TableColumnMapperOptions* options) const override;
     bool _should_enable_condition_cache(const FileScanRequest& file_request) const override;
+    bool _supports_aggregate_pushdown(TPushAggOp::type agg_type) const override;
     Status annotate_file_schema(std::vector<ColumnDefinition>* file_schema) override;
     Status customize_file_scan_request(FileScanRequest* file_request) override;
     Status materialize_virtual_columns(Block* table_block) override;
@@ -54,6 +57,15 @@ protected:
                                        bool* has_delete_file) override;
 
 private:
+    struct CalendarCheck {
+        size_t position = 0;
+        PrimitiveType type = TYPE_NULL;
+        std::vector<std::pair<PrimitiveType, size_t>> steps;
+    };
+    Status _prepare_calendar_checks(FileScanRequest* request);
+    Status _check_calendar() const;
+    std::vector<CalendarCheck> _calendar_checks;
+
     int64_t _split_schema_id = -1;
     std::optional<size_t> _row_id_output;
     std::optional<RowTracking> _rewrite_tracking;

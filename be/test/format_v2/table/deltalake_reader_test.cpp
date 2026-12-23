@@ -19,6 +19,7 @@
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
+#include <arrow/util/key_value_metadata.h>
 #include <gtest/gtest.h>
 #include <parquet/api/reader.h>
 #include <parquet/arrow/writer.h>
@@ -31,6 +32,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -337,6 +339,75 @@ protected:
     ShardedKVCache cache {1};
     std::vector<ColumnDefinition> columns {table_column(0, "id")};
 };
+
+TEST_F(DeltaReaderTest, LegacyDateBoundsMustCoverEveryGroupWithoutReadingPages) {
+    // The first group is modern in every file. A historical value or absent lower
+    // bound in the second group must prevent trusting the first group's minimum.
+    for (const auto& [last_day, stats] :
+         std::vector<std::pair<std::optional<int32_t>, bool>> {{19722, true},
+                                                               {-141427, true},
+                                                               {-141428, true},
+                                                               {19722, false},
+                                                               {std::nullopt, true}}) {
+        const auto path = (std::filesystem::temp_directory_path() /
+                           ("delta_bounds_" + UniqueId::gen_uid().to_string() + ".parquet"))
+                                  .string();
+        Defer cleanup([&] { std::filesystem::remove(path); });
+        arrow::Date32Builder builder;
+        ASSERT_TRUE(builder.Append(19723).ok());
+        ASSERT_TRUE(builder.Append(19724).ok());
+        ASSERT_TRUE(builder.AppendNull().ok());
+        ASSERT_TRUE((last_day ? builder.Append(*last_day) : builder.AppendNull()).ok());
+        std::shared_ptr<arrow::Array> dates;
+        ASSERT_TRUE(builder.Finish(&dates).ok());
+        auto schema =
+                arrow::schema({arrow::field("d", arrow::date32())},
+                              arrow::key_value_metadata({"org.apache.spark.legacyDateTime"}, {""}));
+        auto table = arrow::Table::Make(schema, {dates});
+        auto output = arrow::io::FileOutputStream::Open(path);
+        ASSERT_TRUE(output.ok()) << output.status();
+        ::parquet::WriterProperties::Builder writer;
+        if (!stats) {
+            writer.disable_statistics();
+        }
+        auto props = ::parquet::ArrowWriterProperties::Builder().store_schema()->build();
+        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output, 2,
+                                                 writer.build(), props)
+                            .ok());
+        ASSERT_TRUE((*output)->Close().ok());
+
+        columns = {typed_column(0, "d", std::make_shared<DataTypeDateV2>())};
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        ASSERT_TRUE(reader.prepare_split(split(table_params(), path.c_str())).ok());
+        reader.set_batch_size(1);
+        Block block;
+        block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+        bool eos = false;
+        auto status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(block.rows(), 1);
+        const auto& file = reader._data_reader.reader;
+        ASSERT_NE(file, nullptr);
+        const auto calls = io_stats.read_calls;
+        const auto bytes = io_stats.read_bytes;
+        EXPECT_TRUE(file->file_metadata_value("org.apache.spark.legacyDateTime").has_value());
+        EXPECT_EQ(file->date_lower_bound_days(LocalColumnId(0)), stats ? last_day : std::nullopt);
+        EXPECT_EQ(io_stats.read_calls, calls);
+        EXPECT_EQ(io_stats.read_bytes, bytes);
+        EXPECT_EQ(reader._calendar_checks.empty(), stats && last_day && *last_day >= -141427);
+        while (!eos && status.ok()) {
+            block.clear_column_data(1);
+            status = reader.get_block(&block, &eos);
+        }
+        if (last_day && *last_day < -141427) {
+            EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        } else {
+            EXPECT_TRUE(status.ok()) << status;
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
 
 TEST_F(DeltaReaderTest, StrictSourceScanNeedsNoLocatorAndDoesNotChangeTheSession) {
     for (bool strict : {false, true}) {

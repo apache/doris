@@ -23,13 +23,19 @@
 #include <algorithm>
 #include <limits>
 
+#include "core/column/column_array.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "exprs/expr_zonemap_filter.h"
+#include "exprs/vectorized_fn_call.h"
+#include "exprs/vexpr_context.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
+#include "format_v2/schema_projection.h"
 #include "format_v2/table/delta_sys_table_reader.h"
 #include "format_v2/table/parquet_variant_schema.h"
 #include "format_v2/table/schema_history_util.h"
@@ -39,6 +45,32 @@
 namespace doris::format::deltalake {
 
 namespace {
+
+// Both the physical and logical value of a rebased DATE precede 1582-10-15.
+// A direct equality or lower bound in the common calendar therefore cannot
+// select either representation. Do not apply this proof to casts, OR or NOT.
+bool excludes_pre_cutover_dates(const FileScanRequest& request) {
+    if (request.conjuncts.size() != 1 || request.metadata_pruning_safe_conjunct_count == 0) {
+        return false;
+    }
+    const auto& root = request.conjuncts.front()->root();
+    const auto fn = std::dynamic_pointer_cast<VectorizedFnCall>(root);
+    if (!fn) {
+        return false;
+    }
+    const auto cmp = expr_zonemap::extract_slot_and_literal(root->children());
+    if (!cmp || remove_nullable(cmp->slot_type)->get_primitive_type() != TYPE_DATEV2 ||
+        cmp->literal.get_type() != TYPE_DATEV2) {
+        return false;
+    }
+    const auto& date = cmp->literal.get<TYPE_DATEV2>();
+    if (date.year() * 10000 + date.month() * 100 + date.day() < 15821015) {
+        return false;
+    }
+    const auto& name = fn->function_name();
+    return name == "eq" ||
+           (cmp->literal_on_left ? name == "lt" || name == "le" : name == "gt" || name == "ge");
+}
 
 bool has_data_field_id(const ColumnDefinition& column) {
     return column.column_type == ColumnType::DATA_COLUMN &&
@@ -241,12 +273,15 @@ Status DeltaReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     *reader = std::make_unique<parquet::ParquetReader>(
             _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
             _global_rowid_context, mapping_timestamp_tz, mapping_varbinary,
-            _runtime_state->timezone(), false, _parquet_profile_cache);
+            _runtime_state->timezone(), false, _parquet_profile_cache, std::nullopt,
+            _current_task->file_context, _current_task->format_split_id,
+            _current_task->format_split_id_end);
     return Status::OK();
 }
 
 Status DeltaReader::annotate_file_schema(std::vector<ColumnDefinition>* file_schema) {
     DORIS_CHECK(file_schema != nullptr);
+    _calendar_checks.clear();
     _variant_schema_overrides.clear();
     if (_current_file_range_desc.table_format_params.deltalake_params.__isset.sys_table_batch) {
         return Status::OK();
@@ -315,6 +350,144 @@ void DeltaReader::configure_mapper_options(TableColumnMapperOptions* options) co
             _current_file_range_desc.table_format_params.deltalake_params.__isset.cdf;
 }
 
+// Capture a check for each projected legacy leaf, in the file block's local order.
+// Reuse this layout on runtime filter refresh: a different layout cannot be queued.
+Status DeltaReader::_prepare_calendar_checks(FileScanRequest* request) {
+    if (!_file_scan_request) {
+        const auto& reader = *_data_reader.reader;
+        const auto version = reader.file_metadata_value("org.apache.spark.version");
+        const bool dates =
+                (version && *version < "3.0.0") ||
+                reader.file_metadata_value("org.apache.spark.legacyDateTime").has_value();
+        const bool int96 = (version && *version < "3.1.0") ||
+                           reader.file_metadata_value("org.apache.spark.legacyINT96").has_value();
+        if (!dates && !int96) {
+            return Status::OK();
+        }
+        std::vector<int> path;
+        CalendarCheck check;
+        auto visit = [&](auto&& self, const ColumnDefinition& field) -> void {
+            path.push_back(field.local_id);
+            const auto type = remove_nullable(field.type)->get_primitive_type();
+            bool affected = dates && type == TYPE_DATEV2;
+            if (affected && path.size() == 1) {
+                constexpr int32_t first_gregorian_day = -141427; // 1582-10-15
+                const auto lower = reader.date_lower_bound_days(LocalColumnId(field.local_id));
+                affected = !lower || *lower < first_gregorian_day;
+            }
+            if (type == TYPE_TIMESTAMPTZ || type == TYPE_DATETIMEV2) {
+                // Unannotated timestamps use Spark's separate INT96 policy. A local
+                // TIMESTAMP_NTZ is never rebased, even in a mixed file.
+                const auto utc = reader.timestamp_utc_annotation(path);
+                affected = utc.has_value() ? (*utc && dates) : int96;
+            }
+            if (affected) {
+                check.type = type;
+                _calendar_checks.push_back(check);
+            }
+            if (type == TYPE_STRUCT || type == TYPE_ARRAY || type == TYPE_MAP) {
+                for (size_t i = 0; i < field.children.size(); ++i) {
+                    check.steps.emplace_back(type, i);
+                    self(self, field.children[i]);
+                    check.steps.pop_back();
+                }
+            }
+            path.pop_back();
+        };
+        for (const auto* columns : {&request->predicate_columns, &request->non_predicate_columns}) {
+            const bool predicate = columns == &request->predicate_columns;
+            for (const auto& column : *columns) {
+                const auto id = column.column_id();
+                if (column.local_id() < 0 ||
+                    (!predicate && request->is_count_star_placeholder(id))) {
+                    continue;
+                }
+                ColumnDefinition projected;
+                RETURN_IF_ERROR(project_column_definition(
+                        _data_reader.file_schema.at(column.local_id()), column, &projected));
+                check.position = (predicate ? request->local_positions.at(id)
+                                            : request->non_predicate_position(id))
+                                         .value();
+                visit(visit, projected);
+            }
+        }
+    }
+    if (!_calendar_checks.empty()) {
+        // Raw statistics, dictionary filters and local predicates could hide the rows
+        // needing validation. Scanner evaluates the original expressions afterwards.
+        // Keep position deletes and CDF vector differences intact.
+        if (!excludes_pre_cutover_dates(*request)) {
+            request->metadata_pruning_safe_conjunct_count = 0;
+            request->conjuncts.clear();
+            request->predicate_only_columns.clear();
+        }
+        request->require_strict_conversion = true;
+    }
+    return Status::OK();
+}
+
+bool DeltaReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const {
+    return _calendar_checks.empty() && TableReader::_supports_aggregate_pushdown(agg_type);
+}
+
+Status DeltaReader::_check_calendar() const {
+    for (const auto& check : _calendar_checks) {
+        const auto& root = _data_reader.block_template.get_by_position(check.position);
+        auto visit = [&](auto&& self, const IColumn& column, size_t depth, size_t begin,
+                         size_t end) -> bool {
+            const uint8_t* nulls = nullptr;
+            const auto& data = peel_nullable(column, 0, &nulls);
+            for (size_t i = begin; i < end; ++i) {
+                if (nulls && nulls[i]) {
+                    continue;
+                }
+                if (depth < check.steps.size()) {
+                    const auto [kind, child] = check.steps[depth];
+                    if (kind == TYPE_STRUCT) {
+                        const auto& row = assert_cast<const ColumnStruct&>(data);
+                        if (!self(self, row.get_column(child), depth + 1, i, i + 1)) {
+                            return false;
+                        }
+                    } else if (kind == TYPE_ARRAY) {
+                        const auto& array = assert_cast<const ColumnArray&>(data);
+                        if (!self(self, array.get_data(), depth + 1, array.offset_at(i),
+                                  array.get_offsets()[i])) {
+                            return false;
+                        }
+                    } else {
+                        const auto& map = assert_cast<const ColumnMap&>(data);
+                        if (!self(self, child == 0 ? map.get_keys() : map.get_values(), depth + 1,
+                                  map.offset_at(i), map.get_offsets()[i])) {
+                            return false;
+                        }
+                    }
+                } else if (check.type == TYPE_DATEV2) {
+                    const auto& date = assert_cast<const ColumnDateV2&>(data).get_data()[i];
+                    if (date.year() * 10000 + date.month() * 100 + date.day() < 15821015) {
+                        return false;
+                    }
+                } else if (check.type == TYPE_TIMESTAMPTZ) {
+                    if (assert_cast<const ColumnTimeStampTz&>(data).get_data()[i].year() < 1900) {
+                        return false;
+                    }
+                } else {
+                    // A session-local datetime can cross the UTC cutoff on January 1.
+                    const auto& dt = assert_cast<const ColumnDateTimeV2&>(data).get_data()[i];
+                    if (dt.year() * 10000 + dt.month() * 100 + dt.day() < 19000102) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        if (!visit(visit, *root.column, 0, 0, root.column->size())) {
+            return Status::DataQualityError(
+                    "Delta column {} requires Spark LEGACY calendar rebasing", root.name);
+        }
+    }
+    return Status::OK();
+}
+
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
@@ -324,6 +497,9 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
                              _scan_params->strict_mode;
     file_request->require_strict_conversion =
             strict_scan || _is_rewrite || delta.__isset.original_file_path;
+    if (!delta.__isset.sys_table_batch) {
+        RETURN_IF_ERROR(_prepare_calendar_checks(file_request));
+    }
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
     if (_rewrite_tracking) {
@@ -384,6 +560,7 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
 }
 
 Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
+    RETURN_IF_ERROR(_check_calendar());
     RETURN_IF_ERROR(TableReader::finalize_chunk(block, rows));
     if (_append_rewrite_positions) {
         // Keep the physical offsets with the batch even if get_block closes the reader.
