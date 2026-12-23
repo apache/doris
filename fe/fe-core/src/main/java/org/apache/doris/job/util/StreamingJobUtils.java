@@ -50,8 +50,12 @@ import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.repository.ResultRow;
+import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BeSelectionPolicy;
 import org.apache.doris.system.SystemInfoService;
@@ -235,16 +239,17 @@ public class StreamingJobUtils {
         Map<String, String> params = new HashMap<>();
         params.put("id", String.valueOf(id));
         params.put("job_id", String.valueOf(jobId));
-        params.put("table_name", tableName);
-        params.put("chunk_list", objectMapper.writeValueAsString(chunks));
+        params.put("table_name", StatisticsUtil.escapeSQL(tableName));
+        params.put("chunk_list", StatisticsUtil.escapeSQL(objectMapper.writeValueAsString(chunks)));
         StringSubstitutor sub = new StringSubstitutor(params);
+        sub.setDisableSubstitutionInValues(true);
         String sql = sub.replace(INSERT_INTO_META_TABLE_TEMPLATE);
         batchInsert(Collections.singletonList(sql));
     }
 
     /** Returns id of the row matching (jobId, tableName), or null if no such row exists. */
     private static Integer querySingleTableId(Long jobId, String tableName) throws JobException {
-        String sql = String.format(SELECT_TABLE_ID_TEMPLATE, jobId, tableName);
+        String sql = String.format(SELECT_TABLE_ID_TEMPLATE, jobId, StatisticsUtil.escapeSQL(tableName));
         try (AutoCloseConnectContext ctx = new AutoCloseConnectContext(buildConnectContext())) {
             StmtExecutor stmtExecutor = new StmtExecutor(ctx.connectContext, sql);
             List<ResultRow> rows = stmtExecutor.executeInternalQuery();
@@ -291,6 +296,10 @@ public class StreamingJobUtils {
                 = new AutoCloseConnectContext(buildConnectContext())) {
             StmtExecutor stmtExecutor = new StmtExecutor(context.connectContext, sql);
             stmtExecutor.execute();
+            QueryState state = context.connectContext.getState();
+            if (state.getStateType() == QueryState.MysqlStateType.ERR) {
+                throw new JobException(state.getErrorMessage());
+            }
         }
     }
 
@@ -298,6 +307,9 @@ public class StreamingJobUtils {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        // escapeSQL doubles backslashes, so internal statements must parse backslash escapes.
+        SessionVariable session = ctx.getSessionVariable();
+        session.setSqlMode(session.getSqlMode() & ~SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
         ctx.getState().reset();
         ctx.getState().setInternal(true);
         ctx.getState().setNereids(true);

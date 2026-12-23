@@ -555,7 +555,7 @@ Status PartitionedHashJoinSinkOperatorX::sink_impl(RuntimeState* state, Block* i
             RETURN_IF_ERROR(local_state._force_flush_partitions(state));
             RETURN_IF_ERROR(local_state._finish_spilling(state));
         }
-        local_state._dependency->set_ready_to_read();
+        local_state._shared_state->set_ready_to_read();
     }
     return Status::OK();
 }

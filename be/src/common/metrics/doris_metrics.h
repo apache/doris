@@ -223,11 +223,9 @@ public:
     UIntGauge* broker_count = nullptr;
     UIntGauge* data_stream_receiver_count = nullptr;
     UIntGauge* fragment_endpoint_count = nullptr;
-    UIntGauge* active_scan_context_count = nullptr;
     UIntGauge* fragment_instance_count = nullptr;
     UIntGauge* load_channel_count = nullptr;
     UIntGauge* result_buffer_block_count = nullptr;
-    UIntGauge* result_block_queue_count = nullptr;
     UIntGauge* routine_load_task_count = nullptr;
     UIntGauge* small_file_cache_count = nullptr;
     UIntGauge* stream_load_pipe_count = nullptr;

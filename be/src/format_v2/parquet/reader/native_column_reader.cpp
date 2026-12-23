@@ -51,68 +51,66 @@ namespace {
 constexpr size_t MAX_RETAINED_BATCH_SCRATCH_BYTES = 4UL << 20;
 
 DataTypePtr projected_type(const ParquetColumnSchema& schema,
+                           const format::LocalColumnIndex* projection, bool physical_variant);
+
+DataTypePtr projected_struct_type(const ParquetColumnSchema& schema,
+                                  const format::LocalColumnIndex* projection,
+                                  bool physical_variant) {
+    if (projection != nullptr && projection->is_null_only()) {
+        DataTypePtr carrier = std::make_shared<DataTypeUInt8>();
+        return schema.type->is_nullable() ? make_nullable(carrier) : carrier;
+    }
+    DataTypes child_types;
+    Strings child_names;
+    if (format::is_pruned_projection(projection)) {
+        child_types.reserve(projection->children.size());
+        child_names.reserve(projection->children.size());
+        for (const auto& child_projection : projection->children) {
+            const auto child_it = std::ranges::find_if(schema.children, [&](const auto& child) {
+                return child->local_id == child_projection.local_id();
+            });
+            DORIS_CHECK(child_it != schema.children.end());
+            child_types.push_back(
+                    make_nullable(projected_type(**child_it, &child_projection, physical_variant)));
+            child_names.push_back((*child_it)->name);
+        }
+    } else {
+        child_types.reserve(schema.children.size());
+        child_names.reserve(schema.children.size());
+        for (const auto& child : schema.children) {
+            child_types.push_back(make_nullable(projected_type(*child, nullptr, physical_variant)));
+            child_names.push_back(child->name);
+        }
+    }
+    DataTypePtr type = std::make_shared<DataTypeStruct>(child_types, child_names);
+    const auto& source = schema.kind == ParquetColumnSchemaKind::VARIANT
+                                 ? schema.variant_physical_type
+                                 : schema.type;
+    return source->is_nullable() ? make_nullable(type) : type;
+}
+
+DataTypePtr projected_type(const ParquetColumnSchema& schema,
                            const format::LocalColumnIndex* projection, bool physical_variant) {
     switch (schema.kind) {
     case ParquetColumnSchemaKind::PRIMITIVE:
         return schema.type;
     case ParquetColumnSchemaKind::VARIANT:
         DORIS_CHECK(schema.variant_physical_type != nullptr);
-        if (!physical_variant || !format::is_partial_projection(projection)) {
+        if (!physical_variant || !format::is_pruned_projection(projection)) {
             return physical_variant ? schema.variant_physical_type : schema.type;
         }
-        {
-            DataTypes child_types;
-            Strings child_names;
-            child_types.reserve(projection->children.size());
-            child_names.reserve(projection->children.size());
-            for (const auto& child_projection : projection->children) {
-                const auto child_it = std::ranges::find_if(schema.children, [&](const auto& child) {
-                    return child->local_id == child_projection.local_id();
-                });
-                DORIS_CHECK(child_it != schema.children.end());
-                child_types.push_back(make_nullable(
-                        projected_type(**child_it, &child_projection, physical_variant)));
-                child_names.push_back((*child_it)->name);
-            }
-            DataTypePtr type = std::make_shared<DataTypeStruct>(std::move(child_types),
-                                                                std::move(child_names));
-            return schema.variant_physical_type->is_nullable() ? make_nullable(std::move(type))
-                                                               : std::move(type);
-        }
+        // The projected physical representation of a shredded Variant is a STRUCT.
+        [[fallthrough]];
     case ParquetColumnSchemaKind::STRUCT: {
-        DataTypes child_types;
-        Strings child_names;
-        if (format::is_partial_projection(projection)) {
-            child_types.reserve(projection->children.size());
-            child_names.reserve(projection->children.size());
-            for (const auto& child_projection : projection->children) {
-                const auto child_it = std::ranges::find_if(schema.children, [&](const auto& child) {
-                    return child->local_id == child_projection.local_id();
-                });
-                DORIS_CHECK(child_it != schema.children.end());
-                child_types.push_back(make_nullable(
-                        projected_type(**child_it, &child_projection, physical_variant)));
-                child_names.push_back((*child_it)->name);
-            }
-        } else {
-            child_types.reserve(schema.children.size());
-            child_names.reserve(schema.children.size());
-            for (const auto& child : schema.children) {
-                child_types.push_back(
-                        make_nullable(projected_type(*child, nullptr, physical_variant)));
-                child_names.push_back(child->name);
-            }
-        }
-        DataTypePtr type = std::make_shared<DataTypeStruct>(child_types, child_names);
-        return schema.type->is_nullable() ? make_nullable(type) : type;
+        return projected_struct_type(schema, projection, physical_variant);
     }
     case ParquetColumnSchemaKind::LIST: {
         DORIS_CHECK(schema.children.size() == 1);
         const auto* child_projection =
-                format::is_partial_projection(projection)
+                format::is_pruned_projection(projection)
                         ? format::find_child_projection(projection, schema.children[0]->local_id)
                         : nullptr;
-        DORIS_CHECK(!format::is_partial_projection(projection) || child_projection != nullptr);
+        DORIS_CHECK(!format::is_pruned_projection(projection) || child_projection != nullptr);
         DataTypePtr type = std::make_shared<DataTypeArray>(
                 projected_type(*schema.children[0], child_projection, physical_variant));
         return schema.type->is_nullable() ? make_nullable(type) : type;
@@ -120,10 +118,10 @@ DataTypePtr projected_type(const ParquetColumnSchema& schema,
     case ParquetColumnSchemaKind::MAP: {
         DORIS_CHECK(schema.children.size() == 2);
         const auto* value_projection =
-                format::is_partial_projection(projection)
+                format::is_pruned_projection(projection)
                         ? format::find_child_projection(projection, schema.children[1]->local_id)
                         : nullptr;
-        DORIS_CHECK(!format::is_partial_projection(projection) || value_projection != nullptr);
+        DORIS_CHECK(!format::is_pruned_projection(projection) || value_projection != nullptr);
         DataTypePtr type = std::make_shared<DataTypeMap>(
                 make_nullable(projected_type(*schema.children[0], nullptr, physical_variant)),
                 make_nullable(
@@ -147,7 +145,7 @@ std::unique_ptr<VariantMaterializationNode> build_variant_plan(
         plan->variant_state_schema = create_variant_state_schema(schema, projection);
         return plan;
     }
-    if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
+    if (!schema.contains_variant || (projection != nullptr && projection->is_null_only())) {
         return plan;
     }
 
@@ -158,7 +156,7 @@ std::unique_ptr<VariantMaterializationNode> build_variant_plan(
         plan->children.push_back(std::move(child_plan));
     };
     if (schema.kind == ParquetColumnSchemaKind::STRUCT &&
-        format::is_partial_projection(projection)) {
+        format::is_pruned_projection(projection)) {
         for (const auto& child_projection : projection->children) {
             const auto child_it = std::ranges::find_if(schema.children, [&](const auto& child) {
                 return child->local_id == child_projection.local_id();
@@ -171,7 +169,7 @@ std::unique_ptr<VariantMaterializationNode> build_variant_plan(
     if (schema.kind == ParquetColumnSchemaKind::LIST) {
         DORIS_CHECK(schema.children.size() == 1);
         const auto* child_projection =
-                format::is_partial_projection(projection)
+                format::is_pruned_projection(projection)
                         ? format::find_child_projection(projection, schema.children[0]->local_id)
                         : nullptr;
         append_child(*schema.children[0], child_projection);
@@ -181,7 +179,7 @@ std::unique_ptr<VariantMaterializationNode> build_variant_plan(
         DORIS_CHECK(schema.children.size() == 2);
         append_child(*schema.children[0], nullptr);
         const auto* value_projection =
-                format::is_partial_projection(projection)
+                format::is_pruned_projection(projection)
                         ? format::find_child_projection(projection, schema.children[1]->local_id)
                         : nullptr;
         append_child(*schema.children[1], value_projection);
@@ -245,7 +243,16 @@ void collect_projected_ids(const ParquetColumnSchema& schema,
                            const format::LocalColumnIndex* projection,
                            const NativeFieldSchema& native_field, std::set<uint64_t>* ids) {
     DORIS_CHECK(ids != nullptr);
-    if (!format::is_partial_projection(projection)) {
+    if (!format::is_pruned_projection(projection)) {
+        return;
+    }
+    if (projection->is_null_only()) {
+        // Match the reference leaf selected for page planning, including the key of a MAP.
+        const auto* field = &native_field;
+        while (!field->children.empty()) {
+            field = &field->children.front();
+            ids->insert(field->get_column_id());
+        }
         return;
     }
     for (const auto& child_projection : projection->children) {
@@ -270,7 +277,7 @@ void collect_projected_ids(const ParquetColumnSchema& schema,
         // MAP entry existence and offsets are owned by the key stream even for value-only
         // projections. Keep the key reader live so the native complex reader can validate
         // key/value entry alignment while constructing offsets.
-        ids->insert(native_field.children[0].get_column_id());
+        collect_physical_subtree_ids(native_field.children[0], ids);
     }
 }
 
@@ -327,11 +334,15 @@ Status NativeColumnReader::create(
     auto logical_type = projected_type(column_schema, projection, false);
     auto native_type = logical_type;
     std::unique_ptr<VariantMaterializationNode> variant_plan;
-    if (column_schema.contains_variant) {
-        // Native readers are instantiated per projected column and row group. Keep Variant tree
-        // construction out of ordinary scans instead of charging that setup cost at every split.
-        native_type = projected_type(column_schema, projection, true);
+    // The footer can include Variant children omitted by this projection. Only selected
+    // Variant values need a separate physical column and a conversion plan.
+    if (column_schema.contains_variant && (projection == nullptr || !projection->is_null_only())) {
         variant_plan = build_variant_plan(column_schema, projection);
+        if (variant_plan->contains_variant) {
+            native_type = projected_type(column_schema, projection, true);
+        } else {
+            variant_plan.reset();
+        }
     }
     auto native_reader = std::unique_ptr<NativeColumnReader>(new NativeColumnReader(
             column_schema, std::move(logical_type), native_type, std::move(variant_plan), profile));

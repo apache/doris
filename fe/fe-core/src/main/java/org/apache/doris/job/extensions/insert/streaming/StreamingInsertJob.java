@@ -32,6 +32,7 @@ import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
+import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
@@ -70,6 +71,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertUtils;
@@ -126,6 +128,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         TxnStateChangeCallback, GsonPostProcessable {
     public static final String JOB_FILE_CATALOG = "streaming_job";
     private static final Gson ERROR_MSG_GSON = GsonUtils.GSON.newBuilder().disableHtmlEscaping().create();
+    private static final String MASKED_SQL_FALLBACK = "/* masked statement unavailable */";
     private long dbId;
     // Streaming job statistics, all persisted in txn attachment
     // when checkpoint image replay need Serialized
@@ -301,13 +304,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     private void checkRequiredSourceProperties() {
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.JDBC_URL) != null,
-                "jdbc_url is required property");
+                "The 'jdbc_url' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.USER) != null,
-                "user is required property");
+                "The 'user' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.PASSWORD) != null,
-                "password is required property");
+                "The 'password' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DATABASE) != null,
-                "database is required property");
+                "The 'database' property is required.");
         if (!sourceProperties.containsKey(DataSourceConfigKeys.OFFSET)) {
             sourceProperties.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_LATEST);
         }
@@ -462,7 +465,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 this.offsetProviderPersist = offsetProvider.getPersistInfo();
             }
         } catch (Exception ex) {
-            log.warn("init streaming insert job failed, sql: {}", getExecuteSql(), ex);
+            log.warn("init streaming insert job {} failed, sql: {}", getJobName(), maskedExecuteSqlForLog(), ex);
             throw new RuntimeException(ex.getMessage());
         }
     }
@@ -613,13 +616,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             if (mergedSourceProperties != null) {
                 this.sourceProperties = mergedSourceProperties;
                 this.convertedSourceProperties = newConvertedSourceProperties;
-                logParts.add("source properties: " + alterJobCommand.getSourceProperties());
+                logParts.add("source properties: " + maskedForLog(alterJobCommand.getSourceProperties()));
             }
 
             // update target properties
             if (!alterJobCommand.getTargetProperties().isEmpty()) {
                 this.targetProperties = mergedTargetProperties;
-                logParts.add("target properties: " + alterJobCommand.getTargetProperties());
+                logParts.add("target properties: " + maskedForLog(alterJobCommand.getTargetProperties()));
             }
             log.info("Alter streaming job {}, {}", getJobId(), String.join(", ", logParts));
             logUpdateOperation();
@@ -1545,6 +1548,24 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return true;
     }
 
+    /**
+     * The SQL of the job for the FE log, with its credentials masked as in the audit log. Not
+     * {@link #generateEncryptedSql}: that replaces the ConnectContext of the thread, which runs the user's CREATE.
+     */
+    private String maskedExecuteSqlForLog() {
+        try {
+            return NeedAuditEncryption.maskSql(getExecuteSql(), true);
+        } catch (Exception e) {
+            // As StmtExecutor does: a log line must neither show the SQL nor replace the failure being logged.
+            return MASKED_SQL_FALLBACK;
+        }
+    }
+
+    /** Properties for the FE log: the values of sensitive keys, such as the source password, are masked. */
+    private static String maskedForLog(Map<String, String> properties) {
+        return new DatasourcePrintableMap<>(properties, "=", true, false, true, false).toString();
+    }
+
     private String generateEncryptedSql() {
         makeConnectContext();
         TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
@@ -1842,8 +1863,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                     return;
                 }
                 if (this.runningStreamTask.getTaskId() != offsetRequest.getTaskId()) {
-                    throw new JobException("Task id mismatch when commit offset. expected: "
-                            + this.runningStreamTask.getTaskId() + ", actual: " + offsetRequest.getTaskId());
+                    throw new JobException(
+                            "Task ID mismatch when committing the offset. Expected %s, but received %s.",
+                            this.runningStreamTask.getTaskId(), offsetRequest.getTaskId());
                 }
                 checkDataQuality(offsetRequest);
                 updateNoTxnJobStatisticAndOffset(offsetRequest);

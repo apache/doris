@@ -25,6 +25,13 @@ TASK_FIXTURE="$(mktemp -d)"
 trap 'rm -rf -- "${TASK_FIXTURE}"' EXIT
 source "${TASK_REPO_ROOT}/docker/thirdparties/lance-jni-helpers.sh"
 
+# A fixture named from the helper alone would pass even if Maven shipped a different Arrow jar.
+if ! grep -Fq "<arrow.version>${LANCE_ARROW_VERSION}</arrow.version>" "${TASK_REPO_ROOT}/fe/pom.xml"; then
+    echo "Lance expects arrow-c-data-${LANCE_ARROW_VERSION}.jar but fe/pom.xml declares a different version." >&2
+    echo "Update LANCE_ARROW_VERSION and LANCE_ARROW_SOURCE_SHA256 in docker/thirdparties/lance-jni-helpers.sh." >&2
+    exit 1
+fi
+
 # Exercise the real build helper's JDK selection before replacing it for packaging tests.
 (
     export TASK_JDK_HOME="${TASK_FIXTURE}/selected jdk"

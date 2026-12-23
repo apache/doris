@@ -17,6 +17,7 @@
 # under the License.
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from record_review_dismissal import record_dismissal
@@ -58,6 +59,23 @@ class ReviewDismissalTest(unittest.TestCase):
             self.posts.append(dict(arg.split("=", 1) for arg in args[3::2]))
             return {}
         self.fail(path)
+
+    def test_fork_dismissal_reaches_verifier_without_repository_variables(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/code-review-dismissed.yml").read_text()
+        self.assertIn("types: [dismissed]", workflow)
+        self.assertIn("permissions: {}", workflow)
+        # A skipped job prevents the default-branch workflow from recording the dismissal.
+        notify = workflow.split("  notify:\n", 1)[1]
+        self.assertNotRegex(notify, r"(?m)^    if:")
+
+        title = workflow.split("run-name: ", 1)[1].splitlines()[0]
+        title = title.replace("${{ github.event.review.id }}", "99").replace(
+            "${{ github.event.pull_request.number }}", "123")
+        self.assertEqual(TITLE, title)
+        self.review["user"] = {"login": "review-service"}
+        with patch.dict("os.environ", DORIS_REVIEW_APP_BOT="review-service"):
+            self.assertEqual(HEAD_SHA, record_dismissal(REPO, SERVER, title, 42))
+        self.assertEqual(URL, self.posts[0]["target_url"])
 
     def test_receipt_matches_only_latest_eligible_source_on_its_pr_and_head(self):
         self.assertEqual(HEAD_SHA, record_dismissal(REPO, SERVER, TITLE, 42))

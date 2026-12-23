@@ -293,6 +293,10 @@ public class ShowFunctionsCommand extends ShowCommand {
         if (!Strings.isNullOrEmpty(function.getRuntimeVersion())) {
             properties.put("RUNTIME_VERSION", function.getRuntimeVersion());
         }
+        if (function.getBinaryType() == Function.BinaryType.PYTHON_UDF) {
+            properties.put("POOL_SIZE", String.valueOf(function.getPoolSize()));
+            properties.put("AUTO_SUSPEND", String.valueOf(function.getAutoSuspend()));
+        }
         if (function instanceof ScalarFunction) {
             ScalarFunction scalarFunction = (ScalarFunction) function;
             if (function.getBinaryType() == Function.BinaryType.JAVA_UDF

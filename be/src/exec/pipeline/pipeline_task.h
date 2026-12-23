@@ -264,10 +264,10 @@ private:
     DataSinkOperatorPtr _sink;
 
     // `_read_dependencies` is stored as same order as `_operators`
-    std::vector<std::vector<Dependency*>> _read_dependencies;
-    std::vector<Dependency*> _write_dependencies;
-    std::vector<Dependency*> _finish_dependencies;
-    std::vector<Dependency*> _execution_dependencies;
+    std::vector<std::vector<DependencySPtr>> _read_dependencies;
+    std::vector<DependencySPtr> _write_dependencies;
+    std::vector<DependencySPtr> _finish_dependencies;
+    std::vector<DependencySPtr> _execution_dependencies;
 
     // All shared states of this pipeline task.
     std::map<int, std::shared_ptr<BasicSharedState>> _op_shared_states;
@@ -280,13 +280,15 @@ private:
     bool _dry_run = false;
     MOCK_REMOVE(const)
     unsigned long long _exec_time_slice = config::pipeline_task_exec_time_slice * NANOS_PER_MILLIS;
+    // Identifies the current wait. The task owns the dependency in one of the lists or
+    // _memory_sufficient_dependency for the lifetime of the task.
     Dependency* _blocked_dep = nullptr;
 
-    Dependency* _memory_sufficient_dependency;
-    // Protects dependency containers and the raw Dependency pointers they contain. It also
-    // serializes forced dependency unblocking with close()/finalize(): set_ready() may synchronously
-    // call wake_up() and submit this task, so close()/finalize() must not clear operator/shared
-    // state until forced unblocking finishes. wake_up() must not take this lock.
+    DependencySPtr _memory_sufficient_dependency;
+    // Protects dependency lists and serializes forced unblocking with close()/finalize().
+    // set_ready() may synchronously call wake_up() and submit this task, so close()/finalize()
+    // must not clear operator/shared state until forced unblocking finishes.
+    // wake_up() must not take this lock.
     std::mutex _dependency_lifecycle_lock;
     // Guards _accept_submit and keeps HybridTaskScheduler::submit() from reading _sink/_operators
     // in is_blockable() while terminal close/finalize is closing the submit gate.

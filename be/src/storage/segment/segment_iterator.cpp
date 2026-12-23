@@ -1121,7 +1121,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Zero candidates: nothing for TopN to select, and the residual
         // conjuncts that used to veto this path may have been consumed by the
         // proved-empty short circuit. Fall back before touching the ANN index
-        // (the small-candidate fallback may be disabled by its thresholds).
+        // (the distance budget may be disabled).
         return Status::OK();
     }
 
@@ -1210,13 +1210,11 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     const auto& user_params = _ann_topn_runtime->user_params();
-    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
+    const size_t dimension = ann_index_reader->get_dimension();
+    if (user_params.should_fallback_by_distance_budget(pre_size, dimension)) {
         VLOG_DEBUG << fmt::format(
-                "Ann topn predicate input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                pre_size, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN TopN for {} candidates of dimension {} within distance budget {}",
+                pre_size, dimension, user_params.ann_index_max_distance_computations);
         // Disable index-only scan on ann indexed column.
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
@@ -1693,9 +1691,7 @@ Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         if (_row_bitmap.isEmpty()) {
             // A range search intersects into the bitmap; with zero candidates
-            // it cannot add rows, so loading and searching the ANN index
-            // (bypassing the small-candidate fallback when its thresholds are
-            // disabled) would be pure waste.
+            // it cannot add rows, even when the distance budget is disabled.
             break;
         }
         segment_v2::AnnIndexStats ann_index_stats;
@@ -3824,7 +3820,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
         stack.emplace(root_expr);
 
         while (!stack.empty()) {
-            const auto& expr = stack.top();
+            auto expr = std::move(stack.top());
             stack.pop();
 
             for (const auto& child : expr->children()) {
@@ -3840,7 +3836,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                         vir_stack.emplace(vir_expr);
 
                         while (!vir_stack.empty()) {
-                            const auto& vir_node = vir_stack.top();
+                            auto vir_node = std::move(vir_stack.top());
                             vir_stack.pop();
 
                             for (const auto& vir_child : vir_node->children()) {

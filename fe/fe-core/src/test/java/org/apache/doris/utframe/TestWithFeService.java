@@ -88,8 +88,6 @@ import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.utframe.MockedBackendFactory.DefaultBeThriftServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultHeartbeatServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultPBackendServiceImpl;
 import org.apache.doris.utframe.MockedFrontend.EnvVarNotSetException;
 import org.apache.doris.utframe.MockedFrontend.FeStartException;
 import org.apache.doris.utframe.MockedFrontend.NotInitException;
@@ -482,19 +480,11 @@ public abstract class TestWithFeService {
     }
 
     private Backend createBackendWithoutRetry(String beHost, int feRpcPort) throws IOException, InterruptedException {
-        int beHeartbeatPort = findValidPort();
-        int beThriftPort = findValidPort();
-        int beBrpcPort = findValidPort();
         int beHttpPort = findValidPort();
         int beArrowFlightSqlPort = findValidPort();
-
-        // start be
         MockedBackendFactory.BeThriftService beThriftService = new DefaultBeThriftServiceImpl();
-        MockedBackend backend = MockedBackendFactory.createBackend(beHost, beHeartbeatPort, beThriftPort, beBrpcPort,
-                beHttpPort, beArrowFlightSqlPort, new DefaultHeartbeatServiceImpl(beThriftPort, beHttpPort, beBrpcPort, beArrowFlightSqlPort),
-                beThriftService, new DefaultPBackendServiceImpl());
-        backend.setFeAddress(new TNetworkAddress("127.0.0.1", feRpcPort));
-        backend.start();
+        MockedBackend backend = MockedBackend.startOnEphemeralPorts(beHost, beHttpPort, beArrowFlightSqlPort,
+                new TNetworkAddress("127.0.0.1", feRpcPort), beThriftService);
 
         // add be
         Backend be = new Backend(Env.getCurrentEnv().getNextId(), backend.getHost(), backend.getHeartbeatPort());
@@ -508,9 +498,9 @@ public abstract class TestWithFeService {
         disks.put(diskInfo1.getRootPath(), diskInfo1);
         be.setDisks(ImmutableMap.copyOf(disks));
         be.setAlive(false);
-        be.setBePort(beThriftPort);
+        be.setBePort(backend.getBeThriftPort());
         be.setHttpPort(beHttpPort);
-        be.setBrpcPort(beBrpcPort);
+        be.setBrpcPort(backend.getBrpcPort());
         be.setArrowFlightSqlPort(beArrowFlightSqlPort);
         beThriftService.setBackendInFe(be);
         Env.getCurrentSystemInfo().addBackend(be);

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.SmallFileMgr;
 import org.apache.doris.datasource.InternalCatalog;
@@ -30,6 +31,7 @@ import org.apache.doris.job.cdc.CdcTableSchema;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.AlterTableRequest;
 import org.apache.doris.job.cdc.request.GetTableSchemasRequest;
+import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
@@ -38,11 +40,17 @@ import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.statistics.repository.ResultRow;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -50,6 +58,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public class StreamingJobUtilsTest {
     private MockedStatic<Env> mockedEnv;
@@ -72,17 +81,57 @@ public class StreamingJobUtilsTest {
     }
 
     @Test
+    public void testUpsertChunkListEscapesSqlAndChecksExecutionState() throws Exception {
+        String table = "t'\\name";
+        SnapshotSplit split = new SnapshotSplit("db.t:0", "db.t", List.of("pk"), null,
+                new Object[] {"k'\\_${job_id}"}, null);
+        InternalCatalog catalog = Env.getCurrentEnv().getInternalCatalog();
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(catalog.getDb(FeConstants.INTERNAL_DB_NAME)).thenReturn(Optional.of(db));
+        Mockito.when(db.getTableNullable(StreamingJobUtils.INTERNAL_STREAMING_JOB_META_TABLE_NAME))
+                .thenReturn(Mockito.mock(OlapTable.class));
+
+        List<String> statements = new ArrayList<>();
+        try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                (executor, context) -> {
+                    ConnectContext ctx = (ConnectContext) context.arguments().get(0);
+                    statements.add((String) context.arguments().get(1));
+                    Mockito.when(executor.executeInternalQuery())
+                            .thenReturn(List.of(new ResultRow(List.of("1"))));
+                    Mockito.doAnswer(invocation -> {
+                        ctx.getState().setError("metadata write rejected");
+                        return null;
+                    }).when(executor).execute();
+                })) {
+            JobException error = Assertions.assertThrows(JobException.class,
+                    () -> StreamingJobUtils.upsertChunkList(42L, table, List.of(split)));
+            Assertions.assertTrue(error.getMessage().contains("metadata write rejected"));
+            Assertions.assertEquals(2, executors.constructed().size());
+            Assertions.assertTrue(statements.get(0).contains("'t''\\\\name'"));
+            Assertions.assertTrue(statements.get(1).contains("'t''\\\\name'"));
+            Assertions.assertTrue(statements.get(1).contains("k''\\\\\\\\_${job_id}"));
+        }
+    }
+
+    @Test
     public void testInternalContextRestoresCaller() {
         ConnectContext previous = ConnectContext.get();
         ConnectContext caller = new ConnectContext();
+        long callerMode = SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES | SqlModeHelper.MODE_PIPES_AS_CONCAT;
+        caller.getSessionVariable().setSqlMode(callerMode);
+        SessionVariable inherited = VariableMgr.cloneSessionVariable(caller.getSessionVariable());
         caller.setThreadLocalInfo();
-        try {
+        try (MockedStatic<VariableMgr> variables = Mockito.mockStatic(VariableMgr.class)) {
+            variables.when(VariableMgr::newSessionVariable).thenReturn(inherited);
             try (AutoCloseConnectContext internal = new AutoCloseConnectContext(
                     Deencapsulation.invoke(StreamingJobUtils.class, "buildConnectContext"))) {
                 Assertions.assertSame(internal.connectContext, ConnectContext.get());
                 Assertions.assertNotSame(caller, ConnectContext.get());
+                Assertions.assertEquals(SqlModeHelper.MODE_PIPES_AS_CONCAT,
+                        internal.connectContext.getSessionVariable().getSqlMode());
             }
             Assertions.assertSame(caller, ConnectContext.get());
+            Assertions.assertEquals(callerMode, caller.getSessionVariable().getSqlMode());
         } finally {
             ConnectContext.remove();
             if (previous != null) {
