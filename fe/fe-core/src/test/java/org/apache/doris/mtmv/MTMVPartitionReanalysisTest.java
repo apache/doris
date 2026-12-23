@@ -349,6 +349,19 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         Assertions.assertEquals(2, analyzed.getPctInfos().size());
     }
 
+    @Test
+    void testDateTruncOnStringListPartitionReachesRangePartitionCheck() throws Exception {
+        createTable("CREATE TABLE str_list_part_tbl (day VARCHAR(20) NOT NULL, v INT) "
+                + "DUPLICATE KEY(day) PARTITION BY LIST(day) "
+                + "(PARTITION p1 VALUES IN ('2024-01-01')) "
+                + "DISTRIBUTED BY HASH(day) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv("str_list_part_mv", "date_trunc(day, 'month')",
+                        "SELECT day, v FROM str_list_part_tbl"));
+        Assertions.assertTrue(ex.getMessage().contains("only support"),
+                "Unexpected error message: " + ex.getMessage());
+    }
+
     private void createDateSource(String table) throws Exception {
         createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
                 + "DUPLICATE KEY(dt) PARTITION BY RANGE(dt) "

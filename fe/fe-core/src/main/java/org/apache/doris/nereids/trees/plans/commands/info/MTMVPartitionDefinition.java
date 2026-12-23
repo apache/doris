@@ -41,6 +41,7 @@ import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -162,9 +163,9 @@ public class MTMVPartitionDefinition {
                 return false;
             }
             DateTrunc dateTrunc = (DateTrunc) expr;
-            Expression unitExpr = dateTrunc.getArgument(1 - dateTrunc.getMonotonicFunctionChildIndex());
-            if (!(unitExpr instanceof Literal)
-                    || !expectedUnit.equalsIgnoreCase(((Literal) unitExpr).getStringValue())) {
+            Optional<String> actualUnit = PartitionIncrementMaintainer.extractDateTruncUnit(dateTrunc);
+            if (actualUnit == null || !actualUnit.isPresent()
+                    || !expectedUnit.equalsIgnoreCase(actualUnit.get())) {
                 return false;
             }
         }

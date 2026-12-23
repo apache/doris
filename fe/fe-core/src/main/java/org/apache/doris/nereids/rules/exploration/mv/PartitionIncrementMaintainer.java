@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.plans.GroupPlan;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -716,6 +717,26 @@ public class PartitionIncrementMaintainer {
     }
 
     /**
+     * Extract the normalized lower-case time unit literal from a date_trunc expression,
+     * supporting both {@code date_trunc(col, unit)} (including non-date columns such as STRING
+     * partition columns) and {@code date_trunc(unit, col)}. Returns null if no string literal unit
+     * argument is present.
+     */
+    public static Optional<String> extractDateTruncUnit(DateTrunc dateTrunc) {
+        int unitIndex = 1 - dateTrunc.getMonotonicFunctionChildIndex();
+        Expression unitExpr = dateTrunc.getArgument(unitIndex);
+        if (!(unitExpr instanceof StringLikeLiteral)) {
+            Expression otherExpr = dateTrunc.getArgument(1 - unitIndex);
+            if (otherExpr instanceof StringLikeLiteral) {
+                unitExpr = otherExpr;
+            } else {
+                return null;
+            }
+        }
+        return Optional.of(((StringLikeLiteral) unitExpr).getStringValue().toLowerCase(Locale.ROOT));
+    }
+
+    /**
      * Return the normalized lower-case date_trunc time unit of a partition column info,
      * empty when the expression contains no effective date_trunc (including day truncation on
      * DATE/DATEV2), or null when it contains multiple date_trunc calls or a non-literal unit.
@@ -733,16 +754,16 @@ public class PartitionIncrementMaintainer {
             return null;
         }
         DateTrunc dateTrunc = dateTruncs.get(0);
-        Expression unitExpr = dateTrunc.getArgument(1 - dateTrunc.getMonotonicFunctionChildIndex());
-        if (!(unitExpr instanceof Literal)) {
+        Optional<String> extractedUnit = extractDateTruncUnit(dateTrunc);
+        if (extractedUnit == null || !extractedUnit.isPresent()) {
             return null;
         }
-        String unit = ((Literal) unitExpr).getStringValue().toLowerCase(Locale.ROOT);
+        String unit = extractedUnit.get();
         DataType dataType = columnInfo.getPartitionNamedExpression().getDataType();
         if ("day".equals(unit) && (dataType.isDateType() || dataType.isDateV2Type())) {
             return Optional.empty();
         }
-        return Optional.of(unit);
+        return extractedUnit;
     }
 
     /**
