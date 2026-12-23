@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
@@ -99,6 +100,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.ArrayType;
@@ -1111,6 +1113,18 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             }
         }
 
+        // Empty partition pruning can remove the filter before rewrite and translation.
+        if (currentPlan instanceof LogicalFilter) {
+            // A derived slot can still resolve to a subpath after project or CTE inlining.
+            SlotReference slot = Match.getInputSlot(left);
+            if (slot != null && slot.getOriginalColumn().isPresent()) {
+                Match.checkVariantRootPredicate(slot, left);
+            }
+        }
+        if (Match.isVariantRootSlot(left) && match.getAnalyzer().isPresent()) {
+            Match.requireVariantValuesIndex((SlotReference) left,
+                    InvertedIndexUtil.resolveAnalyzerName(match.getAnalyzer().get()));
+        }
         return match.withChildren(left, right);
     }
 

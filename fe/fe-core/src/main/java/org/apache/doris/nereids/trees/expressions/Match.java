@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.MatchPredicate.Operator;
+import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -150,6 +151,35 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
         TableIf table = slot.getOriginalTable().orElse(null);
         return table instanceof OlapTable && slot.getOriginalColumn().isPresent()
                 && ((OlapTable) table).hasVariantValuesIndex(slot.getOriginalColumn().get());
+    }
+
+    /** Get the underlying slot of a MATCH operand through aliases and casts. */
+    public static SlotReference getInputSlot(Expression input) {
+        while (input instanceof Cast || input instanceof Alias) {
+            input = input.child(0);
+        }
+        return input instanceof SlotReference ? (SlotReference) input : null;
+    }
+
+    /** Validate the root restriction only for predicates. Projections can still evaluate a cast. */
+    public static void checkVariantRootPredicate(SlotReference slot, Expression left) {
+        if (isVariantRootSlot(slot) && !hasVariantValuesIndex(left)) {
+            throw new AnalysisException(String.format("VARIANT root column does not support MATCH predicates. "
+                            + "Please query a subcolumn instead, for example %s['field'] MATCH 'xxx'",
+                    slot.getName()));
+        }
+    }
+
+    /** Resolve the values index for a normalized analyzer during analysis and translation. */
+    public static Index requireVariantValuesIndex(SlotReference slot, String analyzer) {
+        TableIf table = slot.getOriginalTable().orElse(null);
+        Index index = table instanceof OlapTable && slot.getOriginalColumn().isPresent()
+                ? ((OlapTable) table).getVariantValuesIndex(slot.getOriginalColumn().get(), analyzer) : null;
+        if (index == null) {
+            throw new AnalysisException("VARIANT root MATCH requires a values index matching its analyzer"
+                    + (analyzer == null ? "" : " '" + analyzer + "'"));
+        }
+        return index;
     }
 
     protected Optional<String> analyzer() {

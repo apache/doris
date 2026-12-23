@@ -265,12 +265,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable olapTbl = getOlapTableDirectly(slot);
         if (Match.isVariantRootSlot(match.left())) {
-            invertedIndex = column != null && olapTbl != null
-                    ? olapTbl.getVariantValuesIndex(column, analyzer) : null;
-            if (invertedIndex == null) {
-                throw new AnalysisException("VARIANT root MATCH requires a values index matching its analyzer"
-                        + (analyzer == null ? "" : " '" + analyzer + "'"));
-            }
+            invertedIndex = Match.requireVariantValuesIndex(slot, analyzer);
         } else if (column != null && olapTbl != null) {
             invertedIndex = olapTbl.getInvertedIndex(column, slot.getSubPath(), analyzer);
             if (analyzer != null && invertedIndex == null) {
