@@ -43,6 +43,7 @@ import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
 import org.apache.doris.nereids.trees.expressions.Between;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BitNot;
@@ -71,7 +72,6 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.TimestampArithmetic;
 import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
@@ -335,6 +335,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         if (canBindOuterScope && bounded.isEmpty() && !relationQualifierOccupied) {
             bounded = bindSlotByScope(unboundSlot, outerScope.get());
         }
+        // ArrayItemSlot is excluded from getInputSlots(). Reject captures at name resolution,
+        // before the subquery can be folded or rewritten into a join outside the lambda.
+        if (!foundInThisScope && !bounded.isEmpty() && outerScope.get() instanceof LambdaSubqueryScope) {
+            throw new AnalysisException("Correlated subqueries are not supported in lambda expressions");
+        }
         // it is heavy to deduplicate slots in scope. So we deduplicates bounded here
         if (bounded.size() > 1) {
             bounded = bounded.stream().distinct().collect(Collectors.toList());
@@ -466,11 +471,6 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private Expression analyzeLambdaFunction(Expression lambdaFunction,
             List<Slot> boundedSlots, ExpressionRewriteContext context) {
-        // Check the body before binding can fold subqueries or resolve names in the lambda scope.
-        // Subqueries supplying the enclosing function's array inputs are outside this body.
-        if (lambdaFunction.containsType(SubqueryExpr.class)) {
-            throw new AnalysisException("Subqueries are not supported in lambda expressions");
-        }
         ExpressionAnalyzer enclosingAnalyzer = this;
         ExpressionAnalyzer lambdaAnalyzer = new ExpressionAnalyzer(currentPlan, new Scope(Optional.of(getScope()),
                 boundedSlots), context == null ? null : context.cascadesContext,
@@ -493,8 +493,50 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 // enclosing scope has the same name: array_map(x -> x.value, x.items) from t x
                 return false;
             }
+
+            @Override
+            protected Scope newSubqueryScope() {
+                return new LambdaSubqueryScope(getScope());
+            }
+
+            @Override
+            public Expression visitInSubquery(InSubquery expr, ExpressionRewriteContext context) {
+                InSubquery bound = (InSubquery) super.visitInSubquery(expr, context);
+                // IN also moves its left operand into the join, even when the query is independent.
+                Expression operand = bound.getCompareExpr();
+                if (operand.containsType(ArrayItemSlot.class)
+                        && operand.anyMatch(e -> e instanceof ArrayItemSlot && isLambdaArgument((Slot) e))) {
+                    throw new AnalysisException("IN subqueries cannot compare lambda arguments");
+                }
+                return bound;
+            }
+
+            private boolean isLambdaArgument(Slot slot) {
+                for (Scope scope = getScope(); scope != null; scope = scope.getOuterScope().orElse(null)) {
+                    if (scope.getSlots().contains(slot)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
         };
         return lambdaAnalyzer.analyze(lambdaFunction, context);
+    }
+
+    // Local columns in the subquery take precedence. Expose enclosing names only to diagnose
+    // correlation, including references to an enclosing lambda or to the original query.
+    private static class LambdaSubqueryScope extends Scope {
+        LambdaSubqueryScope(Scope scope) {
+            super(enclosingSlots(scope));
+        }
+
+        private static List<Slot> enclosingSlots(Scope scope) {
+            ImmutableList.Builder<Slot> slots = ImmutableList.builder();
+            for (; scope != null; scope = scope.getOuterScope().orElse(null)) {
+                slots.addAll(scope.getSlots());
+            }
+            return slots.build();
+        }
     }
 
     /** Whether relation-qualified columns should be resolved across scopes before nested fields. */
