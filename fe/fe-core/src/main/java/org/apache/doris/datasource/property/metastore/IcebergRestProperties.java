@@ -21,6 +21,7 @@ import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.iceberg.IcebergDelegatedCredentialUtils;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
+import org.apache.doris.datasource.iceberg.IcebergVendedCredentials;
 import org.apache.doris.datasource.iceberg.ReauthenticatingRestSessionCatalog;
 import org.apache.doris.datasource.property.common.AwsCredentialsProviderMode;
 import org.apache.doris.datasource.property.common.IcebergAwsClientCredentialsProperties;
@@ -37,9 +38,12 @@ import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.BaseViewSessionCatalog;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.SessionCatalog;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
 import org.apache.iceberg.io.ResolvingFileIO;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.rest.HTTPClient;
+import org.apache.iceberg.rest.RESTClient;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.AuthProperties;
@@ -50,13 +54,18 @@ import org.apache.logging.log4j.util.Strings;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 public class IcebergRestProperties extends AbstractIcebergProperties {
 
+    public static final String VENDED_CREDENTIALS_MAX_AGE = "iceberg.rest.vended-credentials-max-age-seconds";
     public static final String DROP_WITH_PURGE_ENABLED = "iceberg.rest.drop-with-purge-enabled";
 
     private static final Logger LOG = LogManager.getLogger(IcebergRestProperties.class);
@@ -162,6 +171,10 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
             required = false,
             description = "Enable vended credentials for the iceberg rest catalog service.")
     private String icebergRestVendedCredentialsEnabled = "false";
+
+    @ConnectorProperty(names = {VENDED_CREDENTIALS_MAX_AGE}, required = false,
+            description = "Maximum age in seconds for vended S3 credentials, even when expiration is unknown.")
+    private String vendedCredentialsMaxAgeSeconds = "900";
 
     @ConnectorProperty(names = {"iceberg.rest.nested-namespace-enabled"},
             required = false,
@@ -296,20 +309,23 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
      */
     protected RESTSessionCatalog buildRestSessionCatalog(String catalogName, Map<String, String> catalogProps,
             Configuration configuration) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog(
-                props -> HTTPClient.builder(props).uri(props.get(CatalogProperties.URI))
-                        .withHeaders(RESTUtil.configHeaders(props)).build(),
-                (context, props) -> {
-                    // The SDK invokes this builder after merging server defaults/overrides and table config.
-                    // Preserve specific FileIO choices and let the SDK attach this table's storage credentials.
-                    Map<String, String> ioProperties = new HashMap<>(props);
-                    String ioImpl = ioProperties.get(CatalogProperties.FILE_IO_IMPL);
-                    if (ioImpl == null || ResolvingFileIO.class.getName().equals(ioImpl)) {
-                        ioImpl = NativeGcsResolvingFileIO.class.getName();
-                    }
-                    ioProperties.put(CatalogProperties.FILE_IO_IMPL, ioImpl);
-                    return CatalogUtil.loadFileIO(ioImpl, ioProperties, configuration);
-                });
+        Function<Map<String, String>, RESTClient> clientBuilder = props -> HTTPClient.builder(props)
+                .uri(props.get(CatalogProperties.URI)).withHeaders(RESTUtil.configHeaders(props)).build();
+        // Both catalogs must resolve the merged server and table properties before wrapping S3 credentials.
+        BiFunction<SessionCatalog.SessionContext, Map<String, String>, FileIO> ioBuilder = (context, props) -> {
+            Map<String, String> ioProperties = new HashMap<>(props);
+            String ioImpl = ioProperties.get(CatalogProperties.FILE_IO_IMPL);
+            if (ioImpl == null || ResolvingFileIO.class.getName().equals(ioImpl)) {
+                ioImpl = NativeGcsResolvingFileIO.class.getName();
+            }
+            ioProperties.put(CatalogProperties.FILE_IO_IMPL, ioImpl);
+            return CatalogUtil.loadFileIO(ioImpl, ioProperties, configuration);
+        };
+        RESTSessionCatalog sessionCatalog = isIcebergRestVendedCredentialsEnabled()
+                ? new DorisRESTSessionCatalog(clientBuilder, ioBuilder, new IcebergVendedCredentials(
+                        Duration.ofSeconds(parseVendedCredentialsMaxAge(vendedCredentialsMaxAgeSeconds)),
+                        credentialClock()))
+                : new RESTSessionCatalog(clientBuilder, ioBuilder);
         CatalogUtil.configureHadoopConf(sessionCatalog, configuration);
         sessionCatalog.initialize(catalogName, catalogProps);
         return sessionCatalog;
@@ -571,6 +587,22 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
                     credential.getToken());
         }
         return Collections.unmodifiableMap(catalogProperties);
+    }
+
+    protected LongSupplier credentialClock() {
+        return System::currentTimeMillis;
+    }
+
+    public static int parseVendedCredentialsMaxAge(String value) {
+        try {
+            int seconds = Integer.parseInt(value);
+            if (seconds > 0) {
+                return seconds;
+            }
+        } catch (NumberFormatException ignored) {
+            // Use the same property-specific error for malformed and out-of-range values.
+        }
+        throw new IllegalArgumentException(VENDED_CREDENTIALS_MAX_AGE + " must be positive");
     }
 
     public boolean isIcebergRestVendedCredentialsEnabled() {
