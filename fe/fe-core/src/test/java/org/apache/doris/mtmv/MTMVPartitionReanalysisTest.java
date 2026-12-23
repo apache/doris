@@ -362,6 +362,69 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 "Unexpected error message: " + ex.getMessage());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRejectUnionWithDerivedOnlyDateTruncMismatch(boolean derivedFirst) throws Exception {
+        String suffix = String.valueOf(derivedFirst);
+        String t = "union_derived_t_" + suffix;
+        String x = "union_derived_x_" + suffix;
+        createDateSource(t);
+        createTable("CREATE TABLE " + x + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(dt) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        String bareArm = "SELECT dt AS q, v FROM " + t;
+        String derivedArm = "SELECT x.dt AS q, d.v FROM " + x + " x "
+                + "JOIN (SELECT date_trunc(dt, 'day') AS k, v FROM " + t + ") d ON x.dt = d.k";
+        String query = derivedFirst ? (derivedArm + " UNION ALL " + bareArm) : (bareArm + " UNION ALL " + derivedArm);
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv("union_derived_mv_" + suffix, "q", query));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRejectCteSelfJoinUnionWithBareVsDayMismatch(boolean projectRightConsumer) throws Exception {
+        String suffix = String.valueOf(projectRightConsumer);
+        String t = "cte_self_t_" + suffix;
+        String u = "cte_self_u_" + suffix;
+        createDateSource(t);
+        createDateSource(u);
+        String projected = projectRightConsumer ? "b.dt AS q, b.v" : "a.dt AS q, a.v";
+        String query = "WITH c AS (SELECT dt, v FROM " + t + " UNION ALL SELECT dt, v FROM " + u + ") "
+                + "SELECT " + projected + " FROM c a JOIN c b ON a.dt = b.dt "
+                + "UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM " + t;
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv("cte_self_union_mv_" + suffix, "q", query));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDateV2MonthJoinDayIdentityPreservesMonthRollup(boolean dayTableFirst) throws Exception {
+        String suffix = String.valueOf(dayTableFirst);
+        String srcA = "datev2_month_a_" + suffix;
+        String srcB = "datev2_day_b_" + suffix;
+        for (String table : ImmutableList.of(srcA, srcB)) {
+            createTable("CREATE TABLE " + table + " (d DATE NOT NULL, v VARCHAR(10)) "
+                    + "DUPLICATE KEY(d) PARTITION BY RANGE(d) "
+                    + "(PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) "
+                    + "DISTRIBUTED BY HASH(d) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        }
+        String query = dayTableFirst
+                ? "SELECT a.q, b.v FROM (SELECT date_trunc(d, 'day') AS x, v FROM " + srcB + ") b "
+                        + "JOIN (SELECT date_trunc(d, 'month') AS q FROM " + srcA + ") a ON a.q = b.x"
+                : "SELECT a.q, b.v FROM (SELECT date_trunc(d, 'month') AS q FROM " + srcA + ") a "
+                        + "JOIN (SELECT date_trunc(d, 'day') AS x, v FROM " + srcB + ") b ON a.q = b.x";
+        MTMV mv = createPartitionedMv("datev2_month_day_mv_" + suffix, "q", query);
+        String createdExpr = mv.getMvPartitionInfo().getExpr()
+                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE);
+        Assertions.assertTrue(createdExpr.contains("'month'"),
+                "Expected month rollup expression, got: " + createdExpr);
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        String reanalyzedExpr = analyzed.getExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE);
+        Assertions.assertTrue(reanalyzedExpr.contains("'month'"),
+                "Expected month rollup expression after reanalysis, got: " + reanalyzedExpr);
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
     private void createDateSource(String table) throws Exception {
         createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
                 + "DUPLICATE KEY(dt) PARTITION BY RANGE(dt) "

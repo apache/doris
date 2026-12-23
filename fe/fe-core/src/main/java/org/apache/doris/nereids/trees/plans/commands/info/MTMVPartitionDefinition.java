@@ -157,19 +157,20 @@ public class MTMVPartitionDefinition {
         if (!relatedTableInfo.isPctPossible() || relatedTableInfo.getTableColumnInfos().isEmpty()) {
             return false;
         }
+        boolean matchedExpectedUnit = false;
         for (RelatedTableColumnInfo info : relatedTableInfo.getTableColumnInfos()) {
-            Expression expr = info.getPartitionExpression().orElse(null);
-            if (!(expr instanceof DateTrunc)) {
+            Optional<String> actualUnit = PartitionIncrementMaintainer.extractDateTruncUnit(info);
+            if (actualUnit == null) {
                 return false;
             }
-            DateTrunc dateTrunc = (DateTrunc) expr;
-            Optional<String> actualUnit = PartitionIncrementMaintainer.extractDateTruncUnit(dateTrunc);
-            if (actualUnit == null || !actualUnit.isPresent()
-                    || !expectedUnit.equalsIgnoreCase(actualUnit.get())) {
-                return false;
+            if (actualUnit.isPresent()) {
+                if (!expectedUnit.equalsIgnoreCase(actualUnit.get())) {
+                    return false;
+                }
+                matchedExpectedUnit = true;
             }
         }
-        return true;
+        return matchedExpectedUnit;
     }
 
     // Should use rewritten plan without view and subQuery to get related partition table
@@ -182,6 +183,7 @@ public class MTMVPartitionDefinition {
         }
         List<RelatedTableColumnInfo> tableColumnInfos = relatedTableInfo.getTableColumnInfos();
         List<BaseColInfo> pctInfos = Lists.newArrayList();
+        boolean hasEffectiveDateTrunc = false;
         for (RelatedTableColumnInfo tableColumnInfo : tableColumnInfos) {
             String columnStr = tableColumnInfo.getColumnStr();
             BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
@@ -190,15 +192,22 @@ public class MTMVPartitionDefinition {
             Optional<Expression> partitionExpression = tableColumnInfo.getPartitionExpression();
             if (partitionExpression.isPresent() && partitionExpression.get().getExpressionName()
                     .equalsIgnoreCase(PARTITION_BY_FUNCTION_NAME)) {
-                DateTrunc dateTrunc = (DateTrunc) partitionExpression.get();
-                List<Pair<Integer, Expr>> paramPairs = convertDateTruncToLegacyArguments(dateTrunc.children());
-                List<Expr> params = paramPairs.stream()
-                        .sorted(Comparator.comparingInt(Pair::key))
-                        .map(Pair::value)
-                        .collect(Collectors.toList());
-                mtmvPartitionInfo.setExpr(new FunctionCallExpr(dateTrunc.getName(), params, false));
-                mtmvPartitionInfo.setPartitionType(MTMVPartitionType.EXPR);
-                this.partitionType = MTMVPartitionType.EXPR;
+                Optional<String> effectiveUnit = PartitionIncrementMaintainer.extractDateTruncUnit(tableColumnInfo);
+                boolean isEffective = effectiveUnit != null && effectiveUnit.isPresent();
+                if (isEffective || !hasEffectiveDateTrunc) {
+                    DateTrunc dateTrunc = (DateTrunc) partitionExpression.get();
+                    List<Pair<Integer, Expr>> paramPairs = convertDateTruncToLegacyArguments(dateTrunc.children());
+                    List<Expr> params = paramPairs.stream()
+                            .sorted(Comparator.comparingInt(Pair::key))
+                            .map(Pair::value)
+                            .collect(Collectors.toList());
+                    mtmvPartitionInfo.setExpr(new FunctionCallExpr(dateTrunc.getName(), params, false));
+                    mtmvPartitionInfo.setPartitionType(MTMVPartitionType.EXPR);
+                    this.partitionType = MTMVPartitionType.EXPR;
+                    if (isEffective) {
+                        hasEffectiveDateTrunc = true;
+                    }
+                }
             }
 
         }

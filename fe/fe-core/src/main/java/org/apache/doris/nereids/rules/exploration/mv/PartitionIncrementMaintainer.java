@@ -160,6 +160,8 @@ public class PartitionIncrementMaintainer {
                 }
                 boolean childAnyIsFromTablePartitionColumn = false;
                 boolean childAnyReachRelationCheck = false;
+                List<Optional<String>> originalUnits = new ArrayList<>();
+                List<Optional<String>> derivedUnits = new ArrayList<>();
                 for (RelatedTableColumnInfo tableColumnInfo : childContext.getPartitionAndRefExpressionMap().values()) {
                     if (tableColumnInfo.isReachRelationCheck()) {
                         childAnyReachRelationCheck = true;
@@ -173,16 +175,22 @@ public class PartitionIncrementMaintainer {
                             return null;
                         }
                         if (tableColumnInfo.isOriginalPartition()) {
-                            if (expectedUnionUnit == null) {
-                                expectedUnionUnit = unit;
-                            } else if (!expectedUnionUnit.equals(unit)) {
-                                context.addFailReason(String.format(
-                                        "union all child partition date_trunc units do not match: %s vs %s",
-                                        expectedUnionUnit.orElse("none"), unit.orElse("none")));
-                                context.setFailFast(true);
-                                return null;
-                            }
+                            originalUnits.add(unit);
+                        } else {
+                            derivedUnits.add(unit);
                         }
+                    }
+                }
+                List<Optional<String>> armUnits = originalUnits.isEmpty() ? derivedUnits : originalUnits;
+                for (Optional<String> unit : armUnits) {
+                    if (expectedUnionUnit == null) {
+                        expectedUnionUnit = unit;
+                    } else if (!expectedUnionUnit.equals(unit)) {
+                        context.addFailReason(String.format(
+                                "union all child partition date_trunc units do not match: %s vs %s",
+                                expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                        context.setFailFast(true);
+                        return null;
                     }
                 }
                 if (!childAnyReachRelationCheck) {
@@ -918,6 +926,15 @@ public class PartitionIncrementMaintainer {
                             value.getPartitionExpression().orElse(null)));
                     setFailFast(true);
                     return false;
+                }
+                if (existing.isOriginalPartition() && !value.isOriginalPartition()) {
+                    if (value.isFromTablePartitionColumn()) {
+                        existing.setFromTablePartitionColumn(true);
+                    }
+                    if (value.isReachRelationCheck()) {
+                        existing.setReachRelationCheck(true);
+                    }
+                    return true;
                 }
                 if (existing.isFromTablePartitionColumn()) {
                     value.setFromTablePartitionColumn(true);
