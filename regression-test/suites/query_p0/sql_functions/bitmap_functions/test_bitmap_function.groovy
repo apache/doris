@@ -1171,6 +1171,74 @@ suite("test_bitmap_function") {
         from test_orth_bitmap_string_key
         where tag in ('c', 'd');
     """
+
+    // Two-phase string-key orthogonal_bitmap_expr_calculate of empty bitmaps must
+    // return a non-NULL empty bitmap. The one-phase suite only covers int keys.
+    sql "set agg_phase = 1"
+    qt_sql_orth_bitmap_expr_string_one_phase_empty """
+        select bitmap_count(orthogonal_bitmap_expr_calculate(members, tag, 'a')),
+               orthogonal_bitmap_expr_calculate(members, tag, 'a') is null
+        from test_orth_bitmap_string_key
+        where tag = 'a';
+    """
+    sql "set agg_phase = 2"
+    sql "set enable_bucketed_hash_agg = false"
+    qt_sql_orth_bitmap_expr_string_two_phase_empty """
+        select bitmap_count(orthogonal_bitmap_expr_calculate(members, tag, 'a')),
+               orthogonal_bitmap_expr_calculate(members, tag, 'a') is null
+        from test_orth_bitmap_string_key
+        where tag = 'a';
+    """
+    qt_sql_orth_bitmap_expr_string_two_phase_nonempty """
+        select bitmap_to_string(orthogonal_bitmap_expr_calculate(members, tag, 'c&d'))
+        from test_orth_bitmap_string_key
+        where tag in ('c', 'd');
+    """
+
+    // bitmap_from_base64('BQA=') is a legacy zero-member SET. INSERT stores the
+    // decoded bitmap; this PR's SQL reader normalizes that payload to EMPTY.
+    // The scan then uses the unbounded stored-column reader. Two-phase
+    // aggregation of those stored empties must return a non-NULL empty bitmap.
+    sql """ DROP TABLE IF EXISTS test_orth_bitmap_stored_empty_set """
+    sql """
+        CREATE TABLE test_orth_bitmap_stored_empty_set (
+            tag VARCHAR(8),
+            members BITMAP BITMAP_UNION
+        ) AGGREGATE KEY(tag)
+        DISTRIBUTED BY HASH(tag) BUCKETS 1
+        PROPERTIES("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_orth_bitmap_stored_empty_set VALUES
+            ('a', bitmap_from_base64('BQA=')),
+            ('b', bitmap_from_base64('BQA='));
+    """
+    qt_sql_orth_bitmap_stored_empty_set_scan """
+        select tag, bitmap_count(members), bitmap_to_base64(members)
+        from test_orth_bitmap_stored_empty_set
+        order by tag;
+    """
+    sql "set agg_phase = 1"
+    qt_sql_orth_bitmap_stored_empty_set_one_phase """
+        select bitmap_count(orthogonal_bitmap_intersect(members, tag, 'a', 'b')),
+               orthogonal_bitmap_intersect(members, tag, 'a', 'b') is null
+        from test_orth_bitmap_stored_empty_set
+        where tag in ('a', 'b');
+    """
+    sql "set agg_phase = 2"
+    sql "set enable_bucketed_hash_agg = false"
+    qt_sql_orth_bitmap_stored_empty_set_two_phase """
+        select bitmap_count(orthogonal_bitmap_intersect(members, tag, 'a', 'b')),
+               orthogonal_bitmap_intersect(members, tag, 'a', 'b') is null
+        from test_orth_bitmap_stored_empty_set
+        where tag in ('a', 'b');
+    """
+    qt_sql_orth_bitmap_stored_empty_set_expr_two_phase """
+        select bitmap_count(orthogonal_bitmap_expr_calculate(members, tag, 'a&b')),
+               orthogonal_bitmap_expr_calculate(members, tag, 'a&b') is null
+        from test_orth_bitmap_stored_empty_set
+        where tag in ('a', 'b');
+    """
     sql "set agg_phase = 0"
     sql "set enable_bucketed_hash_agg = true"
 }

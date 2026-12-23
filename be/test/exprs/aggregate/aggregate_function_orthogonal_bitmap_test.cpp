@@ -441,6 +441,71 @@ TEST(AggregateFunctionOrthogonalBitmapTest, StringKeyIntersectCountSerializeAfte
     EXPECT_EQ(read_count_result(*function, nonempty_again.data()), 2);
 }
 
+TEST(AggregateFunctionOrthogonalBitmapTest, StringKeyTwoPhaseStoredEmptySet) {
+    // Stored BITMAP columns decode with unbounded deserialize(src). A legacy
+    // zero-member SET payload is {SET, count=0}; that reader now normalizes it
+    // to EMPTY. Two-phase string-key aggregation of those stored empties must
+    // return a non-NULL empty bitmap after serialize / deserialize.
+    const std::string empty_set = {static_cast<char>(BitmapTypeCode::SET), '\0'};
+    BitmapValue stored_empty;
+    ASSERT_TRUE(stored_empty.deserialize(empty_set.data()));
+    EXPECT_TRUE(stored_empty.empty());
+    EXPECT_EQ(stored_empty.cardinality(), 0);
+    EXPECT_EQ(stored_empty.get_type_code(), BitmapTypeCode::EMPTY);
+
+    auto bitmap_type = std::make_shared<DataTypeBitMap>();
+    auto string_type = std::make_shared<DataTypeString>();
+    auto intersect =
+            make_orth_function("orthogonal_bitmap_intersect",
+                               {bitmap_type, string_type, string_type, string_type}, bitmap_type);
+    ASSERT_NE(intersect, nullptr);
+
+    Arena arena;
+    std::vector<ColumnPtr> held;
+    AggregateFunctionGuard intersect_state(intersect.get());
+    add_string_key_row(*intersect, intersect_state.data(), arena, &held, stored_empty, "a",
+                       {"a", "b"});
+    add_string_key_row(*intersect, intersect_state.data(), arena, &held, stored_empty, "b",
+                       {"a", "b"});
+    EXPECT_TRUE(read_bitmap_result(*intersect, intersect_state.data()).empty());
+
+    auto intersect_bytes = ColumnString::create();
+    serialize_state(*intersect, intersect_state.data(), intersect_bytes.get());
+    AggregateFunctionGuard intersect_restored(intersect.get());
+    deserialize_state(*intersect, intersect_restored.data(), *intersect_bytes, arena);
+    BitmapValue intersect_result = read_bitmap_result(*intersect, intersect_restored.data());
+    EXPECT_TRUE(intersect_result.empty());
+    EXPECT_EQ(intersect_result.cardinality(), 0);
+
+    AggregateFunctionGuard intersect_again(intersect.get());
+    serialize_restored_state(*intersect, intersect_restored.data(), arena, &intersect_again);
+    BitmapValue intersect_again_result = read_bitmap_result(*intersect, intersect_again.data());
+    EXPECT_TRUE(intersect_again_result.empty());
+    EXPECT_EQ(intersect_again_result.cardinality(), 0);
+
+    auto expr = make_orth_function("orthogonal_bitmap_expr_calculate",
+                                   {bitmap_type, string_type, string_type}, bitmap_type);
+    ASSERT_NE(expr, nullptr);
+    held.clear();
+    AggregateFunctionGuard expr_state(expr.get());
+    add_string_key_row(*expr, expr_state.data(), arena, &held, stored_empty, "a", {"a"});
+    EXPECT_TRUE(read_bitmap_result(*expr, expr_state.data()).empty());
+
+    auto expr_bytes = ColumnString::create();
+    serialize_state(*expr, expr_state.data(), expr_bytes.get());
+    AggregateFunctionGuard expr_restored(expr.get());
+    deserialize_state(*expr, expr_restored.data(), *expr_bytes, arena);
+    BitmapValue expr_result = read_bitmap_result(*expr, expr_restored.data());
+    EXPECT_TRUE(expr_result.empty());
+    EXPECT_EQ(expr_result.cardinality(), 0);
+
+    AggregateFunctionGuard expr_again(expr.get());
+    serialize_restored_state(*expr, expr_restored.data(), arena, &expr_again);
+    BitmapValue expr_again_result = read_bitmap_result(*expr, expr_again.data());
+    EXPECT_TRUE(expr_again_result.empty());
+    EXPECT_EQ(expr_again_result.cardinality(), 0);
+}
+
 TEST(AggregateFunctionOrthogonalBitmapTest, StringKeyExprCalculateCountSerializeAfterRestore) {
     auto bitmap_type = std::make_shared<DataTypeBitMap>();
     auto string_type = std::make_shared<DataTypeString>();

@@ -714,3 +714,13 @@ BQA=	0	true	true	AA==
 CgAAAAA=	0	true	true	AA==
 DAEAAAAA	0	true	true	AA==
 
+-- !sql_orth_bitmap_string_one_phase_empty --
+0       false
+
+-- !sql_orth_bitmap_string_two_phase_empty --
+0       false
+
+-- !sql_orth_bitmap_string_two_phase_nonempty --
+2,3
+
+

@@ -2133,6 +2133,17 @@ static void put_fixed16_le(std::string* dst, uint16_t val) {
     dst->append(reinterpret_cast<char*>(buf), sizeof(buf));
 }
 
+// BITMAP32_V2 native tag=1: [type=12 | tag=1 | card | uint32[card]].
+static std::string native_v2_flat_array(const std::vector<uint32_t>& values) {
+    std::string payload(1, static_cast<char>(BitmapTypeCode::BITMAP32_V2));
+    payload.push_back('\x01');
+    put_fixed32_le(&payload, static_cast<uint32_t>(values.size()));
+    for (uint32_t value : values) {
+        put_fixed32_le(&payload, value);
+    }
+    return payload;
+}
+
 // The portable roaring layout without run containers: cookie, container count, a
 // (key, cardinality - 1) pair and an offset per container, then each array container.
 static std::string portable_roaring(
@@ -2660,6 +2671,35 @@ TEST(BitmapValueTest, deserialize_with_size_limit_rejects_invalid_native_v2_head
         EXPECT_FALSE(decoded.deserialize(payload.data(), payload.size())) << "card=" << bad_card;
         EXPECT_TRUE(decoded.empty());
     }
+}
+
+TEST(BitmapValueTest, deserialize_native_v2_flat_array_keeps_duplicate_and_unsorted_values) {
+    using bitmap_value_test_detail::native_v2_flat_array;
+
+    // CRoaring 2.1.2 native tag=1 inserts each uint32 with add_bulk. Duplicate and
+    // unsorted arrays therefore load as a unique sorted set. Bounded deserialize
+    // checks the payload length and skips roaring_bitmap_internal_validate on this
+    // tag; stored deserialize uses the same unbounded native reader.
+    auto check = [](const std::vector<uint32_t>& payload_values,
+                    const std::vector<uint64_t>& expected) {
+        const std::string payload = native_v2_flat_array(payload_values);
+
+        BitmapValue bounded;
+        ASSERT_TRUE(bounded.deserialize(payload.data(), payload.size()));
+        check_bitmap_values(bounded, expected);
+        EXPECT_EQ(bounded.cardinality(), expected.size());
+
+        BitmapValue stored;
+        ASSERT_TRUE(stored.deserialize(payload.data()));
+        check_bitmap_values(stored, expected);
+        EXPECT_EQ(stored.cardinality(), expected.size());
+        EXPECT_EQ(bounded.to_string(), stored.to_string());
+    };
+
+    check({7, 9}, {7, 9});
+    check({7, 7}, {7});
+    check({9, 7}, {7, 9});
+    check({65536, 7}, {7, 65536});
 }
 
 TEST(BitmapValueTest, roaring64map_read_rejects_invalid_type_code) {
