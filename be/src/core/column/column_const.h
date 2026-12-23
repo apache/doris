@@ -324,6 +324,10 @@ public:
         return data->serialize_impl(pos, 0);
     }
 
+    size_t serialize_key(char* pos, size_t row) const override {
+        return data->serialize_key(pos, 0);
+    }
+
     size_t serialize_size_at(size_t row) const override { return data->serialize_size_at(0); }
 
     size_t deserialize_impl(const char* pos) override {
@@ -335,7 +339,7 @@ public:
         return ret;
     }
 
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 };
 
 // For example, DataType may not correspond to a type and const,

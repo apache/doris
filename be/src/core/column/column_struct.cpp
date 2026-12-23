@@ -187,9 +187,18 @@ size_t ColumnStruct::deserialize_impl(const char* pos) {
 }
 
 size_t ColumnStruct::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnStruct::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+template <auto write_child>
+size_t ColumnStruct::_serialize(char* pos, size_t row) const {
     size_t sz = 0;
     for (const auto& column : columns) {
-        sz += column->serialize_impl(pos + sz, row);
+        sz += ((*column).*write_child)(pos + sz, row);
     }
 
     DCHECK_EQ(sz, serialize_size_at(row));
@@ -562,10 +571,21 @@ size_t ColumnStruct::get_max_row_byte_size() const {
     return max_row_byte_sz;
 }
 
-void ColumnStruct::replace_float_special_values() {
-    for (auto& col : columns) {
-        col->replace_float_special_values();
+ColumnPtr ColumnStruct::as_equality_key_column(size_t* copied_bytes) const {
+    Columns grouped;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        auto field = columns[i]->as_equality_key_column(copied_bytes);
+        if (field.get() != columns[i].get()) {
+            if (grouped.empty()) {
+                grouped = get_columns_copy();
+            }
+            grouped[i] = std::move(field);
+        }
     }
+    if (grouped.empty()) {
+        return get_ptr();
+    }
+    return ColumnStruct::create(grouped);
 }
 
 } // namespace doris

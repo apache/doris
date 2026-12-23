@@ -248,17 +248,26 @@ StringRef ColumnMap::serialize_value_into_arena(size_t n, Arena& arena, char con
 }
 
 size_t ColumnMap::serialize_impl(char* pos, const size_t row) const {
+    return _serialize<&IColumn::serialize_impl>(pos, row);
+}
+
+size_t ColumnMap::serialize_key(char* pos, size_t row) const {
+    return _serialize<&IColumn::serialize_key>(pos, row);
+}
+
+template <auto write_child>
+size_t ColumnMap::_serialize(char* pos, size_t row) const {
     size_t array_size = size_at(row);
     size_t offset = offset_at(row);
 
     memcpy_fixed<size_t>(pos, (char*)&array_size);
     size_t sz = sizeof(array_size);
     for (size_t i = 0; i < array_size; ++i) {
-        sz += get_keys().serialize_impl(pos + sz, offset + i);
+        sz += (get_keys().*write_child)(pos + sz, offset + i);
     }
 
     for (size_t i = 0; i < array_size; ++i) {
-        sz += get_values().serialize_impl(pos + sz, offset + i);
+        sz += (get_values().*write_child)(pos + sz, offset + i);
     }
 
     DCHECK_EQ(sz, serialize_size_at(row));
@@ -831,9 +840,13 @@ size_t ColumnMap::get_max_row_byte_size() const {
     return sizeof(size_t) + max_size;
 }
 
-void ColumnMap::replace_float_special_values() {
-    keys_column->replace_float_special_values();
-    values_column->replace_float_special_values();
+ColumnPtr ColumnMap::as_equality_key_column(size_t* copied_bytes) const {
+    auto keys = keys_column->as_equality_key_column(copied_bytes);
+    auto values = values_column->as_equality_key_column(copied_bytes);
+    if (keys.get() == keys_column.get() && values.get() == values_column.get()) {
+        return get_ptr();
+    }
+    return ColumnMap::create(keys, values, get_offsets_ptr());
 }
 
 } // namespace doris

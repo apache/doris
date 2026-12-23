@@ -146,8 +146,7 @@ public class LogicalIntersect extends LogicalSetOperation implements Intersect {
     @Override
     public void computeUniform(Builder builder) {
         for (Plan child : children) {
-            builder.addUniformSlot(
-                    child.getLogicalProperties().getTrait());
+            builder.addGroupedUniform(child.getLogicalProperties().getTrait());
         }
         builder.replaceUniformBy(constructReplaceMap());
     }

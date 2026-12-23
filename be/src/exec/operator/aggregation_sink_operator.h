@@ -44,64 +44,11 @@ public:
 protected:
     friend class AggSinkOperatorX;
 
-    struct ExecutorBase {
-        virtual Status execute(AggSinkLocalState* local_state, Block* block) = 0;
-        virtual void update_memusage(AggSinkLocalState* local_state) = 0;
-        virtual ~ExecutorBase() = default;
-    };
-    template <bool WithoutKey, bool NeedToMerge>
-    struct Executor final : public ExecutorBase {
-        Status execute(AggSinkLocalState* local_state, Block* block) override {
-            if constexpr (WithoutKey) {
-                if constexpr (NeedToMerge) {
-                    return local_state->_merge_without_key(block);
-                } else {
-                    return local_state->_execute_without_key(block);
-                }
-            } else {
-                if constexpr (NeedToMerge) {
-                    return local_state->_merge_with_serialized_key(block);
-                } else {
-                    return local_state->_execute_with_serialized_key(block);
-                }
-            }
-        }
-        void update_memusage(AggSinkLocalState* local_state) override {
-            if constexpr (WithoutKey) {
-                local_state->_update_memusage_without_key();
-            } else {
-                local_state->_update_memusage_with_serialized_key();
-            }
-        }
-    };
-
     Status _execute_without_key(Block* block);
-    Status _merge_without_key(Block* block);
+    Status _execute_with_keys(Block* block);
+    Status _update_groups(Block* block, bool existing_only);
     void _update_memusage_without_key();
-    Status _init_hash_method(const VExprContextSPtrs& probe_exprs);
-    Status _execute_with_serialized_key(Block* block);
-    Status _merge_with_serialized_key(Block* block);
-    void _update_memusage_with_serialized_key();
-    template <bool limit>
-
-    Status _execute_with_serialized_key_helper(Block* block);
-    void _find_in_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
-                             uint32_t num_rows);
-    void _emplace_into_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
-                                  uint32_t num_rows);
-
-    void _emplace_into_hash_table_inline_count(ColumnRawPtrs& key_columns, uint32_t num_rows);
-    void _merge_into_hash_table_inline_count(ColumnRawPtrs& key_columns,
-                                             const IColumn* merge_column, uint32_t num_rows);
-    bool _emplace_into_hash_table_limit(AggregateDataPtr* places, Block* block,
-                                        const std::vector<int>& key_locs,
-                                        ColumnRawPtrs& key_columns, uint32_t num_rows);
-
-    template <bool limit, bool for_spill = false>
-    Status _merge_with_serialized_key_helper(Block* block);
-
-    Status _destroy_agg_status(AggregateDataPtr data);
-    Status _create_agg_status(AggregateDataPtr data);
+    void _update_memusage_with_keys();
     size_t _memory_usage() const;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) const;
@@ -126,11 +73,7 @@ protected:
     // Lazy, aligned scratch reused across functions and input batches.
     Arena _deserialize_arena;
 
-    Block _preagg_block;
-
     AggregatedDataVariants* _agg_data = nullptr;
-
-    std::unique_ptr<ExecutorBase> _executor = nullptr;
 
     int64_t _memory_usage_last_executing = 0;
 };

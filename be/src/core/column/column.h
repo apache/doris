@@ -346,6 +346,10 @@ public:
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
                                "Method serialize_impl is not supported for " + get_name());
     }
+    /// Same layout and size as serialize_impl, with floating-point values normalized for
+    /// grouping. Ordinary serialization (including row store) must preserve the original bits.
+    virtual size_t serialize_key(char* pos, size_t row) const { return serialize_impl(pos, row); }
+
     /// `deserialize_impl` will deserialize data which is serialized by `serialize_impl`.
     virtual size_t deserialize_impl(const char* pos) {
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
@@ -777,9 +781,11 @@ public:
      */
     virtual bool try_replace_null_payload_with_default_without_cow() const { return false; }
 
-    // For float/double types, replace -0.0 with 0.0, set NaN to quiet NaN,
-    // used to ensure data hash equality for -0.0 and +0.0, e.g. aggregate and join
-    virtual void replace_float_special_values() {}
+    /// Return a read-only representation for bytewise equality, sharing unchanged data.
+    /// The original remains available to expressions such as SIGNBIT. Serializing
+    /// row i of the result must agree with serialize_key(i) on the original.
+    /// Count only new data buffers, excluding shared children such as NULL maps.
+    virtual Ptr as_equality_key_column(size_t* copied_bytes = nullptr) const { return get_ptr(); }
 
 protected:
     template <typename Derived>

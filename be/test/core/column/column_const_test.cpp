@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "common/exception.h"
@@ -391,28 +392,19 @@ TEST(ColumnConstTest, replace_column_data) {
     } catch (Exception&) {
     }
 }
-TEST(ColumnConstTest, replace_float_special_values) {
-    {
-        constexpr double d_negative_0 = -0.0;
-        constexpr double d_positive_0 = 0.0;
-        auto column_data = ColumnHelper::create_column<DataTypeFloat64>({d_negative_0});
-        auto column_const = ColumnConst::create(column_data, 3);
-        column_const->replace_float_special_values();
-        const auto data_element = column_const->get_data_column().get_data_at(0);
-        EXPECT_EQ(std::memcmp(data_element.data, &d_positive_0, 8) == 0, true);
-        EXPECT_EQ(column_const->size(), 3);
-        column_const->finalize();
-    }
-    {
-        constexpr double d_signal_nan = std::numeric_limits<double>::signaling_NaN();
-        constexpr double d_quiet_nan = std::numeric_limits<double>::quiet_NaN();
-        auto column_data = ColumnHelper::create_column<DataTypeFloat64>({d_signal_nan});
-        auto column_const = ColumnConst::create(column_data, 3);
-        column_const->replace_float_special_values();
-        const auto data_element = column_const->get_data_column().get_data_at(0);
-        EXPECT_EQ(std::memcmp(data_element.data, &d_quiet_nan, 8) == 0, true);
-        EXPECT_EQ(column_const->size(), 3);
-        column_const->finalize();
-    }
+
+TEST(ColumnConstTest, GroupingPreservesInputBitsAndCardinality) {
+    const auto check = [](double value, double expected) {
+        const auto input =
+                ColumnConst::create(ColumnHelper::create_column<DataTypeFloat64>({value}), 3);
+        const auto grouped = input->as_equality_key_column();
+        ASSERT_TRUE(is_column_const(*grouped));
+        ASSERT_EQ(grouped->size(), 3);
+        EXPECT_EQ(std::memcmp(input->get_data_at(0).data, &value, sizeof(value)), 0);
+        EXPECT_EQ(std::memcmp(grouped->get_data_at(0).data, &expected, sizeof(expected)), 0);
+        EXPECT_EQ(grouped->as_equality_key_column().get(), grouped.get());
+    };
+    check(-0.0, 0.0);
+    check(std::numeric_limits<double>::signaling_NaN(), std::numeric_limits<double>::quiet_NaN());
 }
 } // namespace doris

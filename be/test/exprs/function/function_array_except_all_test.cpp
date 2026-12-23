@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -66,11 +67,9 @@ void check_array_except_all(const DataTypePtr& array_type, const TestArray& left
 
     MutableColumnPtr expected_column = array_type->create_column();
     ASSERT_TRUE(insert_cell(expected_column, array_type, expected));
-    Field actual_value;
-    block.get_by_position(2).column->get(0, actual_value);
-    Field expected_value;
-    expected_column->get(0, expected_value);
-    EXPECT_EQ(actual_value, expected_value);
+    const auto& actual = block.get_by_position(2).column;
+    ASSERT_EQ(actual->size(), row_count);
+    EXPECT_EQ(actual->compare_at(0, 0, *expected_column, 1), 0);
 }
 
 } // namespace
@@ -83,6 +82,15 @@ TEST(function_array_except_all_test, integer_multiset_semantics) {
     check_array_except_all(array_type, {Int32(1), Int32(1)}, {Int32(1), Int32(1), Int32(1)}, {},
                            true, false);
     check_array_except_all(array_type, {Int32(1), Int32(2)}, {}, {Int32(1), Int32(2)}, false, true);
+}
+
+TEST(function_array_except_all_test, floating_point_counts) {
+    const auto type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat64>()));
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_NO_FATAL_FAILURE(check_array_except_all(type, {-nan, -0.0, Null(), 4.0, nan, 0.0},
+                                                   {0.0, nan, Null()}, {4.0, nan, 0.0}, false,
+                                                   true));
 }
 
 TEST(function_array_except_all_test, null_and_string_counts) {

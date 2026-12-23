@@ -114,7 +114,11 @@ Status RuntimeFilterWrapper::insert(const ColumnPtr& column, size_t start) {
     case RuntimeFilterType::MIN_FILTER:
     case RuntimeFilterType::MAX_FILTER:
     case RuntimeFilterType::MINMAX_FILTER: {
-        _minmax_func->insert_fixed_len(column, start);
+        if (!_minmax_func->insert_fixed_len(column, start)) {
+            // An ordinary range cannot pass matching NaNs. A partial range
+            // must not be published, including when merging remote filters.
+            set_state(State::DISABLED, "NaN in runtime filter range");
+        }
         break;
     }
     case RuntimeFilterType::BLOOM_FILTER: {

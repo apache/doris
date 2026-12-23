@@ -60,6 +60,7 @@ struct RecCTESharedState : public BasicSharedState {
 
     // Bodies live in rec_cte_shared_state.cpp: they touch the distinct hash
     // table variant machinery and the brpc client stack.
+    size_t key_memory(const Block& block) const;
     Status emplace_block(RuntimeState* state, Block&& block);
 
     PTransmitRecCTEBlockParams build_basic_param(RuntimeState* state,

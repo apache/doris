@@ -19,6 +19,7 @@
 
 #include <gen_cpp/PlanNodes_types.h>
 
+#include <cstddef>
 #include <vector>
 
 #include "core/arena.h"
@@ -90,8 +91,8 @@ struct ProcessHashTableProbe : ProcessHashTableProbeIndexes {
                                       size_t column_to_keep);
 
     template <typename HashTableType>
-    typename HashTableType::State _init_probe_side(HashTableType& hash_table_ctx,
-                                                   uint32_t probe_rows, const uint8_t* null_map);
+    void _init_probe_side(HashTableType& hash_table_ctx, uint32_t probe_rows,
+                          const uint8_t* null_map);
 
     // Process full outer join/ right join / right semi/anti join to output the join result
     // in hash table
@@ -101,7 +102,7 @@ struct ProcessHashTableProbe : ProcessHashTableProbeIndexes {
 
     /// For null aware join with other conjuncts, if the probe key of one row on left side is null,
     /// we should make this row match with all rows in build side.
-    uint32_t _process_probe_null_key(uint32_t probe_idx);
+    uint32_t _process_probe_null_key(uint32_t probe_idx, size_t build_rows);
 
     HashJoinProbeLocalState* _parent = nullptr;
     HashJoinProbeOperatorX* _parent_operator = nullptr;
@@ -127,7 +128,7 @@ struct ProcessHashTableProbe : ProcessHashTableProbeIndexes {
     const std::vector<bool>& _left_output_slot_flags;
     const std::vector<bool>& _right_output_slot_flags;
     // nullable column but not has null except first row
-    std::vector<bool> _build_column_has_null;
+    std::vector<bool> _can_skip_build_null_map;
 
     bool _should_check_probe_index_continuity = false;
     bool _can_transfer_probe_columns_to_output = false;

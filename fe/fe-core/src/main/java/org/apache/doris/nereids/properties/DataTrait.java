@@ -20,6 +20,7 @@ package org.apache.doris.nereids.properties;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.ImmutableEqualSet;
 
 import com.google.common.collect.ImmutableMap;
@@ -201,6 +202,39 @@ public class DataTrait {
             uniformSet.add(dataTrait.uniformSet);
         }
 
+        /** A predicate can establish one non-null equivalence class without an exact value. */
+        public void addUniformFromEquality(Slot slot, Expression value) {
+            if (ExpressionUtils.canInferSlotValue(slot, value)) {
+                uniformSet.add(slot, value);
+            } else {
+                uniformSet.addNonNull(slot);
+            }
+        }
+
+        /** The operator may emit a different representative of the same class. */
+        public void addGroupedUniform(DataTrait child) {
+            child.getAllUniformValues().forEach((slot, value) -> {
+                if (value.isPresent() && ExpressionUtils.canInferSlotValue(slot, value.get())) {
+                    uniformSet.add(slot, value.get());
+                } else if (child.isUniformAndNotNull(slot)) {
+                    uniformSet.addNonNull(slot);
+                } else {
+                    uniformSet.add(slot);
+                }
+            });
+        }
+
+        /** A direct alias retains the exact value or the non-null proof from its source. */
+        public void addUniformAlias(Slot alias, Slot source, DataTrait child) {
+            if (child.isUniformAndHasConstValue(source)) {
+                uniformSet.add(alias, child.getUniformValue(source).get());
+            } else if (child.isUniformAndNotNull(source)) {
+                uniformSet.addNonNull(alias);
+            } else if (child.isUniform(source)) {
+                uniformSet.add(alias);
+            }
+        }
+
         public void addUniformSlotForOuterJoinNullableSide(DataTrait dataTrait) {
             uniformSet.addUniformSlotForOuterJoinNullableSide(dataTrait.uniformSet);
         }
@@ -325,8 +359,17 @@ public class DataTrait {
                     break;
                 }
             }
+            boolean nonNull = intersectionList.stream().anyMatch(uniformSet::isUniformAndNotNull);
             for (Slot equal : equalSet) {
-                uniformSet.add(equal, expr);
+                // Equality gives one distinct value, but a join to zero still admits both signs.
+                // Keep each slot's own literal when the other one cannot be substituted.
+                if (expr != null && ExpressionUtils.canInferSlotValue(equal, expr)) {
+                    uniformSet.add(equal, expr);
+                } else if (nonNull) {
+                    uniformSet.addNonNull(equal);
+                } else {
+                    uniformSet.add(equal);
+                }
             }
         }
 
@@ -364,11 +407,9 @@ public class DataTrait {
          */
         public List<Set<Slot>> getAllUniformAndNotNull() {
             List<Set<Slot>> res = new ArrayList<>();
-            for (Map.Entry<Slot, Optional<Expression>> entry : uniformSet.slotUniformValue.entrySet()) {
-                if (!entry.getKey().nullable()) {
-                    res.add(ImmutableSet.of(entry.getKey()));
-                } else if (entry.getValue().isPresent() && !entry.getValue().get().nullable()) {
-                    res.add(ImmutableSet.of(entry.getKey()));
+            for (Slot slot : uniformSet.slotUniformValue.keySet()) {
+                if (uniformSet.isUniformAndNotNull(slot)) {
+                    res.add(ImmutableSet.of(slot));
                 }
             }
             return res;
@@ -535,21 +576,26 @@ public class DataTrait {
         // in LogicalAggregate, a UniformDescription with map {a : 10} can be obtained.
         // which means a is uniform and the uniform value is 10.
         Map<Slot, Optional<Expression>> slotUniformValue;
+        // A nullable x filtered by x = 0 can contain both +0 and -0, but never NULL.
+        private final Set<Slot> nonNull;
 
         public UniformDescription() {
             slotUniformValue = new LinkedHashMap<>();
+            nonNull = new HashSet<>();
         }
 
         public UniformDescription(UniformDescription ud) {
             slotUniformValue = new LinkedHashMap<>(ud.slotUniformValue);
+            nonNull = new HashSet<>(ud.nonNull);
         }
 
-        public UniformDescription(Map<Slot, Optional<Expression>> slotUniformValue) {
+        private UniformDescription(Map<Slot, Optional<Expression>> slotUniformValue, Set<Slot> nonNull) {
+            this.nonNull = nonNull;
             this.slotUniformValue = slotUniformValue;
         }
 
         public UniformDescription toImmutable() {
-            return new UniformDescription(ImmutableMap.copyOf(slotUniformValue));
+            return new UniformDescription(ImmutableMap.copyOf(slotUniformValue), ImmutableSet.copyOf(nonNull));
         }
 
         public boolean isEmpty() {
@@ -564,6 +610,11 @@ public class DataTrait {
             return !slots.isEmpty() && slotUniformValue.keySet().containsAll(slots);
         }
 
+        void addNonNull(Slot slot) {
+            add(slot);
+            nonNull.add(slot);
+        }
+
         public void add(Slot slot) {
             slotUniformValue.putIfAbsent(slot, Optional.empty());
         }
@@ -575,7 +626,7 @@ public class DataTrait {
         }
 
         public void add(UniformDescription ud) {
-            slotUniformValue.putAll(ud.slotUniformValue);
+            nonNull.addAll(ud.nonNull);
             for (Map.Entry<Slot, Optional<Expression>> entry : ud.slotUniformValue.entrySet()) {
                 add(entry.getKey(), entry.getValue().orElse(null));
             }
@@ -591,7 +642,8 @@ public class DataTrait {
 
         public void addUniformSlotForOuterJoinNullableSide(UniformDescription ud) {
             for (Map.Entry<Slot, Optional<Expression>> entry : ud.slotUniformValue.entrySet()) {
-                if ((!entry.getValue().isPresent() && entry.getKey().nullable())
+                if ((!entry.getValue().isPresent() && entry.getKey().nullable()
+                        && !ud.nonNull.contains(entry.getKey()))
                         || (entry.getValue().isPresent() && entry.getValue().get() instanceof NullLiteral)) {
                     add(entry.getKey(), entry.getValue().orElse(null));
                 }
@@ -608,6 +660,7 @@ public class DataTrait {
                     newSlotUniformValue.put(entry.getKey(), entry.getValue());
                 }
             }
+            nonNull.retainAll(slotSet);
             this.slotUniformValue = newSlotUniformValue;
         }
 
@@ -617,17 +670,16 @@ public class DataTrait {
                 Slot newKey = replaceMap.getOrDefault(entry.getKey(), entry.getKey());
                 newSlotUniformValue.put(newKey, entry.getValue());
             }
+            Set<Slot> mapped = nonNull.stream().map(s -> replaceMap.getOrDefault(s, s)).collect(Collectors.toSet());
+            nonNull.clear();
+            nonNull.addAll(mapped);
             slotUniformValue = newSlotUniformValue;
         }
 
-        // The current implementation logic is: if a slot key exists in map slotUniformValue,
-        // its value is present and is not nullable,
-        // or if a slot key exists in map slotUniformValue and the slot is not nullable
-        // it indicates that this slot is uniform and not null.
         public boolean isUniformAndNotNull(Slot slot) {
             return slotUniformValue.containsKey(slot)
-                    && (!slot.nullable() || slotUniformValue.get(slot).isPresent()
-                    && !slotUniformValue.get(slot).get().nullable());
+                    && (!slot.nullable() || nonNull.contains(slot)
+                    || slotUniformValue.get(slot).isPresent() && !slotUniformValue.get(slot).get().nullable());
         }
 
         public boolean isUniformAndHasConstValue(Slot slot) {

@@ -145,7 +145,8 @@ void PartitionedHashJoinSinkLocalState::update_memory_usage() {
     COUNTER_SET(_memory_used_counter, mem_size);
 }
 
-size_t PartitionedHashJoinSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
+size_t PartitionedHashJoinSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                               const Block* block) {
     size_t size_to_reserve = 0;
     auto& p = _parent->cast<PartitionedHashJoinSinkOperatorX>();
 
@@ -154,7 +155,7 @@ size_t PartitionedHashJoinSinkLocalState::get_reserve_mem_size(RuntimeState* sta
     } else {
         if (_shared_state->_inner_runtime_state) {
             size_to_reserve = p._inner_sink_operator->get_reserve_mem_size(
-                    _shared_state->_inner_runtime_state.get(), eos);
+                    _shared_state->_inner_runtime_state.get(), eos, block);
         }
     }
 
@@ -574,6 +575,11 @@ Status PartitionedHashJoinSinkOperatorX::revoke_memory(RuntimeState* state) {
     CHECK(!local_state._child_eos);
     SCOPED_TIMER(local_state.exec_time_counter());
     return local_state.revoke_memory(state);
+}
+
+size_t PartitionedHashJoinSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                              const Block* block) {
+    return get_local_state(state).get_reserve_mem_size(state, eos, block);
 }
 
 size_t PartitionedHashJoinSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos) {

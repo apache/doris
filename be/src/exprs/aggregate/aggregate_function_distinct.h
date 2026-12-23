@@ -87,7 +87,14 @@ struct AggregateFunctionDistinctSingleNumericData {
         if constexpr (!stable) {
             buf.write_var_uint(data.size());
             for (const auto& value : data) {
-                buf.write_binary(value);
+                if constexpr (is_float_or_double(T)) {
+                    // Older floating states used the generic StringRef codec. Keep the
+                    // length prefix but compare typed values in memory, including on merge.
+                    buf.write_binary(
+                            StringRef {reinterpret_cast<const char*>(&value), sizeof(value)});
+                } else {
+                    buf.write_binary(value);
+                }
             }
         }
     }
@@ -103,6 +110,14 @@ struct AggregateFunctionDistinctSingleNumericData {
             }
             typename PrimitiveTypeTraits<T>::CppType x;
             for (size_t i = 0; i < new_size; ++i) {
+                if constexpr (is_float_or_double(T)) {
+                    UInt64 length;
+                    buf.read_var_uint(length);
+                    if (length != sizeof(x)) {
+                        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                        "Invalid floating DISTINCT key length {}", length);
+                    }
+                }
                 buf.read_binary(x);
                 data.insert(x);
             }
@@ -129,7 +144,12 @@ struct AggregateFunctionDistinctSingleNumericData {
             }
         } else {
             for (const auto& elem : data) {
-                argument_columns[0]->insert(Field::create_field<T>(elem));
+                if constexpr (is_float_or_double(T)) {
+                    argument_columns[0]->insert_data(reinterpret_cast<const char*>(&elem),
+                                                     sizeof(elem));
+                } else {
+                    argument_columns[0]->insert(Field::create_field<T>(elem));
+                }
             }
         }
 

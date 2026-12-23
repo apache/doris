@@ -19,33 +19,34 @@
 
 #include <gtest/gtest.h>
 
-#include <vector>
-
-#include "common/status.h"
+#include <bit>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace doris {
 
-TEST(CompareTest, test) {
-    {
-        double x = -0.0;
-        NormalizeFloat(x);
-        EXPECT_EQ(x, 0.0);
+template <typename T>
+static void check_normalize_float_bits() {
+    using Limits = std::numeric_limits<T>;
+    using Bits = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
+    auto expect = [](T value, T expected) {
+        NormalizeFloat(value);
+        EXPECT_EQ(std::bit_cast<Bits>(value), std::bit_cast<Bits>(expected));
+    };
+    for (T value : {T {-1}, T {1}, Limits::denorm_min(), -Limits::denorm_min(), Limits::max(),
+                    Limits::infinity(), -Limits::infinity()}) {
+        expect(value, value);
     }
-    {
-        float x = -0.0F;
-        NormalizeFloat(x);
-        EXPECT_EQ(x, 0.0F);
-    }
-    {
-        double x = std::nan("");
-        NormalizeFloat(x);
-        EXPECT_TRUE(std::isnan(x));
-    }
-    {
-        float x = std::nanf("");
-        NormalizeFloat(x);
-        EXPECT_TRUE(std::isnan(x));
-    }
+    expect(T {0}, T {0});
+    expect(-T {0}, T {0});
+    expect(-Limits::quiet_NaN(), Limits::quiet_NaN());
+    expect(Limits::signaling_NaN(), Limits::quiet_NaN());
+}
+
+TEST(CompareTest, NormalizeFloatPreservesBitsOutsideZeroAndNaN) {
+    check_normalize_float_bits<float>();
+    check_normalize_float_bits<double>();
 }
 
 } // namespace doris

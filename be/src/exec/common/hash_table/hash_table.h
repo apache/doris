@@ -28,6 +28,7 @@
 
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "runtime/runtime_profile.h"
 
@@ -391,9 +392,9 @@ struct ZeroValueStorage<false, Cell> {
     const Cell* zero_value() const { return nullptr; }
 };
 
-template <typename Key, typename Cell, typename HashMethod, typename Grower, typename Allocator>
+template <typename Key, typename Cell, typename Hasher, typename Grower, typename Allocator>
 class HashTable : private boost::noncopyable,
-                  protected HashMethod,
+                  protected Hasher,
                   protected Allocator,
                   protected Cell::State,
                   protected ZeroValueStorage<Cell::need_zero_value_storage,
@@ -554,7 +555,7 @@ public:
     using key_type = Key;
     using value_type = typename Cell::value_type;
     using mapped_type = value_type;
-    using Hash = HashMethod;
+    using Hash = Hasher;
 
     // Use lookup_result_get_mapped/Key to work with these values.
     using LookupResult = Cell*;
@@ -670,8 +671,8 @@ protected:
         return false;
     }
 
-    template <typename Func, typename Origin>
-    bool ALWAYS_INLINE lazy_emplace_if_zero(Key& x, Origin& origin, LookupResult& it,
+    template <typename KeyHolder, typename Func, typename Origin>
+    bool ALWAYS_INLINE lazy_emplace_if_zero(KeyHolder& x, Origin& origin, LookupResult& it,
                                             size_t hash_value, Func&& f) {
         /// If it is claimed that the zero key can not be inserted into the table.
         if (!Cell::need_zero_value_storage) return false;

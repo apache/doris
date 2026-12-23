@@ -28,7 +28,7 @@ namespace doris {
 
 TEST(JoinHashTableTest, NullAwareOtherConjunctSentinelResetsNullFlag) {
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN>(2, 8, false, 0);
+    table.prepare_build(JoinTableSize::for_build(2, TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN), 8, false);
 
     const std::array<uint32_t, 2> build_keys = {0, 7};
     const std::array<uint32_t, 2> build_buckets = {

@@ -98,7 +98,10 @@ public class EliminateGroupByKeyByUniform extends DefaultPlanRewriter<Map<ExprId
                 newGroupBy.add(groupBy);
                 continue;
             }
-            if (aggChildTrait.isUniformAndNotNull((Slot) groupBy)) {
+            // ANY_VALUE can return -0 where the grouping key would emit +0.
+            if (aggChildTrait.isUniformAndNotNull((Slot) groupBy)
+                    && (groupBy.getDataType().supportsValuePreservingGrouping()
+                    || aggregate.getOutputExpressions().stream().noneMatch(e -> e.getInputSlots().contains(groupBy)))) {
                 removedExpression.add(groupBy);
             } else {
                 newGroupBy.add(groupBy);

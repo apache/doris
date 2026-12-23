@@ -17,10 +17,12 @@
 
 #include "exec/operator/hashjoin_build_sink.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <variant>
 
+#include "common/cast_set.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
@@ -28,24 +30,18 @@
 #include "core/data_type/data_type_nullable.h"
 #include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
+#include "exec/common/join_utils.h"
+#include "exec/common/key_input.h"
 #include "exec/common/template_helpers.hpp"
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "exprs/vslot_ref.h"
 #include "util/pretty_printer.h"
 #include "util/simd/bits.h"
 #include "util/uid_util.h"
 
 namespace doris {
-namespace {
-bool hash_table_built(const HashJoinSharedState* shared_state) {
-    DORIS_CHECK(shared_state != nullptr);
-    DORIS_CHECK(!shared_state->hash_table_variant_vector.empty());
-    return !std::holds_alternative<std::monostate>(
-            shared_state->hash_table_variant_vector.front()->method_variant);
-}
-} // namespace
-
 HashJoinBuildSinkLocalState::HashJoinBuildSinkLocalState(DataSinkOperatorXBase* parent,
                                                          RuntimeState* state)
         : JoinBuildSinkLocalState(parent, state) {
@@ -145,89 +141,35 @@ Status HashJoinBuildSinkLocalState::terminate(RuntimeState* state) {
     return JoinBuildSinkLocalState::terminate(state);
 }
 
-size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos) {
-    if (!_should_build_hash_table) {
+size_t HashJoinBuildSinkOperatorX::estimate_build_bytes(size_t rows, size_t variable_bytes) const {
+    // Include the sentinel exactly once, even for the first (and last) input block.
+    const auto size = JoinTableSize::for_build(rows + 1, _join_op);
+    return size.bytes() + size.rows * sizeof(uint32_t) +
+           _key_layout->key_bytes(size.rows, variable_bytes, keep_null_key());
+}
+
+size_t HashJoinBuildSinkLocalState::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                         const Block* block) {
+    if (!_should_build_hash_table || _shared_state->build_block) {
         return 0;
     }
-
-    if (_shared_state->build_block) {
-        return 0;
+    const size_t buffered = _build_side_mutable_block.rows();
+    const size_t incoming = block ? block->rows() : state->batch_size();
+    const size_t input_bytes = block ? block->allocated_bytes() : 0;
+    const size_t bytes = _build_side_mutable_block.bytes();
+    const size_t capacity = _build_side_mutable_block.allocated_bytes();
+    const size_t next_bytes =
+            buffered ? std::max(input_bytes, bytes / buffered * incoming) : input_bytes;
+    size_t reserve = 0;
+    if (bytes + next_bytes > capacity * 0.85) {
+        reserve = std::max(bytes + next_bytes, static_cast<size_t>(capacity * 1.15));
     }
-
-    size_t size_to_reserve = 0;
-
-    const size_t build_block_rows = _build_side_mutable_block.rows();
-    if (build_block_rows != 0) {
-        const auto bytes = _build_side_mutable_block.bytes();
-        const auto allocated_bytes = _build_side_mutable_block.allocated_bytes();
-        const auto bytes_per_row = bytes / build_block_rows;
-        const auto estimated_size_of_next_block = bytes_per_row * state->batch_size();
-        // If the new size is greater than 85% of allocalted bytes, it maybe need to realloc.
-        if (((estimated_size_of_next_block + bytes) * 100 / allocated_bytes) >= 85) {
-            size_to_reserve += static_cast<size_t>(static_cast<double>(allocated_bytes) * 1.15);
-        }
-    }
-
     if (eos) {
-        const size_t rows = build_block_rows + state->batch_size();
-        const auto bucket_size = hash_join_table_calc_bucket_size(rows);
-
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
-
-        auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
-        if (p._join_op == TJoinOp::FULL_OUTER_JOIN || p._join_op == TJoinOp::RIGHT_OUTER_JOIN ||
-            p._join_op == TJoinOp::RIGHT_ANTI_JOIN || p._join_op == TJoinOp::RIGHT_SEMI_JOIN) {
-            size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
-        }
-        size_to_reserve += _evaluate_mem_usage;
-
-        ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
-
-        if (build_block_rows > 0) {
-            auto block = _build_side_mutable_block.to_block();
-            std::vector<uint16_t> converted_columns;
-            Defer defer([&]() {
-                for (auto i : converted_columns) {
-                    auto& data = block.get_by_position(i);
-                    data.column = remove_nullable(data.column);
-                    data.type = remove_nullable(data.type);
-                }
-                _build_side_mutable_block = MutableBlock(std::move(block));
-            });
-            ColumnUInt8::MutablePtr null_map_val;
-            if (p._join_op == TJoinOp::LEFT_OUTER_JOIN || p._join_op == TJoinOp::FULL_OUTER_JOIN ||
-                p._join_op == TJoinOp::ASOF_LEFT_OUTER_JOIN) {
-                converted_columns = _convert_block_to_null(block);
-                // first row is mocked
-                for (int i = 0; i < block.columns(); i++) {
-                    auto [column, is_const] = unpack_if_const(block.safe_get_by_position(i).column);
-                    assert_cast<ColumnNullable*>(column->assert_mutable().get())
-                            ->get_null_map_column()
-                            .get_data()
-                            .data()[0] = 1;
-                }
-            }
-
-            null_map_val = ColumnUInt8::create();
-            null_map_val->get_data().assign(build_block_rows, (uint8_t)0);
-
-            // Get the key column that needs to be built
-            Status st = _extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids);
-            if (!st.ok()) {
-                throw Exception(st);
-            }
-
-            std::visit(Overload {[&](std::monostate& arg) {},
-                                 [&](auto&& hash_map_context) {
-                                     size_to_reserve += hash_map_context.estimated_size(
-                                             raw_ptrs, (uint32_t)block.rows(), true, true,
-                                             bucket_size);
-                                 }},
-                       _shared_state->hash_table_variant_vector.front()->method_variant);
-        }
+        auto& parent = _parent->cast<HashJoinBuildSinkOperatorX>();
+        reserve += _evaluate_mem_usage +
+                   parent.estimate_build_bytes(_build_side_rows + incoming, bytes + next_bytes);
     }
-    return size_to_reserve;
+    return reserve;
 }
 
 Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_status) {
@@ -235,22 +177,11 @@ Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_statu
         return Status::OK();
     }
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
+    bool publish_build = false;
     Defer defer {[&]() {
         if (!_should_build_hash_table) {
             return;
         }
-        // The build side hash key column maybe no need output, but we need to keep the column in block
-        // because it is used to compare with probe side hash key column
-
-        if (p._should_keep_hash_key_column && _build_col_ids.size() == 1) {
-            // when key column from build side tuple, we should keep it
-            // if key column belong to intermediate tuple, it means _build_col_ids[0] >= _should_keep_column_flags.size(),
-            // key column still kept too.
-            if (_build_col_ids[0] < p._should_keep_column_flags.size()) {
-                p._should_keep_column_flags[_build_col_ids[0]] = true;
-            }
-        }
-
         if (_shared_state->build_block) {
             // release the memory of unused column in probe stage
             _shared_state->build_block->clear_column_mem_not_keep(p._should_keep_column_flags,
@@ -260,8 +191,7 @@ Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_statu
         if (p._use_shared_hash_table) {
             LockGuard lock(p._mutex);
             // Do not wake non-builders into a monostate hash table after early termination/errors.
-            const auto should_signal = !_terminated && hash_table_built(_shared_state);
-            if (should_signal) {
+            if (publish_build) {
                 p._signaled = true;
             }
             for (auto& dep : _shared_state->sink_deps) {
@@ -307,7 +237,9 @@ Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_statu
     if (_runtime_filter_producer_helper) {
         _runtime_filter_producer_helper->collect_realtime_profile(custom_profile());
     }
-    return Base::close(state, exec_status);
+    auto status = Base::close(state, exec_status);
+    publish_build = status.ok() && exec_status.ok() && !_terminated && _build_complete;
+    return status;
 }
 
 bool HashJoinBuildSinkLocalState::build_unique() const {
@@ -337,13 +269,11 @@ void HashJoinBuildSinkLocalState::init_short_circuit_for_probe() {
              p._join_op == TJoinOp::LEFT_ANTI_JOIN || p._join_op == TJoinOp::ASOF_LEFT_OUTER_JOIN);
 }
 
-Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
+Status HashJoinBuildSinkLocalState::build_asof_index(Block& block, DorisVector<uint32_t>& buckets) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
 
-    // Only for ASOF JOIN types
-    if (!is_asof_join(p._join_op)) {
-        return Status::OK();
-    }
+    DCHECK(is_asof_join(p._join_op));
+    DCHECK_EQ(buckets.size(), block.rows());
 
     // The index owns the extracted keys; the temporary materialized column is no longer needed.
     Defer release_asof_key([&]() { block.erase(_asof_build_col_id); });
@@ -388,30 +318,21 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
             using IntType = typename AsofColumnIntType<ColType>::type;
             auto& groups = _shared_state->asof_index_groups
                                    .emplace<std::vector<AsofIndexGroup<IntType>>>();
-            size_t table_growth = 0;
             auto build_groups = [&](auto& ctx) {
-                auto& table = *ctx.hash_table;
                 SCOPED_TIMER(_asof_index_group_timer);
-                // The build counters already include the bucket heads. Only hashed
-                // groups allocate additional collision links during insertion.
-                const size_t before = table.get_byte_size();
-                table.build_asof_groups(
-                        ctx.bucket_nums, time_nulls,
+                ctx.table().build_asof_groups(
+                        buckets, time_nulls,
                         [&](uint32_t row) { return data[row].to_date_int_val(); }, groups);
-                table_growth = table.get_byte_size() - before;
-                // Probe initializes its own bucket numbers for each input block. Release
-                // build scratch before sorting, never grow a tiny EOS block to a full batch.
-                DorisVector<uint32_t>().swap(ctx.bucket_nums);
             };
             std::visit(
                     Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},
-                    _shared_state->hash_table_variant_vector.front()->method_variant);
+                    _shared_state->hash_table_variant_vector.front()->context);
+            // The time index now owns the rows. Drop build scratch before sorting.
+            DorisVector<uint32_t>().swap(buckets);
             SCOPED_TIMER(_asof_index_sort_timer);
             for (auto& group : groups) {
                 group.sort_and_finalize();
             }
-            COUNTER_UPDATE(_hash_table_memory_usage, table_growth);
-            COUNTER_UPDATE(_memory_used_counter, table_growth);
         }
     });
 
@@ -479,14 +400,14 @@ std::vector<uint16_t> HashJoinBuildSinkLocalState::_convert_block_to_null(Block&
     return results;
 }
 
-Status HashJoinBuildSinkLocalState::_extract_join_column(Block& block,
-                                                         ColumnUInt8::MutablePtr& null_map,
-                                                         ColumnRawPtrs& raw_ptrs,
-                                                         const std::vector<int>& res_col_ids) {
+ColumnRawPtrs HashJoinBuildSinkLocalState::_extract_join_column(const Block& block,
+                                                                ColumnUInt8* null_map,
+                                                                Columns& nullable_wrappers) {
+    ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
     DCHECK(_should_build_hash_table);
     auto& shared_state = *_shared_state;
     for (size_t i = 0; i < shared_state.build_exprs_size; ++i) {
-        const auto& column_ptr = block.get_by_position(res_col_ids[i]).column;
+        const auto& column_ptr = block.get_by_position(_build_col_ids[i]).column;
         const auto* column = column_ptr.get();
         const bool serialize_null_into_key =
                 _parent->cast<HashJoinBuildSinkOperatorX>()._serialize_null_into_key[i];
@@ -496,12 +417,11 @@ Status HashJoinBuildSinkLocalState::_extract_join_column(Block& block,
         DORIS_CHECK(const_column == nullptr ||
                     !is_column_nullable(const_column->get_data_column()));
         if (!column->is_nullable() && serialize_null_into_key) {
-            _key_columns_holder.emplace_back(
-                    make_nullable(block.get_by_position(res_col_ids[i]).column));
-            raw_ptrs[i] = _key_columns_holder.back().get();
+            nullable_wrappers.emplace_back(make_nullable(column_ptr));
+            raw_ptrs[i] = nullable_wrappers.back().get();
         } else if (const auto* nullable = check_and_get_column<ColumnNullable>(*column);
                    !serialize_null_into_key && nullable) {
-            // update nulllmap and split nested out of ColumnNullable when serialize_null_into_key is false and column is nullable
+            // This key uses the external NULL map instead of serializing NULL markers.
             const auto& col_nested = nullable->get_nested_column();
             const auto& col_nullmap = nullable->get_null_map_data();
             DCHECK(null_map);
@@ -511,7 +431,7 @@ Status HashJoinBuildSinkLocalState::_extract_join_column(Block& block,
             raw_ptrs[i] = column;
         }
     }
-    return Status::OK();
+    return raw_ptrs;
 }
 
 Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Block& block) {
@@ -524,7 +444,6 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
         data.column = IColumn::mutate(std::move(data.column))->convert_column_if_overflow();
     }
 
-    ColumnRawPtrs raw_ptrs(_build_expr_ctxs.size());
     ColumnUInt8::MutablePtr null_map_val;
     if (p._join_op == TJoinOp::LEFT_OUTER_JOIN || p._join_op == TJoinOp::FULL_OUTER_JOIN ||
         p._join_op == TJoinOp::ASOF_LEFT_OUTER_JOIN) {
@@ -545,42 +464,37 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
         null_map_val->get_data().assign((size_t)rows, (uint8_t)0);
     }
 
-    // Get the key column that needs to be built
-    RETURN_IF_ERROR(_extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids));
+    Columns wrappers;
+    auto raw_ptrs = _extract_join_column(block, null_map_val.get(), wrappers);
 
-    // The first row is a placeholder. Check the remaining rows once, before choosing the
-    // hash table, so a nullable key with no actual NULLs still uses the unmasked range scan.
-    const auto* null_map = null_map_val ? &null_map_val->get_data() : nullptr;
-    const bool has_null_key =
-            null_map && rows > 1 && simd::contain_one(null_map->data() + 1, rows - 1);
-    _shared_state->_has_null_in_build_side = has_null_key;
-    const bool short_circuit = p._short_circuit_for_null_in_build_side && has_null_key;
-    RETURN_IF_ERROR(
-            _hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr, short_circuit));
+    const auto* nulls = null_map_val ? null_map_val->get_data().data() : nullptr;
+    // Ignore the build sentinel. Only real NULLs should constrain range selection.
+    const bool has_null = nulls && rows > 1 && simd::contain_one(nulls + 1, rows - 1);
+    _shared_state->_has_null_in_build_side = has_null;
+    if (p._short_circuit_for_null_in_build_side && has_null) {
+        return Status::OK();
+    }
 
-    return std::visit(
-            Overload {[&](std::monostate& arg, auto join_op) -> Status {
-                          throw Exception(Status::FatalError("FATAL: uninited hash table"));
-                      },
-                      [&](auto&& arg, auto&& join_op) -> Status {
-                          // A short-circuited NOT IN still owns the table sentinels.
-                          Status st = Status::OK();
-                          if (!short_circuit) {
-                              using HashTableCtxType = std::decay_t<decltype(arg)>;
-                              using JoinOpType = std::decay_t<decltype(join_op)>;
-                              ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
-                                      rows, raw_ptrs, this, state->batch_size(), state);
-                              st = hash_table_build_process.template run<JoinOpType::value>(
-                                      arg, null_map, has_null_key, p._have_other_join_conjunct);
-                          }
-                          COUNTER_SET(_memory_used_counter,
-                                      _build_blocks_memory_usage->value() +
-                                              (int64_t)(arg.hash_table->get_byte_size() +
-                                                        arg.serialized_keys_size(true)));
-                          return st;
-                      }},
-            _shared_state->hash_table_variant_vector.front()->method_variant,
-            _shared_state->join_op_variants);
+    auto& variants = *_shared_state->hash_table_variant_vector.front();
+    auto result = [&] {
+        SCOPED_TIMER(_build_table_insert_timer);
+        const KeyInput input(std::move(raw_ptrs), has_null ? nulls : nullptr);
+        return variants.build(*p._key_layout, input,
+                              {.op = p._join_op,
+                               .batch_size = state->batch_size(),
+                               .has_null = has_null,
+                               .keep_null = p.keep_null_key()});
+    }();
+    if (is_asof_join(p._join_op)) {
+        RETURN_IF_ERROR(build_asof_index(block, result.asof_buckets));
+    }
+    // Hashed ASOF joins allocate collision links while grouping.
+    COUNTER_SET(_hash_table_memory_usage, static_cast<int64_t>(variants.table_bytes()));
+    COUNTER_SET(_build_arena_memory_usage, static_cast<int64_t>(result.key_bytes));
+    COUNTER_SET(_memory_used_counter, _build_blocks_memory_usage->value() +
+                                              _hash_table_memory_usage->value() +
+                                              static_cast<int64_t>(result.key_bytes));
+    return Status::OK();
 }
 
 void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
@@ -598,73 +512,6 @@ void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
             return;
         }
     }
-}
-
-Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_ptrs,
-                                                     const uint8_t* null_map, bool short_circuit) {
-    auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
-    std::vector<DataTypePtr> data_types;
-    for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
-        auto& ctx = _build_expr_ctxs[i];
-        auto data_type = ctx->root()->data_type();
-
-        /// For 'null safe equal' join,
-        /// the build key column maybe be converted to nullable from non-nullable.
-        if (p._serialize_null_into_key[i]) {
-            data_types.emplace_back(make_nullable(data_type));
-        } else {
-            // in this case, we use nullmap to represent null value
-            data_types.emplace_back(remove_nullable(data_type));
-        }
-    }
-    if (_build_expr_ctxs.size() == 1) {
-        p._should_keep_hash_key_column = true;
-    }
-
-    std::vector<std::shared_ptr<JoinDataVariants>> variant_ptrs;
-    if (p._is_broadcast_join && p._use_shared_hash_table) {
-        variant_ptrs = _shared_state->hash_table_variant_vector;
-    } else {
-        variant_ptrs.emplace_back(
-                _shared_state->hash_table_variant_vector[p._use_shared_hash_table ? _task_idx : 0]);
-    }
-
-    // A build NULL decides non-mark NOT IN. Broadcast peers still need matching
-    // variants, but there is no need to scan keys for a packed width or direct range.
-    const bool select_by_value = !short_circuit && data_types.size() == 1;
-    if (select_by_value && is_string_type(data_types[0]->get_primitive_type())) {
-        const size_t max_length =
-                with_join_string_column(*raw_ptrs[0], [null_map](const auto& column) {
-                    return packed_string_join::max_build_key_length(column.get_chars().data(),
-                                                                    column.get_offsets().data() - 1,
-                                                                    column.size(), null_map);
-                });
-        if (max_length != 0) {
-            for (auto& variant_ptr : variant_ptrs) {
-                auto& variant = variant_ptr->method_variant;
-                if (max_length <= sizeof(UInt32)) {
-                    variant.emplace<PackedStringJoinContext<UInt32>>(max_length);
-                } else if (max_length <= sizeof(UInt64)) {
-                    variant.emplace<PackedStringJoinContext<UInt64>>(max_length);
-                } else {
-                    variant.emplace<PackedStringJoinContext<UInt128>>(max_length);
-                }
-            }
-            return Status::OK();
-        }
-    }
-
-    for (auto& variant_ptr : variant_ptrs) {
-        RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
-    }
-    if (select_by_value) {
-        std::visit(
-                [&](auto&& arg) {
-                    try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
-                },
-                variant_ptrs[0]->method_variant);
-    }
-    return Status::OK();
 }
 
 HashJoinBuildSinkOperatorX::HashJoinBuildSinkOperatorX(ObjectPool* pool, int operator_id,
@@ -713,30 +560,9 @@ Status HashJoinBuildSinkOperatorX::init(const TPlanNode& tnode, RuntimeState* st
         }
         _build_expr_ctxs.push_back(build_ctx);
 
-        const auto vexpr = _build_expr_ctxs.back()->root();
-
-        /// null safe equal means null = null is true, the operator in SQL should be: <=>.
-        const bool is_null_safe_equal =
-                eq_join_conjunct.__isset.opcode &&
-                (eq_join_conjunct.opcode == TExprOpcode::EQ_FOR_NULL) &&
-                // For a null safe equal join, FE may generate a plan that
-                // both sides of the conjuct are not nullable, we just treat it
-                // as a normal equal join conjunct.
-                (eq_join_conjunct.right.nodes[0].is_nullable ||
-                 eq_join_conjunct.left.nodes[0].is_nullable);
-
-        _is_null_safe_eq_join.push_back(is_null_safe_equal);
-
-        if (eq_join_conjuncts.size() == 1) {
-            // single column key serialize method must use nullmap for represent null to instead serialize null into key
-            _serialize_null_into_key.emplace_back(false);
-        } else if (is_null_safe_equal) {
-            // use serialize null into key to represent multi column null value
-            _serialize_null_into_key.emplace_back(true);
-        } else {
-            // on normal conditions, because null!=null, it can be expressed directly with nullmap.
-            _serialize_null_into_key.emplace_back(false);
-        }
+        const bool null_safe = null_safe_join_key(eq_join_conjunct);
+        _is_null_safe_eq_join.push_back(null_safe);
+        _serialize_null_into_key.push_back(eq_join_conjuncts.size() > 1 && null_safe);
     }
 
     // For ASOF JOIN, extract the build-side expression from match_condition field.
@@ -769,25 +595,36 @@ Status HashJoinBuildSinkOperatorX::prepare(RuntimeState* state) {
     }
     _use_shared_hash_table =
             _is_broadcast_join && state->enable_share_hash_table_for_broadcast_join();
-    auto init_keep_column_flags = [&](auto& tuple_descs, auto& output_slot_flags) {
-        for (const auto& tuple_desc : tuple_descs) {
-            for (const auto& slot_desc : tuple_desc->slots()) {
-                output_slot_flags.emplace_back(
-                        std::find(_hash_output_slot_ids.begin(), _hash_output_slot_ids.end(),
-                                  slot_desc->id()) != _hash_output_slot_ids.end());
-            }
+    const auto& build_desc = _child->operator_row_desc_after_projection();
+    RETURN_IF_ERROR(VExpr::prepare(_build_expr_ctxs, state, build_desc));
+    DataTypes types;
+    for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
+        const auto& type = _build_expr_ctxs[i]->root()->data_type();
+        types.push_back(_serialize_null_into_key[i] ? make_nullable(type) : remove_nullable(type));
+    }
+    _key_layout = std::make_shared<KeyLayoutSpec>(types);
+    for (const auto* tuple : build_desc.tuple_descriptors()) {
+        for (const auto* slot : tuple->slots()) {
+            _should_keep_column_flags.push_back(
+                    std::ranges::find(_hash_output_slot_ids, slot->id()) !=
+                    _hash_output_slot_ids.end());
         }
-    };
-    init_keep_column_flags(_child->operator_row_desc_after_projection().tuple_descriptors(),
-                           _should_keep_column_flags);
-    RETURN_IF_ERROR(
-            VExpr::prepare(_build_expr_ctxs, state, _child->operator_row_desc_after_projection()));
+    }
+    // Single-key lookups can borrow an input slot even when it is not projected.
+    // Computed keys are appended beyond this mask. Finish the mask before tasks share it.
+    if (_build_expr_ctxs.size() == 1) {
+        if (const auto* slot =
+                    dynamic_cast<const VSlotRef*>(_build_expr_ctxs.front()->root().get())) {
+            const auto column = cast_set<size_t>(slot->column_id());
+            DORIS_CHECK(column < _should_keep_column_flags.size());
+            _should_keep_column_flags[column] = true;
+        }
+    }
     // Prepare ASOF build-side expression against build child's row_desc directly.
     // match_condition is bound on input tuples, so child(1) references build child's slots.
     if (is_asof_join(_join_op)) {
         DORIS_CHECK(_asof_build_side_expr);
-        RETURN_IF_ERROR(_asof_build_side_expr->prepare(
-                state, _child->operator_row_desc_after_projection()));
+        RETURN_IF_ERROR(_asof_build_side_expr->prepare(state, build_desc));
         RETURN_IF_ERROR(_asof_build_side_expr->open(state));
     }
     return VExpr::open(_build_expr_ctxs, state);
@@ -847,47 +684,25 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
 
         RETURN_IF_ERROR(
                 local_state.process_build_block(state, (*local_state._shared_state->build_block)));
-        // For ASOF JOIN, build pre-sorted index for O(log K) lookup
-        RETURN_IF_ERROR(local_state.build_asof_index(*local_state._shared_state->build_block));
         local_state.init_short_circuit_for_probe();
+        local_state._build_complete = true;
         // An empty build can end the local probe as soon as its read dependency becomes ready.
         // Keep RF size synchronization and publication alive for remote scans after build EOS.
         if (!_runtime_filter_descs.empty()) {
             local_state._finish_dependency->require_finish_after_downstream_closes();
         }
     } else if (!local_state._should_build_hash_table) {
-        // The non-builder instance waits for the builder (task 0) to finish building the hash table.
-        // If _signaled is false, either the builder hasn't finished yet, or the builder was
-        // terminated (woken up early) without building the hash table — in both cases, return EOF.
-        //
-        // The close() Defer in the builder conditionally sets _signaled=true ONLY when the builder
-        // was NOT terminated (i.e., the hash table was actually built). When the builder is
-        // terminated, _signaled stays false, so non-builders always hit this guard and return EOF
-        // safely — never reaching the std::visit on an uninitialized (monostate) hash table.
-        //
-        // At this point, termination is reflected solely through the value of _signaled: a
-        // terminated builder never sets _signaled to true. Checking !_signaled is therefore
-        // sufficient and serves as the real guard against racing with an uninitialized hash table.
+        // Early termination also wakes the readers, without publishing a table.
         if (!_signaled) {
             return Status::Error<ErrorCode::END_OF_FILE>("source has closed");
         }
-
-        DCHECK_LE(local_state._task_idx,
-                  local_state._shared_state->hash_table_variant_vector.size());
-        std::visit(
-                [](auto&& dst, auto&& src) {
-                    if constexpr (!std::is_same_v<std::monostate, std::decay_t<decltype(dst)>> &&
-                                  std::is_same_v<std::decay_t<decltype(src)>,
-                                                 std::decay_t<decltype(dst)>>) {
-                        dst.hash_table = src.hash_table;
-                    } else {
-                        throw Exception(Status::InternalError(
-                                "Hash table type mismatch when share hash table"));
-                    }
-                },
-                local_state._shared_state->hash_table_variant_vector[local_state._task_idx]
-                        ->method_variant,
-                local_state._shared_state->hash_table_variant_vector.front()->method_variant);
+        const auto& variants = local_state._shared_state->hash_table_variant_vector;
+        const auto task = cast_set<size_t>(local_state._task_idx);
+        DCHECK_LT(task, variants.size());
+        // A null-aware anti join can finish successfully without building a table.
+        if (!local_state._shared_state->short_circuit_for_probe) {
+            RETURN_IF_ERROR(variants[task]->init_probe(*variants.front()));
+        }
     }
 
     if (eos) {
@@ -904,6 +719,11 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
 size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos) {
     auto& local_state = get_local_state(state);
     return local_state.get_reserve_mem_size(state, eos);
+}
+
+size_t HashJoinBuildSinkOperatorX::get_reserve_mem_size(RuntimeState* state, bool eos,
+                                                        const Block* block) {
+    return get_local_state(state).get_reserve_mem_size(state, eos, block);
 }
 
 size_t HashJoinBuildSinkOperatorX::get_memory_usage(RuntimeState* state) const {

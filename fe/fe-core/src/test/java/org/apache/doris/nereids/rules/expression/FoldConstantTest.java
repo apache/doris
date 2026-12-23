@@ -225,6 +225,19 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
     }
 
     @Test
+    void testSignedZeroComparison() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)));
+        for (String type : ImmutableList.of("float", "double")) {
+            String negative = "cast('-0.0' as " + type + ")";
+            String positive = "cast(0 as " + type + ")";
+            assertRewriteAfterTypeCoercion(negative + " = " + positive, "true");
+            assertRewriteAfterTypeCoercion(negative + " <=> " + positive, "true");
+            assertRewriteAfterTypeCoercion(negative + " < " + positive, "false");
+            assertRewriteAfterTypeCoercion(negative + " in (" + positive + ", null)", "true");
+        }
+    }
+
+    @Test
     void testInFold() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(
                 bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)

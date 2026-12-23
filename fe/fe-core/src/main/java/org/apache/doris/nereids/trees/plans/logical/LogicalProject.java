@@ -326,12 +326,7 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
             } else if (proj.child(0) instanceof Slot) {
                 Slot slot = (Slot) proj.child(0);
                 DataTrait childTrait = child(0).getLogicalProperties().getTrait();
-                if (childTrait.isUniformAndHasConstValue(slot)) {
-                    builder.addUniformSlotAndLiteral(proj.toSlot(),
-                            child(0).getLogicalProperties().getTrait().getUniformValue(slot).get());
-                } else if (childTrait.isUniform(slot)) {
-                    builder.addUniformSlot(proj.toSlot());
-                }
+                builder.addUniformAlias(proj.toSlot(), slot, childTrait);
             } else {
                 // e.g. project `days_sub(begin_time, 1)` over a uniform constant slot `begin_time`:
                 // substitute the constant values so the projected slot also becomes a uniform
@@ -357,21 +352,6 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
                     builder.addEqualPair(expr.toSlot(), (Slot) expr.child(0));
                 }
             }
-        }
-    }
-
-    @Override
-    public void computeFd(DataTrait.Builder builder) {
-        builder.addFuncDepsDG(child().getLogicalProperties().getTrait());
-        for (NamedExpression expr : getProjects()) {
-            if (!(expr instanceof Alias)) {
-                continue;
-            }
-            // a+random(1,10) should continue, otherwise the a(determinant), a+random(1,10) (dependency) will be added.
-            if (expr.containsVolatileExpression()) {
-                continue;
-            }
-            builder.addDeps(expr.getInputSlots(), ImmutableSet.of(expr.toSlot()));
         }
     }
 

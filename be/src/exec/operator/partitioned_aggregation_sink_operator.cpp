@@ -354,7 +354,6 @@ Status PartitionedAggSinkLocalState::_spill_hash_table(RuntimeState* state,
     RETURN_IF_CANCELLED(state);
     Status status;
 
-    context.init_iterator();
     auto& parent = _parent->template cast<PartitionedAggSinkOperatorX>();
 
     Base::_shared_state->_in_mem_shared_state->aggregate_data_container->init_once();
@@ -484,16 +483,16 @@ Status PartitionedAggSinkLocalState::_revoke_memory(RuntimeState* state) {
 
         auto* runtime_state = _runtime_state.get();
         auto* agg_data = parent._agg_sink_operator->get_agg_data(runtime_state);
-        status = std::visit(
-                Overload {[&](std::monostate& arg) -> Status {
-                              return Status::InternalError("Unit hash table");
-                          },
-                          [&](auto& agg_method) -> Status {
-                              auto& hash_table = *agg_method.hash_table;
-                              RETURN_IF_CATCH_EXCEPTION(return _spill_hash_table(
-                                      state, agg_method, hash_table, size_to_revoke, _eos));
-                          }},
-                agg_data->method_variant);
+        status =
+                std::visit(Overload {[&](std::monostate& arg) -> Status {
+                                         return Status::InternalError("Unit hash table");
+                                     },
+                                     [&](auto& context) -> Status {
+                                         auto& hash_table = context.table();
+                                         RETURN_IF_CATCH_EXCEPTION(return _spill_hash_table(
+                                                 state, context, hash_table, size_to_revoke, _eos));
+                                     }},
+                           agg_data->context);
         RETURN_IF_ERROR(status);
         status = parent._agg_sink_operator->reset_hash_table(runtime_state);
         return status;

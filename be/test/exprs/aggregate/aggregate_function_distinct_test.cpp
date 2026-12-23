@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -40,6 +41,41 @@
 
 namespace doris {
 namespace {
+
+TEST(DistinctFloatingKeysTest, ReplayRepresentativeAndMergeLegacyState) {
+    const auto check = []<PrimitiveType T>() {
+        using Value = typename PrimitiveTypeTraits<T>::CppType;
+        using Data = AggregateFunctionDistinctSingleNumericData<T, false>;
+        const Value values[] = {Value(-0.0), Value(0.0), Value(std::nan("1")),
+                                Value(-std::nan("2"))};
+        ColumnString serialized;
+        VectorBufferWriter writer(serialized);
+        writer.write_var_uint(4);
+        for (const auto& value : values) {
+            writer.write_binary(StringRef {reinterpret_cast<const char*>(&value), sizeof(Value)});
+        }
+        writer.commit();
+        Arena arena;
+        Data destination;
+        VectorBufferReader reader(serialized.get_data_at(0));
+        destination.deserialize(reader, arena);
+        ASSERT_EQ(destination.data.size(), 2);
+        auto zero = destination.data.find(Value(0.0));
+        ASSERT_NE(zero, destination.data.end());
+        EXPECT_TRUE(std::signbit(*zero));
+        destination.serialize(writer);
+        writer.commit();
+        AggregateFunctionDistinctSingleGenericData<false> legacy;
+        VectorBufferReader old_reader(serialized.get_data_at(1));
+        legacy.deserialize(old_reader, arena);
+        ASSERT_EQ(legacy.data.size(), 2);
+        for (const auto& key : legacy.data) {
+            EXPECT_EQ(key.size, sizeof(Value));
+        }
+    };
+    check.template operator()<TYPE_FLOAT>();
+    check.template operator()<TYPE_DOUBLE>();
+}
 
 template <typename T>
 class DistinctNumericMergeTest : public testing::Test {};

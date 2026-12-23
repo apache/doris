@@ -2182,11 +2182,11 @@ public:
         }
     }
 
-    //  serialize, deserialize (called by MethodSerialized.init_serialized_keys), here are some scenarios:
+    //  serialize, deserialize (called by SerializedKeyContext::prepare_keys), here are some scenarios:
     //    1/ AggState: groupby key column which be serialized to hash-table key, eg.AggLocalState::_emplace_into_hash_table
-    //    2/ JoinState: hash join key column which be serialized to hash-table key, or probe column which be serialized to hash-table key, eg.ProcessHashTableBuild, ProcessHashTableProbe<JoinOpType>::probe_side_output_column
+    //    2/ Join keys used to build or probe a hash table.
     //  serialize_vec_with_null_map, deserialize_vec_with_null_map which only called by ColumnNullable serialize and deserialize, and derived by other columns
-    //  get_max_row_byte_size used in MethodSerialized which calculating the memory size for vectorized serialization of aggregation keys.
+    //  get_max_row_byte_size used in SerializedKeyContext which calculating the memory size for vectorized serialization of aggregation keys.
     void ser_deser_vec(MutableColumns& columns, DataTypes dataTypes) {
         // step1. make input_keys with given rows for a block
         size_t rows = columns[0]->size();

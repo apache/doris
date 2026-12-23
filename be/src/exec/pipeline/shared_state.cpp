@@ -25,6 +25,8 @@
 
 #include "common/logging.h"
 #include "exec/common/agg_utils.h"
+#include "exec/common/aggregate_groups.h"
+#include "exec/common/grouping_keys.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/join_utils.h"
 #include "exec/common/set_utils.h"
@@ -85,45 +87,11 @@ AggSharedState::AggSharedState() {
 }
 
 AggSharedState::~AggSharedState() {
-    if (!probe_expr_ctxs.empty()) {
-        _close_with_serialized_key();
-    } else {
-        _close_without_key();
-    }
-}
-
-void AggSharedState::_close_with_serialized_key() {
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             // Do nothing
-                         },
-                         [&](auto& agg_method) -> void {
-                             if (use_simple_count) {
-                                 // Inline count: mapped slots hold UInt64,
-                                 // not real agg state pointers. Skip destroy.
-                                 return;
-                             }
-                             auto& data = *agg_method.hash_table;
-                             data.for_each_mapped([&](auto& mapped) {
-                                 if (mapped) {
-                                     _destroy_agg_status(mapped);
-                                     mapped = nullptr;
-                                 }
-                             });
-                             if (data.has_null_key_data()) {
-                                 _destroy_agg_status(
-                                         data.template get_null_key_data<AggregateDataPtr>());
-                             }
-                         }},
-               agg_data->method_variant);
-}
-
-void AggSharedState::_close_without_key() {
-    //because prepare maybe failed, and couldn't create agg data.
-    //but finally call close to destory agg data, if agg data has bitmapValue
-    //will be core dump, it's not initialized
     if (agg_data_created_without_key) {
-        _destroy_agg_status(agg_data->without_key);
-        agg_data_created_without_key = false;
+        destroy_aggregate_states(agg_data->without_key, aggregate_evaluators,
+                                 offsets_of_aggregate_states);
+    } else if (!probe_expr_ctxs.empty() && !use_simple_count) {
+        destroy_groups(*agg_data, aggregate_evaluators, offsets_of_aggregate_states);
     }
 }
 
@@ -136,7 +104,13 @@ BucketedAggSharedState::PerInstanceData::PerInstanceData(int num_buckets)
 }
 
 BucketedAggSharedState::~BucketedAggSharedState() {
-    _close();
+    if (!use_simple_count) {
+        for (auto& inst : per_instance_data) {
+            for (auto& data : inst.bucket_agg_data) {
+                destroy_groups(*data, aggregate_evaluators, offsets_of_aggregate_states);
+            }
+        }
+    }
 }
 
 Status BucketedAggSharedState::init_instances(int num_instances,
@@ -180,42 +154,6 @@ Status BucketedAggSharedState::init_instances(int num_instances,
     return _init_status;
 }
 
-void BucketedAggSharedState::_close() {
-    for (auto& inst : per_instance_data) {
-        for (auto& bucket_data : inst.bucket_agg_data) {
-            _close_one_agg_data(*bucket_data);
-        }
-    }
-}
-
-void BucketedAggSharedState::_close_one_agg_data(BucketedAggDataVariants& agg_data) {
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             // Do nothing
-                         },
-                         [&](auto& agg_method) -> void {
-                             if (use_simple_count) {
-                                 // simple_count: mapped slots hold UInt64 counters,
-                                 // not real agg state pointers. Skip destroy.
-                                 return;
-                             }
-                             auto& data = *agg_method.hash_table;
-                             data.for_each_mapped([&](auto& mapped) {
-                                 if (mapped) {
-                                     _destroy_agg_status(mapped);
-                                     mapped = nullptr;
-                                 }
-                             });
-                             if constexpr (std::is_assignable_v<decltype(data.has_null_key_data()),
-                                                                bool>) {
-                                 if (data.has_null_key_data()) {
-                                     _destroy_agg_status(
-                                             data.template get_null_key_data<AggregateDataPtr>());
-                                 }
-                             }
-                         }},
-               agg_data.method_variant);
-}
-
 HashJoinSharedState::HashJoinSharedState() {
     hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
 }
@@ -232,118 +170,22 @@ SetSharedState::SetSharedState() : hash_table_variants(std::make_unique<SetDataV
 
 SetSharedState::~SetSharedState() = default;
 
-MutableColumns AggSharedState::_get_keys_hash_table() {
-    return std::visit(
-            Overload {[&](std::monostate& arg) {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                          return MutableColumns();
-                      },
-                      [&](auto&& agg_method) -> MutableColumns {
-                          MutableColumns key_columns;
-                          for (int i = 0; i < probe_expr_ctxs.size(); ++i) {
-                              key_columns.emplace_back(
-                                      probe_expr_ctxs[i]->root()->data_type()->create_column());
-                          }
-                          auto& data = *agg_method.hash_table;
-                          bool has_null_key = data.has_null_key_data();
-                          const auto size = data.size() - has_null_key;
-                          using KeyType = std::decay_t<decltype(agg_method)>::Key;
-                          std::vector<KeyType> keys(size);
-
-                          uint32_t num_rows = 0;
-                          auto iter = aggregate_data_container->begin();
-                          {
-                              while (iter != aggregate_data_container->end()) {
-                                  keys[num_rows] = iter.get_key<KeyType>();
-                                  ++iter;
-                                  ++num_rows;
-                              }
-                          }
-                          agg_method.insert_keys_into_columns(keys, key_columns, num_rows);
-                          if (has_null_key) {
-                              key_columns[0]->insert_data(nullptr, 0);
-                          }
-                          return key_columns;
-                      }},
-            agg_data->method_variant);
-}
-
-void AggSharedState::build_limit_heap(size_t hash_table_size) {
-    limit_columns = _get_keys_hash_table();
-    for (size_t i = 0; i < hash_table_size; ++i) {
-        limit_heap.emplace(i, limit_columns, order_directions, null_directions);
-    }
-    while (hash_table_size > limit) {
-        limit_heap.pop();
-        hash_table_size--;
-    }
-    limit_columns_min = limit_heap.top()._row_id;
-}
-
-bool AggSharedState::do_limit_filter(Block* block, size_t num_rows,
-                                     const std::vector<int>* key_locs) {
-    if (num_rows) {
-        cmp_res.resize(num_rows);
-        need_computes.resize(num_rows);
-        memset(need_computes.data(), 0, need_computes.size());
-        memset(cmp_res.data(), 0, cmp_res.size());
-
-        const auto key_size = null_directions.size();
-        for (int i = 0; i < key_size; i++) {
-            block->get_by_position(key_locs ? key_locs->operator[](i) : i)
-                    .column->compare_internal(limit_columns_min, *limit_columns[i],
-                                              null_directions[i], order_directions[i], cmp_res,
-                                              need_computes.data());
-        }
-
-        auto set_computes_arr = [](auto* __restrict res, auto* __restrict computes, size_t rows) {
-            for (size_t i = 0; i < rows; ++i) {
-                computes[i] = computes[i] == res[i];
-            }
-        };
-        set_computes_arr(cmp_res.data(), need_computes.data(), num_rows);
-
-        return std::find(need_computes.begin(), need_computes.end(), 0) != need_computes.end();
-    }
-
-    return false;
-}
-
 Status AggSharedState::reset_hash_table() {
+    if (!use_simple_count) {
+        destroy_groups(*agg_data, aggregate_evaluators, offsets_of_aggregate_states);
+    }
     return std::visit(
             Overload {
                     [&](std::monostate& arg) -> Status {
                         return Status::InternalError("Uninited hash table");
                     },
-                    [&](auto& agg_method) {
-                        auto& hash_table = *agg_method.hash_table;
+                    [&](auto& context) {
+                        auto& hash_table = context.table();
                         using HashTableType = std::decay_t<decltype(hash_table)>;
 
-                        agg_method.arena.clear();
-                        agg_method.inited_iterator = false;
+                        context.reset_batch();
 
                         if (!use_simple_count) {
-                            hash_table.for_each_mapped([&](auto& mapped) {
-                                if (mapped) {
-                                    _destroy_agg_status(mapped);
-                                    mapped = nullptr;
-                                }
-                            });
-
-                            // Only nullable tables publish a mutable NULL state. Revoke it
-                            // before allocation below can fail and close this table again.
-                            if constexpr (std::is_lvalue_reference_v<
-                                                  decltype(hash_table.has_null_key_data())>) {
-                                if (hash_table.has_null_key_data()) {
-                                    auto& null_state =
-                                            hash_table
-                                                    .template get_null_key_data<AggregateDataPtr>();
-                                    _destroy_agg_status(null_state);
-                                    null_state = nullptr;
-                                    hash_table.has_null_key_data() = false;
-                                }
-                            }
-
                             DBUG_EXECUTE_IF("AggSharedState.reset_hash_table.after_destroy",
                                             DBUG_RUN_CALLBACK());
 
@@ -353,10 +195,10 @@ Status AggSharedState::reset_hash_table() {
                                      align_aggregate_states) *
                                             align_aggregate_states));
                         }
-                        agg_method.hash_table.reset(new HashTableType());
+                        context.replace_table(std::make_shared<HashTableType>());
                         return Status::OK();
                     }},
-            agg_data->method_variant);
+            agg_data->context);
 }
 
 void PartitionedAggSharedState::close() {
@@ -396,19 +238,6 @@ int AggSharedState::get_slot_column_id(const AggFnEvaluator* evaluator) {
     return ((VSlotRef*)ctxs[0]->root().get())->column_id();
 }
 
-void AggSharedState::_destroy_agg_status(AggregateDataPtr data) {
-    for (int i = 0; i < aggregate_evaluators.size(); ++i) {
-        aggregate_evaluators[i]->destroy(data + offsets_of_aggregate_states[i]);
-    }
-}
-
-void BucketedAggSharedState::_destroy_agg_status(AggregateDataPtr data) {
-    DCHECK(!use_simple_count) << "should not call _destroy_agg_status when use_simple_count";
-    for (int i = 0; i < aggregate_evaluators.size(); ++i) {
-        aggregate_evaluators[i]->destroy(data + offsets_of_aggregate_states[i]);
-    }
-}
-
 LocalExchangeSharedState::~LocalExchangeSharedState() {
     // Queued blocks can still update the shared state's memory counters during exchanger teardown.
     exchanger.reset();
@@ -432,10 +261,10 @@ size_t SetSharedState::get_hash_table_size() const {
             [&](auto&& arg) {
                 using HashTableCtxType = std::decay_t<decltype(arg)>;
                 if constexpr (!std::is_same_v<HashTableCtxType, std::monostate>) {
-                    hash_table_size = arg.hash_table->size();
+                    hash_table_size = arg.table().size();
                 }
             },
-            hash_table_variants->method_variant);
+            hash_table_variants->context);
     return hash_table_size;
 }
 
@@ -449,18 +278,7 @@ Status SetSharedState::hash_table_init() {
         }
         data_types.emplace_back(std::move(data_type));
     }
-    return init_hash_method<SetDataVariants>(hash_table_variants.get(), data_types, true);
-}
-
-void AggSharedState::refresh_top_limit(size_t row_id, const ColumnRawPtrs& key_columns) {
-    for (int j = 0; j < key_columns.size(); ++j) {
-        limit_columns[j]->insert_from(*key_columns[j], row_id);
-    }
-    limit_heap.emplace(limit_columns[0]->size() - 1, limit_columns, order_directions,
-                       null_directions);
-
-    limit_heap.pop();
-    limit_columns_min = limit_heap.top()._row_id;
+    return init_hash_table_context(hash_table_variants.get(), data_types);
 }
 
 } // namespace doris

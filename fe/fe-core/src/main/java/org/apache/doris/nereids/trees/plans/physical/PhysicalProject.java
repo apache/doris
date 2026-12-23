@@ -310,12 +310,7 @@ public class PhysicalProject<CHILD_TYPE extends Plan> extends PhysicalUnary<CHIL
             } else if (proj.child(0) instanceof Slot) {
                 Slot slot = (Slot) proj.child(0);
                 DataTrait childTrait = child(0).getLogicalProperties().getTrait();
-                if (childTrait.isUniformAndHasConstValue(slot)) {
-                    builder.addUniformSlotAndLiteral(proj.toSlot(),
-                            child(0).getLogicalProperties().getTrait().getUniformValue(slot).get());
-                } else if (childTrait.isUniform(slot)) {
-                    builder.addUniformSlot(proj.toSlot());
-                }
+                builder.addUniformAlias(proj.toSlot(), slot, childTrait);
             } else {
                 // e.g. project `days_sub(begin_time, 1)` over a uniform constant slot `begin_time`:
                 // substitute the constant values so the projected slot also becomes a uniform
@@ -340,16 +335,6 @@ public class PhysicalProject<CHILD_TYPE extends Plan> extends PhysicalUnary<CHIL
                 if (expr.child(0).isSlot()) {
                     builder.addEqualPair(expr.toSlot(), (Slot) expr.child(0));
                 }
-            }
-        }
-    }
-
-    @Override
-    public void computeFd(DataTrait.Builder builder) {
-        builder.addFuncDepsDG(child().getLogicalProperties().getTrait());
-        for (NamedExpression expr : getProjects()) {
-            if (!expr.isSlot()) {
-                builder.addDeps(expr.getInputSlots(), ImmutableSet.of(expr.toSlot()));
             }
         }
     }

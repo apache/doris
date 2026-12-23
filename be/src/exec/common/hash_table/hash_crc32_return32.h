@@ -95,7 +95,7 @@ struct HashCRC32Return32<UInt256> {
     }
 };
 
-// --- Packed compound types (used by FixedKeyHashTableContext) ---
+// --- Packed compound types (used by PackedJoinContext) ---
 
 template <>
 struct HashCRC32Return32<UInt72> {

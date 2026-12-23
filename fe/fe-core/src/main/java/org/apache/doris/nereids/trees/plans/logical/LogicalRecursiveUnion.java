@@ -321,7 +321,7 @@ public class LogicalRecursiveUnion<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYP
                 }
                 if (!value.isPresent()) {
                     value = constExprOpt;
-                } else if (!value.equals(constExprOpt)) {
+                } else if (!ExpressionUtils.sameUniformLiteral(value.get(), constExprOpt.get())) {
                     value = Optional.empty();
                     break;
                 }

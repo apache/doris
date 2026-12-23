@@ -30,9 +30,7 @@ enum class HashKeyType {
     int8_key,
     int16_key,
     int32_key,
-    int32_key_phase2,
     int64_key,
-    int64_key_phase2,
     int128_key,
     int256_key,
     string_key,
@@ -44,19 +42,6 @@ enum class HashKeyType {
     fixed136,
     fixed256
 };
-
-inline HashKeyType get_hash_key_type_with_phase(HashKeyType t, bool phase2) {
-    if (!phase2) {
-        return t;
-    }
-    if (t == HashKeyType::int32_key) {
-        return HashKeyType::int32_key_phase2;
-    }
-    if (t == HashKeyType::int64_key) {
-        return HashKeyType::int64_key_phase2;
-    }
-    return t;
-}
 
 inline HashKeyType get_hash_key_type_with_fixed(size_t size) {
     if (size <= sizeof(UInt64)) {
@@ -79,7 +64,7 @@ inline HashKeyType get_hash_key_type_with_fixed(size_t size) {
 }
 
 inline HashKeyType get_hash_key_type_fixed(const std::vector<DataTypePtr>& data_types) {
-    if (data_types.size() >= BITSIZE) {
+    if (data_types.size() >= PACKED_KEY_BITMAP_BITS) {
         return HashKeyType::serialized;
     }
 
@@ -125,10 +110,8 @@ inline HashKeyType get_hash_key_type(const std::vector<DataTypePtr>& data_types)
         // fixed-width or string-key specialization even when it is the only grouping/join key.
         return HashKeyType::serialized;
     }
-    // serialized cannot be used in the case of single column, because the join operator will have some processing of column nullable, resulting in incorrect serialized results.
     if (!t->have_maximum_size_of_value()) {
-        if (is_string_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_ARRAY ||
-            t->get_primitive_type() == TYPE_JSONB) {
+        if (is_string_type(t->get_primitive_type()) || t->get_primitive_type() == TYPE_JSONB) {
             return HashKeyType::string_key;
         }
         throw Exception(ErrorCode::INTERNAL_ERROR, "meet invalid type, type={}", t->get_name());
@@ -152,5 +135,80 @@ inline HashKeyType get_hash_key_type(const std::vector<DataTypePtr>& data_types)
                         t->get_name());
     }
 }
+
+// A physical layout can be bound before build values or a concrete table exist.
+class KeyLayoutSpec {
+public:
+    explicit KeyLayoutSpec(const DataTypes& types)
+            : KeyLayoutSpec(types, get_hash_key_type(types)) {}
+
+    KeyLayoutSpec(const DataTypes& types, HashKeyType kind) : _kind(kind) {
+        if (types.size() == 1) {
+            _single = types.front();
+        }
+        if (kind >= HashKeyType::fixed64 && kind <= HashKeyType::fixed256) {
+            for (const auto& type : types) {
+                _fields.push_back(
+                        {.width = type->get_size_of_value_in_memory() - type->is_nullable(),
+                         .type = remove_nullable(type)->get_primitive_type()});
+            }
+        }
+    }
+
+    HashKeyType kind() const { return _kind; }
+
+    // Includes allocator padding. A masked null-safe key and a normalized
+    // floating key can share the same private column.
+    size_t fixed_copy_bytes(size_t rows, bool replace_nulls) const {
+        if (!rows || _kind < HashKeyType::int8_key || _kind > HashKeyType::int256_key ||
+            (!replace_nulls && !is_float_or_double(single_type()))) {
+            return 0;
+        }
+        const auto width = remove_nullable(_single)->get_size_of_value_in_memory();
+        switch (width) {
+        case 1:
+            return PaddedPODArray<UInt8>::allocated_bytes_for_elements(rows);
+        case 2:
+            return PaddedPODArray<UInt16>::allocated_bytes_for_elements(rows);
+        case 4:
+            return PaddedPODArray<UInt32>::allocated_bytes_for_elements(rows);
+        case 8:
+            return PaddedPODArray<UInt64>::allocated_bytes_for_elements(rows);
+        case 16:
+            return PaddedPODArray<UInt128>::allocated_bytes_for_elements(rows);
+        case 32:
+            return PaddedPODArray<UInt256>::allocated_bytes_for_elements(rows);
+        default:
+            throw Exception(ErrorCode::INTERNAL_ERROR, "Invalid key width {}", width);
+        }
+    }
+
+    size_t key_bytes(size_t rows, size_t variable_bytes, bool replace_nulls) const {
+        if (_kind == HashKeyType::serialized) {
+            return rows * sizeof(StringRef) + variable_bytes;
+        }
+        if (_kind == HashKeyType::string_key) {
+            return rows * sizeof(StringRef);
+        }
+        if (!_fields.empty()) {
+            // For example a ten-byte tuple occupies a twelve-byte UInt96.
+            constexpr size_t widths[] = {sizeof(UInt64),  sizeof(UInt72),  sizeof(UInt96),
+                                         sizeof(UInt104), sizeof(UInt128), sizeof(UInt136),
+                                         sizeof(UInt256)};
+            return rows *
+                   widths[static_cast<size_t>(_kind) - static_cast<size_t>(HashKeyType::fixed64)];
+        }
+        return fixed_copy_bytes(rows, replace_nulls);
+    }
+
+    bool single_nullable() const { return _single && _single->is_nullable(); }
+    PrimitiveType single_type() const { return remove_nullable(_single)->get_primitive_type(); }
+    const PackedFields& packed_fields() const { return _fields; }
+
+private:
+    HashKeyType _kind;
+    DataTypePtr _single;
+    PackedFields _fields;
+};
 
 } // namespace doris

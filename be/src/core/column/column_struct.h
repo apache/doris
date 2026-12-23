@@ -49,6 +49,9 @@ class Arena;
   */
 class ColumnStruct final : public COWHelper<IColumn, ColumnStruct> {
 private:
+    template <auto write_child>
+    size_t _serialize(char* pos, size_t row) const;
+
     friend class COWHelper<IColumn, ColumnStruct>;
 
     using TupleColumns = std::vector<IColumn::WrappedPtr>;
@@ -186,6 +189,7 @@ public:
     size_t serialize_size_at(size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_impl(char* pos, const size_t row) const override;
+    size_t serialize_key(char* pos, size_t row) const override;
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,
                          IColumn::Permutation& res) const override;
     void sort_column(const ColumnSorter* sorter, EqualFlags& flags, IColumn::Permutation& perms,
@@ -193,7 +197,7 @@ public:
     void deserialize(StringRef* keys, const size_t num_rows) override;
     void serialize(StringRef* keys, size_t num_rows) const override;
     size_t get_max_row_byte_size() const override;
-    void replace_float_special_values() override;
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
     template <bool positive>
     struct less;
 };

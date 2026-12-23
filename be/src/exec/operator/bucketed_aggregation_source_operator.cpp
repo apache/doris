@@ -17,13 +17,14 @@
 
 #include "exec/operator/bucketed_aggregation_source_operator.h"
 
+#include <bit>
 #include <memory>
 #include <string>
 
 #include "common/exception.h"
 #include "core/column/column_vector.h"
 #include "exec/common/agg_utils.h"
-#include "exec/common/hash_table/hash.h"
+#include "exec/common/aggregate_groups.h"
 #include "exec/common/util.hpp"
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 #include "exec/operator/operator.h"
@@ -34,116 +35,50 @@
 
 namespace doris {
 
-// Helper to set/get null key data on hash tables that support it (DataWithNullKey).
-// For hash tables without nullable key support (PHHashMap), these are no-ops.
-// This is needed because in nested std::visit lambdas, the outer hash table type is already
-// resolved and doesn't depend on the inner template parameter, so `if constexpr` inside the
-// inner lambda cannot suppress compilation of code that accesses has_null_key_data() on the
-// outer (non-dependent) type.
-template <typename HashTable>
-constexpr bool has_nullable_key_v =
-        std::is_assignable_v<decltype(std::declval<HashTable&>().has_null_key_data()), bool>;
+namespace {
 
-template <typename HashTable>
-void set_null_key_flag(HashTable& ht, bool val) {
-    if constexpr (has_nullable_key_v<HashTable>) {
-        ht.has_null_key_data() = val;
-    }
-}
-
-template <typename HashTable>
-bool get_null_key_flag(const HashTable& ht) {
-    if constexpr (has_nullable_key_v<HashTable>) {
-        return ht.has_null_key_data();
-    } else {
-        return false;
-    }
-}
-
-template <typename HashTable>
-AggregateDataPtr get_null_key_agg_data(HashTable& ht) {
-    if constexpr (has_nullable_key_v<HashTable>) {
-        return ht.template get_null_key_data<AggregateDataPtr>();
-    } else {
-        return nullptr;
-    }
-}
-
-template <typename HashTable>
-void set_null_key_agg_data(HashTable& ht, AggregateDataPtr val) {
-    if constexpr (has_nullable_key_v<HashTable>) {
-        ht.template get_null_key_data<AggregateDataPtr>() = val;
-    }
-}
-
-// Returns a REFERENCE to the null key's AggregateDataPtr slot.
-// Critical for simple_count merge: writing through a copy would lose the update (Bug #30).
-template <typename HashTable>
-AggregateDataPtr& get_null_key_agg_data_ref(HashTable& ht) {
-    static_assert(has_nullable_key_v<HashTable>,
-                  "get_null_key_agg_data_ref requires a nullable hash table");
-    return ht.template get_null_key_data<AggregateDataPtr>();
-}
-
-// Helper for emplace that works with PHHashMap (3-arg).
-template <typename HashTable, typename Key>
-auto hash_table_emplace(HashTable& ht, const Key& key, typename HashTable::LookupResult& it,
-                        bool& inserted) -> decltype(ht.emplace(key, it, inserted), void()) {
-    ht.emplace(key, it, inserted);
-}
-
-/// Merge src aggregate state into dst_ref (a reference to the mapped slot).
-/// For simple_count, adds UInt64 counters directly via the reference.
-/// For regular aggregates, calls merge() on each function then destroys src state.
-/// After return, src is consumed and must not be used.
-static void merge_agg_states(AggregateDataPtr& dst_ref, AggregateDataPtr src, bool use_simple_count,
-                             const std::vector<AggFnEvaluator*>& evaluators, const Sizes& offsets,
-                             Arena& arena) {
-    if (use_simple_count) {
-        // simple_count: mapped slots hold UInt64 counters. MUST use reference
-        // to write back correctly.
-        reinterpret_cast<UInt64&>(dst_ref) += reinterpret_cast<UInt64>(src);
-    } else {
-        const size_t num_fns = evaluators.size();
-        for (size_t i = 0; i < num_fns; ++i) {
-            evaluators[i]->merge(dst_ref + offsets[i], src + offsets[i], arena);
-        }
-        for (size_t i = 0; i < num_fns; ++i) {
-            evaluators[i]->destroy(src + offsets[i]);
-        }
-    }
-}
-
-/// Merge a source null key into a destination null key slot. Handles three cases:
-/// 1. Dst has no null key yet: move src's null key to dst (no merge needed).
-/// 2. Dst already has a null key: merge src into dst using merge_agg_states.
-/// 3. Src has no null key: no-op.
-/// After merge, clears the src null key slot.
-template <typename HashTable>
-static void merge_null_key(HashTable& dst_data, HashTable& src_data, bool use_simple_count,
-                           const std::vector<AggFnEvaluator*>& evaluators, const Sizes& offsets,
-                           Arena& arena) {
-    if constexpr (has_nullable_key_v<HashTable>) {
-        if (!get_null_key_flag(src_data)) {
-            return;
-        }
-        auto src_null = get_null_key_agg_data(src_data);
-        if (!src_null) {
-            return;
-        }
-        if (!get_null_key_flag(dst_data)) {
-            // Dst has no null key yet — move src's null key to dst.
-            set_null_key_flag(dst_data, true);
-            set_null_key_agg_data(dst_data, src_null);
+// Source and destination have the same key layout and bucket. The source arena
+// lives until shared state cleanup, so transferring a key needs no extra copy.
+template <typename Table>
+void merge_bucket_entries(Table& dst, Table& src, const BucketedAggSharedState& shared,
+                          Arena& arena) {
+    const auto& functions = shared.aggregate_evaluators;
+    const auto& offsets = shared.offsets_of_aggregate_states;
+    auto consume = [&](AggregateDataPtr& target, AggregateDataPtr& source, bool inserted) {
+        if (inserted) {
+            target = source;
+        } else if (shared.use_simple_count) {
+            add_inline_count(target, std::bit_cast<UInt64>(source));
         } else {
-            // Both have null keys — merge src into dst.
-            auto& dst_null_ref = get_null_key_agg_data_ref(dst_data);
-            merge_agg_states(dst_null_ref, src_null, use_simple_count, evaluators, offsets, arena);
+            DBUG_EXECUTE_IF("BucketedAggLocalState._merge_bucket.fail_merge", {
+                throw Exception(ErrorCode::INTERNAL_ERROR, "injected merge failure");
+            });
+            for (size_t i = 0; i < functions.size(); ++i) {
+                functions[i]->merge(target + offsets[i], source + offsets[i], arena);
+            }
+            destroy_aggregate_states(source, functions, offsets);
         }
-        set_null_key_agg_data(src_data, nullptr);
-        set_null_key_flag(src_data, false);
+        // On a failed emplace or merge, close still owns the source state.
+        source = nullptr;
+    };
+
+    src.for_each([&](const auto& key, auto& mapped) {
+        typename Table::LookupResult it;
+        bool inserted = false;
+        dst.emplace(key, it, inserted);
+        consume(*::lookup_result_get_mapped(it), mapped, inserted);
+    });
+    if constexpr (stores_null_key<Table>) {
+        if (src.has_null_key_data()) {
+            consume(dst.template get_null_key_data<AggregateDataPtr>(),
+                    src.template get_null_key_data<AggregateDataPtr>(), !dst.has_null_key_data());
+            dst.has_null_key_data() = true;
+            src.has_null_key_data() = false;
+        }
     }
 }
+
+} // namespace
 
 BucketedAggLocalState::BucketedAggLocalState(RuntimeState* state, OperatorXBase* parent)
         : Base(state, parent) {}
@@ -233,123 +168,32 @@ int BucketedAggLocalState::_merge_bucket(int bucket, int merge_target) {
     int merged_count = 0;
 
     std::visit(
-            Overload {
-                    [&](std::monostate& arg) -> void {
-                        // uninited — no data to merge
-                    },
-                    [&](auto& dst_method) -> void {
-                        using AggMethodType = std::decay_t<decltype(dst_method)>;
-                        auto& dst_data = *dst_method.hash_table;
-                        const int64_t dst_bytes_before = dst_data.get_buffer_size_in_bytes();
-
-                        // Merge all finished sink instances (except merge_target itself)
-                        // into the merge target's bucket.
-                        for (int inst_idx = 0; inst_idx < shared_state.num_sink_instances;
-                             ++inst_idx) {
-                            if (inst_idx == merge_target) {
-                                continue;
-                            }
-                            // Skip instances already merged for this bucket.
-                            if (bs.merged_instances[inst_idx]) {
-                                continue;
-                            }
-                            // Only merge sinks that have finished.
-                            if (!shared_state.sink_finished[inst_idx].load(
-                                        std::memory_order_acquire)) {
-                                continue;
-                            }
-
-                            auto& src_inst = shared_state.per_instance_data[inst_idx];
-                            auto& src_agg_data = *src_inst.bucket_agg_data[bucket];
-
-                            std::visit(
-                                    Overload {
-                                            [&](std::monostate& arg) -> void {
-                                                // Mark as merged even if monostate (no data).
-                                                bs.merged_instances[inst_idx] = true;
-                                            },
-                                            [&](auto& src_method) -> void {
-                                                using SrcMethodType =
-                                                        std::decay_t<decltype(src_method)>;
-                                                if constexpr (std::is_same_v<SrcMethodType,
-                                                                             AggMethodType>) {
-                                                    auto& src_data = *src_method.hash_table;
-
-                                                    ++merged_count;
-
-                                                    // Direct merge: iterate source hash table
-                                                    // entries, emplace into destination, and null
-                                                    // out source entries in one pass. This avoids
-                                                    // allocating intermediate vectors (keys,
-                                                    // mappeds, hashes) and eliminates the separate
-                                                    // null-out traversal.
-                                                    // The source slot is cleared only after the
-                                                    // state is owned by dst: emplace and merge can
-                                                    // throw, and then shared-state cleanup must
-                                                    // still find and destroy the source state.
-                                                    const bool use_simple_count =
-                                                            shared_state.use_simple_count;
-                                                    src_data.for_each([&](const auto& key,
-                                                                          auto& mapped) {
-                                                        if (!mapped) {
-                                                            return;
-                                                        }
-
-                                                        typename std::remove_reference_t<
-                                                                decltype(dst_data)>::LookupResult
-                                                                dst_it;
-                                                        bool inserted = false;
-                                                        hash_table_emplace(dst_data, key, dst_it,
-                                                                           inserted);
-
-                                                        if (inserted) {
-                                                            *::lookup_result_get_mapped(dst_it) =
-                                                                    mapped;
-                                                        } else {
-                                                            auto& dst_mapped =
-                                                                    *::lookup_result_get_mapped(
-                                                                            dst_it);
-                                                            DBUG_EXECUTE_IF(
-                                                                    "BucketedAggLocalState._merge_"
-                                                                    "bucket.fail_merge",
-                                                                    {
-                                                                        throw Exception(
-                                                                                ErrorCode::
-                                                                                        INTERNAL_ERROR,
-                                                                                "injected merge "
-                                                                                "failure");
-                                                                    });
-                                                            merge_agg_states(
-                                                                    dst_mapped, mapped,
-                                                                    use_simple_count,
-                                                                    shared_state
-                                                                            .aggregate_evaluators,
-                                                                    shared_state
-                                                                            .offsets_of_aggregate_states,
-                                                                    merge_arena);
-                                                        }
-                                                        mapped = nullptr;
-                                                    });
-
-                                                    merge_null_key(
-                                                            dst_data, src_data, use_simple_count,
-                                                            shared_state.aggregate_evaluators,
-                                                            shared_state
-                                                                    .offsets_of_aggregate_states,
-                                                            merge_arena);
-
-                                                    // Mark this instance as merged for this bucket.
-                                                    bs.merged_instances[inst_idx] = true;
-                                                }
-                                            }},
-                                    src_agg_data.method_variant);
-                        }
-                        // Emplacing the source entries can rehash the destination bucket.
-                        _hash_table_merge_growth +=
-                                static_cast<int64_t>(dst_data.get_buffer_size_in_bytes()) -
-                                dst_bytes_before;
-                    }},
-            dst_agg_data.method_variant);
+            Overload {[](std::monostate&) {
+                          throw Exception(ErrorCode::INTERNAL_ERROR,
+                                          "uninited bucketed aggregation table");
+                      },
+                      [&](auto& dst_context) {
+                          using Context = std::decay_t<decltype(dst_context)>;
+                          auto& dst = dst_context.table();
+                          const int64_t before = dst.get_buffer_size_in_bytes();
+                          for (int i = 0; i < shared_state.num_sink_instances; ++i) {
+                              if (i == merge_target || bs.merged_instances[i] ||
+                                  !shared_state.sink_finished[i].load(std::memory_order_acquire)) {
+                                  continue;
+                              }
+                              // Every sink initializes all its buckets in open(), before
+                              // publishing sink_finished, even when it receives no rows.
+                              auto& data =
+                                      *shared_state.per_instance_data[i].bucket_agg_data[bucket];
+                              auto& src = std::get<Context>(data.context).table();
+                              merge_bucket_entries(dst, src, shared_state, merge_arena);
+                              bs.merged_instances[i] = true;
+                              ++merged_count;
+                          }
+                          _hash_table_merge_growth +=
+                                  static_cast<int64_t>(dst.get_buffer_size_in_bytes()) - before;
+                      }},
+            dst_agg_data.context);
 
     if (merged_count > 0) {
         _update_memusage(merge_arena);
@@ -385,7 +229,7 @@ void BucketedAggLocalState::_build_output_block(Block* block, MutableColumns& ke
             DCHECK_EQ(agg_size, 1);
             auto* col = assert_cast<ColumnInt64*>(value_columns[0].get());
             for (uint32_t r = 0; r < num_rows; ++r) {
-                col->insert_value(static_cast<Int64>(reinterpret_cast<UInt64>(values[r])));
+                col->insert_value(static_cast<Int64>(std::bit_cast<UInt64>(values[r])));
             }
         } else {
             for (size_t i = 0; i < agg_size; ++i) {
@@ -472,40 +316,43 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
                           *rows_output = 0;
                           return Status::OK();
                       },
-                      [&](auto& agg_method) -> Status {
+                      [&](auto& context) -> Status {
                           bool mem_reuse =
                                   shared_state.make_nullable_keys.empty() && block->mem_reuse();
 
-                          // Initialize iterator (once per bucket — idempotent).
-                          agg_method.init_iterator();
-                          auto& it = agg_method.begin;
-                          auto& it_end = agg_method.end;
+                          // The iterator excludes the NULL slot. Reserve one row in this
+                          // bucket's first batch for it, even when batch_size is one.
+                          auto& table = context.table();
+                          const bool output_null =
+                                  !context.output_started() && table.has_null_key_data();
+                          auto& it = context.output_iterator();
+                          const auto it_end = table.end();
 
                           uint32_t batch_size = state->batch_size();
-                          auto table_size = agg_method.hash_table->size();
+                          auto table_size = table.size();
                           auto alloc_size = std::min(static_cast<size_t>(batch_size),
                                                      static_cast<size_t>(table_size));
 
                           // Reuse member buffers to avoid per-call heap allocation.
                           _output_values.resize(alloc_size);
-                          agg_method.output_keys.resize(alloc_size);
+                          context.output_keys.resize(alloc_size);
 
                           uint32_t num_rows = 0;
                           {
                               SCOPED_TIMER(_hash_table_iterate_timer);
-                              while (it != it_end && num_rows < batch_size) {
+                              while (it != it_end && num_rows < batch_size - output_null) {
                                   auto key = it.get_first();
                                   auto mapped = it.get_second();
                                   ++it;
                                   if (mapped) {
-                                      agg_method.output_keys[num_rows] = key;
+                                      context.output_keys[num_rows] = key;
                                       _output_values[num_rows] = mapped;
                                       ++num_rows;
                                   }
                               }
                           }
 
-                          if (num_rows == 0) {
+                          if (num_rows == 0 && !output_null) {
                               *rows_output = 0;
                               return Status::OK();
                           }
@@ -526,8 +373,13 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
 
                           {
                               SCOPED_TIMER(_insert_keys_to_column_timer);
-                              agg_method.insert_keys_into_columns(agg_method.output_keys,
-                                                                  key_columns, num_rows);
+                              context.insert_keys_into_columns(context.output_keys, key_columns,
+                                                               num_rows);
+                              if (output_null) {
+                                  key_columns.front()->insert_data(nullptr, 0);
+                                  _output_values[num_rows++] =
+                                          table.template get_null_key_data<AggregateDataPtr>();
+                              }
                           }
 
                           _build_output_block(block, key_columns, _output_values, num_rows,
@@ -536,88 +388,7 @@ Status BucketedAggLocalState::_output_bucket(RuntimeState* state, Block* block, 
                           *rows_output = num_rows;
                           return Status::OK();
                       }},
-            bucket_data.method_variant);
-}
-
-Status BucketedAggLocalState::_merge_and_output_null_keys(RuntimeState* state, Block* block) {
-    auto& shared_state = *_shared_state;
-    size_t key_size = shared_state.probe_expr_ctxs.size();
-    int merge_target = shared_state.merge_target_instance.load(std::memory_order_relaxed);
-
-    // Merge null keys from all buckets (in merge target) into bucket 0.
-    // After per-bucket merge, each bucket in merge target may have its own null key data.
-    // We merge them all into bucket 0's null key.
-    auto& target_inst = shared_state.per_instance_data[merge_target];
-
-    // We need to visit bucket 0's method variant to know the type.
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             // No data
-                         },
-                         [&](auto& dst_method) -> void {
-                             using AggMethodType = std::decay_t<decltype(dst_method)>;
-                             auto& dst_data = *dst_method.hash_table;
-
-                             if constexpr (has_nullable_key_v<
-                                                   std::remove_reference_t<decltype(dst_data)>>) {
-                                 const bool use_simple_count = shared_state.use_simple_count;
-                                 // Merge null keys from the other active buckets into bucket 0.
-                                 for (int b = 1; b < shared_state.num_buckets; ++b) {
-                                     auto& src_method = std::get<AggMethodType>(
-                                             target_inst.bucket_agg_data[b]->method_variant);
-                                     auto& src_data = *src_method.hash_table;
-
-                                     merge_null_key(dst_data, src_data, use_simple_count,
-                                                    shared_state.aggregate_evaluators,
-                                                    shared_state.offsets_of_aggregate_states,
-                                                    *target_inst.arena);
-                                 }
-                             }
-                         }},
-               target_inst.bucket_agg_data[0]->method_variant);
-
-    // Now output the merged null key from bucket 0 (if any).
-    return std::visit(
-            Overload {
-                    [&](std::monostate& arg) -> Status { return Status::OK(); },
-                    [&](auto& agg_method) -> Status {
-                        auto& data = *agg_method.hash_table;
-
-                        if constexpr (has_nullable_key_v<std::remove_reference_t<decltype(data)>>) {
-                            if (!get_null_key_flag(data)) {
-                                return Status::OK();
-                            }
-                            auto null_data = get_null_key_agg_data(data);
-                            if (!null_data) {
-                                return Status::OK();
-                            }
-
-                            bool mem_reuse =
-                                    shared_state.make_nullable_keys.empty() && block->mem_reuse();
-
-                            MutableColumns key_columns;
-                            for (size_t i = 0; i < key_size; ++i) {
-                                if (mem_reuse) {
-                                    key_columns.emplace_back(IColumn::mutate(
-                                            std::move(block->get_by_position(i).column)));
-                                } else {
-                                    key_columns.emplace_back(shared_state.probe_expr_ctxs[i]
-                                                                     ->root()
-                                                                     ->data_type()
-                                                                     ->create_column());
-                                }
-                            }
-
-                            DCHECK_EQ(key_columns.size(), 1);
-                            DCHECK(key_columns[0]->is_nullable());
-                            key_columns[0]->insert_data(nullptr, 0);
-
-                            _output_values.resize(1);
-                            _output_values[0] = null_data;
-                            _build_output_block(block, key_columns, _output_values, 1, mem_reuse);
-                        }
-                        return Status::OK();
-                    }},
-            target_inst.bucket_agg_data[0]->method_variant);
+            bucket_data.context);
 }
 
 Status BucketedAggLocalState::_get_results(RuntimeState* state, Block* block, bool* eos) {
@@ -727,15 +498,6 @@ Status BucketedAggLocalState::_get_results(RuntimeState* state, Block* block, bo
             }
         }
         if (actually_done == shared_state.num_buckets) {
-            // All buckets output. Handle null key.
-            bool expected = false;
-            if (shared_state.null_key_output_claimed.compare_exchange_strong(expected, true)) {
-                RETURN_IF_ERROR(_merge_and_output_null_keys(state, block));
-                if (block->rows() > 0) {
-                    return Status::OK();
-                }
-            }
-            // No more data.
             *eos = true;
             return Status::OK();
         }

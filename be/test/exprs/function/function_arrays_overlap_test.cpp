@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -219,6 +220,18 @@ TEST(function_arrays_overlap_test, arrays_overlap) {
 
         static_cast<void>(check_function<DataTypeUInt8, true>(func_name, input_types, data_set));
     }
+}
+
+TEST(function_arrays_overlap_test, floating_point_overlap) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const TestArray values = {nan, -0.0};
+    const DataSet cases = {{{values, TestArray {nan}}, UInt8(0)},
+                           {{values, TestArray {-nan}}, UInt8(0)},
+                           {{values, TestArray {0.0}}, UInt8(1)}};
+    ASSERT_NO_FATAL_FAILURE(check_const_arrays_overlap(
+            {Consted {TYPE_ARRAY}, TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE}, cases));
+    ASSERT_NO_FATAL_FAILURE(
+            check_const_arrays_overlap({TYPE_ARRAY, TYPE_DOUBLE, TYPE_ARRAY, TYPE_DOUBLE}, cases));
 }
 
 TEST(function_arrays_overlap_test, const_arguments) {

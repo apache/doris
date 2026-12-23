@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "exec/common/grouping_keys.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
 #include "exprs/vectorized_agg_fn.h"
@@ -71,21 +72,20 @@ Status DistinctStreamingAggLocalState::open(RuntimeState* state) {
     for (size_t i = 0; i < _probe_expr_ctxs.size(); i++) {
         RETURN_IF_ERROR(p._probe_expr_ctxs[i]->clone(state, _probe_expr_ctxs[i]));
     }
-    RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
+    RETURN_IF_ERROR(init_hash_table_context(_agg_data.get(), get_data_types(_probe_expr_ctxs),
+                                            grouping_hash_for_phase(p._is_first_phase)));
     COUNTER_SET(_memory_use_limit, static_cast<int64_t>(p._memory_limit(state)));
     return Status::OK();
 }
 
 size_t DistinctStreamingAggLocalState::_memory_usage() const {
     size_t usage = _arena.size();
-    std::visit(Overload {[&](std::monostate& arg) -> void {
-                             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
-                                                    "uninited hash table");
-                         },
-                         [&](auto& agg_method) {
-                             usage += agg_method.hash_table->get_buffer_size_in_bytes();
-                         }},
-               _agg_data->method_variant);
+    std::visit(
+            Overload {[&](std::monostate& arg) -> void {
+                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
+                      },
+                      [&](auto& context) { usage += context.table().get_buffer_size_in_bytes(); }},
+            _agg_data->context);
     return usage;
 }
 
@@ -100,8 +100,8 @@ bool DistinctStreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
                         return false;
                     },
-                    [&](auto& agg_method) -> bool {
-                        auto& hash_tbl = *agg_method.hash_table;
+                    [&](auto& context) -> bool {
+                        auto& hash_tbl = context.table();
                         auto [ht_mem, ht_rows] =
                                 std::pair {hash_tbl.get_buffer_size_in_bytes(), hash_tbl.size()};
 
@@ -154,14 +154,7 @@ bool DistinctStreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         _should_expand_hash_table = current_reduction > min_reduction;
                         return _should_expand_hash_table;
                     }},
-            _agg_data->method_variant);
-}
-
-Status DistinctStreamingAggLocalState::_init_hash_method(const VExprContextSPtrs& probe_exprs) {
-    RETURN_IF_ERROR(init_hash_method<DistinctDataVariants>(
-            _agg_data.get(), get_data_types(probe_exprs),
-            Base::_parent->template cast<DistinctStreamingAggOperatorX>()._is_first_phase));
-    return Status::OK();
+            _agg_data->context);
 }
 
 Status DistinctStreamingAggLocalState::_distinct_pre_agg_with_serialized_key(
@@ -170,28 +163,11 @@ Status DistinctStreamingAggLocalState::_distinct_pre_agg_with_serialized_key(
     DCHECK(!_probe_expr_ctxs.empty());
 
     size_t key_size = _probe_expr_ctxs.size();
-    ColumnRawPtrs key_columns(key_size);
-    std::vector<int> result_idxs(key_size);
+    std::vector<int> slots;
     {
         SCOPED_TIMER(_expr_timer);
-        for (size_t i = 0; i < key_size; ++i) {
-            int result_column_id = -1;
-            RETURN_IF_ERROR(_probe_expr_ctxs[i]->execute(in_block, &result_column_id));
-            in_block->get_by_position(result_column_id).column =
-                    in_block->get_by_position(result_column_id)
-                            .column->convert_to_full_column_if_const();
-            key_columns[i] = in_block->get_by_position(result_column_id).column.get();
-            {
-                auto mutable_col = IColumn::mutate(
-                        std::move(in_block->get_by_position(result_column_id).column));
-                mutable_col->replace_float_special_values();
-                in_block->get_by_position(result_column_id).column = std::move(mutable_col);
-                key_columns[i] = in_block->get_by_position(result_column_id).column.get();
-            }
-            result_idxs[i] = result_column_id;
-        }
+        RETURN_IF_ERROR(evaluate_grouping_exprs(*in_block, _probe_expr_ctxs, slots));
     }
-
     const uint32_t rows = (uint32_t)in_block->rows();
     _distinct_row.clear();
 
@@ -206,82 +182,77 @@ Status DistinctStreamingAggLocalState::_distinct_pre_agg_with_serialized_key(
         }
     }
 
-    if (!_stop_emplace_flag) {
-        // _distinct_row is used to calculate non-duplicate data in key_columns
-        // _emplace_into_hash_table_to_distinct will determine whether to continue inserting data into the hashmap
-        // If it decides not to insert data, it will set _stop_emplace_flag = true and _distinct_row will be empty
-        _distinct_row.reserve(rows);
-        _emplace_into_hash_table_to_distinct(_distinct_row, key_columns, rows);
-        DCHECK_LE(_distinct_row.size(), rows)
-                << "_distinct_row size should be less than or equal to rows";
-    }
-
-    bool mem_reuse = _parent->cast<DistinctStreamingAggOperatorX>()._make_nullable_keys.empty() &&
-                     out_block->mem_reuse();
-    SCOPED_TIMER(_insert_keys_to_column_timer);
-    if (mem_reuse) {
-        if (_stop_emplace_flag && !out_block->empty()) {
-            // when out_block row >= batch_size, push it to data_queue, so when _stop_emplace_flag = true, maybe have some data in block
-            // need output those data firstly
-            DCHECK(_distinct_row.empty());
-            _distinct_row.resize(rows);
-            std::iota(_distinct_row.begin(), _distinct_row.end(), 0);
+    if (!out_block->mem_reuse() || (!parent._make_nullable_keys.empty() && out_block->empty())) {
+        ColumnsWithTypeAndName schema;
+        for (const auto& expr : _probe_expr_ctxs) {
+            const auto type = expr->root()->data_type();
+            schema.emplace_back(type->create_column(), type, expr->expr_name());
         }
-        DCHECK_EQ(out_block->columns(), key_size);
-        if (_stop_emplace_flag && _distinct_row.empty()) {
-            // If _stop_emplace_flag is true and _distinct_row is also empty, it means it is in streaming mode, outputting what is input
-            // Share the evaluated keys as immutable columns. A repeated input position may
-            // already have been replaced, but its column is retained by the earlier output key.
-            for (int i = 0; i < key_size; ++i) {
-                auto output_column = out_block->get_by_position(i).column;
-                out_block->replace_by_position(i, key_columns[i]->get_ptr());
-                in_block->replace_by_position(result_idxs[i], output_column);
+        *out_block = Block(schema);
+        _cache_block = out_block->clone_empty();
+    }
+    DCHECK_EQ(_cache_block.rows(), 0);
+    const auto room = cast_set<size_t>(batch_size) - out_block->rows();
+    // Consume all borrowed keys here. Only decoded output columns cross a pull.
+    auto emit = [&](size_t count, auto&& append) {
+        SCOPED_TIMER(_insert_keys_to_column_timer);
+        const size_t split = std::min(room, count);
+        if (split) {
+            auto dst = out_block->mutate_columns_scoped();
+            append(dst.mutable_columns(), 0, split);
+        }
+        if (split < count) {
+            auto dst = _cache_block.mutate_columns_scoped();
+            append(dst.mutable_columns(), split, count - split);
+        }
+    };
+
+    if (!_stop_emplace_flag) {
+        const KeyInput input(*in_block, slots);
+        std::visit(Overload {[](std::monostate&) {
+                                 throw Exception(ErrorCode::INTERNAL_ERROR,
+                                                 "Uninitialized distinct table");
+                             },
+                             [&](auto& context) {
+                                 auto& table = context.table();
+                                 if (parent._is_streaming_preagg &&
+                                     table.add_elem_size_overflow(rows) &&
+                                     !_should_expand_preagg_hash_tables()) {
+                                     _stop_emplace_flag = true;
+                                     return;
+                                 }
+                                 const auto keys = [&] {
+                                     SCOPED_TIMER(_hash_table_compute_timer);
+                                     return context.prepare_keys(input);
+                                 }();
+                                 {
+                                     SCOPED_TIMER(_hash_table_emplace_timer);
+                                     collect_distinct_rows(table, keys, _arena, _distinct_row);
+                                     COUNTER_UPDATE(_hash_table_input_counter, rows);
+                                 }
+                                 emit(_distinct_row.size(),
+                                      [&](MutableColumns& dst, size_t first, size_t count) {
+                                          context.append_selected(
+                                                  keys, {_distinct_row.data() + first, count}, dst);
+                                      });
+                             }},
+                   _agg_data->context);
+    }
+    if (_stop_emplace_flag) {
+        // This input was never probed. Snapshot aliases before replacing slots.
+        auto columns = materialize_grouping_columns(*in_block, slots);
+        if (out_block->empty()) {
+            for (size_t i = 0; i < key_size; ++i) {
+                auto empty = out_block->get_by_position(i).column;
+                out_block->replace_by_position(i, columns[i]);
+                in_block->replace_by_position(slots[i], std::move(empty));
             }
         } else {
-            DCHECK_EQ(_cache_block.rows(), 0);
-            // is output row > batch_size, split some to cache_block
-            if (out_block->rows() + _distinct_row.size() > batch_size) {
-                size_t split_size = batch_size - out_block->rows();
-                for (int i = 0; i < key_size; ++i) {
-                    auto output_dst =
-                            IColumn::mutate(std::move(out_block->get_by_position(i).column));
-                    key_columns[i]->append_data_by_selector(output_dst, _distinct_row, 0,
-                                                            split_size);
-                    out_block->get_by_position(i).column = std::move(output_dst);
-                    auto cache_dst =
-                            IColumn::mutate(std::move(_cache_block.get_by_position(i).column));
-                    key_columns[i]->append_data_by_selector(cache_dst, _distinct_row, split_size,
-                                                            _distinct_row.size());
-                    _cache_block.get_by_position(i).column = std::move(cache_dst);
+            emit(rows, [&](MutableColumns& dst, size_t first, size_t count) {
+                for (size_t i = 0; i < key_size; ++i) {
+                    dst[i]->insert_range_from(*columns[i], first, count);
                 }
-            } else {
-                for (int i = 0; i < key_size; ++i) {
-                    auto dst = IColumn::mutate(std::move(out_block->get_by_position(i).column));
-                    key_columns[i]->append_data_by_selector(dst, _distinct_row);
-                    out_block->get_by_position(i).column = std::move(dst);
-                }
-            }
-        }
-    } else {
-        DCHECK(out_block->empty()) << "out_block must be empty , but rows is " << out_block->rows();
-        ColumnsWithTypeAndName columns_with_schema;
-        for (int i = 0; i < key_size; ++i) {
-            if (_stop_emplace_flag) {
-                columns_with_schema.emplace_back(key_columns[i]->get_ptr(),
-                                                 _probe_expr_ctxs[i]->root()->data_type(),
-                                                 _probe_expr_ctxs[i]->root()->expr_name());
-            } else {
-                auto distinct_column = key_columns[i]->clone_empty();
-                key_columns[i]->append_data_by_selector(distinct_column, _distinct_row);
-                columns_with_schema.emplace_back(std::move(distinct_column),
-                                                 _probe_expr_ctxs[i]->root()->data_type(),
-                                                 _probe_expr_ctxs[i]->root()->expr_name());
-            }
-        }
-        out_block->swap(Block(columns_with_schema));
-        _cache_block = out_block->clone_empty();
-        if (_stop_emplace_flag) {
-            in_block->clear(); // clear the column ref with stop_emplace_flag = true
+            });
         }
     }
     return Status::OK();
@@ -294,44 +265,6 @@ void DistinctStreamingAggLocalState::_make_nullable_output_key(Block* block) {
             block->get_by_position(cid).type = make_nullable(block->get_by_position(cid).type);
         }
     }
-}
-
-void DistinctStreamingAggLocalState::_emplace_into_hash_table_to_distinct(
-        IColumn::Selector& distinct_row, ColumnRawPtrs& key_columns, const uint32_t num_rows) {
-    std::visit(
-            Overload {[&](std::monostate& arg) -> void {
-                          throw doris::Exception(ErrorCode::INTERNAL_ERROR, "uninited hash table");
-                      },
-                      [&](auto& agg_method) -> void {
-                          SCOPED_TIMER(_hash_table_compute_timer);
-                          using HashMethodType = std::decay_t<decltype(agg_method)>;
-                          using AggState = typename HashMethodType::State;
-                          auto& hash_tbl = *agg_method.hash_table;
-                          if (_parent->cast<DistinctStreamingAggOperatorX>()._is_streaming_preagg &&
-                              hash_tbl.add_elem_size_overflow(num_rows)) {
-                              if (!_should_expand_preagg_hash_tables()) {
-                                  _stop_emplace_flag = true;
-                                  return;
-                              }
-                          }
-                          AggState state(key_columns);
-                          agg_method.init_serialized_keys(key_columns, num_rows);
-                          size_t row = 0;
-                          auto creator = [&](const auto& ctor, auto& key, auto& origin) {
-                              HashMethodType::try_presis_key(key, origin, _arena);
-                              ctor(key);
-                              distinct_row.push_back(row);
-                          };
-                          auto creator_for_null_key = [&]() { distinct_row.push_back(row); };
-
-                          SCOPED_TIMER(_hash_table_emplace_timer);
-                          lazy_emplace_batch_void(agg_method, state, num_rows, creator,
-                                                  creator_for_null_key,
-                                                  [&](uint32_t r) { row = r; });
-
-                          COUNTER_UPDATE(_hash_table_input_counter, num_rows);
-                      }},
-            _agg_data->method_variant);
 }
 
 DistinctStreamingAggOperatorX::DistinctStreamingAggOperatorX(ObjectPool* pool, int operator_id,
@@ -400,6 +333,7 @@ void DistinctStreamingAggOperatorX::init_make_nullable(RuntimeState* state) {
 
 Status DistinctStreamingAggOperatorX::push(RuntimeState* state, Block* in_block, bool eos) const {
     auto& local_state = get_local_state(state);
+    SCOPED_PEAK_MEM(&local_state._estimate_memory_usage);
     local_state._input_num_rows += in_block->rows();
     if (in_block->rows() == 0) {
         return Status::OK();
@@ -451,6 +385,12 @@ Status DistinctStreamingAggOperatorX::pull(RuntimeState* state, Block* block, bo
     return Status::OK();
 }
 
+size_t DistinctStreamingAggOperatorX::get_reserve_mem_size(RuntimeState* state) {
+    const auto& local = get_local_state(state);
+    return std::max(StatefulOperatorX<DistinctStreamingAggLocalState>::get_reserve_mem_size(state),
+                    local._agg_data->key_memory(state->batch_size()));
+}
+
 bool DistinctStreamingAggOperatorX::need_more_input_data(RuntimeState* state) const {
     auto& local_state = get_local_state(state);
     const bool need_batch = local_state._stop_emplace_flag
@@ -470,11 +410,11 @@ Status DistinctStreamingAggLocalState::close(RuntimeState* state) {
         std::visit(Overload {[&](std::monostate& arg) {
                                  // Do nothing
                              },
-                             [&](auto& agg_method) {
+                             [&](auto& context) {
                                  COUNTER_SET(_hash_table_size_counter,
-                                             int64_t(agg_method.hash_table->size()));
+                                             int64_t(context.table().size()));
                              }},
-                   _agg_data->method_variant);
+                   _agg_data->context);
     }
     if (Base::_closed) {
         return Status::OK();

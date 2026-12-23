@@ -20,6 +20,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -487,6 +489,51 @@ TEST_F(RuntimeFilterWrapperTest, DateMinMaxAssignAcceptsMidnightDateTimeText) {
         static_cast<VLiteral*>(literal.get())->get_column_ptr()->get(0, field);
         EXPECT_EQ(field.get_type(), TYPE_DATE);
     }
+}
+
+TEST_F(RuntimeFilterWrapperTest, BloomPreservesEqualFloatingKeys) {
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    const auto build = ColumnHelper::create_column<DataTypeFloat64>({-0.0, -nan, 2.5});
+    const auto probe = ColumnHelper::create_column<DataTypeFloat64>({0.0, nan, 2.5});
+    for (auto type : {RuntimeFilterType::BLOOM_FILTER, RuntimeFilterType::IN_OR_BLOOM_FILTER}) {
+        RuntimeFilterParams params {.filter_type = type,
+                                    .column_return_type = TYPE_DOUBLE,
+                                    .max_in_num = 1,
+                                    .runtime_bloom_filter_min_size = 256,
+                                    .runtime_bloom_filter_max_size = 256,
+                                    .bloom_filter_size = 256};
+        RuntimeFilterWrapper wrapper(&params);
+        ASSERT_TRUE(wrapper.init(build->size()).ok());
+        ASSERT_EQ(wrapper.get_real_type(), RuntimeFilterType::BLOOM_FILTER);
+        ASSERT_TRUE(wrapper.insert(build, 0).ok());
+        ASSERT_TRUE(wrapper.is_valid());
+        std::array<uint8_t, 3> matches {};
+        wrapper.bloom_filter_func()->find_fixed_len(probe, matches.data());
+        EXPECT_EQ(matches, (std::array<uint8_t, 3> {1, 1, 1}));
+    }
+}
+
+TEST_F(RuntimeFilterWrapperTest, MinMaxCannotExcludeMatchingNaNs) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    RuntimeFilterParams params {.filter_type = RuntimeFilterType::MINMAX_FILTER,
+                                .column_return_type = TYPE_FLOAT};
+    RuntimeFilterWrapper wrapper(&params);
+    ASSERT_TRUE(wrapper.init(3).ok());
+    // Neither the skipped prefix nor the value under NULL participates in the range.
+    const auto input = ColumnHelper::create_nullable_column<DataTypeFloat32>(
+            {nan, -0.0F, nan, 2.5F}, {0, 0, 1, 0});
+    ASSERT_TRUE(wrapper.insert(input, 1).ok());
+    EXPECT_TRUE(wrapper.is_valid());
+    EXPECT_EQ(*static_cast<float*>(wrapper.minmax_func()->get_min()), 0.0F);
+    EXPECT_EQ(*static_cast<float*>(wrapper.minmax_func()->get_max()), 2.5F);
+    ASSERT_TRUE(wrapper.insert(ColumnHelper::create_column<DataTypeFloat32>({nan}), 0).ok());
+    wrapper.set_state(RuntimeFilterWrapper::State::READY);
+    EXPECT_FALSE(wrapper.is_valid());
+
+    RuntimeFilterWrapper merged(&params);
+    ASSERT_TRUE(merged.init(3).ok());
+    ASSERT_TRUE(merged.merge(&wrapper).ok());
+    EXPECT_FALSE(merged.is_valid());
 }
 
 TEST_F(RuntimeFilterWrapperTest, TestBloom) {

@@ -424,9 +424,8 @@ public class PhysicalHashAggregate<CHILD_TYPE extends Plan> extends PhysicalUnar
 
     @Override
     public void computeUniform(DataTrait.Builder builder) {
-        // always propagate uniform
         DataTrait childFd = child(0).getLogicalProperties().getTrait();
-        builder.addUniformSlot(childFd);
+        builder.addGroupedUniform(childFd);
 
         if (groupByExpressions.stream().anyMatch(Expression::containsVolatileExpression)) {
             return;

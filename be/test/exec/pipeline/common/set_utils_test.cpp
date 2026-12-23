@@ -40,28 +40,27 @@ TEST_F(SetUtilsTest, TestSetDataVariantsInitSerialized) {
     SetDataVariants variants;
     std::vector<DataTypePtr> data_types = {std::make_shared<DataTypeString>()};
 
-    ASSERT_NO_THROW(variants.init(data_types, HashKeyType::serialized));
-    ASSERT_TRUE(std::holds_alternative<SetSerializedHashTableContext>(variants.method_variant));
+    ASSERT_NO_THROW(variants.init(KeyLayoutSpec(data_types, HashKeyType::serialized)));
+    ASSERT_TRUE(std::holds_alternative<SetSerializedKeyContext>(variants.context));
 }
 
 TEST_F(SetUtilsTest, TestSetDataVariantsInitString) {
     SetDataVariants variants;
     auto data_type = std::make_shared<DataTypeString>();
 
-    ASSERT_NO_THROW(variants.init({data_type}, HashKeyType::string_key));
-    ASSERT_TRUE(std::holds_alternative<SetMethodOneString>(variants.method_variant));
+    ASSERT_NO_THROW(variants.init(KeyLayoutSpec({data_type}, HashKeyType::string_key)));
+    ASSERT_TRUE(std::holds_alternative<SetStringKeyContext>(variants.context));
 }
 
 template <typename T, typename TT>
 void SetUtilsTest::test_function(const DataTypePtr& data_type, HashKeyType key_type) {
     SetDataVariants variants;
-    variants.init({data_type}, key_type);
-    // Check if the method_variant is of the expected type
-    auto value = std::holds_alternative<MethodOneNumber<T, TT>>(variants.method_variant);
+    variants.init(KeyLayoutSpec({data_type}, key_type));
+    auto value = std::holds_alternative<SingleFixedKeyContext<TT>>(variants.context);
     ASSERT_TRUE(value) << "key type: " << static_cast<int32_t>(key_type) << " test failed";
 }
 
-// Test SetHashTableVariants::init() with different data types and hash key types
+// Test SetDataVariants::init() with different data types and hash key types
 TEST_F(SetUtilsTest, TestSetDataVariantsInitNumerics) {
     test_function<UInt8, SetData<UInt8>>(std::make_shared<DataTypeUInt8>(), HashKeyType::int8_key);
     test_function<UInt16, SetData<UInt16>>(std::make_shared<DataTypeInt16>(),
@@ -82,36 +81,29 @@ TEST_F(SetUtilsTest, TestSetDataVariantsInitFixedKeys) {
         ASSERT_EQ(key_type, key_type_) << "key type mismatch: " << static_cast<int32_t>(key_type)
                                        << " vs " << static_cast<int32_t>(key_type_);
         SetDataVariants variants;
-        ASSERT_NO_THROW(variants.init(data_types, key_type_));
+        ASSERT_NO_THROW(variants.init(KeyLayoutSpec(data_types, key_type_)));
 
         switch (key_type) {
         case HashKeyType::fixed64:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt64>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt64>>(variants.context));
             break;
         case HashKeyType::fixed72:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt72>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt72>>(variants.context));
             break;
         case HashKeyType::fixed96:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt96>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt96>>(variants.context));
             break;
         case HashKeyType::fixed104:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt104>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt104>>(variants.context));
             break;
         case HashKeyType::fixed128:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt128>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt128>>(variants.context));
             break;
         case HashKeyType::fixed136:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt136>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt136>>(variants.context));
             break;
         case HashKeyType::fixed256:
-            ASSERT_TRUE(std::holds_alternative<SetFixedKeyHashTableContext<UInt256>>(
-                    variants.method_variant));
+            ASSERT_TRUE(std::holds_alternative<SetPackedKeyContext<UInt256>>(variants.context));
             break;
         default:
             throw Exception(ErrorCode::INTERNAL_ERROR,
@@ -143,7 +135,7 @@ TEST_F(SetUtilsTest, TestInvalidHashKeyType) {
     SetDataVariants variants;
     std::vector<DataTypePtr> data_types = {std::make_shared<DataTypeString>()};
 
-    ASSERT_THROW({ variants.init(data_types, static_cast<HashKeyType>(-1)); }, Exception);
+    ASSERT_THROW({ variants.init(KeyLayoutSpec(data_types, HashKeyType::EMPTY)); }, Exception);
 }
 
 } // namespace doris

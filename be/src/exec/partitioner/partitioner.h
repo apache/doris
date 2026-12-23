@@ -160,6 +160,17 @@ struct ShuffleChannelIds {
     HashValType operator()(HashValType l, size_t r) { return l % r; }
 };
 
+/// Execution shuffle may feed a GROUP BY directly or through a join that
+/// preserves its distribution. Bucket shuffle must preserve the storage CRC.
+class Crc32ShufflePartitioner final : public Crc32HashPartitioner<ShuffleChannelIds> {
+public:
+    using Crc32HashPartitioner::Crc32HashPartitioner;
+    Status clone(RuntimeState* state, std::unique_ptr<PartitionerBase>& partitioner) override;
+
+private:
+    void _do_hash(const ColumnPtr& column, HashValType* result, int idx) const override;
+};
+
 struct SpillPartitionChannelIds {
     using HashValType = PartitionerBase::HashValType;
     // Default spill partition mapping used by level-0 partitioning:

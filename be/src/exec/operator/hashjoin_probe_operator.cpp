@@ -274,10 +274,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
                     }
                 },
                 local_state._shared_state->hash_table_variant_vector.size() == 1
-                        ? local_state._shared_state->hash_table_variant_vector[0]->method_variant
+                        ? local_state._shared_state->hash_table_variant_vector[0]->context
                         : local_state._shared_state
                                   ->hash_table_variant_vector[local_state._task_idx]
-                                  ->method_variant,
+                                  ->context,
                 *local_state._process_hashtable_ctx_variants);
     } else if (local_state._probe_eos) {
         if (_is_right_semi_anti || (_is_outer_join && _join_op != TJoinOp::LEFT_OUTER_JOIN)) {
@@ -297,11 +297,10 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
                         }
                     },
                     local_state._shared_state->hash_table_variant_vector.size() == 1
-                            ? local_state._shared_state->hash_table_variant_vector[0]
-                                      ->method_variant
+                            ? local_state._shared_state->hash_table_variant_vector[0]->context
                             : local_state._shared_state
                                       ->hash_table_variant_vector[local_state._task_idx]
-                                      ->method_variant,
+                                      ->context,
                     *local_state._process_hashtable_ctx_variants);
         } else {
             *eos = true;
@@ -415,6 +414,19 @@ Status HashJoinProbeLocalState::filter_data_and_build_output(RuntimeState* state
     return Status::OK();
 }
 
+size_t HashJoinProbeOperatorX::probe_key_bytes(size_t rows) const {
+    return rows * sizeof(uint32_t) + _key_layout->key_bytes(rows, 0, _mask_null_keys);
+}
+
+size_t HashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* state) {
+    const auto previous = JoinProbeOperatorX<HashJoinProbeLocalState>::get_reserve_mem_size(state);
+    const auto& local = get_local_state(state);
+    if (local._ready_probe && local._probe_index < local._probe_block.rows()) {
+        return previous;
+    }
+    return std::max(previous, probe_key_bytes(state->batch_size()));
+}
+
 bool HashJoinProbeOperatorX::need_more_input_data(RuntimeState* state) const {
     auto& local_state = state->get_local_state(operator_id())->cast<HashJoinProbeLocalState>();
     return (local_state._probe_block.rows() == 0 ||
@@ -483,28 +495,22 @@ Status HashJoinProbeOperatorX::init(const TPlanNode& tnode, RuntimeState* state)
         RETURN_IF_ERROR(VExpr::create_expr_tree(eq_join_conjunct.left, ctx));
         _probe_expr_ctxs.push_back(ctx);
 
-        /// null safe equal means null = null is true, the operator in SQL should be: <=>.
-        const bool is_null_safe_equal =
-                eq_join_conjunct.__isset.opcode &&
-                (eq_join_conjunct.opcode == TExprOpcode::EQ_FOR_NULL) &&
-                // For a null safe equal join, FE may generate a plan that
-                // both sides of the conjuct are not nullable, we just treat it
-                // as a normal equal join conjunct.
-                (eq_join_conjunct.right.nodes[0].is_nullable ||
-                 eq_join_conjunct.left.nodes[0].is_nullable);
-
-        if (eq_join_conjuncts.size() == 1) {
-            // single column key serialize method must use nullmap for represent null to instead serialize null into key
-            _serialize_null_into_key.emplace_back(false);
-        } else if (is_null_safe_equal) {
-            // use serialize null into key to represent multi column null value
-            _serialize_null_into_key.emplace_back(true);
-        } else {
-            // on normal conditions, because null!=null, it can be expressed directly with nullmap.
-            _serialize_null_into_key.emplace_back(false);
-        }
+        _serialize_null_into_key.push_back(eq_join_conjuncts.size() > 1 &&
+                                           null_safe_join_key(eq_join_conjunct));
     }
 
+    DataTypes key_types;
+    for (size_t i = 0; i < _probe_expr_ctxs.size(); ++i) {
+        const auto& type = _probe_expr_ctxs[i]->root()->data_type();
+        key_types.push_back(_serialize_null_into_key[i] ? make_nullable(type)
+                                                        : remove_nullable(type));
+    }
+    _key_layout = std::make_shared<KeyLayoutSpec>(key_types);
+    _mask_null_keys =
+            eq_join_conjuncts.size() == 1 && (null_safe_join_key(eq_join_conjuncts[0]) ||
+                                              ((_join_op == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN ||
+                                                _join_op == TJoinOp::NULL_AWARE_LEFT_SEMI_JOIN) &&
+                                               _have_other_join_conjunct));
     if (tnode.hash_join_node.__isset.other_join_conjuncts &&
         !tnode.hash_join_node.other_join_conjuncts.empty()) {
         RETURN_IF_ERROR(VExpr::create_expr_trees(tnode.hash_join_node.other_join_conjuncts,

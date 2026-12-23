@@ -75,12 +75,11 @@ private:
                                       const std::string& attribute_name,
                                       const DataTypePtr& attribute_type) const;
 
-    void init_find_hash_map(DictionaryHashMapMethod& find_hash_map_method,
-                            const DataTypes& key_types) const;
+    void init_lookup_data(DictionaryDataVariants& lookup_data, const DataTypes& key_types) const;
 
-    DictionaryHashMapMethod _hash_map_method;
+    DictionaryDataVariants _index;
 
-    // Used to save key columns, because some types of hashmaps do not hold key columns, such as MethodStringNoCache
+    // Used to save key columns, because some types of hashmaps do not hold key columns, such as StringKeyContext
     ColumnPtrs _key_columns;
 };
 

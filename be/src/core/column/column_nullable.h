@@ -53,6 +53,9 @@ using ConstNullMapPtr = const NullMap*;
 /// greatly complicate the implementation with little to no benefits.
 class ColumnNullable final : public COWHelper<IColumn, ColumnNullable> {
 private:
+    template <auto write_child>
+    size_t _serialize(char* pos, size_t row) const;
+
     friend class COWHelper<IColumn, ColumnNullable>;
 
     ColumnNullable(MutableColumnPtr&& nested_column_, MutableColumnPtr&& null_map_);
@@ -354,7 +357,7 @@ public:
         return _nested_column->support_replace_column_data_range();
     }
 
-    void replace_float_special_values() override { _nested_column->replace_float_special_values(); }
+    ColumnPtr as_equality_key_column(size_t* copied_bytes = nullptr) const override;
 
     MutableColumnPtr convert_to_predicate_column_if_dictionary() override {
         _nested_column = get_nested_column().convert_to_predicate_column_if_dictionary();
@@ -383,6 +386,7 @@ public:
     void finalize() override { get_nested_column().finalize(); }
 
     size_t serialize_impl(char* pos, const size_t row) const override;
+    size_t serialize_key(char* pos, size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override {
         return sizeof(NullMap::value_type) +

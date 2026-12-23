@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/common/join_utils.h"
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
@@ -124,29 +125,30 @@ TEST_F(HashJoinBuildSinkTest, TinyAsofBuildReleasesBucketScratchBeforeProbe) {
                                               {false}, {false});
     auto [probe, sink] = _helper.create_operators(node);
     auto shared = HashJoinSharedState::create_shared();
-    auto& ctx = shared->hash_table_variant_vector.front()
-                        ->method_variant.emplace<DirectPrimaryTypeHashTableContext<UInt32>>(5, 5);
-    ctx.hash_table->prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(2, state->batch_size(), false,
-                                                                 ctx.direct_mapping_range());
-    const std::array<UInt32, 2> keys {0, 5};
-    ctx.hash_table->init_asof_build(keys.data(), false);
-    ctx.bucket_nums = {0, 1};
+    auto& variants = *shared->hash_table_variant_vector.front();
+    const auto keys = ColumnHelper::create_column<DataTypeInt32>({0, 5});
+    auto result = variants.build(KeyLayoutSpec({std::make_shared<DataTypeInt32>()}),
+                                 KeyInput({keys.get()}),
+                                 {.op = TJoinOp::ASOF_LEFT_INNER_JOIN,
+                                  .batch_size = state->batch_size(),
+                                  .has_null = false,
+                                  .keep_null = false});
+    ASSERT_TRUE(std::holds_alternative<DirectJoinContext<UInt32>>(variants.context));
+    ASSERT_EQ(result.asof_buckets.size(), 2U);
+    EXPECT_EQ(result.asof_buckets[1], 1U);
+    EXPECT_LT(result.asof_buckets.capacity(), state->batch_size());
 
     RuntimeProfile::Counter timer(TUnit::TIME_NS);
-    RuntimeProfile::Counter ht_mem(TUnit::BYTES);
-    RuntimeProfile::HighWaterMarkCounter used_mem(TUnit::BYTES, 1, "");
     HashJoinBuildSinkLocalState local(sink.get(), state);
     local._shared_state = shared.get();
-    local._hash_table_memory_usage = &ht_mem;
-    local._memory_used_counter = &used_mem;
     local._asof_index_total_timer = &timer;
     local._asof_index_group_timer = &timer;
     local._asof_index_sort_timer = &timer;
     local._asof_build_col_id = 0;
     Block block = ColumnHelper::create_block<DataTypeDateTimeV2>(
             std::vector<DataTypeDateTimeV2::FieldType>(2));
-    ASSERT_TRUE(local.build_asof_index(block).ok());
-    EXPECT_EQ(ctx.bucket_nums.capacity(), 0U);
+    ASSERT_TRUE(local.build_asof_index(block, result.asof_buckets).ok());
+    EXPECT_EQ(result.asof_buckets.capacity(), 0U);
     const auto& groups = std::get<std::vector<AsofIndexGroup<uint64_t>>>(shared->asof_index_groups);
     ASSERT_EQ(groups.size(), 1U);
     EXPECT_EQ(groups.front().row_indexes, (std::vector<uint32_t> {1}));
@@ -321,6 +323,25 @@ TEST_F(HashJoinBuildSinkTest, Init) {
     run_test_block(test_block);
 }
 
+TEST_F(HashJoinBuildSinkTest, PrepareRetainsSingleBuildKeyWithoutOutputSlots) {
+    // A count-only join projects no build columns. Its lookup still borrows
+    // the single key, and all sink tasks must see this before any task closes.
+    auto node = _helper.create_test_plan_node(TJoinOp::INNER_JOIN, {TPrimitiveType::INT}, {false},
+                                              {false});
+    node.hash_join_node.__set_hash_output_slot_ids({});
+    const auto [probe, sink] = _helper.create_operators(node);
+    auto* state = _helper.runtime_state.get();
+    ASSERT_TRUE(sink->init(node, state));
+    ASSERT_TRUE(sink->prepare(state));
+
+    const auto slot =
+            node.hash_join_node.eq_join_conjuncts.front().right.nodes.front().slot_ref.slot_id;
+    const int column = sink->child()->operator_row_desc_after_projection().get_column_id(slot);
+    ASSERT_GE(column, 0);
+    ASSERT_LT(column, sink->_should_keep_column_flags.size());
+    EXPECT_TRUE(sink->_should_keep_column_flags[column]);
+}
+
 TEST_F(HashJoinBuildSinkTest, RejectBroadcastJoinThatRequiresBuildSideFinalize) {
     for (const auto join_op : {TJoinOp::RIGHT_OUTER_JOIN, TJoinOp::FULL_OUTER_JOIN,
                                TJoinOp::RIGHT_SEMI_JOIN, TJoinOp::RIGHT_ANTI_JOIN}) {
@@ -438,6 +459,17 @@ TEST_F(HashJoinBuildSinkTest, Sink) {
         }
 
         auto block2 = mutable_block.to_block();
+        if (key_types.size() == 1 && key_types.front() == TPrimitiveType::DOUBLE) {
+            // The entire build may arrive with EOS. Neither the sentinel nor the
+            // incoming rows exist in the buffered block at reservation time.
+            const auto reserve =
+                    sink_operator->get_reserve_mem_size(runtime_state.get(), true, &block2);
+            const auto rows = block2.rows() + 1;
+            const auto keys = PaddedPODArray<double>::allocated_bytes_for_elements(rows);
+            EXPECT_GE(reserve, block2.allocated_bytes() + keys + rows * sizeof(uint32_t) +
+                                       JoinTableSize::for_build(rows, op_type).bytes());
+            EXPECT_TRUE(local_state->_build_side_mutable_block.empty());
+        }
         st = sink_operator->sink(runtime_state.get(), &block2, false);
         ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
@@ -723,7 +755,7 @@ TEST_F(SharedHashTableSignalTest, BuilderTerminatedDoesNotSignal) {
     ASSERT_TRUE(
             std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
                                                            ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+                                                           ->context));
 
     // Step 1-2: Simulate the builder being terminated (wake_up_early path).
     // In the real code path, pipeline_task.cpp's execute() Defer calls terminate()
@@ -754,6 +786,18 @@ TEST_F(SharedHashTableSignalTest, BuilderTerminatedDoesNotSignal) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 }
 
+TEST_F(SharedHashTableSignalTest, SelectingLayoutDoesNotPublishIncompleteBuild) {
+    auto setup = setup_broadcast_join(2);
+    auto& variants = setup.shared_state->cast<HashJoinSharedState>()->hash_table_variant_vector;
+    variants.front()->context.emplace<SingleFixedJoinContext<UInt32>>();
+    ASSERT_TRUE(setup.sink_op->close(setup.builder_state, Status::OK()).ok());
+    ASSERT_FALSE(setup.sink_op->_signaled);
+    auto* reader = setup.non_builder_states[0].get();
+    Block empty;
+    EXPECT_TRUE(setup.sink_op->sink(reader, &empty, true).is<ErrorCode::END_OF_FILE>());
+    EXPECT_TRUE(setup.sink_op->close(reader, Status::OK()).ok());
+}
+
 TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
     auto setup = setup_broadcast_join(2);
     auto* builder_local_state =
@@ -763,7 +807,7 @@ TEST_F(SharedHashTableSignalTest, UnbuiltHashTableDoesNotSignal) {
     ASSERT_TRUE(
             std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
                                                            ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+                                                           ->context));
 
     auto st = setup.sink_op->close(setup.builder_state, Status::OK());
     ASSERT_TRUE(st.ok()) << st.to_string();
@@ -803,11 +847,13 @@ TEST_F(SharedHashTableSignalTest, BuilderNormalCompletionSignals) {
     st = setup.sink_op->sink(setup.builder_state, &empty_block, true);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
-    // Hash table should have been built (no longer monostate)
-    ASSERT_FALSE(
-            std::holds_alternative<std::monostate>(setup.shared_state->cast<HashJoinSharedState>()
-                                                           ->hash_table_variant_vector.front()
-                                                           ->method_variant));
+    // Only the builder initializes a table before publication.
+    const auto& variants =
+            setup.shared_state->cast<HashJoinSharedState>()->hash_table_variant_vector;
+    ASSERT_EQ(variants.size(), 2);
+    using Context = DirectJoinContext<UInt32>;
+    ASSERT_TRUE(std::holds_alternative<Context>(variants[0]->context));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(variants[1]->context));
 
     // Builder closes normally (not terminated)
     ASSERT_FALSE(builder_local_state->_terminated);
@@ -823,6 +869,12 @@ TEST_F(SharedHashTableSignalTest, BuilderNormalCompletionSignals) {
     st = setup.sink_op->sink(non_builder_state, &empty_block, true);
     ASSERT_TRUE(st.ok()) << "Non-builder should succeed when builder signaled, got: "
                          << st.to_string();
+    const auto& builder = std::get<Context>(variants[0]->context);
+    const auto& reader = std::get<Context>(variants[1]->context);
+    EXPECT_EQ(&reader.table(), &builder.table());
+    EXPECT_EQ(reader.direct_mapping_range(), 4);
+    EXPECT_TRUE(reader.candidates().empty());
+    EXPECT_EQ(reader.probe_keys().data(), nullptr);
 
     // Clean up
     st = setup.sink_op->close(non_builder_state, Status::OK());

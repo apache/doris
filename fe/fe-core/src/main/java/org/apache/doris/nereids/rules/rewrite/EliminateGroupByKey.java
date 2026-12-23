@@ -262,7 +262,7 @@ public class EliminateGroupByKey extends DefaultPlanRewriter<Map<ExprId, ExprId>
                 if (!requireOutput.containsAll(entry.getValue())) {
                     // Not needed in output either: remove completely
                     removeExpression.add(entry.getKey());
-                } else {
+                } else if (entry.getKey().getDataType().supportsValuePreservingGrouping()) {
                     // Still needed in output: remove from group-by, wrap with ANY_VALUE in output
                     wrapWithAnyValue.add(entry.getKey());
                 }
