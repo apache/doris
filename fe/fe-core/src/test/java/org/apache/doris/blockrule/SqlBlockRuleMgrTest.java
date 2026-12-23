@@ -17,17 +17,24 @@
 
 package org.apache.doris.blockrule;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class SqlBlockRuleMgrTest {
     @Test
@@ -53,8 +60,52 @@ public class SqlBlockRuleMgrTest {
         SqlBlockRule rule = new SqlBlockRule("r", "NULL", "NULL", 1L, 0L, 0L,
                 false, true, true);
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                () -> mgr.checkLimitations(rule, -1L, 1L, 10L, true, false));
+                () -> mgr.checkLimitations(rule, -1L, 1L, () -> 10L, true, false));
         Assertions.assertTrue(error.getMessage().contains("retry the query"));
+    }
+
+    @Test
+    public void testOnlyCardinalityRulesNeedRowEstimates() throws AnalysisException {
+        SqlBlockRuleMgr mgr = new SqlBlockRuleMgr();
+        SqlBlockRule rule = new SqlBlockRule("r", "NULL", "NULL", 1L, 2L, 0L,
+                false, true, true);
+        mgr.checkLimitations(rule, 1L, 2L, () -> Assertions.fail("unexpected replica walk"), true, true);
+        rule.setCardinality(3L);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> mgr.checkLimitations(rule, 1L, 2L, () -> 4L, true, true));
+        Assertions.assertTrue(error.getMessage().contains("reach cardinality : 3"));
+    }
+
+    @Test
+    public void testGlobalAndUserRulesShareOneEstimate() throws AnalysisException {
+        SqlBlockRuleMgr mgr = new SqlBlockRuleMgr();
+        SqlBlockRule global = new SqlBlockRule("global_limit", "NULL", "NULL", 0L, 2L, 0L, false, true, true);
+        SqlBlockRule user = new SqlBlockRule("user_limit", "NULL", "NULL", 2L, 0L, 0L, false, false, true);
+        mgr.getNameToSqlBlockRuleMap().put(global.getName(), global);
+        mgr.getNameToSqlBlockRuleMap().put(user.getName(), user);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getState()).thenReturn(new QueryState());
+        Env env = Mockito.mock(Env.class);
+        Auth auth = Mockito.mock(Auth.class);
+        Mockito.when(env.getAuth()).thenReturn(auth);
+        Mockito.when(auth.getSqlBlockRules("alice")).thenReturn(new String[] {"user_limit"});
+        AtomicInteger calls = new AtomicInteger();
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class);
+                MockedStatic<Env> envs = Mockito.mockStatic(Env.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            envs.when(Env::getCurrentEnv).thenReturn(env);
+            mgr.checkLimitations(1L, 1L, () -> Assertions.fail("unexpected replica walk"), true, true, "alice");
+
+            global.setCardinality(10L);
+            user.setCardinality(3L);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> mgr.checkLimitations(1L, 1L, () -> {
+                        calls.incrementAndGet();
+                        return 4L;
+                    }, false, false, "alice"));
+            Assertions.assertTrue(error.getMessage().contains("user_limit, reach cardinality : 3"));
+            Assertions.assertEquals(1, calls.get());
+        }
     }
 
     @BeforeAll
@@ -114,7 +165,7 @@ public class SqlBlockRuleMgrTest {
                 true, true, true);
 
         AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                () -> mgr.checkLimitations(rule, 2L, 3L, 4L, true, false));
+                () -> mgr.checkLimitations(rule, 2L, 3L, () -> 4L, true, false));
         Assertions.assertTrue(exception.getMessage().contains("sql hits sql block rule: r1, missing partition filter"));
     }
 
@@ -124,7 +175,7 @@ public class SqlBlockRuleMgrTest {
         SqlBlockRule rule = new SqlBlockRule("r1", "NULL", "NULL", 0L, 0L, 0L,
                 true, true, true);
 
-        mgr.checkLimitations(rule, 2L, 3L, 4L, true, true);
+        mgr.checkLimitations(rule, 2L, 3L, () -> 4L, true, true);
     }
 
     @Test
@@ -133,6 +184,6 @@ public class SqlBlockRuleMgrTest {
         SqlBlockRule rule = new SqlBlockRule("r1", "NULL", "NULL", 0L, 0L, 0L,
                 true, true, true);
 
-        mgr.checkLimitations(rule, 0L, 3L, 4L, false, false);
+        mgr.checkLimitations(rule, 0L, 3L, () -> 4L, false, false);
     }
 }

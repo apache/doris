@@ -33,6 +33,8 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -281,17 +283,19 @@ public class SqlBlockRuleMgr implements Writable {
      **/
     public void checkLimitations(Long partitionNum, Long tabletNum, Long cardinality, String user)
             throws AnalysisException {
-        checkLimitations(partitionNum, tabletNum, cardinality, false, false, user);
+        checkLimitations(partitionNum, tabletNum, () -> cardinality, false, false, user);
     }
 
     /**
      * Check scan limitations whether legal by user.
      **/
-    public void checkLimitations(Long partitionNum, Long tabletNum, Long cardinality,
+    public void checkLimitations(Long partitionNum, Long tabletNum, Supplier<Long> estimatedRows,
             boolean isPartitionedTable, boolean hasPartitionPredicate, String user) throws AnalysisException {
         if (ConnectContext.get().getState().isInternal()) {
             return;
         }
+        // Global and user rules share one estimate, computed only for a cardinality check.
+        Supplier<Long> cardinality = Suppliers.memoize(estimatedRows);
         // match global rule
         for (SqlBlockRule rule : nameToSqlBlockRuleMap.values()) {
             if (rule.getGlobal()) {
@@ -315,7 +319,7 @@ public class SqlBlockRuleMgr implements Writable {
      * Check number whether legal by SqlBlockRule.
      **/
     @VisibleForTesting
-    void checkLimitations(SqlBlockRule rule, Long partitionNum, Long tabletNum, Long cardinality,
+    void checkLimitations(SqlBlockRule rule, Long partitionNum, Long tabletNum, Supplier<Long> cardinality,
             boolean isPartitionedTable, boolean hasPartitionPredicate)
             throws AnalysisException {
         if (!rule.getEnable()) {
@@ -337,7 +341,7 @@ public class SqlBlockRuleMgr implements Writable {
         }
         if ((rule.getPartitionNum() != 0 && rule.getPartitionNum() < partitionNum) || (rule.getTabletNum() != 0
                 && rule.getTabletNum() < tabletNum) || (rule.getCardinality() != 0
-                && rule.getCardinality() < cardinality)) {
+                && rule.getCardinality() < cardinality.get())) {
             MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
             if (rule.getPartitionNum() < partitionNum && rule.getPartitionNum() != 0) {
                 throw new AnalysisException(
@@ -346,7 +350,7 @@ public class SqlBlockRuleMgr implements Writable {
             } else if (rule.getTabletNum() < tabletNum && rule.getTabletNum() != 0) {
                 throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach tablet_num : "
                         + rule.getTabletNum());
-            } else if (rule.getCardinality() < cardinality && rule.getCardinality() != 0) {
+            } else {
                 throw new AnalysisException("sql hits sql block rule: " + rule.getName() + ", reach cardinality : "
                         + rule.getCardinality());
             }
