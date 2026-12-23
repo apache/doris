@@ -166,6 +166,8 @@ public:
     bool compare(const VerticalMergeIteratorContext& rhs) const;
     Status copy_rows(Block* block, bool advanced = true);
     Status copy_rows(Block* block, size_t count);
+    bool would_overflow_string(const Block& dst, const std::vector<size_t>& string_columns,
+                               size_t count, size_t max_bytes) const;
 
     Status advance();
 
@@ -376,6 +378,7 @@ public:
 private:
     int _get_size(Block* block) { return block->rows(); }
 
+    Status _next_batch(Block* block, size_t max_string_bytes);
     Status check_all_iter_finished();
 
     // released after build ctx
@@ -388,6 +391,7 @@ private:
 
     int _block_row_max = 0;
     size_t _filtered_rows = 0;
+    std::vector<size_t> _string_columns;
     RowSourcesBuffer* _row_sources_buf;
     StorageReadOptions _opts;
 };
