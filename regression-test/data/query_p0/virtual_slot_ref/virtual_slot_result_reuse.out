@@ -12,6 +12,24 @@
 6	4
 3	6
 
+-- !arithmetic_or --
+1	2
+3	6
+5	10
+
+-- !arithmetic_subset --
+1	2
+4	\N
+5	6
+6	1
+
+-- !sleep --
+1	false
+2	false
+3	false
+5	false
+6	false
+
 -- !short_circuit --
 1	alpha
 2	\N
@@ -27,4 +45,16 @@
 1	alpha
 3	中文 gamma
 6	beta
+
+-- !arithmetic_without_virtual_slot --
+1	2
+3	6
+5	10
+
+-- !sleep_without_virtual_slot --
+1	false
+2	false
+3	false
+5	false
+6	false
 

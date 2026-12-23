@@ -47,6 +47,8 @@ public:
 
     bool use_default_implementation_for_constants() const override { return false; }
 
+    bool can_reuse_result() const override { return false; }
+
     size_t get_number_of_arguments() const override { return 0; }
 
     bool is_variadic() const override { return false; }

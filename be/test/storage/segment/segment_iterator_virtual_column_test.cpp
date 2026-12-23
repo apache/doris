@@ -25,14 +25,19 @@
 #include "core/block/block.h"
 #include "core/column/column_nothing.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_uuid.h"
+#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_column_cache.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vliteral.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
@@ -87,6 +92,43 @@ public:
     bool fail = false;
 };
 
+// Count evaluations at the expression boundary and run the actual registered function.
+class CountingVirtualFunction final : public VectorizedFnCall {
+public:
+    using VectorizedFnCall::VectorizedFnCall;
+
+    Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result) const override {
+        ++calls;
+        return VectorizedFnCall::execute_column_impl(context, block, selector, count, result);
+    }
+
+    mutable size_t calls = 0;
+};
+
+std::shared_ptr<CountingVirtualFunction> make_virtual_function(const std::string& name,
+                                                               const DataTypePtr& type,
+                                                               const VExprSPtrs& args) {
+    TFunction fn;
+    fn.name.__set_function_name(name);
+    fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    fn.__set_ret_type(type->to_thrift());
+    for (const auto& arg : args) {
+        fn.arg_types.push_back(arg->data_type()->to_thrift());
+    }
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    node.__set_type(fn.ret_type);
+    node.__set_is_nullable(type->is_nullable());
+    node.__set_fn(fn);
+    node.__set_num_children(args.size());
+    auto call = std::make_shared<CountingVirtualFunction>(node);
+    for (const auto& arg : args) {
+        call->add_child(arg);
+    }
+    return call;
+}
+
 VExprContextSPtr make_counting_virtual_ref(const VExprSPtr& definition, int cid = 0) {
     SlotDescriptor desc;
     desc._id = SlotId(10 + cid);
@@ -114,6 +156,74 @@ void check_projected_column(SegmentIterator& iter, Block& block,
 }
 
 } // namespace
+
+TEST(SegmentIteratorVirtualColumnTest, ReuseAddWithCustomConstantHandling) {
+    RuntimeState state;
+    auto type = std::make_shared<DataTypeInt64>();
+    auto add = make_virtual_function(
+            "add", type,
+            {VSlotRef::create_shared(0, 0, 0, type, "a"),
+             VLiteral::create_shared(type, Field::create_field<TYPE_BIGINT>(1))});
+    VExprContext context(add);
+    ASSERT_TRUE(context.prepare(&state, RowDescriptor {}).ok());
+    ASSERT_TRUE(context.open(&state).ok());
+    auto slot = make_counting_virtual_ref(add, 1);
+    Block block;
+    auto input = ColumnInt64::create();
+    input->insert_value(10);
+    input->insert_value(20);
+    block.insert({std::move(input), type, "a"});
+    block.insert({ColumnNothing::create(0), type, "a_plus_one"});
+    VirtualColumnCache cache(&block, 2);
+    VirtualColumnCache::Scope scope(context, cache);
+    ColumnPtr result;
+    ASSERT_TRUE(slot->root()->execute_column(&context, &block, nullptr, 2, result).ok());
+    EXPECT_EQ(result->get_int(0), 11);
+    EXPECT_EQ(result->get_int(1), 21);
+    Selector subset = {1};
+    ASSERT_TRUE(slot->root()->execute_column(&context, &block, &subset, 1, result).ok());
+    EXPECT_EQ(result->get_int(0), 21);
+    EXPECT_EQ(add->calls, 1);
+}
+
+TEST(SegmentIteratorVirtualColumnTest, SleepRunsForEachReference) {
+    RuntimeState state;
+    auto type = std::make_shared<DataTypeInt32>();
+    auto sleep = make_virtual_function("sleep", std::make_shared<DataTypeUInt8>(),
+                                       {VSlotRef::create_shared(0, 0, 0, type, "seconds")});
+    VExprContext context(sleep);
+    ASSERT_TRUE(context.prepare(&state, RowDescriptor {}).ok());
+    ASSERT_TRUE(context.open(&state).ok());
+    auto slot = make_counting_virtual_ref(sleep, 1);
+    Block block;
+    // Zero seconds exercises the real implementation without relying on a timer.
+    block.insert({ColumnInt32::create(1, 0), type, "seconds"});
+    block.insert({ColumnNothing::create(0), sleep->data_type(), "delay"});
+    VirtualColumnCache cache(&block, 1);
+    VirtualColumnCache::Scope scope(context, cache);
+    ColumnPtr result;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(slot->root()->execute_column(&context, &block, nullptr, 1, result).ok());
+        EXPECT_FALSE(result->get_bool(0));
+    }
+    EXPECT_EQ(sleep->calls, 2);
+    EXPECT_FALSE(cache.lookup(1, nullptr, 1, result));
+}
+
+TEST(SegmentIteratorVirtualColumnTest, GeneratedUUIDsAreNotReusable) {
+    RuntimeState state;
+    auto type = std::make_shared<DataTypeUUID>();
+    auto timestamp = VSlotRef::create_shared(0, 0, 0, std::make_shared<DataTypeDateTimeV2>(), "ts");
+    for (const auto& uuid :
+         {make_virtual_function("uuid_v4", type, {}), make_virtual_function("uuid_v7", type, {}),
+          make_virtual_function("datetime_to_uuid_v7", make_nullable(type), {timestamp})}) {
+        VExprContext context(uuid);
+        auto status = context.prepare(&state, RowDescriptor {});
+        ASSERT_TRUE(status.ok()) << status;
+        auto slot = make_counting_virtual_ref(uuid, 1);
+        EXPECT_FALSE(assert_cast<VirtualSlotRef&>(*slot->root()).can_reuse_column());
+    }
+}
 
 TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOneBatch) {
     auto schema = make_tablet_schema();

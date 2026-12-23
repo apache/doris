@@ -73,6 +73,9 @@ public:
     // waiting too long, so we do not use default impl.
     bool use_default_implementation_for_constants() const override { return false; }
 
+    // Each invocation must wait, even when the return value is already known.
+    bool can_reuse_result() const override { return false; }
+
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         const auto& argument_column =

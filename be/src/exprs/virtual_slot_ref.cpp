@@ -49,9 +49,9 @@ namespace {
 //   can_reuse_column() flag so an ineligible inner slot also disqualifies the outer slot.
 // - Reject MATCH and SEARCH. They can consume inverted-index results prepared for the
 //   current evaluation context.
-// - Each VectorizedFnCall must be a built-in that uses default constant evaluation.
-//   The arguments can be columns. This conservative rule excludes UDFs and built-ins
-//   such as sleep(1), where reusing the return value would skip the delay.
+// - Each VectorizedFnCall must be a built-in that allows skipping repeated calls.
+//   For example, a + b handles constant columns itself but can share its result.
+//   Reusing sleep(seconds) would skip an observable delay even for a column argument.
 // - All children must pass. Two REGEXP predicates that reference the same slot for
 //   trim(lower(name)) can share the conversion. In trim(my_udf(name)), the UDF makes
 //   the entire definition ineligible even though trim itself passes.
@@ -67,8 +67,7 @@ bool supports_virtual_column_reuse(const VExpr& expr) {
         return false;
     }
     if (const auto* call = dynamic_cast<const VectorizedFnCall*>(&expr)) {
-        if (call->fn().binary_type != TFunctionBinaryType::BUILTIN ||
-            !call->uses_default_constant_evaluation()) {
+        if (call->fn().binary_type != TFunctionBinaryType::BUILTIN || !call->can_reuse_result()) {
             return false;
         }
     }
