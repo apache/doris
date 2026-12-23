@@ -516,4 +516,59 @@ public class StreamingJobUtilsTest {
             GlobalVariable.lowerCaseTableNames = originalLowerCaseTableNames;
         }
     }
+    @Test
+    public void testRestoreSplitsToJobSkipsNullChunkList() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDb(FeConstants.INTERNAL_DB_NAME)).thenReturn(Optional.of(db));
+        Mockito.when(db.getTableNullable(StreamingJobUtils.INTERNAL_STREAMING_JOB_META_TABLE_NAME))
+                .thenReturn(Mockito.mock(OlapTable.class));
+
+        String validChunkList = "[{\"splitId\":\"db.good_table:0\",\"tableId\":\"db.good_table\","
+                + "\"splitKey\":[\"id\"],\"splitStart\":null,\"splitEnd\":[\"100\"],\"highWatermark\":null}]";
+        List<ResultRow> rows = Arrays.asList(
+                new ResultRow(Arrays.asList("good_table", validChunkList)),
+                new ResultRow(Arrays.asList("bad_table", null)));
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                        (executor, context) -> Mockito.when(executor.executeInternalQuery()).thenReturn(rows))) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            Map<String, List<SnapshotSplit>> result = StreamingJobUtils.restoreSplitsToJob(123L);
+
+            // NULL chunk_list row is skipped (table will be re-split); valid row still parsed.
+            Assertions.assertTrue(result.containsKey("good_table"));
+            Assertions.assertEquals(1, result.get("good_table").size());
+            Assertions.assertFalse(result.containsKey("bad_table"));
+        }
+    }
+
+    @Test
+    public void testRestoreSplitsToJobAllNullChunkList() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDb(FeConstants.INTERNAL_DB_NAME)).thenReturn(Optional.of(db));
+        Mockito.when(db.getTableNullable(StreamingJobUtils.INTERNAL_STREAMING_JOB_META_TABLE_NAME))
+                .thenReturn(Mockito.mock(OlapTable.class));
+
+        List<ResultRow> rows = Arrays.asList(
+                new ResultRow(Arrays.asList("t1", null)),
+                new ResultRow(Arrays.asList("t2", "   ")));
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class,
+                        (executor, context) -> Mockito.when(executor.executeInternalQuery()).thenReturn(rows))) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            // No exception; all tables deferred to re-split.
+            Map<String, List<SnapshotSplit>> result = StreamingJobUtils.restoreSplitsToJob(456L);
+            Assertions.assertTrue(result.isEmpty());
+        }
+    }
+
 }

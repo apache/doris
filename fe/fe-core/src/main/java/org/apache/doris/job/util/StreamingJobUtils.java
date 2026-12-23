@@ -167,6 +167,18 @@ public class StreamingJobUtils {
             for (ResultRow row : resultRows) {
                 String tableName = row.get(0);
                 String chunkListStr = row.get(1);
+                // A NULL/blank chunk_list means the split definitions of this table were not
+                // persisted (e.g. corrupted metadata written before the SQL-escaping fix in #72090).
+                // Skip the row so the table is treated as not-yet-split and gets re-split on resume,
+                // instead of failing the whole replay with Jackson's IllegalArgumentException
+                // ("argument \"content\" is null") and stalling the job in PENDING forever.
+                // Re-splitting is safe: target tables are UNIQUE KEY, so the re-read is an
+                // idempotent upsert and no data is lost.
+                if (chunkListStr == null || chunkListStr.trim().isEmpty()) {
+                    log.warn("Skip null/empty chunk_list for job {} table {} in streaming_job_meta; "
+                            + "the table will be re-split on resume", jobId, tableName);
+                    continue;
+                }
                 List<SnapshotSplit> splits =
                         new ArrayList<>(Arrays.asList(objectMapper.readValue(chunkListStr, SnapshotSplit[].class)));
                 tableSplits.put(tableName, splits);
