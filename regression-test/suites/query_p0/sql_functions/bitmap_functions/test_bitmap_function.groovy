@@ -1172,15 +1172,8 @@ suite("test_bitmap_function") {
         where tag in ('c', 'd');
     """
 
-    // Two-phase string-key orthogonal_bitmap_expr_calculate of empty bitmaps must
-    // return a non-NULL empty bitmap. The one-phase suite only covers int keys.
-    sql "set agg_phase = 1"
-    qt_sql_orth_bitmap_expr_string_one_phase_empty """
-        select bitmap_count(orthogonal_bitmap_expr_calculate(members, tag, 'a')),
-               orthogonal_bitmap_expr_calculate(members, tag, 'a') is null
-        from test_orth_bitmap_string_key
-        where tag = 'a';
-    """
+    // orthogonal_bitmap_expr_calculate only supports two-phase aggregation.
+    // An empty string-key result must be a non-NULL empty bitmap.
     sql "set agg_phase = 2"
     sql "set enable_bucketed_hash_agg = false"
     qt_sql_orth_bitmap_expr_string_two_phase_empty """

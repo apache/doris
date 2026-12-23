@@ -723,4 +723,23 @@ DAEAAAAA	0	true	true	AA==
 -- !sql_orth_bitmap_string_two_phase_nonempty --
 2,3
 
+-- !sql_orth_bitmap_expr_string_two_phase_empty --
+0       false
+
+-- !sql_orth_bitmap_expr_string_two_phase_nonempty --
+2,3
+
+-- !sql_orth_bitmap_stored_empty_set_scan --
+a       0       AA==
+b       0       AA==
+
+-- !sql_orth_bitmap_stored_empty_set_one_phase --
+0       false
+
+-- !sql_orth_bitmap_stored_empty_set_two_phase --
+0       false
+
+-- !sql_orth_bitmap_stored_empty_set_expr_two_phase --
+0       false
+
 
