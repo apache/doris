@@ -99,7 +99,7 @@ public class JobManagerTest {
             manager.cancelTaskById("streaming_job", 100L);
             Assert.fail("expected JobException for streaming job");
         } catch (JobException e) {
-            Assert.assertTrue(e.getMessage().contains("streaming job not support"));
+            Assert.assertEquals("Streaming jobs do not support canceling individual tasks by ID.", e.getMessage());
         }
     }
 }

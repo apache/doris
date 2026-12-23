@@ -296,17 +296,17 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     private void checkRequiredSourceProperties() {
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.JDBC_URL) != null,
-                "jdbc_url is required property");
+                "The 'jdbc_url' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_URL) != null,
-                "driver_url is required property");
+                "The 'driver_url' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_CLASS) != null,
-                "driver_class is required property");
+                "The 'driver_class' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.USER) != null,
-                "user is required property");
+                "The 'user' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.PASSWORD) != null,
-                "password is required property");
+                "The 'password' property is required.");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DATABASE) != null,
-                "database is required property");
+                "The 'database' property is required.");
         if (!sourceProperties.containsKey(DataSourceConfigKeys.OFFSET)) {
             sourceProperties.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_LATEST);
         }
@@ -1808,8 +1808,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                     return;
                 }
                 if (this.runningStreamTask.getTaskId() != offsetRequest.getTaskId()) {
-                    throw new JobException("Task id mismatch when commit offset. expected: "
-                            + this.runningStreamTask.getTaskId() + ", actual: " + offsetRequest.getTaskId());
+                    throw new JobException(
+                            "Task ID mismatch when committing the offset. Expected %s, but received %s.",
+                            this.runningStreamTask.getTaskId(), offsetRequest.getTaskId());
                 }
                 checkDataQuality(offsetRequest);
                 updateNoTxnJobStatisticAndOffset(offsetRequest);
