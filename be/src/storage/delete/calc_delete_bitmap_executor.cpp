@@ -81,6 +81,7 @@ Status CalcDeleteBitmapToken::_submit_func(std::function<void()> func) {
 }
 
 Status CalcDeleteBitmapToken::wait() {
+    TEST_SYNC_POINT_CALLBACK("CalcDeleteBitmapToken::wait", this);
     _thread_token->wait();
     return _get_status();
 }
