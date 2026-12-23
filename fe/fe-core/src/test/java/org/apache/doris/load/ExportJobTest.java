@@ -72,6 +72,22 @@ public class ExportJobTest {
     }
 
     @Test
+    public void testHadoopExportRebindsRemoteDefaultOnlyWithDestination() {
+        String defaultFs = "abfss://exports@account.dfs.core.windows.net";
+        String path = defaultFs + "/output/";
+        Map<String, String> inputs = Map.of("fs.defaultFS", defaultFs, "hadoop.username", "doris");
+        ExportJob job = new ExportJob(1);
+        job.setFormat("parquet");
+        job.setMaxFileSize("");
+        job.setBrokerDesc(new BrokerDesc("HDFS", StorageType.HDFS, inputs, path));
+        Map<String, String> outfile = Deencapsulation.invoke(job, "convertOutfileProperties");
+        Assertions.assertEquals(defaultFs, outfile.get("fs.defaultFS"));
+        Assertions.assertEquals(defaultFs,
+                new BrokerDesc(null, outfile, path).getBackendConfigProperties().get("fs.defaultFS"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new BrokerDesc(null, outfile));
+    }
+
+    @Test
     public void testHdfsPolicyRejectionDoesNotFallBackToBroker() {
         Map<String, String> raw = Map.of("fs.defaultFS", "hdfs://ns", "dfs.unlisted", "ignored");
         Assertions.assertThrows(IllegalArgumentException.class, () -> new BrokerDesc(null, raw));

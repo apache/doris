@@ -73,10 +73,12 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
 
     @Override
     public HdfsProperties bind(Map<String, String> properties) {
-        // Resolve raw user properties through the migrated HdfsProperties so that typed auth
-        // params (hdfs.authentication.*) are translated to Hadoop keys, xml resources are
-        // loaded, and defaults are injected — instead of passing raw keys straight through.
-        HdfsProperties hdfsProperties = new HdfsProperties(properties);
+        return bindForExport(properties, null);
+    }
+
+    @Override
+    public HdfsProperties bindForExport(Map<String, String> properties, String destination) {
+        HdfsProperties hdfsProperties = new HdfsProperties(properties, destination);
         hdfsProperties.initNormalizeAndCheckProps();
         return hdfsProperties;
     }

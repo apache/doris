@@ -332,9 +332,13 @@ public abstract class HdfsCompatibleProperties
 
     /** Keep only SQL inputs in matchedProperties. EXPORT rebinds them when planning OUTFILE. */
     protected Map<String, String> loadHadoopConfig(String resourceConfig) {
+        return loadHadoopConfig(resourceConfig, null);
+    }
+
+    protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
         Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
         Map<String, String> overrides = HadoopUserConfigPolicy.select(
-                origProps, matchedProperties, config, getSupportedSchemes());
+                origProps, matchedProperties, config, getSupportedSchemes(), exportPath);
         Map<String, String> inputs = new HashMap<>(matchedProperties);
         inputs.putAll(overrides);
         matchedProperties = Collections.unmodifiableMap(inputs);

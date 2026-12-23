@@ -677,7 +677,7 @@ public class OutFileClause {
      */
     private void analyzeBrokerDesc(Map<String, String> copiedProps) throws UserException {
         String brokerName = copiedProps.get(PROP_BROKER_NAME);
-        brokerDesc = new BrokerDesc(brokerName, copiedProps);
+        brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath);
         try {
             filePath = brokerDesc.getFileLocationForExport(filePath);
         } catch (RuntimeException e) {
@@ -719,7 +719,7 @@ public class OutFileClause {
                 // into the source properties and rebuild the descriptor.
                 // "fs.defaultFS" is the exact literal of the legacy HdfsProperties.HDFS_DEFAULT_FS_NAME.
                 copiedProps.put("fs.defaultFS", defaultFs);
-                brokerDesc = new BrokerDesc(brokerName, copiedProps);
+                brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath);
             }
         }
     }

@@ -52,6 +52,11 @@ final class HadoopUserConfigPolicy {
             "fs.local.support", "fs.minio.support", "fs.obs.support", "fs.oss.support", "fs.ozone.support",
             "fs.s3.support");
     private static final Pattern JFS_META = Pattern.compile("juicefs\\.([a-zA-Z0-9_-]+\\.)?meta");
+    // Additional Hadoop writer destinations covered by ExportCommandTest and OutFileTest.
+    // These are not URI routing schemes for the HDFS provider.
+    private static final Set<String> REMOTE_EXPORT_SCHEMES = Set.of("webhdfs", "swebhdfs", "gs", "obs", "s3a", "ftp");
+    private static final Set<String> AZURE_EXPORT_SCHEMES = Set.of("abfs", "abfss", "wasb", "wasbs");
+    private static final Pattern AZURE_CONTAINER = Pattern.compile("[a-z0-9]+(?:-[a-z0-9]+)*");
     private static final Set<String> PROTECTION = Set.of("authentication", "integrity", "privacy");
 
     // Use the client constants, including options that do not appear in hdfs-default.xml.
@@ -77,7 +82,7 @@ final class HadoopUserConfigPolicy {
     }
 
     static Map<String, String> select(Map<String, String> raw, Map<String, String> bound,
-            Map<String, String> xml, Set<String> schemes) {
+            Map<String, String> xml, Set<String> schemes, String exportPath) {
         Map<String, String> selected = new HashMap<>();
         Set<String> haKeys = haKeys(raw, xml);
         raw.forEach((key, value) -> {
@@ -101,7 +106,7 @@ final class HadoopUserConfigPolicy {
                 // Typed aliases are translated by their provider.
                 if (("hdfs.authentication.type".equals(key)
                         && !AuthType.isSupportedAuthType(value.toLowerCase(Locale.ROOT)))
-                        || ("oss.hdfs.fs.defaultFS".equals(key) && !validDefaultFs(value, schemes))) {
+                        || ("oss.hdfs.fs.defaultFS".equals(key) && !validDefaultFs(value, schemes, null))) {
                     throw unsupported(key);
                 }
                 return;
@@ -111,7 +116,7 @@ final class HadoopUserConfigPolicy {
                 selected.put(key, rpcAddress(key, value));
                 return;
             }
-            if (!isAllowed(key, value, haKeys, schemes)) {
+            if (!isAllowed(key, value, haKeys, schemes, exportPath)) {
                 throw unsupported(key);
             }
             // bindAll also creates a plain HDFS fallback for OSS catalogs. Keep OSS inputs in their owner.
@@ -127,13 +132,14 @@ final class HadoopUserConfigPolicy {
         return new IllegalArgumentException("Unsupported Hadoop property: " + key);
     }
 
-    private static boolean isAllowed(String key, String value, Set<String> haKeys, Set<String> schemes) {
+    private static boolean isAllowed(String key, String value, Set<String> haKeys, Set<String> schemes,
+            String exportPath) {
         if (haKeys.contains(key)) {
             return !key.startsWith(FAILOVER) || FAILOVER_PROVIDERS.contains(value);
         }
         switch (key) {
             case "fs.defaultFS":
-                return validDefaultFs(value, schemes);
+                return validDefaultFs(value, schemes, exportPath);
             case "fs.jfs.impl":
                 return schemes.contains("jfs") && "io.juicefs.JuiceFileSystem".equals(value);
             case "fs.AbstractFileSystem.jfs.impl":
@@ -171,12 +177,31 @@ final class HadoopUserConfigPolicy {
         return schemes.contains("jfs") && JFS_META.matcher(key).matches();
     }
 
-    private static boolean validDefaultFs(String value, Set<String> schemes) {
+    private static boolean validDefaultFs(String value, Set<String> schemes, String exportPath) {
         try {
             URI uri = URI.create(value);
-            return uri.getScheme() != null && schemes.contains(uri.getScheme().toLowerCase(Locale.ROOT))
-                    && !uri.isOpaque() && uri.getRawUserInfo() == null && uri.getQuery() == null
-                    && uri.getFragment() == null;
+            if (uri.getScheme() == null || uri.isOpaque() || uri.getQuery() != null || uri.getFragment() != null) {
+                return false;
+            }
+            String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+            if (schemes.contains(scheme)) {
+                return uri.getRawUserInfo() == null;
+            }
+            if (exportPath == null || uri.getHost() == null
+                    || !(uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))) {
+                return false;
+            }
+            URI destination = URI.create(exportPath);
+            if (!scheme.equalsIgnoreCase(destination.getScheme())
+                    || !uri.getRawAuthority().equalsIgnoreCase(destination.getRawAuthority())) {
+                return false;
+            }
+            // In Azure Hadoop URIs the container occupies java.net.URI's user-info field.
+            String userInfo = uri.getRawUserInfo();
+            if (AZURE_EXPORT_SCHEMES.contains(scheme)) {
+                return userInfo != null && userInfo.length() <= 63 && AZURE_CONTAINER.matcher(userInfo).matches();
+            }
+            return REMOTE_EXPORT_SCHEMES.contains(scheme) && userInfo == null;
         } catch (IllegalArgumentException e) {
             return false;
         }

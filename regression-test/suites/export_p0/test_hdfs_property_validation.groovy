@@ -29,6 +29,40 @@ suite("test_hdfs_property_validation", "p0") {
             "dfs.client.use.datanode.hostname" = "true")
     """
 
+    // Exercise both the SQL default and the default OUTFILE derives from the destination.
+    for (String defaultFs : ["webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871",
+                             "abfss://exports@account.dfs.core.windows.net",
+                             "wasbs://exports@account.blob.core.windows.net",
+                             "gs://export-bucket", "obs://export-bucket", "s3a://export-bucket",
+                             "ftp://127.0.0.1:21"]) {
+        sql """
+            EXPLAIN SELECT 1 INTO OUTFILE "${defaultFs}/test/output/"
+            FORMAT AS CSV PROPERTIES ("fs.defaultFS" = "${defaultFs}", "hadoop.username" = "doris")
+        """
+    }
+    sql """
+        EXPLAIN SELECT 1 INTO OUTFILE "abfs://exports@account.dfs.core.windows.net/test/output/"
+        FORMAT AS CSV PROPERTIES ("hadoop.username" = "doris")
+    """
+    for (String defaultFs : ["file:///", "s3a://another-bucket", "s3a://user@export-bucket"]) {
+        test {
+            sql """
+                EXPLAIN SELECT 1 INTO OUTFILE "s3a://export-bucket/test/output/"
+                FORMAT AS CSV PROPERTIES ("fs.defaultFS" = "${defaultFs}", "hadoop.username" = "doris")
+            """
+            exception "Unsupported Hadoop property: fs.defaultFS"
+        }
+    }
+    test {
+        sql """
+            EXPLAIN INSERT INTO hdfs(
+                "file_path" = "hdfs://127.0.0.1:8020/test/output_",
+                "format" = "csv",
+                "fs.defaultFS" = "webhdfs://127.0.0.1:9870") SELECT 1
+        """
+        exception "Unsupported Hadoop property: fs.defaultFS"
+    }
+
     // Only Hadoop interprets tuning values. EXPLAIN does not construct the writer.
     sql """
         EXPLAIN INSERT INTO hdfs(
@@ -106,6 +140,16 @@ suite("test_hdfs_property_validation", "p0") {
         CREATE TABLE test_hdfs_property_validation_tbl (id INT)
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
     """
+    test {
+        sql """
+            EXPORT TABLE test_hdfs_property_validation_tbl
+            TO "abfss://exports@account.dfs.core.windows.net/test/export/"
+            WITH HDFS (
+                "fs.defaultFS" = "abfss://other@account.dfs.core.windows.net",
+                "hadoop.username" = "doris")
+        """
+        exception "Unsupported Hadoop property: fs.defaultFS"
+    }
     test {
         sql """
             EXPORT TABLE test_hdfs_property_validation_tbl

@@ -72,6 +72,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public BrokerDesc(String name, Map<String, String> properties) {
+        this(name, properties, null);
+    }
+
+    public BrokerDesc(String name, Map<String, String> properties, String exportPath) {
         this.name = name;
         this.properties = Maps.newHashMap();
         if (properties != null) {
@@ -89,7 +93,7 @@ public class BrokerDesc extends StorageDesc implements Writable {
         if (MapUtils.isNotEmpty(this.properties)) {
             try {
                 // Bind the primary storage adapter from the given configuration
-                this.storageAdapter = StorageAdapter.of(this.properties);
+                this.storageAdapter = StorageAdapter.of(this.properties, exportPath);
                 // Override the storage type based on property configuration
                 this.storageType = StorageBackend.StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
             } catch (StoragePropertiesException e) {
@@ -106,6 +110,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public BrokerDesc(String name, StorageBackend.StorageType storageType, Map<String, String> properties) {
+        this(name, storageType, properties, null);
+    }
+
+    public BrokerDesc(String name, StorageType storageType, Map<String, String> properties, String exportPath) {
         this.name = name;
         this.properties = Maps.newHashMap();
         this.storageType = storageType;
@@ -117,7 +125,7 @@ public class BrokerDesc extends StorageDesc implements Writable {
             return;
         }
         if (MapUtils.isNotEmpty(this.properties) && StorageType.REFACTOR_STORAGE_TYPES.contains(storageType)) {
-            this.storageAdapter = StorageAdapter.of(properties);
+            this.storageAdapter = StorageAdapter.of(properties, exportPath);
         }
 
     }

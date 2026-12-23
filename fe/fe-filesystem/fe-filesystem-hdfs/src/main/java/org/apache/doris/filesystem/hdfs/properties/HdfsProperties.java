@@ -51,8 +51,15 @@ public class HdfsProperties extends HdfsCompatibleProperties {
 
     private String dfsNameServices = "";
 
+    private final String exportPath;
+
     public HdfsProperties(Map<String, String> origProps) {
+        this(origProps, null);
+    }
+
+    public HdfsProperties(Map<String, String> origProps, String exportPath) {
         super(origProps);
+        this.exportPath = exportPath;
     }
 
     @Override
@@ -90,7 +97,7 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         if (StringUtils.isBlank(fsDefaultFS)) {
             this.fsDefaultFS = HdfsPropertiesUtils.extractDefaultFsFromUri(origProps, SUPPORT_SCHEMA);
         }
-        Map<String, String> props = loadHadoopConfig(hadoopConfigResources);
+        Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);
         if (StringUtils.isNotBlank(hadoopConfigResources)
                 && Boolean.parseBoolean(props.get(HdfsClientConfigKeys.Read.ShortCircuit.KEY))
                 && StringUtils.isBlank(props.get(HdfsClientConfigKeys.DFS_DOMAIN_SOCKET_PATH_KEY))) {

@@ -129,6 +129,14 @@ public interface FileSystemProvider<P extends FileSystemProperties> extends Plug
     }
 
     /**
+     * Bind for an EXPORT or OUTFILE writer. The destination comes from the statement, never a
+     * property in the map. Most providers use their regular binding rules.
+     */
+    default P bindForExport(Map<String, String> properties, String destination) {
+        return bind(properties);
+    }
+
+    /**
      * Creates a FileSystem instance from validated typed properties.
      *
      * <p>Typed providers should override this method and construct the runtime client

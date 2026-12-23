@@ -2356,7 +2356,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
         Optional<BrokerDesc> brokerDesc = Optional.empty();
         if (ctx.withRemoteStorageSystem() != null) {
-            brokerDesc = Optional.ofNullable(visitWithRemoteStorageSystem(ctx.withRemoteStorageSystem()));
+            brokerDesc = Optional.ofNullable(visitWithRemoteStorageSystem(ctx.withRemoteStorageSystem(), path));
         }
         return new ExportCommand(tableName, partitions, expr, path, filePropertiesMap, brokerDesc);
     }
@@ -2394,6 +2394,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public BrokerDesc visitWithRemoteStorageSystem(WithRemoteStorageSystemContext ctx) {
+        return visitWithRemoteStorageSystem(ctx, null);
+    }
+
+    protected BrokerDesc visitWithRemoteStorageSystem(WithRemoteStorageSystemContext ctx, String exportPath) {
         BrokerDesc brokerDesc = null;
 
         Map<String, String> brokerPropertiesMap = visitPropertyItemList(ctx.brokerProperties);
@@ -2401,7 +2405,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         if (ctx.S3() != null) {
             brokerDesc = new BrokerDesc("S3", StorageBackend.StorageType.S3, brokerPropertiesMap);
         } else if (ctx.HDFS() != null) {
-            brokerDesc = new BrokerDesc("HDFS", StorageBackend.StorageType.HDFS, brokerPropertiesMap);
+            brokerDesc = new BrokerDesc("HDFS", StorageBackend.StorageType.HDFS, brokerPropertiesMap, exportPath);
         } else if (ctx.LOCAL() != null) {
             brokerDesc = new BrokerDesc("HDFS", StorageBackend.StorageType.LOCAL, brokerPropertiesMap);
         } else if (ctx.BROKER() != null) {

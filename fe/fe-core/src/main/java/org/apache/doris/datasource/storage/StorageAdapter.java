@@ -216,7 +216,11 @@ public final class StorageAdapter {
      * {@code StorageProperties.createPrimary}.
      */
     public static StorageAdapter of(Map<String, String> origProps) {
-        return new StorageAdapter(manager().bindPrimary(origProps), origProps);
+        return of(origProps, null);
+    }
+
+    public static StorageAdapter of(Map<String, String> origProps, String exportPath) {
+        return new StorageAdapter(manager().bindPrimary(origProps, exportPath), origProps);
     }
 
     /** The hdfs() TVF always selects the HDFS reader/writer, even when a routing flag is present. */
