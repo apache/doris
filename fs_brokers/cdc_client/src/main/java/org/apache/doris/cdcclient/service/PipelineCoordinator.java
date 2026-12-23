@@ -152,10 +152,20 @@ public class PipelineCoordinator {
     protected void streamJobTvf(FetchRecordRequest request, OutputStream outputStream) {
         String taskId = request.getTaskId();
         BooleanSupplier cancelled = taskScheduler.getCancellationSignal(taskId);
-        SourceReader reader = Env.getCurrentEnv().getReaderAndClaim(request, taskId, cancelled);
+        SourceReader reader;
+        try {
+            reader = Env.getCurrentEnv().getReaderAndClaim(request, taskId, cancelled);
+        } catch (RuntimeException failure) {
+            throw new CommonException(
+                    "Failed to claim CDC job TVF reader for task " + taskId, failure);
+        }
         SplitReadResult readResult = prepareTvfReader(request, reader, taskId, cancelled);
         taskScheduler.onReaderPrepared(taskId);
         streamTvfRecords(reader, request, readResult, outputStream, cancelled);
+    }
+
+    public String getJobTvfWaitReason(String taskId, CompletableFuture<Void> result) {
+        return taskScheduler.getStreamWaitReason(taskId, result);
     }
 
     public void cancelJobTvf(String taskId, CompletableFuture<Void> result) {
@@ -170,11 +180,14 @@ public class PipelineCoordinator {
         try {
             checkTvfReadActive(request, cancelled);
             return sourceReader.prepareAndSubmitSplit(request, ownerTaskId);
-        } catch (Exception ex) {
+        } catch (Exception | Error ex) {
             try {
                 closeTvfReader(request, sourceReader);
             } catch (Exception cleanupEx) {
                 ex.addSuppressed(cleanupEx);
+            }
+            if (ex instanceof Error error) {
+                throw error;
             }
             throw new CommonException(ex);
         }
@@ -529,6 +542,24 @@ public class PipelineCoordinator {
     public void writeRecords(WriteRecordRequest writeRecordRequest) throws Exception {
         try {
             executeWrite(writeRecordRequest);
+        } catch (Error failure) {
+            LOG.error(
+                    "CDC write failed, jobId={}, taskId={}",
+                    writeRecordRequest.getJobId(),
+                    writeRecordRequest.getTaskId(),
+                    failure);
+            SourceReader reader =
+                    Env.getCurrentEnv()
+                            .detachReaderIfOwner(
+                                    writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
+            if (reader != null) {
+                try {
+                    reader.release(writeRecordRequest);
+                } catch (RuntimeException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
+            }
+            throw failure;
         } finally {
             // The next round can run on another backend, or start before this commit RPC returns.
             closeTaskStreamLoad(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId());
@@ -942,10 +973,20 @@ public class PipelineCoordinator {
             LOG.info("Skip writer acquisition for displaced job {} task {}", jobId, taskId);
             return null;
         }
-        DorisBatchStreamLoad writer =
-                batchStreamLoadMap.computeIfAbsent(jobId, DorisBatchStreamLoad::new);
+        DorisBatchStreamLoad writer = batchStreamLoadMap.get(jobId);
+        if (writer == null) {
+            writer = new DorisBatchStreamLoad(jobId, idle -> removeIdleWriter(jobId, idle));
+        }
         writer.prepareTask(request);
+        batchStreamLoadMap.put(jobId, writer);
         return writer;
+    }
+
+    private synchronized void removeIdleWriter(String jobId, DorisBatchStreamLoad writer) {
+        // A successor may already have restarted this writer since its old worker exited.
+        if (writer.isIdle()) {
+            batchStreamLoadMap.remove(jobId, writer);
+        }
     }
 
     private synchronized void closeTaskStreamLoad(String jobId, String taskId) {

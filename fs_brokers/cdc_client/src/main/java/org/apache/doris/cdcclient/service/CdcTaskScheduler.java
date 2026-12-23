@@ -151,6 +151,13 @@ public final class CdcTaskScheduler implements AutoCloseable {
         return submit(jobId, taskId, phase, action);
     }
 
+    synchronized String getStreamWaitReason(String taskId, CompletableFuture<Void> result) {
+        Task task = tasks.get(taskId);
+        return task != null && task.result == result && !result.isDone()
+                ? getResourceWaitReason(taskId)
+                : "";
+    }
+
     synchronized void cancelStream(String taskId, CompletableFuture<Void> result) {
         Task task = tasks.get(taskId);
         if (task != null && task.result == result && !result.isDone()) {

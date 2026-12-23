@@ -50,6 +50,42 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 class PipelineCoordinatorCancellationTest {
     @Test
+    void startupErrorDetachesOwnerEvenWhenReaderReuseIsEnabled() throws Exception {
+        Env env = Env.getCurrentEnv();
+        var coordinator = new PipelineCoordinator(1);
+        var request = new WriteRecordRequest();
+        request.setJobId("thread-start-failure");
+        request.setTaskId("1");
+        request.setDataSource("POSTGRES");
+        request.setConfig(Collections.emptyMap());
+        request.setDorisUser("test_user");
+        request.setTargetDb("test_db");
+        request.setReuseReader(true);
+        Error failure = new OutOfMemoryError("unable to create native thread");
+        AtomicBoolean released = new AtomicBoolean();
+        try {
+            installReader(env, request, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "prepareAndSubmitSplit":
+                        throw failure;
+                    case "release":
+                        released.set(true);
+                        return null;
+                    default:
+                        throw new AssertionError(method.getName());
+                }
+            });
+            assertSame(failure, assertThrows(Error.class, () -> coordinator.writeRecords(request)));
+            assertNull(env.getReaderIfPresent(request.getJobId()));
+            assertTrue(released.get());
+            assertNull(getWriter(coordinator, request.getJobId()));
+        } finally {
+            coordinator.closeTaskScheduler();
+            env.close(request.getJobId());
+        }
+    }
+
+    @Test
     void cancellationBeforePreparationStillClosesTheReaderOpenedAfterDetach() throws Exception {
         Env env = Env.getCurrentEnv();
         PipelineCoordinator coordinator = new PipelineCoordinator(1);

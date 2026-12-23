@@ -19,6 +19,7 @@ package org.apache.doris.cdcclient.source.reader.postgres;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -123,8 +124,20 @@ class PostgresSourceReaderTest {
         assertTrue(reader.getTableSchemas().containsKey(otherTableId));
     }
 
-    private static PostgresSourceConfig sourceConfig(Map<String, String> overrides)
-            throws Exception {
+    @Test
+    void concurrentPostgresSnapshotsUseSeparateBackfillSlots() {
+        var request = new JobBaseConfig("job-1", "POSTGRES", postgresProperties(), null);
+        var reader = new PostgresSourceReader();
+        var first = reader.getSourceConfig(request, 0);
+        var retry = reader.getSourceConfig(request, 0);
+        assertNotEquals(first.getSlotNameForBackfillTask(), retry.getSlotNameForBackfillTask());
+        assertEquals("30", first.getDbzConnectorConfig().getJdbcConfig().getString("socketTimeout"));
+        var stream = reader.getSourceConfig(request);
+        assertEquals("slot_1", stream.getDbzProperties().getProperty("slot.name"));
+        assertFalse(stream.getDbzConnectorConfig().getJdbcConfig().hasKey("socketTimeout"));
+    }
+
+    private static Map<String, String> postgresProperties() {
         Map<String, String> cfg = new HashMap<>();
         cfg.put(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://localhost:5432/testdb");
         cfg.put(DataSourceConfigKeys.USER, "u");
@@ -135,12 +148,15 @@ class PostgresSourceReaderTest {
         cfg.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_INITIAL);
         cfg.put(DataSourceConfigKeys.SLOT_NAME, "slot_1");
         cfg.put(DataSourceConfigKeys.PUBLICATION_NAME, "pub_1");
+        return cfg;
+    }
+
+    private static PostgresSourceConfig sourceConfig(Map<String, String> overrides)
+            throws Exception {
+        Map<String, String> cfg = postgresProperties();
         cfg.putAll(overrides);
-        Method method =
-                PostgresSourceReader.class.getDeclaredMethod(
-                        "generatePostgresConfig", Map.class, String.class, int.class);
-        method.setAccessible(true);
-        return (PostgresSourceConfig) method.invoke(new PostgresSourceReader(), cfg, "job-1", 0);
+        return new PostgresSourceReader().getSourceConfig(
+                new JobBaseConfig("job-1", "POSTGRES", cfg, null));
     }
 
     private static Object connectionFactory(JdbcConnection connection) throws Exception {

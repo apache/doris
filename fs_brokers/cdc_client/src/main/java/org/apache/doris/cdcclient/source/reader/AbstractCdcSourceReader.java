@@ -166,6 +166,16 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
                 slotAcquireMs);
     }
 
+    protected synchronized void closeFailedSnapshot(SnapshotQuota quota, Throwable failure) {
+        if (isCurrentSnapshot(quota)) {
+            try {
+                finishSplitRecords();
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
     /** The reader lock protects the handoff from a completed poll to the downstream consumer. */
     protected <R> void startSnapshotPoll(
             SnapshotReaderContext<?, R, ?> context,

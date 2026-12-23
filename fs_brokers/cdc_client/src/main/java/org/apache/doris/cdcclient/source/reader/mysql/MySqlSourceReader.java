@@ -349,12 +349,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                     splits.size(),
                     baseReq.getJobId());
             return result;
-        } catch (RuntimeException failure) {
-            synchronized (this) {
-                if (isCurrentSnapshot(quota)) {
-                    finishSplitRecords();
-                }
-            }
+        } catch (RuntimeException | Error failure) {
+            closeFailedSnapshot(quota, failure);
             throw failure;
         }
     }
