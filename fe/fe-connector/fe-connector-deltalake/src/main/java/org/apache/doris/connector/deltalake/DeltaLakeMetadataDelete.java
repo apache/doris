@@ -295,8 +295,18 @@ final class DeltaLakeMetadataDelete {
         if (nulls > allNull) {
             throw new DorisConnectorException("Invalid Delta null count for " + field.getName());
         }
-        Object low = bound(type, file.stats.path("minValues").path(column.key));
-        Object high = bound(type, file.stats.path("maxValues").path(column.key));
+        JsonNode min = file.stats.path("minValues").path(column.key);
+        JsonNode max = file.stats.path("maxValues").path(column.key);
+        // A tight bound witnesses a non-null value even for a truncated string. Wide DV bounds
+        // can still describe deleted rows, so they cannot contradict an all-null live population.
+        boolean exact = tight || (file.count == file.live && (tightBounds == null || tightBounds.isNull()));
+        if (exact && nulls == allNull
+                && (min.isValueNode() && !min.isNull() || max.isValueNode() && !max.isNull())) {
+            throw new DorisConnectorException("Delta DELETE all-null count conflicts with bounds for "
+                    + field.getName());
+        }
+        Object low = bound(type, min);
+        Object high = bound(type, max);
         if (low != null && high != null && compare(low, high) > 0) {
             throw new DorisConnectorException("Invalid Delta minimum and maximum for " + field.getName());
         }

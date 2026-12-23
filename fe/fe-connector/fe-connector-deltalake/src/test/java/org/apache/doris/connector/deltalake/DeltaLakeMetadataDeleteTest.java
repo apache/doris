@@ -126,6 +126,29 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void allNullProofRejectsContradictoryTightBoundsButAllowsDeletedExtrema() {
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
+                DataLayoutSpec.noDataLayout(), Map.of(), null);
+        Snapshot base = latest();
+        for (boolean negated : List.of(false, true)) {
+            var check = proof(base, new ConnectorIsNull(P, negated));
+            for (String key : List.of("minValues", "maxValues")) {
+                String stats = "{\"numRecords\":5,\"nullCount\":{\"p\":3},\"" + key + "\":{\"p\":\"abc\"},"
+                        + "\"tightBounds\":true}";
+                Assertions.assertThrows(DorisConnectorException.class, () -> check.deletedRows(Map.of(), stats, 2));
+                String legacy = stats.replace(",\"tightBounds\":true", "").replace(":3", ":5");
+                Assertions.assertThrows(DorisConnectorException.class, () -> check.deletedRows(Map.of(), legacy, 0));
+                var expected = OptionalLong.of(negated ? 0 : 3);
+                Assertions.assertEquals(expected, check.deletedRows(Map.of(), legacy, 2));
+                Assertions.assertEquals(expected,
+                        check.deletedRows(Map.of(), stats.replace("true", "false").replace(":3", ":5"), 2));
+                Assertions.assertEquals(expected,
+                        check.deletedRows(Map.of(), stats.replace("\"abc\"", "null"), 2));
+            }
+        }
+    }
+
+    @Test
     void nestedNullCountsDescribeChildrenAndCannotProveTheParentIsNull() {
         DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("s", DATA),
                 DataLayoutSpec.noDataLayout(), Map.of(), null);
