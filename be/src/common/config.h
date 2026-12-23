@@ -769,7 +769,7 @@ DECLARE_mInt32(async_reply_timeout_s);
 DECLARE_Int64(load_data_reserve_hours);
 // log error log will be removed after this time
 DECLARE_mInt64(load_error_log_reserve_hours);
-// error log size limit, default 200MB
+// Bytes retained per load error record, excluding the truncation marker and newline.
 DECLARE_mInt64(load_error_log_limit_bytes);
 
 // Dedicated load cancellation workers, default 32. Must be positive; requires a restart.
