@@ -55,7 +55,8 @@ suite("test_owner_mtmv") {
     if (isCloudMode()) {
         def clusters = sql_return_maparray "SHOW COMPUTE GROUPS"
         if (!clusters.isEmpty()) {
-            def cg = clusters[0].Name
+            def currentCluster = clusters.find { it.IsCurrent?.toString()?.equalsIgnoreCase("TRUE") } ?: clusters[0]
+            def cg = currentCluster.Name
             sql """GRANT USAGE_PRIV ON COMPUTE GROUP '${cg}' TO '${ownerUser}'@'%';"""
             sql """SET PROPERTY FOR '${ownerUser}' 'default_compute_group' = '${cg}';"""
         }
@@ -89,6 +90,8 @@ suite("test_owner_mtmv") {
         ORDER BY CreateTime DESC LIMIT 1
     """
     assertEquals("FAILED", revokeSelectTasks[0].Status)
+    assertTrue(revokeSelectTasks[0].ErrorMsg.toLowerCase().contains("denied"),
+            "Expected permission denial, got: ${revokeSelectTasks[0].ErrorMsg}")
 
     // Restoring SELECT_PRIV allows refresh to succeed again.
     sql """GRANT SELECT_PRIV ON ${dbName}.${baseTbl} TO '${ownerUser}'@'%';"""
@@ -106,6 +109,8 @@ suite("test_owner_mtmv") {
         ORDER BY CreateTime DESC LIMIT 1
     """
     assertEquals("FAILED", revokeCreateTasks[0].Status)
+    assertTrue(revokeCreateTasks[0].ErrorMsg.toLowerCase().contains("denied"),
+            "Expected permission denial, got: ${revokeCreateTasks[0].ErrorMsg}")
 
     sql """GRANT CREATE_PRIV ON ${dbName}.${mvName} TO '${ownerUser}'@'%';"""
     sql """REFRESH MATERIALIZED VIEW ${mvName} COMPLETE;"""
@@ -131,7 +136,8 @@ suite("test_owner_mtmv") {
     if (isCloudMode()) {
         def clusters = sql_return_maparray "SHOW COMPUTE GROUPS"
         if (!clusters.isEmpty()) {
-            def cg = clusters[0].Name
+            def currentCluster = clusters.find { it.IsCurrent?.toString()?.equalsIgnoreCase("TRUE") } ?: clusters[0]
+            def cg = currentCluster.Name
             sql """GRANT USAGE_PRIV ON COMPUTE GROUP '${cg}' TO '${rpOwnerUser}'@'%';"""
             sql """SET PROPERTY FOR '${rpOwnerUser}' 'default_compute_group' = '${cg}';"""
         }

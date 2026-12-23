@@ -1785,9 +1785,14 @@ public class MTMV extends OlapTable {
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock,
             boolean addSessionVarGuard) {
+        ConnectContext cacheCtx = MTMVPlanUtil.createMTMVContext(
+                this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE);
+        // Evaluate identity-dependent expressions (e.g. CURRENT_USER()) under the MV owner so
+        // the cached definition matches the materialized rows, while skipping privilege checks so
+        // owner privilege changes do not break transparent rewrite for other authorized queries.
+        cacheCtx.setSkipAuth(true);
         return MTMVCache.from(this.getQuerySql(),
-                MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
-                        UserIdentity.ADMIN),
+                cacheCtx,
                 true, needLock, currentContext, addSessionVarGuard);
     }
 

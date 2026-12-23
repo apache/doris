@@ -127,6 +127,9 @@ public class MTMVCache {
         if (!needLock) {
             mvSqlStatementContext.setNeedLockTables(false);
         }
+        if (createCacheContext.isSkipAuth()) {
+            mvSqlStatementContext.setPrivChecked(true);
+        }
         if (mvSqlStatementContext.getConnectContext().getStatementContext() == null) {
             mvSqlStatementContext.getConnectContext().setStatementContext(mvSqlStatementContext);
         }

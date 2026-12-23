@@ -213,10 +213,14 @@ public class MTMVPropertyUtil {
      */
     public static void validateResourceBindingForOwner(UserIdentity owner, String effectiveComputeGroup,
             String effectiveWorkloadGroup, boolean validateComputeGroup) {
-        // Detach any caller ConnectContext so role resolution uses only the owner's durable
-        // privileges (matching background refresh tasks), never session-only authenticated roles.
+        // Install a clean owner-only ConnectContext so role resolution uses only the owner's durable
+        // privileges (matching background refresh tasks, never caller session-only authenticated roles)
+        // while keeping a valid thread-local context for downstream cloud compute-group diagnostics.
         ConnectContext prevCtx = ConnectContext.get();
-        ConnectContext.remove();
+        ConnectContext ownerCtx = new ConnectContext();
+        ownerCtx.setEnv(Env.getCurrentEnv());
+        ownerCtx.setCurrentUserIdentity(owner != null ? owner : UserIdentity.ADMIN);
+        ownerCtx.setThreadLocalInfo();
         try {
             if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
                 analyzeComputeGroup(owner, effectiveComputeGroup);
@@ -235,6 +239,8 @@ public class MTMVPropertyUtil {
         } finally {
             if (prevCtx != null) {
                 prevCtx.setThreadLocalInfo();
+            } else {
+                ConnectContext.remove();
             }
         }
     }

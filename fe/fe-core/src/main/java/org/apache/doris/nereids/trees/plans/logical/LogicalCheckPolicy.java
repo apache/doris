@@ -163,7 +163,7 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         if (mvRefreshPredicates.isPresent()) {
             return findPolicyByMvRefresh(mvRefreshPredicates.get(), table);
         }
-        if (statementContext.getMtmvRefreshTargetId() != -1L) {
+        if (statementContext.getMtmvRefreshTargetId() != -1L || statementContext.isForceRecordTmpPlan()) {
             return RelatedPolicy.NO_POLICY;
         }
         ConnectContext connectContext = cascadesContext.getConnectContext();
