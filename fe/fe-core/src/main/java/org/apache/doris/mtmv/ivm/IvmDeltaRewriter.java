@@ -77,8 +77,8 @@ public class IvmDeltaRewriter {
         Pair<Plan, List<LogicalProject<?>>> prefixChain = helper.detachAdaptProjectChain(sinkChild);
         Plan rootPlan = prefixChain.first;
         long sequencePrefix = refreshContext.getMtmv().getNextSequencePrefix();
-        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(rootPlan, refreshContext, sequencePrefix,
-                rewriteContext.getIncrementalScopePartitionIds());
+        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(sinkChild, refreshContext,
+                sequencePrefix, rewriteContext.getIncrementalScopePartitionIds());
         Optional<IvmDeltaRewriteResult> deltaResult = rewriteDelta(rootPlan, refreshContext, rewriteState);
         if (!deltaResult.isPresent()) {
             return emptyDeltaPlan(sinkChild, refreshContext);

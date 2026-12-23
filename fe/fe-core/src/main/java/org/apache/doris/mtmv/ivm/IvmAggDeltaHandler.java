@@ -23,6 +23,10 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Config;
+import org.apache.doris.mtmv.BaseColInfo;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggApplyContext;
 import org.apache.doris.mtmv.ivm.agg.IvmAggDeltaSlotRef;
@@ -35,6 +39,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -42,6 +47,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -52,15 +58,21 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -333,7 +345,8 @@ class IvmAggDeltaHandler {
                 && ctx.getConnectContext().getStatementContext().getIvmRewriteContext()
                         .map(IvmRewriteContext::isDryRun)
                         .orElse(false);
-        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable() && !isDryRun) {
+        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable()
+                && rewriteState.hasVerifiedMvPartitionKey() && !isDryRun) {
             if (Config.isNotCloudMode()) {
                 rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv());
             } else if (ctx.getRewriteResult() != null) {
@@ -688,6 +701,157 @@ class IvmAggDeltaHandler {
     private static Optional<List<Long>> resolveAffectedMvPartitionIdsFromDelta(Plan deltaPlan, MTMV mtmv) {
         Map<OlapTable, Set<Long>> deltaPartitionsByTable = collectDeltaPartitionsFromPlan(deltaPlan);
         return MTMVPartitionUtil.resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable);
+    }
+
+    /**
+     * Verifies that the MV's effective partition output slot in {@code plan} traces directly
+     * (without expressions or column swaps from an explicit MV column list) to a recorded PCT
+     * base table partition column in {@code mtmv.getMvPartitionInfo().getPctInfos()}.
+     */
+    static boolean hasVerifiedMvPartitionKey(Plan plan, MTMV mtmv) {
+        if (plan == null || mtmv == null) {
+            return false;
+        }
+        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
+        if (mvPartitionInfo == null
+                || mvPartitionInfo.getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE
+                || mvPartitionInfo.getPartitionCol() == null
+                || mvPartitionInfo.getPartitionCol().isEmpty()
+                || CollectionUtils.isEmpty(mvPartitionInfo.getPctInfos())) {
+            return false;
+        }
+        String partitionCol = mvPartitionInfo.getPartitionCol();
+        Slot partitionSlot = null;
+        for (Slot slot : plan.getOutput()) {
+            if (partitionCol.equalsIgnoreCase(slot.getName())) {
+                if (partitionSlot != null) {
+                    return false;
+                }
+                partitionSlot = slot;
+            }
+        }
+        if (partitionSlot == null) {
+            return false;
+        }
+        return tracesToPctColumn(plan, partitionSlot.getExprId(), mvPartitionInfo.getPctInfos());
+    }
+
+    private static boolean tracesToPctColumn(Plan plan, ExprId targetExprId, List<BaseColInfo> pctInfos) {
+        if (plan instanceof LogicalOlapScan && !(plan instanceof LogicalOlapTableStreamScan)) {
+            LogicalOlapScan scan = (LogicalOlapScan) plan;
+            if (!(scan.getTable() instanceof OlapTable)) {
+                return false;
+            }
+            Slot slot = findSlotByExprId(scan.getOutput(), targetExprId);
+            if (slot == null) {
+                return false;
+            }
+            OlapTable table = (OlapTable) scan.getTable();
+            BaseTableInfo tableInfo = new BaseTableInfo(table);
+            String colName = slot instanceof SlotReference && ((SlotReference) slot).getOriginalColumn().isPresent()
+                    ? ((SlotReference) slot).getOriginalColumn().get().getName()
+                    : slot.getName();
+            for (BaseColInfo pctInfo : pctInfos) {
+                if (tableInfo.equals(pctInfo.getTableInfo()) && colName.equalsIgnoreCase(pctInfo.getColName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (plan instanceof LogicalProject) {
+            LogicalProject<?> project = (LogicalProject<?>) plan;
+            NamedExpression expr = findNamedExprByExprId(project.getProjects(), targetExprId);
+            ExprId nextId = unwrapDirectSlotExprId(expr);
+            if (nextId == null) {
+                return false;
+            }
+            return tracesToPctColumn(project.child(), nextId, pctInfos);
+        }
+        if (plan instanceof LogicalAggregate) {
+            LogicalAggregate<?> agg = (LogicalAggregate<?>) plan;
+            NamedExpression expr = findNamedExprByExprId(agg.getOutputExpressions(), targetExprId);
+            ExprId nextId = unwrapDirectSlotExprId(expr);
+            if (nextId == null) {
+                return false;
+            }
+            boolean inGroupBy = agg.getGroupByExpressions().stream()
+                    .anyMatch(g -> g instanceof Slot && ((Slot) g).getExprId().equals(nextId));
+            if (!inGroupBy) {
+                return false;
+            }
+            return tracesToPctColumn(agg.child(), nextId, pctInfos);
+        }
+        if (plan instanceof LogicalFilter
+                || plan instanceof LogicalHaving
+                || plan instanceof LogicalSubQueryAlias
+                || plan instanceof LogicalSort
+                || plan instanceof LogicalLimit) {
+            return tracesToPctColumn(plan.child(0), targetExprId, pctInfos);
+        }
+        if (plan instanceof LogicalJoin) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            if (findSlotByExprId(join.left().getOutput(), targetExprId) != null) {
+                return tracesToPctColumn(join.left(), targetExprId, pctInfos);
+            }
+            if (findSlotByExprId(join.right().getOutput(), targetExprId) != null) {
+                return tracesToPctColumn(join.right(), targetExprId, pctInfos);
+            }
+            return false;
+        }
+        if (plan instanceof LogicalUnion) {
+            LogicalUnion union = (LogicalUnion) plan;
+            if (!union.getConstantExprsList().isEmpty() || union.children().isEmpty()) {
+                return false;
+            }
+            int idx = -1;
+            List<Slot> outputs = union.getOutput();
+            for (int i = 0; i < outputs.size(); i++) {
+                if (outputs.get(i).getExprId().equals(targetExprId)) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                return false;
+            }
+            for (int i = 0; i < union.children().size(); i++) {
+                List<SlotReference> childOutputs = union.getRegularChildOutput(i);
+                if (idx >= childOutputs.size()
+                        || !tracesToPctColumn(union.child(i), childOutputs.get(idx).getExprId(), pctInfos)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static ExprId unwrapDirectSlotExprId(NamedExpression expr) {
+        if (expr instanceof Slot) {
+            return expr.getExprId();
+        }
+        if (expr instanceof Alias && ((Alias) expr).child() instanceof Slot) {
+            return ((Slot) ((Alias) expr).child()).getExprId();
+        }
+        return null;
+    }
+
+    private static NamedExpression findNamedExprByExprId(List<NamedExpression> exprs, ExprId exprId) {
+        for (NamedExpression expr : exprs) {
+            if (expr.getExprId().equals(exprId)) {
+                return expr;
+            }
+        }
+        return null;
+    }
+
+    private static Slot findSlotByExprId(List<Slot> slots, ExprId exprId) {
+        for (Slot slot : slots) {
+            if (slot.getExprId().equals(exprId)) {
+                return slot;
+            }
+        }
+        return null;
     }
 
     static Map<OlapTable, Set<Long>> collectDeltaPartitionsFromPlan(Plan deltaPlan) {

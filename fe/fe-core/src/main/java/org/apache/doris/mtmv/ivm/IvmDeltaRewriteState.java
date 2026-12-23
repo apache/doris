@@ -66,6 +66,11 @@ class IvmDeltaRewriteState {
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
     /** True if any base table appears in more than one scan (self-join). */
     private final boolean hasDuplicateBaseTable;
+    /**
+     * True if the MV's effective partition output slot in the query plan traces directly
+     * to a recorded PCT base table partition column in {@code mtmv.getMvPartitionInfo()}.
+     */
+    private final boolean hasVerifiedMvPartitionKey;
     private int nextDeltaScanIndex;
 
     /**
@@ -122,20 +127,23 @@ class IvmDeltaRewriteState {
             }
         }
         applyScopePartitionIds(windowPartitionIdsByTable, planTables, scopePartitionIds);
+        boolean hasVerifiedMvPartitionKey = IvmAggDeltaHandler.hasVerifiedMvPartitionKey(plan, ctx.getMtmv());
         return new IvmDeltaRewriteState(streams, ctx.isIncludeExhaustedStreams(),
                 ctx.getConnectContext().getStatementContext().hasSuccessfulJoinOrderHint(), sequenceCalculator,
-                windowPartitionIdsByTable, hasDuplicateBaseTable[0]);
+                windowPartitionIdsByTable, hasDuplicateBaseTable[0], hasVerifiedMvPartitionKey);
     }
 
     private IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams,
             boolean includeExhaustedStreams, boolean keepJoinOrder, IvmSequenceCalculator sequenceCalculator,
-            Map<OlapTable, List<Long>> windowPartitionIdsByTable, boolean hasDuplicateBaseTable) {
+            Map<OlapTable, List<Long>> windowPartitionIdsByTable, boolean hasDuplicateBaseTable,
+            boolean hasVerifiedMvPartitionKey) {
         this.streams = new HashMap<>(streams);
         this.includeExhaustedStreams = includeExhaustedStreams;
         this.keepJoinOrder = keepJoinOrder;
         this.sequenceCalculator = sequenceCalculator;
         this.windowPartitionIdsByTable = windowPartitionIdsByTable;
         this.hasDuplicateBaseTable = hasDuplicateBaseTable;
+        this.hasVerifiedMvPartitionKey = hasVerifiedMvPartitionKey;
     }
 
     /**
@@ -144,11 +152,15 @@ class IvmDeltaRewriteState {
     IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
             long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
         this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
-                windowPartitionIdsByTable, false);
+                windowPartitionIdsByTable, false, false);
     }
 
     boolean hasDuplicateBaseTable() {
         return hasDuplicateBaseTable;
+    }
+
+    boolean hasVerifiedMvPartitionKey() {
+        return hasVerifiedMvPartitionKey;
     }
 
     boolean keepJoinOrder() {
