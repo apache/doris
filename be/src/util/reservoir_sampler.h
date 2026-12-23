@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <pdqsort.h>
-
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -30,6 +28,7 @@
 #include "core/pod_array_fwd.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -456,7 +455,7 @@ private:
             return;
         }
         sorted = true;
-        pdqsort(samples.begin(), samples.end(), std::less<double>());
+        doris::sort(samples.begin(), samples.end(), std::less<double>());
     }
 };
 

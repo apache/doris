@@ -91,20 +91,63 @@ public class PluginDrivenScanNodePushdownFactsTest {
         Assertions.assertTrue(planningPredicates.isEmpty());
     }
 
+    private static PluginDrivenScanNode nativeNode(ConnectorScanPlanProvider provider, TFileFormatType format,
+            Map<String, String> properties) throws Exception {
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        Connector connector = Mockito.mock(Connector.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(connector.getScanPlanProvider(handle)).thenReturn(provider);
+        Deencapsulation.setField(node, "connector", connector);
+        Deencapsulation.setField(node, "currentHandle", handle);
+        Deencapsulation.setField(node, "scanNodeProperties", properties);
+        Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
+        node.params = new TFileScanRangeParams();
+        Mockito.doReturn(format).when(node).getFileFormatType();
+        return node;
+    }
+
+    private static String parquetIdentity(Map<String, String> properties, Map<String, String> overrides)
+            throws Exception {
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        PluginDrivenScanNode node = nativeNode(provider, TFileFormatType.FORMAT_PARQUET, properties);
+        Mockito.doAnswer(invocation -> {
+            TFileScanRangeParams params = invocation.getArgument(0);
+            overrides.forEach(params::putToProperties);
+            return null;
+        }).when(provider).populateScanLevelParams(Mockito.any(), Mockito.any());
+        node.prepareScanRangeParams(node.getLocationProperties());
+        return node.params.getProperties().get("doris.fs.cache.key");
+    }
+
+    @Test
+    public void nativeParquetFingerprintUsesEffectiveStorageSettings() throws Exception {
+        Map<String, String> storage = Map.of("location.AWS_ENDPOINT", "ok.example",
+                "location.AWS_CREDENTIALS_PROVIDER_TYPE", "ANONYMOUS");
+        String identity = parquetIdentity(storage, Map.of());
+        // The native reader exercises the same anonymous S3 parameters on a miss and a hit.
+        Assertions.assertEquals("a5627b938942abcdb61eaf2b4e1618ea", identity);
+        Assertions.assertEquals(identity, parquetIdentity(storage, Map.of("reader.setting", "schema")));
+        Assertions.assertNotEquals(identity, parquetIdentity(storage, Map.of("AWS_ENDPOINT", "other.example")));
+        Assertions.assertNotEquals(identity,
+                parquetIdentity(storage, Map.of("AWS_CREDENTIALS_PROVIDER_TYPE", "DEFAULT")));
+        Map<String, String> catalog = new HashMap<>(storage);
+        catalog.put("location.AWS_CREDENTIALS_PROVIDER_TYPE", "SIMPLE");
+        catalog.put("location.AWS_ACCESS_KEY", "first");
+        catalog.put("location.AWS_SECRET_KEY", "placeholder");
+        String original = parquetIdentity(catalog, Map.of());
+        String rotated = parquetIdentity(catalog, Map.of("AWS_ACCESS_KEY", "second"));
+        Assertions.assertNotEquals(original, rotated);
+        catalog.put("location.AWS_ACCESS_KEY", "second");
+        Assertions.assertEquals(rotated, parquetIdentity(catalog, Map.of()));
+        Assertions.assertEquals(identity, parquetIdentity(storage, Map.of("doris.fs.cache.key", "stale")));
+        Assertions.assertNull(parquetIdentity(Map.of("location.hadoop.setting", "hdfs"), Map.of()));
+    }
+
     @Test
     public void nativeConnectorParamsPublishBothTransportsBeforeTheFirstRange() throws Exception {
         for (TFileType first : List.of(TFileType.FILE_HDFS, TFileType.FILE_S3)) {
-            PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
-            Connector connector = Mockito.mock(Connector.class);
-            ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
-            Mockito.when(connector.getScanPlanProvider(handle)).thenReturn(provider);
-            Deencapsulation.setField(node, "connector", connector);
-            Deencapsulation.setField(node, "currentHandle", handle);
-            Deencapsulation.setField(node, "scanNodeProperties", Map.of());
-            Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
-            node.params = new TFileScanRangeParams();
-            Mockito.doReturn(TFileFormatType.FORMAT_AVRO).when(node).getFileFormatType();
+            PluginDrivenScanNode node = nativeNode(provider, TFileFormatType.FORMAT_AVRO, Map.of());
             Map<String, String> storage = Map.of("storage.setting", "object-store", "hadoop.setting", "hdfs");
             Mockito.doAnswer(invocation -> {
                 TFileScanRangeParams params = invocation.getArgument(0);

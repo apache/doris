@@ -58,6 +58,18 @@ public class IcebergSchemaBuilderTest {
     // ---------- buildSchema: scalar type mapping (parity with DorisTypeToIcebergType.atomic) ----------
 
     @Test
+    public void rejectsExplicitPartitionDefinitions() {
+        for (ConnectorPartitionSpec.Style style : new ConnectorPartitionSpec.Style[] {
+                ConnectorPartitionSpec.Style.LIST, ConnectorPartitionSpec.Style.RANGE}) {
+            ConnectorPartitionSpec spec = new ConnectorPartitionSpec(style, Collections.singletonList(
+                    new ConnectorPartitionField("id", "identity", Collections.emptyList())), true);
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> IcebergSchemaBuilder.buildPartitionSpec(spec, partSchema()));
+            Assertions.assertTrue(failure.getMessage().contains("explicit partition definitions"));
+        }
+    }
+
+    @Test
     public void testScalarTypeMapping() {
         Schema schema = IcebergSchemaBuilder.buildSchema(Arrays.asList(
                 col("b", ConnectorType.of("BOOLEAN"), true),
@@ -281,6 +293,17 @@ public class IcebergSchemaBuilderTest {
                                 Collections.emptyList()))),
                 schema);
         Assertions.assertEquals(1, result.fields().size());
+        Assertions.assertEquals("identity", result.fields().get(0).transform().toString());
+    }
+
+    @Test
+    public void testRangeWithoutExplicitBoundsKeepsIdentityField() {
+        PartitionSpec result = IcebergSchemaBuilder.buildPartitionSpec(
+                new ConnectorPartitionSpec(ConnectorPartitionSpec.Style.RANGE,
+                        Collections.singletonList(new ConnectorPartitionField("name", "identity",
+                                Collections.emptyList()))), partSchema());
+        Assertions.assertEquals(1, result.fields().size());
+        Assertions.assertEquals("name", result.fields().get(0).name());
         Assertions.assertEquals("identity", result.fields().get(0).transform().toString());
     }
 

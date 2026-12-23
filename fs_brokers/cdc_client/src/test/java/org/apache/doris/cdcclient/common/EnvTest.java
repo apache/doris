@@ -74,7 +74,7 @@ class EnvTest {
                     assertThrows(
                             CommonException.class,
                             () -> new PipelineCoordinator(1).fetchRecordStream(request));
-            assertEquals("miss meta offset", exception.getCause().getMessage());
+            assertEquals("Offset metadata is missing.", exception.getCause().getMessage());
             assertNull(env.getReaderIfPresent(request.getJobId()));
         } finally {
             SourceReader reader = env.getReaderIfPresent(request.getJobId());

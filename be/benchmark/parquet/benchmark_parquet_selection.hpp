@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "format_v2/parquet/reader/native/common.h"
 #include "format_v2/parquet/selection_vector.h"
 #include "parquet_benchmark_scenarios.h"
 
@@ -215,6 +216,84 @@ BENCHMARK(run_compact_position_mask)
         ->Args({4096, 95, 1})
         ->Unit(benchmark::kNanosecond);
 
+inline ParquetSelection consume_scalar_non_null_ranges(
+        format::parquet::native::ColumnSelectVector& input) {
+    using ReadType = format::parquet::native::ColumnSelectVector::DataReadType;
+    ParquetSelection output;
+    ReadType type;
+    while (const size_t count = input.get_next_run<true>(&type)) {
+        if (type == ReadType::CONTENT) {
+            output.ranges.push_back({.first = output.total_values, .count = count});
+            output.selected_values += count;
+        }
+        output.total_values += count;
+    }
+    return output;
+}
+
+template <bool UseBitmap>
+void run_non_null_ranges(benchmark::State& state, int selectivity, Pattern pattern) {
+    using format::parquet::native::ColumnSelectVector;
+    using format::parquet::native::FilterMap;
+
+    const auto mask = make_filter(SELECTION_ROWS, selectivity, pattern);
+    const std::vector<uint16_t> runs {SELECTION_ROWS};
+    FilterMap filter;
+    auto status = filter.init(mask.data(), mask.size(), false);
+    if (!status.ok()) {
+        state.SkipWithError(status.to_string().c_str());
+        return;
+    }
+
+    ColumnSelectVector input;
+    const auto consume = [&] {
+        if constexpr (UseBitmap) {
+            return input.consume_filtered_non_null_selection();
+        } else {
+            return consume_scalar_non_null_ranges(input);
+        }
+    };
+    status = input.init(runs, SELECTION_ROWS, nullptr, &filter, 0);
+    if (!status.ok()) {
+        state.SkipWithError(status.to_string().c_str());
+        return;
+    }
+    const auto actual = consume();
+    std::vector<size_t> expected_rows;
+    for (size_t row = 0; row < mask.size(); ++row) {
+        if (mask[row] != 0) {
+            expected_rows.push_back(row);
+        }
+    }
+    std::vector<size_t> actual_rows;
+    for (const auto& range : actual.ranges) {
+        for (size_t row = range.first; row < range.first + range.count; ++row) {
+            actual_rows.push_back(row);
+        }
+    }
+    if (actual.total_values != SELECTION_ROWS || actual.selected_values != expected_rows.size() ||
+        actual_rows != expected_rows) {
+        state.SkipWithError("non-null selection produced unexpected physical ranges");
+        return;
+    }
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        status = input.init(runs, SELECTION_ROWS, nullptr, &filter, 0);
+        state.ResumeTiming();
+        if (!status.ok()) {
+            state.SkipWithError(status.to_string().c_str());
+            return;
+        }
+        const auto selection = consume();
+        benchmark::DoNotOptimize(selection.ranges.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(static_cast<int64_t>(state.iterations() * SELECTION_ROWS));
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations() * SELECTION_ROWS));
+    state.counters["ranges"] = static_cast<double>(actual.ranges.size());
+}
+
 inline bool register_selection_benchmarks() {
     for (const auto& scenario : selection_scenarios()) {
         const std::string name = "ParquetSelection/" + to_string(scenario.operation) + "/sel_" +
@@ -222,6 +301,26 @@ inline bool register_selection_benchmarks() {
                                  to_string(scenario.pattern);
         benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
             run_selection(state, scenario);
+        })->Unit(benchmark::kNanosecond);
+    }
+    // The production range builder uses a scalar loop on builds without AVX2.
+#ifdef __AVX2__
+    constexpr auto production_kernel = "bitmap";
+#else
+    constexpr auto production_kernel = "scalar_fallback";
+#endif
+    for (const auto& scenario : non_null_range_scenarios()) {
+        const bool production = scenario.implementation == NonNullRangeImplementation::PRODUCTION;
+        const std::string name = "ParquetSelection/non_null_ranges/sel_" +
+                                 std::to_string(scenario.selectivity_percent) + "/" +
+                                 to_string(scenario.pattern) + "/" +
+                                 (production ? production_kernel : "scalar");
+        benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
+            if (production) {
+                run_non_null_ranges<true>(state, scenario.selectivity_percent, scenario.pattern);
+            } else {
+                run_non_null_ranges<false>(state, scenario.selectivity_percent, scenario.pattern);
+            }
         })->Unit(benchmark::kNanosecond);
     }
     return true;

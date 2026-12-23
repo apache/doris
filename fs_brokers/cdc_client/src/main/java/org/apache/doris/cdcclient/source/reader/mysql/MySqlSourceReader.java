@@ -274,7 +274,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         tryLoadTableSchemasFromRequest(baseReq);
         Map<String, Object> offsetMeta = baseReq.getMeta();
         if (offsetMeta == null || offsetMeta.isEmpty()) {
-            throw new RuntimeException("miss meta offset");
+            throw new RuntimeException("Offset metadata is missing.");
         }
 
         LOG.info("Job {} read split records with offset: {}", baseReq.getJobId(), offsetMeta);

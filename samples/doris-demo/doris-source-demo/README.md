@@ -1,6 +1,9 @@
 # Doris reads data through the Thrift interface
-## Scenes
-It is necessary to read a large amount of data, and spark/flink connectors use this method to read data.
+
+> **For Doris versions before 5.0 only.** This example uses the BE Thrift scanner,
+> which Doris 5.0 removed. For Doris 5.0 and later, use an ADBC client with
+> the Arrow Flight SQL driver.
+
 ## process
 ### 1. Query the corresponding queryPlan according to SQL
 Call api：/api/<db>/<table>/_query_plan

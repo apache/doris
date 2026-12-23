@@ -57,9 +57,6 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     DORIS_CHECK(!_closed);
     DORIS_CHECK(!_scanner_opened);
     if (_is_table_level_count_active()) {

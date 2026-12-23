@@ -17,6 +17,7 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -29,12 +30,16 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -46,10 +51,15 @@ import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
+import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
@@ -59,6 +69,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -74,6 +85,7 @@ import java.util.stream.Collectors;
 
 public class SchemaChangeHandlerTest extends TestWithFeService {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeHandlerTest.class);
+    private static final String DROP_INDEX_COOLED_POLICY = "sc_drop_index_cooled_policy";
     private int jobSize = 0;
 
     @Override
@@ -601,18 +613,13 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 "Table With changelog");
         expectException("ALTER TABLE test." + tableName + " ORDER BY (k1, v1)", "Table With changelog");
 
-        // 2) VARIANT not supported
+        // 2) VARIANT is supported
         String createVariant = "CREATE TABLE test.changelog_variant (k1 INT NOT NULL, v1 VARIANT) "
                 + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
                 + "'enable_unique_key_merge_on_write'='true',"
                 + "'changelog.enable'='true');";
-        try {
-            createTableWithChangelog(createVariant);
-            Assertions.fail("Expected exception for VARIANT column");
-        } catch (Exception e) {
-            Assertions.assertTrue(e.getMessage().toLowerCase().contains("variant"));
-        }
+        createTableWithChangelog(createVariant);
 
         String tableName2 = "changelog_add_variant";
         String create2 = "CREATE TABLE test." + tableName2 + " (k1 INT NOT NULL, v1 INT) "
@@ -621,7 +628,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "'enable_unique_key_merge_on_write'='true',"
                 + "'changelog.enable'='true');";
         createTableWithChangelog(create2);
-        expectException("ALTER TABLE test." + tableName2 + " ADD COLUMN v2 VARIANT", "VARIANT");
+        alterTable("ALTER TABLE test." + tableName2 + " ADD COLUMN v2 VARIANT", connectContext);
+        jobSize++;
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+        // a VARIANT in doc mode is supported too
+        alterTable("ALTER TABLE test." + tableName2 + " ADD COLUMN v3 VARIANT<PROPERTIES("
+                + "\"variant_enable_doc_mode\" = \"true\")>", connectContext);
+        jobSize++;
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+        createTableWithChangelog("CREATE TABLE test.changelog_doc_variant (k1 INT NOT NULL, "
+                + "v1 VARIANT<PROPERTIES(\"variant_enable_doc_mode\" = \"true\")>) "
+                + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
+                + "'enable_unique_key_merge_on_write'='true','changelog.enable'='true');");
+        // a VARIANT on a table with changelog can not enable nested group
+        Exception nestedGroupError = Assertions.assertThrows(Exception.class, () -> createTableWithChangelog(
+                "CREATE TABLE test.changelog_bad_variant (k1 INT NOT NULL, "
+                + "v1 VARIANT<PROPERTIES(\"variant_enable_nested_group\" = \"true\")>) "
+                + "UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','light_schema_change'='true',"
+                + "'enable_unique_key_merge_on_write'='true','changelog.enable'='true');"));
+        Assertions.assertTrue(nestedGroupError.getMessage().contains(
+                "nested group can't be created on table with changelog"), nestedGroupError.getMessage());
+        // ADD COLUMN rejects it too
+        expectException("ALTER TABLE test." + tableName2 + " ADD COLUMN v4 VARIANT<PROPERTIES("
+                + "\"variant_enable_nested_group\" = \"true\")>",
+                "can't add variant column with nested group on table with changelog");
 
         // 3) AUTO_INCREMENT not supported
         String createAutoinc = "CREATE TABLE test.changelog_autoinc (k1 BIGINT NOT NULL AUTO_INCREMENT, v1 INT) "
@@ -677,6 +709,110 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "changelog_replace_source PROPERTIES('swap' = 'true')";
         alterTable(alterStmt, connectContext);
         waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+    }
+
+    @Test
+    public void testReplaceTableRequiresAlterOnBothTables() throws Exception {
+        String tableDefinition = " (k1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')";
+        createTable("CREATE TABLE test.replace_priv_target" + tableDefinition);
+        createTable("CREATE TABLE test.replace_priv_source" + tableDefinition);
+        addUser("replace_priv_user", false);
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        long targetId = db.getTableOrDdlException("replace_priv_target").getId();
+        long sourceId = db.getTableOrDdlException("replace_priv_source").getId();
+        String sql = "ALTER TABLE test.replace_priv_target REPLACE WITH TABLE replace_priv_source";
+
+        UserIdentity admin = connectContext.getCurrentUserIdentity();
+        try {
+            useUser("replace_priv_user");
+            AnalysisException originalDenied = Assertions.assertThrows(AnalysisException.class,
+                    () -> alterTable(sql, connectContext));
+            Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, originalDenied.getMysqlErrorCode());
+            Assertions.assertTrue(originalDenied.getMessage().contains("'test: replace_priv_target'"));
+
+            connectContext.setCurrentUserIdentity(admin);
+            grantPriv("GRANT ALTER_PRIV ON test.replace_priv_target TO 'replace_priv_user'@'%'");
+            useUser("replace_priv_user");
+
+            AnalysisException unknownProperty = Assertions.assertThrows(AnalysisException.class,
+                    () -> alterTable(sql + " PROPERTIES('unknown' = 'true')", connectContext));
+            Assertions.assertTrue(unknownProperty.getMessage().contains("Unknown properties: [unknown]"));
+
+            for (String options : List.of("", " PROPERTIES('swap' = 'false') FORCE")) {
+                String statement = sql + options;
+                AlterTableCommand command = (AlterTableCommand) new NereidsParser().parseSingle(statement);
+                ReplaceTableOp op = (ReplaceTableOp) command.getOps().get(0);
+                StmtExecutor executor = new StmtExecutor(connectContext, statement);
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    connectContext.setStatementContext(new StatementContext());
+                    AnalysisException denied = Assertions.assertThrows(AnalysisException.class,
+                            () -> command.run(connectContext, executor));
+                    Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, denied.getMysqlErrorCode());
+                    Assertions.assertTrue(denied.getMessage().contains("'test: replace_priv_source'"));
+                    Assertions.assertEquals(options.isEmpty(), op.isSwapTable());
+                }
+            }
+            Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_target").getId());
+            Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_source").getId());
+
+            connectContext.setCurrentUserIdentity(admin);
+            grantPriv("GRANT ALTER_PRIV ON test.replace_priv_source TO 'replace_priv_user'@'%'");
+            useUser("replace_priv_user");
+            alterTable(sql, connectContext);
+            Assertions.assertEquals(sourceId, db.getTableOrDdlException("replace_priv_target").getId());
+            Assertions.assertEquals(targetId, db.getTableOrDdlException("replace_priv_source").getId());
+        } finally {
+            connectContext.setCurrentUserIdentity(admin);
+            connectContext.getState().reset();
+        }
+    }
+
+    @Test
+    public void testReplaceTableRejectsStaleBindings() throws Exception {
+        String definition = " (k1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1')";
+        createTable("CREATE TABLE test.binding_original" + definition);
+        createTable("CREATE TABLE test.binding_replacement" + definition);
+        Env env = Env.getCurrentEnv();
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+        Table original = db.getTableOrDdlException("binding_original");
+        Table replacement = db.getTableOrDdlException("binding_replacement");
+        ReplaceTableBinding originalBinding = new ReplaceTableBinding(original, "binding_original", "binding_original");
+        ReplaceTableBinding replacementBinding = new ReplaceTableBinding(
+                replacement, "binding_replacement", "binding_replacement");
+        ReplaceTableBinding staleOriginal = new ReplaceTableBinding(original, "binding_original", "stale_original");
+        ReplaceTableBinding staleReplacement = new ReplaceTableBinding(
+                replacement, "binding_original", "binding_replacement");
+        AlterTableCommand command = (AlterTableCommand) new NereidsParser().parseSingle(
+                "ALTER TABLE internal.test.binding_original REPLACE WITH TABLE binding_replacement");
+        command.getOps().get(0).validate(connectContext);
+
+        for (ReplaceTableBindings bindings : List.of(
+                new ReplaceTableBindings(db, "test", "test", staleOriginal, replacementBinding),
+                new ReplaceTableBindings(db, "test", "test", originalBinding, staleReplacement))) {
+            assertReplaceTableRejectedWithoutChanges(db, original, replacement,
+                    "Table bindings changed before REPLACE TABLE", () -> env.alterTable(command, bindings));
+        }
+    }
+
+    private void assertReplaceTableRejectedWithoutChanges(Database db, Table original, Table replacement,
+            String expectedMessage, Executable action) {
+        String originalName = original.getName();
+        String replacementName = replacement.getName();
+        try (MockedConstruction<ReplaceTableOperationLog> operationLog =
+                Mockito.mockConstruction(ReplaceTableOperationLog.class)) {
+            DdlException error = Assertions.assertThrows(DdlException.class, action);
+            Assertions.assertTrue(error.getMessage().contains(expectedMessage), error.getMessage());
+            Assertions.assertTrue(operationLog.constructed().isEmpty());
+        }
+        Assertions.assertSame(original, db.getTableNullable(originalName));
+        Assertions.assertSame(replacement, db.getTableNullable(replacementName));
+        Assertions.assertEquals(originalName, original.getName());
+        Assertions.assertEquals(replacementName, replacement.getName());
+        Assertions.assertFalse(db.isWriteLockHeldByCurrentThread());
+        Assertions.assertFalse(original.isWriteLockHeldByCurrentThread());
+        Assertions.assertFalse(replacement.isWriteLockHeldByCurrentThread());
     }
 
     // In this test we should cover this following cases:
@@ -1641,6 +1777,309 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
         Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
                 tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsPartitionThatMayHoldRemoteData() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            createDropIndexCooledPolicy();
+            String tableName = "sc_drop_index_cooled";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\") (\"storage_policy\" = \"sc_drop_index_cooled_policy\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"), PARTITION p3 VALUES LESS THAN (\"30\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+
+            // p1 has a storage policy, so its rowsets can move to remote storage at any time. p2 has no policy but
+            // reports remote data, as a partition does whose policy was cancelled after some data cooled.
+            Assertions.assertEquals("sc_drop_index_cooled_policy",
+                    tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p1").getId()).getStoragePolicy());
+            Partition p2 = tbl.getPartition("p2");
+            Assertions.assertEquals("", tbl.getPartitionInfo().getDataProperty(p2.getId()).getStoragePolicy());
+            Tablet p2Tablet = p2.getBaseIndex().getTablets().get(0);
+            Replica p2Replica = p2Tablet.getReplicas().get(0);
+            p2Tablet.setCooldownConf(p2Replica.getId(), 1L);
+            p2Replica.setRemoteDataSize(1024L);
+            Assertions.assertEquals(1024L, p2.getRemoteDataSize());
+
+            int indexChangeJobCount = handler.getIndexChangeJobs().size();
+            String[][] partitionsAndError = {
+                    {"p1", "partition p1 because it has a storage policy or data in remote storage"},
+                    {"p2", "partition p2 because it has a storage policy or data in remote storage"},
+                    {"p3, p1", "partition p1 because it has a storage policy or data in remote storage"}};
+            for (String[] pe : partitionsAndError) {
+                String sql = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (" + pe[0] + ")";
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains("DROP INDEX ON PARTITION is not supported for " + pe[1]),
+                        e.getMessage());
+            }
+            Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+            // A partition that can only hold local data still gets its partition scoped drop job.
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p3)", connectContext);
+            Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
+            Assertions.assertEquals(Lists.newArrayList("idx_v1"),
+                    tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsPartitionGettingTablePolicy() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            createDropIndexCooledPolicy();
+            String tableName = "sc_drop_index_table_policy";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                    + " 'storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "');");
+            // An empty storage policy leaves the new partition's data property empty, but its tablets still get
+            // the table's policy.
+            alterTable("ALTER TABLE test." + tableName + " ADD PARTITION p2 VALUES LESS THAN (\"20\")"
+                    + " DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('storage_policy' = '')", connectContext);
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            Assertions.assertEquals("",
+                    tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p2").getId()).getStoragePolicy());
+
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+            int indexChangeJobCount = handler.getIndexChangeJobs().size();
+            String sql = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p2)";
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("DROP INDEX ON PARTITION is not supported for partition p2"
+                    + " because it has a storage policy or data in remote storage"), e.getMessage());
+            Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testStoragePolicyRejectedWhileDropIndexOnPartitionIsUnfinished() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Do not send the tablet meta updates to the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_pending_policy";
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        long txnId = -1;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\"), PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            // A load that began before the drop keeps its job waiting.
+            txnId = beginLoad(db, tbl);
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(1, jobs.size());
+            IndexChangeJob job = jobs.get(0);
+            job.run();
+            Assertions.assertEquals(IndexChangeJob.JobState.WAITING_TXN, job.getJobState());
+
+            String setPolicy = " SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            for (String sql : Lists.newArrayList(
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (p1)" + setPolicy,
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (*)" + setPolicy,
+                    "ALTER TABLE test." + tableName + setPolicy)) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext), sql);
+                Assertions.assertTrue(e.getMessage().contains("partition p1 of table " + tableName
+                        + " has an unfinished DROP INDEX ... PARTITION job"), e.getMessage());
+            }
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p1"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", tbl.getStoragePolicy());
+
+            // A partition without such a job can get a storage policy, and so can p1 once its job is done.
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p2)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            job.cancel("test");
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p1)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p1"));
+        } finally {
+            if (txnId >= 0) {
+                Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testStoragePolicyRejectedAfterRenamingPartitionWithRunningDropIndexJob() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Keep the index tasks and tablet meta updates out of the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_renamed_policy";
+        IndexChangeJob job = null;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\"), PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(1, jobs.size());
+            job = jobs.get(0);
+            job.run();
+            Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState());
+
+            // Renaming the partition updates the table catalog while the job keeps its creation-time partitionName.
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p_new", connectContext);
+            Assertions.assertEquals("p1", job.getPartitionName());
+            Assertions.assertNull(tbl.getPartition("p1"));
+            Assertions.assertNotNull(tbl.getPartition("p_new"));
+
+            String setPolicy = " SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            for (String sql : Lists.newArrayList(
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy,
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (*)" + setPolicy,
+                    "ALTER TABLE test." + tableName + setPolicy)) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext), sql);
+                Assertions.assertTrue(e.getMessage().contains("partition p_new of table " + tableName
+                        + " has an unfinished DROP INDEX ... PARTITION job"), e.getMessage());
+            }
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p_new"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", tbl.getStoragePolicy());
+
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p2)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            job.cancel("test");
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p_new"));
+        } finally {
+            if (job != null && !job.isDone()) {
+                job.cancel("test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionJobCancelledIfPartitionMayHoldRemoteDataWhenItStarts() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Keep the index tasks out of the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_recheck";
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        long txnId = -1;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING, v2 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED, INDEX idx_v2 (v2) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"), PARTITION p3 VALUES LESS THAN (\"30\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            txnId = beginLoad(db, tbl);
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1, p2, p3)", connectContext);
+
+            // While the jobs wait for the load, p1 gets a storage policy that reached the BE before the drop
+            // checked it, and p2 reports data that cooled before its policy was cancelled.
+            tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p1").getId())
+                    .setStoragePolicy(DROP_INDEX_COOLED_POLICY);
+            Tablet p2Tablet = tbl.getPartition("p2").getBaseIndex().getTablets().get(0);
+            Replica p2Replica = p2Tablet.getReplicas().get(0);
+            p2Tablet.setCooldownConf(p2Replica.getId(), 1L);
+            p2Replica.setRemoteDataSize(1024L);
+            // A table wide drop removes idx_v2 from the schema, so its jobs run wherever the data is.
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v2", connectContext);
+            // The light index change records a schema change job, which the other tests count.
+            jobSize++;
+            Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "let the jobs start");
+            txnId = -1;
+
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(6, jobs.size());
+            for (IndexChangeJob job : jobs) {
+                job.run();
+                String indexName = ((List<Index>) Deencapsulation.getField(job, "alterInvertedIndexes")).get(0)
+                        .getIndexName();
+                String partitionName = job.getPartitionName();
+                String errMsg = Deencapsulation.getField(job, "errMsg");
+                if (indexName.equals("idx_v1") && !partitionName.equals("p3")) {
+                    Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, job.getJobState(), partitionName);
+                    Assertions.assertTrue(errMsg.contains("DROP INDEX ON PARTITION is not supported for partition "
+                            + partitionName + " because it has a storage policy or data in remote storage"), errMsg);
+                } else {
+                    Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState(),
+                            indexName + " " + partitionName + " " + errMsg);
+                }
+            }
+        } finally {
+            if (txnId >= 0) {
+                Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    private void createDropIndexCooledPolicy() throws Exception {
+        executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_drop_index_cooled_resource\" PROPERTIES("
+                + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+        executeSql("CREATE STORAGE POLICY IF NOT EXISTS " + DROP_INDEX_COOLED_POLICY + " PROPERTIES("
+                + "\"storage_resource\"=\"sc_drop_index_cooled_resource\","
+                + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+    }
+
+    private static long beginLoad(Database db, OlapTable tbl) throws Exception {
+        return Env.getCurrentGlobalTransactionMgr().beginTransaction(db.getId(), Lists.newArrayList(tbl.getId()),
+                "sc_drop_index_load_" + System.nanoTime(),
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localfe",
+                        System.currentTimeMillis()),
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+    }
+
+    private static List<IndexChangeJob> getIndexChangeJobs(OlapTable tbl) {
+        return Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId()).collect(Collectors.toList());
+    }
+
+    private static String getPartitionStoragePolicy(OlapTable tbl, String partitionName) {
+        return tbl.getPartitionInfo().getDataProperty(tbl.getPartition(partitionName).getId()).getStoragePolicy();
     }
 
     @Test

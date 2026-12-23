@@ -21,7 +21,7 @@
 #include <optional>
 #include <vector>
 
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "runtime/runtime_profile.h"
 
 namespace arrow {
@@ -63,6 +63,7 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _next_batch();
     Status _open_next_stream();

@@ -37,6 +37,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
@@ -104,6 +105,7 @@ import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.StrictMetricsEvaluator;
+import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -112,6 +114,7 @@ import org.apache.iceberg.view.BaseView;
 import org.apache.iceberg.view.SQLViewRepresentation;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewMetadata;
+import org.apache.iceberg.view.ViewRepresentation;
 import org.apache.iceberg.view.ViewVersion;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -430,14 +433,19 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 // uses Doris as the preference; Iceberg falls back to the first SQL if it has no match.
                 String preferredDialect = engineName == null || engineName.isEmpty()
                         ? "doris" : engineName.toLowerCase(Locale.ROOT);
-                SQLViewRepresentation sqlViewRepresentation = icebergView.sqlFor(preferredDialect);
+                SQLViewRepresentation sqlViewRepresentation = selectViewSql(viewVersion, preferredDialect);
                 if (sqlViewRepresentation == null) {
                     throw new DorisConnectorException(String.format(
                             "Cannot get SQL representation for Iceberg view '%s.%s'", dbName, viewName));
                 }
                 String dialect = sqlViewRepresentation.dialect().toLowerCase(Locale.ROOT);
-                List<ConnectorColumn> columns = parseSchema(icebergView.schema());
-                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns);
+                Schema schema = icebergView.schemas().get(viewVersion.schemaId());
+                if (schema == null) {
+                    throw new DorisConnectorException("Cannot get schema for view '" + dbName + "." + viewName + "'");
+                }
+                List<ConnectorColumn> columns = parseSchema(schema);
+                return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns,
+                        savedViewDatabase(viewVersion));
             });
         } catch (Exception e) {
             if (ExceptionUtils.getThrowableList(e).stream().anyMatch(NoSuchViewException.class::isInstance)) {
@@ -445,6 +453,36 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             }
             throw new RuntimeException("Failed to load view definition, error message is: " + e.getMessage(), e);
         }
+    }
+
+    private String savedViewDatabase(ViewVersion version) {
+        String savedCatalog = version.defaultCatalog();
+        if (savedCatalog != null && !savedCatalog.equals(context.getCatalogName())) {
+            return null;
+        }
+        List<String> levels = Arrays.asList(version.defaultNamespace().levels());
+        int dbLevels = levels.size() - (catalogProps.getExternalCatalogName().isPresent() ? 1 : 0);
+        if (dbLevels <= 0) {
+            return "";
+        }
+        // A literal dot, whitespace or a different catalog root must not redirect the lookup.
+        String database = String.join(".", levels.subList(0, dbLevels));
+        return levels.equals(catalogOps.viewNamespace(database)) ? database : "";
+    }
+
+    private static SQLViewRepresentation selectViewSql(ViewVersion version, String preferredDialect) {
+        SQLViewRepresentation firstSql = null;
+        for (ViewRepresentation representation : version.representations()) {
+            if (representation instanceof SQLViewRepresentation sql) {
+                if (sql.dialect().equalsIgnoreCase(preferredDialect)) {
+                    return sql;
+                }
+                if (firstSql == null) {
+                    firstSql = sql;
+                }
+            }
+        }
+        return firstSql;
     }
 
     @Override
@@ -593,6 +631,50 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         } catch (Exception e) {
             throw new DorisConnectorException("Failed to drop Iceberg view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Writes Doris SQL into an Iceberg view for ALTER VIEW ... ADD/MODIFY DIALECT ({@link IcebergViewDialectWriter}).
+     * Only an HMS catalog in dialect mode writes, and the engine calls this only for one, which declares
+     * SUPPORTS_VIEW_DIALECT_WRITE. The check stays here too, because the commit is what protects a REST view from an
+     * overwrite: its commit asserts only the view's UUID, so a statement that reached a REST catalog would replace a
+     * version another engine committed meanwhile.
+     *
+     * <p>The write also requires Iceberg's metastore lock. With {@code iceberg.engine.hive.lock-enabled=false},
+     * Iceberg leaves the comparison of the metadata location to the metastore: Hive 3 ignores it, so a version another
+     * engine committed meanwhile is overwritten, and when a metastore that compares it (HIVE-26882) loses its reply
+     * to the update and the client sends the update again, the metastore refuses the second attempt and Iceberg
+     * 1.12.0's view commit treats that as a lost race and deletes the metadata file that the first attempt made
+     * current, so no engine can read the view (apache/iceberg#17074; the fix, apache/iceberg#18692, is in no
+     * release yet).</p>
+     */
+    @Override
+    public void alterViewDialect(ConnectorSession session, String dbName, String viewName,
+            ConnectorViewDialectChange change) {
+        String name = dbName + "." + viewName;
+        if (!catalogProps.viewDialectWritesEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires an Iceberg catalog with "
+                    + "iceberg.catalog.type=hms and iceberg.view.dialect-mode=true");
+        }
+        if (!catalogOps.hmsLockEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires Iceberg's metastore "
+                    + "lock, which the catalog's Hive configuration disables with "
+                    + ConfigProperties.LOCK_HIVE_ENABLED + "=false");
+        }
+        try {
+            executeAuthenticated(() -> {
+                IcebergViewDialectWriter.write(catalogOps.loadView(dbName, viewName), name, change);
+                return null;
+            });
+        } catch (DorisConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            if (ExceptionUtils.indexOfType(e, NoSuchViewException.class) >= 0) {
+                throw new DorisConnectorException("View " + name + " changed after the query was validated: it is no "
+                        + "longer an Iceberg view. Run the statement again", e);
+            }
+            throw new DorisConnectorException("Failed to change Iceberg view " + name + ": " + e.getMessage(), e);
         }
     }
 

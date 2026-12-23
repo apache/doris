@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # These drive download-thirdparty.sh against stubbed downloads, so they
       # need none of the toolchain the build jobs spend an hour preparing and
@@ -97,7 +97,7 @@ jobs:
       DOTNET_NOLOGO: '1'
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # ccache-action is vendored as a submodule and the plain checkout above does not
       # fetch it. Initialise only this one; `submodules: recursive` would also clone
@@ -194,7 +194,7 @@ jobs:
       DOTNET_NOLOGO: '1'
     steps:
       - name: Checkout ${{ github.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # ccache-action is vendored as a submodule and the plain checkout above does not
       # fetch it. Initialise only this one; `submodules: recursive` would also clone

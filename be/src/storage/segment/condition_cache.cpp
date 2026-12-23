@@ -17,9 +17,47 @@
 
 #include "storage/segment/condition_cache.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "util/defer_op.h"
+
+namespace doris {
+std::shared_ptr<FineFilter> FineFilter::create(int64_t base, size_t count,
+                                               const std::shared_ptr<MemTrackerLimiter>& tracker) {
+    constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / BYTE_ROWS;
+    if (!tracker || count == 0 || count > (128 * 1024) / width) {
+        return {};
+    }
+    auto f = std::make_shared<FineFilter>();
+    f->first_byte = base * static_cast<int64_t>(width);
+    f->bytes = count * width;
+    if (!tracker->try_consume(f->bytes)) {
+        return {};
+    }
+    f->tracker = tracker;
+    f->keep.reset(new (std::nothrow) uint8_t[f->bytes]);
+    if (!f->keep) {
+        return {};
+    }
+    memset(f->keep.get(), 0xff, f->bytes);
+    return f;
+}
+
+bool FineFilter::adds_pruning(const std::vector<bool>& coarse, int64_t base) const {
+    // The two bitmaps can start at different file granules after pruning.
+    constexpr int64_t width = ConditionCacheContext::GRANULE_SIZE / BYTE_ROWS;
+    int64_t index = first_byte / width - base;
+    for (size_t pos = 0; pos < bytes; pos += width, ++index) {
+        if (index >= 0 && std::cmp_less(index, coarse.size()) && coarse[index] &&
+            std::any_of(keep.get() + pos, keep.get() + pos + width,
+                        [](uint8_t b) { return b != 0xff; })) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace doris
 
 namespace doris::segment_v2 {
 
@@ -39,7 +77,7 @@ bool ConditionCache::lookup(const KeyType& key, ConditionCacheHandle* handle) {
 
 template <typename KeyType>
 void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool>> result,
-                            int64_t base_granule) {
+                            int64_t base_granule, std::shared_ptr<FineFilter> fine) {
     auto encoded_key = key.encode();
     if (encoded_key.empty()) {
         return;
@@ -48,10 +86,21 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
             std::make_unique<ConditionCache::CacheValue>();
     cache_value_ptr->filter_result = result;
     cache_value_ptr->base_granule = base_granule;
+    size_t charge = result->capacity();
+    // Keep the capacity stable through insertion. During a resize, fall back
+    // to the coarse entry without waiting for the optional hint.
+    std::shared_lock guard(_resize_guard, std::defer_lock);
+    if (fine && fine->adds_pruning(*result, base_granule) && guard.try_lock() &&
+        charge + encoded_key.size() + sizeof(LRUHandle) + fine->bytes <=
+                get_capacity() / _shards / 4) {
+        charge += fine->bytes;
+        fine->transfer_to(_mem_tracker);
+        cache_value_ptr->fine = std::move(fine);
+    }
 
-    ConditionCacheHandle(this, LRUCachePolicy::insert(encoded_key, (void*)cache_value_ptr.release(),
-                                                      result->capacity(), result->capacity(),
-                                                      CachePriority::NORMAL));
+    ConditionCacheHandle(this,
+                         LRUCachePolicy::insert(encoded_key, cache_value_ptr.release(), charge,
+                                                result->capacity(), CachePriority::NORMAL));
 }
 
 // Explicit template instantiations
@@ -60,10 +109,10 @@ template bool ConditionCache::lookup<ConditionCache::CacheKey>(const CacheKey& k
 template bool ConditionCache::lookup<ConditionCache::ExternalCacheKey>(
         const ExternalCacheKey& key, ConditionCacheHandle* handle);
 template void ConditionCache::insert<ConditionCache::CacheKey>(
-        const CacheKey& key, std::shared_ptr<std::vector<bool>> filter_result,
-        int64_t base_granule);
+        const CacheKey& key, std::shared_ptr<std::vector<bool>> filter_result, int64_t base_granule,
+        std::shared_ptr<FineFilter> fine);
 template void ConditionCache::insert<ConditionCache::ExternalCacheKey>(
         const ExternalCacheKey& key, std::shared_ptr<std::vector<bool>> filter_result,
-        int64_t base_granule);
+        int64_t base_granule, std::shared_ptr<FineFilter> fine);
 
 } // namespace doris::segment_v2
