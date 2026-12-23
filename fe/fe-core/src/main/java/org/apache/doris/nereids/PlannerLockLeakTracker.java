@@ -25,26 +25,26 @@ import org.apache.logging.log4j.Logger;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Reports abandoned planner locks without retaining the statement's plan graph. */
-final class PlannerLockLeakTracker extends FinalizablePhantomReference<StatementContext> {
+/** Reports abandoned planner resources without retaining the statement's plan graph. */
+final class PlannerLockLeakTracker extends FinalizablePhantomReference<PlannerResourceGuard> {
     private static final Logger LOG = LogManager.getLogger(PlannerLockLeakTracker.class);
     private static final Set<PlannerLockLeakTracker> PENDING = ConcurrentHashMap.newKeySet();
     private static final FinalizableReferenceQueue QUEUE = new FinalizableReferenceQueue();
 
-    private final String table;
+    private final String resourceName;
     private final String ownerThread;
     private final String queryId;
 
-    private PlannerLockLeakTracker(StatementContext owner, String table, String queryId) {
+    private PlannerLockLeakTracker(PlannerResourceGuard owner, String resourceName, String queryId) {
         super(owner, QUEUE);
-        this.table = table;
+        this.resourceName = resourceName;
         this.ownerThread = Thread.currentThread().getName();
         this.queryId = queryId;
     }
 
-    static PlannerLockLeakTracker register(StatementContext owner, String table, String queryId) {
-        PlannerLockLeakTracker reference = new PlannerLockLeakTracker(owner, table, queryId);
-        // Keep the phantom reference itself alive until the lock scope is released or reported.
+    static PlannerLockLeakTracker register(PlannerResourceGuard owner, String resourceName, String queryId) {
+        PlannerLockLeakTracker reference = new PlannerLockLeakTracker(owner, resourceName, queryId);
+        // Keep the phantom reference itself alive until the resource scope is released or reported.
         PENDING.add(reference);
         return reference;
     }
@@ -59,7 +59,7 @@ final class PlannerLockLeakTracker extends FinalizablePhantomReference<Statement
         if (PENDING.remove(this)) {
             // Table read locks must be released on the owning thread.
             LOG.error("Resources leak: planner lock scope abandoned for table {}, thread {}, query {}",
-                    table, ownerThread, queryId);
+                    resourceName, ownerThread, queryId);
         }
     }
 }

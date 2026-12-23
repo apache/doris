@@ -30,6 +30,7 @@ import org.mockito.Mockito;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class StatementContextPlannerLockTest {
     @Test
@@ -115,11 +116,42 @@ class StatementContextPlannerLockTest {
         }
     }
 
+    @Test
+    void guardRegistersAutomaticallyAndUnregistersAfterDraining() {
+        for (Field field : PlannerResourceGuard.class.getDeclaredFields()) {
+            Assertions.assertNotEquals(StatementContext.class, field.getType(),
+                    "PlannerResourceGuard must not retain StatementContext");
+        }
+
+        PlannerResourceGuard guard = new PlannerResourceGuard();
+        AtomicBoolean trackerStillPresentDuringClose = new AtomicBoolean(false);
+        AtomicBoolean firstClosed = new AtomicBoolean(false);
+        guard.add(() -> {
+            trackerStillPresentDuringClose.set(guard.getLeakTrackerForTest() != null);
+            firstClosed.set(true);
+        }, "internal.db.r1", "q1");
+        PlannerLockLeakTracker tracker = guard.getLeakTrackerForTest();
+        Assertions.assertNotNull(tracker);
+
+        guard.add(() -> {
+            throw new RuntimeException("boom");
+        }, "internal.db.r2", "q1");
+        Assertions.assertSame(tracker, guard.getLeakTrackerForTest());
+
+        RuntimeException failure = Assertions.assertThrows(RuntimeException.class, guard::releaseAll);
+        Assertions.assertEquals("boom", failure.getMessage());
+        Assertions.assertTrue(firstClosed.get());
+        Assertions.assertTrue(trackerStillPresentDuringClose.get());
+        Assertions.assertTrue(guard.isEmpty());
+        Assertions.assertNull(guard.getLeakTrackerForTest());
+    }
+
     private PlannerLockLeakTracker getTracker(StatementContext context) throws ReflectiveOperationException {
         // Control reference-queue delivery without relying on when GC runs.
-        Field field = StatementContext.class.getDeclaredField("plannerLockLeakTracker");
+        Field field = StatementContext.class.getDeclaredField("plannerResources");
         field.setAccessible(true);
-        return (PlannerLockLeakTracker) field.get(context);
+        PlannerResourceGuard guard = (PlannerResourceGuard) field.get(context);
+        return guard.getLeakTrackerForTest();
     }
 
     private TableIf addTable(StatementContext context, long tableId, String name, boolean acquired) {

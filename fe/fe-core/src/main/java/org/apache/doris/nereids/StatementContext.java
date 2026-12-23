@@ -112,7 +112,6 @@ import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
-import com.google.common.base.Throwables;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
@@ -140,7 +139,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
-import java.util.Stack;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -288,10 +286,8 @@ public class StatementContext implements Closeable {
     private Map<String, String> connectorSessionProperties;
     private SessionVariable connectorSessionPropertySource;
 
-    // table locks
-    private final Stack<CloseableResource> plannerResources = new Stack<>();
-    @GuardedBy("this")
-    private PlannerLockLeakTracker plannerLockLeakTracker;
+    // table locks and other planner-scoped resources
+    private final PlannerResourceGuard plannerResources = new PlannerResourceGuard();
 
     // Scan nodes that hold something on this frontend for the backend (a remote Doris scan's Flight
     // SQL session on the other frontend) and release it in ScanNode.stop(), which the coordinator
@@ -1824,6 +1820,7 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(tables.values());
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
+        String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
         while (!tableIfs.isEmpty()) {
             TableIf tableIf = tableIfs.poll();
             if (!tableIf.needReadLockWhenPlan()) {
@@ -1834,12 +1831,7 @@ public class StatementContext implements Closeable {
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
             readLockedTables.add(tableIf);
-            plannerResources.push(new CloseableResource(tableIf::readUnlock));
-            if (plannerLockLeakTracker == null) {
-                String queryId = connectContext == null ? "" : DebugUtil.printId(connectContext.queryId());
-                plannerLockLeakTracker = PlannerLockLeakTracker.register(
-                        this, tableIf.getNameWithFullQualifiers(), queryId);
-            }
+            plannerResources.add(tableIf::readUnlock, tableIf.getNameWithFullQualifiers(), queryId);
         }
         readLocksTaken = true;
     }
@@ -1848,27 +1840,13 @@ public class StatementContext implements Closeable {
     public synchronized void releasePlannerResources() {
         readLocksTaken = false;
         readLockedTables.clear();
-        if (plannerLockLeakTracker != null) {
-            plannerLockLeakTracker.unregister();
-            plannerLockLeakTracker = null;
-        }
-        Throwable throwable = null;
-        while (!plannerResources.isEmpty()) {
-            try {
-                plannerResources.pop().close();
-            } catch (Throwable t) {
-                if (throwable == null) {
-                    throwable = t;
-                }
-            }
-        }
-        // NereidsPlanner.planWithLock runs this once its plan is translated and the scans are finalized, so what
-        // connectors kept only for planning, such as the ranges identical scans share, can go, also when a resource
-        // failed to close.
-        endConnectorPlanning();
-        if (throwable != null) {
-            Throwables.throwIfInstanceOf(throwable, RuntimeException.class);
-            throw new IllegalStateException("Release resource failed", throwable);
+        try {
+            plannerResources.releaseAll();
+        } finally {
+            // NereidsPlanner.planWithLock runs this once its plan is translated and the scans are finalized, so what
+            // connectors kept only for planning, such as the ranges identical scans share, can go, also when a resource
+            // failed to close.
+            endConnectorPlanning();
         }
     }
 
@@ -2450,29 +2428,6 @@ public class StatementContext implements Closeable {
             }
         }
         return false;
-    }
-
-    private static class CloseableResource implements Closeable {
-        private final Closeable resource;
-
-        private boolean closed;
-
-        public CloseableResource(Closeable resource) {
-            this.resource = resource;
-        }
-
-        @Override
-        public void close() {
-            if (!closed) {
-                try {
-                    resource.close();
-                } catch (Throwable t) {
-                    Throwables.throwIfInstanceOf(t, RuntimeException.class);
-                    throw new IllegalStateException("Close resource failed: " + t.getMessage(), t);
-                }
-                closed = true;
-            }
-        }
     }
 
     public void addKeySlot(SlotReference slot) {
