@@ -838,14 +838,25 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         size_t max_retained_bytes) {
     const size_t retained_bytes = retained_batch_scratch_bytes();
     const size_t active_bytes = active_batch_scratch_bytes();
-    if (retained_bytes <= max_retained_bytes || active_bytes > max_retained_bytes) {
-        _oversized_scratch_idle_batches = 0;
-        return;
-    }
     // An adaptive probe or one repeated outlier must not pin memory forever, but immediately
     // dropping a large steady-state buffer makes every following batch allocate it again. Require
     // three ordinary batches before treating an oversized capacity as idle.
     constexpr uint8_t OVERSIZED_SCRATCH_IDLE_BATCHES = 3;
+    // Both ordinary and dictionary-assisted idle observations age the same oversized page buffer.
+    // Keep the aggregate scratch counter independent so busy dictionary scratch is not released.
+    if (_chunk_reader != nullptr &&
+        _chunk_reader->can_age_decompression_scratch(active_bytes, max_retained_bytes)) {
+        if (++_oversized_decompression_idle_batches >= OVERSIZED_SCRATCH_IDLE_BATCHES) {
+            _oversized_decompression_idle_batches = 0;
+            _chunk_reader->release_decompression_scratch(max_retained_bytes);
+        }
+    } else {
+        _oversized_decompression_idle_batches = 0;
+    }
+    if (retained_bytes <= max_retained_bytes || active_bytes > max_retained_bytes) {
+        _oversized_scratch_idle_batches = 0;
+        return;
+    }
     if (++_oversized_scratch_idle_batches < OVERSIZED_SCRATCH_IDLE_BATCHES) {
         return;
     }

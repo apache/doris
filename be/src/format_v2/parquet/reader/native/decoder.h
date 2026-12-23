@@ -332,7 +332,9 @@ protected:
         // one NULL. The old IDs are dead, so avoid relocating them during growth.
         if (batch > _skip_indices.capacity() && batch <= MAX_SPARSE_BATCH_VALUES) {
             _skip_indices.clear();
-            _skip_indices.reserve(std::bit_ceil(batch));
+            // A fresh one-window request only needs its actual batch size. On subsequent
+            // growth, round up explicitly to keep the 8191 -> 8192 transition bounded.
+            _skip_indices.reserve(_skip_indices.capacity() == 0 ? batch : std::bit_ceil(batch));
         }
         _skip_indices.resize(batch);
         // Gather once per fragment: even a small dictionary can expand to a large STRING

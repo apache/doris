@@ -2749,6 +2749,254 @@ TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryBoundsRetainedScratch) {
     EXPECT_EQ(charged(), before);
 }
 
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryReservesActualInitialBatch) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+
+    constexpr size_t count = 4097;
+    auto payload = make_sparse_dictionary_ids(count, false);
+    Slice data(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&data).ok());
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    for (size_t row = 1; row < count; row += 16) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        ++selection.selected_values;
+    }
+    CaptureDictionaryConsumer consumer;
+    ASSERT_TRUE(decoder.decode_selected_dictionary_values(selection, consumer).ok());
+    EXPECT_EQ(consumer.consume_calls, 1);
+    EXPECT_EQ(consumer.indices, std::vector<uint32_t>(selection.selected_values, 1));
+    EXPECT_LE(decoder.retained_scratch_bytes(), count * sizeof(uint32_t));
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryAccountsForLiveCompactIndices) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+    constexpr size_t count = 8193;
+    auto payload = make_sparse_dictionary_ids(count, false);
+    Slice data(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&data).ok());
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    for (size_t row = 1; row < count; row += 8) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        ++selection.selected_values;
+    }
+    class AccountingConsumer final : public ParquetDictionaryValueConsumer {
+    public:
+        explicit AccountingConsumer(MemTrackerLimiter* tracker) : tracker(tracker) {}
+        Status consume_indices(const uint32_t* indices, size_t count) override {
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            live_bytes = tracker->consumption();
+            ++calls;
+            EXPECT_TRUE(std::all_of(indices, indices + count, [](uint32_t id) { return id == 1; }));
+            return Status::OK();
+        }
+        MemTrackerLimiter* tracker;
+        int64_t live_bytes = 0;
+        size_t calls = 0;
+    };
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "compact-ids");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto charged = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    const auto before = charged();
+    AccountingConsumer consumer(tracker.get());
+    ASSERT_TRUE(decoder.decode_selected_dictionary_values(selection, consumer).ok());
+    EXPECT_EQ(consumer.calls, 1);
+    EXPECT_EQ(consumer.live_bytes - before, (8192 + selection.selected_values) * sizeof(uint32_t));
+    EXPECT_EQ(charged() - before, decoder.retained_scratch_bytes());
+    decoder.release_scratch(0);
+    EXPECT_EQ(charged(), before);
+}
+
+TEST(ParquetV2NativeDecoderTest, FragmentedDictionaryPredicateUsesBoundedPhysicalWindows) {
+    constexpr size_t rows = 16384;
+    tparquet::ColumnChunk chunk;
+    auto file = make_test_dictionary_chunk({make_sparse_dictionary_ids(rows + 1, false)}, rows + 1,
+                                           &chunk, {10, 20});
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    const auto ranges = RowRanges::create_single(0, rows + 1);
+    ScalarColumnReader<false, false> reader(ranges, rows + 1, chunk, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(reader.init(file, &field, file->size(), nullptr, {}, {}, true).ok());
+
+    std::vector<uint8_t> mask(rows, 0);
+    std::vector<int32_t> expected;
+    for (size_t row = 1; row < rows; row += 17) {
+        mask[row] = 1;
+        expected.push_back(cast_set<int32_t>(row % 2));
+    }
+    auto matched = ColumnInt32::create();
+    IColumn::Filter matches;
+    auto read = [&](std::span<const uint8_t> selection) {
+        reader.reset_filter_map_index();
+        FilterMap filter;
+        RETURN_IF_ERROR(filter.init(selection.data(), selection.size(), false));
+        size_t survivors = 0;
+        size_t read_rows = 0;
+        bool eof = false;
+        bool direct = false;
+        bool used = false;
+        RETURN_IF_ERROR(reader.read_dictionary_filter(
+                IColumn::Filter {1, 1}, filter, selection.size(), nullptr, nullptr, matched.get(),
+                &matches, &survivors, &read_rows, &eof, &direct, &used));
+        EXPECT_TRUE(used);
+        EXPECT_EQ(read_rows, selection.size());
+        return Status::OK();
+    };
+    ASSERT_TRUE(read(mask).ok());
+    ASSERT_EQ(matched->size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(matched->get_element(i), expected[i]);
+    }
+    EXPECT_EQ(reader._chunk_reader->dictionary_decoder()->retained_scratch_bytes(),
+              8192 * sizeof(uint32_t));
+    ASSERT_TRUE(read(std::array<uint8_t, 1> {1}).ok());
+    EXPECT_EQ(matched->get_element(expected.size()), 0);
+}
+
+void check_sparse_dictionary_decompression_aging(const std::array<bool, 3>& sparse_checks) {
+    constexpr size_t budget = 64UL << 10;
+    constexpr size_t large_rows = 20480;
+    constexpr size_t page_rows = 15360;
+    constexpr size_t batch_rows = 4096;
+    BlockCompressionCodec* codec = nullptr;
+    ASSERT_TRUE(get_block_compression_codec(tparquet::CompressionCodec::SNAPPY, &codec).ok());
+    auto compress_page = [&](tparquet::PageHeader header, const uint8_t* input, size_t size) {
+        faststring compressed;
+        DORIS_CHECK(codec->compress(Slice(input, size), &compressed).ok());
+        header.__set_compressed_page_size(cast_set<int32_t>(compressed.size()));
+        header.__set_uncompressed_page_size(cast_set<int32_t>(size));
+        return serialize_page(header, std::vector<uint8_t>(compressed.data(),
+                                                           compressed.data() + compressed.size()));
+    };
+    std::array<int32_t, 2> dictionary {10, 20};
+    tparquet::DictionaryPageHeader dict_page;
+    dict_page.__set_num_values(dictionary.size());
+    dict_page.__set_encoding(tparquet::Encoding::PLAIN);
+    tparquet::PageHeader dict_header;
+    dict_header.__set_type(tparquet::PageType::DICTIONARY_PAGE);
+    dict_header.__set_dictionary_page_header(dict_page);
+    auto bytes = compress_page(dict_header, reinterpret_cast<const uint8_t*>(dictionary.data()),
+                               sizeof(dictionary));
+    bytes.insert(bytes.begin(), 0);
+    const size_t data_offset = bytes.size();
+    auto append_page = [&](size_t rows) {
+        faststring encoded;
+        RleEncoder<uint32_t> encoder(&encoded, 32);
+        for (size_t row = 0; row < rows; ++row) {
+            encoder.Put(row % 2);
+        }
+        encoder.Flush();
+        std::vector<uint8_t> payload(encoded.size() + 1, 32);
+        memcpy(payload.data() + 1, encoded.data(), encoded.size());
+        if (rows == page_rows) {
+            EXPECT_LT(payload.size(), budget);
+            EXPECT_GT(payload.size() + batch_rows * sizeof(uint32_t), budget);
+        }
+        tparquet::DataPageHeader page;
+        page.__set_num_values(cast_set<int32_t>(rows));
+        page.__set_encoding(tparquet::Encoding::RLE_DICTIONARY);
+        page.__set_definition_level_encoding(tparquet::Encoding::RLE);
+        page.__set_repetition_level_encoding(tparquet::Encoding::RLE);
+        tparquet::PageHeader header;
+        header.__set_type(tparquet::PageType::DATA_PAGE);
+        header.__set_data_page_header(page);
+        auto serialized = compress_page(header, payload.data(), payload.size());
+        bytes.insert(bytes.end(), serialized.begin(), serialized.end());
+    };
+    append_page(large_rows);
+    append_page(page_rows);
+    append_page(page_rows);
+    const size_t total = large_rows + 2 * page_rows;
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.__set_type(tparquet::Type::INT32);
+    chunk.meta_data.__set_codec(tparquet::CompressionCodec::SNAPPY);
+    chunk.meta_data.__set_num_values(total);
+    chunk.meta_data.__set_total_compressed_size(bytes.size() - 1);
+    chunk.meta_data.__set_dictionary_page_offset(1);
+    chunk.meta_data.__set_data_page_offset(data_offset);
+    chunk.meta_data.__set_encodings(
+            {tparquet::Encoding::PLAIN, tparquet::Encoding::RLE_DICTIONARY});
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
+    const auto ranges = RowRanges::create_single(0, total);
+    ScalarColumnReader<false, false> reader(ranges, total, chunk, nullptr, nullptr, nullptr);
+    ASSERT_TRUE(reader.init(file, &field, file->size(), nullptr, {}, {}, true).ok());
+    auto* chunks = reader._chunk_reader.get();
+    ColumnPtr output = ColumnInt32::create();
+    auto read = [&](size_t count, const uint8_t* keep, bool none) {
+        reader.reset_filter_map_index();
+        FilterMap filter;
+        RETURN_IF_ERROR(filter.init(keep, count, none));
+        size_t rows = 0;
+        bool eof = false;
+        RETURN_IF_ERROR(reader.read_column_data(output, field.data_type, nullptr, filter, count,
+                                                &rows, &eof, false));
+        EXPECT_EQ(rows, count);
+        return Status::OK();
+    };
+    ASSERT_TRUE(read(1, nullptr, false).ok());
+    ASSERT_EQ(chunks->_decompress_buf_size, 2 * budget);
+    for (int check = 0; check < 3; ++check) {
+        reader.release_batch_scratch(budget);
+        EXPECT_FALSE(chunks->_decompress_release_pending);
+    }
+    ASSERT_TRUE(read(large_rows - 1, nullptr, true).ok());
+    std::array<uint8_t, batch_rows> mask {};
+    for (size_t row = 127; row < batch_rows; row += 128) {
+        mask[row] = 1;
+    }
+    std::array<uint8_t, batch_rows> one_survivor {};
+    one_survivor.back() = 1;
+    size_t kept = 0;
+    for (size_t check = 0; check < sparse_checks.size(); ++check) {
+        const bool sparse = sparse_checks[check];
+        ASSERT_TRUE(read(batch_rows, sparse ? mask.data() : one_survivor.data(), false).ok());
+        EXPECT_EQ(chunks->dictionary_decoder()->active_scratch_bytes(),
+                  sparse ? batch_rows * sizeof(uint32_t) : 0);
+        kept += sparse ? batch_rows / 128 : 1;
+        reader.release_batch_scratch(budget);
+        EXPECT_EQ(chunks->_decompress_release_pending, check == sparse_checks.size() - 1);
+        EXPECT_EQ(chunks->_decompress_buf_size, 2 * budget);
+    }
+    ASSERT_TRUE(read(page_rows - 3 * batch_rows, nullptr, true).ok());
+    EXPECT_EQ(chunks->_decompress_buf_size, 0);
+    ASSERT_TRUE(read(1, nullptr, false).ok());
+    EXPECT_EQ(chunks->_decompress_buf_size, budget);
+    const auto& values = assert_cast<const ColumnInt32&>(*output);
+    ASSERT_EQ(values.size(), 2 + kept);
+    EXPECT_EQ(values.get_element(0), 10);
+    EXPECT_EQ(values.get_element(values.size() - 1), 10);
+    for (size_t i = 1; i + 1 < values.size(); ++i) {
+        EXPECT_EQ(values.get_element(i), 20);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseDictionaryAllowsOversizedDecompressionBufferToAge) {
+    check_sparse_dictionary_decompression_aging({true, true, true});
+}
+
+TEST(ParquetV2NativeDecoderTest, MixedDictionaryBatchesAgeOversizedDecompressionBuffer) {
+    for (bool sparse_first : {false, true}) {
+        SCOPED_TRACE(sparse_first);
+        check_sparse_dictionary_decompression_aging({sparse_first, !sparse_first, sparse_first});
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, NullableDictionaryChecksLaterWindowBeforeCommittingRows) {
     constexpr size_t rows = 32768;
     faststring levels;
