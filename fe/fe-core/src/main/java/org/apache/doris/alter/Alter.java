@@ -911,6 +911,7 @@ public class Alter {
                 Env.getCurrentRecycleBin().recycleTable(db.getId(), origTable, isReplay, isForce, 0);
             }
             Env.getCurrentEnv().getAnalysisManager().removeTableStats(origTable.getId());
+            Env.getCurrentEnv().getDynamicPartitionScheduler().removeRuntimeInfo(origTable.getId());
             if (origTable instanceof MTMV) {
                 Env.getCurrentEnv().getMtmvService().dropJob((MTMV) origTable, isReplay);
             }
