@@ -86,6 +86,7 @@
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
+#include "format_v2/table/iceberg_initial_default.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/ExternalTableSchema_types.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -4872,21 +4873,20 @@ TEST(IcebergV2ReaderTest, MissingNestedEqualityKeyOpensStructTraversal) {
     reader._iceberg_params.emplace().__set_original_file_path("nested-key.parquet");
     const auto key_type = make_nullable(std::make_shared<DataTypeInt64>());
     // Compare an INT default with a BIGINT tombstone below two nullable structs.
-    doris::format::iceberg::IcebergTableReader::EqualityDeleteFilter filter;
-    filter.field_ids = {4};
-    filter.field_names = {"k"};
-    filter.key_types = {make_nullable(std::make_shared<DataTypeInt32>())};
-    filter.delete_key_types = {key_type};
+    const iceberg::IcebergTableReader::EqualityDeleteKey key {
+            .field_id = 4,
+            .field_name = "k",
+            .table_type = make_nullable(std::make_shared<DataTypeInt32>()),
+            .delete_type = key_type};
+    iceberg::IcebergTableReader::EqualityDeleteKeyBinding binding(key);
+    binding.data_path = {&payload, &payload.children.front()};
+    ASSERT_TRUE(reader._resolve_missing_equality_delete_key(&binding).ok());
     FileScanRequest request;
     ASSERT_TRUE(FileScanRequestBuilder(&request)
                         .add_predicate_column(LocalColumnIndex::local(payload.file_local_id()))
                         .ok());
     VExprSPtr expr;
-    DataTypePtr comparison_type;
-    ASSERT_TRUE(reader._build_missing_equality_delete_key_expr(
-                              filter, 0, {&payload, &payload.children.front()}, {payload}, &request,
-                              &expr, &comparison_type)
-                        .ok());
+    ASSERT_TRUE(binding.build_expr({payload}, request, &expr).ok());
     ASSERT_EQ(expr->children().size(), 2);
     ASSERT_EQ(expr->children()[0]->children().size(), 1);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4993,14 +4993,8 @@ TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyPreservesNullableParent
     }
 }
 
-// An older Parquet file holds a nullable payload {existing, ts}, `ts` an INT96 timestamptz as
-// Spark writes it, and the table later added payload.k with the default 7. An equality delete on k
-// reads the whole `payload` for its NULLs: rows under a non-NULL payload take the key 7, the row
-// under the NULL one keeps a NULL key. FE's marker turns `ts` into TIMESTAMPTZ in the annotated
-// file schema, so that ancestor read must carry the marker too, or Parquet still decodes `ts` as
-// DATETIMEV2 and the scan fails the reader's type check. A query projecting `payload` failed the
-// same way: reading the root as a predicate column replaced the projection its mapping had marked.
-// A plan without the marker keeps the file types and reads as before.
+// A missing key with default 7 needs only payload presence. If output also needs its
+// INT96 sibling, merging the two requests must retain the timestamp marker on that child.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): marker, projection, tombstone cases.
 TEST(IcebergV2ReaderTest, IcebergMissingNestedEqualityKeyAncestorKeepsInt96TimestampTzMarker) {
     TimezoneUtils::load_timezones_to_cache();
@@ -7435,7 +7429,7 @@ TEST(IcebergV2ReaderTest, EqualityDeletesPreserveSpatialSchemaIdentityAndMissing
                                                    : std::vector<int32_t> {2, 3});
                 EXPECT_EQ(ids, expected);
                 ASSERT_EQ(reader._equality_delete_filters.size(), 1);
-                const auto& key_type = reader._equality_delete_filters[0].key_types[0];
+                const auto& key_type = reader._equality_delete_filters[0].keys[0].table_type;
                 EXPECT_TRUE(key_type->is_nullable());
                 EXPECT_TRUE(remove_nullable(key_type)->equals(*type));
                 ASSERT_TRUE(reader.close().ok());
@@ -7550,9 +7544,9 @@ TEST(IcebergV2ReaderTest, EqualityDeletesMatchSpatialAndRawWkbRepresentations) {
                                                : std::vector<int32_t>({2, 3}));
                     ASSERT_EQ(reader._equality_delete_filters.size(), 1);
                     const auto& filter = reader._equality_delete_filters[0];
-                    EXPECT_EQ(remove_nullable(filter.delete_key_types[0])->get_primitive_type(),
+                    EXPECT_EQ(remove_nullable(filter.keys[0].delete_type)->get_primitive_type(),
                               delete_annotation ? spatial.get_primitive_type() : TYPE_VARBINARY);
-                    EXPECT_TRUE(remove_nullable(filter.key_types[0])->equals(*type));
+                    EXPECT_TRUE(remove_nullable(filter.keys[0].table_type)->equals(*type));
                     ASSERT_TRUE(reader.close().ok());
                 }
             }
@@ -11180,6 +11174,8 @@ TEST(IcebergV2ReaderTest, AvroMissingKeysMergeDifferentAncestorDepthsAndStoredKe
                 check_missing_key_matrix({.reverse = reverse, .stored_key = false}));
         ASSERT_NO_FATAL_FAILURE(
                 check_missing_key_matrix({.split_filters = true, .reverse = reverse}));
+        ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix(
+                {.split_filters = true, .reverse = reverse, .null_default = true}));
     }
 }
 
@@ -11198,6 +11194,8 @@ TEST(IcebergV2ReaderTest, AvroDefaultOnlyOutputsRebindWhenStoredEqualityKeysWide
                 check_missing_key_matrix({.reverse = reverse, .default_output = true}));
         ASSERT_NO_FATAL_FAILURE(
                 check_missing_key_matrix({.reverse = reverse, .nested_default_output = true}));
+        ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix(
+                {.split_filters = true, .reverse = reverse, .nested_default_output = true}));
     }
 }
 

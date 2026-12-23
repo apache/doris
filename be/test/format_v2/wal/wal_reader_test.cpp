@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <string>
@@ -35,6 +36,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
@@ -44,6 +46,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "exec/scan/access_path_parser.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/native_table_reader.h"
 #include "io/fs/local_file_system.h"
@@ -51,6 +54,7 @@
 #include "load/group_commit/wal/wal_writer.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/variant_v1_wire_test_util.h"
+#include "util/coding.h"
 
 namespace doris::format::wal {
 namespace {
@@ -391,6 +395,50 @@ TEST(WalReaderV2Test, SchemaChangeDuplicateIdsKeepBaseColumnAndPhysicalPositions
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(
             std::filesystem::path(wal_path).parent_path().parent_path().parent_path());
+}
+
+TEST(WalReaderV2Test, PartialReadPreservesRequiredStructChild) {
+    const doris::test::ScopedTempDirectory temp_dir("wal_reader");
+    const auto path = temporary_wal_path(temp_dir.path());
+    const auto number = std::make_shared<DataTypeInt32>();
+    const auto type = std::make_shared<DataTypeStruct>(DataTypes {number, make_nullable(number)},
+                                                       Strings {"x", "y"});
+    auto column = type->create_column();
+    Struct value {Field::create_field<TYPE_INT>(42), Field::create_field<TYPE_INT>(7)};
+    column->insert(Field::create_field<TYPE_STRUCT>(value));
+    Block source;
+    source.insert({std::move(column), type, "record"});
+    auto block = serialize_block(source);
+    WalWriter writer(path);
+    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer.append_header("17").ok());
+    ASSERT_TRUE(writer.append_blocks({&block}).ok());
+    ASSERT_TRUE(writer.finalize().ok());
+
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, {});
+    initialize_wal_reader(&reader, path, false);
+    auto request = std::make_shared<FileScanRequest>();
+    auto projection = LocalColumnIndex::partial_local(0);
+    projection.children.push_back(LocalColumnIndex::local(0));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(projection).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+    const auto expected =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"x"}));
+    Block output;
+    output.insert({expected, "record"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&output, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    const auto& slot = output.get_by_position(0);
+    EXPECT_TRUE(slot.type->equals(*expected)) << slot.type->get_name();
+    EXPECT_TRUE(output.check_type_and_column().ok());
+    const auto& record =
+            assert_cast<const ColumnStruct&>(slot.get_nullable_column().get_nested_column());
+    EXPECT_EQ(record.get_column(0).get_int(0), 42);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(WalReaderV2Test, WriterBackedReaderPreservesNestedSchemaAndMovesFirstPayload) {
@@ -828,6 +876,340 @@ TEST(WalReaderV2Test, MaterializationTransfersColumnOwnership) {
     ASSERT_TRUE(reader._materialize_requested_columns(&source, &output).ok());
     EXPECT_FALSE(static_cast<bool>(source.get_by_position(0).column));
     EXPECT_EQ(output.get_by_position(0).column.get(), original);
+}
+
+TEST(WalReaderV2Test, ReadsHeaderOnlyComplexTypesWal) {
+    const test::ScopedTempDirectory temp_dir("wal_complex_header_only");
+    const auto path = temporary_wal_path(temp_dir.path());
+    {
+        WalWriter writer(path);
+        ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+        ASSERT_TRUE(writer.append_header("1,2,3,4,5,6,7,8,9,10,11,12,1000").ok());
+        ASSERT_TRUE(writer.finalize().ok());
+    }
+
+    const auto int_type = std::make_shared<DataTypeInt32>();
+    const auto nullable_int = make_nullable(int_type);
+    const auto nullable_string = make_nullable(std::make_shared<DataTypeString>());
+    const auto nullable_array = make_nullable(std::make_shared<DataTypeArray>(nullable_string));
+    const auto non_null_array = std::make_shared<DataTypeArray>(int_type);
+    const auto nested_int_array = make_nullable(std::make_shared<DataTypeArray>(nullable_int));
+    const auto map_of_array =
+            make_nullable(std::make_shared<DataTypeMap>(nullable_string, nested_int_array));
+    const auto struct_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {nullable_int, nullable_array}, Strings {"id", "tags"}));
+
+    auto make_projected = [&](int32_t uid, const char* name, const DataTypePtr& type,
+                              const std::vector<TColumnAccessPath>& access_paths = {}) {
+        auto column = wal_projection(uid, name, type);
+        EXPECT_TRUE(
+                AccessPathParser::build_nested_children(&column, access_paths, nullptr, true).ok());
+        return column;
+    };
+
+    // Full complex projections built through AccessPathParser (matching FileScannerV2).
+    {
+        const std::vector<ColumnDefinition> projected {
+                make_projected(2, "note", nullable_string),
+                make_projected(1000, "child_order_ids", nullable_array),
+                make_projected(5, "dense_ids", non_null_array),
+                make_projected(7, "attrs", map_of_array),
+                make_projected(9, "record", struct_type),
+        };
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projected);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), projected.size());
+        EXPECT_EQ(schema[4].local_id, 12);
+        EXPECT_EQ(schema[4].get_identifier_field_id(), 1000);
+        ASSERT_EQ(schema[4].children.size(), 1);
+        EXPECT_EQ(schema[4].children[0].local_id, 0);
+
+        auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        const auto map_st = mapper->create_mapping(projected, {}, schema);
+        ASSERT_TRUE(map_st.ok()) << map_st;
+        ASSERT_EQ(mapper->mappings().size(), projected.size());
+        EXPECT_EQ(mapper->mappings()[1].file_local_id, 12);
+        EXPECT_TRUE(mapper->mappings()[1].is_trivial);
+        ASSERT_EQ(mapper->mappings()[1].child_mappings.size(), 1);
+        EXPECT_EQ(mapper->mappings()[1].child_mappings[0].file_local_id, 0);
+        EXPECT_TRUE(mapper->mappings()[3].is_trivial);
+        ASSERT_EQ(mapper->mappings()[3].child_mappings.size(), 2);
+        EXPECT_EQ(mapper->mappings()[3].child_mappings[0].file_local_id, 0);
+        EXPECT_EQ(mapper->mappings()[3].child_mappings[1].file_local_id, 1);
+        EXPECT_TRUE(mapper->mappings()[4].is_trivial);
+        ASSERT_EQ(mapper->mappings()[4].child_mappings.size(), 2);
+        EXPECT_EQ(mapper->mappings()[4].child_mappings[0].file_local_id, 0);
+        EXPECT_EQ(mapper->mappings()[4].child_mappings[1].file_local_id, 1);
+
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+        ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+        Block output;
+        for (const auto& column : projected) {
+            output.insert({column.type->create_column(), column.type, column.name});
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+
+    // Partial STRUCT access-path projection must still pass full file-schema child validation.
+    {
+        TColumnAccessPath struct_tags_path;
+        struct_tags_path.__set_type(TAccessPathType::DATA);
+        TDataAccessPath data_path;
+        data_path.__set_path({"record", "tags"});
+        struct_tags_path.__set_data_access_path(data_path);
+
+        const std::vector<ColumnDefinition> projected {
+                make_projected(9, "record", struct_type, {struct_tags_path}),
+        };
+        ASSERT_EQ(projected[0].children.size(), 1);
+
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projected);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), 1);
+        ASSERT_EQ(schema[0].children.size(), 2);
+
+        auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        const auto map_st = mapper->create_mapping(projected, {}, schema);
+        ASSERT_TRUE(map_st.ok()) << map_st;
+        ASSERT_EQ(mapper->mappings()[0].child_mappings.size(), 1);
+        EXPECT_EQ(mapper->mappings()[0].child_mappings[0].file_local_id, 1);
+
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+        ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+        Block output({{struct_type->create_column(), struct_type, "record"}});
+        ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+        ASSERT_TRUE(reader.close().ok());
+    }
+
+    // Missing UID in header must still fail mapping on a header-only WAL.
+    {
+        const std::vector<ColumnDefinition> projected {
+                make_projected(9999, "missing_array", nullable_array),
+        };
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projected);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        EXPECT_TRUE(schema.empty());
+        auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        const auto map_st = mapper->create_mapping(projected, {}, schema);
+        EXPECT_FALSE(map_st.ok());
+        EXPECT_NE(map_st.to_string().find("WAL does not contain column unique id 9999"),
+                  std::string::npos)
+                << map_st;
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(WalReaderV2Test, ReadsHeaderOnlySchemaChangeDuplicateIdsComplexWal) {
+    const test::ScopedTempDirectory temp_dir("wal_complex_dup_ids_header_only");
+    const auto path = temporary_wal_path(temp_dir.path());
+    {
+        WalWriter writer(path);
+        ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+        ASSERT_TRUE(writer.append_header("15,15,17").ok());
+        ASSERT_TRUE(writer.finalize().ok());
+    }
+
+    const auto nullable_string = make_nullable(std::make_shared<DataTypeString>());
+    const auto nullable_array = make_nullable(std::make_shared<DataTypeArray>(nullable_string));
+    auto projected_col = wal_projection(15, "arr", nullable_array);
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &projected_col, std::vector<TColumnAccessPath> {}, nullptr, true)
+                        .ok());
+    const std::vector<ColumnDefinition> projected {projected_col};
+
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, projected);
+    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 2);
+    EXPECT_EQ(schema[0].local_id, 0);
+    EXPECT_EQ(schema[1].local_id, 1);
+
+    auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+    EXPECT_EQ(mapper->mappings()[0].file_local_id, 0);
+
+    auto request = std::make_shared<FileScanRequest>();
+    ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+    ASSERT_TRUE(reader.open(std::move(request)).ok());
+    Block output({{nullable_array->create_column(), nullable_array, "arr"}});
+    ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(WalReaderV2Test, ReadsTruncatedFirstBlockComplexWalAsEof) {
+    const auto nullable_string = make_nullable(std::make_shared<DataTypeString>());
+    const auto nullable_array = make_nullable(std::make_shared<DataTypeArray>(nullable_string));
+    auto projected_col = wal_projection(1000, "child_order_ids", nullable_array);
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &projected_col, std::vector<TColumnAccessPath> {}, nullptr, true)
+                        .ok());
+    const std::vector<ColumnDefinition> projected {projected_col};
+
+    const std::array<std::string, 2> trailing_payloads = {
+            std::string(1, '\x05'),
+            []() {
+                std::string bytes(WalWriter::LENGTH_SIZE + 20, '\x2a');
+                encode_fixed64_le(reinterpret_cast<uint8_t*>(bytes.data()), 64);
+                return bytes;
+            }(),
+    };
+
+    for (size_t idx = 0; idx < trailing_payloads.size(); ++idx) {
+        SCOPED_TRACE(idx);
+        const test::ScopedTempDirectory temp_dir("wal_truncated_first_block");
+        const auto path = temporary_wal_path(temp_dir.path());
+        {
+            WalWriter writer(path);
+            ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+            ASSERT_TRUE(writer.append_header("1,1000").ok());
+            ASSERT_TRUE(writer.finalize().ok());
+        }
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            ASSERT_TRUE(out.is_open());
+            out.write(trailing_payloads[idx].data(),
+                      static_cast<std::streamsize>(trailing_payloads[idx].size()));
+            ASSERT_TRUE(out.good());
+        }
+
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        WalReader reader(properties, description, nullptr, nullptr, projected);
+        ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader.get_schema(&schema).ok());
+        auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+        ASSERT_TRUE(mapper->create_mapping(projected, {}, schema).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+        ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+        Block output({{nullable_array->create_column(), nullable_array, "child_order_ids"}});
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(WalReaderV2Test, MapsNestedComplexColumnsInNonEmptyWalByFieldId) {
+    const test::ScopedTempDirectory temp_dir("wal_non_empty_complex_field_id");
+    const auto path = temporary_wal_path(temp_dir.path());
+    const auto nullable_int = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto nullable_string = make_nullable(std::make_shared<DataTypeString>());
+    const auto nullable_array = make_nullable(std::make_shared<DataTypeArray>(nullable_string));
+    const auto struct_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {nullable_int, nullable_string}, Strings {"id", "label"}));
+
+    Block source;
+    {
+        auto array_col = nullable_array->create_column();
+        Array row0;
+        row0.push_back(Field::create_field<TYPE_STRING>("a"));
+        row0.push_back(Field::create_field<TYPE_STRING>("b"));
+        array_col->insert(Field::create_field<TYPE_ARRAY>(row0));
+        array_col->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+        source.insert({std::move(array_col), nullable_array, "child_order_ids"});
+
+        auto struct_col = struct_type->create_column();
+        Struct s0;
+        s0.push_back(Field::create_field<TYPE_INT>(42));
+        s0.push_back(Field::create_field<TYPE_STRING>("hello"));
+        struct_col->insert(Field::create_field<TYPE_STRUCT>(s0));
+        Struct s1;
+        s1.push_back(Field::create_field<TYPE_INT>(7));
+        s1.push_back(Field::create_field<TYPE_STRING>("world"));
+        struct_col->insert(Field::create_field<TYPE_STRUCT>(s1));
+        source.insert({std::move(struct_col), struct_type, "record"});
+    }
+    auto pblock = serialize_block(source);
+    {
+        WalWriter writer(path);
+        ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+        ASSERT_TRUE(writer.append_header("10,20").ok());
+        ASSERT_TRUE(writer.append_blocks({&pblock}).ok());
+        ASSERT_TRUE(writer.finalize().ok());
+    }
+
+    auto arr_proj = wal_projection(10, "child_order_ids", nullable_array);
+    auto struct_proj = wal_projection(20, "record", struct_type);
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &arr_proj, std::vector<TColumnAccessPath> {}, nullptr, true)
+                        .ok());
+    ASSERT_TRUE(AccessPathParser::build_nested_children(
+                        &struct_proj, std::vector<TColumnAccessPath> {}, nullptr, true)
+                        .ok());
+    const std::vector<ColumnDefinition> projected {arr_proj, struct_proj};
+
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, projected);
+    ASSERT_NO_FATAL_FAILURE(initialize_wal_reader(&reader, path, false));
+
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.get_schema(&schema).ok());
+    auto mapper = reader.create_column_mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    const auto map_st = mapper->create_mapping(projected, {}, schema);
+    ASSERT_TRUE(map_st.ok()) << map_st;
+    ASSERT_EQ(mapper->mappings().size(), 2);
+    EXPECT_TRUE(mapper->mappings()[0].is_trivial);
+    EXPECT_TRUE(mapper->mappings()[1].is_trivial);
+    ASSERT_EQ(mapper->mappings()[1].child_mappings.size(), 2);
+    EXPECT_EQ(mapper->mappings()[1].child_mappings[0].file_local_id, 0);
+    EXPECT_EQ(mapper->mappings()[1].child_mappings[1].file_local_id, 1);
+
+    auto request = std::make_shared<FileScanRequest>();
+    ASSERT_TRUE(mapper->create_scan_request({}, projected, request.get()).ok());
+    const auto arr_pos = request->local_positions.at(LocalColumnId(0)).value();
+    const auto struct_pos = request->local_positions.at(LocalColumnId(1)).value();
+    ASSERT_TRUE(reader.open(std::move(request)).ok());
+
+    Block output({
+            {nullable_array->create_column(), nullable_array, "child_order_ids"},
+            {struct_type->create_column(), struct_type, "record"},
+    });
+    size_t rows = 0;
+    bool eof = true;
+    const auto read_st = reader.get_block(&output, &rows, &eof);
+    ASSERT_TRUE(read_st.ok()) << read_st;
+    ASSERT_EQ(rows, 2);
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(nullable_array->to_string(*output.get_by_position(arr_pos).column, 0),
+              R"(["a", "b"])");
+    EXPECT_EQ(nullable_array->to_string(*output.get_by_position(arr_pos).column, 1), "[]");
+    EXPECT_EQ(struct_type->to_string(*output.get_by_position(struct_pos).column, 0),
+              R"({"id":42, "label":"hello"})");
+    EXPECT_EQ(struct_type->to_string(*output.get_by_position(struct_pos).column, 1),
+              R"({"id":7, "label":"world"})");
+    ASSERT_NO_FATAL_FAILURE(expect_wal_eof(&reader, &output));
+    ASSERT_TRUE(reader.close().ok());
 }
 
 } // namespace doris::format::wal

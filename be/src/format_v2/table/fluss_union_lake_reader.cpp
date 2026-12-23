@@ -475,11 +475,6 @@ Status FlussUnionLakeReader::prepare_split(const format::SplitReadOptions& optio
     // previous one prepared.
     _current_split_suppressed = false;
     RETURN_IF_ERROR(_lake_reader->prepare_split(options));
-    if (_lake_reader->current_split_pruned()) {
-        // A pruned split returns no rows, so there is nothing to suppress and no reason to spend a
-        // read of the tail on it.
-        return Status::OK();
-    }
     return _prepare_suppression(options);
 }
 
@@ -1004,14 +999,9 @@ Status FlussUnionLakeReader::_suppress_packed(Block* block, bool* handled) {
     return Status::OK();
 }
 
-bool FlussUnionLakeReader::current_split_pruned() const {
+bool FlussUnionLakeReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_lake_reader != nullptr);
-    return _lake_reader->current_split_pruned();
-}
-
-bool FlussUnionLakeReader::current_split_uses_metadata_count() const {
-    DORIS_CHECK(_lake_reader != nullptr);
-    return _lake_reader->current_split_uses_metadata_count();
+    return _lake_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status FlussUnionLakeReader::abort_split() {

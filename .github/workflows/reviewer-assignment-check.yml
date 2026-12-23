@@ -13,6 +13,9 @@ on:
       - '.github/scripts/test_review_checkout_workflow.py'
       - '.github/scripts/resolve_code_review_status.py'
       - '.github/scripts/test_resolve_code_review_status.py'
+      - '.github/scripts/record_review_dismissal.py'
+      - '.github/scripts/test_record_review_dismissal.py'
+      - '.github/workflows/code-review-dismissed.yml'
       - '.github/scripts/debug_review.py'
       - '.github/scripts/test_debug_review.py'
       - '.github/scripts/test_comment_ci_dispatch.py'
@@ -44,6 +47,9 @@ on:
       - '.github/scripts/test_review_checkout_workflow.py'
       - '.github/scripts/resolve_code_review_status.py'
       - '.github/scripts/test_resolve_code_review_status.py'
+      - '.github/scripts/record_review_dismissal.py'
+      - '.github/scripts/test_record_review_dismissal.py'
+      - '.github/workflows/code-review-dismissed.yml'
       - '.github/scripts/debug_review.py'
       - '.github/scripts/test_debug_review.py'
       - '.github/scripts/test_comment_ci_dispatch.py'
@@ -73,7 +79,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -93,5 +99,7 @@ jobs:
             -s .github/scripts -p test_review_checkout_workflow.py
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
             -s .github/scripts -p test_resolve_code_review_status.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+            -s .github/scripts -p test_record_review_dismissal.py
           (cd .github/scripts && python3 -B -m unittest test_debug_review test_submit_review \
             test_comment_ci_dispatch test_review_skip_workflow test_thirdparty_dispatch)

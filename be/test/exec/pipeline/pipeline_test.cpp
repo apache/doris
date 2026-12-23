@@ -34,6 +34,7 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exprs/bloom_filter_func.h"
@@ -45,6 +46,27 @@
 #include "runtime/workload_management/resource_context.h"
 
 namespace doris {
+
+TEST(BasicSharedStateTest, NotifyOnlySelectedEndpoint) {
+    BasicSharedState state;
+    state.create_source_dependencies(2, 1, 0, "source");
+    auto* sink = state.create_sink_dependency(2, 0, "sink");
+    ASSERT_FALSE(state.source_deps[1]->ready());
+    ASSERT_TRUE(sink->ready());
+    sink->block();
+
+    state.set_ready_to_read(1);
+    EXPECT_FALSE(state.source_deps[0]->ready());
+    EXPECT_TRUE(state.source_deps[1]->ready());
+    EXPECT_FALSE(sink->ready());
+
+    state.set_ready_to_write();
+    EXPECT_TRUE(sink->ready());
+    EXPECT_FALSE(state.source_deps[0]->ready());
+
+    state.set_ready_to_read();
+    EXPECT_TRUE(state.source_deps[0]->ready());
+}
 
 static void empty_function(RuntimeState*, Status*) {}
 

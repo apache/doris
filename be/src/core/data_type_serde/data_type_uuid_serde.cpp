@@ -27,6 +27,7 @@
 #include "common/config.h"
 #include "core/column/column_const.h"
 #include "core/data_type_serde/arrow_validation.h"
+#include "core/data_type_serde/bson_value_view.h"
 #include "core/data_type_serde/orc_serde_utils.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "core/value/uuid_value.h"
@@ -71,6 +72,22 @@ Status validate_parquet_uuid(const ParquetDecodeContext& context) {
 }
 
 } // namespace
+
+Status DataTypeUUIDSerDe::decode_bson_value(IColumn& column, const BsonValueView& value,
+                                            const BsonDecodeContext& context) const {
+    RETURN_IF_ERROR(context.validate(value));
+    const auto& bson = value.value;
+    // Legacy subtype 3 may reorder bytes according to its originating driver. Only subtype 4
+    // establishes the canonical network byte order used by Doris UUID.
+    if (value.missing || bson.value_type != BSON_TYPE_BINARY ||
+        bson.value.v_binary.subtype != BSON_SUBTYPE_UUID ||
+        bson.value.v_binary.data_len != UUIDValue::BINARY_LENGTH) {
+        return Status::InvalidArgument("BSON UUID requires binary subtype 4 with exactly 16 bytes");
+    }
+    assert_cast<ColumnUUID&>(column).insert_value(
+            UUIDValue::from_big_endian(bson.value.v_binary.data));
+    return Status::OK();
+}
 
 Status DataTypeUUIDSerDe::read_parquet_dictionary(IColumn& column, ParquetDecodeSource& source,
                                                   const ParquetDecodeContext& context) const {

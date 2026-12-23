@@ -35,7 +35,8 @@ import java.util.List;
  * AggregateFunction 'bool_xor'.
  */
 public class BoolXor extends NullableAggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
+        implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction,
+        FixedLengthAggregateState {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(BooleanType.INSTANCE).args(BooleanType.INSTANCE)
     );

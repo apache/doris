@@ -62,6 +62,8 @@ struct ParquetColumnSchema {
 
     ParquetTypeDescriptor type_descriptor {};
 
+    bool can_decode_uuid() const;
+
     ParquetColumnSchemaKind kind = ParquetColumnSchemaKind::PRIMITIVE;
 
     // Cached during schema construction so readers created per row group do not repeatedly walk

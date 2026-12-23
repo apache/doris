@@ -196,6 +196,11 @@ public:
                                const uint8_t* __restrict null_data) const override;
 
     int compare_at(size_t n, size_t m, const IColumn& rhs_, int nan_direction_hint) const override;
+
+    bool can_use_partial_sort(size_t limit) const override {
+        return limit != 0 && static_cast<double>(limit) < static_cast<double>(size()) / 8.0;
+    }
+
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,
                          IColumn::Permutation& res) const override;
 

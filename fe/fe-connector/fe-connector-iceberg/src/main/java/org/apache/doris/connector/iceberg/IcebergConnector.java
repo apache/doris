@@ -900,6 +900,7 @@ public class IcebergConnector implements Connector {
         // (CREATE TABLE ... ORDER BY (...)). fe-core admits the ORDER BY clause for a plugin-driven CREATE TABLE
         // ONLY under this capability (replacing the legacy engine-name "iceberg" gate); the sort-column validation
         // (existence / type / duplicates) runs connector-side in IcebergConnectorMetadata.createTable.
+        // SUPPORTS_NESTED_VARBINARY_TYPES: iceberg has a native BINARY type to store VARBINARY in.
         // SUPPORTS_WRITE_ONLY_DEFAULTS: an iceberg write-default applies to new rows only, so it lives in the
         // writer schema (IcebergWriteSchemaContext) and not in the read schema. fe-core resolves DEFAULT(column)
         // against the writer schema pinned for the write target and rejects it in a plain SELECT, instead of
@@ -914,6 +915,7 @@ public class IcebergConnector implements Connector {
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_SORT_ORDER,
+                ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES,
                 ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE,
                 ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES,
                 ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
@@ -923,6 +925,18 @@ public class IcebergConnector implements Connector {
         // single static catalog identity and must NOT declare it (least-privilege).
         if (isUserSessionEnabled()) {
             capabilities.add(ConnectorCapability.SUPPORTS_USER_SESSION);
+        }
+        // SUPPORTS_VIEW_METADATA: only iceberg.view.dialect-mode=true on a REST or HMS catalog moves view reads
+        // to the engine's dialect-aware path. Without it the engine keeps reading one getViewDefinition per view.
+        if (catalogProps.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
+        // SUPPORTS_VIEW_DIALECT_WRITE: ALTER VIEW ... ADD/MODIFY DIALECT, only for an HMS catalog in dialect mode,
+        // whose commit compares the view's metadata location (see IcebergViewDialectWriter). Decided from the catalog's
+        // properties alone, so a catalog whose Hive configuration disables Iceberg's metastore lock declares it too,
+        // and the write itself refuses that catalog (IcebergConnectorMetadata.alterViewDialect).
+        if (catalogProps.viewDialectWritesEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE);
         }
         return capabilities;
     }

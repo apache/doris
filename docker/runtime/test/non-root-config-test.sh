@@ -106,6 +106,65 @@ done
     test "$(grep -c '^enable_fqdn_mode[[:space:]]*=' "${FE_CONFFILE}")" -eq 1
 )
 
+# The same call order for the integrated FE. FE runs in FQDN mode unless fe.conf sets
+# enable_fqdn_mode = false, the deprecated IP mode for Pods whose IPs never change.
+(
+    DORIS_HOME="${TEST_DIR}/fe-start"
+    FE_CONFFILE="${DORIS_HOME}/conf/fe.conf"
+    mkdir -p "${DORIS_HOME}/conf" "${TEST_DIR}/fe-project"
+    entrypoint="${RUNTIME_DIR}/fe/resource/fe_entrypoint.sh"
+    # shellcheck disable=SC1090
+    source <(sed -n '/^parse_confval_from_fe_conf()/,/^}/p; /^function add_fqdn_config()/,/^}/p; /^warn_fqdn_mode_defaulted_for_meta()/,/^}/p; /^update_conf_from_configmap()/,/^}/p' "${entrypoint}")
+    log="${TEST_DIR}/fe-start.log"
+    log_stderr() { printf '%s\n' "$*" >> "${log}"; }
+    # start_twice_expect <lines> <warning>: the enable_fqdn_mode lines of the effective
+    # fe.conf after two starts, and whether FE with metadata warns that FQDN mode was added.
+    start_twice_expect() {
+        local lines i
+        for i in 1 2; do
+            unset FQDN_MODE_DEFAULTED
+            : > "${log}"
+            update_conf_from_configmap
+            warn_fqdn_mode_defaulted_for_meta
+        done
+        lines=$(grep '^enable_fqdn_mode[[:space:]]*=' "${FE_CONFFILE}" || true)
+        if [[ "${lines}" != "$1" ]]; then
+            printf 'FE fe.conf sets [%s], expected [%s]\n' "${lines//$'\n'/; }" "$1" >&2
+            exit 1
+        fi
+        if [[ "$(grep -c 'does not set enable_fqdn_mode, so FE starts in FQDN mode' "${log}")" != "$2" ]]; then
+            printf 'expected %s metadata warnings in:\n%s\n' "$2" "$(cat "${log}")" >&2
+            exit 1
+        fi
+    }
+    project() {
+        rm -f "${CONFIGMAP_MOUNT_PATH}/fe.conf"
+        # shellcheck disable=SC2059
+        printf "$@" > "${CONFIGMAP_MOUNT_PATH}/fe.conf"
+        chmod 444 "${CONFIGMAP_MOUNT_PATH}/fe.conf"
+    }
+
+    printf 'http_port = 8030\n' > "${FE_CONFFILE}"
+    CONFIGMAP_MOUNT_PATH="${TEST_DIR}/unmounted"
+    start_twice_expect 'enable_fqdn_mode = true' 0
+
+    # A ConfigMap without fe.conf leaves the image's fe.conf in place.
+    CONFIGMAP_MOUNT_PATH="${TEST_DIR}/fe-project"
+    printf '<configuration/>\n' > "${CONFIGMAP_MOUNT_PATH}/core-site.xml"
+    start_twice_expect 'enable_fqdn_mode = true' 0
+    grep -qx 'http_port = 8030' "${FE_CONFFILE}"
+
+    # Earlier images used a projected fe.conf without the key as is, in IP mode.
+    project 'http_port = 8040\n'
+    start_twice_expect 'enable_fqdn_mode = true' 1
+    grep -qx 'http_port = 8040' "${FE_CONFFILE}"
+    project 'http_port = 8040\nenable_fqdn_mode = true\n'
+    start_twice_expect 'enable_fqdn_mode = true' 0
+    project 'http_port = 8040\nenable_fqdn_mode = false\n'
+    start_twice_expect 'enable_fqdn_mode = false' 0
+    grep -q 'sets enable_fqdn_mode = false, so FE identifies itself by its Pod IP (IP mode). IP mode is deprecated' "${log}"
+)
+
 echo 'Non-root projected configuration tests passed'
 
 for variant in fe be be_disaggregated; do

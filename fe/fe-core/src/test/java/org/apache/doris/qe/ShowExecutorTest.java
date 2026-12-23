@@ -30,10 +30,13 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RandomDistributionInfo;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.ConnectorSessionBuilder;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
@@ -42,6 +45,11 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.systable.NativeSysTable;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundOneRowRelation;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.DescribeCommand;
 import org.apache.doris.nereids.trees.plans.commands.HelpCommand;
@@ -49,6 +57,7 @@ import org.apache.doris.nereids.trees.plans.commands.ShowDatabasesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowStorageEnginesCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.ShowViewCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.help.HelpModule;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageType;
@@ -59,11 +68,16 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.net.URL;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class ShowExecutorTest {
     private static final String internalCtl = InternalCatalog.INTERNAL_CATALOG_NAME;
@@ -355,6 +369,105 @@ public class ShowExecutorTest {
         }
 
         Assertions.assertFalse(resultSet.next());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "false, false, false", "false, true, false", "false, false, true",
+            "true, false, false", "true, true, false"
+    })
+    void testShowViewScopesStoredViewAnalysis(boolean borrowOuterScope, boolean failAnalysis, boolean failCleanup)
+            throws Exception {
+        ctx.setEnv(env);
+        StmtExecutor executor = new StmtExecutor(ctx, "");
+        ctx.setExecutor(executor);
+        StatementContext previous = borrowOuterScope ? new StatementContext(100) : null;
+        ctx.setStatementContext(previous);
+        ConnectorStatementScope outerScope = previous == null ? null : previous.getOrCreateConnectorStatementScope();
+        Object outerPlanningValue = new Object();
+        if (outerScope != null) {
+            outerScope.computeIfAbsentForPlanning("outer-planning", () -> outerPlanningValue);
+        }
+        String viewSql = "SELECT 1 AS literal_col";
+        View view = Mockito.mock(View.class);
+        Mockito.when(view.getInlineViewDef()).thenReturn(viewSql);
+        View secondView = Mockito.mock(View.class);
+        Mockito.when(secondView.getInlineViewDef()).thenReturn(viewSql);
+        Database database = catalog.getDbNullable("testDb");
+        Mockito.doReturn(Lists.newArrayList(view, secondView)).when(database).getViewsOnIdOrder();
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        Mockito.doReturn(new NereidsParser().parseSingle(viewSql)).when(cascades).getRewritePlan();
+        IllegalStateException failure = new IllegalStateException("Test analysis failure");
+        AssertionError cleanupFailure = new AssertionError("Test cleanup failure");
+        AutoCloseable connectorResource = Mockito.mock(AutoCloseable.class);
+        List<StatementContext> viewStatements = Lists.newArrayList();
+        List<ConnectorStatementScope> viewScopes = Lists.newArrayList();
+        AtomicInteger loads = new AtomicInteger();
+        if (failCleanup) {
+            Mockito.doThrow(cleanupFailure).when(connectorResource).close();
+        }
+
+        try (MockedConstruction<NereidsPlanner> ignored = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, construction) -> {
+                    StatementContext statement = (StatementContext) construction.arguments().get(0);
+                    Mockito.when(planner.getCascadesContext()).thenReturn(cascades);
+                    Mockito.when(planner.planWithLock(Mockito.any(), Mockito.any(), Mockito.any()))
+                            .thenAnswer(invocation -> {
+                                Assertions.assertSame(statement, ConnectContext.get().getStatementContext());
+                                Assertions.assertTrue(statement.isInViewPrivilegeBoundary());
+                                LogicalPlan parsed = invocation.getArgument(0);
+                                UnboundOneRowRelation literal = parsed.<UnboundOneRowRelation>collectFirst(
+                                        UnboundOneRowRelation.class::isInstance).orElseThrow();
+                                Assertions.assertTrue(literal.getProjects().get(0).getExprId().asInt()
+                                        < statement.getNextExprId().asInt());
+                                ConnectorStatementScope scope = ConnectorSessionBuilder.from(ctx)
+                                        .withCatalogId(1).build().getStatementScope();
+                                viewStatements.add(statement);
+                                viewScopes.add(scope);
+                                Assertions.assertSame(connectorResource, scope.computeIfAbsent("view-resource", () -> {
+                                    loads.incrementAndGet();
+                                    return connectorResource;
+                                }));
+                                Mockito.verify(connectorResource, Mockito.never()).close();
+                                try {
+                                    if (failAnalysis && viewStatements.size() == 2) {
+                                        throw failure;
+                                    }
+                                    return invocation.getArgument(0);
+                                } finally {
+                                    statement.releasePlannerResources();
+                                }
+                            });
+                })) {
+            ShowViewCommand command = new ShowViewCommand("testDb", new TableNameInfo(internalCtl, "testDb", "testTbl"));
+            if (failAnalysis) {
+                Assertions.assertSame(failure,
+                        Assertions.assertThrows(IllegalStateException.class, () -> command.doRun(ctx, null)));
+            } else if (failCleanup) {
+                Assertions.assertSame(cleanupFailure,
+                        Assertions.assertThrows(AssertionError.class, () -> command.doRun(ctx, null)));
+            } else {
+                Assertions.assertFalse(command.doRun(ctx, null).next());
+            }
+            Assertions.assertSame(previous, ctx.getStatementContext());
+            Assertions.assertEquals(2, viewStatements.size());
+            Assertions.assertNotSame(viewStatements.get(0), viewStatements.get(1));
+            Assertions.assertSame(viewScopes.get(0), viewScopes.get(1));
+            Assertions.assertEquals(1, loads.get());
+            List<Runnable> callbacks = Deencapsulation.getField(executor, "queryCancelCallbacks");
+            Assertions.assertEquals(1, callbacks.size());
+            if (outerScope == null) {
+                Assertions.assertSame(ConnectorStatementScope.NONE,
+                        viewStatements.get(0).getConnectorStatementScopeForNewSession());
+            } else {
+                Assertions.assertSame(outerScope, viewScopes.get(0));
+                Assertions.assertSame(outerScope, previous.getConnectorStatementScopeForNewSession());
+                Assertions.assertSame(outerPlanningValue, outerScope.getIfPresent("outer-planning"));
+                Mockito.verify(connectorResource, Mockito.never()).close();
+                previous.closeConnectorStatementScope();
+            }
+            Mockito.verify(connectorResource).close();
+        }
     }
 
     @Test

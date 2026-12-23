@@ -19,6 +19,8 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <vector>
+
 #include "common/status.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/file_system.h"
@@ -35,6 +37,8 @@ public:
     ~WalWriter();
 
     Status init(const io::FileSystemSPtr& fs);
+    size_t bytes_appended() const;
+    Status sync();
     Status finalize();
 
     Status append_blocks(const PBlockArray& blocks);

@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,7 +82,6 @@ enum class QuerySource {
     STREAM_LOAD,
     GROUP_COMMIT_LOAD,
     ROUTINE_LOAD,
-    EXTERNAL_CONNECTOR,
     EXTERNAL_FRONTEND
 };
 
@@ -108,9 +108,12 @@ public:
 
     ~QueryContext();
 
-    void init_query_task_controller();
-
     ExecEnv* exec_env() const { return _exec_env; }
+    // Definitions are installed before fragments start and remain query-owned after scanner EOF.
+    Status init_blob_read_resources(std::map<int32_t, TBlobReadResource> resources_by_source_id);
+    const std::map<int32_t, TBlobReadResource>& get_blob_read_resources() const {
+        return _blob_read_resources;
+    }
 
     bool is_timeout(timespec now) const {
         if (_timeout_second <= 0) {
@@ -163,11 +166,7 @@ public:
         return _runtime_predicates.find(source_node_id)->second;
     }
 
-    void init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs) {
-        for (auto desc : topn_filter_descs) {
-            _runtime_predicates.try_emplace(desc.source_node_id, desc);
-        }
-    }
+    void init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs);
 
     Status set_workload_group(WorkloadGroupPtr& wg);
 
@@ -221,8 +220,12 @@ public:
 
     ScannerScheduler* get_remote_scan_scheduler() { return _remote_scan_task_scheduler; }
 
-    Dependency* get_execution_dependency() { return _execution_dependency.get(); }
-    Dependency* get_memory_sufficient_dependency() { return _memory_sufficient_dependency.get(); }
+    const std::shared_ptr<Dependency>& get_execution_dependency() const {
+        return _execution_dependency;
+    }
+    const std::shared_ptr<Dependency>& get_memory_sufficient_dependency() const {
+        return _memory_sufficient_dependency;
+    }
 
     doris::TaskScheduler* get_pipe_exec_scheduler();
 
@@ -365,9 +368,9 @@ private:
     ScannerScheduler* _scan_task_scheduler = nullptr;
     ScannerScheduler* _remote_scan_task_scheduler = nullptr;
     // This dependency indicates if the 2nd phase RPC received from FE.
-    std::unique_ptr<Dependency> _execution_dependency;
+    std::shared_ptr<Dependency> _execution_dependency;
     // This dependency indicates if memory is sufficient to execute.
-    std::unique_ptr<Dependency> _memory_sufficient_dependency;
+    std::shared_ptr<Dependency> _memory_sufficient_dependency;
 
     // This shared ptr is never used. It is just a reference to hold the object.
     // There is a weak ptr in runtime filter manager to reference this object.
@@ -408,6 +411,7 @@ private:
     std::shared_ptr<std::map<std::string, TAIResource>> _ai_resources;
     mutable std::mutex _ai_statistics_mutex;
     std::unordered_map<int, std::shared_ptr<AIExecutionStatistics>> _ai_statistics;
+    std::map<int32_t, TBlobReadResource> _blob_read_resources;
 
     void _report_query_profile();
 

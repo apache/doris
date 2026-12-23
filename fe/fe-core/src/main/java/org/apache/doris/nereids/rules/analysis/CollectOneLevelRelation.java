@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 
 import java.util.List;
@@ -36,6 +37,11 @@ public class CollectOneLevelRelation extends CollectRelation {
     }
 
     protected void parseAndCollectFromView(List<String> tableQualifier, View view, CascadesContext parentContext) {
+        //do nothing
+    }
+
+    @Override
+    protected void parseAndCollectFromConnectorView(PluginDrivenExternalTable table, CascadesContext parentContext) {
         //do nothing
     }
 }

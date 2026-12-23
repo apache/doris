@@ -70,8 +70,6 @@ public:
         int64_t read_time_ns = 0;
     };
 
-    enum class IgnoredSplitStatus { NONE, NOT_FOUND, EMPTY };
-
     enum class UncachedReaderBytesStorage { LOCAL, REMOTE, NONE };
 
     static bool can_refine_source_split(const TFileRangeDesc& range);
@@ -104,29 +102,14 @@ public:
         return _collect_file_reader_profile_deltas(stats, reported_bytes, reported_calls,
                                                    reported_time);
     }
-    static IgnoredSplitStatus TEST_classify_ignored_split_status(const Status& status,
-                                                                 bool ignore_not_found,
-                                                                 bool stopped) {
-        return _classify_ignored_split_status(status, ignore_not_found, stopped);
-    }
-    static bool TEST_can_refine_source_split(const TFileRangeDesc& range) {
-        return can_refine_source_split(range);
-    }
-    static bool TEST_should_refine_source_split(const TFileRangeDesc& range,
-                                                int constructed_scanners) {
-        return _should_refine_source_split(range, constructed_scanners);
-    }
-    static bool TEST_should_skip_not_found(const Status& status, bool ignore_not_found);
-    static bool TEST_should_skip_empty(const Status& status, bool stopped);
-
     static Status TEST_contextualize_output_filter_status(Status status,
                                                           TFileFormatType::type format_type) {
         return _contextualize_output_filter_status(std::move(status), format_type);
     }
     static bool TEST_should_run_adaptive_batch_size(bool predictor_initialized,
-                                                    bool current_split_uses_metadata_count) {
+                                                    bool current_split_uses_aggregate_pushdown) {
         return _should_run_adaptive_batch_size(predictor_initialized,
-                                               current_split_uses_metadata_count);
+                                               current_split_uses_aggregate_pushdown);
     }
     static void TEST_update_file_counter(RuntimeProfile::Counter* counter,
                                          const FileScanSplit& split) {
@@ -181,18 +164,18 @@ private:
     Status _init_io_ctx();
     Status _init_expr_ctxes();
     Status _prepare_next_split(bool* eos);
+    // Skipped, pruned and replaced splits leave _has_prepared_split false.
+    Status _prepare_current_split();
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
                                            std::unique_ptr<format::ITableReader>* reader) const;
     Status _prepare_table_reader_split(const TFileRangeDesc& range,
                                        std::map<std::string, Field> partition_values);
-    static bool _should_skip_not_found(const Status& status, bool ignore_not_found);
-    static bool _should_skip_empty(const Status& status, bool stopped);
-    static IgnoredSplitStatus _classify_ignored_split_status(const Status& status,
-                                                             bool ignore_not_found, bool stopped);
+    // On success the failed split has been skipped and the caller can fetch the next one.
+    Status _handle_split_error(const Status& status);
+    void _observe_not_found(const Status& status, bool ignored) const;
     static Status _contextualize_output_filter_status(Status status,
                                                       TFileFormatType::type format_type);
-    static bool _should_refine_source_split(const TFileRangeDesc& range, int constructed_scanners);
     static int64_t _cumulative_profile_delta(int64_t current, int64_t* reported);
     static void _update_file_counter(RuntimeProfile::Counter* counter, const FileScanSplit& split);
     static FileReaderProfileDeltas _collect_file_reader_profile_deltas(
@@ -216,7 +199,7 @@ private:
     bool _should_enable_adaptive_batch_size(TFileFormatType::type format_type) const;
     bool _should_run_adaptive_batch_size() const;
     static bool _should_run_adaptive_batch_size(bool predictor_initialized,
-                                                bool current_split_uses_metadata_count);
+                                                bool current_split_uses_aggregate_pushdown);
     size_t _predict_reader_batch_rows();
     void _update_adaptive_batch_size(const Block& block);
     static RealtimeCounterDeltas _collect_realtime_counter_deltas(
