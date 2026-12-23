@@ -30,6 +30,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
@@ -178,10 +179,30 @@ public class PaimonScanPlanProviderTest {
                     Collections.singletonList(predicates.equal(0, 5)));
             Assertions.assertTrue(renamed.registerNativeFile(file));
             Assertions.assertTrue(renamed.canSkip(split, file));
+            PaimonFileIndexPruner match = new PaimonFileIndexPruner(evolved,
+                    Collections.singletonList(predicates.equal(0, 1)));
+            Assertions.assertFalse(match.canSkip(split, file));
             // A new column with the original name must never use the old column's bitmap.
             PaimonFileIndexPruner added = new PaimonFileIndexPruner(evolved,
                     Collections.singletonList(predicates.equal(1, 5)));
             Assertions.assertFalse(added.canSkip(split, file));
+
+            // Fail only the optional schema lookup while the sidecar is still readable.
+            org.apache.paimon.fs.Path schemaPath = table.schemaManager().toSchemaPath(file.schemaId());
+            String schemaJson = table.fileIO().readFileUtf8(schemaPath);
+            table.fileIO().delete(schemaPath, false);
+            try {
+                PaimonFileIndexPruner missingSchema = new PaimonFileIndexPruner(evolved,
+                        Collections.singletonList(predicates.equal(0, 5)));
+                Assertions.assertTrue(missingSchema.registerNativeFile(file));
+                Assertions.assertFalse(missingSchema.canSkip(split, file));
+                Map<String, String> metrics = new HashMap<>();
+                missingSchema.appendMetrics(metrics);
+                Assertions.assertEquals("1", metrics.get("file_index_read_failures"));
+                Assertions.assertEquals("1", metrics.get("native_files_after_file_index"));
+            } finally {
+                table.fileIO().overwriteFileUtf8(schemaPath, schemaJson);
+            }
 
             org.apache.paimon.fs.Path sidecar = table.store().pathFactory().createDataFilePathFactory(
                     split.partition(), split.bucket()).toAlignedPath(file.extraFiles().get(0), file);
@@ -195,6 +216,57 @@ public class PaimonScanPlanProviderTest {
             renamed.appendMetrics(metrics);
             Assertions.assertEquals("2", metrics.get("file_index_read_failures"));
         }
+    }
+
+    @Test
+    public void standaloneIndexProfileTracksNativeFiles(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "indexed");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .option("bucket", "-1").option("file.format", "parquet").option("write-only", "true")
+                    .option("file-index.bitmap.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 B").build(), false);
+            Table table = catalog.getTable(id);
+            for (int middle : new int[] {3, 5}) {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(1));
+                    write.write(GenericRow.of(middle));
+                    write.write(GenericRow.of(9));
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            Map<String, String> enabled = planIndexedScan(table, 1);
+            Assertions.assertEquals("2", enabled.get("file_index_evaluated_files"));
+            Assertions.assertEquals("1", enabled.get("file_index_skipped_files"));
+            Assertions.assertEquals("0", enabled.get("file_index_read_failures"));
+            Assertions.assertEquals("1", enabled.get("native_files_after_file_index"));
+            Assertions.assertTrue(Long.parseLong(enabled.get("file_index_evaluation_us")) >= 0);
+
+            Map<String, String> disabled = planIndexedScan(
+                    table.copy(Collections.singletonMap("file-index.read.enabled", "false")), 2);
+            Assertions.assertTrue(disabled.keySet().stream().noneMatch(key -> key.contains("file_index")));
+        }
+    }
+
+    private static Map<String, String> planIndexedScan(Table table, int expectedRanges) {
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+        ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+        PaimonTableHandle handle = new PaimonTableHandle("db", table.name(),
+                Collections.emptyList(), Collections.emptyList());
+        ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(5));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                Collections.singletonList(new PaimonColumnHandle("id", 0))).filter(Optional.of(filter)).build();
+        Assertions.assertEquals(expectedRanges, provider.planScan(session, request).size());
+        List<ConnectorScanProfile> profiles = provider.collectScanProfiles(session);
+        Assertions.assertEquals(1, profiles.size());
+        return profiles.get(0).getMetrics();
     }
 
     @Test
@@ -1418,8 +1490,19 @@ public class PaimonScanPlanProviderTest {
             catalog.createDatabase("db", false);
             Table legacy = binaryPartitionTable(catalog, "legacy", Collections.emptyMap(),
                     new byte[] {0x41, 0x42}, null);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = legacy;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+            PaimonTableHandle handle = new PaimonTableHandle("db", legacy.name(),
+                    Collections.emptyList(), Collections.emptyList());
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> planBinaryPartitionScan(legacy, false));
+                    () -> provider.planScan(session, ConnectorScanRequest.builder(handle, Arrays.asList(
+                            new PaimonColumnHandle("id", 0), new PaimonColumnHandle("key", 1))).build()));
+            List<ConnectorScanProfile> profiles = provider.collectScanProfiles(session);
+            Assertions.assertEquals(1, profiles.size());
+            Assertions.assertEquals("2", profiles.get(0).getMetrics().get("last_scan_resulted_table_files"));
             Assertions.assertTrue(error.getMessage().startsWith("Cannot read Paimon table db.legacy: the table uses"
                     + " legacy partition names ('partition.legacy-name' = 'true'), under which Paimon names partition"
                     + " key = 0x4142 after a Java array object"), error.getMessage());
