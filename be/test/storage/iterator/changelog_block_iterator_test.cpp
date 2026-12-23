@@ -256,6 +256,49 @@ TEST(ChangelogBlockIteratorUnitTest, MinDeltaAllSkippedReturnsEmptyEof) {
     EXPECT_EQ(block.rows(), 0U);
 }
 
+// Projected MIN_DELTA on the default ChangelogMinDeltaBlockIterator skips key-only UPDATEs
+// (empty value pairs) while conservatively retaining DELETE -> APPEND.
+TEST(ChangelogBlockIteratorUnitTest, MinDeltaProjectedKeyOnlySkipsUpdateAndKeepsDeleteInsert) {
+    auto tablet_schema = make_changelog_schema();
+    auto read_schema = make_changelog_read_schema(*tablet_schema, {});
+
+    const auto A = static_cast<int64_t>(ChangelogOp::APPEND);
+    const auto U = static_cast<int64_t>(ChangelogOp::UPDATE);
+    const auto D = static_cast<int64_t>(ChangelogOp::DELETE);
+    const std::vector<std::vector<Row>> batches = {
+            {{1, 10, 10, 1, 1, U}, {2, kNull, 20, 2, 2, D}, {2, 20, kNull, 3, 3, A}},
+    };
+
+    // Full MIN_DELTA (projected_min_delta=false): emits both key=1 and key=2.
+    {
+        auto input = std::make_unique<FakeBlockInput>(read_schema, batches);
+        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), read_schema,
+                                            /*projected_min_delta=*/false);
+        Block block = read_schema->create_read_block();
+        bool eof = false;
+        ASSERT_TRUE(iter.next_block(&block, &eof).ok());
+        EXPECT_FALSE(eof);
+        EXPECT_EQ(block.rows(), 4U);
+    }
+
+    // Projected MIN_DELTA (projected_min_delta=true): skips key=1 UPDATE, keeps key=2 DELETE+APPEND.
+    {
+        auto input = std::make_unique<FakeBlockInput>(read_schema, batches);
+        ChangelogMinDeltaBlockIterator iter(std::move(input), BlockBatchLimit(16), read_schema,
+                                            /*projected_min_delta=*/true);
+        Block block = read_schema->create_read_block();
+        bool eof = false;
+        ASSERT_TRUE(iter.next_block(&block, &eof).ok());
+        EXPECT_FALSE(eof);
+        auto out = rows_of(block);
+        ASSERT_EQ(out.size(), 2U);
+        EXPECT_EQ(out[0][0], 2);
+        EXPECT_EQ(out[0][5], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_BEFORE));
+        EXPECT_EQ(out[1][0], 2);
+        EXPECT_EQ(out[1][5], static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_AFTER));
+    }
+}
+
 class BlockReaderChangelogIterTest : public testing::Test {
 protected:
     void SetUp() override {

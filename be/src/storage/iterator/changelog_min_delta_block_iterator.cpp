@@ -32,13 +32,19 @@ namespace doris {
 
 ChangelogMinDeltaBlockIterator::ChangelogMinDeltaBlockIterator(std::unique_ptr<BlockIterator> input,
                                                                BlockBatchLimit batch_limit,
-                                                               ReadSchemaSPtr read_schema)
+                                                               ReadSchemaSPtr read_schema,
+                                                               bool projected_min_delta)
         : _cursor(std::move(input), *read_schema, batch_limit),
           _read_schema(std::move(read_schema)),
           _num_key_columns(_read_schema->num_key_columns()),
           _op_col_idx(_read_schema->op_ordinal()),
           _tso_col_idx(_read_schema->tso_ordinal()),
-          _lsn_col_idx(_read_schema->lsn_ordinal()) {
+          _lsn_col_idx(_read_schema->lsn_ordinal()),
+          _projected_min_delta(projected_min_delta),
+          _projected_compare_modes(
+                  projected_min_delta
+                          ? changelog::resolve_projected_min_delta_compare_modes(*_read_schema)
+                          : std::vector<changelog::ProjectedMinDeltaCompareMode> {}) {
     DORIS_CHECK_GE(_op_col_idx, 0);
 }
 
@@ -81,20 +87,36 @@ Status ChangelogMinDeltaBlockIterator::_collect_group() {
     }
 }
 
-bool ChangelogMinDeltaBlockIterator::_group_values_unchanged() {
+bool ChangelogMinDeltaBlockIterator::_group_values_unchanged(ChangelogOp first_op) {
     const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
-    if (!_read_schema->changelog_value_pairs_complete() || value_column_pairs.empty() ||
-        _value_compare_unsupported) {
+    if (!_read_schema->changelog_value_pairs_complete() || _value_compare_unsupported) {
         return false;
+    }
+    if (value_column_pairs.empty()) {
+        // Key-only projected MIN_DELTA (e.g. SELECT COUNT(*) FROM t): an UPDATE guarantees the
+        // key existed before and still exists after with no projected value changes. Retain
+        // DELETE -> APPEND/UPDATE conservatively in case the DELETE had no BEFORE image.
+        return _projected_min_delta && first_op == ChangelogOp::UPDATE;
     }
     const size_t last_row = _last_group_row();
     bool before_image_available = false;
-    for (const auto& [after_col_idx, before_col_idx] : value_column_pairs) {
+    DCHECK(!_projected_min_delta || _projected_compare_modes.size() == value_column_pairs.size());
+    for (size_t i = 0; i < value_column_pairs.size(); ++i) {
+        const auto& [after_col_idx, before_col_idx] = value_column_pairs[i];
         const auto* before_column = _group_columns[before_col_idx].get();
         if (const auto* nullable = check_and_get_column<ColumnNullable>(*before_column)) {
             before_image_available |= !nullable->is_null_at(0);
         } else {
             before_image_available = true;
+        }
+        if (_projected_min_delta &&
+            _projected_compare_modes[i] != changelog::ProjectedMinDeltaCompareMode::DEFAULT) {
+            if (!changelog::projected_min_delta_special_equal(
+                        *before_column, *_group_columns[after_col_idx], last_row,
+                        _projected_compare_modes[i])) {
+                return false;
+            }
+            continue;
         }
         try {
             if (before_column->compare_at(0, last_row, *_group_columns[after_col_idx], -1) != 0) {
@@ -176,7 +198,7 @@ Status ChangelogMinDeltaBlockIterator::_emit_group(MutableColumns* target_column
         return Status::OK();
     case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
         if (changelog::is_valid_changelog_op(first_op) &&
-            changelog::is_valid_changelog_op(last_op) && _group_values_unchanged()) {
+            changelog::is_valid_changelog_op(last_op) && _group_values_unchanged(first_op)) {
             return Status::OK();
         }
         RETURN_IF_ERROR(_append_update_before_row(target_columns));

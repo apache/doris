@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -52,6 +53,19 @@ private:
 ChangelogOp read_changelog_op(const IColumn& col, size_t row);
 Status write_changelog_op(IColumn* col, StreamChangeOp op);
 Status write_changelog_ops(IColumn* col, std::span<const StreamChangeOp> ops);
+
+enum class ProjectedMinDeltaCompareMode : uint8_t {
+    DEFAULT,
+    BITWISE_FLOAT,
+    BITWISE_DOUBLE,
+    CONSERVATIVE,
+};
+
+std::vector<ProjectedMinDeltaCompareMode> resolve_projected_min_delta_compare_modes(
+        const ReadSchema& read_schema);
+
+bool projected_min_delta_special_equal(const IColumn& before_col, const IColumn& after_col,
+                                       size_t after_row, ProjectedMinDeltaCompareMode mode);
 
 // Steps over a BlockIterator, reading its first Block lazily on first use and caching the
 // adaptive output row limit once per input Block.
