@@ -28,9 +28,11 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.common.JobStatus;
+import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.mtmv.MTMVJob;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
@@ -57,6 +59,7 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.Collections;
@@ -173,15 +176,19 @@ public class MTMVOwnerTest {
             Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_restricted", PrivPredicate.USAGE))
                     .thenAnswer(invocation -> {
                         // Directory/privilege lookup must not run while holding the MV write lock,
-                        // and caller ConnectContext must be detached so session-only roles are not used.
+                        // and must run under a clean owner-only ConnectContext (not the caller's session).
                         Assertions.assertFalse(mvRwLock.isWriteLockedByCurrentThread());
-                        Assertions.assertNull(ConnectContext.get());
+                        Assertions.assertNotNull(ConnectContext.get());
+                        Assertions.assertNotSame(adminCtx, ConnectContext.get());
+                        Assertions.assertEquals(alice, ConnectContext.get().getCurrentUserIdentity());
                         return false;
                     });
             Mockito.when(mockAccess.checkWorkloadGroupPriv(alice, "wg_allowed", PrivPredicate.USAGE))
                     .thenAnswer(invocation -> {
                         Assertions.assertFalse(mvRwLock.isWriteLockedByCurrentThread());
-                        Assertions.assertNull(ConnectContext.get());
+                        Assertions.assertNotNull(ConnectContext.get());
+                        Assertions.assertNotSame(adminCtx, ConnectContext.get());
+                        Assertions.assertEquals(alice, ConnectContext.get().getCurrentUserIdentity());
                         return true;
                     });
 
@@ -260,10 +267,60 @@ public class MTMVOwnerTest {
             MTMVTaskContext taskContext = MTMVTaskContext.of(
                     MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, null);
             MTMVTask task = new MTMVTask(mtmv, null, taskContext);
+            task.setStatus(TaskStatus.RUNNING);
             Assertions.assertThrows(JobException.class, task::run);
             Assertions.assertEquals(7L, task.getMtmvSchemaChangeVersion());
         } finally {
             Deencapsulation.setField(Env.getCurrentEnv(), "auth", originalAuth);
+        }
+    }
+
+    @Test
+    public void testMissingCreatePrivilegeFailsBeforeMarkingPartitionsForRebuild() throws Exception {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        Auth originalAuth = Env.getCurrentEnv().getAuth();
+        AccessControllerManager originalAccess = Env.getCurrentEnv().getAccessManager();
+        Auth mockAuth = Mockito.mock(Auth.class);
+        AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(mockAuth.doesUserExist(alice)).thenReturn(true);
+        Mockito.when(mockAccess.checkTblPriv(Mockito.any(ConnectContext.class),
+                Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                Mockito.eq("db1"), Mockito.eq("mv1"), Mockito.eq(PrivPredicate.CREATE)))
+                .thenReturn(false);
+        Deencapsulation.setField(Env.getCurrentEnv(), "auth", mockAuth);
+        Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", mockAccess);
+        try {
+            MTMV mtmv = Mockito.mock(MTMV.class);
+            Mockito.when(mtmv.getId()).thenReturn(20L);
+            Mockito.when(mtmv.getOwner()).thenReturn(alice);
+            Mockito.when(mtmv.getQualifiedDbName()).thenReturn("db1");
+            Mockito.when(mtmv.getName()).thenReturn("mv1");
+            Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1");
+            Mockito.when(mtmv.getStatus()).thenReturn(new MTMVStatus());
+            Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+            Mockito.when(mtmv.getWorkloadGroup()).thenReturn(java.util.Optional.empty());
+            Mockito.when(mtmv.getComputeGroup()).thenReturn(java.util.Optional.empty());
+            Mockito.when(mtmv.getMvProperties()).thenReturn(Collections.emptyMap());
+            Mockito.when(mtmv.getSchemaChangeVersion()).thenReturn(3L);
+            Mockito.when(mtmv.isIvm()).thenReturn(true);
+
+            MTMVTaskContext taskContext = MTMVTaskContext.of(
+                    MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, null);
+            MTMVTask task = new MTMVTask(mtmv, null, taskContext);
+            task.setStatus(TaskStatus.RUNNING);
+            try (MockedStatic<MTMVPlanUtil> planUtilMock = Mockito.mockStatic(
+                    MTMVPlanUtil.class, Mockito.CALLS_REAL_METHODS)) {
+                planUtilMock.when(() -> MTMVPlanUtil.getBaseTableFromQuery(Mockito.anyString(), Mockito.any()))
+                        .thenReturn(new MTMVPlanUtil.QueryAnalysisResult(
+                                Collections.emptySet(), Collections.emptySet(), false));
+                JobException ex = Assertions.assertThrows(JobException.class, task::run);
+                Assertions.assertTrue(ex.getMessage().toLowerCase().contains("denied"),
+                        "Expected CREATE denial, got: " + ex.getMessage());
+            }
+            Mockito.verify(mtmv, Mockito.never()).markPartitionsForRebuild(Mockito.anySet());
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "auth", originalAuth);
+            Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
         }
     }
 }

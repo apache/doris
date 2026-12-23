@@ -420,6 +420,9 @@ public class MTMVTask extends AbstractTask {
             // refresh fallback: incompatible MV definitions must fail directly.
             ensureQueryUsableIfNeeded(ctx, tableIfs);
             failureStage = IvmRefreshFailureStage.OTHER.name();
+            // Preflight the owner's CREATE grant on the target MV before any partition sync or
+            // durable rebuild marks so a denied refresh leaves MV partition epochs untouched.
+            checkOwnerCreatePrivilege(ctx);
             RefreshRequest request = resolveRefreshRequest();
             failureStage = IvmRefreshFailureStage.PARTITION_SYNC_FAILED.name();
             try {
@@ -1692,6 +1695,27 @@ public class MTMVTask extends AbstractTask {
             return (BaseTableStream) stream;
         }
         return null;
+    }
+
+    private void checkOwnerCreatePrivilege(ConnectContext ctx) throws JobException {
+        if (ctx == null || ctx.getCurrentUserIdentity() == null
+                || ctx.getCurrentUserIdentity().isSystemUser()) {
+            return;
+        }
+        String mvDbName = mtmv.getQualifiedDbName();
+        String mvTblName = mtmv.getName();
+        if (Strings.isNullOrEmpty(mvDbName) || Strings.isNullOrEmpty(mvTblName)) {
+            return;
+        }
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, mvDbName, mvTblName, PrivPredicate.CREATE)) {
+            try {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
+                        PrivPredicate.CREATE.getPrivs().toString(), mvTblName);
+            } catch (AnalysisException e) {
+                throw new JobException(e.getMessage(), e);
+            }
+        }
     }
 
     private void reconcileIvmStreams(ConnectContext ctx) throws JobException {
