@@ -242,6 +242,25 @@ void get_least_supertype_jsonb(const DataTypes& types, DataTypePtr* type) {
         }
     }
 
+    // Dynamic VARIANT segments may use different decimal widths even at the same scale.
+    // At this point Nullable, ARRAY and Nothing have already been handled recursively.
+    if (!types.empty() && std::ranges::all_of(types, [](const auto& t) {
+            const auto id = t->get_primitive_type();
+            return id == TYPE_DECIMAL32 || id == TYPE_DECIMAL64 || id == TYPE_DECIMAL128I;
+        })) {
+        UInt32 scale = 0;
+        UInt32 integer_digits = 0;
+        for (const auto& t : types) {
+            scale = std::max(scale, t->get_scale());
+            integer_digits = std::max(integer_digits, t->get_precision() - t->get_scale());
+        }
+        const auto precision = integer_digits + scale;
+        *type = precision > max_decimal_precision<TYPE_DECIMAL128I>()
+                        ? std::make_shared<DataTypeJsonb>()
+                        : create_decimal(precision, scale, false);
+        return;
+    }
+
     phmap::flat_hash_set<PrimitiveType> type_ids;
     for (const auto& type : types) {
         type_ids.insert(type->get_primitive_type());

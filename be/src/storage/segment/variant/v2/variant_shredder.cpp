@@ -313,11 +313,19 @@ struct VariantShredder::Impl {
     }
 
     Status publish_materialized(const VariantPathSelection& selection,
+                                const DorisVector<DataTypePtr>& storage_types,
                                 const DorisVector<VariantPathBuilder*>& candidate_builders,
                                 VariantShreddedColumns* result) const {
         result->materialized.reserve(selection.materialized.size());
         for (size_t selected : selection.materialized) {
             VariantPathBuilder& builder = *candidate_builders[selected];
+            if (!storage_types[selected]) {
+                const auto precision = variant_decimal_precision(*builder.column());
+                if (precision) {
+                    RETURN_IF_ERROR(builder.convert_to(
+                            with_variant_decimal_precision(builder.type(), precision), false));
+                }
+            }
             const PathInData& raw_path = builder.path();
             PathInData publication_path =
                     options.physical_layout == VariantShredderPhysicalLayout::DOC
@@ -607,7 +615,7 @@ struct VariantShredder::Impl {
         RETURN_IF_ERROR(convert_typed_candidates(all, candidate_builders, storage_types));
         const VariantPathSelection selection = select_variant_paths(candidates, rows, options);
         publish_root(result);
-        RETURN_IF_ERROR(publish_materialized(selection, candidate_builders, result));
+        RETURN_IF_ERROR(publish_materialized(selection, storage_types, candidate_builders, result));
         RETURN_IF_ERROR(publish_sparse(selection, candidate_builders, result));
         return Status::OK();
     }
@@ -641,7 +649,7 @@ struct VariantShredder::Impl {
                                                      storage_types));
         }
         publish_root(result);
-        return publish_materialized(selection, candidate_builders, result);
+        return publish_materialized(selection, storage_types, candidate_builders, result);
     }
 
     Status finish_impl(VariantShreddedColumns* result) {
