@@ -20,7 +20,6 @@ package org.apache.doris.connector.lance;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 
 import org.apache.arrow.vector.types.pojo.ArrowType;
-import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -121,7 +120,8 @@ class LanceStatementScopeTest {
         Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
                 new LanceTableHandle("a:b", "t"), metadata, "z,c", () -> second));
         LanceTableMetadata branchMetadata = new LanceTableMetadata(metadata.getAccess().onBranch("main",
-                "file:///unused.lance/tree/main"), metadata.getVersion(), metadata.getSchema(), metadata.getFragments());
+                "file:///unused.lance/tree/main"), metadata.getVersion(), metadata.getSchema(), metadata.getFragments(),
+                Collections.emptyList());
         Assertions.assertSame(second, LanceStatementScope.sharedZoneMapStatistics(session,
                 new LanceTableHandle("a:b", "t"), branchMetadata, "z", () -> second));
         LanceStatementScope.sharedZoneMapStatistics(session, new LanceTableHandle("default", "t@3#a"), metadata,
@@ -173,13 +173,6 @@ class LanceStatementScopeTest {
     private static Optional<ColumnZoneMapStatistics> columnStatistics(long value) {
         return Optional.of(new ColumnZoneMapStatistics("z_zonemap", new ArrowType.Int(64, true),
                 Collections.singletonMap(0L, Collections.singletonList(new ZoneStats(0, 0, 1, value, value, 0)))));
-    }
-
-    private static LanceTableMetadata zoneMapMetadata(String uri, String firstColumn) {
-        ArrowType.Int integer = new ArrowType.Int(64, true);
-        return new LanceTableMetadata(new LanceTableAccess(uri, Collections.emptyMap(), false), 3,
-                new Schema(Arrays.asList(Field.nullable(firstColumn, integer), Field.nullable("z", integer))),
-                Collections.singletonList(new LanceFragmentInfo(0, 1, 1)));
     }
 
     private static LanceTableMetadata metadata(long version) {

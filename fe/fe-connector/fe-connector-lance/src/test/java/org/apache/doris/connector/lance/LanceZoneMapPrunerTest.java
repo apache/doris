@@ -18,6 +18,7 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationContext;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
@@ -256,7 +257,7 @@ class LanceZoneMapPrunerTest {
         }
         LanceTableMetadata metadata = new LanceTableMetadata(
                 new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, new Schema(fields),
-                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)));
+                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)), Collections.emptyList());
         return LanceZoneMapPruner.selectPruningColumns(metadata, new LanceIndexMetadata(ids, indexes),
                 Collections.singletonList(predicate));
     }
@@ -302,6 +303,26 @@ class LanceZoneMapPrunerTest {
                 Arrays.asList("", "a", "apple", "apples", "中文", bmp, supplementary),
                 Arrays.asList("", "a", "apple", "apples", "中文", bmp, supplementary).stream()
                         .map(ConnectorLiteral::ofString).collect(Collectors.toList()));
+    }
+
+    @Test
+    void reuseUtf8LiteralsAcrossZonesAndInOptionsOnlyWithinOnePass() {
+        LanceZoneMapPredicateEvaluator evaluator = evaluator(ArrowType.Utf8.INSTANCE);
+        ConnectorLiteral first = ConnectorLiteral.ofString("mango");
+        ConnectorLiteral second = new ConnectorLiteral(ConnectorType.of("VARCHAR"), "peach");
+        ConnectorExpression equal = new ConnectorComparison(ConnectorComparison.Operator.EQ, COLUMN, first);
+        ConnectorExpression in = new ConnectorIn(COLUMN, Arrays.asList(first, second), false);
+        EvaluationContext context = new EvaluationContext(10);
+        Assertions.assertFalse(evaluator.zoneMayMatch(equal, zone("a", "b", 0), context));
+        byte[] encoded = context.utf8Literals.get(first.getValue());
+        Assertions.assertNotNull(encoded);
+        Assertions.assertTrue(evaluator.zoneMayMatch(in, zone("p", "q", 0), context));
+        Assertions.assertEquals(2, context.utf8Literals.size());
+        Assertions.assertSame(encoded, context.utf8Literals.get(first.getValue()));
+
+        EvaluationContext next = new EvaluationContext(10);
+        Assertions.assertTrue(evaluator.zoneMayMatch(equal, zone("m", "n", 0), next));
+        Assertions.assertNotSame(encoded, next.utf8Literals.get(first.getValue()));
     }
 
     @Test
@@ -567,7 +588,7 @@ class LanceZoneMapPrunerTest {
         Schema schema = new Schema(Collections.singletonList(Field.nullable("value", type)));
         LanceTableMetadata metadata = new LanceTableMetadata(
                 new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, schema,
-                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)));
+                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)), Collections.emptyList());
         LanceIndexMetadata indexes = new LanceIndexMetadata(Collections.singletonMap("value", 7),
                 Collections.singletonList(new LanceIndexSegmentInfo(new UUID(0, 1), "value_zonemap",
                         Collections.singletonList(7), Collections.singletonList(1L), IndexType.ZONEMAP)));

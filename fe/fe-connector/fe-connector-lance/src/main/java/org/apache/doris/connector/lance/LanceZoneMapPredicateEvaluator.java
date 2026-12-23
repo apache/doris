@@ -17,7 +17,7 @@
 
 package org.apache.doris.connector.lance;
 
-import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationBudget;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationContext;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
@@ -35,10 +35,10 @@ final class LanceZoneMapPredicateEvaluator {
     }
 
     boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone) {
-        return zoneMayMatch(predicate, zone, new EvaluationBudget(Integer.MAX_VALUE));
+        return zoneMayMatch(predicate, zone, new EvaluationContext(Integer.MAX_VALUE));
     }
 
-    boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone, EvaluationBudget budget) {
+    boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone, EvaluationContext context) {
         if (predicate instanceof ConnectorIsNull) {
             return ((ConnectorIsNull) predicate).isNegated()
                     ? zone.getNullCount() < zone.getZoneLength() : zone.getNullCount() > 0;
@@ -50,15 +50,15 @@ final class LanceZoneMapPredicateEvaluator {
             // result would therefore prune matching rows. Retain zones for NOT IN conservatively;
             // special cases such as min == max in the excluded set are not optimized here.
             return inPredicate.isNegated() || inPredicate.getInList().stream()
-                    .anyMatch(value -> comparisonMayMatch(zone, value, ConnectorComparison.Operator.EQ, budget));
+                    .anyMatch(value -> comparisonMayMatch(zone, value, ConnectorComparison.Operator.EQ, context));
         }
         ConnectorComparison comparison = (ConnectorComparison) predicate;
-        return comparisonMayMatch(zone, comparison.getRight(), comparison.getOperator(), budget);
+        return comparisonMayMatch(zone, comparison.getRight(), comparison.getOperator(), context);
     }
 
     private boolean comparisonMayMatch(ZoneStats zone, ConnectorExpression expression,
-            ConnectorComparison.Operator operator, EvaluationBudget budget) {
-        if (!budget.tryConsume() || !(expression instanceof ConnectorLiteral)) {
+            ConnectorComparison.Operator operator, EvaluationContext context) {
+        if (!context.tryConsume() || !(expression instanceof ConnectorLiteral)) {
             return true;
         }
         ConnectorLiteral literal = (ConnectorLiteral) expression;
@@ -68,7 +68,7 @@ final class LanceZoneMapPredicateEvaluator {
         if (zone.getNullCount() == zone.getZoneLength()) {
             return false;
         }
-        return valueComparator.compareBounds(zone, literal).map(bounds -> {
+        return valueComparator.compareBounds(zone, literal, context).map(bounds -> {
             switch (operator) {
                 case EQ:
                 case EQ_FOR_NULL:

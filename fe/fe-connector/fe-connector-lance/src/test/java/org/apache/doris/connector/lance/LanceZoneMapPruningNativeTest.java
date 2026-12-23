@@ -85,7 +85,7 @@ class LanceZoneMapPruningNativeTest {
     Path warehouse;
 
     @Test
-    void missingZoneMapPayloadExplainsHowToRetryWithPruningDisabled() throws Exception {
+    void missingZoneMapPayloadKeepsAllFragmentsWithoutRetry() throws Exception {
         LanceNativeTestSupport.requireNativeLibraries();
         String uri = warehouse.resolve("failure.lance").toString();
         long version;
@@ -120,33 +120,28 @@ class LanceZoneMapPruningNativeTest {
             session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
             List<Integer> expected = scanFragments(provider.planScan(session, request));
             Assertions.assertEquals(2, expected.size());
+            provider.collectScanProfiles(session);
             Path hiddenPayload = warehouse.resolve("saved-zonemap.lance");
             Files.move(payload, hiddenPayload);
             try {
                 session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
-                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
-                        () -> provider.planScan(session, request));
-                session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
-                List<ConnectorScanRange> retried = provider.planScan(session, request);
-                Assertions.assertEquals(expected, scanFragments(retried));
-                for (ConnectorScanRange range : retried) {
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                List<Integer> actual = scanFragments(ranges);
+                Assertions.assertEquals(expected, actual);
+                Assertions.assertEquals("1", provider.collectScanProfiles(session).get(0).getMetrics()
+                        .get("ZonemapStatisticsReadCalls"));
+                for (ConnectorScanRange range : ranges) {
                     Assertions.assertTrue(((LanceScanRange) range).isScalarIndexDisabled());
                 }
                 try (Dataset readable = Dataset.open(uri)) {
-                    Assertions.assertEquals(Collections.singletonList(100L), scanMatchingValues(readable, expected));
+                    Assertions.assertEquals(Collections.singletonList(100L), scanMatchingValues(readable, actual));
                 }
                 LanceTestSession missingSession = new LanceTestSession();
                 missingSession.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
                 ConnectorScanRequest missingSnapshot = ConnectorScanRequest.builder(handle.withVersion(version + 10_000),
                         Collections.emptyList()).filter(Optional.of(predicate)).build();
-                DorisConnectorException requiredFailure = Assertions.assertThrows(DorisConnectorException.class,
+                Assertions.assertThrows(DorisConnectorException.class,
                         () -> provider.planScan(missingSession, missingSnapshot));
-                Assertions.assertFalse(requiredFailure.getMessage().contains("SET enable_lance_zonemap_pruning"),
-                        requiredFailure.getMessage());
-                Assertions.assertTrue(failure.getMessage().contains("zonemap.lance"), failure.getMessage());
-                Assertions.assertTrue(failure.getMessage().contains("SET enable_lance_zonemap_pruning = false"),
-                        failure.getMessage());
-                Assertions.assertNotNull(failure.getCause());
             } finally {
                 Files.move(hiddenPayload, payload);
             }

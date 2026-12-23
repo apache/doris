@@ -63,15 +63,23 @@ final class LanceZoneMapStatisticsReader {
         if (maxIndexReadBytes == 0) {
             return ZoneMapStatistics.EMPTY;
         }
-        List<Index> indexSegments = dataset.getIndexes();
+        return readSnapshotStatistics(dataset.getIndexes(),
+                () -> collectCandidateFragmentPhysicalRows(dataset.getFragments()), dataset::getZonemapStats,
+                schema, indexMetadata, pruningColumnNames, maxIndexReadBytes, predicates, cache);
+    }
+
+    static ZoneMapStatistics readSnapshotStatistics(List<Index> indexSegments, Supplier<Map<Long, Long>> candidateRows,
+            Function<String, List<ZoneStats>> loadZones, Schema schema, LanceIndexMetadata indexMetadata,
+            Set<String> pruningColumnNames, long maxIndexReadBytes, List<ConnectorExpression> predicates,
+            BiFunction<String, Supplier<Optional<ColumnZoneMapStatistics>>, Optional<ColumnZoneMapStatistics>> cache) {
         if (indexSegments.stream().anyMatch(indexSegment -> "__lance_frag_reuse".equals(indexSegment.name()))) {
             // Raw zone offsets may refer to fragments before compaction; this API does not remap them.
             return ZoneMapStatistics.EMPTY;
         }
-        Map<Long, Long> candidates = collectCandidateFragmentPhysicalRows(dataset.getFragments());
+        Map<Long, Long> candidates = candidateRows.get();
         Map<String, ZoneMapIndexReadPlan> plans = planIndexReads(indexSegments, indexMetadata, pruningColumnNames,
                 candidates, maxIndexReadBytes, predicates);
-        return readPlannedStatistics(schema, plans, candidates, dataset::getZonemapStats, cache);
+        return readPlannedStatistics(schema, plans, candidates, loadZones, cache);
     }
 
     /** Metadata-only admission precedes both cache lookup and decoding; each scan pays its own byte budget. */

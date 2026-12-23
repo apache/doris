@@ -339,13 +339,11 @@ final class LanceCatalogClient implements AutoCloseable {
                                     (name, loader) -> LanceStatementScope.sharedZoneMapStatistics(session, handle,
                                             metadata, name, loader)));
                 } catch (Exception e) {
-                    // This read is optional for query execution. Offer an explicit retry path while preserving
-                    // the sanitized cause; required snapshot opening above keeps its normal error handling.
-                    throw LanceErrorMessages.failure("Failed to read Lance ZoneMap statistics for "
-                                    + readState.displayName() + ". To retry without FE ZoneMap pruning, run SET "
-                                    + LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING
-                                    + " = false; and retry the query",
-                            e, metadata.getDatasetUri(), metadata.getLanceStorageOptions(), catalogSecrets);
+                    LOG.warn("Failed to read Lance ZoneMap statistics for {} at version {}, "
+                                    + "skipping FE ZoneMap pruning: {}", readState.displayName(), metadata.getVersion(),
+                            LanceErrorMessages.sanitize(e, metadata.getDatasetUri(),
+                                    metadata.getLanceStorageOptions(), catalogSecrets));
+                    return ZoneMapStatistics.EMPTY;
                 }
             }
         });

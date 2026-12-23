@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationContext;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import org.apache.arrow.vector.types.DateUnit;
@@ -32,6 +33,7 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /** Converts SDK bounds and predicate literals into the same ordered domain for one Arrow column type. */
@@ -49,11 +51,12 @@ final class LanceZoneMapValueComparator<T> {
                     .map(LocalDate::toEpochDay), Long::compareTo);
 
     private final Function<Object, Optional<T>> decodeBound;
-    private final Function<ConnectorLiteral, Optional<T>> convertLiteral;
+    private final BiFunction<ConnectorLiteral, EvaluationContext, Optional<T>> convertLiteral;
     private final Comparator<T> comparator;
 
     private LanceZoneMapValueComparator(Function<Object, Optional<T>> decodeBound,
-            Function<ConnectorLiteral, Optional<T>> convertLiteral, Comparator<T> comparator) {
+            BiFunction<ConnectorLiteral, EvaluationContext, Optional<T>> convertLiteral,
+            Comparator<T> comparator) {
         this.decodeBound = decodeBound;
         this.convertLiteral = convertLiteral;
         this.comparator = comparator;
@@ -89,8 +92,8 @@ final class LanceZoneMapValueComparator<T> {
         return Optional.empty();
     }
 
-    Optional<BoundsComparison> compareBounds(ZoneStats zone, ConnectorLiteral literal) {
-        Optional<T> value = convertLiteral.apply(literal);
+    Optional<BoundsComparison> compareBounds(ZoneStats zone, ConnectorLiteral literal, EvaluationContext context) {
+        Optional<T> value = convertLiteral.apply(literal, context);
         Optional<T> min = decodeBound.apply(zone.getMin());
         Optional<T> max = decodeBound.apply(zone.getMax());
         if (!value.isPresent() || !min.isPresent() || !max.isPresent()) {
@@ -102,6 +105,13 @@ final class LanceZoneMapValueComparator<T> {
 
     private static <B, T> LanceZoneMapValueComparator<T> create(Class<B> boundClass,
             Function<B, T> normalizeBound, Function<ConnectorLiteral, Optional<T>> convertLiteral,
+            Comparator<T> comparator) {
+        return create(boundClass, normalizeBound, (literal, ignored) -> convertLiteral.apply(literal), comparator);
+    }
+
+    private static <B, T> LanceZoneMapValueComparator<T> create(Class<B> boundClass,
+            Function<B, T> normalizeBound,
+            BiFunction<ConnectorLiteral, EvaluationContext, Optional<T>> convertLiteral,
             Comparator<T> comparator) {
         return new LanceZoneMapValueComparator<>(bound -> Optional.ofNullable(bound)
                 .map(boundClass::cast).map(normalizeBound),
@@ -130,13 +140,14 @@ final class LanceZoneMapValueComparator<T> {
         }
     }
 
-    private static Optional<byte[]> stringLiteral(ConnectorLiteral literal) {
+    private static Optional<byte[]> stringLiteral(ConnectorLiteral literal, EvaluationContext context) {
         String typeName = literal.getType().getTypeName();
         // Do not interpret LARGEINT's String representation as text, or introduce CHAR padding semantics.
         if (!"STRING".equals(typeName) && !"VARCHAR".equals(typeName)) {
             return Optional.empty();
         }
-        return literalValue(literal, typeName, String.class).map(value -> value.getBytes(StandardCharsets.UTF_8));
+        return literalValue(literal, typeName, String.class).map(value ->
+                context.utf8Literals.computeIfAbsent(value, text -> text.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static LanceZoneMapValueComparator<BigInteger> timestampComparator(ArrowType.Timestamp timestamp) {

@@ -33,6 +33,7 @@ import org.lance.index.scalar.ZoneStats;
 
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -243,13 +244,13 @@ final class LanceZoneMapPruner {
             }
             Set<Long> prunedFragmentIds = new HashSet<>();
             Set<String> evaluatedIndexNames = new HashSet<>();
-            EvaluationBudget budget = new EvaluationBudget(maxWork);
+            EvaluationContext context = new EvaluationContext(maxWork);
             for (LanceFragmentInfo fragment : visibleFragments) {
-                if (budget.isExhausted()) {
+                if (context.isExhausted()) {
                     break;
                 }
                 for (ConnectorExpression predicate : pushedConjuncts) {
-                    if (!fragmentMayMatch(predicate, fragment.getId(), 0, evaluatedIndexNames, budget)) {
+                    if (!fragmentMayMatch(predicate, fragment.getId(), 0, evaluatedIndexNames, context)) {
                         prunedFragmentIds.add(fragment.getId());
                         break;
                     }
@@ -259,19 +260,19 @@ final class LanceZoneMapPruner {
         }
 
         private boolean fragmentMayMatch(ConnectorExpression predicate, long fragmentId, int predicateDepth,
-                Set<String> evaluatedIndexNames, EvaluationBudget budget) {
-            if (!budget.tryConsume() || predicateDepth > MAX_PREDICATE_DEPTH) {
+                Set<String> evaluatedIndexNames, EvaluationContext context) {
+            if (!context.tryConsume() || predicateDepth > MAX_PREDICATE_DEPTH) {
                 return true;
             }
             if (predicate instanceof ConnectorAnd) {
                 return predicate.getChildren().stream()
                         .allMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
-                                evaluatedIndexNames, budget));
+                                evaluatedIndexNames, context));
             }
             if (predicate instanceof ConnectorOr) {
                 return predicate.getChildren().stream()
                         .anyMatch(child -> fragmentMayMatch(child, fragmentId, predicateDepth + 1,
-                                evaluatedIndexNames, budget));
+                                evaluatedIndexNames, context));
             }
             Optional<ConnectorColumnRef> predicateColumn = findPredicateColumn(predicate);
             if (!predicateColumn.isPresent()) {
@@ -286,7 +287,8 @@ final class LanceZoneMapPruner {
             }
             evaluatedIndexNames.add(columnStatistics.logicalIndexName);
             for (ZoneStats zone : fragmentZones) {
-                if (!budget.tryConsume() || columnStatistics.predicateEvaluator.zoneMayMatch(predicate, zone, budget)) {
+                if (!context.tryConsume()
+                        || columnStatistics.predicateEvaluator.zoneMayMatch(predicate, zone, context)) {
                     return true;
                 }
             }
@@ -295,10 +297,12 @@ final class LanceZoneMapPruner {
     }
 
     /** Shared by all fragments, predicates and IN options of one evaluation pass. Exhaustion means unknown. */
-    static final class EvaluationBudget {
+    static final class EvaluationContext {
+        // Column statistics are shared across scans. Keep encoded query literals local to this pass.
+        final Map<String, byte[]> utf8Literals = new IdentityHashMap<>(4);
         private int remaining;
 
-        EvaluationBudget(int remaining) {
+        EvaluationContext(int remaining) {
             this.remaining = remaining;
         }
 

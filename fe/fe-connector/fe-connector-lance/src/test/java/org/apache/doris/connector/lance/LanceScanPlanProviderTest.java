@@ -593,6 +593,26 @@ class LanceScanPlanProviderTest {
     }
 
     @Test
+    void zeroConnectorBudgetSkipsTheExtraDatasetOpenEvenWhenSessionEnablesPruning() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        LanceTestContext context = new LanceTestContext().withConf("lance_zonemap_pruning_max_bytes", "0");
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "lance");
+        properties.put("warehouse", "s3://warehouse/lance");
+        try (LanceConnector connector = new LanceConnector(properties, context)) {
+            List<ConnectorScanRange> ranges = connector.getScanPlanProvider().planScan(session,
+                    request().filter(Optional.of(ID_IS_5)).build());
+            Assertions.assertEquals(2, ranges.size());
+            Assertions.assertEquals(Collections.singletonList(0L), ((LanceScanRange) ranges.get(0)).getFragmentIds());
+            Assertions.assertEquals(Collections.singletonList(1L), ((LanceScanRange) ranges.get(1)).getFragmentIds());
+            List<ConnectorScanProfile> profiles = connector.getScanPlanProvider().collectScanProfiles(session);
+            Assertions.assertEquals(1, profiles.size());
+            Assertions.assertFalse(profiles.get(0).getMetrics().containsKey("DatasetOpenCalls"));
+        }
+    }
+
+    @Test
     void explainNamesZoneMapThatPrunesFragments() {
         session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
         assertZoneMapPruningExplain(ID_IS_5, 1);
@@ -749,7 +769,7 @@ class LanceScanPlanProviderTest {
     private LanceTableMetadata readZoneMapMetadataInThisStatement(Schema schema) {
         LanceTableMetadata metadata = new LanceTableMetadata(
                 new LanceTableAccess(URI, Collections.emptyMap(), false), 3, schema,
-                Arrays.asList(new LanceFragmentInfo(0, 10, 10), new LanceFragmentInfo(1, 10, 10)));
+                Arrays.asList(new LanceFragmentInfo(0, 10, 10), new LanceFragmentInfo(1, 10, 10)), Collections.emptyList());
         readInThisStatement(metadata);
         LanceIndexMetadata indexMetadata = new LanceIndexMetadata(Collections.singletonMap("id", 7),
                 Collections.singletonList(new LanceIndexSegmentInfo(new UUID(1, 2), "id_zonemap",

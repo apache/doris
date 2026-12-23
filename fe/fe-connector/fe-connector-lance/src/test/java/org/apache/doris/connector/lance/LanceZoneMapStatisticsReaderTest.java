@@ -51,8 +51,34 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 class LanceZoneMapStatisticsReaderTest {
+    @Test
+    void fragmentReuseRejectsOtherwisePrunableRawOffsetsBeforeLoadingStatistics() {
+        List<Index> indexes = new ArrayList<>(admissionIndexes());
+        List<ConnectorExpression> predicates = Collections.singletonList(equalsOne("a"));
+        List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(0, 10, 10),
+                new LanceFragmentInfo(1, 10, 10));
+        List<String> reads = new ArrayList<>();
+        Supplier<FragmentPruningResult> prune = () ->
+                LanceZoneMapStatisticsReader.readSnapshotStatistics(indexes,
+                        () -> Collections.singletonMap(0L, 10L), name -> {
+                            reads.add(name);
+                            return Collections.singletonList(new ZoneStats(0, 0, 10, 2L, 9L, 0));
+                        }, admissionSchema(), admissionMetadata(), Collections.singleton("a"), 100, predicates,
+                        (name, loader) -> loader.get()).pruneFragments(fragments, predicates);
+
+        // The first fragment cannot contain 1. The second has no index coverage.
+        Assertions.assertEquals(Collections.singleton(0L), prune.get().prunedFragmentIds);
+        Assertions.assertEquals(Collections.singletonList("a"), reads);
+        reads.clear();
+        indexes.add(Index.builder().uuid(UUID.randomUUID()).name("__lance_frag_reuse")
+                .indexType(IndexType.FRAGMENT_REUSE).fields(Collections.emptyList()).build());
+        Assertions.assertTrue(prune.get().prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(reads.isEmpty());
+    }
+
     @Test
     void byteAdmissionDropsPartialOrAndKeepsIndependentAndBeforeLoading() {
         List<Index> indexes = admissionIndexes();
@@ -106,7 +132,7 @@ class LanceZoneMapStatisticsReaderTest {
         LanceTableHandle handle = new LanceTableHandle("default", "t");
         LanceTableMetadata metadata = new LanceTableMetadata(
                 new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 3, admissionSchema(),
-                Collections.singletonList(new LanceFragmentInfo(0, 10, 10)));
+                Collections.singletonList(new LanceFragmentInfo(0, 10, 10)), Collections.emptyList());
         Map<String, Integer> reads = new HashMap<>();
         Map<Long, Long> candidates = Collections.singletonMap(0L, 10L);
         for (Set<String> columns : Arrays.asList(Collections.singleton("a"),
